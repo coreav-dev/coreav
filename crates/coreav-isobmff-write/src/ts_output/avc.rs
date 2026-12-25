@@ -1,243 +1,139 @@
-use super::{Limits, Work, limit, reserve, unsupported};
-use crate::ExtractError;
-use crate::matroska::Bits;
-use coreav_isobmff::{AvcCopyFacts, LimitKind, PlanningBudget};
+//! H.264 samples as a byte stream with access unit delimiters.
 
-pub(super) struct Configuration<'a> {
-    pub(super) facts: AvcCopyFacts,
+use super::unsupported;
+use crate::ExtractError;
+
+const DELIMITER: [u8; 6] = [0, 0, 0, 1, 9, 0xf0];
+
+/// Turns length-prefixed samples into the byte stream of H.264 Annex B, as the
+/// pinned FFmpeg does (`docs/design/mpegts-copy.md`, "H.264 bytes").
+pub(super) struct Converter<'a> {
+    length: usize,
     sps: &'a [u8],
     pps: &'a [u8],
-    pps_id: u32,
 }
 
-pub(super) struct Conversion<'a> {
-    pub(super) limits: &'a Limits,
-    pub(super) planning: &'a PlanningBudget,
-    pub(super) work: &'a mut Work,
-    pub(super) nals: u64,
-}
-
-impl<'a> Configuration<'a> {
-    pub(super) fn read(record: &'a [u8], planning: &PlanningBudget) -> Result<Self, ExtractError> {
-        let sets = coreav_isobmff::avc_parameter_sets_with_planning(record, Some(planning))
-            .map_err(|_| limit(LimitKind::PlanningBytes))?
-            .ok_or_else(|| unsupported("incomplete AVC configuration"))?;
-        let [sps, pps] = sets.as_slice() else {
-            return Err(unsupported("MPEG-TS copy requires one SPS and one PPS"));
-        };
-        if sps
-            .first()
-            .is_none_or(|head| head & 0x9f != 7 || head & 0x60 == 0)
-            || pps
-                .first()
-                .is_none_or(|head| head & 0x9f != 8 || head & 0x60 == 0)
-        {
-            return Err(unsupported("invalid AVC parameter-set NAL header"));
-        }
-        let canonical = crate::matroska::avc_record(&sets, Some(planning)).ok_or_else(|| {
-            if planning.failed() {
-                limit(LimitKind::PlanningBytes)
-            } else {
-                unsupported("unqualified canonical AVC configuration")
-            }
-        })?;
-        if canonical != record {
+impl<'a> Converter<'a> {
+    pub(super) fn read(record: &'a [u8]) -> Result<Self, ExtractError> {
+        let sets = coreav_isobmff::avc_parameter_sets(record).unwrap_or_default();
+        let ([sps, pps], Some(length)) = (sets.as_slice(), record.get(4)) else {
             return Err(unsupported(
-                "MPEG-TS copy requires a complete canonical AVC record",
+                "H.264 without one SPS and one PPS into MPEG-TS",
+            ));
+        };
+        if kind(sps) != 7 || kind(pps) != 8 {
+            return Err(unsupported(
+                "H.264 parameter sets of another kind into MPEG-TS",
             ));
         }
-        let facts = coreav_isobmff::avc_copy_facts(record)
-            .filter(|facts| {
-                facts.chroma_format_idc == 1
-                    && facts.bit_depth_luma_minus8 == 0
-                    && facts.bit_depth_chroma_minus8 == 0
-                    && facts.frame_mbs_only
-            })
-            .ok_or_else(|| unsupported("unqualified complete AVC transport headers"))?;
-        let mut bits = Bits::new(pps.get(1..).unwrap_or_default());
-        let pps_id = bits
-            .ue()
-            .filter(|id| *id <= 255)
-            .ok_or_else(|| unsupported("invalid AVC picture parameter-set identity"))?;
-        if bits.ue() != Some(facts.sps_id) {
-            return Err(unsupported("AVC parameter-set identities disagree"));
-        }
         Ok(Self {
-            facts,
+            length: usize::from(length & 3) + 1,
             sps,
             pps,
-            pps_id,
         })
     }
 
-    pub(super) fn convert(
+    pub(super) fn convert(&self, sample: &[u8], out: &mut Vec<u8>) -> Result<(), ExtractError> {
+        out.clear();
+        let (mut delimited, mut own_sets, mut coded) = (false, 0, false);
+        for nal in self.nals(sample) {
+            let nal = nal?;
+            match kind(nal) {
+                1 | 5 => coded = true,
+                6 if buffering_period_follows(nal) => {
+                    return Err(unsupported("this order of H.264 SEI into MPEG-TS"));
+                }
+                6 => {}
+                7 | 8 if nal == self.sps || nal == self.pps => own_sets += 1,
+                9 => delimited = true,
+                _ => return Err(unsupported("these H.264 NAL units into MPEG-TS")),
+            }
+        }
+        if !coded || !matches!(own_sets, 0 | 2) {
+            return Err(unsupported("these H.264 samples into MPEG-TS"));
+        }
+        if !delimited {
+            out.extend_from_slice(&DELIMITER);
+        }
+        let mut sets_due = own_sets == 0;
+        let mut first = true;
+        for nal in self.nals(sample) {
+            let nal = nal?;
+            let kind = kind(nal);
+            let starts = kind == 5 || kind == 6 && nal.get(1) == Some(&0);
+            if sets_due && starts {
+                put(out, true, self.sps);
+                put(out, true, self.pps);
+                (sets_due, first) = (false, false);
+            }
+            put(out, first || matches!(kind, 7 | 8), nal);
+            first = false;
+        }
+        Ok(())
+    }
+
+    fn nals<'s>(
         &self,
-        bytes: &[u8],
-        keyframe: bool,
-        first: bool,
-        conversion: &mut Conversion<'_>,
-    ) -> Result<Vec<u8>, ExtractError> {
-        let limits = conversion.limits;
-        let planning = conversion.planning;
-        let work = &mut conversion.work;
-        let total = &mut conversion.nals;
-        if bytes.len() > limits.max_access_unit_bytes {
-            return Err(limit(LimitKind::PacketBytes));
-        }
-        let mut at = 0usize;
-        let mut count = 0usize;
-        let mut sei = None;
-        let mut vcl = None;
-        let mut idr = false;
-        while at < bytes.len() {
-            work.charge(1)?;
-            count = count
-                .checked_add(1)
-                .filter(|count| *count <= limits.max_nals_per_sample)
-                .ok_or_else(|| limit(LimitKind::SampleWork))?;
-            *total = total
-                .checked_add(1)
-                .filter(|count| *count <= limits.max_nals)
-                .ok_or_else(|| limit(LimitKind::SampleWork))?;
-            let len = bytes
-                .get(
-                    at..at
-                        .checked_add(4)
-                        .ok_or_else(|| limit(LimitKind::PacketBytes))?,
-                )
-                .and_then(|head| <[u8; 4]>::try_from(head).ok())
-                .map(u32::from_be_bytes)
-                .and_then(|len| usize::try_from(len).ok())
-                .filter(|len| *len > 0)
-                .ok_or_else(|| unsupported("invalid length-prefixed AVC NAL"))?;
-            at = at
-                .checked_add(4)
-                .ok_or_else(|| limit(LimitKind::PacketBytes))?;
-            let end = at
-                .checked_add(len)
-                .ok_or_else(|| limit(LimitKind::PacketBytes))?;
-            let nal = bytes
-                .get(at..end)
-                .ok_or_else(|| unsupported("truncated AVC NAL"))?;
-            let head = *nal.first().ok_or_else(|| unsupported("empty AVC NAL"))?;
-            if head & 0x80 != 0 {
-                return Err(unsupported("AVC forbidden NAL bit"));
+        mut sample: &'s [u8],
+    ) -> impl Iterator<Item = Result<&'s [u8], ExtractError>> + use<'s> {
+        let length = self.length;
+        core::iter::from_fn(move || {
+            if sample.is_empty() {
+                return None;
             }
-            match head & 31 {
-                6 if head == 6 && sei.is_none() && vcl.is_none() => {
-                    user_data_sei(nal)?;
-                    sei = Some(nal);
-                }
-                kind @ (1 | 5) if vcl.is_none() => {
-                    idr = kind == 5;
-                    if idr && head & 0x60 == 0 {
-                        return Err(unsupported("unreferenced AVC IDR picture"));
-                    }
-                    let mut bits = Bits::new(nal.get(1..).unwrap_or_default());
-                    if bits.ue() != Some(0)
-                        || !bits.ue().is_some_and(|kind| matches!(kind, 0..=2 | 5..=7))
-                        || bits.ue() != Some(self.pps_id)
-                    {
-                        return Err(unsupported("unqualified AVC slice header"));
-                    }
-                    vcl = Some(nal);
-                }
-                _ => return Err(unsupported("unqualified AVC NAL layout for MPEG-TS copy")),
-            }
-            at = end;
-        }
-        let vcl = vcl.ok_or_else(|| unsupported("AVC sample without a coded picture"))?;
-        if idr != keyframe || (first && !idr) || (sei.is_some() && !idr) {
-            return Err(unsupported("unqualified AVC random-access layout"));
-        }
-        let mut size = 6usize;
-        if let Some(sei) = sei {
-            size = size
-                .checked_add(4)
-                .and_then(|size| size.checked_add(sei.len()))
-                .ok_or_else(|| limit(LimitKind::PacketBytes))?;
-        }
-        if idr {
-            for parameter in [self.sps, self.pps] {
-                size = size
-                    .checked_add(4)
-                    .and_then(|size| size.checked_add(parameter.len()))
-                    .ok_or_else(|| limit(LimitKind::PacketBytes))?;
-            }
-        }
-        let prefix: &[u8] = if idr || sei.is_some() {
-            &[0, 0, 1]
-        } else {
-            &[0, 0, 0, 1]
-        };
-        size = size
-            .checked_add(prefix.len())
-            .and_then(|size| size.checked_add(vcl.len()))
-            .filter(|size| *size <= limits.max_access_unit_bytes)
-            .ok_or_else(|| limit(LimitKind::PacketBytes))?;
-        let mut converted = Vec::new();
-        reserve(planning, &mut converted, size)?;
-        converted.extend_from_slice(&[0, 0, 0, 1, 9, 0xf0]);
-        if let Some(sei) = sei {
-            converted.extend_from_slice(&[0, 0, 0, 1]);
-            converted.extend_from_slice(sei);
-        }
-        if idr {
-            for parameter in [self.sps, self.pps] {
-                converted.extend_from_slice(&[0, 0, 0, 1]);
-                converted.extend_from_slice(parameter);
-            }
-        }
-        converted.extend_from_slice(prefix);
-        converted.extend_from_slice(vcl);
-        Ok(converted)
+            let nal = sample.split_at_checked(length).and_then(|(size, rest)| {
+                let size = size.iter().fold(0, |v, b| v << 8 | usize::from(*b));
+                rest.split_at_checked(size).filter(|_| size > 0)
+            });
+            let Some((nal, rest)) = nal else {
+                sample = &[];
+                return Some(Err(unsupported("a damaged H.264 sample into MPEG-TS")));
+            };
+            sample = rest;
+            Some(Ok(nal))
+        })
     }
 }
 
-fn user_data_sei(nal: &[u8]) -> Result<(), ExtractError> {
-    if nal
-        .windows(3)
-        .any(|bytes| bytes.get(..2) == Some(&[0, 0]) && bytes.get(2).is_some_and(|byte| *byte <= 3))
-    {
-        return Err(unsupported("unqualified escaped AVC SEI"));
-    }
-    let mut at = 1usize;
-    let mut value = 0usize;
+fn kind(nal: &[u8]) -> u8 {
+    nal.first().map_or(0, |head| head & 0x1f)
+}
+
+fn put(out: &mut Vec<u8>, long: bool, nal: &[u8]) {
+    out.extend_from_slice(if long { &[0, 0, 0, 1] } else { &[0, 0, 1] });
+    out.extend_from_slice(nal);
+}
+
+/// Whether a message after the first of an SEI NAL unit is a buffering period
+/// (H.264 7.3.2.3.1, D.1.1).
+fn buffering_period_follows(nal: &[u8]) -> bool {
+    let mut zeros = 0;
+    let mut bytes = nal.iter().skip(1).copied().filter(move |byte| {
+        let prevention = zeros >= 2 && *byte == 3;
+        zeros = if *byte == 0 { zeros + 1 } else { 0 };
+        !prevention
+    });
+    let mut first = true;
     loop {
-        let byte = usize::from(
-            *nal.get(at)
-                .ok_or_else(|| unsupported("short AVC SEI type"))?,
-        );
-        at += 1;
-        value = value
-            .checked_add(byte)
-            .ok_or_else(|| unsupported("AVC SEI type overflow"))?;
-        if byte != 255 {
-            break;
+        let mut field = || -> Option<usize> {
+            let mut value = 0usize;
+            loop {
+                let byte = bytes.next()?;
+                value = value.checked_add(usize::from(byte))?;
+                if byte != 0xff {
+                    return Some(value);
+                }
+            }
+        };
+        let Some(kind) = field() else { return false };
+        // The trailing bits read as a type of 128 without a size.
+        let Some(size) = field() else { return false };
+        if kind == 0 && !first {
+            return true;
+        }
+        first = false;
+        if size > 0 && bytes.nth(size - 1).is_none() {
+            return false;
         }
     }
-    if value != 5 {
-        return Err(unsupported("AVC SEI other than unregistered user data"));
-    }
-    let mut size = 0usize;
-    loop {
-        let byte = usize::from(
-            *nal.get(at)
-                .ok_or_else(|| unsupported("short AVC SEI size"))?,
-        );
-        at += 1;
-        size = size
-            .checked_add(byte)
-            .ok_or_else(|| unsupported("AVC SEI size overflow"))?;
-        if byte != 255 {
-            break;
-        }
-    }
-    if size < 16
-        || at.checked_add(size).and_then(|end| end.checked_add(1)) != Some(nal.len())
-        || nal.last() != Some(&0x80)
-    {
-        return Err(unsupported("unqualified complete AVC user-data SEI"));
-    }
-    Ok(())
 }

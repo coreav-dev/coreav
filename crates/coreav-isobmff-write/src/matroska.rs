@@ -2419,15 +2419,12 @@ fn sps_format(
     ))
 }
 
-pub(crate) struct Bits<'a> {
+struct Bits<'a> {
     data: &'a [u8],
     at: usize,
 }
 
 impl Bits<'_> {
-    pub(crate) fn new(data: &[u8]) -> Bits<'_> {
-        Bits { data, at: 0 }
-    }
     fn bit(&mut self) -> Option<u32> {
         let byte = self.data.get(self.at / 8)?;
         let bit = (byte >> (7 - self.at % 8)) & 1;
@@ -2435,7 +2432,7 @@ impl Bits<'_> {
         Some(u32::from(bit))
     }
 
-    pub(crate) fn ue(&mut self) -> Option<u32> {
+    fn ue(&mut self) -> Option<u32> {
         let mut zeros = 0;
         while self.bit()? == 0 {
             zeros += 1;

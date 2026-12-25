@@ -1,465 +1,426 @@
-//! Bounded, completely prepared H.264 copy into MPEG transport streams.
+//! H.264 and AAC copied from an ISO base media file into an MPEG transport
+//! stream (`docs/design/mpegts-copy.md`).
 
 mod avc;
-mod tstd;
 mod wire;
 
 #[cfg(test)]
 mod tests;
 
 use crate::ExtractError;
+use crate::copy::{Shared, Window};
+use core::cell::RefCell;
 use coreav_isobmff::{
-    Allowlist, AvcCopyFacts, Budget, Codec, EditList, FourCc, IDENTITY_MATRIX, LimitKind,
-    PlanningBudget, SliceSource, Source, TrackKind,
+    Allowlist, Budget, Codec, EditList, FourCc, Limits, Movie, Packet, Packets, Rational, Source,
+    Track, TrackKind,
 };
 use std::io::Write;
 
-/// Resource ceilings for one immutable ISO-to-TS preparation.
-#[derive(Clone, Copy, Debug)]
-pub struct Limits {
-    /// Maximum owned input snapshot. Default 32 MiB.
-    pub max_input_bytes: usize,
-    /// Maximum complete transport output. Default 32 MiB.
-    pub max_output_bytes: usize,
-    /// Maximum monotonic backing-capacity charges. Default 128 MiB.
-    pub max_planning_bytes: usize,
-    /// Maximum retained ISO sample tables. Default 8 MiB.
-    pub max_table_bytes: u64,
-    /// Maximum retained ISO metadata. Default 1 MiB.
-    pub max_metadata_bytes: u64,
-    /// Maximum source or converted access unit. Default 1 MiB.
-    pub max_access_unit_bytes: usize,
-    /// Maximum copied samples. Default 65,536.
-    pub max_samples: usize,
-    /// Maximum framed NAL units visited in one sample. Default 64.
-    pub max_nals_per_sample: usize,
-    /// Maximum framed NAL units visited overall. Default 262,144.
-    pub max_nals: u64,
-    /// Combined bounded parsing, listing, conversion and transport work.
-    /// Default 1,000,000 visits, conservatively divided across phases.
-    pub max_work: u64,
+/// The first decode time of an output, in ticks of the 90 kHz clock.
+const START: i64 = 126_000;
+/// Most bytes of the frames in one audio PES packet, unless one frame alone
+/// has more.
+const AUDIO_BYTES: usize = 2_930;
+/// An audio frame this long after the first one of a PES packet starts
+/// another.
+const AUDIO_TICKS: u64 = 31_500;
+/// Audio is copied from the frame this long before the edit list's start.
+const PREROLL: i64 = 90_000;
+/// Bytes read at once.
+const READ: usize = 1 << 20;
+
+/// The streams to copy, by their index in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Streams {
+    /// The H.264 video.
+    pub video: usize,
+    /// The AAC-LC audio.
+    pub audio: Option<usize>,
 }
 
-impl Default for Limits {
-    fn default() -> Self {
-        Self {
-            max_input_bytes: 32 << 20,
-            max_output_bytes: 32 << 20,
-            max_planning_bytes: 128 << 20,
-            max_table_bytes: 8 << 20,
-            max_metadata_bytes: 1 << 20,
-            max_access_unit_bytes: 1 << 20,
-            max_samples: 65_536,
-            max_nals_per_sample: 64,
-            max_nals: 262_144,
-            max_work: 1_000_000,
+/// Copies `streams` of the ISO base media file `source` into an MPEG
+/// transport stream. The decoder buffer model of H.222.0 2.4.2 is not
+/// checked.
+///
+/// # Errors
+/// Fails if the source cannot be read or written as a transport stream, also
+/// after a part of the output has been written.
+pub fn copy<S: Source, W: Write>(
+    mut source: S,
+    streams: Streams,
+    limits: &Limits,
+    out: W,
+) -> Result<(), ExtractError> {
+    let movie = coreav_isobmff::probe(&mut source, limits, &Allowlist::default())?;
+    if movie.fragmented {
+        return Err(unsupported("a fragmented file into MPEG-TS"));
+    }
+    let shared = RefCell::new(source);
+    let video = track(&movie, streams.video, TrackKind::Video, Codec::H264)?;
+    let config = config(video, b"avcC")?;
+    let converter = avc::Converter::read(config)?;
+    let (mut video_budget, mut audio_budget) = (Budget::new(limits), Budget::new(limits));
+    starts_at_a_frame(&movie, video, &shared, limits)?;
+    let mut video = Listing::new(&movie, video, &shared, limits, &mut video_budget)?;
+    let audio = match streams.audio {
+        Some(index) => {
+            let track = track(&movie, index, TrackKind::Audio, Codec::Aac)?;
+            let info = coreav_isobmff::esds_decoder_specific_info(self::config(track, b"esds")?);
+            // MPEG-4 audio (ISO/IEC 14496-1, table 5).
+            let Some((0x40, Some(info))) = info else {
+                return Err(unsupported("AAC without a configuration into MPEG-TS"));
+            };
+            let header = adts(info)?;
+            let listing = Listing::new(&movie, track, &shared, limits, &mut audio_budget)?;
+            Some((listing, header, language(track)?))
+        }
+        None => None,
+    };
+    let earliest = [Some(&video), audio.as_ref().map(|(listing, ..)| listing)]
+        .into_iter()
+        .flatten()
+        .filter_map(|listing| listing.next.as_ref().map(|sample| sample.dts))
+        .min()
+        .ok_or_else(|| unsupported("an empty file into MPEG-TS"))?;
+    if earliest > 0 {
+        return Err(unsupported(
+            "a file whose streams all start late into MPEG-TS",
+        ));
+    }
+    let sound = audio.as_ref().map(|(_, _, language)| *language);
+    let mut writer = wire::Writer::new(out, sound);
+    let mut audio = audio.map(|(listing, header, _)| (listing, header));
+    let shift = START.checked_sub(earliest).ok_or_else(range)?;
+    let mut window = Window::new(READ);
+    let (mut sample, mut converted) = (Vec::new(), Vec::new());
+    let mut group = Group::default();
+    loop {
+        let audio_dts = audio
+            .as_ref()
+            .and_then(|(listing, _)| listing.next.as_ref().map(|next| next.dts));
+        let video_dts = video.next.as_ref().map(|next| next.dts);
+        let takes_video = match (video_dts, audio_dts) {
+            (Some(video), Some(audio)) => video <= audio,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        sample.clear();
+        if takes_video {
+            let next = video.take()?;
+            window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
+            converter.convert(&sample, &mut converted)?;
+            // The last frames wait for the end of the video, unless they would
+            // be late then.
+            let following = video.next.as_ref().map_or(next.dts, |after| after.dts);
+            if audio_dts.is_none()
+                && !group.data.is_empty()
+                && wire::clock(ticks(following, shift)?)? >= group.start
+            {
+                writer.audio(group.start, group.last, &group.data)?;
+                group.data.clear();
+            }
+            writer.video(
+                ticks(next.pts, shift)?,
+                ticks(next.dts, shift)?,
+                next.keyframe,
+                &converted,
+            )?;
+        } else if let Some((listing, header)) = audio.as_mut() {
+            let next = listing.take()?;
+            if next.pts != next.dts {
+                return Err(unsupported("reordered audio into MPEG-TS"));
+            }
+            window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
+            let time = ticks(next.dts, shift)?;
+            let header = header.of(sample.len())?;
+            if group.is_full(time, header.len().saturating_add(sample.len())) {
+                writer.audio(group.start, time, &group.data)?;
+                group.data.clear();
+            }
+            group.push(time, &header, &sample);
         }
     }
-}
-
-/// Complete validated output, independent of the source after preparation.
-pub struct Prepared {
-    bytes: Vec<u8>,
-}
-
-impl Prepared {
-    /// Writes already validated bytes without reading or admitting more media.
-    ///
-    /// # Errors
-    /// Returns an output I/O error, possibly after writing part of the sink.
-    pub fn write_to<W: Write>(&self, mut out: W) -> std::io::Result<()> {
-        out.write_all(&self.bytes)
+    if !group.data.is_empty() {
+        writer.audio(group.start, group.last, &group.data)?;
     }
+    writer.finish()
 }
 
-struct Au {
-    pts90: u64,
-    dts90: u64,
-    idr: bool,
+/// The frames of the audio PES packet not yet written.
+#[derive(Default)]
+struct Group {
+    start: u64,
+    last: u64,
     data: Vec<u8>,
 }
 
-struct Work {
-    used: u64,
-    max: u64,
+impl Group {
+    fn is_full(&self, time: u64, bytes: usize) -> bool {
+        !self.data.is_empty()
+            && (self.data.len().saturating_add(bytes) > AUDIO_BYTES
+                || time.saturating_sub(self.start) >= AUDIO_TICKS)
+    }
+
+    fn push(&mut self, time: u64, header: &[u8], frame: &[u8]) {
+        if self.data.is_empty() {
+            self.start = time;
+        }
+        self.last = time;
+        self.data.extend_from_slice(header);
+        self.data.extend_from_slice(frame);
+    }
 }
 
-impl Work {
-    fn charge(&mut self, units: u64) -> Result<(), ExtractError> {
-        self.used = self
-            .used
-            .checked_add(units)
-            .filter(|used| *used <= self.max)
-            .ok_or_else(|| limit(LimitKind::SampleWork))?;
-        Ok(())
+/// A sample, with its times on the 90 kHz clock.
+struct Sample {
+    offset: u64,
+    size: u32,
+    dts: i64,
+    pts: i64,
+    end: i64,
+    keyframe: bool,
+    presented: bool,
+}
+
+/// The samples of a track in decode order, one ahead.
+struct Listing<'a, S> {
+    packets: Packets<'a, Shared<'a, S>>,
+    timescale: u32,
+    /// When the presentation of the track starts.
+    start: i64,
+    next: Option<Sample>,
+}
+
+impl<'a, S: Source> Listing<'a, S> {
+    fn new(
+        movie: &'a Movie,
+        track: &'a Track,
+        shared: &'a RefCell<S>,
+        limits: &Limits,
+        budget: &'a mut Budget,
+    ) -> Result<Self, ExtractError> {
+        let mut packets = movie.packets(track.index, Shared(shared), limits, budget)?;
+        let timescale = track.timescale;
+        let start = start(movie, track)?;
+        let mut next = None;
+        for packet in packets.by_ref() {
+            let sample = clock(packet?, timescale)?;
+            if track.kind != TrackKind::Audio || sample.end > start.saturating_sub(PREROLL) {
+                next = Some(sample);
+                break;
+            }
+        }
+        Ok(Self {
+            packets,
+            timescale,
+            start,
+            next,
+        })
+    }
+
+    fn take(&mut self) -> Result<Sample, ExtractError> {
+        let next = self.packets.next().transpose()?;
+        let next = next.map(|next| clock(next, self.timescale)).transpose()?;
+        let taken = core::mem::replace(&mut self.next, next);
+        let taken = taken.ok_or(ExtractError::SourceChanged)?;
+        if !taken.presented && taken.pts >= self.start {
+            return Err(unsupported("an edit list that cuts the end into MPEG-TS"));
+        }
+        if self.next.as_ref().is_some_and(|next| next.dts <= taken.dts) {
+            return Err(unsupported(
+                "decode times that do not increase into MPEG-TS",
+            ));
+        }
+        Ok(taken)
     }
 }
 
-/// Captures, admits, converts and verifies one ISO H.264 stream before output.
-/// No output sink is used until this function returns successfully.
-///
-/// # Errors
-/// Returns source, resource or unsupported-profile errors without output.
-pub fn prepare<S: Source>(
-    mut source: S,
-    stream_index: usize,
-    limits: &Limits,
-) -> Result<Prepared, ExtractError> {
-    let planning = PlanningBudget::new(limits.max_planning_bytes);
-    let len = usize::try_from(source.len()?).map_err(|_| limit(LimitKind::ReadBytes))?;
-    if len > limits.max_input_bytes {
-        return Err(limit(LimitKind::ReadBytes));
-    }
-    let mut snapshot = Vec::new();
-    reserve(&planning, &mut snapshot, len)?;
-    snapshot.resize(len, 0);
-    for (index, chunk) in snapshot.chunks_mut(coreav_isobmff::MAX_READ).enumerate() {
-        let offset = index
-            .checked_mul(coreav_isobmff::MAX_READ)
-            .and_then(|offset| u64::try_from(offset).ok())
-            .ok_or_else(|| limit(LimitKind::ReadBytes))?;
-        source.read_exact_at(offset, chunk)?;
-    }
-    if source.len()? != len as u64 {
-        return Err(ExtractError::SourceChanged);
-    }
-    let quarter = limits.max_work / 4;
-    let iso_limits = coreav_isobmff::Limits {
-        max_tracks: 1,
-        max_fragments: 0,
-        max_movie_bytes: 0,
-        max_retained_bytes: limits.max_metadata_bytes,
-        max_table_bytes: limits.max_table_bytes,
-        max_packet_bytes: limits.max_access_unit_bytes as u64,
-        max_sample_work: quarter,
-        max_total_boxes: u32::try_from(quarter).unwrap_or(u32::MAX),
-        max_top_level_boxes: u32::try_from(quarter).unwrap_or(u32::MAX),
-        ..coreav_isobmff::Limits::default()
+fn clock(packet: Packet, timescale: u32) -> Result<Sample, ExtractError> {
+    let (Some(dts), Some(pts)) = (packet.presentation_dts, packet.pts) else {
+        return Err(unsupported("an edit list into MPEG-TS"));
     };
-    let movie = coreav_isobmff::probe_with_planning(
-        SliceSource::new(&snapshot),
-        &iso_limits,
-        &Allowlist::default(),
-        planning.clone(),
-    )?;
-    if movie.compressed
-        || movie.fragmented
-        || movie.tracks.len() != 1
-        || !movie.dropped.is_empty()
-        || !movie.chapter_references.is_empty()
-        || movie.matrix != IDENTITY_MATRIX
-    {
+    let end = Rational::from_int(packet.duration.into());
+    let end = pts.checked_add(end).ok_or_else(range)?;
+    let (dts, pts) = (rounded(dts, timescale)?, rounded(pts, timescale)?);
+    if pts < dts {
         return Err(unsupported(
-            "MPEG-TS copy requires one unfragmented ISO video",
+            "a frame shown before its decode time into MPEG-TS",
         ));
     }
+    Ok(Sample {
+        offset: packet.offset,
+        size: packet.size,
+        dts,
+        pts,
+        end: rounded(end, timescale)?,
+        keyframe: packet.keyframe,
+        presented: packet.presented,
+    })
+}
+
+fn start(movie: &Movie, track: &Track) -> Result<i64, ExtractError> {
+    match track.edit_list {
+        EditList::Simple { empty, .. } => {
+            rounded(Rational::from_int(empty.into()), movie.timescale)
+        }
+        _ => Ok(0),
+    }
+}
+
+/// Checks that an edit list of the video starts at a frame, and that no
+/// keyframe after the first comes before it. FFmpeg moves other video, or
+/// starts it later.
+fn starts_at_a_frame<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    shared: &RefCell<S>,
+    limits: &Limits,
+) -> Result<(), ExtractError> {
+    if track.edit_list == EditList::None {
+        return Ok(());
+    }
+    let start = start(movie, track)?;
+    let mut budget = Budget::new(limits);
+    let mut first = None;
+    for (index, packet) in movie
+        .packets(track.index, Shared(shared), limits, &mut budget)?
+        .enumerate()
+    {
+        let sample = clock(packet?, track.timescale)?;
+        if sample.keyframe && index > 0 && sample.pts <= start {
+            return Err(unsupported("an edit list past a keyframe into MPEG-TS"));
+        }
+        if sample.pts >= start {
+            first = Some(first.map_or(sample.pts, |first: i64| first.min(sample.pts)));
+        }
+        if sample.dts >= start {
+            break;
+        }
+    }
+    if first != Some(start) {
+        return Err(unsupported(
+            "an edit list that starts between frames into MPEG-TS",
+        ));
+    }
+    Ok(())
+}
+
+/// `time`, in ticks of `timescale`, as ticks of the 90 kHz clock, halves away
+/// from zero.
+fn rounded(time: Rational, timescale: u32) -> Result<i64, ExtractError> {
+    let den = i128::from(time.den).checked_mul(i128::from(timescale));
+    let den = den.filter(|den| *den > 0).ok_or_else(range)?;
+    let twice = time.num.checked_mul(180_000).ok_or_else(range)?;
+    let half = if twice < 0 { -den } else { den };
+    let ticks = twice.checked_add(half).ok_or_else(range)? / (2 * den);
+    i64::try_from(ticks).map_err(|_| range())
+}
+
+fn ticks(time: i64, shift: i64) -> Result<u64, ExtractError> {
+    time.checked_add(shift)
+        .and_then(|time| u64::try_from(time).ok())
+        .filter(|time| *time < 1 << 33)
+        .ok_or_else(range)
+}
+
+fn track(
+    movie: &Movie,
+    stream: usize,
+    kind: TrackKind,
+    codec: Codec,
+) -> Result<&Track, ExtractError> {
     let track = movie
         .tracks
-        .first()
-        .ok_or_else(|| unsupported("missing video"))?;
-    let description = &track.description;
-    if stream_index != track.stream_index
-        || track.kind != TrackKind::Video
-        || !track.tables_valid
+        .iter()
+        .find(|track| track.stream_index == stream)
+        .ok_or(coreav_isobmff::Error::NoSuchTrack)?;
+    let entry = match kind {
+        TrackKind::Video => FourCc(*b"avc1"),
+        _ => FourCc(*b"mp4a"),
+    };
+    if track.kind != kind || track.description.codec != codec || track.description.fourcc != entry {
+        return Err(unsupported("a codec other than H.264 and AAC into MPEG-TS"));
+    }
+    if !track.tables_valid
         || track.external_data
         || track.descriptions != 1
-        || track.edit_list != EditList::None
-        || !track.edits.is_empty()
-        || track.matrix != IDENTITY_MATRIX
-        || track.sample_count < 3
-        || track.sample_count as usize > limits.max_samples
-        || track
-            .sample_bytes
-            .is_none_or(|bytes| bytes > limits.max_output_bytes as u64)
-        || description.fourcc != FourCc(*b"avc1")
-        || description.codec != Codec::H264
-        || !description.visual_children_complete
-        || !description.other_boxes.is_empty()
-        || description.dolby_vision.is_some()
-        || description.ambient.is_some()
-        || description
-            .entry_boxes
-            .iter()
-            .any(|entry| !matches!(&entry.kind.0, b"pasp" | b"btrt"))
-        || track.language.is_some_and(|language| language != *b"und")
-        || track
-            .handler_name
-            .as_deref()
-            .is_some_and(|name| name != "VideoHandler")
-        || !track.tag_boxes().is_empty()
-        || track.creation_time != 0
-        || track.modification_time != 0
-        || track.media_creation_time != 0
-        || track.media_modification_time != 0
+        || !matches!(track.edit_list, EditList::None | EditList::Simple { .. })
     {
-        return Err(unsupported(
-            "unqualified ISO video properties for MPEG-TS copy",
-        ));
+        return Err(unsupported("these sample tables into MPEG-TS"));
     }
-    let mut work = Work {
-        used: 0,
-        max: quarter,
-    };
-    for header in movie.tag_boxes() {
-        work.charge(1)?;
-        let payload = span(&snapshot, header.payload_offset(), header.payload_len())?;
-        match &header.kind.0 {
-            b"udta" => children(payload, &mut work, |kind, data, work| {
-                if kind != FourCc(*b"meta") {
-                    return Err(unsupported("unqualified movie user data"));
-                }
-                encoder_metadata(data, work)
-            })?,
-            b"meta" => encoder_metadata(payload, &mut work)?,
-            _ => return Err(unsupported("unqualified movie metadata")),
-        }
-    }
-    let config = description
+    Ok(track)
+}
+
+fn config<'a>(track: &'a Track, kind: &[u8; 4]) -> Result<&'a [u8], ExtractError> {
+    track
+        .description
         .codec_config
         .as_ref()
-        .filter(|config| config.kind == FourCc(*b"avcC"))
-        .ok_or_else(|| unsupported("missing AVC configuration"))?;
-    let config = avc::Configuration::read(&config.data, &planning)?;
-    let bounds = tstd::Bounds::from_sps(config.facts)?;
-    let mut budget = Budget::new(&iso_limits);
-    let mut packets = movie.packets(
-        track.index,
-        SliceSource::new(&snapshot),
-        &iso_limits,
-        &mut budget,
-    )?;
-    let mut units = Vec::new();
-    let mut conversion = avc::Conversion {
-        limits,
-        planning: &planning,
-        work: &mut work,
-        nals: 0,
-    };
-    let mut duration = None;
-    let mut decode_end = 0;
-    for packet in &mut packets {
-        let packet = packet?;
-        if units.len() >= limits.max_samples || packet.dts != decode_end {
-            return Err(unsupported("noncontiguous MPEG-TS copy timeline"));
-        }
-        let ticks = exact90(i64::from(packet.duration), track.timescale)?;
-        if ticks == 0
-            || duration.is_some_and(|previous| previous != ticks)
-            || u128::from(ticks) * u128::from(config.facts.time_scale)
-                != 180_000u128 * u128::from(config.facts.num_units_in_tick)
-        {
-            return Err(unsupported(
-                "MPEG-TS copy requires qualified constant cadence",
-            ));
-        }
-        duration = Some(ticks);
-        decode_end = decode_end
-            .checked_add(i64::from(packet.duration))
-            .ok_or_else(|| unsupported("MPEG-TS copy timeline overflow"))?;
-        let pts90 = exact90(packet.cts, track.timescale)?
-            .checked_add(126_000)
-            .filter(|time| *time < 1 << 33)
-            .ok_or_else(|| unsupported("MPEG-TS copy timestamp range"))?;
-        let dts90 = exact90(packet.dts, track.timescale)?
-            .checked_add(126_000)
-            .filter(|time| *time < 1 << 33)
-            .ok_or_else(|| unsupported("MPEG-TS copy timestamp range"))?;
-        let data = span(&snapshot, packet.offset, u64::from(packet.size))?;
-        let data = config.convert(data, packet.keyframe, units.is_empty(), &mut conversion)?;
-        planning
-            .reserve(&mut units, 1)
-            .map_err(|_| limit(LimitKind::PlanningBytes))?;
-        units.push(Au {
-            pts90,
-            dts90,
-            idr: packet.keyframe,
-            data,
-        });
-    }
-    if units.len() != track.sample_count as usize || units.len() < 3 {
-        return Err(unsupported("incomplete MPEG-TS copy sample listing"));
-    }
-    presentation(
-        &units,
-        duration.unwrap_or(0),
-        config.facts,
-        &planning,
-        &mut work,
-    )?;
-    let bytes = wire::serialize(&units, bounds, limits, &planning, &mut work)?;
-    tstd::verify(&bytes, &units, bounds, &planning, &mut work)?;
-    Ok(Prepared { bytes })
+        .filter(|config| config.kind == FourCc(*kind))
+        .map(|config| config.data.as_slice())
+        .ok_or_else(|| unsupported("a stream without its configuration into MPEG-TS"))
 }
 
-fn presentation(
-    units: &[Au],
-    duration: u64,
-    facts: AvcCopyFacts,
-    planning: &PlanningBudget,
-    work: &mut Work,
-) -> Result<(), ExtractError> {
-    let first = units
-        .first()
-        .ok_or_else(|| unsupported("empty MPEG-TS copy"))?
-        .pts90;
-    let reorder = facts
-        .max_num_reorder_frames
-        .ok_or_else(|| unsupported("missing AVC reordering bound"))? as usize;
-    let dpb = facts
-        .max_dec_frame_buffering
-        .ok_or_else(|| unsupported("missing AVC picture-buffer bound"))? as usize;
-    let mut seen = Vec::new();
-    reserve(planning, &mut seen, units.len())?;
-    seen.resize(units.len(), false);
-    let mut retired = 0;
-    for (index, unit) in units.iter().enumerate() {
-        work.charge(1)?;
-        if unit.pts90 < unit.dts90 {
-            return Err(unsupported("AVC presentation precedes decode time"));
-        }
-        let relative = unit
-            .pts90
-            .checked_sub(first)
-            .filter(|time| duration > 0 && time % duration == 0)
-            .ok_or_else(|| unsupported("unqualified AVC presentation slots"))?;
-        let slot = usize::try_from(relative / duration)
+/// The language of a track, `None` where a QuickTime file leaves it open.
+fn language(track: &Track) -> Result<Option<[u8; 3]>, ExtractError> {
+    match track.language {
+        Some([0x7f, 0x7f, 0x7f]) => Ok(None),
+        Some(code) if code.iter().all(u8::is_ascii_lowercase) => Ok(Some(code)),
+        _ => Err(unsupported("a Macintosh language code into MPEG-TS")),
+    }
+}
+
+/// The ADTS header of a stream's frames (ISO/IEC 14496-3 1.A.3.2) but for the
+/// frame's length.
+#[derive(Clone, Copy)]
+struct Adts {
+    rate: u8,
+    channels: u8,
+}
+
+impl Adts {
+    fn of(self, frame: usize) -> Result<[u8; 7], ExtractError> {
+        let len = u16::try_from(frame)
             .ok()
-            .filter(|slot| *slot < units.len())
-            .ok_or_else(|| unsupported("AVC presentation outside complete copy window"))?;
-        if slot.saturating_sub(index) > reorder {
-            return Err(unsupported("AVC presentation exceeds its reordering bound"));
-        }
-        let present = seen
-            .get_mut(slot)
-            .ok_or_else(|| unsupported("AVC presentation slot"))?;
-        if *present {
-            return Err(unsupported("duplicate AVC presentation slot"));
-        }
-        *present = true;
-        if index + 1 - retired > dpb {
-            return Err(unsupported(
-                "AVC presentation exceeds its picture-buffer bound",
-            ));
-        }
-        while seen.get(retired) == Some(&true)
-            && first
-                .checked_add(
-                    (retired as u64)
-                        .checked_mul(duration)
-                        .ok_or_else(|| unsupported("AVC presentation overflow"))?,
-                )
-                .is_some_and(|pts| pts <= unit.dts90)
-        {
-            retired += 1;
-        }
+            .and_then(|len| len.checked_add(7))
+            .filter(|len| *len < 1 << 13)
+            .ok_or_else(|| unsupported("an AAC frame too long for ADTS"))?;
+        let [high, low] = len.to_be_bytes();
+        Ok([
+            0xff,
+            0xf1,
+            0x40 | self.rate << 2,
+            self.channels << 6 | high >> 3,
+            high << 5 | low >> 3,
+            low << 5 | 0x1f,
+            0xfc,
+        ])
     }
-    Ok(())
 }
 
-fn encoder_metadata(data: &[u8], work: &mut Work) -> Result<(), ExtractError> {
-    if data.get(..4) != Some(&[0, 0, 0, 0]) {
-        return Err(unsupported("unqualified ISO metadata layout"));
+/// The ADTS header for an `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1) of
+/// AAC-LC with frames of 1,024 samples and one or two channels, and no SBR.
+fn adts(config: &[u8]) -> Result<Adts, ExtractError> {
+    let (head, rest) = match config {
+        [a, b, rest @ ..] => (u16::from_be_bytes([*a, *b]), rest),
+        _ => return Err(unsupported("AAC without a configuration into MPEG-TS")),
+    };
+    let rate = u8::try_from(head >> 7 & 15).unwrap_or(15);
+    let channels = u8::try_from(head >> 3 & 15).unwrap_or(15);
+    let no_sbr = matches!(rest, [] | [0x56, 0xe5, 0x00]);
+    if head >> 11 != 2 || rate > 12 || !matches!(channels, 1 | 2) || head & 7 != 0 || !no_sbr {
+        return Err(unsupported(
+            "AAC other than AAC-LC with one or two channels into MPEG-TS",
+        ));
     }
-    let mut handler = false;
-    let mut list = false;
-    children(
-        data.get(4..).unwrap_or_default(),
-        work,
-        |kind, data, work| {
-            match &kind.0 {
-                b"hdlr" if !handler && data.get(8..12) == Some(b"mdir") => handler = true,
-                b"ilst" if !list => {
-                    list = true;
-                    children(data, work, |kind, data, work| {
-                        if kind != FourCc([0xa9, b't', b'o', b'o']) {
-                            return Err(unsupported("unqualified ISO metadata item"));
-                        }
-                        children(data, work, |kind, data, _| {
-                            if kind != FourCc(*b"data")
-                                || data.get(..8) != Some(&[0, 0, 0, 1, 0, 0, 0, 0])
-                                || std::str::from_utf8(data.get(8..).unwrap_or_default()).is_err()
-                            {
-                                return Err(unsupported("unqualified ISO encoder metadata"));
-                            }
-                            Ok(())
-                        })?;
-                        Ok(())
-                    })?;
-                }
-                _ => return Err(unsupported("unqualified ISO metadata child")),
-            }
-            Ok(())
-        },
-    )?;
-    if !handler || !list {
-        return Err(unsupported("incomplete ISO metadata layout"));
-    }
-    Ok(())
+    Ok(Adts { rate, channels })
 }
 
-fn children(
-    mut bytes: &[u8],
-    work: &mut Work,
-    mut visit: impl FnMut(FourCc, &[u8], &mut Work) -> Result<(), ExtractError>,
-) -> Result<(), ExtractError> {
-    while !bytes.is_empty() {
-        work.charge(1)?;
-        let header = match coreav_isobmff::parse_box_header(bytes, 0, bytes.len() as u64)? {
-            coreav_isobmff::Parsed::Done(header) => header,
-            coreav_isobmff::Parsed::NeedMore(_) => {
-                return Err(unsupported("short ISO metadata box"));
-            }
-        };
-        let size = usize::try_from(header.size).map_err(|_| limit(LimitKind::BoxBytes))?;
-        let payload = bytes
-            .get(usize::from(header.header_len)..size)
-            .ok_or_else(|| unsupported("invalid ISO metadata span"))?;
-        visit(header.kind, payload, work)?;
-        bytes = bytes
-            .get(size..)
-            .ok_or_else(|| unsupported("invalid ISO metadata end"))?;
-    }
-    Ok(())
-}
-
-fn exact90(value: i64, timescale: u32) -> Result<u64, ExtractError> {
-    let value = u64::try_from(value)
-        .ok()
-        .and_then(|value| value.checked_mul(90_000))
-        .filter(|value| timescale > 0 && value % u64::from(timescale) == 0)
-        .ok_or_else(|| unsupported("MPEG-TS copy requires exact nonnegative clocks"))?;
-    Ok(value / u64::from(timescale))
-}
-
-fn span(bytes: &[u8], offset: u64, len: u64) -> Result<&[u8], ExtractError> {
-    let start = usize::try_from(offset).map_err(|_| unsupported("ISO byte offset overflow"))?;
-    let end = offset
-        .checked_add(len)
-        .and_then(|end| usize::try_from(end).ok())
-        .ok_or_else(|| unsupported("ISO byte extent overflow"))?;
-    bytes
-        .get(start..end)
-        .ok_or_else(|| unsupported("ISO byte extent outside snapshot"))
-}
-
-fn reserve<T>(
-    planning: &PlanningBudget,
-    bytes: &mut Vec<T>,
-    count: usize,
-) -> Result<(), ExtractError> {
-    planning
-        .reserve_exact(bytes, count)
-        .map_err(|_| limit(LimitKind::PlanningBytes))
+fn range() -> ExtractError {
+    unsupported("times outside the MPEG-TS clock")
 }
 
 fn unsupported(reason: &'static str) -> ExtractError {
     coreav_isobmff::Error::Unsupported { reason }.into()
-}
-
-fn limit(kind: LimitKind) -> ExtractError {
-    coreav_isobmff::Error::LimitExceeded {
-        limit: kind,
-        offset: 0,
-    }
-    .into()
 }

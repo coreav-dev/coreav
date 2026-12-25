@@ -175,8 +175,9 @@
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
+    "audio_beside_video_keeps_every_packet_and_the_transport_rules",
     "automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame",
-    "short_transport_outputs_keep_the_qualified_three_sample_boundary",
+    "short_transport_outputs_match_the_pinned_ffmpeg",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_copied_video.rs": [
@@ -385,15 +386,6 @@
   "crates/coreav-frame/tests/ffmpeg_scale.rs": [
     "resolution_change_fixture_matches_ffmpeg_scale",
     "test_pictures_match_ffmpeg_scale"
-  ],
-  "crates/coreav-isobmff-write/src/ts_output/tests.rs": [
-    "ts_output::tests::preparation_limits_refuse_instead_of_returning_partial_output",
-    "ts_output::tests::preparation_nal_and_converted_access_unit_limits_include_the_boundary",
-    "ts_output::tests::preparation_planning_table_metadata_and_work_ceiling_edges_preserve_output",
-    "ts_output::tests::preparation_refuses_noncanonical_avc_configuration_and_parameter_set_headers",
-    "ts_output::tests::preparation_refuses_parser_readable_cadence_and_composition_mutations",
-    "ts_output::tests::preparation_rejects_first_and_late_malformed_samples_before_sealing",
-    "ts_output::tests::sealed_preparation_owns_bytes_and_propagates_capture_and_sink_failures"
   ],
   "crates/coreav-isobmff-write/tests/replace.rs": [
     "fixtures_present_as_the_plain_remux"

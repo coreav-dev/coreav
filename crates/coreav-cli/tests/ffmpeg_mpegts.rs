@@ -244,29 +244,42 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
     let dir = &owner.0;
     let input = dir.join("input with spaces.mp4");
     fixture(&ffmpeg, &input, "30", "2", false, 60);
+    let derived = |name: &str, seek: &[&str], options: &[&str]| {
+        let path = dir.join(name);
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error"])
+            .args(seek)
+            .arg("-i")
+            .arg(&input)
+            .args(["-c", "copy"])
+            .args(options)
+            .arg(&path));
+        path
+    };
+    let between = derived("between.mp4", &["-ss", "0.71"], &[]);
+    let titled = derived("titled.mp4", &[], &["-metadata", "title=Title"]);
+    let late = derived("late.mp4", &["-itsoffset", "0.7"], &[]);
+    // An edit list that ends early, and one that starts after a keyframe.
     let edited = dir.join("edited.mp4");
     fixture(&ffmpeg, &edited, "30", "2", true, 60);
-    let audiovisual = dir.join("audiovisual.mp4");
-    run(Command::new(&ffmpeg)
-        .args(["-v", "error", "-i"])
-        .arg(&input)
-        .args([
-            "-f",
-            "lavfi",
-            "-i",
-            "sine=sample_rate=48000:duration=2",
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-use_editlist",
-            "0",
-        ])
-        .arg(&audiovisual));
+    let changed = |name: &str, change: &dyn Fn(u32, u32) -> (u32, u32)| {
+        let mut bytes = std::fs::read(&edited).unwrap();
+        let list = bytes.windows(4).position(|kind| kind == b"elst").unwrap();
+        let entry = &mut bytes[list + 12..list + 20];
+        let field = |at: usize| u32::from_be_bytes(entry[at..at + 4].try_into().unwrap());
+        let (duration, start) = change(field(0), field(4));
+        entry[..4].copy_from_slice(&duration.to_be_bytes());
+        entry[4..].copy_from_slice(&start.to_be_bytes());
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let ends = changed("ends.mp4", &|duration, start| (duration / 2, start));
+    // 20 frames of 512 ticks later, where every 15th is a keyframe.
+    let skips = changed("skips.mp4", &|duration, start| {
+        (duration * 2 / 3, start + 20 * 512)
+    });
+    let fragmented = derived("fragmented.mp4", &[], &["-movflags", "frag_keyframe"]);
     let output = dir.join("out.ts");
     let sentinel = dir.join(".out.ts.coreav-sentinel.part");
     std::fs::write(&sentinel, b"preserve neighboring staging").unwrap();
@@ -280,8 +293,12 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         ),
         (&input, vec!["-fflags", "+genpts"], vec![], "out.ts"),
         (&input, vec![], vec!["-bsf:v", "null"], "out.ts"),
-        (&edited, vec![], vec![], "out.ts"),
-        (&audiovisual, vec![], vec![], "out.ts"),
+        (&between, vec![], vec![], "out.ts"),
+        (&titled, vec![], vec![], "out.ts"),
+        (&late, vec![], vec![], "out.ts"),
+        (&ends, vec![], vec![], "out.ts"),
+        (&skips, vec![], vec![], "out.ts"),
+        (&fragmented, vec![], vec![], "out.ts"),
         (&input, vec![], vec!["-f", "mpegts"], "out.m2ts"),
     ] {
         let output = dir.join(name);
@@ -393,7 +410,7 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
 }
 
 #[test]
-fn short_transport_outputs_keep_the_qualified_three_sample_boundary() {
+fn short_transport_outputs_match_the_pinned_ffmpeg() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         return;
     };
@@ -415,28 +432,157 @@ fn short_transport_outputs_keep_the_qualified_three_sample_boundary() {
                     "copy",
                     output.to_str().unwrap(),
                 ];
-                let before = snapshot(dir);
-                let result = core(&args, None);
-                if count < 3 {
-                    assert_eq!(
-                        result.status.code(),
-                        Some(4),
-                        "{}",
-                        String::from_utf8_lossy(&result.stderr)
-                    );
-                    assert!(result.stdout.is_empty());
-                    assert!(snapshot(dir) == before);
-                } else {
-                    success(result);
-                    run(Command::new(&ffmpeg)
-                        .args(["-nostdin", "-v", "error"])
-                        .args(&args[..args.len() - 1])
-                        .arg(&reference));
-                    assert_eq!(fields(&ffprobe, &output), fields(&ffprobe, &reference));
-                    assert_eq!(decoded(&ffmpeg, &output), decoded(&ffmpeg, &reference));
-                }
+                success(core(&args, None));
+                run(Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error"])
+                    .args(&args[..args.len() - 1])
+                    .arg(&reference));
+                assert_eq!(fields(&ffprobe, &output), fields(&ffprobe, &reference));
+                assert_eq!(decoded(&ffmpeg, &output), decoded(&ffmpeg, &reference));
                 std::fs::remove_file(&input).unwrap();
             }
+        }
+    }
+}
+
+/// Checks the transport rules of H.222.0 that every output keeps: continuity
+/// (2.4.3.3), a clock at least every 100 ms (2.7.2), tables at least every
+/// 0.5 s, and each PES packet complete before its first frame is decoded.
+fn check_transport(path: &Path) {
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len() % 188, 0);
+    let mut counters = std::collections::HashMap::new();
+    let mut decodes = std::collections::HashMap::new();
+    let (mut clock, mut tables, mut sent) = (None, None, Vec::new());
+    for packet in bytes.chunks_exact(188) {
+        assert_eq!(packet[0], 0x47);
+        let pid = u16::from(packet[1] & 31) << 8 | u16::from(packet[2]);
+        let (adapted, filled) = (packet[3] & 0x20 != 0, packet[3] & 0x10 != 0);
+        let last = counters.insert(pid, packet[3] & 15);
+        if let Some(last) = last {
+            assert_eq!(packet[3] & 15, (last + u8::from(filled)) & 15, "{pid}");
+        }
+        if adapted && packet[4] > 0 && packet[5] & 0x10 != 0 {
+            let base = packet[6..10].iter().fold(0, |v, b| v << 8 | u64::from(*b));
+            let now = base << 1 | u64::from(packet[10] >> 7);
+            if let Some(last) = clock {
+                assert!(now > last && now - last <= 9_000, "{last} to {now}");
+            }
+            assert!(sent.drain(..).all(|decode| now <= decode), "late at {now}");
+            clock = Some(now);
+        }
+        if pid == 0 {
+            let now = clock.unwrap_or(0);
+            assert!(tables.is_none_or(|last| last == 0 || now - last <= 45_000));
+            tables = Some(now);
+        }
+        if !filled || !matches!(pid, 0x100 | 0x101) {
+            continue;
+        }
+        if packet[1] & 0x40 != 0 {
+            let at = if adapted {
+                5 + usize::from(packet[4])
+            } else {
+                4
+            };
+            let field = if packet[at + 7] & 0x40 == 0 { 9 } else { 14 };
+            let time = &packet[at + field..at + field + 5];
+            let decode = u64::from(time[0] >> 1 & 7) << 30
+                | u64::from(time[1]) << 22
+                | u64::from(time[2] >> 1) << 15
+                | u64::from(time[3]) << 7
+                | u64::from(time[4] >> 1);
+            decodes.insert(pid, decode);
+        }
+        sent.push(decodes[&pid]);
+    }
+    assert!(clock.is_some());
+}
+
+/// The packets of each stream by themselves.
+fn by_stream(mut fields: Value) -> Value {
+    let packets = fields["packets"].as_array_mut().unwrap();
+    packets.sort_by_key(|packet| packet["stream_index"].as_u64());
+    fields
+}
+
+/// Audio beside the video: rates and channels, streams that start or end at
+/// different times, few frames a second, and an edit list that hides a second of
+/// audio before the first frame.
+#[test]
+fn audio_beside_video_keeps_every_packet_and_the_transport_rules() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("audio");
+    let dir = &owner.0;
+    let video = |rate: &str| format!("testsrc2=size=96x64:rate={rate}:duration=3");
+    let sound = |rate: u32, duration: u32| format!("sine=sample_rate={rate}:duration={duration}");
+    type Case<'a> = (&'a str, &'a str, u32, u32, &'a [&'a str], &'a [&'a str]);
+    let cases: [Case<'_>; 11] = [
+        (
+            "stereo",
+            "30",
+            44_100,
+            3,
+            &[],
+            &["-ac", "2", "-b:a", "192k"],
+        ),
+        ("ntsc", "30000/1001", 48_000, 3, &[], &["-bf", "0"]),
+        ("low", "10", 8_000, 3, &[], &["-b:a", "16k"]),
+        // Every audio frame is decoded together with a video frame.
+        ("ties", "125/4", 8_000, 3, &[], &["-bf", "0"]),
+        ("quiet", "30", 48_000, 3, &[], &["-b:a", "24k"]),
+        ("slow", "2", 48_000, 3, &[], &[]),
+        ("late-audio", "25", 48_000, 2, &["-itsoffset", "0.7"], &[]),
+        ("long-audio", "25", 48_000, 5, &[], &[]),
+        ("short-audio", "25", 48_000, 1, &[], &[]),
+        (
+            "language",
+            "30",
+            32_000,
+            3,
+            &[],
+            &["-metadata:s:a:0", "language=kor"],
+        ),
+        ("brand", "30", 48_000, 3, &[], &["-brand", "qt  "]),
+    ];
+    for (name, rate, hertz, duration, offset, options) in cases {
+        let input = dir.join(format!("{name}.mp4"));
+        run(Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &video(rate)])
+            .args(offset)
+            .args(["-f", "lavfi", "-i", &sound(hertz, duration)])
+            .args(["-c:v", "libx264", "-threads:v", "1", "-g", "15"])
+            .args(["-c:a", "aac", "-aac_pns", "0"])
+            .args(options)
+            .arg(&input));
+        let copied = dir.join("copied.mp4");
+        run(Command::new(&ffmpeg)
+            .args(["-nostdin", "-v", "error", "-y", "-ss", "1.3", "-i"])
+            .arg(&input)
+            .args(["-c:v", "libx264", "-threads:v", "1", "-c:a", "copy"])
+            .arg(&copied));
+        for source in [&input, &copied] {
+            let (output, reference) = (dir.join("out.ts"), dir.join("reference.ts"));
+            let args = ["-y", "-i", source.to_str().unwrap(), "-c", "copy"];
+            success(core(
+                &[&args[..], &[output.to_str().unwrap()]].concat(),
+                None,
+            ));
+            run(Command::new(&ffmpeg)
+                .args(["-nostdin", "-v", "error"])
+                .args(args)
+                .arg(&reference));
+            let (ours, theirs) = (fields(&ffprobe, &output), fields(&ffprobe, &reference));
+            // FFmpeg writes the last audio after the video, too late here.
+            if name == "short-audio" {
+                assert_ne!(ours["packets"], theirs["packets"]);
+                assert_eq!(by_stream(ours), by_stream(theirs), "{name}");
+            } else {
+                assert_eq!(ours, theirs, "{name}");
+            }
+            check_transport(&output);
         }
     }
 }
