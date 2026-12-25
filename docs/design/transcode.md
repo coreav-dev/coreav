@@ -857,10 +857,17 @@ terminal errors. The real encode retains its complete Matroska readback.
    program's limits ("Sandbox": no file writes, no core files, an address
    space of 2 GiB, the CPU time to the deadline, its own process group,
    killed at the deadline or on an error). It gets the samples on its
-   standard input, never the file. Of the containers FFmpeg writes to a
-   pipe, Matroska is the one that keeps the encoder's delay
-   (`CodecDelay`): ADTS has no field for it, and FFmpeg's fragmented MP4
-   leaves the edit list out.
+   standard input, never the file. A sample more than 72 dB above full scale
+   (4096) is sent at that limit: FFmpeg 9.0.2's encoder can loop without end
+   from about 30,000. Valid AAC can state such samples, and damaged files do.
+   Audio that holds 16-bit integers as floats can exceed the limit too, and
+   is then clipped there. The encoder of FFmpeg 9.1 also loops on some
+   ordinary audio, for example 0.6 s of silence and then noise at 16 kHz,
+   with `ffmpeg` alone too; there the deadline ends the encode. `libmp3lame`
+   gets every sample as decoded: it can abort on loud ones, at once and with
+   `ffmpeg` alone too. Of the containers FFmpeg writes to a pipe, Matroska is
+   the one that keeps the encoder's delay (`CodecDelay`): ADTS has no field
+   for it, and FFmpeg's fragmented MP4 leaves the edit list out.
 3. Its standard output is untrusted (policy record 0042, point 3). As it
    comes, it goes to a spool file next to the output, within
    `max_spool_bytes` and within what the samples sent so far make (the
