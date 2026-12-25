@@ -29,33 +29,35 @@ impl Initialization {
     }
 }
 
+/// pStateIdx in bits 1 to 6 and valMps in bit 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Context {
-    state: u8,
-    mps: bool,
-}
+pub(crate) struct Context(u8);
 
 impl Context {
-    /// The width of the less probable part of `range`, and the state index for [`Self::advance`].
-    #[inline(always)]
-    fn interval(self, range: u32) -> (u32, u8) {
-        let state = (self.state & 63) << 2;
-        let column = (range >> 6) as u8 & 3;
-        let lps_range = LPS_RANGES
-            .get(usize::from(state | column))
-            .map_or(0, |&range| u32::from(range));
-        (lps_range, state)
+    const fn at(state: u8, mps: bool) -> Self {
+        Self(state << 1 | mps as u8)
     }
 
-    /// Applies the transition after a bin and returns the bin.
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     #[inline(always)]
-    fn advance(&mut self, state: u8, lps: bool) -> bool {
-        let bin = self.mps ^ lps;
-        let index = state | u8::from(self.mps) << 1 | u8::from(lps);
-        if let Some(next) = TRANSITIONS.get(usize::from(index)) {
-            *self = *next;
-        }
-        bin
+    pub(crate) fn from_byte(byte: u8) -> Self {
+        Self(byte)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    #[inline(always)]
+    pub(crate) fn byte(self) -> u8 {
+        self.0
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn state(self) -> u8 {
+        self.0 >> 1
+    }
+
+    #[inline(always)]
+    fn mps(self) -> bool {
+        self.0 & 1 != 0
     }
 
     pub(crate) fn new(init_value: u8, slice_qp_y: i32) -> Self {
@@ -63,9 +65,55 @@ impl Context {
         let offset = i32::from(init_value & 15) * 8 - 16;
         let pre = (((slope * slice_qp_y.clamp(0, 51)) >> 4) + offset).clamp(1, 126);
         let mps = pre >= 64;
-        Self {
-            state: if mps { pre - 64 } else { 63 - pre } as u8,
-            mps,
+        Self::at(if mps { pre - 64 } else { 63 - pre } as u8, mps)
+    }
+}
+
+/// The result of one decision of 9.3.4.3.2, renormalized (9.3.4.3.3) except for the lookahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Decision {
+    pub(crate) value: u64,
+    pub(crate) range: u32,
+    /// How many lookahead bits renormalization takes.
+    pub(crate) shift: u32,
+    pub(crate) next: Context,
+    pub(crate) bin: bool,
+}
+
+/// A way to compute one decision. Every implementation gives the same result for a `range` of
+/// 256 to 510, at most 54 bits of `lookahead` and a `value` below `range << lookahead`.
+pub(crate) trait Decide: Copy {
+    fn decide(self, context: Context, value: u64, range: u32, lookahead: u32) -> Decision;
+}
+
+/// Safe code for every CPU.
+#[derive(Clone, Copy)]
+pub(crate) struct Portable;
+
+impl Decide for Portable {
+    #[inline(always)]
+    fn decide(self, context: Context, value: u64, range: u32, lookahead: u32) -> Decision {
+        let state = context.0 << 1 & 0xfc;
+        let column = (range >> 6) as u8 & 3;
+        let lps_range = LPS_RANGES
+            .get(usize::from(state | column))
+            .map_or(0, |&range| u32::from(range));
+        let mps_range = range - lps_range;
+        let threshold = u64::from(mps_range) << lookahead;
+        let lps = value >= threshold;
+        let mask = u64::from(lps).wrapping_neg();
+        let range = mps_range ^ ((mps_range ^ lps_range) & mask as u32);
+        let shift = range.leading_zeros().saturating_sub(23);
+        let index = context.0 << 1 | u8::from(lps);
+        Decision {
+            value: value - (threshold & mask),
+            range: range << shift,
+            shift,
+            next: TRANSITIONS
+                .get(usize::from(index))
+                .copied()
+                .unwrap_or(context),
+            bin: context.mps() ^ lps,
         }
     }
 }
@@ -85,6 +133,8 @@ pub(crate) struct Cabac<'a, 'b> {
     range: u16,
     phase: Phase,
     remaining_bin_budget: &'b mut u64,
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    pub(crate) bmi: Option<crate::fast::Bmi>,
 }
 
 impl<'a, 'b> Cabac<'a, 'b> {
@@ -116,6 +166,8 @@ impl<'a, 'b> Cabac<'a, 'b> {
             range: 510,
             phase: Phase::Active,
             remaining_bin_budget,
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+            bmi: crate::fast::Bmi::detect(),
         };
         decoder.initialize()?;
         Ok(decoder)
@@ -216,20 +268,24 @@ impl<'a, 'b> Cabac<'a, 'b> {
     }
 
     pub(crate) fn decision(&mut self, context: &mut Context) -> Result<bool> {
-        self.decide(context)
+        self.decide(Portable, context)
     }
 
     #[inline(always)]
-    pub(crate) fn decide(&mut self, context: &mut Context) -> Result<bool> {
+    pub(crate) fn decide(&mut self, engine: impl Decide, context: &mut Context) -> Result<bool> {
         self.start_bin()?;
-        let (lps_range, state) = context.interval(u32::from(self.range));
-        let mps_range = u32::from(self.range) - lps_range;
-        let threshold = u64::from(mps_range) << self.lookahead;
-        let lps = self.value >= threshold;
-        let mask = u64::from(lps).wrapping_neg();
-        self.value -= threshold & mask;
-        self.renormalize(mps_range ^ ((mps_range ^ lps_range) & mask as u32))?;
-        Ok(context.advance(state, lps))
+        let decision = engine.decide(*context, self.value, u32::from(self.range), self.lookahead);
+        self.value = decision.value;
+        if decision.shift > self.lookahead {
+            self.refill();
+            if decision.shift > self.lookahead {
+                return self.truncated();
+            }
+        }
+        self.lookahead -= decision.shift;
+        self.range = decision.range as u16;
+        *context = decision.next;
+        Ok(decision.bin)
     }
 
     /// Decodes one flag per position from `positions - 1` down to 1, first flag highest, with
@@ -240,6 +296,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
     #[inline(never)]
     pub(crate) fn decision_run(
         &mut self,
+        engine: impl Decide,
         contexts: &mut [Context],
         base: usize,
         increments: &[u8; 16],
@@ -254,7 +311,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
                 let context = contexts
                     .get_mut(usize::from(increment))
                     .ok_or(Error::InvalidData("residual_context"))?;
-                flags = flags << 1 | u16::from(self.decide(context)?);
+                flags = flags << 1 | u16::from(self.decide(engine, context)?);
             }
             return Ok(flags);
         };
@@ -269,15 +326,9 @@ impl<'a, 'b> Cabac<'a, 'b> {
                 self.phase = Phase::Failed;
                 return Err(Error::InvalidData("residual_context"));
             };
-            let (lps_range, state) = context.interval(range);
-            range -= lps_range;
-            let threshold = u64::from(range) << lookahead;
-            let lps = value >= threshold;
-            if lps {
-                value -= threshold;
-                range = lps_range;
-            }
-            let shift = range.leading_zeros().saturating_sub(23);
+            let decision = engine.decide(*context, value, range, lookahead);
+            let shift = decision.shift;
+            value = decision.value;
             if shift > lookahead {
                 (self.value, self.lookahead) = (value, lookahead);
                 self.refill();
@@ -288,8 +339,9 @@ impl<'a, 'b> Cabac<'a, 'b> {
                 }
             }
             lookahead -= shift;
-            range <<= shift;
-            flags = flags << 1 | u32::from(context.advance(state, lps));
+            range = decision.range;
+            *context = decision.next;
+            flags = flags << 1 | u32::from(decision.bin);
         }
         self.value = value;
         self.lookahead = lookahead;
@@ -409,7 +461,7 @@ impl<'a, 'b> Cabac<'a, 'b> {
 
 pub(crate) const BYPASS_WINDOW: u32 = 16;
 
-const RANGE_TAB_LPS: [[u8; 4]; 64] = [
+pub(crate) const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
     [128, 167, 197, 227],
     [128, 158, 187, 216],
@@ -476,13 +528,13 @@ const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [2, 2, 2, 2],
 ];
 
-const TRANS_IDX_LPS: [u8; 64] = [
+pub(crate) const TRANS_IDX_LPS: [u8; 64] = [
     0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21,
     21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34,
     34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
 ];
 
-const TRANS_IDX_MPS: [u8; 64] = [
+pub(crate) const TRANS_IDX_MPS: [u8; 64] = [
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 62, 63,
@@ -490,7 +542,7 @@ const TRANS_IDX_MPS: [u8; 64] = [
 
 static LPS_RANGES: [u8; 256] = lps_ranges();
 
-/// Indexed by `state << 2 | mps << 1 | lps`.
+/// Indexed by a [`Context`]'s byte and then the LPS flag in the lowest bit.
 static TRANSITIONS: [Context; 256] = transitions();
 
 #[allow(clippy::indexing_slicing)]
@@ -506,21 +558,18 @@ const fn lps_ranges() -> [u8; 256] {
 
 #[allow(clippy::indexing_slicing)]
 const fn transitions() -> [Context; 256] {
-    let mut out = [Context {
-        state: 0,
-        mps: false,
-    }; 256];
+    let mut out = [Context::at(0, false); 256];
     let mut index = 0;
     while index < out.len() {
         let (state, mps, lps) = (index / 4, index & 2 != 0, index & 1 != 0);
-        out[index] = Context {
-            state: if lps {
+        out[index] = Context::at(
+            if lps {
                 TRANS_IDX_LPS[state]
             } else {
                 TRANS_IDX_MPS[state]
             },
-            mps: mps ^ (lps && state == 0),
-        };
+            mps ^ (lps && state == 0),
+        );
         index += 1;
     }
     out
@@ -544,10 +593,7 @@ mod tests {
             let allowance = Cabac::max_bins(length);
             let mut remaining = allowance;
             let mut decoder = Cabac::new(&bytes, &mut remaining).unwrap();
-            let mut context = Context {
-                state: 63,
-                mps: false,
-            };
+            let mut context = Context::at(63, false);
             loop {
                 match decoder.decision(&mut context) {
                     Ok(_) => {}
@@ -726,48 +772,12 @@ mod tests {
 
     #[test]
     fn initialization_clips_qp_and_pre_context_state_at_both_extremes() {
-        assert_eq!(
-            Context::new(0, i32::MIN),
-            Context {
-                state: 62,
-                mps: false
-            }
-        );
-        assert_eq!(
-            Context::new(255, i32::MAX),
-            Context {
-                state: 62,
-                mps: true
-            }
-        );
-        assert_eq!(
-            Context::new(154, 26),
-            Context {
-                state: 0,
-                mps: true
-            }
-        );
-        assert_eq!(
-            Context::new(139, 26),
-            Context {
-                state: 0,
-                mps: false
-            }
-        );
-        assert_eq!(
-            Context::new(184, 26),
-            Context {
-                state: 0,
-                mps: true
-            }
-        );
-        assert_eq!(
-            Context::new(63, 51),
-            Context {
-                state: 55,
-                mps: false
-            }
-        );
+        assert_eq!(Context::new(0, i32::MIN), Context::at(62, false));
+        assert_eq!(Context::new(255, i32::MAX), Context::at(62, true));
+        assert_eq!(Context::new(154, 26), Context::at(0, true));
+        assert_eq!(Context::new(139, 26), Context::at(0, false));
+        assert_eq!(Context::new(184, 26), Context::at(0, true));
+        assert_eq!(Context::new(63, 51), Context::at(55, false));
     }
 
     #[test]
@@ -778,9 +788,9 @@ mod tests {
                 let n = i64::from(init % 16) * 8 - 16;
                 let pre = ((m * i64::from(qp.clamp(0, 51))).div_euclid(16) + n).clamp(1, 126);
                 let ctx = Context::new(init, qp);
-                assert_eq!(ctx.mps, pre > 63);
+                assert_eq!(ctx.mps(), pre > 63);
                 assert_eq!(
-                    i64::from(ctx.state),
+                    i64::from(ctx.state()),
                     if pre > 63 { pre - 64 } else { 63 - pre }
                 );
             }
@@ -804,14 +814,14 @@ mod tests {
                         let mut engine = Cabac::new(&[0, 0, 0], &mut budget).unwrap();
                         engine.range = range;
                         engine.set_offset(offset);
-                        let mut ctx = Context { state, mps };
+                        let mut ctx = Context::at(state, mps);
                         assert_eq!(engine.decision(&mut ctx).unwrap(), mps ^ lps);
                         assert_eq!(engine.range, reduced_range << shift);
                         assert_eq!(engine.offset(), reduced_offset << shift);
                         assert_eq!(engine.position(), 9 + shift as usize);
-                        assert_eq!(ctx.mps, mps ^ (lps && state == 0));
+                        assert_eq!(ctx.mps(), mps ^ (lps && state == 0));
                         assert_eq!(
-                            ctx.state,
+                            ctx.state(),
                             if lps {
                                 LPS_NEXT[usize::from(state)]
                             } else if state == 63 {
@@ -831,10 +841,7 @@ mod tests {
     fn arithmetic_sequence_consumes_only_normatively_requested_bits() {
         let mut budget = 4;
         let mut engine = Cabac::new(&[0x87, 0xa0], &mut budget).unwrap();
-        let mut ctx = Context {
-            state: 0,
-            mps: false,
-        };
+        let mut ctx = Context::at(0, false);
         assert_eq!(
             (engine.range, engine.offset(), engine.position()),
             (510, 271, 9)
@@ -844,13 +851,7 @@ mod tests {
             (engine.range, engine.offset(), engine.position()),
             (480, 2, 10)
         );
-        assert_eq!(
-            ctx,
-            Context {
-                state: 0,
-                mps: true
-            }
-        );
+        assert_eq!(ctx, Context::at(0, true));
         assert_eq!(engine.bypass(), Ok(false));
         assert_eq!(
             (engine.range, engine.offset(), engine.position()),
@@ -861,13 +862,7 @@ mod tests {
             (engine.range, engine.offset(), engine.position()),
             (480, 10, 12)
         );
-        assert_eq!(
-            ctx,
-            Context {
-                state: 1,
-                mps: true
-            }
-        );
+        assert_eq!(ctx, Context::at(1, true));
         assert_eq!(engine.terminate(), Ok(false));
         assert_eq!(
             (engine.range, engine.offset(), engine.position()),
@@ -939,34 +934,19 @@ mod tests {
     fn seven_bit_renormalization_reads_the_last_real_bit_without_padding() {
         let mut budget = 2;
         let mut engine = Cabac::new(&[254, 128], &mut budget).unwrap();
-        let mut ctx = Context {
-            state: 63,
-            mps: false,
-        };
+        let mut ctx = Context::at(63, false);
         assert_eq!(engine.decision(&mut ctx), Ok(true));
         assert_eq!(
             (engine.range, engine.offset(), engine.position()),
             (256, 128, 16)
         );
-        assert_eq!(
-            ctx,
-            Context {
-                state: 63,
-                mps: false
-            }
-        );
+        assert_eq!(ctx, Context::at(63, false));
         assert_eq!(
             engine.decision(&mut ctx),
             Err(Error::InvalidData("cabac_truncated"))
         );
         assert_eq!(engine.position(), 16);
-        assert_eq!(
-            ctx,
-            Context {
-                state: 63,
-                mps: false
-            }
-        );
+        assert_eq!(ctx, Context::at(63, false));
     }
 
     #[test]
@@ -975,21 +955,12 @@ mod tests {
         let mut engine = Cabac::new(&[0, 0], &mut budget).unwrap();
         engine.seek(16);
         engine.set_offset(270);
-        let mut ctx = Context {
-            state: 0,
-            mps: false,
-        };
+        let mut ctx = Context::at(0, false);
         assert_eq!(
             engine.decision(&mut ctx),
             Err(Error::InvalidData("cabac_truncated"))
         );
-        assert_eq!(
-            ctx,
-            Context {
-                state: 0,
-                mps: false
-            }
-        );
+        assert_eq!(ctx, Context::at(0, false));
         assert_eq!(
             engine.decision(&mut ctx),
             Err(Error::InvalidData("cabac_ended"))
@@ -1079,13 +1050,7 @@ mod tests {
         {
             let mut first = Cabac::new(&[0, 0], &mut budget).unwrap();
             assert_eq!(first.decision(&mut ctx), Ok(true));
-            assert_eq!(
-                ctx,
-                Context {
-                    state: 1,
-                    mps: true
-                }
-            );
+            assert_eq!(ctx, Context::at(1, true));
         }
         assert_eq!(budget, 1);
         let saved_context = ctx;
@@ -1093,22 +1058,10 @@ mod tests {
             let mut next = Cabac::new(&[0, 0], &mut budget).unwrap();
             assert_eq!((next.range, next.offset(), next.position()), (510, 0, 9));
             assert_eq!(next.decision(&mut ctx), Ok(true));
-            assert_eq!(
-                ctx,
-                Context {
-                    state: 2,
-                    mps: true
-                }
-            );
+            assert_eq!(ctx, Context::at(2, true));
             assert_eq!(next.bypass(), Err(Error::Limit("cabac_bin_budget")));
         }
         assert_eq!(budget, 0);
-        assert_eq!(
-            saved_context,
-            Context {
-                state: 1,
-                mps: true
-            }
-        );
+        assert_eq!(saved_context, Context::at(1, true));
     }
 }
