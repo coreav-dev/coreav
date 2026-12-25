@@ -95,6 +95,8 @@ pub struct Request {
     pub preset: String,
     /// The encoder's maximum GOP length; only `coreav ffmpeg` asks.
     pub keyint: Option<u32>,
+    /// The profile and level of the H.264 stream; only `coreav ffmpeg` asks.
+    pub constraints: coreav_transcode::encoder::Constraints,
     /// `--scale`, read by [`parse_scale`].
     pub scale: Option<Scale>,
     /// The literal crop selected by the `ffmpeg` adapter.
@@ -222,6 +224,7 @@ pub fn make<S: Source>(
         },
         preset: request.preset.clone(),
         keyint: request.keyint,
+        constraints: request.constraints,
         scale: request.scale,
         crop: request.crop,
         pixel_format: request.pixel_format,

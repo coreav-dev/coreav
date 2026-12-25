@@ -22,6 +22,7 @@ pub mod encode;
 mod ffv1;
 #[cfg(feature = "thumbnail")]
 mod frames;
+mod hls;
 #[cfg(feature = "input-capture")]
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
@@ -272,7 +273,9 @@ The common ffmpeg stream-copy command lines (-c copy), over CoreAV's own
 writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   a copy to .mp4 (or -f mp4) from MP4, MOV, Matroska or WebM: a remux
   a copy to .mkv, .mka or .webm (or -f matroska/webm): container output
-  a copy to .ts (or -f mpegts): qualified ISO H.264 video with -an
+  a copy to .ts (or -f mpegts): H.264 video and AAC audio from MP4 or MOV
+  a copy to .m3u8 (or -f hls): the same as HLS segments, with -hls_time,
+    -hls_list_size and -start_number
   a copy of one audio stream to .m4a (or -f ipod): an audio extraction
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
@@ -298,7 +301,7 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   changed-rate stages are restricted to verified Linux x86-64
   one 16-bit or 24-bit FLAC audio stream to .flac: native FLAC encoding
 Builds with a decoder backend also encode the video with -c:v libx264
-into MP4 or Matroska. Matroska defaults to libx264 video; name the audio
+into MP4, Matroska or HLS. Matroska defaults to libx264 video; name the audio
 codec explicitly because its Vorbis default is not implemented.
 They also encode one progressive 8-bit planar YUV video stream with
 -c:v ffv1 into .mkv, without an external encoder. Exclude other streams
@@ -661,6 +664,23 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    if let Some(hls) = command.hls {
+        if capture.is_some() || image_capture.is_some() || spooled.is_some() {
+            return Err(Refusal::not_native("HLS output of a captured or stored input").into());
+        }
+        command.to_mut().hls = None;
+        return hls::run(&command, hls, |command| {
+            run_command(
+                command,
+                strict_safe,
+                None,
+                None,
+                None,
+                #[cfg(feature = "native-h264-encoder")]
+                attempt,
+            )
+        });
+    }
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));

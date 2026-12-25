@@ -170,6 +170,7 @@ pub fn header(
     let mut video = Vec::new();
     uint(&mut video, 0xB0, u64::from(width)); // PixelWidth
     uint(&mut video, 0xBA, u64::from(height)); // PixelHeight
+    uint(&mut video, 0x54B2, 4); // DisplayUnit: unknown
     element(&mut video, 0x2E_B524, &fourcc); // ColourSpace
     let mut entry = Vec::new();
     uint(&mut entry, 0xD7, 1); // TrackNumber

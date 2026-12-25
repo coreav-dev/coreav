@@ -27,6 +27,8 @@ pub(super) struct Writer<W> {
     audio: Option<Option<[u8; 3]>>,
     /// The descriptors of the video.
     video: Vec<u8>,
+    /// Whether the tables also stand where no segment and no keyframe starts.
+    repeats: bool,
     clock: Option<u64>,
     programs: Option<u64>,
     service: Option<u64>,
@@ -45,12 +47,18 @@ struct Start {
 impl<W: Write> Writer<W> {
     /// A writer of one program: a video with its descriptors, and an audio with
     /// its language.
-    pub(super) fn new(out: W, video: Vec<u8>, audio: Option<Option<[u8; 3]>>) -> Self {
+    pub(super) fn new(
+        out: W,
+        video: Vec<u8>,
+        audio: Option<Option<[u8; 3]>>,
+        repeats: bool,
+    ) -> Self {
         Self {
             out,
             packets: Vec::with_capacity(WRITE),
             audio,
             video,
+            repeats,
             clock: None,
             programs: None,
             service: None,
@@ -109,7 +117,17 @@ impl<W: Write> Writer<W> {
         self.pes(AUDIO, 4, start, &header, data)
     }
 
-    pub(super) fn finish(mut self) -> Result<(), ExtractError> {
+    /// Goes on in `out`, from the video frame with the decode time `dts`.
+    pub(super) fn cut(&mut self, dts: u64, out: W) -> Result<(), ExtractError> {
+        self.advance(dts)?;
+        self.finish()?;
+        self.packets.clear();
+        self.out = out;
+        (self.programs, self.service) = (None, None);
+        Ok(())
+    }
+
+    pub(super) fn finish(&mut self) -> Result<(), ExtractError> {
         self.out.write_all(&self.packets)?;
         self.out.flush()?;
         Ok(())
@@ -141,8 +159,10 @@ impl<W: Write> Writer<W> {
     }
 
     fn tables(&mut self, clock: u64, force: bool) -> Result<(), ExtractError> {
-        let due =
-            |last: Option<u64>, ticks| last.is_none_or(|last| clock.saturating_sub(last) >= ticks);
+        let repeats = self.repeats;
+        let due = |last: Option<u64>, ticks| {
+            last.is_none_or(|last| repeats && clock.saturating_sub(last) >= ticks)
+        };
         if due(self.service, SERVICE_TICKS) {
             let table = [
                 &[0x42, 0xf0, 37, 0, 1, 0xc1, 0, 0, 0xff, 1, 0xff, 0, 1, 0xfc][..],

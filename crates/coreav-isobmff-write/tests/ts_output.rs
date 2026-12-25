@@ -12,7 +12,7 @@ mod movies;
 
 use coreav_isobmff::{Limits, SliceSource};
 use coreav_isobmff_write::ExtractError;
-use coreav_isobmff_write::ts_output::{Streams, copy};
+use coreav_isobmff_write::ts_output::{Cutting, Streams, copy, segments};
 use movies::{S, TrackSpec, aac_audio, h264_slices, movie};
 
 /// A Baseline SPS of 320x240 whose video usability information is `vui`.
@@ -356,6 +356,76 @@ fn tables_come_with_every_keyframe_and_every_100_ms() {
         sample.sync = false;
     }
     assert_eq!(tables(&frames), [20; 2]);
+}
+
+/// Segments are the whole copy in pieces, but for the places of the tables and
+/// of the audio that waits at a cut.
+#[test]
+fn segments_start_with_tables_and_a_keyframe_and_run_on() {
+    let mut tracks = sounding(&[200; 110]);
+    for (number, sample) in tracks[0].samples.iter_mut().enumerate() {
+        sample.sync = number % 15 == 0;
+    }
+    let file = source(&tracks, &sps("0"));
+    let streams = Streams {
+        video: 0,
+        audio: Some(1),
+        repeats_sets: false,
+    };
+    let cutting = Cutting {
+        every: 1_000_000,
+        encoded: false,
+    };
+    let outputs = [(); 3].map(|()| Shared::default());
+    let open = |number: usize| Ok(outputs[number].clone());
+    let input = SliceSource::new(&file);
+    let lengths = segments(input, streams, cutting, &Limits::default(), open).unwrap();
+    // Keyframes are 0.6 s apart, so the second cut would be at 2.4 s.
+    assert_eq!(lengths.len(), 2);
+    assert!(lengths.iter().all(|length| (length - 1.2).abs() < 1e-9));
+
+    let pieces = outputs.map(|output| output.0.take());
+    assert!(pieces[2].is_empty());
+    for piece in &pieces[..2] {
+        let packets: Vec<_> = piece.chunks_exact(188).take(4).collect();
+        let pids = packets
+            .iter()
+            .map(|p| u16::from(p[1] & 31) << 8 | u16::from(p[2]));
+        assert_eq!(pids.collect::<Vec<_>>(), [0x11, 0, 0x1000, 0x100]);
+        // Random access, with a clock.
+        assert_eq!(packets[3][5] & 0x50, 0x50);
+        assert_eq!(
+            [0x11, 0, 0x1000].map(|pid| payloads(piece, pid).len()),
+            [1, 2, 2]
+        );
+    }
+    let joined = pieces.concat();
+    let whole = copied(&file, Some(1));
+    assert!(payloads(&joined, 0x100) == payloads(&whole, 0x100));
+    // The audio that waits at a cut is written there.
+    assert_eq!(audio_times(&joined).0, audio_times(&whole).0);
+    for pid in [0x100, 0x101] {
+        let own = |p: &&[u8]| u16::from(p[1] & 31) << 8 | u16::from(p[2]) == pid;
+        let counters: Vec<_> = joined.chunks_exact(188).filter(own).collect();
+        assert!(counters.windows(2).all(|pair| {
+            let step = u8::from(pair[1][3] & 0x10 != 0);
+            pair[1][3] & 15 == (pair[0][3] + step) & 15
+        }));
+    }
+}
+
+/// An output that can be read after the writer is done with it.
+#[derive(Clone, Default)]
+struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+impl std::io::Write for Shared {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[test]

@@ -13,7 +13,9 @@ use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
-use coreav_transcode::encoder::{MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS};
+use coreav_transcode::encoder::{
+    Constraints, LEVELS, MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS, Profile,
+};
 use coreav_transcode::mp3;
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
@@ -197,6 +199,18 @@ pub fn opus_options(command: &Command, source: &Stream) -> Result<OpusOptions, R
     Ok(options)
 }
 
+/// An H.264 level as `ffmpeg` takes it: `4`, `4.1` or `41`.
+fn h264_level(text: &str) -> Option<u8> {
+    let digits = match text.split_once('.') {
+        Some((whole, tenth)) if whole.len() == 1 && tenth.len() == 1 => format!("{whole}{tenth}"),
+        None if text.len() == 1 => format!("{text}0"),
+        None => text.to_owned(),
+        Some(_) => return None,
+    };
+    let level = digits.parse().ok()?;
+    LEVELS.contains(&level).then_some(level)
+}
+
 /// The MP3 rate control of `-q:a` (`quality`), or else of `-b:a`.
 pub(super) fn mp3_mode(quality: Option<&str>, bitrate: Option<u32>) -> Result<mp3::Mode, Refusal> {
     let Some(text) = quality else {
@@ -297,6 +311,8 @@ pub fn request(
         bitrate,
         preset,
         gop,
+        profile,
+        level,
         threads,
         filter,
         size,
@@ -417,6 +433,25 @@ pub fn request(
             )
         })?),
     };
+    let constraints = Constraints {
+        profile: match profile.as_deref() {
+            None => None,
+            Some("baseline") => Some(Profile::Baseline),
+            Some("main") => Some(Profile::Main),
+            Some("high") => Some(Profile::High),
+            Some(p) => {
+                return Err(refused(
+                    "-profile:v",
+                    p,
+                    "of the profiles only baseline, main and high are native",
+                ));
+            }
+        },
+        level: level
+            .as_deref()
+            .map(|text| h264_level(text).ok_or_else(|| refused("-level", text, "an unknown level")))
+            .transpose()?,
+    };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,
         Some(text) => match text.parse::<u32>() {
@@ -498,6 +533,7 @@ pub fn request(
         bitrate,
         preset,
         keyint,
+        constraints,
         scale,
         crop,
         no_audio: audio.is_empty(),
@@ -1007,6 +1043,15 @@ mod tests {
 
     use super::*;
     use crate::test_isobmff::{aac_entry, audio_entry, av_movie_with};
+
+    #[test]
+    fn levels_are_read_in_the_three_forms_of_ffmpeg() {
+        let read = ["3", "3.0", "30", "4.1", "41", "6.2"].map(h264_level);
+        assert_eq!(read, [30, 30, 30, 41, 41, 62].map(Some));
+        for text in ["", "7", "3.3", "4.10", "1b", "-3", ".4", "041.", "3,0"] {
+            assert_eq!(h264_level(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn layout_boxes_are_found_outside_the_media_data() {

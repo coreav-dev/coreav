@@ -23,7 +23,7 @@ fn sample(units: &[&[u8]]) -> Vec<u8> {
 fn converted(units: &[&[u8]]) -> Result<Vec<u8>, ExtractError> {
     let record = record();
     let mut out = Vec::new();
-    avc::Converter::read(&record, false)?.convert(&sample(units), &mut out)?;
+    avc::Converter::read(&record, false, false)?.convert(&sample(units), &mut out)?;
     Ok(out)
 }
 
@@ -95,7 +95,7 @@ fn parameter_sets_repeat_as_ffmpeg_repeats_them() {
         (true, [true, true, true, false, true, false]),
     ] {
         let record = record();
-        let mut converter = avc::Converter::read(&record, repeats).unwrap();
+        let mut converter = avc::Converter::read(&record, repeats, false).unwrap();
         let written = samples.map(|units| {
             let mut out = Vec::new();
             converter.convert(&sample(units), &mut out).unwrap();
@@ -137,11 +137,11 @@ fn samples_that_ffmpeg_may_write_in_another_way_are_refused() {
         assert!(converted(units).is_err(), "{units:?}");
     }
     let record = record();
-    let mut converter = avc::Converter::read(&record, false).unwrap();
+    let mut converter = avc::Converter::read(&record, false, false).unwrap();
     for damaged in [&[0, 0, 0, 3, 0x41, 1][..], &[0, 0, 0, 0], &[0, 0, 0]] {
         assert!(converter.convert(damaged, &mut Vec::new()).is_err());
     }
-    assert!(avc::Converter::read(&record[..8], false).is_err());
+    assert!(avc::Converter::read(&record[..8], false, false).is_err());
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn transport_packets_are_whole_and_state_the_clock() {
     };
     for size in 1..400 {
         let mut out = Vec::new();
-        let mut writer = wire::Writer::new(&mut out, Vec::new(), Some(Some(*b"und")));
+        let mut writer = wire::Writer::new(&mut out, Vec::new(), Some(Some(*b"und")), true);
         writer.audio(126_000, 157_000, &vec![7; size]).unwrap();
         writer
             .video(400_000, 390_000, true, &vec![7; size])
@@ -221,6 +221,6 @@ fn transport_packets_are_whole_and_state_the_clock() {
         );
     }
     // Audio that would come after its own time.
-    let mut writer = wire::Writer::new(Vec::new(), Vec::new(), Some(None));
+    let mut writer = wire::Writer::new(Vec::new(), Vec::new(), Some(None), true);
     assert!(writer.audio(126_000, 189_000, &[7]).is_err());
 }

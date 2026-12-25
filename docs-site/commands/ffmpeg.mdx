@@ -16,6 +16,8 @@ import Help from '/snippets/help/ffmpeg.mdx';
 |---|---|
 | A copy to `.mp4` (or `-f mp4`) from MP4, MOV, Matroska or WebM | [`coreav remux`](/commands/remux) of the selected streams |
 | A copy of one audio stream to `.m4a` (or `-f ipod`) | [`coreav extract-audio`](/commands/extract-audio) |
+| A copy to `.ts` (or `-f mpegts`) from MP4 or MOV | One H.264 video and at most one mono or stereo AAC audio in an MPEG transport stream |
+| A copy to `.m3u8` (or `-f hls`) from MP4 or MOV | The same, cut into HLS segments with a playlist. Takes `-hls_time`, `-hls_list_size` and `-start_number` |
 | A copy to `.avi` (or `-f avi`) from MP4 or MOV | Bounded H.264, MP3 and integer PCM packet output |
 | `-ss`, `-t` or `-to`, before or after `-i` | [`coreav clip`](/commands/clip), or for a copy of one audio stream and no video, a clip of that audio alone |
 | `-f segment` with MP4 segments | [`coreav split --every`](/commands/split) at `-segment_time` |

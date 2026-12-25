@@ -193,6 +193,8 @@ pub struct TranscodeOptions {
     /// The encoder's maximum GOP length, 1 to
     /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250.
     pub keyint: Option<u32>,
+    /// The profile and level of the H.264 stream.
+    pub constraints: crate::encoder::Constraints,
     /// The output size; `None` for the first frame's.
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
@@ -274,6 +276,7 @@ impl Default for TranscodeOptions {
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
             keyint: None,
+            constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
             pixel_format: None,
@@ -2307,6 +2310,7 @@ impl Run<'_> {
             color,
             sample_aspect,
             preset: self.options.preset.clone(),
+            constraints: self.options.constraints,
             rate: self.options.rate,
             threads: self.options.threads,
             keyint: self.options.keyint,

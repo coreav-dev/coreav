@@ -18,12 +18,6 @@ pub(super) fn plan(
     concat: bool,
     trims: bool,
 ) -> Result<Job, Refusal> {
-    let copied = |stream: &Stream| {
-        stream
-            .disposition
-            .iter()
-            .all(|(name, set)| *set == Value::Int(0) || *name == "default")
-    };
     let streams = match output {
         [(video, stream)] if stream.kind == StreamKind::Video => Some((*video, None)),
         [(video, stream), (audio, sound)]
@@ -33,7 +27,7 @@ pub(super) fn plan(
         }
         _ => None,
     };
-    let Some((video, audio)) = streams.filter(|_| output.iter().all(|(_, s)| copied(s))) else {
+    let Some((video, audio)) = streams else {
         return Err(Refusal::not_native(
             "MPEG-TS other than one video and at most one audio stream after it",
         ));
@@ -51,6 +45,27 @@ pub(super) fn plan(
             "MPEG-TS other than a whole copy of one MP4 file",
         ));
     }
+    describes_nothing(report, output)?;
+    Ok(Job::Mpegts(Streams {
+        video,
+        audio,
+        repeats_sets: command.annexb_filter,
+    }))
+}
+
+/// Checks that nothing in `report` changes what a transport stream says of
+/// itself or its streams, but for the language of the audio.
+pub(super) fn describes_nothing(
+    report: &Report,
+    output: &[(usize, &Stream)],
+) -> Result<(), Refusal> {
+    let marked = |stream: &Stream| {
+        let mut marks = stream.disposition.iter();
+        marks.any(|(name, set)| *set != Value::Int(0) && *name != "default")
+    };
+    if output.iter().any(|(_, stream)| marked(stream)) {
+        return Err(Refusal::not_native("MPEG-TS with a disposition"));
+    }
     let named = ["title", "service_name", "service_provider"];
     if report
         .format_tags
@@ -59,37 +74,36 @@ pub(super) fn plan(
     {
         return Err(Refusal::not_native("MPEG-TS with a title"));
     }
-    Ok(Job::Mpegts(Streams {
-        video,
-        audio,
-        repeats_sets: command.annexb_filter,
-    }))
+    Ok(())
+}
+
+/// The failure of a copy, as a refusal unless reading or writing failed.
+pub(super) fn stopped(error: ExtractError) -> Stop {
+    if matches!(
+        error,
+        ExtractError::Source(coreav_isobmff::Error::Io(_)) | ExtractError::Write(_)
+    ) {
+        return WriteFailure::from(error).into();
+    }
+    Stop::Refused(Refusal::NotNative(NotNative::property(
+        "an unqualified MPEG-TS copy source",
+        format!("not supported by coreav ffmpeg: {error}"),
+    )))
 }
 
 pub(super) fn write(command: &Command, streams: Streams) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let source = FileSource::open(Path::new(&command.input)).map_err(WriteFailure::from)?;
-    let mut refused = None;
+    let mut stop = None;
     let written = output::to_file(path, placement, |out| {
         ts_output::copy(source, streams, &Limits::default(), out).map_err(|error| {
-            if !matches!(
-                error,
-                ExtractError::Source(coreav_isobmff::Error::Io(_)) | ExtractError::Write(_)
-            ) {
-                refused = Some(error.to_string());
-            }
+            stop = Some(stopped(error.clone()));
             WriteFailure::from(error)
         })
     });
-    match (written, refused) {
-        (Err(_), Some(reason)) => Err(Stop::Refused(Refusal::NotNative(NotNative::property(
-            "an unqualified MPEG-TS copy source",
-            format!("not supported by coreav ffmpeg: {reason}"),
-        )))),
-        (written, _) => {
-            written?;
-            Ok(serde_json::Value::Null)
-        }
+    match written {
+        Ok(()) => Ok(serde_json::Value::Null),
+        Err(failure) => Err(stop.unwrap_or_else(|| failure.into())),
     }
 }

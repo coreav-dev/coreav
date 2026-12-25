@@ -1,6 +1,6 @@
 # H.264 and AAC copy into MPEG-TS
 
-`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
+`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with three exceptions: the time of audio after a gap and of a file cut inside its last audio frame ("Times and order"), and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
 
 ## What is copied
 
@@ -27,6 +27,10 @@ FFmpeg's observed behavior, reproduced because every packet read back depends on
 - Audio frames share PES packets, and only the first has a time. The others follow it without a gap. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
 
 **Audio after a gap differs from FFmpeg.** Where a frame starts later than the frames before it last, it starts a PES packet and so has its own time, as H.222.0 2.7.5 requires after a decoding discontinuity. FFmpeg keeps such a frame in the same PES packet, and a reader then places it and the frames up to the next stated time too early, by up to the 0.35 s that a PES packet spans. Gaps of this kind come from cut or dropped audio, and from files that FFmpeg writes with `-use_editlist 0`, whose first audio frame lasts longer than its samples. Rounding is not a gap: a frame may be late by one tick of the file's clock and two of 90 kHz. A frame that starts before the end of the frames ahead of it stays in their PES packet, as with FFmpeg, and a reader places it at that end.
+
+**A cut inside the last audio frame differs too.** With `-ss 1.995 -c:v libx264 -c:a copy` and 2 s of audio, the audio from before the cut is all that the file has, and it starts about a second before the video. FFmpeg warns of times that do not increase and squeezes that audio into 43 ms, which moves the video to the start. Here both streams keep the times of the source.
+
+Where every stream starts late, the audio can be two ticks (0.02 ms) later than FFmpeg's. This was seen only in files written with `-use_editlist 0 -avoid_negative_ts make_non_negative`.
 
 At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for the frames of a PES packet when they are grouped in another way.
 

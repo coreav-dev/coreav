@@ -936,7 +936,7 @@ fn commands_outside_the_vocabulary_are_refused_by_name() {
         (vec!["-i", i, "-c:v", "libx265", o], "libx265"),
         (vec!["-i", i, "-af", "anull", "-c:a", "copy", o], "-af"),
         (vec!["-f", "mpegts", "-i", i, "-c", "copy", o], "mpegts"),
-        (vec!["-i", i, "-c", "copy", "-f", "hls", o], "hls"),
+        (vec!["-i", i, "-c", "copy", "-f", "dash", o], "dash"),
         (
             vec!["-i", i, "-c", "copy", "-movflags", "+frag_keyframe", o],
             "frag_keyframe",

@@ -70,13 +70,13 @@ itself is not native yet: `-vf`, `-af`, `-filter_complex` and `-filter:*` (filte
 encoder values outside the native encoders described below, `-f lavfi`,
 `-f null`, `-loop`, `-ignore_loop`, `-bsf:*`
 (bitstream filters), `-ar`, `-ac`,
-`-ab`, `-profile:*`,
+`-ab`, `-profile:*` but for `-profile:v`,
 plain `-b` (use `-b:v` or `-b:a`),
 `-async`, `-metadata`, `-strict` other than the
 `-2` that changes nothing ([transcode.md](transcode.md)), `-flags`, `-probesize`,
 `-analyzeduration`, `-protocol_whitelist`, `-bufsize`, `-maxrate`,
 `-pass`, `-vpre`, `-q:*`, `-qscale`, `-framerate`, `-video_size`,
-`-pattern_type`, `-metadata:*`, `-level`, `-id3v2_version`,
+`-pattern_type`, `-metadata:*`, `-id3v2_version`,
 `-stream_loop`, `-aspect`, and the informational queries (`-h` with a topic, `-formats`,
 `-encoders`, `-decoders`, `-filters`, `-muxers`, `-pix_fmts`,
 `-sample_fmts`, `-layouts`, `-sections`, `-version`).
@@ -464,7 +464,8 @@ the family per command (`input_container`), and every bar runs such a command
 on the fixtures and files of that family alone, which is its denominator.
 
 **What the set leaves out.** No native command of `commands-v1` uses `-f hls`,
-so HLS output is not in the set; `coreav hls` is unchanged. `-f segment` is
+so HLS output is not in the set ([hls-output.md](hls-output.md) states what
+it covers); `coreav hls` is unchanged. `-f segment` is
 in through C32 only. The keys the set prints are not a narrow subset:
 C06, C08, C12 and C16 print every format and stream key, C27 and C33 every
 chapter key, and C24 every packet key, so the set's keys are every key of
