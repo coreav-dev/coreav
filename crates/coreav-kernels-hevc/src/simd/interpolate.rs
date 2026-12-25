@@ -587,6 +587,155 @@ unsafe fn narrow_sums<S: Sample, const W: usize, const N: usize>(
     sum
 }
 
+/// Repeats every two adjacent taps, which fit `i8`, in all the byte pairs of a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn byte_pairs<const N: usize>(filter: &[i32; N]) -> [__m256i; TAPS / 2] {
+    let mut pairs = [_mm256_setzero_si256(); TAPS / 2];
+    for (pair, taps) in pairs.iter_mut().zip(filter.chunks_exact(2)) {
+        if let [a, b] = *taps {
+            *pair = _mm256_set1_epi16(i16::from_le_bytes([a as u8, b as u8]));
+        }
+    }
+    pairs
+}
+
+/// For every pair of taps, the shuffle that puts the two bytes it multiplies for each of `W`
+/// outputs side by side, taken from the bytes that `row_bytes` loads.
+#[expect(clippy::indexing_slicing, reason = "compile-time table construction")]
+const fn gather<const W: usize, const N: usize>() -> [[u8; 32]; TAPS / 2] {
+    let half = half::<W, N>();
+    let second = (W + N).saturating_sub(1 + half);
+    let mut masks = [[0x80; 32]; TAPS / 2];
+    let mut pair = 0;
+    while pair < N / 2 {
+        let mut output = 0;
+        while output < W {
+            let mut side = 0;
+            while side < 2 {
+                let byte = output + 2 * pair + side;
+                let at = if W == 16 {
+                    if output < 8 { byte } else { byte - second }
+                } else if byte < half {
+                    byte
+                } else {
+                    byte - second + half
+                };
+                masks[pair][2 * output + side] = at as u8;
+                side += 1;
+            }
+            output += 1;
+        }
+        pair += 1;
+    }
+    masks
+}
+
+/// How many bytes each of the two loads of `row_bytes` takes.
+const fn half<const W: usize, const N: usize>() -> usize {
+    match W + N - 1 {
+        17.. => 16,
+        9..=16 => 8,
+        _ => 4,
+    }
+}
+
+struct Gather<const W: usize, const N: usize>;
+
+impl<const W: usize, const N: usize> Gather<W, N> {
+    const MASKS: [[u8; 32]; TAPS / 2] = gather::<W, N>();
+}
+
+/// Loads the `W + N - 1` bytes at `at` in two overlapping halves and no byte beyond them.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn row_bytes<const W: usize, const N: usize>(at: *const u8) -> __m256i {
+    let half = half::<W, N>();
+    let end = at.wrapping_add((W + N).saturating_sub(1 + half));
+    match half {
+        16 => unsafe {
+            let first = _mm256_castsi128_si256(_mm_loadu_si128(at.cast()));
+            _mm256_inserti128_si256::<1>(first, _mm_loadu_si128(end.cast()))
+        },
+        8 => unsafe {
+            let first = _mm_loadl_epi64(at.cast());
+            let bytes = _mm_unpacklo_epi64(first, _mm_loadl_epi64(end.cast()));
+            _mm256_castsi128_si256(bytes)
+        },
+        _ => unsafe {
+            let first = _mm_cvtsi32_si128(at.cast::<i32>().read_unaligned());
+            let second = _mm_cvtsi32_si128(end.cast::<i32>().read_unaligned());
+            _mm256_castsi128_si256(_mm_unpacklo_epi32(first, second))
+        },
+    }
+}
+
+/// `narrow_sums` across a row of bytes. The sum of two products lies between -11 * 255 and
+/// 58 * 255 for the taps of H.265, so it never saturates.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn across_bytes<const W: usize, const N: usize>(
+    at: *const u8,
+    pairs: &[__m256i; TAPS / 2],
+) -> __m256i {
+    let bytes = unsafe { row_bytes::<W, N>(at) };
+    let mut sum = _mm256_setzero_si256();
+    for (mask, &taps) in Gather::<W, N>::MASKS.iter().zip(pairs).take(N / 2) {
+        let mask = unsafe { _mm256_loadu_si256(mask.as_ptr().cast()) };
+        sum = _mm256_add_epi16(
+            sum,
+            _mm256_maddubs_epi16(_mm256_shuffle_epi8(bytes, mask), taps),
+        );
+    }
+    sum
+}
+
+/// Loads `W` bytes into the low end of a vector.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn load_bytes<const W: usize>(at: *const u8) -> __m128i {
+    match W {
+        16 => unsafe { _mm_loadu_si128(at.cast()) },
+        8 => unsafe { _mm_loadl_epi64(at.cast()) },
+        _ => _mm_cvtsi32_si128(unsafe { at.cast::<i32>().read_unaligned() }),
+    }
+}
+
+/// `one` down a column of bytes. Every two adjacent rows are interleaved once and serve all the
+/// output rows that need them.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn down_bytes<S: Sample, E: Element, const W: usize, const N: usize>(
+    source: Source<'_, S>,
+    filter: &[i32; N],
+    out: Out<E>,
+    x: usize,
+) {
+    let taps = byte_pairs(filter);
+    let row = |y: usize| unsafe { load_bytes::<W>(source.at(y, x).cast()) };
+    let mut last = row(0);
+    let mut held = [_mm256_setzero_si256(); TAPS - 1];
+    for y in 0..out.height + N - 2 {
+        let next = row(y + 1);
+        let low = _mm256_castsi128_si256(_mm_unpacklo_epi8(last, next));
+        let pair = match W {
+            16 => _mm256_inserti128_si256::<1>(low, _mm_unpackhi_epi8(last, next)),
+            _ => low,
+        };
+        last = next;
+        let [_, a, b, c, d, e, f] = held;
+        held = [a, b, c, d, e, f, pair];
+        let Some(y) = y.checked_sub(N - 2) else {
+            continue;
+        };
+        let mut sum = _mm256_setzero_si256();
+        for (&rows, &taps) in held.iter().skip(TAPS - N).step_by(2).zip(&taps) {
+            sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(rows, taps));
+        }
+        unsafe { out.words::<W>(y, x, sum) };
+    }
+}
+
 /// The sums of `N` samples, `step` apart, times their taps, interleaved by 128-bit lane.
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -637,6 +786,17 @@ unsafe fn one<S: Sample, E: Element, const W: usize, const N: usize, const NARRO
     out: Out<E>,
     x: usize,
 ) {
+    if S::BITS == 8 && W >= 4 {
+        if step != 1 {
+            return unsafe { down_bytes::<S, E, W, N>(source, filter, out, x) };
+        }
+        let pairs = byte_pairs(filter);
+        for y in 0..out.height {
+            let at = source.at(y, x).cast();
+            unsafe { out.words::<W>(y, x, across_bytes::<W, N>(at, &pairs)) };
+        }
+        return;
+    }
     let taps = repeat(filter);
     for y in 0..out.height {
         let at = source.at(y, x);
@@ -660,10 +820,13 @@ unsafe fn both<S: Sample, E: Element, const W: usize, const N: usize, const NARR
     x: usize,
 ) {
     let (x_taps, y_taps) = (repeat(x_filter), repeat(y_filter));
+    let x_pairs = byte_pairs(x_filter);
     let count = _mm_cvtsi32_si128(i32::from(out.depth.bits() - 8));
     let line = |row: usize| {
         let at = source.at(row, x);
-        if NARROW {
+        if S::BITS == 8 && W >= 4 {
+            unsafe { across_bytes::<W, N>(at.cast(), &x_pairs) }
+        } else if NARROW {
             unsafe { narrow_sums::<S, W, N>(at, 1, &x_taps) }
         } else {
             let [low, high] = unsafe { wide_sums::<S, W, N>(at, 1, &x_taps) };

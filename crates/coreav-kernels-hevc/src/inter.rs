@@ -1,11 +1,11 @@
 use crate::{BitDepth, Component, Error, Rect, RectMut, Sample, domain::check_rectangle};
 
-static LUMA_FILTERS: [[i32; 8]; 3] = [
+pub(crate) static LUMA_FILTERS: [[i32; 8]; 3] = [
     [-1, 4, -10, 58, 17, -5, 1, 0],
     [-1, 4, -11, 40, 40, -11, 4, -1],
     [0, 1, -5, 17, 58, -10, 4, -1],
 ];
-static CHROMA_FILTERS: [[i32; 4]; 7] = [
+pub(crate) static CHROMA_FILTERS: [[i32; 4]; 7] = [
     [-2, 58, 10, -2],
     [-4, 54, 16, -2],
     [-6, 46, 28, -4],

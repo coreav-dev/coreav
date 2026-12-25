@@ -53,7 +53,7 @@ Two other designs were considered:
 
 A kernel that takes samples accepts either type. A depth of 10 with 8-bit samples is refused with `Error::BitDepth` before anything is written. A depth of 8 with 16-bit samples stays valid, although the decoder no longer uses it. It is the reference for the tests below.
 
-The AVX2 kernels compute in 16-bit lanes, as today. Only the two ends change for `u8`: a load reads `W` bytes and widens them, and a store packs `W` lanes with unsigned saturation and writes `W` bytes. Results are clipped to the sample range before the store, so packing never changes a value. The selection is a constant of the type, so it leaves no branch. Prefetching steps by one cache line, which is 64 samples of 8 bits and 32 of 16 bits.
+The AVX2 kernels compute in 16-bit lanes, as today, except for the filters over 8-bit samples that [the interpolation note](hevc-simd.md) describes. Only the two ends change for `u8`: a load reads `W` bytes and widens them, and a store packs `W` lanes with unsigned saturation and writes `W` bytes. Results are clipped to the sample range before the store, so packing never changes a value. The selection is a constant of the type, so it leaves no branch. Prefetching steps by one cache line, which is 64 samples of 8 bits and 32 of 16 bits.
 
 An 8-bit sample cannot exceed a depth of 8. The range checks of builds with debug assertions, and the check when a frame is copied out, are therefore constant for `u8`. They stay for `u16`.
 

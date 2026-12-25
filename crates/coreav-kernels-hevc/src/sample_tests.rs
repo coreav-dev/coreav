@@ -141,6 +141,65 @@ fn bytes_interpolate_like_words() {
 }
 
 #[test]
+fn pairs_of_taps_times_bytes_fit_sixteen_bits() {
+    let filters = inter::LUMA_FILTERS.iter().map(|filter| &filter[..]);
+    let filters = filters.chain(inter::CHROMA_FILTERS.iter().map(|filter| &filter[..]));
+    for pair in filters.flat_map(|filter| filter.chunks_exact(2)) {
+        assert!(
+            pair.iter().all(|&tap| i8::try_from(tap).is_ok()),
+            "{pair:?}"
+        );
+        for sign in [-1, 1] {
+            let extreme: i32 = pair.iter().map(|&tap| (sign * tap).max(0) * 255).sum();
+            assert!(i16::try_from(sign * extreme).is_ok(), "{pair:?}");
+        }
+    }
+}
+
+#[test]
+fn bytes_at_both_extremes_of_every_filter_match_scalar() {
+    for (component, taps) in [(Component::Luma, 8), (Component::Chroma, 4)] {
+        let phases = if taps == 8 { 4 } else { 8 };
+        let lead = taps / 2 - 1;
+        for (px, py) in (0..phases).flat_map(|px| (0..phases).map(move |py| (px, py))) {
+            let filter = |phase: usize| -> [i32; 8] {
+                core::array::from_fn(|tap| match (phase, taps) {
+                    (0, _) => 1,
+                    (_, 8) => inter::LUMA_FILTERS[phase - 1][tap % taps],
+                    _ => inter::CHROMA_FILTERS[phase - 1][tap % taps],
+                })
+            };
+            let [across, down] = [filter(px), filter(py)];
+            for highest in [false, true] {
+                let source: Vec<u8> = (0..32 * 32)
+                    .map(|n| (across[n % 32 % taps] > 0) == (down[n / 32 % taps] > 0))
+                    .map(|positive| if positive == highest { 255 } else { 0 })
+                    .collect();
+                let reference = RefPlane::new(&source, 32, 32, 32).unwrap();
+                let request = InterPrediction {
+                    depth: eight(),
+                    component,
+                    x: lead,
+                    y: lead,
+                    motion: MotionVector {
+                        x: px as i16,
+                        y: py as i16,
+                    },
+                };
+                for width in [2, 4, 8, 16, 22] {
+                    let [mut expected, mut actual] = [(); 2].map(|()| vec![0; width * 9]);
+                    let target = RectMut::new(&mut expected, width, width, 9).unwrap();
+                    inter::interpolate_inter_scalar(request, reference, target).unwrap();
+                    let target = RectMut::new(&mut actual, width, width, 9).unwrap();
+                    interpolate_inter(request, reference, target).unwrap();
+                    assert_eq!(actual, expected, "{request:?} {width} {highest}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn bytes_combine_like_words() {
     let mut fence = Fence::new();
     let mut random = Random(0xa076_1d64_78bd_642f);
