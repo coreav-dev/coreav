@@ -193,7 +193,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_flv.rs": [
     "a_named_pipe_is_left_to_the_fallback",
-    "an_input_that_cannot_be_read_is_left_to_the_fallback",
+    "an_input_that_only_ffmpeg_reads_is_encoded_by_the_fallback",
     "encoded_flv_matches_the_oracle",
     "other_flv_and_realtime_commands_are_refused",
     "realtime_input_takes_its_time_and_leaves_nothing_when_stopped",

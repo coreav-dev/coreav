@@ -1541,7 +1541,6 @@ fn flv_tags(
         .streams
         .iter()
         .any(|s| s.attached_pic || !matches!(s.kind, StreamKind::Video | StreamKind::Audio))
-        || !report.covers.is_empty()
     {
         return refuse("FLV output from a source with other streams than video and audio");
     }
@@ -1573,10 +1572,16 @@ fn flv_tags(
         "product_version",
         "encoder",
     ] {
-        if let Some(at) = tags
+        let mut named = tags
             .iter()
-            .position(|(name, _)| name.eq_ignore_ascii_case(dropped))
-        {
+            .enumerate()
+            .filter(|(_, (name, _))| name.eq_ignore_ascii_case(dropped))
+            .map(|(at, _)| at);
+        let first = named.next();
+        if named.next().is_some() {
+            return refuse("FLV output from a source with one tag in two spellings");
+        }
+        if let Some(at) = first {
             tags.swap_remove(at);
         }
     }

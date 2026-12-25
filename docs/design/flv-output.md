@@ -55,7 +55,8 @@ These commands go to the fallback, and nothing is written:
   commands reject it with exit status 1 or 3.
 - A video whose edit list does not start with a whole frame at time 0. FLV has
   no edit list to hide a part of a frame with.
-- A tag with one of the metadata's own names, or over 65,535 bytes.
+- A tag with one of the metadata's own names, or over 65,535 bytes, and one of
+  the tags left out above in two spellings (`creation_time`, `Creation_Time`).
 - `-ss`, `-t`, `-frames:v`, `-fps_mode passthrough`, `-noautorotate` and
   `-movflags`.
 - A packet of 16 MiB, a time past 2^31 ms or a composition time over 24 bits,
@@ -74,11 +75,11 @@ The output appears only when it is complete, as with every command, so nothing
 outside can see that the reading was not paced. One difference can be seen:
 **when the command is stopped before its end, there is no output**, and a file
 that was there before is still there unchanged. FFmpeg leaves the part it has
-written. For this the output has no name in the file system while the command
-waits (`output::to_file_at`), so that no signal can leave a temporary file
-behind until then. Afterwards it is copied to a temporary file beside the output
-and moved into place, as for every command, and a kill in that short time can
-leave the temporary file.
+written. While the command waits, its files have no name in the file system
+(`output::to_file_at`), so stopping it then leaves none behind. As with every
+encode, stopping it earlier, while the encoders run, can leave their temporary
+files beside the output (`.<output>.coreav-<process id>` with endings such as
+`.aac`), and so can a stop while the finished output is copied into place.
 
 `-re` is taken for an encode of one MP4 or MOV file with libx264 to an MP4,
 Matroska or FLV file, without `-ss`, `-t` or `-frames:v`. Matroska states no

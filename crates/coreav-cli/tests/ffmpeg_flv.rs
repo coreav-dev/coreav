@@ -58,6 +58,19 @@ fn coreav(args: &[&str]) -> Command {
     command
 }
 
+/// The output of `command`, which is killed when it waits for a pipe.
+fn in_time(command: &mut Command) -> Output {
+    let mut child = command.spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(30) {
+            child.kill().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
 fn native(args: &[&str]) {
     let output = coreav(args).output().unwrap();
     assert!(output.status.success(), "{args:?}: {output:?}");
@@ -228,6 +241,11 @@ fn other_flv_and_realtime_commands_are_refused() {
     let own = files.path("own.mp4");
     let own_tag = ["-movflags", "use_metadata_tags", "-metadata", "stereo=x"];
     oracle(&[&["-i", &plain, "-c", "copy"][..], &own_tag, &[&own]].concat());
+    let twice = files.path("twice.mp4");
+    // FFmpeg writes this both as the movie's time and as a tag.
+    let date = "Creation_Time=2021-01-02T03:04:05Z";
+    let two = ["-movflags", "use_metadata_tags", "-metadata", date];
+    oracle(&[&["-i", &plain, "-c", "copy"][..], &two, &[&twice]].concat());
     let late = files.path("late.mp4");
     let shift = [
         "-itsoffset",
@@ -243,6 +261,19 @@ fn other_flv_and_realtime_commands_are_refused() {
     let matroska = files.path("in.mkv");
     oracle(&["-i", &plain, "-c", "copy", &matroska]);
 
+    let cover = files.path("cover.mp4");
+    let picture = ["-map", "0", "-map", "0:v", "-c", "copy", "-c:v:1", "png"];
+    let attached = ["-frames:v:1", "1", "-disposition:v:1", "attached_pic"];
+    oracle(&[&["-i", &plain][..], &picture, &attached, &[&cover]].concat());
+    // A title that the probe leaves out.
+    let titled = files.path("titled.mp4");
+    let title = files.path("title.txt");
+    let text = "t".repeat(1_100_000);
+    std::fs::write(&title, format!(";FFMETADATA1\ntitle={text}\n")).unwrap();
+    let with_title = ["-i", &title, "-map_metadata", "1", "-c", "copy"];
+    oracle(&[&["-i", &plain][..], &with_title, &[&titled]].concat());
+    std::fs::remove_file(&title).unwrap();
+
     let refused = |input: &[&str], options: &[&str], output: &str| {
         let output = files.path(output);
         std::fs::write(&output, b"kept").unwrap();
@@ -252,15 +283,17 @@ fn other_flv_and_realtime_commands_are_refused() {
         assert_eq!(std::fs::read(&output).unwrap(), b"kept", "{args:?}");
         std::fs::remove_file(&output).unwrap();
     };
-    for source in [&cut, &own, &late, &matroska] {
+    for source in [&cut, &own, &late, &matroska, &cover, &titled, &twice] {
         refused(&["-i", source], &ENCODE, "out.flv");
     }
+    refused(&["-noautorotate", "-i", &plain], &ENCODE, "out.flv");
     for options in [
         &["-c", "copy"][..],
         &["-c:v", "libx264", "-c:a", "copy"],
         &["-c:v", "libx264", "-c:a", "libmp3lame"],
         &["-c:v", "libx264", "-c:a", "aac", "-t", "0.5"],
         &["-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart"],
+        &["-c:v", "libx264", "-an", "-fps_mode", "passthrough"],
         &["-vn", "-c:a", "aac"],
     ] {
         refused(&["-i", &plain], options, "out.flv");
@@ -322,7 +355,16 @@ fn other_flv_and_realtime_commands_are_refused() {
     left.sort();
     assert_eq!(
         left,
-        ["cut.mp4", "in.mkv", "late.mp4", "own.mp4", "plain.mp4"]
+        [
+            "cover.mp4",
+            "cut.mp4",
+            "in.mkv",
+            "late.mp4",
+            "own.mp4",
+            "plain.mp4",
+            "titled.mp4",
+            "twice.mp4"
+        ]
     );
 }
 
@@ -343,49 +385,73 @@ fn a_named_pipe_is_left_to_the_fallback() {
     ] {
         let output = files.path(output);
         let args = [input, &["-i", &pipe], options, &[&output]].concat();
-        let mut child = coreav(&args).spawn().unwrap();
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status.code();
-            }
-            if start.elapsed() > Duration::from_secs(20) {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert_eq!(status, Some(4), "{args:?}");
+        let run = in_time(&mut coreav(&args));
+        assert_eq!(run.status.code(), Some(4), "{args:?}: {run:?}");
         assert!(!Path::new(&output).exists(), "{args:?}");
     }
 }
 
-/// FFmpeg reads more formats, and `%d` as the frames of a sequence, so an input
-/// that CoreAV cannot read is a refusal and not an error.
+/// Every input that FFmpeg reads and CoreAV does not reaches a working fallback,
+/// a named pipe with nothing read from it.
 #[test]
-fn an_input_that_cannot_be_read_is_left_to_the_fallback() {
+fn an_input_that_only_ffmpeg_reads_is_encoded_by_the_fallback() {
     let files = Files::new("unread");
-    let y4m = files.path("in.y4m");
-    std::fs::write(&y4m, "YUV4MPEG2 W2 H2 F25:1 C420jpeg\nFRAME\n......").unwrap();
-    let kept = files.path("kept.flv");
-    std::fs::write(&kept, "kept").unwrap();
-    for input in [y4m, files.path("in%03d.png")] {
-        for (options, output) in [
+    let plain = files.make("plain.mp4", "25", ["0.4", "0.4"], &[]);
+    let mut inputs = Vec::new();
+    for (name, options) in [
+        ("in.flv", &[][..]),
+        ("in.avi", &[]),
+        ("in.wmv", &[]),
+        ("in.gif", &[]),
+        ("in.m3u8", &[]),
+        ("in.y4m", &["-an"]),
+        ("in.h264", &["-an", "-c", "copy"]),
+        ("in.ts", &["-c", "copy"]),
+        ("in%03d.png", &["-an"]),
+    ] {
+        let input = files.path(name);
+        oracle(&[&["-i", &plain][..], options, &[&input]].concat());
+        inputs.push(input);
+    }
+    let whole = files.path("whole.mp4");
+    let fragments = ["-movflags", "frag_keyframe+empty_moov"];
+    oracle(&[&["-i", &plain, "-c", "copy"][..], &fragments, &[&whole]].concat());
+    let pipe = files.path("in.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    inputs.push(pipe.clone());
+
+    for input in &inputs {
+        for (options, name) in [
             (&[][..], "out.flv"),
             (&["-re"], "out.flv"),
             (&["-re"], "out.mp4"),
             (&["-re"], "out.mkv"),
-            (&[], "kept.flv"),
         ] {
-            let output = files.path(output);
-            let args = [options, &["-i", &input, "-c:v", "libx264", &output]].concat();
-            let run = coreav(&args).output().unwrap();
-            assert_eq!(run.status.code(), Some(4), "{args:?}");
-            assert_eq!(Path::new(&output).exists(), output == kept, "{args:?}");
+            let output = files.path(name);
+            let args = [options, &["-i", input], &ENCODE, &[&output]].concat();
+            let writer = (*input == pipe).then(|| {
+                let copy = ["-c", "exec cat \"$0\" > \"$1\"", &whole, &pipe];
+                Command::new("sh").args(copy).spawn().unwrap()
+            });
+            let fallback = test_oracle::require().ffmpeg();
+            let run = in_time(coreav(&args).env("COREAV_FALLBACK", fallback));
+            if let Some(mut writer) = writer {
+                let _ = writer.kill();
+                writer.wait().unwrap();
+            }
+            let messages = String::from_utf8_lossy(&run.stderr);
+            assert!(run.status.success(), "{args:?}: {messages}");
+            assert!(messages.contains("instead (not native: "), "{args:?}");
+            oracle(&["-i", &output, "-f", "null", "-"]);
+            std::fs::remove_file(&output).unwrap();
         }
     }
-    assert_eq!(std::fs::read(&kept).unwrap(), b"kept");
 }
 
 /// The wait ends when the last packet of the stream that ends first is due,
