@@ -2307,7 +2307,7 @@ on crafted files and the development set:
     ticks, most often where fields follow frames; that rule was not found.
   - Where a joined file starts with a stream of 1,000 frames a second or more by
     its clock, `ffprobe` stops sooner than `coreav`, by a rule that was not found.
-    The average then can miss (5 of 120 files joined from streams of 2 to 20
+    The average then can miss (5 of 118 files joined from streams of 2 to 20
     seconds).
 - Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
   pictures or more state different times that never go back, and their mean step
