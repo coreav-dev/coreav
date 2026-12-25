@@ -18,7 +18,7 @@ fn predict<P: Pixel>(
     bit_depth: BitDepth,
     compound: bool,
     (w, h): (usize, usize),
-) -> Vec<i32> {
+) -> Vec<i16> {
     let (width, height) = (input.size(1, 160), input.size(1, 160));
     let stride = width + input.size(0, 31);
     // The picture can end before the plane that holds it.

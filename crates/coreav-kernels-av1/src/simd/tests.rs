@@ -91,7 +91,7 @@ fn prediction<P: Pixel>(
     bit_depth: BitDepth,
     compound: bool,
     (w, h): (usize, usize),
-) -> Vec<i32> {
+) -> Vec<i16> {
     let (width, height) = (random.range(1, 180) as usize, random.range(1, 180) as usize);
     let stride = width + random.range(0, 40) as usize;
     let data = random.samples::<P>(stride * height, bit_depth);
@@ -125,7 +125,7 @@ fn prediction<P: Pixel>(
     let len = w * h + random.range(0, 3) as usize;
     same(&format!("{block:?} {bit_depth:?} {width} {height}"), || {
         let reference = Plane::new(&data, stride, width, height).unwrap();
-        let mut pred = vec![i32::MIN; len];
+        let mut pred = vec![i16::MIN; len];
         block_inter_prediction(&reference, &block, bit_depth, &mut pred).unwrap();
         pred
     })
@@ -161,7 +161,7 @@ fn inter_edges<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
                 };
                 same(&format!("{block:?} {bit_depth:?} {width} {height}"), || {
                     let reference = Plane::new(&data, width, width, height).unwrap();
-                    let mut pred = vec![i32::MIN; w * h];
+                    let mut pred = vec![i16::MIN; w * h];
                     block_inter_prediction(&reference, &block, bit_depth, &mut pred).unwrap();
                     pred
                 });

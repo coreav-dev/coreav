@@ -153,7 +153,7 @@ fn distance_weights_follow_the_specification() {
 }
 
 /// The compound prediction of a reference whose samples are all `v`.
-fn flat_prediction(v: u16, bit_depth: BitDepth, compound: bool) -> Vec<i32> {
+fn flat_prediction(v: u16, bit_depth: BitDepth, compound: bool) -> Vec<i16> {
     let samples = vec![v; 16 * 16];
     let reference = Plane::new(&samples, 16, 16, 16).unwrap();
     let block = InterBlock {
@@ -182,8 +182,8 @@ fn every_blend_of_two_equal_predictions_of_a_flat_reference_is_the_reference() {
     ] {
         let pred = flat_prediction(v, bit_depth, true);
         assert!(
-            pred.iter()
-                .all(|&p| i64::from(p) == i64::from(v) << inter_post_round(bit_depth, true))
+            pred.iter().all(|&p| i64::from(p) + COMPOUND_BIAS
+                == i64::from(v) << inter_post_round(bit_depth, true))
         );
         let weights = [17u8; 64];
         let mask = Mask {
@@ -219,8 +219,9 @@ fn the_compound_blends_weigh_the_predictions_as_the_specification_does() {
         ),
         (4, 2, 0)
     );
-    let p0: Vec<i32> = (0..16).map(|i| (i * 1000) % 16000).collect();
-    let p1: Vec<i32> = (0..16).map(|i| 16000 - i * 700).collect();
+    let p0: Vec<i16> = (0..16).map(|i| (i * 1000) % 16000).collect();
+    let p1: Vec<i16> = (0..16).map(|i| 16000 - i * 700).collect();
+    let held = |p: &[i16]| -> Vec<i16> { p.iter().map(|v| v - COMPOUND_BIAS as i16).collect() };
     let weights: Vec<u8> = (0..16).map(|i| (i * 4) as u8).collect();
     type Weigh = fn(i64, i64, i64) -> i64;
     let cases: [(Blend<'_>, Weigh); 3] = [
@@ -250,7 +251,18 @@ fn the_compound_blends_weigh_the_predictions_as_the_specification_does() {
         };
         let mut out = vec![0u16; 16];
         let mut plane = PlaneMut::new(&mut out, 4, 4, 4).unwrap();
-        write_compound(&mut plane, 0, 0, 4, 4, [&p0, &p1], 4, blend, bit_depth).unwrap();
+        write_compound(
+            &mut plane,
+            0,
+            0,
+            4,
+            4,
+            [&held(&p0), &held(&p1)],
+            4,
+            blend,
+            bit_depth,
+        )
+        .unwrap();
         for k in 0..16 {
             let want = f(i64::from(p0[k]), i64::from(p1[k]), i64::from(weights[k])).clamp(0, 1023);
             assert_eq!(i64::from(out[k]), want, "{blend:?} {k}");
@@ -261,8 +273,9 @@ fn the_compound_blends_weigh_the_predictions_as_the_specification_does() {
 #[test]
 fn a_subsampled_plane_averages_the_luma_mask() {
     let weights: Vec<u8> = (0..16).map(|i| [0u8, 64, 32, 16][i % 4]).collect();
-    let p0 = vec![64 << 4; 16];
-    let p1 = vec![0; 16];
+    let bias = COMPOUND_BIAS as i16;
+    let p0 = vec![(64 << 4) - bias; 16];
+    let p1 = vec![-bias; 16];
     for (sub_x, sub_y, want) in [(true, false, [32u8, 24]), (true, true, [32, 24])] {
         let mask = Mask {
             weights: &weights,
@@ -305,9 +318,18 @@ fn the_difference_weight_mask_grows_with_the_difference() {
         difference_weight_mask([&p0, &p1], 2, 2, 2, true, bit_depth, &mut mask).unwrap();
         assert_eq!(mask, [26, 25, 1, 25], "{bit_depth:?}");
     }
-    let big = vec![i32::MAX / 2; 4];
+    let big = vec![i16::MAX; 4];
     let mut mask = [0u8; 4];
-    difference_weight_mask([&big, &[0; 4]], 2, 2, 2, false, BitDepth::Eight, &mut mask).unwrap();
+    difference_weight_mask(
+        [&big, &[i16::MIN; 4]],
+        2,
+        2,
+        2,
+        false,
+        BitDepth::Eight,
+        &mut mask,
+    )
+    .unwrap();
     assert_eq!(mask, [64; 4]);
 }
 
