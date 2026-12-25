@@ -55,7 +55,8 @@ fn decode(
     block: Block,
     output: &mut [i16],
 ) -> Result<Decoded> {
-    residual::decode_with(bmi, cabac, contexts, block, output)
+    let _ = bmi;
+    residual::decode_with(crate::cabac::Portable, cabac, contexts, block, output)
 }
 
 /// The tables `decision` reads, together so that one register addresses both. The alignment
