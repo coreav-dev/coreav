@@ -34,8 +34,7 @@ def arm(p=0, b=0, cp=2, cb=2, a=0):
     return dict(BIN='knob', P=p, B=b, CP=cp, CB=cb, A=a)
 
 
-ARMS = {n: dict(k) for n, k in dict(
-    base=dict(BIN='main'), prod=dict(BIN='prod'), d50=dict(BIN='knob', K=128, A=400, D=50)).items()}
+ARMS = {n: dict(BIN='knob', K=128, A=400, D=50, I=i) for n, i in dict(base=0, i0=1, i1=2, i2=3).items()}
 CLIPS = os.environ.get('CLIPS', 'short').split()
 
 
@@ -190,3 +189,30 @@ def features(source, frames):
         return dict(blocks=W * H // 16, rows=list(pool.map(one, range(len(low)))))
 
 
+def changes(source, frames):
+    """Mean luma and, one to eight pictures after each of the first 40, the matched cost over the flat cost."""
+    W, H = w // 16 * 4, h // 16 * 4
+    data = numpy.memmap(source, dtype=numpy.uint8, mode='r')[:frames * SIZE].reshape(-1, SIZE)
+    low = [d[:w * h].reshape(h, w)[:H * 4, :W * 4].reshape(H, 4, W, 4).astype(numpy.float64).mean((1, 3)) for d in data[:frames]]
+    blocks = lambda x: x.reshape(H // 4, 4, W // 4, 4).sum((1, 3))
+    rows = []
+    for i in range(0, min(40, frames)):
+        cur = low[i]
+        flat = blocks(abs(cur - numpy.kron(blocks(cur) / 16, numpy.ones((4, 4))))).sum()
+        row = dict(at=i, flat=float(flat / (W * H)), mean=float(cur.mean()))
+        for d in (1, 4, 8) if i in (0, 32) else (1,):
+            if i + d >= len(low):
+                continue
+            R, best = 3, None
+            pad = numpy.pad(cur, R, mode='edge')
+            for dy in range(-R, R + 1):
+                for dx in range(-R, R + 1):
+                    c = blocks(abs(low[i + d] - pad[R + dy:R + dy + H, R + dx:R + dx + W]))
+                    best = c if best is None else numpy.minimum(best, c)
+            row[f'ch{d}'] = float(best.sum() / (flat + 1))
+            row[f'br{d}'] = float(abs(low[i + d].mean() - cur.mean()))
+        rows.append(row)
+    return rows
+
+
+(out / 'changes.json').write_text(json.dumps(dict(label=label, gop=gop, rows=changes(work / f'{label}.yuv', (work / f'{label}.yuv').stat().st_size // SIZE))))
