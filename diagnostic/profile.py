@@ -6,6 +6,7 @@ import platform
 import re
 import subprocess
 import sys
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -36,7 +37,7 @@ def main():
         (out / 'results.json').write_text(json.dumps(report, indent=1))
 
     try:
-        for frames, tag in ((args.frames, 'perf'), (args.count_frames, 'count')):
+        for frames, tag in ((args.frames, 'perf'),):
             pool = ref.round_files.pool()
             pool.limits.max_requests = 600
             pool.limits.max_bytes = 6 << 30
@@ -44,39 +45,42 @@ def main():
             prepared.mkdir(parents=True, exist_ok=True)
             selected = argparse.Namespace(only=wanted, frames=frames)
             for identity, source, _ in ref.inputs(selected, oracle, prepared, pool):
-                row = dict(id=identity, tag=tag)
+                row = dict(id=identity, bytes=source.stat().st_size, arms={})
                 try:
                     ident = ref.verify(args.bin, oracle, source, timeout=900)
-                    row.update(frames=ident['frames'], depth=ident['depth'])
-                    cmd = ['taskset', '-c', str(cpu), args.bin, source, 'decode', '1']
-                    if tag == 'perf':
-                        walls = []
-                        for _ in range(3):
-                            stdout, receipt = ref.command(cmd, timeout=900)
-                            ref.check_work('coreav', stdout, ident['frames'])
-                            walls.append(receipt['wall'])
-                        info = json.loads(stdout)
-                        row.update(walls=walls, thread_limit=info['thread_limit'], max_workers=info['max_workers'],
-                                   bins=info['bins'])
-                        data = out / f'{identity}.perf'
-                        ref.command([args.perf, 'record', '-e', 'cpu-clock', '-F', '4000', '-o', data, '--'] + cmd,
-                                    timeout=1800)
+                    row['identity'] = ident
+
+                    def ffmpeg(threads):
+                        command = ref.ffmpeg_command(oracle.ffmpeg, source, True, ['-f', 'null', '-'])
+                        command[command.index('-threads') + 1] = str(threads)
+                        return command
+
+                    commands = {f'native_{t}': [args.bin, source, 'decode', str(t)] for t in (1, 4)}
+                    commands |= {f'ffmpeg_{t}': ffmpeg(t) for t in (1, 4)}
+                    calls = {name: [] for name in commands}
+                    for repeat in range(-1, 9):
+                        for name, command in commands.items():
+                            start = time.perf_counter()
+                            child = subprocess.Popen(list(map(str, command)), stdout=subprocess.DEVNULL,
+                                                     stderr=subprocess.DEVNULL, env=ref.CHILD_ENV)
+                            _, status, usage = os.wait4(child.pid, 0)
+                            if status:
+                                raise ValueError('run_failed')
+                            if repeat >= 0:
+                                calls[name].append(dict(wall=time.perf_counter() - start, user=usage.ru_utime,
+                                    system=usage.ru_stime, faults=usage.ru_minflt,
+                                    voluntary=usage.ru_nvcsw, involuntary=usage.ru_nivcsw))
+                    row['calls'] = calls
+                    stdout, _ = ref.command(list(map(str, commands['native_4'])), timeout=900)
+                    row['info'] = json.loads(stdout)
+                    for name, command in commands.items():
+                        data = out / f'{identity}-{name}.perf'
+                        ref.command([args.perf, 'record', '-e', 'cpu-clock', '-F', '4000', '-o', data, '--']
+                                    + list(map(str, command)), timeout=1800)
                         text, _ = ref.command([args.perf, 'report', '-i', data, '--no-children', '--sort', 'dso,symbol',
                                                '--stdio', '--percent-limit', '0.02'], timeout=900)
-                        (out / f'{identity}-perf.txt').write_bytes(text)
+                        (out / f'{identity}-{name}.txt').write_bytes(text)
                         data.unlink()
-                    else:
-                        count = out / f'{identity}.callgrind'
-                        stdout, _ = ref.command(['taskset', '-c', str(cpu), 'valgrind', '--tool=callgrind',
-                            '--error-exitcode=99', '--cache-sim=no', '--branch-sim=no', '--collect-jumps=no',
-                            '--dump-instr=no', f'--callgrind-out-file={count}'] + cmd[3:], timeout=7200)
-                        ref.check_work('coreav', stdout, ident['frames'])
-                        total = re.search(r'^summary: (\d+)\s*$', count.read_text(), re.M)
-                        row['instructions'] = int(total[1])
-                        for inclusive in ('yes', 'no'):
-                            data, _ = ref.command(['callgrind_annotate', '--auto=no', '--inclusive=' + inclusive,
-                                '--show=Ir', '--threshold=99.5', count], timeout=900)
-                            (out / f'{identity}-{inclusive}.txt').write_bytes(data)
                 except subprocess.CalledProcessError as error:
                     row['failure'] = dict(code=error.returncode, stderr=(error.stderr or b'').decode(errors='replace')[-2000:],
                                           stdout=(error.stdout or b'').decode(errors='replace')[-1000:])
