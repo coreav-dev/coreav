@@ -334,6 +334,36 @@ fn damaged_sei_headers_fail_only_with_hash_checks_on() -> Result<()> {
 }
 
 #[test]
+fn sei_keeps_its_framing_rules_with_hash_checks_on() -> Result<()> {
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let backend = NativeHevc::with_options(NativeOptions {
+        check_picture_hashes: true,
+        ..NativeOptions::default()
+    });
+    let hash = [132, 7, 1, 0x59, 0xca, 0x77, 0xb4, 0xcc, 0x8d, 0x80];
+    let mut padded = pcm::escaped(40, &hash);
+    padded.push(0);
+    let data = access_unit(fixture.sets.iter().chain([&fixture.nal, &padded]), true);
+    let mut stream = StreamConfig::new(Codec::Hevc);
+    stream.config = Some(configuration(&fixture.sets, 8));
+    let mut decoder = backend.open(&stream, &Limits::default())?;
+    decoder.send_packet(&packet(&data, None, false))?;
+    decoder.send_eof()?;
+    assert!(decoder.receive_frame()?.is_some());
+
+    let mut prefix_as_suffix = configuration(&fixture.sets, 8);
+    prefix_as_suffix.data[22] += 1;
+    prefix_as_suffix.data.extend([40, 0, 1, 0, 2, 78, 1]);
+    stream.config = Some(prefix_as_suffix);
+    let error = backend.open(&stream, &Limits::default()).err();
+    assert_eq!(
+        error.map(|error| error.message),
+        Some("hvcC array NAL type mismatch".into())
+    );
+    Ok(())
+}
+
+#[test]
 fn malformed_or_multi_picture_access_units_close_after_valid_output() -> Result<()> {
     let fixture = pcm::pcm_fixture(8, 8, false)?;
     for (bad, outputs) in [
