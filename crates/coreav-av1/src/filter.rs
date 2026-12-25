@@ -419,6 +419,21 @@ impl<'a> Frame<'a> {
         lvl_seg
     }
 
+    /// The index of the CDEF strengths `cdef_idx` names, or `None` when they
+    /// change no sample: -1 stands for no filtering, and strengths of 0 give
+    /// every sample back as it is.
+    fn cdef_strengths(&self, cdef_idx: i8) -> Option<usize> {
+        let idx = usize::try_from(cdef_idx).ok()?;
+        let cdef = &self.hdr.cdef;
+        let strengths = [
+            &cdef.y_pri_strength,
+            &cdef.y_sec_strength,
+            &cdef.uv_pri_strength,
+            &cdef.uv_sec_strength,
+        ];
+        strengths.iter().any(|&s| at(s, idx) != 0).then_some(idx)
+    }
+
     /// The CDEF block process (7.15.1) for the 8x8 block at `(r, c)`, from
     /// `src`, rows of `CurrFrame`, to `dst`, which holds the same
     /// samples there.
@@ -431,6 +446,8 @@ impl<'a> Frame<'a> {
         c: usize,
         idx: usize,
     ) -> Result<()> {
+        let cdef = &self.hdr.cdef;
+        let [y_pri, uv_pri] = [&cdef.y_pri_strength, &cdef.uv_pri_strength].map(|s| at(s, idx));
         let skip = [(r, c), (r + 1, c), (r, c + 1), (r + 1, c + 1)]
             .iter()
             .all(|&(row, col)| blocks.mi(row, col).skip);
@@ -438,15 +455,19 @@ impl<'a> Frame<'a> {
             return Ok(());
         }
         let coeff_shift = self.bit_depth.bits() - 8;
-        let (y_dir, var) = cdef_direction(
-            self.cdef_source(src, 0)?,
-            c * MI_SIZE,
-            r * MI_SIZE - src.first_row(0),
-            self.bit_depth,
-        )
-        .ok_or(FILTER_ERROR)?;
-        let cdef = &self.hdr.cdef;
-        let pri_str = i64::from(at(&cdef.y_pri_strength, idx)) << coeff_shift;
+        // Only the primary filters have a direction.
+        let (y_dir, var) = if y_pri == 0 && uv_pri == 0 {
+            (0, 0)
+        } else {
+            cdef_direction(
+                self.cdef_source(src, 0)?,
+                c * MI_SIZE,
+                r * MI_SIZE - src.first_row(0),
+                self.bit_depth,
+            )
+            .ok_or(FILTER_ERROR)?
+        };
+        let pri_str = i64::from(y_pri) << coeff_shift;
         let sec_str = i64::from(at(&cdef.y_sec_strength, idx)) << coeff_shift;
         let dir = if pri_str == 0 { 0 } else { y_dir };
         let var_str = if var >> 6 != 0 {
@@ -476,7 +497,7 @@ impl<'a> Frame<'a> {
         if self.num_planes == 1 {
             return Ok(());
         }
-        let pri_str = i64::from(at(&cdef.uv_pri_strength, idx)) << coeff_shift;
+        let pri_str = i64::from(uv_pri) << coeff_shift;
         let sec_str = i64::from(at(&cdef.uv_sec_strength, idx)) << coeff_shift;
         let dir = if pri_str == 0 {
             0
@@ -510,6 +531,10 @@ impl<'a> Frame<'a> {
         c: usize,
         strength: CdefStrength,
     ) -> Result<()> {
+        // The filter process then gives every sample back as it is.
+        if strength.pri == 0 && strength.sec == 0 {
+            return Ok(());
+        }
         let (sub_x, sub_y) = self.subsampling(plane);
         let first = src.first_row(plane);
         let rows = first..src.end(plane);
@@ -837,9 +862,11 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
         let rows = self.cdef..end.max(self.cdef);
         self.cdef = rows.end;
         let filtered = rows.clone().step_by(2).any(|r| {
-            (0..mi_cols)
-                .step_by(16)
-                .any(|c| self.f.blocks.cdef_idx(r, c) != -1)
+            (0..mi_cols).step_by(16).any(|c| {
+                self.f
+                    .cdef_strengths(self.f.blocks.cdef_idx(r, c))
+                    .is_some()
+            })
         });
         if !filtered {
             return Ok(());
@@ -854,7 +881,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
         for r in rows.step_by(2) {
             for c64 in (0..mi_cols).step_by(16) {
                 let blocks = self.f.blocks.tile_at(r, c64).ok_or(FILTER_ERROR)?;
-                let Ok(idx) = usize::try_from(blocks.cdef_idx(r, c64)) else {
+                let Some(idx) = self.f.cdef_strengths(blocks.cdef_idx(r, c64)) else {
                     continue;
                 };
                 for c in (c64..mi_cols.min(c64 + 16)).step_by(2) {
@@ -1131,6 +1158,95 @@ mod tests {
         let units = rows.units.iter().flatten();
         let units: usize = units.map(|u| u.units.capacity()).sum();
         (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
+    }
+
+    /// Every mix of CDEF strengths that are all 0 and that are not, on flat
+    /// and on textured blocks, against [`Frame::whole`], which filters them
+    /// all.
+    #[test]
+    fn cdef_leaves_out_only_what_changes_nothing() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut changed = [0; 16];
+        for (k, frame) in frames(23, 96).into_iter().enumerate() {
+            let (seq, mut hdr) = (frame.seq, frame.hdr);
+            let sub = (
+                usize::from(seq.color.subsampling_x),
+                usize::from(seq.color.subsampling_y),
+            );
+            hdr.loop_filter.level = [0; 4];
+            hdr.size.use_superres = false;
+            hdr.size.upscaled_width = hdr.size.frame_width;
+            hdr.loop_restoration.types = [RestorationType::None; 3];
+            let mix = k % 16;
+            let mut strength = |bit: usize, most: u64| {
+                std::array::from_fn(|_| {
+                    let on = (mix >> bit) & 1 == 1 && below(3) > 0;
+                    if on { 1 + below(most) as u8 } else { 0 }
+                })
+            };
+            hdr.cdef.damping = 3 + (k % 4) as u8;
+            hdr.cdef.y_pri_strength = strength(0, 15);
+            hdr.cdef.y_sec_strength = strength(1, 2);
+            hdr.cdef.uv_pri_strength = strength(2, 15);
+            hdr.cdef.uv_sec_strength = strength(3, 2);
+            if seq.color.num_planes() == 1 {
+                (hdr.cdef.uv_pri_strength, hdr.cdef.uv_sec_strength) = ([0; 8], [0; 8]);
+            }
+            let mut blocks = FrameBlocks::new(&hdr, sub).unwrap();
+            let (rows, cols) = blocks.mi_dims();
+            for tile in 0..hdr.tile_info.num_tiles() {
+                let tile = blocks.tile_mut(tile).unwrap();
+                for (r, c) in (0..rows)
+                    .step_by(16)
+                    .flat_map(|r| (0..cols).step_by(16).map(move |c| (r, c)))
+                {
+                    if let Some(idx) = tile.cdef_slot(r, c) {
+                        *idx = below(9) as i8 - 1;
+                    }
+                }
+            }
+            let mut samples = Samples::new(&seq, &hdr).unwrap();
+            let most = (1 << seq.color.bit_depth) - 1;
+            for plane in 0..seq.color.num_planes() {
+                for y in 0..samples.sizes()[plane].1 {
+                    let mut value = |x: usize| {
+                        let flat = 40 + 8 * ((x / 8 + y / 8) % 5) as u64;
+                        let noise = if (x / 16 + y / 16) % 3 == 0 {
+                            0
+                        } else {
+                            below(24)
+                        };
+                        (flat + noise).min(most)
+                    };
+                    match &mut samples {
+                        Samples::Eight(p) => {
+                            let row = p.row_mut(plane, y).unwrap();
+                            (0..row.len()).for_each(|x| row[x] = value(x) as u8);
+                        }
+                        Samples::High(p) => {
+                            let row = p.row_mut(plane, y).unwrap();
+                            (0..row.len()).for_each(|x| row[x] = value(x) as u16);
+                        }
+                    }
+                }
+            }
+            let before = samples.try_clone().unwrap();
+            let after = postfilter(&seq, &hdr, &blocks, samples).unwrap();
+            let same = match (&before, &after) {
+                (Samples::Eight(a), Samples::Eight(b)) => a == b,
+                (Samples::High(a), Samples::High(b)) => a == b,
+                _ => false,
+            };
+            changed[mix] += usize::from(!same);
+        }
+        assert_eq!(changed[0], 0);
+        assert!(changed[1..].iter().all(|&n| n > 0), "{changed:?}");
     }
 
     #[test]
