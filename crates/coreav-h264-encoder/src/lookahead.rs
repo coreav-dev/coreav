@@ -38,6 +38,7 @@ pub(crate) struct Costs {
     /// blocks the vectors point at, as in a fade but not where the picture
     /// only moves.
     pub(crate) brightness_changes: bool,
+    pub(crate) uniform: bool,
 }
 
 impl Lowres {
@@ -191,7 +192,7 @@ impl Lowres {
     /// Compares each macroblock with the block of `reference` at its vector
     /// in `vectors`.
     pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<Costs> {
-        let (mut inter, mut intra, mut change) = (0u64, 0u64, 0i64);
+        let (mut inter, mut intra, mut change, mut raw) = (0u64, 0u64, 0i64, 0u64);
         for (at, (mx, my)) in vectors.iter().enumerate() {
             let columns = (self.width / 4).max(1);
             let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
@@ -204,8 +205,11 @@ impl Lowres {
             inter += u64::from(sad(block, other).min(flat));
             intra += u64::from(flat);
             change += i64::from(sum) - i64::from(predicted);
+            raw += u64::from(sad(block, other));
         }
+        if std::env::var("EXP_SHOW").is_ok() { println!("coherence {} change {}", change.unsigned_abs() * 100 / raw.max(1), change.unsigned_abs() * 16 / (vectors.len() as u64 * 16).max(1)); }
         Ok(Costs {
+            uniform: change.unsigned_abs() >= vectors.len() as u64 * 8 && change.unsigned_abs() * 100 >= raw * crate::codec::knob("EXP_D") as u64,
             inter,
             intra,
             brightness_changes: change.unsigned_abs() >= vectors.len() as u64 * 8,

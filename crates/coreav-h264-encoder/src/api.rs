@@ -1086,7 +1086,7 @@ impl Encoder {
                 .iter()
                 .chain([look])
                 .any(|picture| picture.costs.brightness_changes);
-        codec::FADE.store(!idr && brightness_changes, std::sync::atomic::Ordering::Relaxed);
+        codec::FADE.store(!idr && (self.reorders() == 0 || held.iter().chain([look]).any(|p| p.costs.uniform)), std::sync::atomic::Ordering::Relaxed);
         let slice = syntax::Slice {
             idr,
             b: false,
