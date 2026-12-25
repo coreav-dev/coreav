@@ -152,6 +152,8 @@ pub enum Job {
         streams: Vec<usize>,
         /// Matroska source rather than ISO media.
         matroska: bool,
+        /// The source's tags.
+        tags: coreav_isobmff_write::mkv_output::SourceTags,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -727,7 +729,7 @@ fn plan_and_write(
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
         if let Ok(large) = large
-            && encodes_audio_alone(&command, &large.report)
+            && (probed.is_ok() || encodes_audio_alone(&command, &large.report))
         {
             probed = Ok(large.report);
         }
@@ -867,15 +869,27 @@ fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool
         Ok(report) => {
             report.tags_incomplete
                 && command.map_metadata == args::MapMetadata::Default
-                && encodes_audio_alone(command, report)
+                && (encodes_audio_alone(command, report) || copies_to_matroska(command, report))
         }
         Err(failure) => element_too_large(failure),
     }
 }
 
-/// Whether the output is encoded audio and nothing else. Other outputs plan
+/// Whether the output is encoded audio and nothing else. Other encodes plan
 /// without the large tags, as tags they cannot keep would refuse the command.
 fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
+    every_codec(command, report, |codec| {
+        matches!(codec, Some(Codec::Audio(_)))
+    })
+}
+
+/// Whether the output is a copy whose writer keeps every tag.
+fn copies_to_matroska(command: &Command, report: &Report) -> bool {
+    command.muxer.matroska().is_some()
+        && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
+}
+
+fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
     let Ok(selected) = select(command, &report.streams) else {
         return false;
     };
@@ -883,9 +897,7 @@ fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
         .iter()
         .filter_map(|&index| Some((index, report.streams.get(index)?)))
         .collect();
-    codecs(command, &output)
-        .iter()
-        .all(|codec| matches!(codec, Some(Codec::Audio(_))))
+    codecs(command, &output).iter().all(is)
 }
 
 fn probe_failure(failure: Failure) -> Stop {
@@ -1296,7 +1308,14 @@ pub fn plan(
                 "seeking or trimming into Matroska output",
             ));
         }
+        let tracks = selected
+            .iter()
+            .map(|&index| report.streams.get(index).map(|s| s.tags.clone()));
         return Ok(Job::MatroskaOutput {
+            tags: coreav_isobmff_write::mkv_output::SourceTags {
+                file: report.format_tags.clone(),
+                tracks: tracks.map(Option::unwrap_or_default).collect(),
+            },
             streams: selected,
             matroska: container == Container::Matroska,
         });
@@ -3105,7 +3124,11 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 written => written,
             }
         }
-        Job::MatroskaOutput { streams, matroska } => {
+        Job::MatroskaOutput {
+            streams,
+            matroska,
+            tags,
+        } => {
             let source = coreav_isobmff::BufferedSource::new(
                 FileSource::open(input).map_err(WriteFailure::from)?,
             );
@@ -3118,6 +3141,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .matroska()
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
+                    tags: Some(tags.clone()),
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),

@@ -7,7 +7,8 @@ use std::time::Instant;
 use coreav_isobmff_write::ExtractError;
 use coreav_mkv::DocType;
 use coreav_mkv::write::{
-    CodecId, Media, Metadata, Options, Packet, Tag, Track, plan_with_metadata,
+    CodecId, Media, Metadata, Options, Packet, Tag, Track, duration_tag, plan_with_metadata,
+    source_tags,
 };
 
 use crate::audio::{EncodedAudio, MAX_TAG_BYTES};
@@ -59,34 +60,6 @@ fn times(audio: &EncodedAudio) -> Option<(Vec<Packet>, u64)> {
     Some((packets, u64::try_from(last).ok()?))
 }
 
-/// The title of a tag list and its other tags under the names the pinned
-/// FFmpeg gives them in Matroska.
-fn named(
-    track: Option<usize>,
-    tags: &[(String, String)],
-    left_out: &[&str],
-) -> (Option<String>, Vec<Tag>) {
-    let mut title = None;
-    let mut out = Vec::new();
-    for (key, value) in tags {
-        let name = key.to_ascii_uppercase().replace(' ', "_");
-        if name == "TITLE" {
-            title = Some(value.clone());
-        } else if !left_out.contains(&name.as_str()) {
-            out.push(Tag {
-                track,
-                name: match name.as_str() {
-                    "TRACK" => "PART_NUMBER".to_owned(),
-                    "PERFORMER" => "LEAD_PERFORMER".to_owned(),
-                    _ => name,
-                },
-                value: value.clone(),
-            });
-        }
-    }
-    (title, out)
-}
-
 fn failed(error: coreav_mkv::Error) -> Error {
     match error {
         coreav_mkv::Error::Io(kind) => Error::Remux(ExtractError::Write(kind)),
@@ -117,7 +90,7 @@ impl EncodedAudio {
         let language = stream_tags
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("language"));
-        let (title, mut tags) = named(
+        let (title, mut tags) = source_tags(
             None,
             file_tags,
             &[
@@ -128,7 +101,7 @@ impl EncodedAudio {
                 "STEREO_MODE",
             ],
         );
-        let (name, stream) = named(
+        let (name, stream) = source_tags(
             Some(0),
             stream_tags,
             &[
@@ -139,24 +112,14 @@ impl EncodedAudio {
                 "STEREO_MODE",
             ],
         );
-        let own = |name: &str, value: String| Tag {
+        tags.push(Tag {
             track: Some(0),
-            name: name.to_owned(),
-            value,
-        };
-        tags.push(own("ENCODER", self.encoder_tag()));
+            name: "ENCODER".to_owned(),
+            language: None,
+            value: self.encoder_tag(),
+        });
         tags.extend(stream);
-        let (minutes, seconds) = (end / 60_000, end % 60_000);
-        tags.push(own(
-            "DURATION",
-            format!(
-                "{:02}:{:02}:{:02}.{:03}000000",
-                minutes / 60,
-                minutes % 60,
-                seconds / 1000,
-                seconds % 1000
-            ),
-        ));
+        tags.push(duration_tag(0, end));
         let delay = u64::try_from(ns(i64::from(self.summary.pre_skip))).map_err(|_| overflow())?;
         let tracks = [Track {
             codec: CodecId::Opus,

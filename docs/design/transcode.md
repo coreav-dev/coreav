@@ -653,6 +653,13 @@ media time the priming count. Section 4.3.2 leaves whole-playback priming
 removal to the edit list. The encoder receives that presentation once,
 not the source's padded final frame.
 
+The pinned FFmpeg reads no samples at all from an Opus MP4 track whose edit is
+no longer than the pre-skip: 312 samples, or 6.5 ms. Its own files that start at
+time 0 have such an edit too. CoreAV writes the same edit and `decode-audio`
+returns every sample. For audio that starts later FFmpeg writes an edit without
+the priming, reads 648 samples from it, and so presents the priming. That
+contradicts section 4.4, so CoreAV does not write it.
+
 `coreav transcode --audio opus [--audio-bitrate KBPS]` encodes one audio
 stream to Opus (RFC 6716) with libopus, as policy record 0042 allows an
 encoder backend: a crate of its own, `coreav-backend-libopus`, built only
@@ -1188,8 +1195,10 @@ and bit rates, and the number of samples the pinned FFmpeg decodes.
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.
 An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
 with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
-Matroska title made the first read fail. Every other output plans without the
-long tags: it could not keep them, and would refuse the command for them.
+Matroska title made the first read fail. A copy to WebM or Matroska does so for
+a tag, not for a title, which stays refused over 1 MiB. Every other output plans
+without the long tags: it could not keep them, and would refuse the command for
+them.
 `coreav ffprobe` reads the sections it prints with this limit: see "Long tags" in
 [compat-cli.md](compat-cli.md).
 
@@ -1211,8 +1220,8 @@ long tags: it could not keep them, and would refuse the command for them.
 - The elements in long Matroska tags count towards `max_elements` too. When
   that ends the second read, the first one's report is used, without the long
   tags.
-- Past the limit, Ogg and MP3 output leaves the tag out, and WebM and Matroska
-  output is refused.
+- Past the limit, Ogg and MP3 output and a Matroska copy leave the tag out, and
+  an encode to WebM or Matroska is refused.
 - The Matroska reader cannot leave out a title. A command that cannot read one
   is refused: past the limit for these four outputs, over 1 MiB for the others.
 

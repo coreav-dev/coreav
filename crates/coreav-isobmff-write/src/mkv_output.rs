@@ -7,7 +7,7 @@ mod tests;
 
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
-use coreav_mkv::write::{Media, Options, Packet, Track};
+use coreav_mkv::write::{Media, Metadata, Options, Packet, Track, duration_tag, source_tags};
 use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
@@ -27,6 +27,17 @@ pub struct OutputOptions {
     pub doc_type: DocType,
     /// Source stream positions in output order, or all readable tracks.
     pub streams: Option<Vec<usize>>,
+    /// The source's tags to write, or none.
+    pub tags: Option<SourceTags>,
+}
+
+/// Tags of a source, each a name and its text. The caller bounds them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceTags {
+    /// Those of the file.
+    pub file: Vec<(String, String)>,
+    /// Those of each output track, in output order.
+    pub tracks: Vec<Vec<(String, String)>>,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -411,17 +422,22 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             replaced: t.replaced,
         })
         .collect();
-    let (headers, prefixes): (Vec<_>, Vec<_>) =
+    let (mut headers, prefixes): (Vec<_>, Vec<_>) =
         tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
-    let plan = coreav_mkv::write::plan(
+    let metadata = options.tags.as_ref().map_or_else(
+        || Ok(Metadata::default()),
+        |tags| describe(tags, &mut headers, &packets),
+    )?;
+    let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
         &packets,
         Options {
             doc_type: options.doc_type,
             ..Options::default()
         },
-        mkv_limits,
+        &metadata,
+        &with_room_for(&metadata, &headers, mkv_limits),
     )?;
     let mut buffer = [0u8; 65536];
     let bytes_written = plan.write(out, |index, out| {
@@ -464,6 +480,85 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         bytes_written,
         tracks: summaries,
     })
+}
+
+/// The source's tags as the pinned FFmpeg copies them: a stream's title is
+/// its track's name, and each track states its own end. Where that is not
+/// known, a source's `DURATION` stays.
+fn describe(
+    tags: &SourceTags,
+    headers: &mut [Track],
+    packets: &[Packet],
+) -> Result<Metadata, Error> {
+    let left_out = [
+        "CREATION_TIME",
+        "ENCODER",
+        "DURATION",
+        "ENCODING_TOOL",
+        "STEREO_MODE",
+    ];
+    let (title, mut out) = source_tags(None, &tags.file, &left_out);
+    let mut lasts = vec![None; headers.len()];
+    let mut ends = vec![0; headers.len()];
+    for packet in packets {
+        let track = packet.track;
+        let delay = headers.get(track).ok_or_else(overflow)?.codec_delay_ns;
+        let last = lasts.get_mut(track).ok_or_else(overflow)?;
+        *last = (*last).max(Some((packet.pts_ns, packet.duration_ns)));
+        let shown = i128::from(packet.duration_ns.unwrap_or(0))
+            - i128::from(packet.discard_padding_ns.unwrap_or(0).max(0));
+        let end = ends.get_mut(track).ok_or_else(overflow)?;
+        *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
+    }
+    for (index, header) in headers.iter_mut().enumerate() {
+        let source = tags.tracks.get(index).map_or(&[][..], Vec::as_slice);
+        let mut left_out = vec!["CREATION_TIME", "LANGUAGE", "STEREO_MODE"];
+        let mut duration = None;
+        if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
+            let end = u64::try_from((end + 500_000) / 1_000_000).map_err(|_| overflow())?;
+            left_out.push("DURATION");
+            duration = Some(duration_tag(index, end));
+        }
+        let (name, tags) = source_tags(Some(index), source, &left_out);
+        header.name = name.or(header.name.take());
+        match source.iter().find(|(key, _)| key == "language") {
+            None => "und".clone_into(&mut header.language),
+            Some((_, language))
+                if language.len() == 3 && language.bytes().all(|b| b.is_ascii_lowercase()) =>
+            {
+                header.language.clone_from(language);
+            }
+            // The writer takes the source's own, or refuses it.
+            Some(_) => {}
+        }
+        out.extend(tags);
+        out.extend(duration);
+    }
+    Ok(Metadata {
+        title,
+        tags: out,
+        duration_ns: None,
+    })
+}
+
+/// `limits` with room for the titles and the tags, which the caller bounds.
+fn with_room_for(
+    metadata: &Metadata,
+    headers: &[Track],
+    limits: &coreav_mkv::Limits,
+) -> coreav_mkv::Limits {
+    let names = headers.iter().map(|header| &header.name);
+    let titles = names.chain([&metadata.title]).flatten().map(String::len);
+    let tags = metadata.tags.iter().flat_map(|tag| {
+        let language = tag.language.as_ref().map_or(0, String::len);
+        [tag.name.len(), tag.value.len(), language]
+    });
+    let room: u64 = titles.chain(tags).map(|bytes| bytes as u64 + 64).sum();
+    coreav_mkv::Limits {
+        max_element_bytes: limits.max_element_bytes.saturating_add(room),
+        max_retained_bytes: limits.max_retained_bytes.saturating_add(room),
+        ..*limits
+    }
 }
 
 fn cadence(t: &mut InputTrack) {

@@ -7,7 +7,8 @@
 )]
 
 use coreav_mkv::write::{
-    CodecId, Media, Metadata, Options, Packet, Tag, Track, plan, plan_with_metadata,
+    CodecId, Media, Metadata, Options, Packet, Tag, Track, duration_tag, plan, plan_with_metadata,
+    source_tags,
 };
 use coreav_mkv::{
     Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe, probe_with_metadata,
@@ -405,10 +406,66 @@ fn a_remainder_shorter_than_half_a_tick_keeps_its_exact_trim() {
 }
 
 #[test]
+fn source_tags_take_matroska_names_and_languages() {
+    let source: Vec<_> = [
+        ("title", "Name"),
+        ("track", "3/7"),
+        ("performer", "P"),
+        ("album artist", "A"),
+        ("comment-fre", "C"),
+        ("title-eng", "T"),
+        ("encoder", "E"),
+        ("note-xy", "N\0rest"),
+    ]
+    .map(|(key, value)| (key.to_owned(), value.to_owned()))
+    .to_vec();
+    let (title, tags) = source_tags(Some(0), &source, &["ENCODER"]);
+    assert_eq!(title.as_deref(), Some("Name"));
+    let tracks = [opus()];
+    let metadata = Metadata {
+        title,
+        tags: [tags, vec![duration_tag(0, 3_723_004)]].concat(),
+        duration_ns: None,
+    };
+    let limits = Limits::default();
+    let packets = [packet(0, 0, true)];
+    let layout =
+        plan_with_metadata(&tracks, &packets, Options::default(), &metadata, &limits).unwrap();
+    let mut data = Vec::new();
+    layout
+        .write(&mut data, |_, out| {
+            out.write_all(&[1, 2, 3]).map_err(|e| Error::Io(e.kind()))
+        })
+        .unwrap();
+    let segment = probe_with_metadata(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+    let read: Vec<_> = segment.tags[0]
+        .simple_tags
+        .iter()
+        .map(|t| {
+            let text = t.string.as_deref().unwrap();
+            (t.name.as_str(), t.language.as_deref(), text)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            ("PART_NUMBER", None, "3/7"),
+            ("LEAD_PERFORMER", None, "P"),
+            ("ALBUM_ARTIST", None, "A"),
+            ("COMMENT", Some("fre"), "C"),
+            ("TITLE", Some("eng"), "T"),
+            ("NOTE-XY", None, "N"),
+            ("DURATION", None, "01:02:03.004000000"),
+        ]
+    );
+}
+
+#[test]
 fn title_tags_and_duration_describe_the_file_and_its_tracks() {
     let tag = |track, name: &str, value: &str| Tag {
         track,
         name: name.to_owned(),
+        language: None,
         value: value.to_owned(),
     };
     let tracks = [video(CodecId::Vp9), opus()];

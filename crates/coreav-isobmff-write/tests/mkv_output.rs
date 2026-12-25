@@ -12,7 +12,7 @@ mod common;
 mod mkv;
 mod movies;
 use coreav_isobmff::{Limits, SliceSource};
-use coreav_isobmff_write::mkv_output::{OutputOptions, copied_audio, write_output};
+use coreav_isobmff_write::mkv_output::{OutputOptions, SourceTags, copied_audio, write_output};
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, Replacement, ReplacementSample, Replacements,
 };
@@ -23,6 +23,7 @@ fn options() -> OutputOptions {
         matroska_source: false,
         doc_type: DocType::Matroska,
         streams: None,
+        tags: None,
     }
 }
 fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {
@@ -39,6 +40,51 @@ fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {
         &mut out,
     )?;
     Ok(out)
+}
+/// A copy of `input` with these tags of the file and of its only track.
+fn copied_tags(
+    input: &[u8],
+    matroska_source: bool,
+    file: &[(&str, &str)],
+    track: &[(&str, &str)],
+) -> coreav_mkv::Segment {
+    let owned = |tags: &[(&str, &str)]| {
+        let tags = tags.iter();
+        tags.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let options = OutputOptions {
+        matroska_source,
+        tags: Some(SourceTags {
+            file: owned(file),
+            tracks: vec![owned(track)],
+        }),
+        ..options()
+    };
+    let mut out = Vec::new();
+    write_output(
+        SliceSource::new(input),
+        &options,
+        &Limits::default(),
+        &coreav_mkv::Limits::default(),
+        Replacements::<SliceSource<'_>> {
+            video: None,
+            audio: None,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let limits = coreav_mkv::Limits {
+        max_large_tag_bytes: 16 << 20,
+        ..coreav_mkv::Limits::default()
+    };
+    coreav_mkv::probe_with_metadata(SliceSource::new(&out), &limits, &Allowlist::any()).unwrap()
+}
+fn tag_texts(segment: &coreav_mkv::Segment) -> Vec<(&str, &str)> {
+    let simple = segment.tags.iter().flat_map(|tag| &tag.simple_tags);
+    simple
+        .map(|tag| (tag.name.as_str(), tag.string.as_deref().unwrap()))
+        .collect()
 }
 fn probe(bytes: &[u8]) -> coreav_mkv::Segment {
     coreav_mkv::probe(
@@ -507,6 +553,50 @@ fn opus_copy_presents_the_source_edit_rather_than_preskip() {
         let padding = (u64::try_from(padding).unwrap() * 48_000 + 500_000_000) / 1_000_000_000;
         assert_eq!(count as u64 * 960 - trim - padding, presented, "{name}");
     }
+}
+
+/// The last block is stored at 81 ms and shows 9.8 ms.
+#[test]
+fn a_copy_keeps_the_source_tags_and_states_its_own_duration() {
+    let input = opus_movie(48_000, 9, vec![(4000, 312)]);
+    let long = "l".repeat(3 << 20);
+    let file = [
+        ("title", "T"),
+        ("encoder", "old"),
+        ("lyrics", long.as_str()),
+    ];
+    let track = [
+        ("language", "kor"),
+        ("title", "Track"),
+        ("DURATION", "00:00:09.000000000"),
+        ("handler_name", "H"),
+    ];
+    let segment = copied_tags(&input, false, &file, &track);
+    assert_eq!(segment.title.as_deref(), Some("T"));
+    assert_eq!(segment.tracks[0].name.as_deref(), Some("Track"));
+    assert_eq!(segment.tracks[0].language, "kor");
+    let tags = tag_texts(&segment);
+    assert!(tags[0] == ("LYRICS", long.as_str()));
+    assert_eq!(
+        tags[1..],
+        [("HANDLER_NAME", "H"), ("DURATION", "00:00:00.091000000"),]
+    );
+}
+
+#[test]
+fn a_track_whose_end_is_not_known_keeps_the_source_duration_tag() {
+    let input = mkv::file(
+        "matroska",
+        &[
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+        ],
+    );
+    let duration = [("DURATION", "00:00:09.000000000")];
+    let segment = copied_tags(&input, true, &[], &duration);
+    assert_eq!(tag_texts(&segment), duration);
+    assert_eq!(segment.tracks[0].language, "und");
 }
 
 #[test]
