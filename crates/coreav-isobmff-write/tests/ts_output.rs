@@ -377,7 +377,15 @@ fn segments_start_with_tables_and_a_keyframe_and_run_on() {
         encoded: false,
     };
     let outputs = [(); 3].map(|()| Shared::default());
-    let open = |number: usize| Ok(outputs[number].clone());
+    let open = |number: usize| {
+        // The one before is complete: it ends with the audio that waited.
+        if let Some(before) = number.checked_sub(1) {
+            let before = outputs[before].0.borrow();
+            let last = before.rchunks_exact(188).next().unwrap();
+            assert_eq!(u16::from(last[1] & 31) << 8 | u16::from(last[2]), 0x101);
+        }
+        Ok(outputs[number].clone())
+    };
     let input = SliceSource::new(&file);
     let lengths = segments(input, streams, cutting, &Limits::default(), open).unwrap();
     // Keyframes are 0.6 s apart, so the second cut would be at 2.4 s.

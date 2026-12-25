@@ -145,6 +145,12 @@ fn copies_match_the_pinned_ffmpeg() {
     let args = ["-i", &plain, "-itsoffset", "-0.7", "-i", &plain];
     let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
     let early = files.make("early.mp4", &[&args[..], &maps].concat());
+    // Without a list of sync samples, every sample counts as one.
+    let unlisted = files.encoded("unlisted.mp4", "rate=25", &["-x264-params", "open-gop=1"]);
+    let mut bytes = std::fs::read(&unlisted).unwrap();
+    let list = bytes.windows(4).position(|kind| kind == b"stss").unwrap();
+    bytes[list..list + 4].copy_from_slice(b"free");
+    std::fs::write(&unlisted, bytes).unwrap();
     let options: [&[&str]; 5] = [
         &[],
         &["-hls_time", "1", "-hls_list_size", "0"],
@@ -158,6 +164,7 @@ fn copies_match_the_pinned_ffmpeg() {
         ("unedited", &unedited),
         ("uneven", &uneven),
         ("early", &early),
+        ("unlisted", &unlisted),
     ] {
         for (number, options) in options.iter().enumerate() {
             let options = [&["-c", "copy"], *options].concat();
@@ -239,6 +246,8 @@ fn what_would_differ_is_left_to_the_fallback() {
         (&source, copy(&["-vn"]), "o.m3u8"),
         (&source, copy(&["-movflags", "+faststart"]), "o.m3u8"),
         (&source, copy(&[]), "o%d.m3u8"),
+        (&source, copy(&[]), "#o.m3u8"),
+        (&source, copy(&[]), "o?.m3u8"),
         (&source, copy(&["-c:a", "aac"]), "o.m3u8"),
         (&titled, copy(&[]), "o.m3u8"),
         (&titled, vec!["-an"], "o.m3u8"),
@@ -389,4 +398,25 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             assert_eq!(shape(&ours), expected, "{name}");
         }
     }
+}
+
+/// The shell keeps its process ID, which the temporary name has, for `coreav`.
+#[cfg(feature = "native-h264")]
+#[test]
+fn a_file_with_the_temporary_name_of_an_encode_is_kept() {
+    let files = Files::new("temporary");
+    let source = files.encoded("source.mp4", "rate=25", &["-an"]);
+    let dir = files.0.join("out");
+    std::fs::create_dir(&dir).unwrap();
+    let script = "echo kept > .o.m3u8.coreav-$$-mp4.part; exec \"$0\" ffmpeg -i \"$1\" o.m3u8";
+    let mut command = Command::new("sh");
+    command.current_dir(&dir).args(["-c", script]);
+    command.args([env!("CARGO_BIN_EXE_coreav"), &source]);
+    command.env("COREAV_FALLBACK", "none");
+    command.env("COREAV_FFMPEG", test_oracle::require().ffmpeg());
+    let output = command.output().unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let left = contents(&dir);
+    assert_eq!(left.len(), 1, "{:?}", left.keys());
+    assert!(left.values().all(|bytes| bytes == b"kept\n"), "{output:?}");
 }

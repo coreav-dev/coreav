@@ -54,7 +54,7 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 - Every PES packet ends before the decode time of its first frame, counted between the clocks before and after it. What follows the last clock has no arrival time to check. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it, and those before a gap in the audio at the end of the gap. Here they are written in time. That is the exception for the order: the frames and their times are the same.
 - Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
-FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it. The packets read back are the same.
+FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it, and in a file without a list of them, which states nothing (ISO/IEC 14496-12 8.6.2), IDR pictures and recovery points. The packets read back are the same.
 
 **One rule stays broken, as in FFmpeg's output.** Video with frames more than 0.7 s apart must state a clock in the stream or in the descriptor (2.7.4). Where the SPS states none and the descriptor cannot give one, as above, the copy has none.
 

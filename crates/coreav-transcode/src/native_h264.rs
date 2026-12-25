@@ -91,6 +91,11 @@ impl<S: Sink> Encoder<S> {
                 "native H.264 needs 8-bit 4:2:0 pixels",
             ));
         }
+        if settings.constraints.profile.is_some() || settings.constraints.level.is_some() {
+            return Err(Error::NativeIneligible(
+                "native H.264 sets its own profile and level",
+            ));
+        }
         let c = settings.color;
         let settings_native = Settings {
             frame_rate: coreav_h264_encoder::FrameRate::new(
@@ -211,7 +216,7 @@ fn ineligible(_: coreav_h264_encoder::Error) -> Error {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::encoder::FrameRate;
+    use crate::encoder::{FrameRate, Profile};
 
     #[derive(Default)]
     struct Bytes(Vec<u8>);
@@ -327,6 +332,15 @@ mod tests {
             ..settings(1)
         };
         assert!(Encoder::new(&settings, request, 1_000_000, Bytes::default()).is_ok());
+        for (profile, level) in [(Some(Profile::Main), None), (None, Some(30))] {
+            let mut settings = settings.clone();
+            settings.constraints.profile = profile;
+            settings.constraints.level = level;
+            assert!(matches!(
+                Encoder::new(&settings, request, 1_000_000, Bytes::default()),
+                Err(Error::NativeIneligible(_))
+            ));
+        }
         let settings = EncoderSettings {
             sample_aspect: Some((65536, 65535)),
             ..settings

@@ -37,9 +37,8 @@ pub(super) fn run(
         Origin::Input(streams) => (input, streams, false),
         Origin::Encode { shape, audio } => {
             let path = output::tagged_temporary_path(&playlist, "-mp4");
-            let file = &temporary.insert(Temporary(path)).0;
             encode(Command {
-                output: file.to_str().ok_or_else(unnameable)?.to_owned(),
+                output: path.to_str().ok_or_else(unnameable)?.to_owned(),
                 overwrite: Overwrite::No,
                 encoding: Encoding {
                     stream_shape: Some(shape),
@@ -52,7 +51,8 @@ pub(super) fn run(
                 audio: audio.then_some(1),
                 repeats_sets: false,
             };
-            (file.as_path(), streams, true)
+            // The encode replaces no file, so this one is its own only now.
+            (temporary.insert(Temporary(path)).0.as_path(), streams, true)
         }
     };
     let cutting = Cutting {
@@ -240,7 +240,7 @@ impl Names {
         let name = playlist.file_name().and_then(|name| name.to_str());
         let name = name.ok_or_else(unnameable)?;
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-        if stem.is_empty() || stem.contains(['%', '\n', '\r']) {
+        if stem.is_empty() || stem.contains(['%', '#', '?', '\n', '\r']) {
             return Err(unnameable());
         }
         Ok(Self {

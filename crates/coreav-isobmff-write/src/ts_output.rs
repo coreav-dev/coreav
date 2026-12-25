@@ -125,28 +125,28 @@ struct Cuts<'a, W> {
 }
 
 impl<W> Cuts<'_, W> {
-    /// Counts a frame of the video, and opens the output of a segment that
+    /// Counts a frame of the video, and gives the number of a segment that
     /// starts there, after the first.
-    fn take(&mut self, sample: &Sample) -> std::io::Result<Option<W>> {
+    fn take(&mut self, sample: &Sample, keyframe: bool) -> Option<usize> {
         let origin = *self.origin.get_or_insert(sample.pts);
         let since = |start: i64| sample.pts.saturating_sub(start);
         let duration = sample.duration as f64 / CLOCK;
         let count = self.lengths.len();
-        let mut opened = None;
+        let mut started = None;
         if let Some(last) = self.lengths.last_mut() {
             let due = i128::from(self.every) * count as i128;
-            if !sample.keyframe || i128::from(since(origin)) * 1_000_000 < due * 90_000 {
+            if !keyframe || i128::from(since(origin)) * 1_000_000 < due * 90_000 {
                 *last += duration;
-                return Ok(None);
+                return None;
             }
             *last = since(self.start) as f64 / CLOCK;
-            opened = Some((self.open)(count)?);
+            started = Some(count);
         } else {
             self.first = duration;
         }
         self.start = sample.pts;
         self.lengths.push(self.first);
-        Ok(opened)
+        started
     }
 }
 
@@ -174,6 +174,7 @@ fn write<S: Source, W: Write>(
         ..*limits
     };
     let (mut video_budget, mut audio_budget) = (Budget::new(limits), Budget::new(limits));
+    let listed = video.sync_table();
     let mut video = Listing::new(&movie, video, &shared, limits, &mut video_budget)?;
     let audio = match streams.audio {
         Some(index) => {
@@ -221,15 +222,20 @@ fn write<S: Source, W: Write>(
         if takes_video {
             let next = video.take()?;
             window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
-            converter.convert(&sample, &mut converted)?;
+            let access = converter.convert(&sample, &mut converted)?;
+            // Without a list, every sample counts as a sync sample.
+            let keyframe = next.keyframe && (listed || access);
             let dts = ticks(next.dts, shift)?;
-            let segment = cuts.as_mut().map(|cuts| cuts.take(&next)).transpose()?;
-            if let Some(out) = segment.flatten() {
+            let segment = cuts.as_mut().and_then(|cuts| {
+                let number = cuts.take(&next, keyframe)?;
+                Some((number, &mut cuts.open))
+            });
+            if let Some((number, open)) = segment {
                 if !group.data.is_empty() {
                     writer.audio(group.start, group.last, &group.data)?;
                     group.data.clear();
                 }
-                writer.cut(dts, out)?;
+                writer.cut(dts, || open(number))?;
             }
             // The last frames wait for the end of the video, and those before
             // a gap for the end of the gap, unless they would be late then.
@@ -241,7 +247,7 @@ fn write<S: Source, W: Write>(
                 writer.audio(group.start, group.last, &group.data)?;
                 group.data.clear();
             }
-            writer.video(ticks(next.pts, shift)?, dts, next.keyframe, &converted)?;
+            writer.video(ticks(next.pts, shift)?, dts, keyframe, &converted)?;
         } else if let Some((listing, header)) = audio.as_mut() {
             let next = listing.take()?;
             if next.pts != next.dts {

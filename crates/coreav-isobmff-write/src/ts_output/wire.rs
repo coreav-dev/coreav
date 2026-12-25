@@ -117,12 +117,17 @@ impl<W: Write> Writer<W> {
         self.pes(AUDIO, 4, start, &header, data)
     }
 
-    /// Goes on in `out`, from the video frame with the decode time `dts`.
-    pub(super) fn cut(&mut self, dts: u64, out: W) -> Result<(), ExtractError> {
+    /// Finishes the output and goes on in the one `open` gives, from the video
+    /// frame with the decode time `dts`.
+    pub(super) fn cut(
+        &mut self,
+        dts: u64,
+        open: impl FnOnce() -> std::io::Result<W>,
+    ) -> Result<(), ExtractError> {
         self.advance(dts)?;
         self.finish()?;
         self.packets.clear();
-        self.out = out;
+        self.out = open()?;
         (self.programs, self.service) = (None, None);
         Ok(())
     }
