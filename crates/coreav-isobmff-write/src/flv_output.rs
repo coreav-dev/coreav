@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use coreav_isobmff::{Error, LimitKind, Limits, Rational, Source};
+use coreav_isobmff::{Error, Limits, Rational, Source};
 use coreav_mkv::write::Media;
 
 use crate::mkv_output::replacement_entry;
@@ -96,10 +96,9 @@ pub fn write_output<R: Source, W: Write>(
     let packets = video.samples.len().saturating_add(heard);
     let table = packets.saturating_mul(size_of::<Packet>());
     if u64::try_from(table).unwrap_or(u64::MAX) > limits.max_table_bytes {
-        return Err(ExtractError::Source(Error::LimitExceeded {
-            limit: LimitKind::TableBytes,
-            offset: 0,
-        }));
+        return Err(unsupported(
+            "more packets in FLV than the table limit holds",
+        ));
     }
     let picture = entry(video.sample_entry, false)?;
     let Media::Video { width, height, .. } = picture.media else {
@@ -573,13 +572,7 @@ mod tests {
         let (result, bytes) = write(table - 1);
         let error = result.unwrap_err();
         assert!(
-            matches!(
-                error,
-                ExtractError::Source(Error::LimitExceeded {
-                    limit: LimitKind::TableBytes,
-                    ..
-                })
-            ),
+            matches!(error, ExtractError::Source(Error::Unsupported { .. })),
             "{error}"
         );
         assert!(bytes.is_empty());
