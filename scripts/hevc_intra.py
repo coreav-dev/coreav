@@ -199,7 +199,7 @@ def validate_metadata(metadata, target, stream, source, memory, bins):
     ctb = 1 << metadata['ctb_log2']
     width, height = metadata['coded_width'], metadata['coded_height']
     ctus = ((width + ctb - 1) // ctb) * ((height + ctb - 1) // ctb)
-    coded_bytes = (width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)) * 2
+    coded_bytes = (width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)) * (1 if metadata['bit_depth'] == 8 else 2)
     require(all(harness.integer(stats.get(key)) for key in COUNTERS)
             and stats['ctus'] == ctus <= stats['coding_units']
             and coded_bytes <= stats['memory_bytes'] <= memory and ctus <= stats['bins'] <= bins

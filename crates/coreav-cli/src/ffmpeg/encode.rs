@@ -5,6 +5,7 @@
 //! defaults would give another output than the pipeline's.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use coreav_frame::Rect;
 use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse_box_header};
@@ -470,6 +471,7 @@ pub fn request(
         #[cfg(feature = "native-h264-encoder")]
         deadline: None,
         matroska_output: command.muxer.matroska(),
+        flv_output: job.flv_tags.clone(),
         crf,
         bitrate,
         preset,
@@ -862,6 +864,7 @@ pub(super) fn write_inner(
     capture: Option<&Path>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<super::native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    let started = Instant::now();
     let mut request = request(command, job, encoder, strict_safe)?;
     if let (Some(opus), Some(source)) = (request.opus.as_mut(), audio) {
         opus.options = opus_options(command, source)?;
@@ -900,10 +903,14 @@ pub(super) fn write_inner(
             .transpose()?,
         ..request
     };
-    output::to_file(&path, placement, |out| {
+    let write = |out: &mut dyn std::io::Write| {
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
         transcode::make(&request, Some(&this), BufferedSource::new(file), &path, out)
-    })
+    };
+    match job.pace {
+        None => output::to_file(&path, placement, write),
+        Some(pace) => output::to_file_at(&path, placement, started + pace, write),
+    }
     .map_err(|failure| match failed(failure, job.audio_encoder) {
         // FFmpeg starts at any keyframe, conceals what it cannot decode and
         // writes the file.
@@ -1215,6 +1222,8 @@ mod tests {
             pcm: None,
             reordered: false,
             left_out_covers: Vec::new(),
+            flv_tags: None,
+            pace: None,
         }
     }
 

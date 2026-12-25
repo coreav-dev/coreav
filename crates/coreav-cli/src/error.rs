@@ -99,6 +99,11 @@ impl Failure {
         }
     }
 
+    /// A decoder or an encoder reached its time limit.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::VideoDecode(e) | Self::Encode(e) if e.kind == coreav_decode::ErrorKind::Timeout)
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::StrictSafe(_))

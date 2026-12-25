@@ -68,5 +68,24 @@ The per-read check also had a side effect: it loaded a block's rows into the cac
 
 The output of a block is usually not in the cache either, because it belongs to a picture that was last written several pictures ago. A processor can only hold a limited number of stores that wait for their cache line, and then it stops until one arrives. The kernel therefore also prefetches the lines of the sample output before it filters. It is an ordinary read prefetch: the hint for writing compiles to the same instruction, because the build does not enable the CPU feature for it. On the Intel Xeon hosts measured this removed most of that waiting; on the AMD EPYC hosts it changed little.
 
-Combination validates every predictor against the internal range first, as before, and then weights, rounds, offsets and clips eight samples per vector with the same `i32` formula as the scalar code, which now goes through one shared per-sample function. The uni-prediction form adds the rounding term before the shift and the offset after it; the bi-prediction form adds both offsets and the rounding term before the shift. Clipping to the sample range happens before packing to `u16`.
+Combination validates every predictor against the internal range first, as before, and then weights, rounds, offsets and clips eight samples per vector with the same `i32` formula as the scalar code, which now goes through one shared per-sample function. The uni-prediction form adds the rounding term before the shift and the offset after it; the bi-prediction form adds both offsets and the rounding term before the shift. Clipping to the sample range happens before packing to the sample type.
 
+## Tried and not merged
+
+- **Filtering 8-bit samples as bytes** (`rejected/hevc-byte-interpolation`). The kernel multiplied and added pairs of bytes instead of widening every sample to 16 bits first. On the 24 benchmark inputs with one thread, paired runs with three code layouts took 0.993, 0.989 and 0.988 of the time of the code before it, but two runs of the full comparison took 0.999 and 0.996 (0.999 and 0.996 with default threads). That did not justify about 160 more lines in the unsafe module.
+- **Copying whole-sample blocks row by row without the column kernels.** It gained nothing on top of the byte filters (0.989 with it and 0.988 without it, in two pooled runs).
+- **Fewer prefetches.** On top of the byte filters, leaving out the output prefetch took 1.009 of the time and leaving out both took 1.009, and input d04 became 8 to 11% slower. Prefetching the chroma references before the luma filter took about 3.5% longer.
+- **Inlining the small functions of the block walk** (`rejected/hevc-inline-control`). Nineteen functions were always inlined, the same ones that a profile-guided build inlines. With one thread, three code layouts took 1.002, 1.002 and 0.998 of the time of the code before it (1.0005 pooled, 95% interval 0.997 to 1.004), and the full comparison took 0.996 (0.991 to 1.002). With default threads it took 0.991 (0.986 to 0.997). Input d12 became 2.3% slower with one thread.
+
+## Where the remaining time goes
+
+Four of the 20 8-bit benchmark inputs (d02, d04, d18 and d25) take 11 to 22% longer than FFmpeg 9 with default threads, on runners with four virtual processors, and 9 to 16% longer with one thread. They have a low bitrate but many small blocks, and they are decoded in rows rather than tiles. Fast entropy decoding saves little on them, so the cost of each block decides. The figures below are for these four inputs, 32 frames each. The comparison with FFmpeg predates the 16-byte escape search, which saves about 1%.
+
+| Cause | Share of our processor time | Share of FFmpeg's | Most that removing it could save |
+|---|---|---|---|
+| Walking the coding tree and deriving motion | 29 to 35% with one thread | 12 to 13% | Not known |
+| Copying finished rows for other threads | 10 to 13% with default threads, with every other copy and buffer clearing | about 0.1% | about 2.5% of the wall time with default threads |
+| Locking a reference before each read | part of the 10 to 13% | not measured | about 2% of the wall time with default threads |
+
+- **Block walk.** Profile-guided builds trained on a different input took 0.934 of the time with one thread and 0.952 with default threads. They are no way to ship this: one input became 6 to 7% slower with another input's profile. Inlining the same functions by hand gave almost none of it (see above), so most of the gain comes from something else that the compiler does with the profile. Which part has not been measured.
+- **Row copies and lock.** The figures come from builds that did the work twice, so they are estimates of what it costs once. Code layout alone moved the build with the second lock by up to 2% on some inputs. Neither change was built. References are read as one continuous plane, so avoiding the copies needs another way to store them. Pictures decoded in tiles do not use this path.

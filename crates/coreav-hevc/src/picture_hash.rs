@@ -1,10 +1,24 @@
 use md5::{Digest, Md5};
 
-use crate::{Error, PictureHash, Result};
+use crate::{
+    Error, PictureHash, Result,
+    reconstruction::storage::{PlaneViews, with_buffers},
+};
+use coreav_kernels_hevc::Sample;
 
 pub(crate) fn verify(
     expected: &PictureHash,
-    planes: [&[u16]; 3],
+    planes: PlaneViews<'_>,
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+) -> Result<()> {
+    with_buffers!(planes, planes => verify_samples(expected, planes, width, height, bit_depth))
+}
+
+fn verify_samples<S: Sample>(
+    expected: &PictureHash,
+    planes: [&[S]; 3],
     width: usize,
     height: usize,
     bit_depth: u32,
@@ -32,7 +46,11 @@ pub(crate) fn verify(
         if plane.len() != length {
             return Err(Error::InvalidData("picture_hash_plane_length"));
         }
-        if plane.iter().fold(0, |peak, &sample| peak.max(sample)) > max_sample {
+        if plane
+            .iter()
+            .fold(0, |peak, &sample| peak.max(sample.widen()))
+            > max_sample
+        {
             return Err(Error::InvalidData("picture_hash_sample"));
         }
     }
@@ -67,17 +85,17 @@ pub(crate) fn verify(
     Ok(())
 }
 
-fn md5(plane: &[u16], bytes_per_sample: usize) -> Result<[u8; 16]> {
+fn md5<S: Sample>(plane: &[S], bytes_per_sample: usize) -> Result<[u8; 16]> {
     let mut state = Md5::new();
     let mut packed = [0u8; 1024];
     for samples in plane.chunks(packed.len() / bytes_per_sample) {
         if bytes_per_sample == 1 {
             for (byte, sample) in packed.iter_mut().zip(samples) {
-                *byte = *sample as u8;
+                *byte = sample.widen() as u8;
             }
         } else {
             for (bytes, sample) in packed.chunks_exact_mut(2).zip(samples) {
-                bytes.copy_from_slice(&sample.to_le_bytes());
+                bytes.copy_from_slice(&sample.widen().to_le_bytes());
             }
         }
         state.update(
@@ -89,11 +107,17 @@ fn md5(plane: &[u16], bytes_per_sample: usize) -> Result<[u8; 16]> {
     Ok(state.finalize().into())
 }
 
-fn crc(plane: &[u16], bytes_per_sample: usize) -> [u8; 2] {
+fn crc<S: Sample>(plane: &[S], bytes_per_sample: usize) -> [u8; 2] {
     let mut value = 0xffffu16;
     for byte in plane
         .iter()
-        .flat_map(|sample| sample.to_le_bytes().into_iter().take(bytes_per_sample))
+        .flat_map(|sample| {
+            sample
+                .widen()
+                .to_le_bytes()
+                .into_iter()
+                .take(bytes_per_sample)
+        })
         .chain([0, 0])
     {
         for shift in (0..8).rev() {
@@ -107,12 +131,17 @@ fn crc(plane: &[u16], bytes_per_sample: usize) -> [u8; 2] {
     value.to_be_bytes()
 }
 
-fn checksum(plane: &[u16], width: usize, bytes_per_sample: usize) -> [u8; 4] {
+fn checksum<S: Sample>(plane: &[S], width: usize, bytes_per_sample: usize) -> [u8; 4] {
     let mut sum = 0u32;
     for (y, row) in plane.chunks_exact(width).enumerate() {
         for (x, sample) in row.iter().enumerate() {
             let mask = ((x & 255) ^ (y & 255) ^ (x >> 8) ^ (y >> 8)) as u32;
-            for byte in sample.to_le_bytes().into_iter().take(bytes_per_sample) {
+            for byte in sample
+                .widen()
+                .to_le_bytes()
+                .into_iter()
+                .take(bytes_per_sample)
+            {
                 sum = sum.wrapping_add(u32::from(byte) ^ mask);
             }
         }
@@ -122,8 +151,28 @@ fn checksum(plane: &[u16], width: usize, bytes_per_sample: usize) -> [u8; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{crc, verify};
-    use crate::{Error, PictureHash, Result};
+    use super::crc;
+    use crate::{Error, PictureHash, Result, reconstruction::storage::Storage};
+
+    /// Checks samples in 16 bits, and that they give the same in 8 bits when those hold them.
+    fn verify(
+        expected: &PictureHash,
+        planes: [&[u16]; 3],
+        width: usize,
+        height: usize,
+        depth: u32,
+    ) -> Result<()> {
+        let words = super::verify(expected, Storage::Words(planes), width, height, depth);
+        let bytes = planes.map(|plane| {
+            let bytes = plane.iter().map(|&sample| u8::try_from(sample).ok());
+            bytes.collect::<Option<Vec<_>>>()
+        });
+        if let [Some(y), Some(cb), Some(cr)] = &bytes {
+            let planes = Storage::Bytes([y.as_slice(), cb, cr]);
+            assert_eq!(super::verify(expected, planes, width, height, depth), words);
+        }
+        words
+    }
 
     fn digest(hex: &str) -> Result<[u8; 16]> {
         let mut digest = [0; 16];
@@ -240,10 +289,10 @@ mod tests {
             let samples: Vec<u16> = bytes.iter().copied().map(u16::from).collect();
             assert_eq!(crc(&samples, 1), polynomial_crc(bytes));
         }
-        assert_eq!(crc(&[0], 1), [0xcc, 0x9c]);
-        assert_eq!(crc(&[0, 0, 0, 0], 1), [0x0e, 0x10]);
+        assert_eq!(crc(&[0u16], 1), [0xcc, 0x9c]);
+        assert_eq!(crc(&[0u16, 0, 0, 0], 1), [0x0e, 0x10]);
         assert_eq!(
-            crc(&[0x312, 0x256, 0x178, 0xab], 2),
+            crc(&[0x312u16, 0x256, 0x178, 0xab], 2),
             polynomial_crc(&[0x12, 3, 0x56, 2, 0x78, 1, 0xab, 0])
         );
     }

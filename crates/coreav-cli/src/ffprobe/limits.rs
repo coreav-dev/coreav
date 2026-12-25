@@ -13,7 +13,32 @@
 //! unless the caller raised it. The transport stream's probe distances and
 //! its program count have no counterpart and keep their defaults.
 
+use crate::error::Failure;
 use coreav_isobmff::Limits;
+
+/// Bytes of source tags over 1 MiB read, all together. FFmpeg's Matroska
+/// reader leaves out a single tag over 16 MiB.
+pub const LARGE_TAG_BYTES: u64 = 16 << 20;
+
+/// The default limits, with room for source tags over 1 MiB.
+pub fn large_tags() -> Limits {
+    Limits {
+        max_large_tag_bytes: LARGE_TAG_BYTES,
+        ..Limits::default()
+    }
+}
+
+/// Whether `failure` is a Matroska element larger than the reader holds,
+/// such as one with a long title.
+pub fn element_too_large(failure: &Failure) -> bool {
+    matches!(
+        failure,
+        Failure::Matroska(coreav_mkv::Error::LimitExceeded {
+            limit: coreav_mkv::LimitKind::ElementBytes,
+            ..
+        })
+    )
+}
 
 /// `own` where the caller left `value` at `base`, the lower of the two
 /// below it and the higher above it.

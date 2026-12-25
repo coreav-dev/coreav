@@ -1172,6 +1172,9 @@ impl<S: Source> Walk<'_, S> {
                         attachment.description = Some(walk.retain_string(&data, &field)?);
                     }
                     ids::FILE_UID if walk.metadata => {
+                        if field.size > Some(8) {
+                            return Err(ebml::bad_length(&field));
+                        }
                         let data = read_data(
                             walk.source,
                             &field,

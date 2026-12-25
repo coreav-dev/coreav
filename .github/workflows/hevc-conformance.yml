@@ -70,6 +70,19 @@ jobs:
           toolchain: 1.101.0
       - run: cargo test --locked -p coreav-hevc -p coreav-kernels-hevc -p coreav-backend-hevc --no-default-features
       - run: cargo test --locked -p coreav-hevc -p coreav-kernels-hevc -p coreav-backend-hevc -p coreav-thumbnail --features native-hevc --all-targets
+      - name: Require the CPU features without which the assembly tests pass unrun
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p coreav-hevc --features native-hevc --lib this_cpu_runs_the_assembly -- --ignored | tee "$RUNNER_TEMP/assembly-tests.log"
+          grep -Fx 'test fast::tests::this_cpu_runs_the_assembly ... ok' "$RUNNER_TEMP/assembly-tests.log"
+      - name: Compare the assembly with portable code in a release build
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p coreav-hevc --features native-hevc --lib assembly_ | tee "$RUNNER_TEMP/assembly-release.log"
+          grep -Fx 'test fast::tests::assembly_decisions_match_portable_ones_for_every_state_and_range ... ok' "$RUNNER_TEMP/assembly-release.log"
+          grep -Fx 'test fast::tests::assembly_matches_the_serial_engine_among_all_other_operations ... ok' "$RUNNER_TEMP/assembly-release.log"
       - name: Exercise the real native reference driver on generated pixels
         run: |
           set -euo pipefail

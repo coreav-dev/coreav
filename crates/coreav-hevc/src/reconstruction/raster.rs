@@ -1,9 +1,12 @@
 use super::{
-    Cell, Frame, InterStats, Memory, ReferencePlane, ReferenceState, RetainedPicture,
-    allocation_bytes, rows::SampleRows,
+    Cell, Frame, InterStats, Memory, PlaneViews, Planes, ReferencePlanes, ReferenceState,
+    RetainedPicture, Storage, Stored, allocation_bytes,
+    rows::SampleRows,
+    storage::{Buffers, sample_size, with_buffers, with_samples},
 };
 use crate::{Error, PictureInfo, Result, intra::IntraStats, parser::SliceInput};
 use core::ops::Range;
+use coreav_kernels_hevc::Sample;
 
 pub(crate) trait Sink {
     fn motion(&mut self, band: MotionBand<'_>) -> Result<()>;
@@ -17,9 +20,8 @@ pub(crate) struct MotionBand<'a> {
 
 pub(crate) struct SampleBand<'a> {
     pub(super) origin: usize,
-    pub(super) dirty: Range<usize>,
-    pub(super) filtered_through: usize,
-    pub(super) planes: &'a [Vec<u16>; 3],
+    pub(super) rows: Range<usize>,
+    pub(super) planes: &'a Planes,
 }
 
 pub(crate) struct Producer {
@@ -32,9 +34,23 @@ struct Window {
     origin: usize,
     reconstructed: usize,
     filtered: usize,
-    intra: [Vec<u16>; 3],
-    pre_sao: [Vec<u16>; 3],
-    source: Vec<u16>,
+    lines: Storage<Lines>,
+}
+
+/// The lines kept between tree block rows.
+pub(super) struct Lines;
+
+impl Buffers for Lines {
+    type Of<S: Sample> = LinesOf<S>;
+}
+
+pub(super) struct LinesOf<S> {
+    /// The last reconstructed line, which intra prediction of the next row reads.
+    pub(super) intra: [Vec<S>; 3],
+    /// The last deblocked line before sample adaptive offset.
+    pre_sao: [Vec<S>; 3],
+    /// Deblocked samples of the component that is being filtered.
+    source: Vec<S>,
 }
 
 pub(crate) struct Completion {
@@ -48,16 +64,15 @@ pub(crate) struct Completion {
 impl Completion {
     pub(super) fn retain(
         self,
-        planes: [ReferencePlane; 3],
-        cells: Vec<Cell>,
+        planes: ReferencePlanes,
+        cells: Box<[Cell]>,
         timestamp: Option<i64>,
         origin: Option<u64>,
     ) -> Result<RetainedPicture> {
         let width = self.info.width as usize;
         let height = self.info.height as usize;
-        if planes[0].len() != width * height
-            || planes[1].len() != width / 2 * (height / 2)
-            || planes[2].len() != planes[1].len()
+        let chroma = width / 2 * (height / 2);
+        if planes.lengths() != [width * height, chroma, chroma]
             || cells.len() != width / 4 * (height / 4)
         {
             return Err(Error::InvalidData("selected_picture_incomplete"));
@@ -76,6 +91,25 @@ impl Completion {
     }
 }
 
+/// The memory a picture may take beyond its own to be decoded row by row. It suffices when the
+/// extra rows, counted in 16-bit samples, fit in a 16-bit luma plane: the choice then does not
+/// depend on the bit depth, although block state and `records` stay the same size in 8-bit video.
+pub(crate) fn row_allowance(info: PictureInfo, records: usize) -> Result<usize> {
+    let [width, height] = [info.width as usize, info.height as usize];
+    let rows = ((2usize << info.ctb_log2) + 4).min(height);
+    let plane = width.checked_mul(height).and_then(|n| n.checked_mul(2));
+    let cells = (rows / 4)
+        .checked_mul(width / 4)
+        .and_then(|n| n.checked_mul(core::mem::size_of::<Cell>()));
+    plane
+        .zip(cells.and_then(|n| n.checked_add(records)))
+        .and_then(|(plane, fixed)| {
+            let samples = plane.saturating_sub(fixed) / 2 * sample_size(info.bit_depth);
+            samples.checked_add(fixed)
+        })
+        .ok_or(Error::Limit("reconstruction_memory"))
+}
+
 impl Producer {
     #[expect(
         clippy::result_large_err,
@@ -92,6 +126,7 @@ impl Producer {
             }
             let width = frame.info.width as usize;
             let height = frame.info.height as usize;
+            let chroma = width / 2 * (height / 2);
             if frame.next_ctu != 0
                 || frame.segment_closed
                 || frame.filtered
@@ -101,9 +136,7 @@ impl Producer {
                 || frame.stats != IntraStats::default()
                 || frame.inter_stats != InterStats::default()
                 || frame.filter_ctus.iter().any(|ctu| ctu.seen)
-                || frame.planes[0].len() != width * height
-                || frame.planes[1].len() != width / 2 * (height / 2)
-                || frame.planes[2].len() != frame.planes[1].len()
+                || frame.planes.lengths() != [width * height, chroma, chroma]
                 || frame.cells.len() != width / 4 * (height / 4)
             {
                 return Err(Error::InvalidData("raster_picture_state"));
@@ -112,18 +145,19 @@ impl Producer {
             memory.charge(frame.heap_bytes()?)?;
             let ctb = 1usize << frame.info.ctb_log2;
             let capacity = (2 * ctb + 4).min(height);
-            let mut planes = [
-                memory.allocate(capacity * width, 0)?,
-                memory.allocate(capacity / 2 * (width / 2), 0)?,
-                memory.allocate(capacity / 2 * (width / 2), 0)?,
-            ];
+            let chroma = capacity / 2 * (width / 2);
+            let sample = frame.planes.sample_size();
+            let mut planes =
+                Planes::allocate(&mut memory, [capacity * width, chroma, chroma], sample)?;
             let mut cells = memory.allocate(capacity / 4 * (width / 4), Cell::empty())?;
-            let window = Window::allocate(frame.info, &mut memory)?;
+            let window = Window::allocate(frame.info, sample, &mut memory)?;
             let end = (2 * ctb).min(height);
-            for (component, plane) in planes.iter_mut().enumerate() {
-                let scale = if component == 0 { 1 } else { 2 };
-                plane.truncate(end / scale * (width / scale));
-            }
+            with_buffers!(&mut planes, planes => {
+                for (component, plane) in planes.iter_mut().enumerate() {
+                    let scale = if component == 0 { 1 } else { 2 };
+                    plane.truncate(end / scale * (width / scale));
+                }
+            });
             cells.truncate(end / 4 * (width / 4));
             Ok((planes, cells, window))
         })();
@@ -134,9 +168,11 @@ impl Producer {
         let backing = RetainedPicture {
             index: frame.index,
             info: frame.info,
-            planes: core::mem::replace(&mut frame.planes, planes)
-                .map(|plane| ReferencePlane::unchecked(plane, frame.depth)),
-            cells: core::mem::replace(&mut frame.cells, cells),
+            planes: ReferencePlanes::unchecked(
+                core::mem::replace(&mut frame.planes, planes),
+                frame.depth,
+            ),
+            cells: core::mem::replace(&mut frame.cells, cells).into_boxed_slice(),
             timestamp: None,
             origin: None,
             stats: frame.stats,
@@ -197,7 +233,7 @@ impl Producer {
                         cabac,
                         SampleRows {
                             origin: window.origin,
-                            above: (window.reconstructed != 0).then_some(&window.intra),
+                            above: (window.reconstructed != 0).then_some(&window.lines),
                             above_y: window.reconstructed,
                         },
                     )?;
@@ -235,7 +271,7 @@ impl Producer {
         })
     }
 
-    pub(crate) fn hash(&mut self, sei: crate::SeiInfo, planes: [&[u16]; 3]) -> Result<()> {
+    pub(crate) fn hash(&mut self, sei: crate::SeiInfo, planes: PlaneViews<'_>) -> Result<()> {
         if sei.picture_hash.is_none() && sei.reserved_hashes == 0 {
             return Ok(());
         }
@@ -262,38 +298,40 @@ impl Producer {
 }
 
 impl Window {
-    fn allocate(info: PictureInfo, memory: &mut Memory<'_>) -> Result<Self> {
-        let width = info.width as usize;
+    fn allocate(info: PictureInfo, sample: usize, memory: &mut Memory<'_>) -> Result<Self> {
+        fn lines<S: Stored>(info: PictureInfo, memory: &mut Memory<'_>) -> Result<Storage<Lines>> {
+            let width = info.width as usize;
+            let rows = (2 * (1usize << info.ctb_log2) + 4).min(info.height as usize);
+            let mut line = |samples| memory.allocate(samples, S::default());
+            Ok(S::store(LinesOf {
+                intra: [line(width)?, line(width / 2)?, line(width / 2)?],
+                pre_sao: [line(width)?, line(width / 2)?, line(width / 2)?],
+                source: line(rows * width)?,
+            }))
+        }
         Ok(Self {
             origin: 0,
             reconstructed: 0,
             filtered: 0,
-            intra: [
-                memory.allocate(width, 0)?,
-                memory.allocate(width / 2, 0)?,
-                memory.allocate(width / 2, 0)?,
-            ],
-            pre_sao: [
-                memory.allocate(width, 0)?,
-                memory.allocate(width / 2, 0)?,
-                memory.allocate(width / 2, 0)?,
-            ],
-            source: memory.allocate(
-                (2 * (1usize << info.ctb_log2) + 4).min(info.height as usize) * width,
-                0,
-            )?,
+            lines: if sample == 1 {
+                lines::<u8>(info, memory)?
+            } else {
+                lines::<u16>(info, memory)?
+            },
         })
     }
 
     fn extra_bytes(&self) -> Result<usize> {
-        self.intra.iter().chain(&self.pre_sao).try_fold(
-            allocation_bytes(&self.source)?,
-            |total, plane| {
-                total
-                    .checked_add(allocation_bytes(plane)?)
-                    .ok_or(Error::Limit("reconstruction_memory"))
-            },
-        )
+        with_buffers!(&self.lines, lines => {
+            lines.intra.iter().chain(&lines.pre_sao).try_fold(
+                allocation_bytes(&lines.source)?,
+                |total, plane| {
+                    total
+                        .checked_add(allocation_bytes(plane)?)
+                        .ok_or(Error::Limit("reconstruction_memory"))
+                },
+            )
+        })
     }
 
     fn row_complete(&mut self, frame: &mut Frame, sink: &mut impl Sink) -> Result<()> {
@@ -301,16 +339,7 @@ impl Window {
         let ctb = 1usize << frame.info.ctb_log2;
         let start = self.reconstructed;
         let end = (start + ctb).min(frame.info.height as usize);
-        for (component, (border, plane)) in self.intra.iter_mut().zip(&frame.planes).enumerate() {
-            let scale = if component == 0 { 1 } else { 2 };
-            let width = width / scale;
-            let last = (end / scale - self.origin / scale - 1) * width;
-            border.copy_from_slice(
-                plane
-                    .get(last..last + width)
-                    .ok_or(Error::Internal("raster_intra_border"))?,
-            );
-        }
+        with_samples!(&frame.planes, S => self.keep_border::<S>(frame, end))?;
         let begin = (start - self.origin) / 4 * (width / 4);
         let last = (end - self.origin) / 4 * (width / 4);
         sink.motion(MotionBand {
@@ -336,6 +365,75 @@ impl Window {
         Ok(())
     }
 
+    /// Keeps the last reconstructed line above row `end` for intra prediction.
+    fn keep_border<S: Stored>(&mut self, frame: &Frame, end: usize) -> Result<()> {
+        let lines = S::get_mut(&mut self.lines)?;
+        let planes = S::get(&frame.planes)?;
+        for (component, (border, plane)) in lines.intra.iter_mut().zip(planes).enumerate() {
+            let scale = if component == 0 { 1 } else { 2 };
+            let width = frame.info.width as usize / scale;
+            let last = (end / scale - self.origin / scale - 1) * width;
+            border.copy_from_slice(
+                plane
+                    .get(last..last + width)
+                    .ok_or(Error::Internal("raster_intra_border"))?,
+            );
+        }
+        Ok(())
+    }
+
+    /// Applies sample adaptive offset to the deblocked `rows`. Edge offset also reads the line above
+    /// them, as it was before its own offset, and the line below them.
+    fn offset_band<S: Stored>(
+        &mut self,
+        frame: &mut Frame,
+        rows: Range<usize>,
+        storage: SampleRows<'_>,
+    ) -> Result<()> {
+        let lines = S::get_mut(&mut self.lines)?;
+        for (component, previous) in lines.pre_sao.iter_mut().enumerate() {
+            let scale = if component == 0 { 1 } else { 2 };
+            let width = frame.info.width as usize / scale;
+            let mut output = core::mem::take(
+                S::get_mut(&mut frame.planes)?
+                    .get_mut(component)
+                    .ok_or(Error::Internal("raster_component"))?,
+            );
+            let result = (|| {
+                let source = lines
+                    .source
+                    .get_mut(..output.len())
+                    .ok_or(Error::Internal("raster_source"))?;
+                let origin = storage.origin / scale;
+                let first = (rows.start / scale - origin) * width;
+                let past = ((rows.end / scale - origin + 1) * width).min(output.len());
+                source
+                    .get_mut(first..past)
+                    .zip(output.get(first..past))
+                    .map(|(source, output)| source.copy_from_slice(output))
+                    .ok_or(Error::Internal("raster_source"))?;
+                if rows.start != 0 {
+                    source
+                        .get_mut(first - width..first)
+                        .ok_or(Error::Internal("raster_sao_border"))?
+                        .copy_from_slice(previous);
+                }
+                let last = (rows.end / scale - origin - 1) * width;
+                previous.copy_from_slice(
+                    source
+                        .get(last..last + width)
+                        .ok_or(Error::Internal("raster_sao_border"))?,
+                );
+                frame.sao_rows(component, Some(source), &mut output, rows.clone(), storage)
+            })();
+            *S::get_mut(&mut frame.planes)?
+                .get_mut(component)
+                .ok_or(Error::Internal("raster_component"))? = output;
+            result?;
+        }
+        Ok(())
+    }
+
     fn filter_band(&mut self, frame: &mut Frame, sink: &mut impl Sink) -> Result<()> {
         let start = self.filtered;
         let end = (start + (1usize << frame.info.ctb_log2)).min(frame.info.height as usize);
@@ -345,46 +443,10 @@ impl Window {
             above_y: 0,
         };
         frame.deblock_rows(true, start..end, storage)?;
-        for (component, previous) in self.pre_sao.iter_mut().enumerate() {
-            let scale = if component == 0 { 1 } else { 2 };
-            let width = frame.info.width as usize / scale;
-            let mut output = core::mem::take(
-                frame
-                    .planes
-                    .get_mut(component)
-                    .ok_or(Error::Internal("raster_component"))?,
-            );
-            let result = (|| {
-                let source = self
-                    .source
-                    .get_mut(..output.len())
-                    .ok_or(Error::Internal("raster_source"))?;
-                source.copy_from_slice(&output);
-                if start != 0 {
-                    let above = (start / scale - self.origin / scale - 1) * width;
-                    source
-                        .get_mut(above..above + width)
-                        .ok_or(Error::Internal("raster_sao_border"))?
-                        .copy_from_slice(previous);
-                }
-                let last = (end / scale - self.origin / scale - 1) * width;
-                previous.copy_from_slice(
-                    source
-                        .get(last..last + width)
-                        .ok_or(Error::Internal("raster_sao_border"))?,
-                );
-                frame.sao_rows(component, Some(source), &mut output, start..end, storage)
-            })();
-            *frame
-                .planes
-                .get_mut(component)
-                .ok_or(Error::Internal("raster_component"))? = output;
-            result?;
-        }
+        with_samples!(&frame.planes, S => self.offset_band::<S>(frame, start..end, storage))?;
         sink.samples(SampleBand {
             origin: self.origin,
-            dirty: start..self.reconstructed,
-            filtered_through: end,
+            rows: start..end,
             planes: &frame.planes,
         })?;
         self.filtered = end;
@@ -395,15 +457,15 @@ impl Window {
         let origin = self.filtered.saturating_sub(4);
         let end =
             (self.filtered + 2 * (1usize << frame.info.ctb_log2)).min(frame.info.height as usize);
-        for (component, plane) in frame.planes.iter_mut().enumerate() {
-            let scale = if component == 0 { 1 } else { 2 };
-            let width = frame.info.width as usize / scale;
-            let begin = (origin - self.origin) / scale * width;
-            let retained = plane.len() - begin;
-            plane.copy_within(begin.., 0);
-            plane.truncate(retained);
-            plane.resize((end - origin) / scale * width, 0);
-        }
+        with_buffers!(&mut frame.planes, planes => {
+            for (component, plane) in planes.iter_mut().enumerate() {
+                let scale = if component == 0 { 1 } else { 2 };
+                let width = frame.info.width as usize / scale;
+                let begin = (origin - self.origin) / scale * width;
+                plane.copy_within(begin.., 0);
+                plane.resize((end - origin) / scale * width, Default::default());
+            }
+        });
         let begin = (origin - self.origin) / 4 * (frame.info.width as usize / 4);
         let retained = frame.cells.len() - begin;
         frame.cells.copy_within(begin.., 0);
@@ -420,6 +482,22 @@ impl Window {
 pub(in crate::reconstruction) mod tests {
     use super::*;
     use crate::dpb::References;
+
+    /// The kept lines that intra prediction reads.
+    fn border(window: &Window) -> [Vec<u16>; 3] {
+        with_buffers!(&window.lines, lines => lines.intra.each_ref().map(|line| {
+            line.iter().map(|&sample| Sample::widen(sample)).collect()
+        }))
+    }
+
+    /// Kept lines of 8-bit video that hold only what intra prediction reads.
+    pub(in crate::reconstruction) fn intra_lines(lines: [Vec<u16>; 3]) -> Storage<Lines> {
+        u8::store(LinesOf {
+            intra: lines.map(|line| line.into_iter().map(u8::narrow).collect()),
+            pre_sao: Default::default(),
+            source: Vec::new(),
+        })
+    }
 
     pub(in crate::reconstruction) fn set_deadline(
         producer: &mut Producer,
@@ -451,7 +529,7 @@ pub(in crate::reconstruction) mod tests {
             fixed + bytes,
         ] {
             let frame = Frame::new_full(&input, 0, References::default(), 0, usize::MAX, None)?;
-            let planes = frame.planes.each_ref().map(|plane| plane.as_ptr());
+            let planes = frame.planes.addresses();
             let cells = frame.cells.as_ptr();
             let metadata = frame.filter_ctus.as_ptr();
             let scratch = frame.scratch.coefficients.as_ptr();
@@ -460,10 +538,7 @@ pub(in crate::reconstruction) mod tests {
             match Producer::try_from_full(frame, fixed, limit) {
                 Ok((producer, backing)) => {
                     assert_eq!(limit, fixed + bytes);
-                    assert_eq!(
-                        backing.planes.each_ref().map(|plane| plane.as_ptr()),
-                        planes
-                    );
+                    assert_eq!(backing.planes.addresses(), planes);
                     assert_eq!(backing.cells.as_ptr(), cells);
                     assert_eq!(producer.frame.filter_ctus.as_ptr(), metadata);
                     assert_eq!(producer.frame.scratch.coefficients.as_ptr(), scratch);
@@ -474,7 +549,7 @@ pub(in crate::reconstruction) mod tests {
                 Err((mut frame, error)) => {
                     assert!(limit < fixed + bytes);
                     assert_eq!(error, Error::Limit("reconstruction_memory"));
-                    assert_eq!(frame.planes.each_ref().map(|plane| plane.as_ptr()), planes);
+                    assert_eq!(frame.planes.addresses(), planes);
                     assert_eq!(frame.cells.as_ptr(), cells);
                     assert_eq!(frame.filter_ctus.as_ptr(), metadata);
                     assert_eq!(frame.scratch.coefficients.as_ptr(), scratch);
@@ -535,7 +610,7 @@ pub(in crate::reconstruction) mod tests {
         let width = input.picture.width as usize;
         let ctb = 1usize << input.picture.ctb_log2;
         for frame in [&mut serial, &mut producer.frame] {
-            for (component, plane) in frame.planes.iter_mut().enumerate() {
+            for (component, plane) in frame.planes.edit().iter_mut().enumerate() {
                 let scale = if component == 0 { 1 } else { 2 };
                 for (index, sample) in plane
                     .iter_mut()
@@ -570,13 +645,13 @@ pub(in crate::reconstruction) mod tests {
             frame.next_ctu = 1;
             frame.segment_closed = true;
         }
-        let unfiltered = serial.planes[0][(ctb - 1) * width..ctb * width].to_vec();
+        let unfiltered = serial.planes.words()[0][(ctb - 1) * width..ctb * width].to_vec();
         producer
             .window
             .row_complete(&mut producer.frame, &mut sink)?;
-        assert_eq!(producer.window.intra[0], unfiltered);
+        assert_eq!(border(&producer.window)[0], unfiltered);
         assert_ne!(
-            &producer.frame.planes[0][(ctb - 1) * width..ctb * width],
+            &producer.frame.planes.words()[0][(ctb - 1) * width..ctb * width],
             &unfiltered
         );
         assert!(producer.frame.stats.deblock_changed_samples[0] > 0);
@@ -654,16 +729,15 @@ pub(in crate::reconstruction) mod tests {
             picture.info = info;
             let width = info.width as usize;
             let height = info.height as usize;
-            picture.planes = [
-                vec![0; width * height],
-                vec![0; width / 2 * (height / 2)],
-                vec![0; width / 2 * (height / 2)],
-            ]
-            .map(|plane| {
-                let depth = coreav_kernels_hevc::BitDepth::new(info.bit_depth as u8).unwrap();
-                ReferencePlane::unchecked(plane, depth)
-            });
-            picture.cells = vec![picture.cells[0]; width / 4 * (height / 4)];
+            let chroma = width / 2 * (height / 2);
+            let planes = Planes::allocate(
+                &mut Memory::new(0, usize::MAX).unwrap(),
+                [width * height, chroma, chroma],
+                super::super::sample_size(info.bit_depth),
+            );
+            let depth = coreav_kernels_hevc::BitDepth::new(info.bit_depth as u8).unwrap();
+            picture.planes = ReferencePlanes::unchecked(planes.unwrap(), depth);
+            picture.cells = vec![picture.cells[0]; width / 4 * (height / 4)].into_boxed_slice();
             Self::from_backing(picture)
         }
 
@@ -696,23 +770,26 @@ pub(in crate::reconstruction) mod tests {
         }
 
         fn samples(&mut self, band: SampleBand<'_>) -> Result<()> {
-            assert_eq!(band.dirty.start, self.filtered);
-            assert!(band.filtered_through <= band.dirty.end);
-            assert!(band.dirty.end <= self.motion);
+            assert_eq!(band.rows.start, self.filtered);
+            assert!(band.rows.end <= self.motion);
             for component in 0..3 {
                 let scale = if component == 0 { 1 } else { 2 };
                 let width = self.picture.info.width as usize / scale;
-                let plane = &mut self.picture.planes[component];
                 let prefix = self.filtered / scale * width;
+                let plane = &self.picture.planes.words()[component];
                 assert_eq!(&plane[..prefix], &self.prefix[component]);
-                let begin = band.dirty.start / scale * width;
-                let end = band.dirty.end / scale * width;
+                let begin = band.rows.start / scale * width;
+                let end = band.rows.end / scale * width;
                 let origin = band.origin / scale * width;
-                plane.write(begin, &band.planes[component][begin - origin..end - origin])?;
+                with_samples!(band.planes, S => {
+                    let source = &S::get(band.planes)?[component][begin - origin..end - origin];
+                    S::get_mut(&mut self.picture.planes)?[component].write(begin, source)?;
+                });
+                let plane = &self.picture.planes.words()[component];
                 assert_eq!(&plane[..prefix], &self.prefix[component]);
-                self.prefix[component] = plane[..band.filtered_through / scale * width].to_vec();
+                self.prefix[component] = plane[..band.rows.end / scale * width].to_vec();
             }
-            self.filtered = band.filtered_through;
+            self.filtered = band.rows.end;
             self.commits += 1;
             Ok(())
         }
@@ -722,20 +799,18 @@ pub(in crate::reconstruction) mod tests {
         let width = frame.info.width as usize;
         let height = frame.info.height as usize;
         let ctb = 1usize << frame.info.ctb_log2;
-        let samples = core::mem::take(&mut frame.planes);
+        let samples = frame.planes.words();
+        let sample = frame.planes.sample_size();
         let cells = core::mem::take(&mut frame.cells);
         let capacity = (2 * ctb + 4).min(height);
         let mut memory = Memory::new(0, usize::MAX)?;
-        frame.planes = [
-            memory.allocate(capacity * width, 0)?,
-            memory.allocate(capacity / 2 * (width / 2), 0)?,
-            memory.allocate(capacity / 2 * (width / 2), 0)?,
-        ];
+        let chroma = capacity / 2 * (width / 2);
+        frame.planes = Planes::allocate(&mut memory, [capacity * width, chroma, chroma], sample)?;
         frame.cells = memory.allocate(capacity / 4 * (width / 4), cells[0])?;
         let mut sink = TestSink::new(frame.info);
-        let window = Window::allocate(frame.info, &mut memory)?;
+        let window = Window::allocate(frame.info, sample, &mut memory)?;
         let end = (2 * ctb).min(height);
-        for (component, plane) in frame.planes.iter_mut().enumerate() {
+        for (component, plane) in frame.planes.edit().iter_mut().enumerate() {
             let scale = if component == 0 { 1 } else { 2 };
             plane.truncate(end / scale * (width / scale));
         }
@@ -756,7 +831,7 @@ pub(in crate::reconstruction) mod tests {
                 let begin = start / scale * width;
                 let last = end / scale * width;
                 let origin = window.origin / scale * width;
-                frame.planes[component][begin - origin..last - origin]
+                frame.planes.edit()[component][begin - origin..last - origin]
                     .copy_from_slice(&source[begin..last]);
             }
             let begin = start / 4 * (width / 4);
@@ -765,12 +840,17 @@ pub(in crate::reconstruction) mod tests {
             frame.cells[begin - origin..last - origin].copy_from_slice(&cells[begin..last]);
             window.row_complete(frame, &mut sink)?;
             assert_eq!(producer.heap_bytes()?, bytes);
-            assert!(producer.frame.planes[0].capacity() <= capacity * width);
+            with_buffers!(&producer.frame.planes, planes => {
+                assert!(planes[0].capacity() <= capacity * width);
+            });
             for (component, source) in samples.iter().enumerate() {
                 let scale = if component == 0 { 1 } else { 2 };
                 let width = width / scale;
                 let last = (end / scale - 1) * width;
-                assert_eq!(producer.window.intra[component], source[last..last + width]);
+                assert_eq!(
+                    border(&producer.window)[component],
+                    source[last..last + width]
+                );
             }
         }
         producer

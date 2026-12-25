@@ -1,14 +1,19 @@
 use super::{Result, pcm, writer::Writer};
 
-fn profile(writer: &mut Writer, rows: u32) {
+fn profile(writer: &mut Writer, depth: u32, rows: u32) {
     writer.u(2, 0);
     writer.flag(false);
-    writer.u(5, 1);
+    writer.u(5, if depth == 10 { 2 } else { 1 });
     writer.u(32, 0);
     writer.u(4, 0);
     writer.u(32, 0);
     writer.u(12, 0);
-    writer.u(8, if rows <= 256 { 120 } else { 150 });
+    let level = match rows {
+        ..=256 => 120,
+        257..=832 => 150,
+        _ => 186,
+    };
+    writer.u(8, level);
 }
 
 pub(super) fn stream(predicted: bool) -> Result<Vec<Vec<u8>>> {
@@ -72,7 +77,17 @@ pub(super) fn stream_tiles(
     dpb: u32,
     tiles: Option<Tiles>,
 ) -> Result<Vec<Vec<u8>>> {
-    assert!((1..=832).contains(&rows));
+    stream_depth(8, predicted, rows, dpb, tiles)
+}
+
+pub(super) fn stream_depth(
+    depth: u32,
+    predicted: bool,
+    rows: u32,
+    dpb: u32,
+    tiles: Option<Tiles>,
+) -> Result<Vec<Vec<u8>>> {
+    assert!((1..=1024).contains(&rows));
     assert!(tiles.is_none_or(|tiles| (2..=rows.min(44)).contains(&tiles.rows)));
     assert!(tiles.is_none_or(|tiles| !(predicted && tiles.dependent)));
     assert!((1..=16).contains(&dpb));
@@ -85,7 +100,7 @@ pub(super) fn stream_tiles(
     vps.u(3, 0);
     vps.flag(true);
     vps.u(16, 0xffff);
-    profile(&mut vps, rows);
+    profile(&mut vps, depth, rows);
     vps.flag(false);
     for value in [dpb - 1, dpb - 1, 0] {
         vps.ue(value);
@@ -98,13 +113,13 @@ pub(super) fn stream_tiles(
     sps.u(4, 0);
     sps.u(3, 0);
     sps.flag(true);
-    profile(&mut sps, rows);
+    profile(&mut sps, depth, rows);
     for value in [0, 1, 16, rows * 16] {
         sps.ue(value);
     }
     sps.flag(false);
-    sps.ue(0);
-    sps.ue(0);
+    sps.ue(depth - 8);
+    sps.ue(depth - 8);
     sps.ue(0);
     sps.flag(false);
     for value in [dpb - 1, dpb - 1, 0, 1, 0, 0, 1, 0, 0] {

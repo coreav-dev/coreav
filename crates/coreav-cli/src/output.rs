@@ -99,6 +99,11 @@ impl WriteFailure {
         matches!(self, Self::Rejected(failure) if failure.is_damage())
     }
 
+    /// A time limit was reached ([`Failure::is_timeout`]).
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Rejected(failure) if failure.is_timeout())
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::Rejected(failure) if failure.is_strict_safe())
@@ -389,6 +394,37 @@ pub fn to_file_patched<T>(
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+/// [`to_file`] with nothing at or beside `path` before `time`: until then
+/// the output has no name, so ending the process leaves no file.
+pub fn to_file_at<T>(
+    path: &Path,
+    placement: impl Into<Placement>,
+    time: std::time::Instant,
+    write: impl FnOnce(&mut dyn Write) -> Result<T, WriteFailure>,
+) -> Result<T, WriteFailure> {
+    use std::io::Seek;
+    let failed = |e: std::io::Error| WriteFailure::output(&e);
+    check_regular_file(path).map_err(failed)?;
+    let unnamed = temporary_path(path);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&unnamed)
+        .map_err(|e| WriteFailure::Rejected(Failure::io(e)))?;
+    std::fs::remove_file(&unnamed).map_err(failed)?;
+    let mut out = BufWriter::new(&mut file);
+    let value = write(&mut out)?;
+    out.flush().map_err(failed)?;
+    drop(out);
+    std::thread::sleep(time.saturating_duration_since(std::time::Instant::now()));
+    file.rewind().map_err(failed)?;
+    to_file(path, placement, |out| {
+        std::io::copy(&mut file, out).map_err(failed)?;
+        Ok(value)
+    })
 }
 
 /// Moves the written `temporary` file to `path`. With `force` it replaces

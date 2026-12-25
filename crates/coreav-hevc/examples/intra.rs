@@ -52,10 +52,11 @@ fn picture(
             let end = start
                 .checked_add(width)
                 .ok_or(Error::Limit("intra_plane_size"))?;
-            for &sample in plane
+            for sample in plane
                 .samples
                 .get(start..end)
                 .ok_or(Error::InvalidData("intra_plane_samples"))?
+                .values()
             {
                 if u32::from(sample) >= 1 << picture.info.bit_depth {
                     return Err(Error::InvalidData("intra_sample_range"));

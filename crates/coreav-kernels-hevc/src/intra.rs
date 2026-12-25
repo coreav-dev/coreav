@@ -1,4 +1,4 @@
-use crate::{BitDepth, BlockMut, Component, Error, IntraMode};
+use crate::{BitDepth, BlockMut, Component, Error, IntraMode, Sample};
 
 /// Main/Main10 intra prediction controls, after syntax and chroma derivation.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +17,7 @@ fn get<T: Copy>(samples: &[T], index: usize) -> Result<T, Error> {
     samples.get(index).copied().ok_or(Error::Buffer)
 }
 
+#[inline]
 fn angle(mode: u8) -> i32 {
     match mode {
         2 | 34 => 32,
@@ -39,6 +40,7 @@ fn angle(mode: u8) -> i32 {
     }
 }
 
+#[inline]
 fn inv_angle(mode: u8) -> i32 {
     match mode {
         11 | 25 => -4096,
@@ -69,17 +71,17 @@ fn angular_ref<T: Copy>(p: &[T], corner: i32, mode: u8, index: i32) -> Result<T,
 
 /// The samples around a block of side `N` whose left, corner and upper neighbours are available.
 #[derive(Clone, Copy, Debug)]
-pub struct IntraSides<'a> {
+pub struct IntraSides<'a, S> {
     /// The picture column left of the block, from the block's first row down.
-    pub column: &'a [u16],
+    pub column: &'a [S],
     /// Samples between two rows of `column`.
     pub stride: usize,
     /// Rows of `column` that are available below the first `N`.
     pub below: usize,
     /// The sample above `column`.
-    pub corner: u16,
+    pub corner: S,
     /// The picture row above the block, from the block's first column on.
-    pub row: &'a [u16],
+    pub row: &'a [S],
     /// Samples of `row` that are available after the first `N`.
     pub beyond: usize,
 }
@@ -134,7 +136,7 @@ impl IntraReferences {
     ///
     /// [`Error::Buffer`] if the largest block has fewer references.
     #[inline]
-    pub fn sample(&mut self, sample: u16) -> Result<(), Error> {
+    pub fn sample<S: Sample>(&mut self, sample: S) -> Result<(), Error> {
         self.row(&[sample])
     }
 
@@ -144,9 +146,9 @@ impl IntraReferences {
     ///
     /// [`Error::Buffer`] if the largest block has fewer references.
     #[inline]
-    pub fn row(&mut self, row: &[u16]) -> Result<(), Error> {
+    pub fn row<S: Sample>(&mut self, row: &[S]) -> Result<(), Error> {
         let start = self.len;
-        self.append(row.len())?.copy_from_slice(row);
+        S::widen_row(row, self.append(row.len())?);
         self.found(start)
     }
 
@@ -157,7 +159,12 @@ impl IntraReferences {
     ///
     /// [`Error::Buffer`] if the largest block has fewer references or the column is shorter.
     #[inline]
-    pub fn column(&mut self, column: &[u16], stride: usize, count: usize) -> Result<(), Error> {
+    pub fn column<S: Sample>(
+        &mut self,
+        column: &[S],
+        stride: usize,
+        count: usize,
+    ) -> Result<(), Error> {
         let last = count.saturating_sub(1).checked_mul(stride);
         if stride == 0 || last.is_none_or(|last| last >= column.len()) {
             return Err(Error::Buffer);
@@ -165,7 +172,7 @@ impl IntraReferences {
         let start = self.len;
         let samples = self.append(count)?.iter_mut().rev();
         for (sample, &value) in samples.zip(column.iter().step_by(stride)) {
-            *sample = value;
+            *sample = value.widen();
         }
         self.found(start)
     }
@@ -177,21 +184,24 @@ impl IntraReferences {
     /// [`Error::Buffer`] if a slice is shorter than its counts need, or a count is above the
     /// block's side.
     #[inline]
-    pub fn surround(
+    pub fn surround<S: Sample>(
         &mut self,
         size: crate::BlockSize,
-        sides: &IntraSides<'_>,
+        sides: &IntraSides<'_, S>,
     ) -> Result<(), Error> {
         match size.side() {
-            4 => self.set_sides::<4>(sides),
-            8 => self.set_sides::<8>(sides),
-            16 => self.set_sides::<16>(sides),
-            _ => self.set_sides::<32>(sides),
+            4 => self.set_sides::<S, 4>(sides),
+            8 => self.set_sides::<S, 8>(sides),
+            16 => self.set_sides::<S, 16>(sides),
+            _ => self.set_sides::<S, 32>(sides),
         }
     }
 
     #[inline]
-    fn set_sides<const N: usize>(&mut self, sides: &IntraSides<'_>) -> Result<(), Error> {
+    fn set_sides<S: Sample, const N: usize>(
+        &mut self,
+        sides: &IntraSides<'_, S>,
+    ) -> Result<(), Error> {
         let IntraSides {
             column,
             stride,
@@ -215,31 +225,31 @@ impl IntraReferences {
 
         let mut column = column.iter().step_by(stride);
         for (sample, &value) in left.iter_mut().rev().zip(&mut column) {
-            *sample = value;
+            *sample = value.widen();
         }
         if below == N {
             for (sample, &value) in after.iter_mut().rev().zip(column) {
-                *sample = value;
+                *sample = value.widen();
             }
         } else {
             let (missing, available) =
                 after.split_at_mut_checked(N - below).ok_or(Error::Buffer)?;
             for (sample, &value) in available.iter_mut().rev().zip(column) {
-                *sample = value;
+                *sample = value.widen();
             }
             let nearest = available.first().or(left.first()).ok_or(Error::Buffer)?;
             missing.fill(*nearest);
         }
 
-        *first = corner;
+        *first = corner.widen();
         let (near, far) = row.split_first_chunk::<N>().ok_or(Error::Buffer)?;
-        *above = *near;
+        S::widen_row(near, above);
         if beyond == N {
-            right.copy_from_slice(far.first_chunk::<N>().ok_or(Error::Buffer)?);
+            S::widen_row(far.first_chunk::<N>().ok_or(Error::Buffer)?, right);
         } else {
             let (available, missing) = right.split_at_mut_checked(beyond).ok_or(Error::Buffer)?;
-            available.copy_from_slice(far.get(..beyond).ok_or(Error::Buffer)?);
-            let nearest = available.last().or(near.last()).ok_or(Error::Buffer)?;
+            S::widen_row(far.get(..beyond).ok_or(Error::Buffer)?, available);
+            let nearest = available.last().or(above.last()).ok_or(Error::Buffer)?;
             missing.fill(*nearest);
         }
 
@@ -286,11 +296,12 @@ impl IntraReferences {
 /// missing references before it if they were all missing. Available samples must fit `depth`,
 /// which only builds with debug assertions verify.
 /// Output padding is unchanged. Invalid inputs are rejected before output writes.
-pub fn predict_intra(
+pub fn predict_intra<S: Sample>(
     config: IntraPrediction,
     references: &IntraReferences,
-    mut output: BlockMut<'_, u16>,
+    mut output: BlockMut<'_, S>,
 ) -> Result<(), Error> {
+    config.depth.check::<S>()?;
     let n = output.size.side();
     let used = references.samples().get(..4 * n + 1).ok_or(Error::Buffer)?;
     if crate::domain::refuses(used, config.depth.max_sample()) {
@@ -304,10 +315,10 @@ pub fn predict_intra(
         &references.samples
     };
     match n {
-        4 => predict::<4>(config, p, &mut output),
-        8 => predict::<8>(config, p, &mut output),
-        16 => predict::<16>(config, p, &mut output),
-        _ => predict::<32>(config, p, &mut output),
+        4 => predict::<S, 4>(config, p, &mut output),
+        8 => predict::<S, 8>(config, p, &mut output),
+        16 => predict::<S, 16>(config, p, &mut output),
+        _ => predict::<S, 32>(config, p, &mut output),
     }
 }
 
@@ -323,6 +334,7 @@ const SCRATCH_BYTES: usize = core::mem::size_of::<IntraReferences>()
     + core::mem::size_of::<[[u16; 32]; 32]>();
 const _: () = assert!(SCRATCH_BYTES <= crate::SCRATCH_BYTES);
 
+#[inline]
 fn smooths(config: IntraPrediction, n: usize) -> bool {
     let mode = i32::from(config.mode.number());
     let distance = mode.abs_diff(26).min(mode.abs_diff(10));
@@ -335,6 +347,7 @@ fn smooths(config: IntraPrediction, n: usize) -> bool {
 }
 
 /// Filters every reference but the first and last, by 8.4.4.2.3.
+#[inline]
 fn smooth(config: IntraPrediction, original: &References, n: usize) -> Result<References, Error> {
     let mut p = *original;
     let [first, quarter, corner, middle, last] = [
@@ -376,10 +389,10 @@ fn row<const N: usize>(samples: &[u16], start: usize) -> Result<&[u16; N], Error
 
 /// Every weighted sum below stays under 65,536: the weights of one sample add up to at most
 /// 64, rounding adds at most 32, and samples are at most 1,023.
-fn predict<const N: usize>(
+fn predict<S: Sample, const N: usize>(
     config: IntraPrediction,
     p: &References,
-    output: &mut BlockMut<'_, u16>,
+    output: &mut BlockMut<'_, S>,
 ) -> Result<(), Error> {
     let c = 2 * N;
     let shift = N.ilog2() + 1;
@@ -403,12 +416,12 @@ fn predict<const N: usize>(
                 let y = y as u16;
                 let n = N as u16;
                 for (x, (sample, &above)) in (0..n).zip(row.iter_mut().zip(top)) {
-                    *sample = ((n - 1 - x) * left
+                    let sum = (n - 1 - x) * left
                         + (x + 1) * right
                         + (n - 1 - y) * above
                         + (y + 1) * bottom
-                        + n)
-                        >> shift;
+                        + n;
+                    *sample = S::narrow(sum >> shift);
                 }
             }
         }
@@ -416,31 +429,31 @@ fn predict<const N: usize>(
             let sum: u32 = top.iter().chain(&left).map(|&v| u32::from(v)).sum();
             let dc = ((sum + N as u32) >> shift) as u16;
             for (row, &left) in rows.by_ref().zip(&left) {
-                row.fill(dc);
+                row.fill(S::narrow(dc));
                 if let (true, Some(sample)) = (luma_boundary, row.first_mut()) {
-                    *sample = (left + 3 * dc + 2) >> 2;
+                    *sample = S::narrow((left + 3 * dc + 2) >> 2);
                 }
             }
             if luma_boundary {
-                let first: &mut [u16; N] = output.data.first_chunk_mut().ok_or(Error::Buffer)?;
+                let first: &mut [S; N] = output.data.first_chunk_mut().ok_or(Error::Buffer)?;
                 for (sample, &above) in first.iter_mut().zip(top) {
-                    *sample = (above + 3 * dc + 2) >> 2;
+                    *sample = S::narrow((above + 3 * dc + 2) >> 2);
                 }
                 let ends = get(&left, 0)? + get(top, 0)?;
-                *first.first_mut().ok_or(Error::Buffer)? = (ends + 2 * dc + 2) >> 2;
+                *first.first_mut().ok_or(Error::Buffer)? = S::narrow((ends + 2 * dc + 2) >> 2);
             }
         }
         _ => {
             let reference = main_reference::<N>(p, mode)?;
             let angle = angle(mode);
-            let line = |position: usize, samples: &mut [u16; N]| -> Result<(), Error> {
+            let line = |position: usize, samples: &mut [S; N]| -> Result<(), Error> {
                 let delta = (position as i32 + 1) * angle;
                 let first = (N as i32 + (delta >> 5) + 1) as usize;
                 let fraction = (delta & 31) as u16;
                 let near: &[u16; N] = row(&reference, first)?;
                 let far: &[u16; N] = row(&reference, first + 1)?;
                 for ((sample, &near), &far) in samples.iter_mut().zip(near).zip(far) {
-                    *sample = ((32 - fraction) * near + fraction * far + 16) >> 5;
+                    *sample = S::narrow(((32 - fraction) * near + fraction * far + 16) >> 5);
                 }
                 Ok(())
             };
@@ -449,7 +462,7 @@ fn predict<const N: usize>(
                     line(y, row)?;
                 }
             } else {
-                let mut columns = [[0; N]; N];
+                let mut columns = [[S::default(); N]; N];
                 for (x, column) in columns.iter_mut().enumerate() {
                     line(x, column)?;
                 }
@@ -462,9 +475,8 @@ fn predict<const N: usize>(
             if luma_boundary && (mode == 26 || mode == 10) {
                 let corner = i32::from(get(p, c)?);
                 let edge = |sample: u16, side: u16| {
-                    config.depth.clip(i64::from(
-                        i32::from(sample) + ((i32::from(side) - corner) >> 1),
-                    ))
+                    let value = i32::from(sample) + ((i32::from(side) - corner) >> 1);
+                    S::narrow(config.depth.clip(i64::from(value)))
                 };
                 if mode == 26 {
                     let above = get(top, 0)?;
@@ -485,6 +497,7 @@ fn predict<const N: usize>(
 
 /// Projects both edges on the prediction direction. Index `N` holds the corner. The entry
 /// after the last reference is read only with weight zero.
+#[inline]
 fn main_reference<const N: usize>(p: &References, mode: u8) -> Result<MainReference, Error> {
     let c = 2 * N;
     let mut reference = [0; 98];

@@ -290,6 +290,7 @@ fn video_quality_refusals_preserve_destinations() {
     );
     for (input, options, extension) in [
         (&source, vec!["-an", "-c", "copy"], "mp4"),
+        (&source, vec!["-an", "-c", "copy"], "ts"),
         (&source, vec!["-an", "-c:v", "libx264", "-c", "copy"], "mp4"),
         (
             &source,
@@ -314,7 +315,6 @@ fn video_quality_refusals_preserve_destinations() {
     for (options, extension) in [
         (vec!["-an", "-c:v", "libx264", "-vf", "transpose=1"], "mp4"),
         (vec!["-an", "-c:v", "mjpeg"], "jpg"),
-        (vec!["-an", "-c", "copy"], "ts"),
     ] {
         let destination = tools.dir.join(format!("unsupported.{extension}"));
         std::fs::write(&destination, SENTINEL).unwrap();

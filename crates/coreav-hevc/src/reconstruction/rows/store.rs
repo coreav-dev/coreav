@@ -1,5 +1,5 @@
 use super::{ReadSupport, ReferenceRead};
-use crate::reconstruction::{Cell, RetainedPicture};
+use crate::reconstruction::{Cell, Planes, RetainedPicture, Stored, storage::with_samples};
 use crate::{Error, PictureInfo, Result, dpb::ReferenceIdentity};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 
@@ -82,7 +82,7 @@ impl RowPublisher {
             let picture = storage
                 .as_ref()
                 .ok_or(Error::Internal("reference_row_storage"))?;
-            producer.hash(hash, picture.planes.each_ref().map(|plane| &**plane))
+            producer.hash(hash, picture.planes.views())
         })();
         if result.is_err() {
             self.store.fail();
@@ -110,11 +110,10 @@ impl RowPublisher {
     pub(super) fn samples(
         &mut self,
         origin: usize,
-        dirty: core::ops::Range<usize>,
-        filtered: usize,
-        planes: &[Vec<u16>; 3],
+        rows: core::ops::Range<usize>,
+        planes: &Planes,
     ) -> Result<()> {
-        let result = self.store.samples(origin, dirty, filtered, planes);
+        let result = self.store.samples(origin, rows, planes);
         if result.is_err() {
             self.store.fail();
         }
@@ -198,9 +197,7 @@ impl RowStore {
         let samples = width
             .checked_mul(height)
             .ok_or(Error::Limit("picture_samples"))?;
-        if backing.planes[0].len() != samples
-            || backing.planes[1].len() != samples / 4
-            || backing.planes[2].len() != samples / 4
+        if backing.planes.lengths() != [samples, samples / 4, samples / 4]
             || backing.cells.len() != samples / 16
         {
             return Err(Error::InvalidData("reference_row_storage"));
@@ -437,56 +434,54 @@ impl RowStore {
         })
     }
 
-    fn samples(
-        &self,
-        origin: usize,
-        dirty: core::ops::Range<usize>,
-        filtered: usize,
-        planes: &[Vec<u16>; 3],
-    ) -> Result<()> {
+    fn samples(&self, origin: usize, rows: core::ops::Range<usize>, planes: &Planes) -> Result<()> {
         self.commit(|picture, progress| {
             let ctb = 1usize << self.info.ctb_log2;
             if origin % 4 != 0
-                || dirty.start != progress.filtered
-                || dirty.start < origin
-                || dirty.end != progress.motion
-                || filtered != (progress.filtered + ctb).min(self.info.height as usize)
-                || filtered > dirty.end
-                || filtered <= progress.filtered
+                || rows.start != progress.filtered
+                || rows.start < origin
+                || rows.end != (rows.start + ctb).min(self.info.height as usize)
+                || rows.end > progress.motion
+                || rows.end <= rows.start
             {
                 return Err(Error::InvalidData("reference_sample_commit"));
             }
-            for component in 0..3 {
-                let scale = if component == 0 { 1 } else { 2 };
-                let width = self.info.width as usize / scale;
-                planes
-                    .get(component)
-                    .and_then(|plane| {
-                        plane.get(
-                            (dirty.start - origin) / scale * width
-                                ..(dirty.end - origin) / scale * width,
-                        )
-                    })
-                    .ok_or(Error::InvalidData("reference_sample_commit"))?;
-            }
-            for (component, (source, destination)) in
-                planes.iter().zip(&mut picture.planes).enumerate()
-            {
-                let scale = if component == 0 { 1 } else { 2 };
-                let width = self.info.width as usize / scale;
-                destination.write(
-                    dirty.start / scale * width,
-                    source
-                        .get(
-                            (dirty.start - origin) / scale * width
-                                ..(dirty.end - origin) / scale * width,
-                        )
-                        .ok_or(Error::InvalidData("reference_sample_commit"))?,
-                )?;
-                destination.check(filtered / scale * width)?;
-            }
-            Ok((progress.motion, filtered))
+            with_samples!(planes, S => Self::copy_samples::<S>(
+                picture,
+                [origin, rows.start, rows.end],
+                S::get(planes)?,
+            ))?;
+            Ok((progress.motion, rows.end))
         })
+    }
+
+    /// Copies the lines from `start` to `end` out of planes that begin at line `origin`.
+    fn copy_samples<S: Stored>(
+        picture: &mut RetainedPicture,
+        [origin, start, end]: [usize; 3],
+        planes: &[Vec<S>; 3],
+    ) -> Result<()> {
+        let luma_width = picture.info.width as usize;
+        let lines = |component: usize| {
+            let scale = if component == 0 { 1 } else { 2 };
+            let width = luma_width / scale;
+            planes
+                .get(component)
+                .and_then(|plane| {
+                    plane.get((start - origin) / scale * width..(end - origin) / scale * width)
+                })
+                .ok_or(Error::InvalidData("reference_sample_commit"))
+        };
+        let sources = [lines(0)?, lines(1)?, lines(2)?];
+        let destinations = S::get_mut(&mut picture.planes)?;
+        for (component, (source, destination)) in sources.into_iter().zip(destinations).enumerate()
+        {
+            let scale = if component == 0 { 1 } else { 2 };
+            let width = luma_width / scale;
+            destination.write(start / scale * width, source)?;
+            destination.check(end / scale * width)?;
+        }
+        Ok(())
     }
 }
 
@@ -496,14 +491,17 @@ impl crate::reconstruction::raster::Sink for RowPublisher {
     }
 
     fn samples(&mut self, band: crate::reconstruction::raster::SampleBand<'_>) -> Result<()> {
-        self.samples(band.origin, band.dirty, band.filtered_through, band.planes)
+        self.samples(band.origin, band.rows, band.planes)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reconstruction::{Memory, ReferencePlane, ReferenceState};
+    use crate::reconstruction::{
+        Memory, ReferenceState, plane::ReferencePlane, storage::with_buffers,
+    };
+    use coreav_kernels_hevc::Sample;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -539,8 +537,8 @@ mod tests {
             poc: 0,
             references: Default::default(),
         });
-        for plane in &mut backing.planes {
-            plane.samples_mut().fill(u16::MAX);
+        for plane in backing.planes.edit().iter_mut() {
+            plane.fill(255);
         }
         for cell in &mut backing.cells {
             cell.set_reconstructed(0);
@@ -568,12 +566,7 @@ mod tests {
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32 * 16 / 16])?;
         publisher.motion(16..32, &source.cells[32 * 16 / 16..])?;
-        publisher.samples(
-            0,
-            0..32,
-            16,
-            &source.planes.each_ref().map(|plane| plane.to_vec()),
-        )?;
+        publisher.samples(0, 0..16, &source.planes.to_planes())?;
         assert!(
             store
                 .read(IDENTITY, GENERATION, ReadSupport::Motion { row: 17 })?
@@ -589,7 +582,14 @@ mod tests {
                 last_row: 15,
             },
         )?;
-        let pointer = store.storage.read().unwrap().as_ref().unwrap().planes[0].as_ptr();
+        let pointer = store
+            .storage
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .planes
+            .addresses()[0];
         let result = std::thread::scope(|scope| -> Result<RowPublisher> {
             let store = store.as_ref();
             let (ready, received) = mpsc::channel();
@@ -603,20 +603,21 @@ mod tests {
                             last_row: 11,
                         },
                     )
-                    .and_then(|read| read.plane().map(|_| ()));
+                    .and_then(|read| read.plane::<u8>().map(|_| ()));
                 ready.send(result).unwrap();
             });
             await_waiters(store, 1);
             assert!(received.try_recv().is_err());
-            let window: [Vec<u16>; 3] = core::array::from_fn(|component| {
+            let window = u8::store(core::array::from_fn(|component| {
                 let scale = if component == 0 { 1 } else { 2 };
-                source.planes[component][12 / scale * (32 / scale)..].to_vec()
-            });
+                let words = &source.planes.words()[component][12 / scale * (32 / scale)..];
+                words.iter().copied().map(u8::narrow).collect()
+            }));
             let (enter, entered) = mpsc::channel();
             let (committed, committed_rx) = mpsc::channel();
             let writer = scope.spawn(move || -> Result<RowPublisher> {
                 enter.send(()).unwrap();
-                publisher.samples(12, 16..32, 32, &window)?;
+                publisher.samples(12, 16..32, &window)?;
                 committed.send(()).unwrap();
                 Ok(publisher)
             });
@@ -634,7 +635,7 @@ mod tests {
         result.finish(Ok)?;
         let picture = store.picture().unwrap();
         assert_eq!(picture.planes, source.planes);
-        assert_eq!(picture.planes[0].as_ptr(), pointer);
+        assert_eq!(picture.planes.addresses()[0], pointer);
         assert!(
             store
                 .read(
@@ -645,7 +646,7 @@ mod tests {
                         last_row: 15
                     }
                 )?
-                .plane()
+                .plane::<u8>()
                 .is_ok()
         );
         Ok(())
@@ -655,16 +656,15 @@ mod tests {
     fn published_rows_are_checked_up_to_the_filtered_row() -> Result<()> {
         let (store, mut publisher, source) = fixture()?;
         let checked = |picture: &RetainedPicture| {
-            picture
-                .planes
-                .each_ref()
-                .map(ReferencePlane::checked_samples)
+            with_buffers!(&picture.planes, planes => {
+                planes.each_ref().map(ReferencePlane::checked_samples)
+            })
         };
-        let planes = source.planes.each_ref().map(|plane| plane.to_vec());
+        let planes = source.planes.to_planes();
         publisher.motion(0..16, &source.cells[..32])?;
         publisher.motion(16..32, &source.cells[32..])?;
-        for (dirty, filtered) in [(0..32, 16), (16..32, 32)] {
-            publisher.samples(0, dirty, filtered, &planes)?;
+        for filtered in [16, 32] {
+            publisher.samples(0, filtered - 16..filtered, &planes)?;
             let storage = store.storage.read().unwrap();
             assert_eq!(
                 checked(storage.as_ref().unwrap()),
@@ -684,19 +684,16 @@ mod tests {
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32])?;
         publisher.motion(16..32, &source.cells[32..])?;
-        publisher.samples(
-            0,
-            0..32,
-            16,
-            &source.planes.each_ref().map(|plane| plane.to_vec()),
-        )?;
-        publisher.samples(
-            0,
-            16..32,
-            32,
-            &source.planes.each_ref().map(|plane| plane.to_vec()),
-        )?;
-        let pointer = store.storage.read().unwrap().as_ref().unwrap().planes[0].as_ptr() as usize;
+        publisher.samples(0, 0..16, &source.planes.to_planes())?;
+        publisher.samples(0, 16..32, &source.planes.to_planes())?;
+        let pointer = store
+            .storage
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .planes
+            .addresses()[0];
         std::thread::scope(|scope| -> Result<()> {
             let (entered, entering) = mpsc::channel();
             let (release, released) = mpsc::channel();
@@ -721,10 +718,7 @@ mod tests {
             reader.join().unwrap()?;
             Ok(())
         })?;
-        assert_eq!(
-            store.picture().unwrap().planes[0].as_ptr() as usize,
-            pointer
-        );
+        assert_eq!(store.picture().unwrap().planes.addresses()[0], pointer);
         Ok(())
     }
 
@@ -791,29 +785,38 @@ mod tests {
         ));
         publisher.motion(0..16, &source.cells[..32])?;
         publisher.motion(16..32, &source.cells[32..])?;
-        publisher.samples(
-            0,
-            0..32,
-            16,
-            &source.planes.each_ref().map(|plane| plane.to_vec()),
-        )?;
+        publisher.samples(0, 0..16, &source.planes.to_planes())?;
         assert!(matches!(
-            publisher.samples(
-                0,
-                0..32,
-                32,
-                &source.planes.each_ref().map(|plane| plane.to_vec())
-            ),
+            publisher.samples(0, 0..16, &source.planes.to_planes()),
             Err(Error::InvalidData("reference_sample_commit"))
         ));
         assert!(matches!(
             store.read(IDENTITY, GENERATION, ReadSupport::Motion { row: 0 }),
             Err(Error::Internal("reference_row_failed"))
         ));
-        assert_eq!(
-            store.storage.read().unwrap().as_ref().unwrap().planes,
-            source.planes
-        );
+        let storage = store.storage.read().unwrap();
+        let planes = storage.as_ref().unwrap().planes.words();
+        for (plane, expected) in planes.iter().zip(source.planes.words()) {
+            let published = expected.len() / 2;
+            assert_eq!(plane[..published], expected[..published]);
+            assert!(plane[published..].iter().all(|&sample| sample == 255));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_next_tree_block_row_with_motion_can_be_published() -> Result<()> {
+        for (motion, rows) in [(0, 0..16), (1, 0..32), (2, 0..32), (2, 0..8), (2, 16..32)] {
+            let (_store, mut publisher, source) = fixture()?;
+            for row in 0..motion {
+                let cells = &source.cells[row * 32..][..32];
+                publisher.motion(row * 16..(row + 1) * 16, cells)?;
+            }
+            assert!(matches!(
+                publisher.samples(0, rows, &source.planes.to_planes()),
+                Err(Error::InvalidData("reference_sample_commit"))
+            ));
+        }
         Ok(())
     }
 
@@ -826,12 +829,7 @@ mod tests {
         ));
         let (store, mut publisher, source) = fixture()?;
         publisher.motion(0..16, &source.cells[..32])?;
-        publisher.samples(
-            0,
-            0..16,
-            16,
-            &source.planes.each_ref().map(|plane| plane.to_vec()),
-        )?;
+        publisher.samples(0, 0..16, &source.planes.to_planes())?;
         std::thread::scope(|scope| {
             assert!(
                 scope

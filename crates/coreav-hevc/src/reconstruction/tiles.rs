@@ -1,6 +1,7 @@
 use super::{
-    Cache, Cell, Frame, InterStats, Memory, allocation_bytes, caught,
+    Cache, Cell, Frame, InterStats, Memory, Stored, allocation_bytes, caught,
     filter::Ctu,
+    storage::with_samples,
     syntax::{Checkpoint, Contexts, Qp},
 };
 use crate::{
@@ -213,18 +214,20 @@ impl Frame {
             address += 1;
             let x = first.x as usize * ctb..((last as usize + 1) * ctb).min(width);
             let y = first.y as usize * ctb..((first.y as usize + 1) * ctb).min(height);
-            for (component, (destination, source)) in
-                self.planes.iter_mut().zip(&source.planes).enumerate()
-            {
-                let scale = if component == 0 { 1 } else { 2 };
-                copy_rows(
-                    source,
-                    destination,
-                    width / scale,
-                    y.start / scale..y.end / scale,
-                    x.start / scale..x.end / scale,
-                )?;
-            }
+            with_samples!(&self.planes, S => {
+                let planes = S::get_mut(&mut self.planes)?;
+                let planes = planes.iter_mut().zip(S::get(&source.planes)?);
+                for (component, (destination, source)) in planes.enumerate() {
+                    let scale = if component == 0 { 1 } else { 2 };
+                    copy_rows(
+                        source,
+                        destination,
+                        width / scale,
+                        y.start / scale..y.end / scale,
+                        x.start / scale..x.end / scale,
+                    )?;
+                }
+            });
             copy_rows(
                 &source.cells,
                 &mut self.cells,
@@ -350,8 +353,10 @@ impl Frame {
                 reserve(&mut frames, count - 1, &mut memory)?;
                 for _ in 1..count {
                     memory.charge(STACK_BYTES)?;
+                    let sample = self.planes.sample_size();
+                    let reference = self.reference;
                     let mut frame =
-                        Self::allocate(&first, self.reference, memory.used, limit, None, None)?;
+                        Self::allocate(&first, sample, reference, memory.used, limit, None, None)?;
                     frame.deadline = self.deadline;
                     #[cfg(test)]
                     {

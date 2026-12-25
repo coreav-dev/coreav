@@ -249,6 +249,65 @@ fn zero_lag_and_retirement_release_optional_record_capacities() -> Result<()> {
 
 #[cfg(feature = "native-hevc-rows-private")]
 #[test]
+fn the_capacity_probe_checks_samples_in_the_size_of_their_depth() {
+    for (bit_depth, bytes) in [(8, 1000), (10, 2000)] {
+        let mut probe = crate::native_rows::CapacityProbe::new(bytes);
+        assert!(probe.check_samples(bit_depth, 1000));
+        assert_eq!(probe.peak_bytes, bytes);
+        assert!(!probe.check_samples(bit_depth, 1001));
+    }
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn a_queued_picture_reserves_no_more_than_its_estimate() -> Result<()> {
+    for depth in [8, 10] {
+        let nals = raster::stream_depth(depth, true, 1024, 4, None)?;
+        let mut decoder = test_decoder(DecodeLimits {
+            threads: 2,
+            ..DecodeLimits::default()
+        });
+        let mut sink = NativeRowsSink {
+            headers: Vec::new(),
+            output: Vec::new(),
+            packet: nals
+                .chunk_by(|_, next| next[0] >> 1 < 32 && next[2] & 0x80 == 0)
+                .map(|picture| picture.iter().map(|nal| nal.len() + 4).sum())
+                .max()
+                .unwrap_or(0),
+        };
+        let (mut pictures, mut queued) = (0, 0);
+        for nal in &nals {
+            pictures += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+            decoder.read_nal_rows(nal, None, Some(pictures), &mut sink)?;
+            let Some(session) = decoder.session.first() else {
+                continue;
+            };
+            let scheduler = &session.pictures.frame.scheduler;
+            let Some(rows) = scheduler.rows() else {
+                continue;
+            };
+            for job in &scheduler.jobs {
+                let picture = job
+                    .publication
+                    .rows
+                    .as_ref()
+                    .map_or(Ok(0), |rows| rows.bytes())?;
+                assert!(
+                    job.reservation + picture <= rows.plan.job_bytes,
+                    "depth={depth}"
+                );
+                queued += 1;
+            }
+        }
+        decoder.finish_rows(&mut sink)?;
+        assert_ne!(queued, 0, "depth={depth}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
 fn capacity_probe_mismatch_preserves_legacy_frames_and_summary() -> Result<()> {
     let nals = raster_stream(true)?;
     let limits = DecodeLimits {
@@ -295,12 +354,11 @@ fn decode_raster(
     let result = (|| {
         decoder.initialize()?;
         decoder.session[0].pictures.frame.scheduler.hook = hook;
-        for (index, nal) in nals.iter().enumerate() {
-            let origin = if index < 3 {
-                0
-            } else {
-                77 + ((index - 3) / 32).min(1) as u64
-            };
+        let mut origin = 0;
+        for nal in nals {
+            if nal[0] >> 1 < 32 && nal[2] & 0x80 != 0 {
+                origin = (origin + 1).max(77);
+            }
             let mut emit = |picture: DecodedPicture<'_>, _: &mut OutputMemory<'_>| {
                 capture(picture, &mut output);
                 Ok(())
@@ -481,7 +539,17 @@ fn stream_kind_reorder(chain: bool, kind: u32, reorder: u32) -> Result<Vec<Vec<u
 }
 
 fn stream_pictures(chain: bool, kind: u32, reorder: u32, pictures: u32) -> Result<Vec<Vec<u8>>> {
-    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    stream_depth(8, chain, kind, reorder, pictures)
+}
+
+fn stream_depth(
+    depth: u32,
+    chain: bool,
+    kind: u32,
+    reorder: u32,
+    pictures: u32,
+) -> Result<Vec<Vec<u8>>> {
+    let fixture = pcm::pcm_fixture(depth, 8, false)?;
     assert_eq!(fixture.planes.map(|plane| plane.len()), [64, 16, 16]);
     let mut vps = Writer::default();
     vps.u(4, 0);
@@ -491,7 +559,7 @@ fn stream_pictures(chain: bool, kind: u32, reorder: u32, pictures: u32) -> Resul
     vps.u(3, 0);
     vps.flag(true);
     vps.u(16, 0xffff);
-    profile(&mut vps);
+    pcm::fixture_profile(&mut vps, depth);
     vps.flag(false);
     for value in [3, reorder, 0] {
         vps.ue(value);
@@ -504,13 +572,13 @@ fn stream_pictures(chain: bool, kind: u32, reorder: u32, pictures: u32) -> Resul
     sps.u(4, 0);
     sps.u(3, 0);
     sps.flag(true);
-    profile(&mut sps);
+    pcm::fixture_profile(&mut sps, depth);
     for value in [0, 1, 8, 8] {
         sps.ue(value);
     }
     sps.flag(false);
-    sps.ue(0);
-    sps.ue(0);
+    sps.ue(depth - 8);
+    sps.ue(depth - 8);
     sps.ue(0);
     sps.flag(false);
     for value in [3, reorder, 0, 0, 1, 0, 1, 0, 0] {
@@ -1580,7 +1648,7 @@ fn cold_layout_receipt_uses_the_original_typed_allowance() -> Result<()> {
         core::mem::size_of::<Slots>()
     );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    assert_eq!(decoder.fixed_memory()?, 633616);
+    assert_eq!(decoder.fixed_memory()?, 633600);
     Ok(())
 }
 
@@ -1760,7 +1828,6 @@ fn output_reservations_retire_pending_jobs_and_pins_before_cold_admission() -> R
 #[cfg(feature = "native-hevc-rows-private")]
 fn decode_rows(
     nals: &[Vec<u8>],
-    rows: usize,
     limits: DecodeLimits,
     native: bool,
 ) -> (Result<DecodeSummary>, Vec<Output>, usize) {
@@ -1772,8 +1839,10 @@ fn decode_rows(
         packet: nals.iter().map(|nal| nal.len() + 4).sum(),
     };
     let result = (|| {
-        for (index, nal) in nals.iter().enumerate() {
-            let picture = index.saturating_sub(3) / rows;
+        let mut started = 0usize;
+        for nal in nals {
+            started += usize::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+            let picture = started.saturating_sub(1);
             if native {
                 decoder.read_nal_rows(
                     nal,
@@ -1868,7 +1937,7 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
         ),
     ] {
         let nals = stream_tiles(predicted, rows, 4, Some(tiles))?;
-        let (serial, expected, _) = decode_rows(&nals, rows as usize, limits(1), false);
+        let (serial, expected, _) = decode_rows(&nals, limits(1), false);
         let serial = serial?;
         assert_eq!(expected.len(), 2);
         assert_eq!(
@@ -1881,13 +1950,12 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
             "{:?}",
             serial.reconstruction.deblock_changed_samples
         );
-        let (one, baseline, _) = decode_rows(&nals, rows as usize, limits(1), true);
+        let (one, baseline, _) = decode_rows(&nals, limits(1), true);
         let one = one?;
         assert_eq!(baseline, expected);
         assert_eq!(semantic(one), semantic(serial));
         for threads in [2, 4, 8] {
-            let (summary, output, reuses) =
-                decode_rows(&nals, rows as usize, limits(threads), true);
+            let (summary, output, reuses) = decode_rows(&nals, limits(threads), true);
             let summary = summary?;
             assert_eq!(output, baseline);
             assert_eq!(semantic(summary), semantic(one));
@@ -1909,11 +1977,11 @@ fn tiled_row_pictures_decode_identically_at_every_thread_count() -> Result<()> {
     let middle = nals.get_mut(3 + 8 + 4).ok_or(Error::Internal("test_nal"))?;
     let last = middle.len() - 2;
     middle[last] = 0;
-    let (serial, expected, _) = decode_rows(&nals, 8, limits(1), false);
+    let (serial, expected, _) = decode_rows(&nals, limits(1), false);
     assert!(serial.is_err());
     assert_eq!(expected.len(), 1);
     for threads in [2, 4, 8] {
-        let (result, output, _) = decode_rows(&nals, 8, limits(threads), true);
+        let (result, output, _) = decode_rows(&nals, limits(threads), true);
         assert_eq!(result.map(semantic), serial.map(semantic));
         assert_eq!(output, expected);
     }
@@ -2147,5 +2215,158 @@ fn synchronized_and_rethreaded_sessions_retain_no_tile_pictures() -> Result<()> 
         }
     }
     assert!(reached > 0);
+    Ok(())
+}
+
+#[test]
+fn eight_bit_streams_decode_identically_in_both_sample_types() -> Result<()> {
+    use crate::{Samples, reconstruction::storage::WIDE};
+    use raster::{Tiles, stream_tiles};
+    let tiles = |across, dependent| Tiles {
+        rows: 4,
+        across,
+        dependent,
+    };
+    for nals in [
+        stream_kind(false, 1)?,
+        stream_kind(true, 0)?,
+        raster_stream(true)?,
+        stream_tiles(true, 8, 4, Some(tiles(true, false)))?,
+        stream_tiles(false, 8, 4, Some(tiles(false, true)))?,
+        two_row_stream(true, true),
+    ] {
+        for threads in [1, 2, 4] {
+            let decode = |wide| {
+                WIDE.set(wide);
+                let mut decoder = test_decoder(DecodeLimits {
+                    threads,
+                    ..DecodeLimits::default()
+                });
+                let mut output = Vec::new();
+                let mut emit = |picture: DecodedPicture<'_>| {
+                    for plane in &picture.planes {
+                        assert_eq!(matches!(plane.samples, Samples::Bits16(_)), wide);
+                    }
+                    capture(picture, &mut output);
+                    Ok(())
+                };
+                let mut pictures = 0;
+                let result = (|| {
+                    for nal in &nals {
+                        pictures += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+                        decoder.read_nal_scheduled(
+                            nal,
+                            None,
+                            Some(pictures),
+                            &mut |picture: DecodedPicture<'_>, _: &mut OutputMemory<'_>| {
+                                emit(picture)
+                            },
+                        )?;
+                    }
+                    decoder.finish(&mut emit)
+                })();
+                WIDE.set(false);
+                (result.map(semantic), output)
+            };
+            let bytes = decode(false);
+            assert!(bytes.0.is_ok() && !bytes.1.is_empty());
+            assert_eq!(bytes, decode(true));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn both_sample_types_decode_the_same_pictures_in_rows() -> Result<()> {
+    use crate::reconstruction::storage::WIDE;
+    let mut heights = [0; 2];
+    for rows in 1..=16 {
+        let nals = raster::stream_geometry(true, rows, 4)?;
+        let conversions = [false, true].map(|wide| {
+            WIDE.set(wide);
+            let hook = Arc::new(TestHook::default());
+            let limits = DecodeLimits {
+                threads: 2,
+                ..DecodeLimits::default()
+            };
+            let (summary, _) = decode_raster(&nals, true, limits, Some(Arc::clone(&hook)));
+            WIDE.set(false);
+            summary.map(|_| hook.raster_conversions.load(Ordering::Relaxed))
+        });
+        let [bytes, words] = conversions;
+        let (bytes, words) = (bytes?, words?);
+        assert_eq!(bytes, words, "rows={rows}");
+        heights[usize::from(bytes != 0)] += 1;
+    }
+    assert!(heights.iter().all(|&count| count > 0), "{heights:?}");
+    Ok(())
+}
+
+fn joined(parts: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
+    parts.iter().flatten().cloned().collect()
+}
+
+fn samples(output: Vec<Output>) -> Vec<(i32, PictureInfo, [Vec<u16>; 3])> {
+    let samples = |output: Output| (output.poc, output.info, output.planes);
+    output.into_iter().map(samples).collect()
+}
+
+#[test]
+fn a_stream_that_changes_bit_depth_decodes_like_its_parts() -> Result<()> {
+    let limits = |threads| DecodeLimits {
+        threads,
+        ..DecodeLimits::default()
+    };
+    for chain in [false, true] {
+        let parts = [8, 10, 8]
+            .map(|depth| stream_depth(depth, chain, 1, 3, 3))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = Vec::new();
+        for part in &parts {
+            let (summary, output) = decode(part, false, limits(1), None);
+            summary?;
+            assert_eq!(output.len(), 4);
+            expected.extend(samples(output));
+        }
+        for threads in [1, 2, 4] {
+            for scheduled in [false, true] {
+                let (summary, output) = decode(&joined(&parts), scheduled, limits(threads), None);
+                summary?;
+                assert_eq!(samples(output), expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn published_rows_follow_a_change_of_bit_depth() -> Result<()> {
+    let limits = |threads| DecodeLimits {
+        threads,
+        max_memory_bytes: 128 << 20,
+        ..DecodeLimits::default()
+    };
+    for predicted in [false, true] {
+        let parts = [8, 10, 8]
+            .map(|depth| raster::stream_depth(depth, predicted, 8, 4, None))
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = Vec::new();
+        for part in &parts {
+            let (summary, output, _) = decode_rows(part, limits(1), false);
+            summary?;
+            assert_eq!(output.len(), 2);
+            expected.extend(samples(output));
+        }
+        for threads in [1, 2, 4] {
+            for native in [false, true] {
+                let (summary, output, _) = decode_rows(&joined(&parts), limits(threads), native);
+                summary?;
+                assert_eq!(samples(output), expected);
+            }
+        }
+    }
     Ok(())
 }

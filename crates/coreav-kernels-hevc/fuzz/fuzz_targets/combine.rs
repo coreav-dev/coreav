@@ -73,35 +73,19 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let extent = output_stride * (height - 1) + width;
     let mut actual = vec![u16::MAX; output_offset + extent + 5];
     let mut expected = actual.clone();
-    let result = if data[0] & 2 != 0 {
-        coreav_kernels_hevc::weight_bi(
-            depth,
-            weight,
-            second_weight,
-            first,
-            second,
-            RectMut::new(
-                &mut actual[output_offset..output_offset + extent],
-                output_stride,
-                width,
-                height,
-            )
-            .unwrap(),
-        )
-    } else {
-        coreav_kernels_hevc::weight_uni(
-            depth,
-            weight,
-            first,
-            RectMut::new(
-                &mut actual[output_offset..output_offset + extent],
-                output_stride,
-                width,
-                height,
-            )
-            .unwrap(),
-        )
-    };
+    let mut bytes = vec![u8::MAX; actual.len()];
+    macro_rules! combine {
+        ($samples:expr) => {{
+            let output = &mut $samples[output_offset..output_offset + extent];
+            let output = RectMut::new(output, output_stride, width, height).unwrap();
+            if data[0] & 2 != 0 {
+                coreav_kernels_hevc::weight_bi(depth, weight, second_weight, first, second, output)
+            } else {
+                coreav_kernels_hevc::weight_uni(depth, weight, first, output)
+            }
+        }};
+    }
+    let result = combine!(actual);
     let reference = coreav_kernels_hevc::combine_reference(
         depth,
         weight,
@@ -119,5 +103,17 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     assert_eq!(actual, expected);
     if result.is_err() {
         assert!(actual.iter().all(|&value| value == u16::MAX));
+    }
+    let result = combine!(bytes);
+    if bits == 8 {
+        assert_eq!(result, reference);
+        assert!(
+            bytes
+                .iter()
+                .copied()
+                .eq(expected.iter().map(|&value| value as u8))
+        );
+    } else {
+        assert!(result.is_err() && bytes.iter().all(|&value| value == u8::MAX));
     }
 });

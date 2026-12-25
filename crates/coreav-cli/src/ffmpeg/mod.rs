@@ -41,7 +41,7 @@ use crate::error::Failure;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
 use crate::ffprobe::model::{Unit, Value};
-use crate::ffprobe::{Report, Stream, StreamKind};
+use crate::ffprobe::{Report, Stream, StreamKind, element_too_large, large_tags};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
@@ -52,6 +52,7 @@ use coreav_isobmff_write::{
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
     SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
 };
+use std::borrow::Cow;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -112,10 +113,7 @@ impl From<WriteFailure> for Stop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job {
     /// One qualified ISO AVC video copied to MPEG-TS.
-    Mpegts {
-        /// Selected source stream index.
-        video: usize,
-    },
+    Mpegts(coreav_isobmff_write::ts_output::Streams),
     /// A fully registered raw audio conversion.
     RawAudio(raw_audio::Plan),
     /// Selected streams written to AVI, with explicit audio jobs.
@@ -234,6 +232,10 @@ pub struct TranscodeJob {
     /// The cover pictures that are not selected, as
     /// `RemuxOptions::left_out_covers` names them; a selected one is copied.
     pub left_out_covers: Vec<u64>,
+    /// FLV output, with these tags of the source.
+    pub flv_tags: Option<Vec<(String, String)>>,
+    /// With `-re`, how long `ffmpeg` takes to read the input.
+    pub pace: Option<std::time::Duration>,
 }
 
 /// Why a clip, a segment or a join of audio selected before its video is
@@ -502,7 +504,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here.
+/// here. So is a `-re` or FLV encode of an input that can't be read: FFmpeg
+/// reads more formats, and the frames of an image sequence. So is one that
+/// reaches the time limit of an encode, which FFmpeg does not have.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -511,11 +515,10 @@ fn run_command(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
-    let mut encodes = would_encode_with_video(&command);
-    let own_source = also_an_input(&command, Path::new(&command.output), &[]);
-    let stop = match plan_and_write(
-        command,
-        &mut encodes,
+    let mut read = None;
+    let failure = match plan_and_write(
+        Cow::Borrowed(&command),
+        &mut read,
         strict_safe,
         capture,
         image_capture,
@@ -523,20 +526,49 @@ fn run_command(
         #[cfg(feature = "native-h264-encoder")]
         attempt,
     ) {
-        Err(Stop::Failed(failure)) if encodes && failure.is_damage() => failure,
+        Err(Stop::Failed(failure)) => failure,
         result => return result,
     };
-    own_source?;
-    let json = stop.to_json();
+    let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
+        return Err(Stop::Failed(failure));
+    };
+    also_an_input(&command, Path::new(&command.output), &[])?;
+    let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
-        "an encode of a damaged source",
+        reason,
         format!(
-            "not supported by coreav ffmpeg: an encode of a damaged source: {}",
+            "not supported by coreav ffmpeg: {reason}: {}",
             message.unwrap_or_default()
         ),
     ))
     .into())
+}
+
+/// Why `failure` is a refusal of `command` ([`run_command`]), if it is one.
+fn left_to_ffmpeg(
+    command: &Command,
+    read: Option<&[Report]>,
+    failure: &WriteFailure,
+) -> Option<&'static str> {
+    let encodes = || {
+        read.map_or_else(
+            || would_encode_with_video(command),
+            |reports| encodes_with_video(command, reports),
+        )
+    };
+    if failure.is_damage() && encodes() {
+        return Some("an encode of a damaged source");
+    }
+    if !command.realtime && command.muxer != Muxer::Flv {
+        return None;
+    }
+    if read.is_none() {
+        return Some("-re or FLV output with an input that cannot be read");
+    }
+    failure
+        .is_timeout()
+        .then_some("-re or FLV output of an encode that takes over an hour")
 }
 
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
@@ -544,7 +576,7 @@ fn run_command(
 fn encodes_with_video(command: &Command, reports: &[Report]) -> bool {
     if !matches!(
         command.muxer,
-        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio
+        Muxer::Mp4 | Muxer::Matroska | Muxer::MatroskaAudio | Muxer::Flv
     ) || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
     {
         return false;
@@ -601,11 +633,11 @@ fn assumed(kind: StreamKind) -> Stream {
     }
 }
 
-/// `encodes` becomes [`encodes_with_video`] once the inputs are read.
+/// `read` becomes what the inputs hold once all of them are read.
 #[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 fn plan_and_write(
-    mut command: Command,
-    encodes: &mut bool,
+    mut command: Cow<'_, Command>,
+    read: &mut Option<Vec<Report>>,
     strict_safe: StrictSafe,
     capture: Option<&Path>,
     image_capture: Option<&Path>,
@@ -615,8 +647,11 @@ fn plan_and_write(
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
+    if command.realtime || command.muxer == Muxer::Flv {
+        one_encode(&command)?;
+    }
     if let Some(input) = spooled {
-        command.stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
+        command.to_mut().stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
     }
     if args::stdin(&command.input)
         && (!command.more_inputs.is_empty()
@@ -678,13 +713,17 @@ fn plan_and_write(
     for path in &command.more_inputs {
         std::fs::metadata(path).map_err(io)?;
     }
-    // A pipe can be read once, and the fallback has to read it.
-    if !command.more_inputs.is_empty()
-        && std::iter::once(input.as_path())
-            .chain(command.more_inputs.iter().map(Path::new))
-            .any(|path| !path.is_file())
+    // A pipe can be read once, and the fallback has to read it. A concat list
+    // is read by now, but not the files it names.
+    let media = (list.is_none() && command.stored.is_none()).then_some(input.as_path());
+    let listed = list.iter().flatten().map(PathBuf::as_path);
+    if media
+        .into_iter()
+        .chain(listed)
+        .chain(command.more_inputs.iter().map(Path::new))
+        .any(|path| std::fs::metadata(path).is_ok_and(|found| !found.is_file()))
     {
-        return Err(Refusal::not_native("several inputs that are not all regular files").into());
+        return Err(Refusal::not_native("an input that is not a regular file").into());
     }
     let probed = list.as_ref().and_then(|l| l.first()).unwrap_or(&input);
     let mut file = if list.is_some() {
@@ -698,7 +737,9 @@ fn plan_and_write(
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
-        if let Ok(large) = large {
+        if let Ok(large) = large
+            && encodes_audio_alone(&command, &large.report)
+        {
             probed = Ok(large.report);
         }
     }
@@ -713,33 +754,49 @@ fn plan_and_write(
                 .report,
         );
     }
-    *encodes = encodes_with_video(&command, &reports);
+    let reports = read.insert(reports).as_slice();
     #[cfg(feature = "native-h264-encoder")]
     let copies_video = native.is_none();
     #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
     let copies_video = true;
     #[cfg(feature = "transcode")]
     if copies_video
+        && !command.realtime
         && list.is_none()
         && capture.is_none()
         && image_capture.is_none()
-        && let Some(job) = copied_video::plan(&command, &reports)?
+        && let Some(job) = copied_video::plan(&command, reports)?
     {
-        return copied_video::write(&command, &reports, &job, strict_safe);
+        return copied_video::write(&command, reports, &job, strict_safe);
     }
     if !command.more_inputs.is_empty() {
-        let Some(maps) = first_input_encode(&command, &reports)? else {
+        let Some(maps) = first_input_encode(&command, reports)? else {
             let (job, corrected) =
-                plan_admitted(&reports, |reports| plan_inputs(&command, reports))?;
+                plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
             return write(&command, &job, corrected.as_ref());
         };
-        command.maps = maps;
+        command.to_mut().maps = maps;
     }
-    let report = reports.swap_remove(0);
-    let (job, corrected) = plan_admitted(std::slice::from_ref(&report), |reports| {
-        let report = reports.first().unwrap_or(&report);
+    let Some(report) = reports.first() else {
+        return Err(Refusal::not_native("a command without an input").into());
+    };
+    let (mut job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+        let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
+    if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
+        return Err(Refusal::not_native("-re or FLV output without a video encode").into());
+    }
+    if let Job::Transcode(job) = &mut job
+        && command.realtime
+    {
+        let mut packets =
+            crate::ffprobe::probe(&mut file, size, &name, force).map_err(probe_failure)?;
+        let time = read_time(&mut packets, job).map_err(probe_failure)?;
+        job.pace = Some(time.ok_or_else(|| {
+            Refusal::not_native("-re with a stream whose packets state no decode time")
+        })?);
+    }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("native H.264 requires video encoding").into());
@@ -765,19 +822,12 @@ fn plan_and_write(
     }
     #[cfg(feature = "thumbnail")]
     if let Job::Frames { video, encoder } = job {
-        return frames::write(
-            &command,
-            video,
-            encoder,
-            &report,
-            strict_safe,
-            image_capture,
-        );
+        return frames::write(&command, video, encoder, report, strict_safe, image_capture);
     }
     #[cfg(feature = "transcode")]
     if let Job::Transcode(transcode) = &job {
         #[cfg(feature = "native-h264-encoder")]
-        if native.is_some() && !native_h264::source(&report, transcode.video) {
+        if native.is_some() && !native_h264::source(report, transcode.video) {
             return Err(Refusal::not_native("the source is outside native H.264 limits").into());
         }
         if capture.is_some() && transcode.audio_encoder != Some(args::AudioEncoder::Aac) {
@@ -807,48 +857,36 @@ fn plan_and_write(
     }
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
-        return ffv1::write(&command, &report, video, strict_safe);
+        return ffv1::write(&command, report, video, strict_safe);
     }
     #[cfg(feature = "transcode")]
     if let Job::AudioEncode { stream, encoder } = job {
-        return audio::write(&command, &report, stream, encoder, strict_safe);
+        return audio::write(&command, report, stream, encoder, strict_safe);
     }
-    drop(report);
     drop(file);
     write(&command, &job, corrected.as_ref())
 }
 
-/// Bytes of source tags over 1 MiB read, all together. FFmpeg's Matroska
-/// reader leaves out a single tag over 16 MiB.
-const LARGE_TAG_BYTES: u64 = 16 << 20;
-
-/// The default limits, with room for source tags over 1 MiB.
-fn large_tags() -> coreav_isobmff::Limits {
-    coreav_isobmff::Limits {
-        max_large_tag_bytes: LARGE_TAG_BYTES,
-        ..coreav_isobmff::Limits::default()
-    }
-}
-
 /// Whether `probed` lacks a tag for its size, or failed on a title, and the
-/// output is an audio encode alone in a container whose writer takes tags of
-/// any size. Other outputs plan without them, as tags they cannot keep would
-/// refuse the command.
+/// output is in a container whose writer takes tags of any size.
 fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
     let muxer = command.muxer;
     if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
         return false;
     }
-    let report = match probed {
-        Ok(report) => report,
-        Err(Failure::Matroska(coreav_mkv::Error::LimitExceeded { limit, .. })) => {
-            return *limit == coreav_mkv::LimitKind::ElementBytes;
+    match probed {
+        Ok(report) => {
+            report.tags_incomplete
+                && command.map_metadata == args::MapMetadata::Default
+                && encodes_audio_alone(command, report)
         }
-        Err(_) => return false,
-    };
-    if !report.tags_incomplete || command.map_metadata != args::MapMetadata::Default {
-        return false;
+        Err(failure) => element_too_large(failure),
     }
+}
+
+/// Whether the output is encoded audio and nothing else. Other outputs plan
+/// without the large tags, as tags they cannot keep would refuse the command.
+fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
     let Ok(selected) = select(command, &report.streams) else {
         return false;
     };
@@ -867,6 +905,10 @@ fn probe_failure(failure: Failure) -> Stop {
             "an unsupported input container or presentation",
             format!("not supported by coreav ffmpeg: {reason}"),
         ))
+        .into(),
+        failure if element_too_large(&failure) => Refusal::not_native(
+            "a Matroska source with an element over 1 MiB, such as a long title",
+        )
         .into(),
         failure => Stop::Failed(WriteFailure::Rejected(failure)),
     }
@@ -1104,7 +1146,15 @@ pub fn plan(
         ));
     }
     if command.muxer == Muxer::Mpegts {
-        return ts::plan(command, &output, &decided, container, list.is_some(), trims);
+        return ts::plan(
+            command,
+            report,
+            &output,
+            &decided,
+            container,
+            list.is_some(),
+            trims,
+        );
     }
     if decided.contains(&Some(Codec::AviAudio(AviAudio::PcmS16))) {
         if command.muxer == Muxer::Mp4
@@ -1479,6 +1529,133 @@ fn timecodes(
         .collect()
 }
 
+/// Refuses `-re` and FLV output outside a command that encodes the video of
+/// one file with libx264 into one file.
+fn one_encode(command: &Command) -> Result<(), Refusal> {
+    let encoded = command
+        .codecs
+        .iter()
+        .any(|(_, codec)| *codec == Codec::Libx264);
+    let container = command.muxer == Muxer::Flv
+        || command.realtime && matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska);
+    if !encoded
+        || !container
+        || args::stdin(&command.input)
+        || args::stdout(&command.output)
+        || !command.more_inputs.is_empty()
+        || command.demuxer.is_some()
+        || command.stage != args::Stage::Alone
+    {
+        return Err(Refusal::not_native(
+            "-re or FLV output other than one file encoded with libx264 into one file",
+        ));
+    }
+    Ok(())
+}
+
+/// The tags FLV output of `output` keeps, in the order the pinned `ffmpeg`
+/// writes them. Refuses what the FLV writer or `ffmpeg`'s selection would
+/// treat otherwise.
+fn flv_tags(
+    command: &Command,
+    report: &Report,
+    container: Container,
+    audio: &[(usize, &Stream)],
+    audio_encoder: Option<args::AudioEncoder>,
+) -> Result<Vec<(String, String)>, Refusal> {
+    use coreav_isobmff_write::flv_output::{MAX_TEXT_BYTES, OWN_NAMES};
+    let refuse = |why: &'static str| Err(Refusal::not_native(why));
+    if container != Container::Isobmff {
+        return refuse("FLV output from another source than MP4 or MOV");
+    }
+    if report
+        .streams
+        .iter()
+        .any(|s| s.attached_pic || !matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+    {
+        return refuse("FLV output from a source with other streams than video and audio");
+    }
+    if command.encoding.passthrough || command.noautorotate {
+        return refuse("FLV output with -fps_mode passthrough or -noautorotate");
+    }
+    match (audio, audio_encoder) {
+        ([], None) => {}
+        ([(_, stream)], Some(args::AudioEncoder::Aac)) => {
+            if int(stream, "start_pts") != 0 {
+                return refuse("FLV output with audio that does not start at time 0");
+            }
+            if !(1..=2).contains(&int(stream, "channels")) {
+                return refuse("FLV output with more than two audio channels");
+            }
+        }
+        _ => return refuse("FLV output with audio other than one stream encoded with aac"),
+    }
+    if report.tags_incomplete {
+        return refuse("FLV output from a source whose tags were not all read");
+    }
+    let mut tags = report.format_tags.clone();
+    // ffmpeg removes these one by one, and each time puts the last tag in
+    // the place of the one removed.
+    for dropped in [
+        "creation_time",
+        "company_name",
+        "product_name",
+        "product_version",
+        "encoder",
+    ] {
+        let mut named = tags
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name.eq_ignore_ascii_case(dropped))
+            .map(|(at, _)| at);
+        let first = named.next();
+        if named.next().is_some() {
+            return refuse("FLV output from a source with one tag in two spellings");
+        }
+        if let Some(at) = first {
+            tags.swap_remove(at);
+        }
+    }
+    if tags.iter().any(|(name, value)| {
+        OWN_NAMES.iter().any(|own| name.eq_ignore_ascii_case(own))
+            || name.len().max(value.len()) > MAX_TEXT_BYTES
+    }) {
+        return refuse("FLV output from a source with a tag that FLV cannot keep");
+    }
+    Ok(tags)
+}
+
+/// How long `ffmpeg -re` takes to read the streams of `job`: until the last
+/// packet of the one that ends first is due, less the half second it reads at
+/// once. `None` when a time is not known.
+fn read_time(
+    probed: &mut crate::ffprobe::Probed<'_>,
+    job: &TranscodeJob,
+) -> Result<Option<std::time::Duration>, Failure> {
+    let streams: Vec<usize> = job.audio.iter().copied().chain([job.video]).collect();
+    let mut last = vec![None; streams.len()];
+    probed.packets.visit(&[], &mut |packet| {
+        if let Some(at) = streams.iter().position(|stream| *stream == packet.stream)
+            && let Some(slot) = last.get_mut(at)
+        {
+            *slot = packet.dts.max(*slot);
+        }
+        Ok(true)
+    })?;
+    let read = || {
+        let mut ends = Vec::with_capacity(streams.len());
+        for (stream, dts) in streams.iter().zip(last) {
+            let (num, den) = *probed.report.time_bases.get(*stream)?;
+            let ticks = i128::from(dts?).checked_mul(i128::from(num))?;
+            ends.push(ticks.checked_mul(1_000_000)?.checked_div(i128::from(den))?);
+        }
+        let start = micros(&probed.report, "start_time")?;
+        let read = ends.into_iter().min()?.checked_sub(start)?;
+        u64::try_from(read.saturating_sub(500_000).max(0)).ok()
+    };
+    Ok(read().map(std::time::Duration::from_micros))
+}
+
 /// The job of a command that encodes: one video stream with libx264, the
 /// other selected streams audio, copied, or one audio stream encoded
 /// (`audio`, the selected streams it names and their encoders) or decoded to
@@ -1543,7 +1720,7 @@ fn transcode_job(
                 .to_owned(),
         )));
     }
-    if command.muxer != Muxer::Mp4 && command.muxer.matroska().is_none() {
+    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Flv) && command.muxer.matroska().is_none() {
         return Err(Refusal::not_native(
             "an encoded output other than one MP4 file",
         ));
@@ -1671,6 +1848,24 @@ fn transcode_job(
     if trims || command.frames.limit.is_some() {
         limit_admission(command, container, &others, audio_encoder)?;
     }
+    let flv_tags = (command.muxer == Muxer::Flv)
+        .then(|| {
+            if pcm.is_some() {
+                return Err(Refusal::not_native("FLV output with PCM audio"));
+            }
+            flv_tags(command, report, container, &others, audio_encoder)
+        })
+        .transpose()?;
+    if command.realtime && container != Container::Isobmff {
+        return Err(Refusal::not_native(
+            "-re with another source than MP4 or MOV",
+        ));
+    }
+    if command.realtime && (trims || command.frames.limit.is_some()) {
+        return Err(Refusal::not_native(
+            "-re with a seek, frame limit or time limit",
+        ));
+    }
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
     Ok(Job::Transcode(TranscodeJob {
         video: *video,
@@ -1681,6 +1876,8 @@ fn transcode_job(
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
         left_out_covers: left_out_covers(report, &selected),
+        flv_tags,
+        pace: None,
     }))
 }
 
@@ -2634,7 +2831,7 @@ impl Job {
                 | Job::MatroskaOutput { .. }
                 | Job::Join { .. }
                 | Job::Split(_)
-                | Job::Mpegts { .. }
+                | Job::Mpegts(_)
         )
     }
 }
@@ -2819,8 +3016,8 @@ fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(
 /// moved into place only once the whole job succeeded. A transcode is
 /// [`encode::write`]'s, in a build that has it.
 fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_json::Value, Stop> {
-    if let Job::Mpegts { video } = job {
-        return ts::write(command, *video);
+    if let Job::Mpegts(streams) = job {
+        return ts::write(command, *streams);
     }
     if let Job::RawAudio(plan) = job {
         return raw_audio::write(command, plan);
@@ -3028,7 +3225,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 })?;
             Ok(crate::join::document(&summary, paths))
         }
-        Job::Mpegts { .. }
+        Job::Mpegts(_)
         | Job::Avi { .. }
         | Job::Split(_)
         | Job::Transcode(_)
@@ -3154,6 +3351,27 @@ mod tests {
                 expected,
                 "{line}"
             );
+        }
+    }
+
+    #[test]
+    fn only_flv_and_realtime_encodes_go_to_ffmpeg_at_the_time_limit() {
+        use coreav_decode::{Error, ErrorKind};
+        for (line, expected) in [
+            ("-i in.mp4 -c:v libx264 out.flv", true),
+            ("-re -i in.mp4 -c:v libx264 out.mp4", true),
+            ("-re -i in.mp4 -c:v libx264 out.mkv", true),
+            ("-i in.mp4 -c:v libx264 out.mp4", false),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words).ok().unwrap();
+            for wrap in [Failure::VideoDecode, Failure::Encode] {
+                for (kind, late) in [(ErrorKind::Timeout, true), (ErrorKind::Io, false)] {
+                    let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
+                    let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
+                    assert_eq!(reason.is_some(), expected && late, "{line} {kind:?}");
+                }
+            }
         }
     }
 
@@ -3463,6 +3681,7 @@ mod tests {
         };
         let report = Report {
             tags_incomplete: false,
+            long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),
@@ -3521,6 +3740,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
             tags_incomplete: false,
+            long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),

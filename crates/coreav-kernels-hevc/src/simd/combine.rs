@@ -1,6 +1,6 @@
-use super::Avx2;
+use super::{Avx2, store};
 use crate::inter::Combine;
-use crate::{Error, Rect, RectMut};
+use crate::{Error, Rect, RectMut, Sample};
 use core::arch::x86_64::*;
 
 impl Avx2 {
@@ -14,12 +14,12 @@ impl Avx2 {
         unsafe { validate_predictors(first, second, minimum, maximum) }
     }
 
-    pub(crate) fn combine(
+    pub(crate) fn combine<S: Sample>(
         self,
         combine: Combine,
         first: Rect<'_, i32>,
         second: Option<Rect<'_, i32>>,
-        output: RectMut<'_, u16>,
+        output: RectMut<'_, S>,
     ) -> Result<(), Error> {
         unsafe { combine_block(combine, first, second, output) }
     }
@@ -54,11 +54,11 @@ unsafe fn validate_predictors(
 }
 
 #[target_feature(enable = "avx2")]
-unsafe fn combine_block(
+unsafe fn combine_block<S: Sample>(
     combine: Combine,
     first: Rect<'_, i32>,
     second: Option<Rect<'_, i32>>,
-    output: RectMut<'_, u16>,
+    output: RectMut<'_, S>,
 ) -> Result<(), Error> {
     let width = output.width;
     let rows = output.data.chunks_mut(output.stride).take(output.height);
@@ -85,7 +85,12 @@ unsafe fn combine_block(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn combine_row(combine: Combine, first: &[i32], second: Option<&[i32]>, output: &mut [u16]) {
+unsafe fn combine_row<S: Sample>(
+    combine: Combine,
+    first: &[i32],
+    second: Option<&[i32]>,
+    output: &mut [S],
+) {
     let first_weight = _mm256_set1_epi32(combine.weights[0]);
     let second_weight = _mm256_set1_epi32(combine.weights[1]);
     let add = _mm256_set1_epi32(combine.add);
@@ -110,13 +115,13 @@ unsafe fn combine_row(combine: Combine, first: &[i32], second: Option<&[i32]>, o
         let value = _mm256_add_epi32(_mm256_sra_epi32(_mm256_add_epi32(sum, add), count), offset);
         let value = _mm256_min_epi32(_mm256_max_epi32(value, _mm256_setzero_si256()), maximum);
         let packed = _mm256_packus_epi32(value, value);
-        let packed = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0x08>(packed));
-        unsafe { _mm_storeu_si128(output.as_mut_ptr().add(x).cast(), packed) };
+        let packed = _mm256_permute4x64_epi64::<0x08>(packed);
+        unsafe { store::<S, 8>(output.as_mut_ptr().add(x), packed) };
     }
     for x in lanes..output.len() {
         let other = second.and_then(|row| row.get(x)).copied().unwrap_or(0);
         if let (Some(&sample), Some(value)) = (first.get(x), output.get_mut(x)) {
-            *value = combine.sample(sample, other);
+            *value = S::narrow(combine.sample(sample, other));
         }
     }
 }

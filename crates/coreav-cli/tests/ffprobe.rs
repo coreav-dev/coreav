@@ -2203,3 +2203,536 @@ fn a_stripped_header_counts_in_a_packets_duration() {
     assert!(entries("json=c=1", &[]).contains(r#""size": "2", "pos": ""#));
     assert!(entries("compact", &["-pretty"]).contains("|size=2 byte|pos="));
 }
+
+/// A WebM file of one Opus track with the file title `title` and a file tag
+/// for each of `tags` (RFC 9559 5.1.2 and 5.1.8), each in a `Tag` of its own.
+fn tagged_webm(name: &str, title: &str, tags: &[(&str, &str)]) -> String {
+    tagged_webm_after(&[], name, title, tags)
+}
+
+/// [`tagged_webm`] with the elements `first` before the other tags.
+fn tagged_webm_after(first: &[u8], name: &str, title: &str, tags: &[(&str, &str)]) -> String {
+    use mkv::{cat, el, string};
+    let tags: Vec<Vec<u8>> = tags
+        .iter()
+        .map(|(key, value)| {
+            let simple = cat(&[string(0x45A3, key), string(0x4487, value)]);
+            el(0x7373, &cat(&[el(0x63C0, &[]), el(0x67C8, &simple)]))
+        })
+        .collect();
+    webm(name, title, &[first, &cat(&tags)].concat(), Vec::new())
+}
+
+/// A WebM file of one Opus track with the file title `title`, the `Tag`
+/// elements `tags` and the element `extra`.
+fn webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>) -> String {
+    use mkv::{TRACKS, audio_track, cat, cluster, el, float, simple_block, string, uint};
+    let info = el(
+        0x1549_A966,
+        &cat(&[
+            uint(0x2A_D7B1, 1_000_000),
+            float(0x4489, 20.0),
+            string(0x7BA9, title),
+        ]),
+    );
+    let head = el(0x63A2, b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+    let data = mkv::file(
+        "webm",
+        &[
+            info,
+            el(TRACKS, &audio_track(1, "A_OPUS", 48_000.0, 2, &head)),
+            extra,
+            el(0x1254_C367, tags),
+            cluster(0, &[simple_block(1, 0, true, &[0xFC, 1, 2])]),
+        ],
+    );
+    file(name, &data).to_string_lossy().into_owned()
+}
+
+/// [`ffprobe`] of the file at `path`, by name and as standard input. Only
+/// Unix systems read `-` natively.
+fn ffprobe_both(args: &[&str], path: &str) -> Vec<Run> {
+    let mut runs = vec![ffprobe(&[args, &[path]].concat())];
+    if cfg!(unix) {
+        runs.push(ffprobe_stdin(args, path));
+    }
+    runs
+}
+
+fn ffprobe_stdin(args: &[&str], path: &str) -> Run {
+    let out = Command::new(bin())
+        .arg("ffprobe")
+        .args(args)
+        .arg("-")
+        .env("COREAV_STRICT_SAFE", "1")
+        .stdin(std::fs::File::open(path).unwrap())
+        .output()
+        .unwrap();
+    Run {
+        code: out.status.code().unwrap(),
+        stdout: String::from_utf8(out.stdout).unwrap(),
+        stderr: String::from_utf8(out.stderr).unwrap(),
+    }
+}
+
+/// Item list entries, each with its kind and its values. The first value of a
+/// `----` entry is its name.
+type Items<'a> = &'a [(&'a [u8; 4], &'a [&'a str])];
+
+/// An MP4 file of one AAC track with an item list whose items have the values
+/// `items` gives them, each in a `data` box.
+fn tagged_mp4(name: &str, items: Items<'_>) -> String {
+    tagged_mp4_beside(&[], name, items)
+}
+
+/// [`tagged_mp4`] with the boxes `first` before the others in the user data.
+fn tagged_mp4_beside(first: &[u8], name: &str, items: Items<'_>) -> String {
+    let list: Vec<u8> = items
+        .iter()
+        .flat_map(|(kind, values)| {
+            let (name, values) = match values {
+                [name, values @ ..] if *kind == b"----" => (Some(name), values),
+                _ => (None, *values),
+            };
+            let name = name.map_or(Vec::new(), |name| {
+                let mean = common::full(b"mean", 0, 0, b"com.apple.iTunes");
+                [mean, common::full(b"name", 0, 0, name.as_bytes())].concat()
+            });
+            let data: Vec<u8> = values
+                .iter()
+                .flat_map(|value| {
+                    let text = [common::u32s(&[1, 0]), value.as_bytes().to_vec()].concat();
+                    common::bx(b"data", &text)
+                })
+                .collect();
+            common::bx(kind, &[name, data].concat())
+        })
+        .collect();
+    let mut hdlr = common::u32s(&[0]);
+    hdlr.extend_from_slice(b"mdirappl");
+    hdlr.extend_from_slice(&[0u8; 9]);
+    let meta = [
+        common::full(b"hdlr", 0, 0, &hdlr),
+        common::bx(b"ilst", &list),
+    ]
+    .concat();
+    let udta = common::bx(
+        b"udta",
+        &[first, &common::full(b"meta", 0, 0, &meta)].concat(),
+    );
+    file(name, &aac_movie(&[(4, 1024)], 4096, None, &udta))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn tags_over_1_mib_are_printed_whole() {
+    let long = "x".repeat(3 << 20);
+    let title = "t".repeat(2 << 20);
+    let webm = tagged_webm(
+        "long-tags.webm",
+        &title,
+        &[("COMMENT", &long), ("MOOD", "m")],
+    );
+    let mp4 = tagged_mp4(
+        "long-tags.mp4",
+        &[(b"\xa9nam", &[&title]), (b"\xa9cmt", &[&long])],
+    );
+    for (path, key) in [(webm.as_str(), "COMMENT"), (mp4.as_str(), "comment")] {
+        let named = format!("format_tags={key}");
+        let csv = ["-v", "error", "-show_entries", &named, "-of", "csv=p=0"];
+        let json = ["-v", "error", "-show_format", "-of", "json"];
+        for run in ffprobe_both(&csv, path) {
+            assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{path}");
+            assert!(run.stdout.trim_end() == long, "{path}");
+        }
+        for run in ffprobe_both(&json, path) {
+            assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{path}");
+            let read: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+            let tags = &read["format"]["tags"];
+            assert!(tags[key] == long.as_str(), "{path}");
+            assert!(tags["title"] == title.as_str(), "{path}");
+        }
+    }
+}
+
+/// A long title takes no room from the 16 MiB for the other tags.
+#[test]
+fn a_long_title_displaces_no_other_tag() {
+    let title = "t".repeat(2 << 20);
+    let short = "x".repeat((1 << 20) - 300);
+    let keys: Vec<String> = (0..15).map(|n| format!("KEY{n}")).collect();
+    let tags: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), &*short)).collect();
+    let path = tagged_webm("long-title-full.webm", &title, &tags);
+    let run = ffprobe(&["-v", "error", "-show_format", "-of", "json", &path]);
+    assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+    let read: serde_json::Value = serde_json::from_str(&run.stdout).unwrap();
+    let tags = &read["format"]["tags"];
+    assert!(tags["title"] == title.as_str());
+    for key in &keys {
+        assert!(tags[key] == short.as_str(), "{key}");
+    }
+}
+
+/// Where the long tags do not all fit, the file is printed without them.
+#[test]
+fn matroska_tags_past_the_limit_are_left_out() {
+    let long = "x".repeat(16 << 20);
+    let half = "x".repeat(9 << 20);
+    for (name, tags) in [
+        (
+            "lost-tag.webm",
+            &[("COMMENT", &long), ("MOOD", &"m".into())][..],
+        ),
+        (
+            "lost-second-tag.webm",
+            &[
+                ("COMMENT", &half),
+                ("LYRICS", &half),
+                ("MOOD", &"m".to_owned()),
+            ],
+        ),
+    ] {
+        let tags: Vec<_> = tags
+            .iter()
+            .map(|(key, text)| (*key, text.as_str()))
+            .collect();
+        let path = tagged_webm(name, "Name", &tags);
+        let args = ["-v", "error", "-show_entries", "format_tags"];
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{name}");
+            assert!(run.stdout.contains("TAG:MOOD=m\n"), "{name}");
+            assert!(!run.stdout.contains("xxx"), "{name}");
+        }
+    }
+}
+
+/// A file tag in English, stored as its default language.
+fn default_language_tag(name: &str, value: &str) -> Vec<u8> {
+    let simple = mkv::cat(&[
+        mkv::string(0x45A3, name),
+        mkv::string(0x447A, "eng"),
+        mkv::uint(0x4484, 1),
+        mkv::string(0x4487, value),
+    ]);
+    mkv::el(
+        0x7373,
+        &mkv::cat(&[mkv::el(0x63C0, &[]), mkv::el(0x67C8, &simple)]),
+    )
+}
+
+/// The report has a limit of its own, which counts both names of a tag.
+#[test]
+fn a_tag_past_the_limit_of_the_report_is_left_out() {
+    let tag = default_language_tag(&"N".repeat(1000), &"x".repeat(3 << 20));
+    let path = tagged_webm_after(&tag, "long-name.webm", "Name", &[]);
+    for run in ffprobe_both(&["-v", "error", "-show_format"], &path) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+        assert!(run.stdout.contains("TAG:title=Name\n"));
+        assert!(!run.stdout.contains("NNN"));
+    }
+}
+
+/// Standard input that is a file is printed only once the whole output is
+/// known, and one over the limit for that goes to the fallback.
+#[cfg(unix)]
+#[test]
+fn output_past_the_limit_for_standard_input_is_refused() {
+    let control = "\u{1}".repeat(7 << 20);
+    let short = "\u{1}".repeat((1 << 20) - 300);
+    let keys: Vec<String> = (0..15).map(|n| format!("KEY{n}")).collect();
+    let tags: Vec<(&str, &str)> = keys.iter().map(|key| (key.as_str(), &*short)).collect();
+    let tag = default_language_tag("COMMENT", &control);
+    let path = tagged_webm_after(&tag, "long-output.webm", &control, &tags);
+    let run = ffprobe_stdin(&["-v", "error", "-show_format", "-of", "json"], &path);
+    assert_eq!((run.code, run.stdout.as_str()), (4, ""), "{}", run.stderr);
+}
+
+/// The summary of an input reads no long tags.
+#[test]
+fn a_summary_of_a_long_title_is_refused() {
+    let path = tagged_webm("summary-title.webm", &"t".repeat(2 << 20), &[]);
+    for run in ffprobe_both(&["-hide_banner"], &path) {
+        assert_eq!((run.code, run.stdout.as_str()), (4, ""), "{}", run.stderr);
+    }
+}
+
+/// A tag stored in its default language is printed under two names, and JSON
+/// writes a control character as six bytes.
+#[test]
+fn a_long_tag_of_control_characters_is_printed_under_both_names() {
+    let tag = default_language_tag("COMMENT", &"\u{1}".repeat(10 << 20));
+    let path = tagged_webm_after(&tag, "control-characters.webm", "", &[]);
+    for run in ffprobe_both(&["-v", "error", "-show_format", "-of", "json"], &path) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+        assert!(run.stdout.contains("\"COMMENT\": \"\\u0001"));
+        assert!(run.stdout.contains("\"COMMENT-eng\": \"\\u0001"));
+        assert!(run.stdout.len() > 2 * 6 * (10 << 20));
+    }
+}
+
+/// An MP4 file with a long tag is printed with it where every tag is one that
+/// CoreAV reads as `ffprobe` does. Otherwise it is read as without the limit
+/// for long tags: refused where all tags are asked for.
+#[test]
+fn a_long_mp4_tag_is_printed_among_plain_tags_only() {
+    let long = "x".repeat(3 << 20);
+    let long = long.as_str();
+    let past = "x".repeat(17 << 20);
+    let comment: &[u8; 4] = b"\xa9cmt";
+    let title: &[u8; 4] = b"\xa9nam";
+    let free: &[u8; 4] = b"----";
+    let track: &[u8; 4] = b"trkn";
+    let title_only = (title, &["Name"][..]);
+    let files: [(&str, Items<'_>, bool); 14] = [
+        ("plain.mp4", &[title_only, (comment, &[long])], true),
+        (
+            "plain-others.mp4",
+            &[
+                title_only,
+                (track, &["\0\0\0\x03\0\x07\0\0"]),
+                (free, &["MOOD", "m"]),
+                (b"abcd", &["unknown", "two"]),
+                (comment, &[long]),
+            ],
+            true,
+        ),
+        ("past.mp4", &[title_only, (comment, &[&past])], false),
+        (
+            "one-past.mp4",
+            &[title_only, (comment, &[long]), (b"desc", &[&past])],
+            false,
+        ),
+        (
+            "two-items.mp4",
+            &[title_only, (comment, &[long]), (comment, &["short"])],
+            false,
+        ),
+        (
+            "two-values.mp4",
+            &[title_only, (comment, &["short", long])],
+            false,
+        ),
+        (
+            "two-short-values.mp4",
+            &[title_only, (b"\xa9ART", &["a", "b"]), (comment, &[long])],
+            false,
+        ),
+        (
+            "case.mp4",
+            &[title_only, (free, &["COMMENT", "s"]), (comment, &[long])],
+            false,
+        ),
+        (
+            "short-case.mp4",
+            &[
+                title_only,
+                (free, &["MOOD", "a"]),
+                (free, &["mood", "b"]),
+                (comment, &[long]),
+            ],
+            false,
+        ),
+        (
+            "brand.mp4",
+            &[
+                title_only,
+                (free, &["MAJOR_BRAND", "a"]),
+                (comment, &[long]),
+            ],
+            false,
+        ),
+        (
+            "long-location.mp4",
+            &[title_only, (b"loci", &[long])],
+            false,
+        ),
+        (
+            "location.mp4",
+            &[title_only, (b"loci", &["short"]), (comment, &[long])],
+            false,
+        ),
+        (
+            "name.mp4",
+            &[title_only, (b"name", &["short"]), (comment, &[long])],
+            false,
+        ),
+        (
+            "short-number.mp4",
+            &[title_only, (track, &["\0\0"]), (comment, &[long])],
+            false,
+        ),
+    ];
+    for (name, items, plain) in files {
+        let path = tagged_mp4(name, items);
+        for run in ffprobe_both(&["-v", "error", "-show_format"], &path) {
+            assert_eq!(run.code, if plain { 0 } else { 4 }, "{name}");
+            let line = format!("TAG:comment={long}\n");
+            assert_eq!(run.stdout.contains(&line), plain, "{name}");
+            assert_eq!(run.stdout.is_empty(), !plain, "{name}");
+        }
+        let entries = "format_tags=title,comment,description";
+        for run in ffprobe_both(&["-v", "error", "-show_entries", entries], &path) {
+            assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{name}");
+            assert!(run.stdout.contains("TAG:title=Name\n"), "{name}");
+            assert_eq!(run.stdout.contains(long), plain, "{name}");
+        }
+    }
+}
+
+/// `ffprobe` replaces invalid text otherwise, in a long tag or beside one.
+#[test]
+fn a_long_mp4_tag_with_invalid_text_in_the_file_is_refused() {
+    let long = "x".repeat(3 << 20);
+    let short = "y".repeat(64);
+    let path = tagged_mp4(
+        "long-text.mp4",
+        &[(b"\xa9cmt", &[&long]), (b"\xa9nam", &[&short])],
+    );
+    let bytes = std::fs::read(path).unwrap();
+    for (name, letter) in [("invalid-long.mp4", b'x'), ("invalid-short.mp4", b'y')] {
+        let mut bytes = bytes.clone();
+        let text = bytes.windows(64).position(|w| w == [letter; 64]).unwrap();
+        bytes[text + 30..text + 32].copy_from_slice(b"\xC0\x80");
+        let path = file(name, &bytes);
+        let args = ["-v", "error", "-show_format"];
+        for run in ffprobe_both(&args, path.to_str().unwrap()) {
+            assert_eq!((run.code, run.stdout.as_str()), (4, ""), "{name}");
+        }
+    }
+}
+
+/// The reader skips user data over 1 MiB, which `ffprobe` may show instead of
+/// the long tag.
+#[test]
+fn a_long_mp4_tag_beside_long_user_data_is_not_printed() {
+    let long = "x".repeat(3 << 20);
+    let text = common::bx(b"\xa9cmt", &vec![b'y'; 2 << 20]);
+    let path = tagged_mp4_beside(&text, "user-data.mp4", &[(b"\xa9cmt", &[&long])]);
+    let args = ["-v", "error", "-show_entries", "format_tags=comment"];
+    for run in ffprobe_both(&args, &path) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+        assert!(!run.stdout.contains("TAG:comment"));
+    }
+}
+
+/// A long Matroska tag is printed as a short one is, with a character for its
+/// invalid bytes.
+#[test]
+fn a_long_matroska_tag_that_is_not_utf8_is_printed() {
+    let path = tagged_webm(
+        "invalid-tag.webm",
+        "Name",
+        &[("COMMENT", &"x".repeat(3 << 20))],
+    );
+    let mut bytes = std::fs::read(path).unwrap();
+    let text = bytes.windows(64).position(|w| w == [b'x'; 64]).unwrap();
+    bytes[text + 30..text + 32].copy_from_slice(b"\xC0\x80");
+    let path = file("invalid-tag.webm", &bytes);
+    let args = ["-v", "error", "-show_format"];
+    for run in ffprobe_both(&args, path.to_str().unwrap()) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+        assert!(run.stdout.contains("TAG:COMMENT=xxx"));
+    }
+}
+
+/// Reading the names of such a tag again for each chapter would take minutes.
+#[test]
+fn a_long_tag_that_many_chapters_share_is_read_once() {
+    use mkv::{cat, el, string, uint};
+    let atoms: Vec<Vec<u8>> = (0..5_000)
+        .map(|n| el(0xB6, &cat(&[uint(0x73C4, 7), uint(0x91, n)])))
+        .collect();
+    let chapters = el(0x1043_A770, &el(0x45B9, &cat(&atoms)));
+    let child = el(0x67C8, &string(0x45A3, "c"));
+    let parent = cat(&[string(0x45A3, &"P".repeat(500_000)), child.repeat(3_000)]);
+    let named = cat(&[el(0x63C0, &uint(0x63C4, 7)), el(0x67C8, &parent)]);
+    for (name, padding) in [
+        ("shared-elements.webm", [0xEC, 0x80].repeat(1_100_000)),
+        ("shared.webm", el(0xEC, &vec![0; 1 << 20])),
+        ("shared-past.webm", el(0xEC, &vec![0; 17 << 20])),
+    ] {
+        let tag = el(0x7373, &[&named[..], &padding].concat());
+        let path = webm(name, "Name", &tag, chapters.clone());
+        let args = ["-v", "error", "-show_entries", "format_tags=title"];
+        let started = std::time::Instant::now();
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stderr.as_str()), (0, ""), "{name}");
+            assert!(run.stdout.contains("TAG:title=Name\n"), "{name}");
+        }
+        assert!(started.elapsed().as_secs() < 30, "{name}");
+    }
+}
+
+/// Long tags of more elements than one read may visit are left out, and the
+/// rest is printed.
+#[test]
+fn long_tags_of_too_many_elements_are_left_out() {
+    let simple = [mkv::string(0x45A3, "COMMENT"), mkv::string(0x4487, "c")].concat();
+    let empty = [0xEC, 0x80].repeat(600_000);
+    let tag = mkv::el(0x7373, &[mkv::el(0x67C8, &simple), empty].concat());
+    let path = tagged_webm_after(&tag.repeat(8), "many-elements.webm", "", &[("MOOD", "m")]);
+    let args = ["-v", "error", "-show_entries", "format_tags", "-of", "json"];
+    for run in ffprobe_both(&args, &path) {
+        assert_eq!((run.code, run.stderr.as_str()), (0, ""));
+        assert!(run.stdout.contains(r#""MOOD": "m""#), "{}", run.stdout);
+    }
+}
+
+/// `ffprobe` replaces invalid text otherwise, and a file with a long title was
+/// never printed natively.
+#[test]
+fn a_long_matroska_title_that_is_not_utf8_is_refused() {
+    use mkv::{TRACKS, audio_track, cat, cluster, el, float, simple_block, uint};
+    let long = b"\xC0\x80".repeat(1 << 20);
+    let long = long.as_slice();
+    let head = el(0x63A2, b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+    for (name, title, track, code) in [
+        ("invalid-title.webm", long, &b"t"[..], 4),
+        ("invalid-track-name.webm", b"t", long, 4),
+        ("short-invalid-title.webm", b"\xC0\x80", b"\xC0\x80", 0),
+    ] {
+        let info = [
+            uint(0x2A_D7B1, 1_000_000),
+            float(0x4489, 20.0),
+            el(0x7BA9, title),
+        ];
+        let entry = [head.clone(), el(0x536E, track)];
+        let data = mkv::file(
+            "webm",
+            &[
+                el(0x1549_A966, &cat(&info)),
+                el(TRACKS, &audio_track(1, "A_OPUS", 48_000.0, 2, &cat(&entry))),
+                cluster(0, &[simple_block(1, 0, true, &[0xFC, 1, 2])]),
+            ],
+        );
+        let path = file(name, &data).to_string_lossy().into_owned();
+        let args = ["-v", "error", "-show_format", "-show_streams"];
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!(run.code, code, "{name}: {}", run.stderr);
+            assert_eq!(run.stdout.is_empty(), code == 4, "{name}");
+        }
+    }
+}
+
+/// The reader cannot leave out a title, so the command goes to the fallback.
+#[test]
+fn a_matroska_title_past_the_limit_is_refused() {
+    let title = "t".repeat(16 << 20);
+    let path = tagged_webm("long-title.webm", &title, &[]);
+    let probe = ffprobe(&["-v", "error", "-show_format", &path]);
+    assert_eq!((probe.code, probe.stdout.as_str()), (4, ""));
+    assert!(probe.stderr.contains("title"), "{}", probe.stderr);
+    // A copy keeps the reader's own limit.
+    let shorter = tagged_webm("title-to-copy.webm", &title[..2 << 20], &[]);
+    let output = file("long-title-out.mkv", b"before");
+    let to = output.to_str().unwrap();
+    for input in [&path, &shorter] {
+        let copy = run(
+            Path::new(bin()),
+            &["ffmpeg", "-y", "-i", input, "-c", "copy", to],
+        );
+        assert_eq!(copy.code, 4, "{}", copy.stderr);
+        assert_eq!(std::fs::read(&output).unwrap(), b"before");
+    }
+}

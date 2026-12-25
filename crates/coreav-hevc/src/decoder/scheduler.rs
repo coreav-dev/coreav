@@ -7,7 +7,7 @@ use crate::{
     parser::SliceSyntax,
     reconstruction::{
         RetainedPicture, RowPublisher, RowStore,
-        raster::{Completion, Producer},
+        raster::{Completion, Producer, row_allowance},
     },
 };
 use std::sync::{
@@ -56,6 +56,17 @@ pub(super) fn qualify_capacities(
         && probe.check::<super::rows::Rows>(1)
 }
 
+/// The memory a queued picture sets aside to be filtered as a whole when it is not decoded in rows:
+/// the size of two luma planes.
+fn whole_picture_scratch(info: PictureInfo) -> Result<usize> {
+    (info.width as usize)
+        .checked_mul(info.height as usize)
+        .and_then(|samples| {
+            samples.checked_mul(2 * crate::reconstruction::storage::sample_size(info.bit_depth))
+        })
+        .ok_or(Error::Limit("reconstruction_memory"))
+}
+
 #[cfg(feature = "native-hevc-rows-private")]
 pub(super) fn continuation_job_bytes(
     info: PictureInfo,
@@ -72,12 +83,8 @@ pub(super) fn continuation_job_bytes(
         .checked_mul(2)
         .and_then(|n| n.checked_add(operations.checked_mul(core::mem::size_of::<OwnedSlice>())?))
         .ok_or_else(overflow)?;
-    let area = (info.width as usize)
-        .checked_mul(info.height as usize)
-        .ok_or_else(overflow)?;
-    let fallback = area
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(nal))
+    let fallback = whole_picture_scratch(info)?
+        .checked_add(nal)
         .and_then(|n| n.checked_add(4096 + 32))
         .ok_or_else(overflow)?;
     let records = references
@@ -1073,10 +1080,8 @@ impl Scheduler {
             .checked_add(input.rbsp.len())
             .and_then(|n| n.checked_add(input.entry_lengths.len() * 8))
             .ok_or(Error::Limit("reconstruction_memory"))?;
-        let scratch = (input.picture.width as usize)
-            .checked_mul(input.picture.height as usize)
-            .and_then(|n| n.checked_mul(4))
-            .and_then(|n| n.checked_add(input.scratch_bytes))
+        let scratch = whole_picture_scratch(input.picture)?
+            .checked_add(input.scratch_bytes)
             .and_then(|n| n.checked_add((input.entry_lengths.len() + 1) * 32))
             .and_then(|n| n.checked_add(4096))
             .ok_or(Error::Limit("reconstruction_memory"))?
@@ -1320,10 +1325,7 @@ impl Scheduler {
                     .try_fold(fixed, |bytes, slice| bytes.checked_add(slice.bytes()))
             })
             .ok_or(Error::Limit("reconstruction_memory"))?;
-        let allowance = (info.width as usize)
-            .checked_mul(info.height as usize)
-            .and_then(|samples| samples.checked_mul(core::mem::size_of::<u16>()))
-            .ok_or(Error::Limit("reconstruction_memory"))?;
+        let allowance = row_allowance(info, RowStore::record_bytes())?;
         let row_limit = sources
             .checked_add(frame.heap_bytes()?)
             .and_then(|bytes| bytes.checked_add(allowance))

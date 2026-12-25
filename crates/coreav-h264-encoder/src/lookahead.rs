@@ -25,6 +25,41 @@ pub(crate) struct Lowres {
     height: usize,
 }
 
+/// How the mean luma of a picture compares with that of the blocks its
+/// vectors point at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Brightness {
+    /// It differs by less than half a level.
+    #[default]
+    Same,
+    /// It differs by more, as in a fade but not where the picture only moves.
+    Different,
+    /// It also makes up at least half of the SAD, as in a fade without much
+    /// other change.
+    Shifted,
+}
+
+/// Sums over macroblocks of quarter-resolution SADs, and how the mean luma
+/// compares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Costs {
+    /// Of predicting each macroblock by its vector, or from its mean where
+    /// that costs less.
+    pub(crate) inter: u64,
+    /// Of predicting each macroblock from its mean.
+    pub(crate) intra: u64,
+    pub(crate) brightness: Brightness,
+    /// The mean luma is the higher one.
+    brighter: bool,
+}
+
+impl Costs {
+    /// Whether the picture became brighter or darker, if it did either.
+    pub(crate) fn trend(&self) -> Option<bool> {
+        (self.brightness != Brightness::Same).then_some(self.brighter)
+    }
+}
+
 impl Lowres {
     pub(crate) fn fill(&mut self, luma: Plane<'_>) -> Result<()> {
         let (width, height) = (luma.width / 4, luma.height / 4);
@@ -173,11 +208,10 @@ impl Lowres {
         Ok(best)
     }
 
-    /// Sums over macroblocks of quarter-resolution SADs: of predicting each
-    /// from `reference` by its vector in `vectors`, or from its mean where
-    /// that costs less, and of predicting each from its mean.
-    pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<(u64, u64)> {
-        let (mut inter, mut intra) = (0u64, 0u64);
+    /// Compares each macroblock with the block of `reference` at its vector
+    /// in `vectors`.
+    pub(crate) fn costs(&self, reference: &Self, vectors: &[(i32, i32)]) -> Result<Costs> {
+        let (mut inter, mut intra, mut change, mut moved) = (0u64, 0u64, 0i64, 0u64);
         for (at, (mx, my)) in vectors.iter().enumerate() {
             let columns = (self.width / 4).max(1);
             let x = i32::try_from(at % columns * 4).map_err(|_| Error::Internal)?;
@@ -185,11 +219,28 @@ impl Lowres {
             let block = self.block(x, y).ok_or(Error::Internal)?;
             let other = reference.block(x + mx, y + my).ok_or(Error::Internal)?;
             let sum: u32 = block.iter().map(|&s| u32::from(s)).sum();
+            let predicted: u32 = other.iter().map(|&s| u32::from(s)).sum();
             let flat = sad(block, &[((sum + 8) / 16) as u8; 16]);
-            inter += u64::from(sad(block, other).min(flat));
+            let difference = sad(block, other);
+            inter += u64::from(difference.min(flat));
+            moved += u64::from(difference);
             intra += u64::from(flat);
+            change += i64::from(sum) - i64::from(predicted);
         }
-        Ok((inter, intra))
+        let brighter = change > 0;
+        let change = change.unsigned_abs();
+        Ok(Costs {
+            inter,
+            intra,
+            brighter,
+            brightness: if change < vectors.len() as u64 * 8 {
+                Brightness::Same
+            } else if change * 2 < moved {
+                Brightness::Different
+            } else {
+                Brightness::Shifted
+            },
+        })
     }
 
     /// The quarter-resolution macroblock columns and rows.
@@ -316,6 +367,55 @@ mod tests {
             height: height / 4,
         };
         (lowres, means)
+    }
+
+    #[test]
+    fn brightness_changes_from_half_a_level_after_motion() {
+        let (width, height) = (160, 64);
+        let picture = |brighter: usize| {
+            lowres(width, height, move |x, y| {
+                100 + u8::from(y / 4 * (width / 4) + x / 4 < brighter)
+            })
+            .0
+        };
+        let half = width * height / 32;
+        let still = vec![(0, 0); width * height / 256];
+        for (brighter, brightness) in [
+            (0, Brightness::Same),
+            (half - 1, Brightness::Same),
+            (half, Brightness::Shifted),
+        ] {
+            let (base, other) = (picture(0), picture(brighter));
+            for (a, b) in [(&base, &other), (&other, &base)] {
+                assert_eq!(a.costs(b, &still).unwrap().brightness, brightness);
+            }
+        }
+        for (brighter, brightness) in [
+            (half - 1, Brightness::Different),
+            (half, Brightness::Shifted),
+        ] {
+            let mixed = lowres(width, height, move |x, y| {
+                if y / 4 * (width / 4) + x / 4 < brighter {
+                    103
+                } else {
+                    99
+                }
+            })
+            .0;
+            for (a, b) in [(&mixed, &picture(0)), (&picture(0), &mixed)] {
+                assert_eq!(a.costs(b, &still).unwrap().brightness, brightness);
+            }
+        }
+        let sides = lowres(width, height, |x, _| if x < width / 2 { 95 } else { 105 }).0;
+        let costs = sides.costs(&picture(0), &still).unwrap();
+        assert_eq!(costs.brightness, Brightness::Same);
+        let ramp = |shift: usize| lowres(width, height, move |x, _| (40 + x + shift) as u8).0;
+        let (base, moved) = (ramp(0), ramp(4));
+        let mut vectors = Vec::new();
+        moved.search(&base, &mut vectors).unwrap();
+        let brightness = |vectors: &[_]| moved.costs(&base, vectors).unwrap().brightness;
+        assert_eq!(brightness(&vectors), Brightness::Same);
+        assert_eq!(brightness(&still), Brightness::Shifted);
     }
 
     #[test]

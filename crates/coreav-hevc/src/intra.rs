@@ -121,11 +121,54 @@ impl Default for IntraStats {
     }
 }
 
+/// Samples in the type that their bit depth needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Samples<'a> {
+    /// Samples of a picture with a bit depth of 8.
+    Bits8(&'a [u8]),
+    /// Samples of a picture with a bit depth of 10.
+    Bits16(&'a [u16]),
+}
+
+impl<'a> Samples<'a> {
+    /// The samples in `range`, or `None` if it does not lie inside them.
+    pub fn get(self, range: core::ops::Range<usize>) -> Option<Self> {
+        match self {
+            Self::Bits8(samples) => samples.get(range).map(Self::Bits8),
+            Self::Bits16(samples) => samples.get(range).map(Self::Bits16),
+        }
+    }
+
+    /// The values of the samples, in order.
+    pub fn values(self) -> impl Iterator<Item = u16> + 'a {
+        let (bytes, words): (&[u8], &[u16]) = match self {
+            Self::Bits8(samples) => (samples, &[]),
+            Self::Bits16(samples) => (&[], samples),
+        };
+        let bytes = bytes.iter().copied().map(u16::from);
+        bytes.chain(words.iter().copied())
+    }
+}
+
+#[cfg(test)]
+impl Samples<'_> {
+    pub(crate) fn to_vec(self) -> Vec<u16> {
+        self.values().collect()
+    }
+
+    pub(crate) fn address(self) -> usize {
+        match self {
+            Self::Bits8(samples) => samples.as_ptr() as usize,
+            Self::Bits16(samples) => samples.as_ptr() as usize,
+        }
+    }
+}
+
 /// Borrowed coded-component samples; cropping is described by the picture metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct IntraPlane<'a> {
-    /// Samples in row order, without an 8-bit narrowing conversion.
-    pub samples: &'a [u16],
+    /// Samples in row order. The three components of a picture use one type.
+    pub samples: Samples<'a>,
     /// Coded component width in samples.
     pub width: usize,
     /// Coded component height in samples.

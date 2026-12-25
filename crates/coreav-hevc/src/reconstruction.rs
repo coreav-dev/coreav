@@ -1,5 +1,5 @@
 use crate::dpb::References;
-use crate::intra::{IntraPicture, IntraPlane, IntraStats};
+use crate::intra::{IntraPicture, IntraPlane, IntraStats, Samples};
 use crate::scaling::Factors;
 use crate::{Error, PictureInfo, Result, SeiInfo, parser::SliceInput, picture_hash};
 use coreav_kernels_hevc::{self as kernels, BitDepth, MotionVector};
@@ -11,6 +11,7 @@ mod parallel;
 mod plane;
 pub(crate) mod raster;
 mod rows;
+pub(crate) mod storage;
 mod syntax;
 mod tiles;
 
@@ -18,8 +19,8 @@ use cell::Cell;
 pub(crate) use parallel::Cache;
 #[cfg(test)]
 pub(crate) use parallel::WITHOUT_SPARES;
-use plane::ReferencePlane;
 pub(crate) use rows::{ReadSupport, Reference, RowPublisher, RowStore};
+use storage::{Block, PlaneViews, Planes, ReferencePlanes, Storage, Stored, sample_size};
 pub(crate) use tiles::SliceSource;
 
 #[cfg(hevc_thread_diagnostics)]
@@ -178,10 +179,9 @@ impl<'a> Memory<'a> {
 struct Scratch {
     coefficients: Vec<i16>,
     residual: Vec<i32>,
-    output: Vec<u16>,
     scaling: Factors,
     predictors: [Vec<i32>; 2],
-    inter_output: Vec<u16>,
+    inter_output: Storage<Block>,
 }
 
 #[cfg(feature = "native-hevc-rows-private")]
@@ -218,11 +218,10 @@ pub(crate) fn qualify_capacities(
         band_area / 4,
         width,
         width / 2,
-        1024,
         4096,
     ]
     .into_iter()
-    .all(|count| probe.check::<u16>(count))
+    .all(|count| probe.check_samples(info.bit_depth, count))
         && [area / 16, band_area / 16]
             .into_iter()
             .all(|count| probe.check::<Cell>(count))
@@ -244,15 +243,15 @@ pub(crate) fn continuation_capacity(
     let width = info.width as usize;
     let height = info.height as usize;
     let area = width.checked_mul(height).ok_or_else(overflow)?;
-    let retained = area
-        .checked_mul(3)
+    let sample = sample_size(info.bit_depth);
+    let retained = (area / 2 * 3)
+        .checked_mul(sample)
         .and_then(|n| n.checked_add((area / 16).checked_mul(core::mem::size_of::<Cell>())?))
         .ok_or_else(overflow)?;
-    let scratch = 1024
-        * (core::mem::size_of::<i16>() + core::mem::size_of::<i32>() + core::mem::size_of::<u16>())
+    let scratch = 1024 * (core::mem::size_of::<i16>() + core::mem::size_of::<i32>())
         + Factors::LEN
         + 2 * 4096 * core::mem::size_of::<i32>()
-        + 4096 * core::mem::size_of::<u16>();
+        + 4096 * sample;
     let base = ctus
         .checked_mul(core::mem::size_of::<filter::Ctu>())
         .and_then(|n| n.checked_add(scratch))
@@ -264,10 +263,10 @@ pub(crate) fn continuation_capacity(
         .ok_or_else(overflow)?
         .min(height);
     let band_area = width.checked_mul(band).ok_or_else(overflow)?;
-    let row_extra = band_area
-        .checked_mul(5)
+    let row_extra = (band_area / 2 * 5)
+        .checked_mul(sample)
         .and_then(|n| n.checked_add((band_area / 16).checked_mul(core::mem::size_of::<Cell>())?))
-        .and_then(|n| n.checked_add(width.checked_mul(8)?))
+        .and_then(|n| n.checked_add(width.checked_mul(4 * sample)?))
         .ok_or_else(overflow)?;
     Ok(ContinuationCapacity {
         retained,
@@ -281,9 +280,8 @@ impl Scratch {
         let bytes = [
             allocation_bytes(&self.coefficients)?,
             allocation_bytes(&self.residual)?,
-            allocation_bytes(&self.output)?,
             allocation_bytes(self.scaling.values())?,
-            allocation_bytes(&self.inter_output)?,
+            storage::with_buffers!(&self.inter_output, samples => allocation_bytes(samples))?,
         ]
         .into_iter()
         .try_fold(0usize, |total, bytes| {
@@ -314,7 +312,7 @@ pub(crate) struct Frame {
     index: u64,
     info: PictureInfo,
     depth: BitDepth,
-    planes: [Vec<u16>; 3],
+    planes: Planes,
     cells: Vec<Cell>,
     filter_ctus: Vec<filter::Ctu>,
     filtered: bool,
@@ -333,8 +331,8 @@ pub(crate) struct Frame {
 pub(crate) struct RetainedPicture {
     index: u64,
     info: PictureInfo,
-    planes: [ReferencePlane; 3],
-    cells: Vec<Cell>,
+    planes: ReferencePlanes,
+    cells: Box<[Cell]>,
     timestamp: Option<i64>,
     origin: Option<u64>,
     stats: IntraStats,
@@ -352,15 +350,16 @@ impl RetainedPicture {
         Self {
             index,
             info,
-            planes: [
-                vec![42; width * height],
-                vec![43; width * height / 4],
-                vec![44; width * height / 4],
-            ]
-            .map(|plane| {
-                let depth = kernels::BitDepth::new(info.bit_depth as u8).unwrap();
-                ReferencePlane::checked(plane, depth).unwrap()
-            }),
+            planes: {
+                let area = width * height;
+                let planes = if sample_size(info.bit_depth) == 1 {
+                    u8::store([vec![42; area], vec![43; area / 4], vec![44; area / 4]])
+                } else {
+                    u16::store([vec![42; area], vec![43; area / 4], vec![44; area / 4]])
+                };
+                let depth = BitDepth::new(info.bit_depth as u8).unwrap();
+                ReferencePlanes::checked(planes, depth).unwrap()
+            },
             cells: vec![
                 Cell::from(cell::Fields {
                     mode: kernels::IntraMode::new(1).ok(),
@@ -376,7 +375,8 @@ impl RetainedPicture {
                     protected: false,
                 });
                 width * height / 16
-            ],
+            ]
+            .into_boxed_slice(),
             timestamp,
             origin: None,
             stats: IntraStats::default(),
@@ -406,28 +406,18 @@ impl RetainedPicture {
     }
 
     pub(crate) fn heap_bytes(&self) -> Result<usize> {
-        sample_bytes(
-            self.planes.each_ref().map(|plane| plane.len()),
-            self.cells.capacity(),
-        )
+        picture_bytes(self.planes.bytes()?, self.cells.len())
     }
 
     pub(crate) fn view(&self) -> IntraPicture<'_> {
-        let planes = self.planes.each_ref().map(|plane| &**plane);
-        picture_view(self.index, self.info, self.stats, planes)
+        picture_view(self.index, self.info, self.stats, self.planes.views())
     }
 }
 
-fn sample_bytes(planes: [usize; 3], cells: usize) -> Result<usize> {
-    planes
-        .iter()
-        .try_fold(0usize, |n, &capacity| n.checked_add(capacity))
-        .and_then(|n| n.checked_mul(core::mem::size_of::<u16>()))
-        .and_then(|n| {
-            cells
-                .checked_mul(core::mem::size_of::<Cell>())
-                .and_then(|m| n.checked_add(m))
-        })
+fn picture_bytes(samples: usize, cells: usize) -> Result<usize> {
+    cells
+        .checked_mul(core::mem::size_of::<Cell>())
+        .and_then(|cells| cells.checked_add(samples))
         .ok_or(Error::Limit("reconstruction_memory"))
 }
 
@@ -442,7 +432,8 @@ impl Frame {
 
     pub(crate) fn new(input: &SliceInput<'_>, fixed: usize, limit: usize) -> Result<Self> {
         Self::admit(input)?;
-        Self::allocate(input, None, fixed, limit, None, None)
+        let sample = sample_size(input.picture.bit_depth);
+        Self::allocate(input, sample, None, fixed, limit, None, None)
     }
 
     pub(crate) fn new_full(
@@ -467,6 +458,7 @@ impl Frame {
     ) -> Result<Self> {
         Self::allocate(
             input,
+            sample_size(input.picture.bit_depth),
             Some(ReferenceState { poc, references }),
             fixed,
             limit,
@@ -475,8 +467,10 @@ impl Frame {
         )
     }
 
+    /// Allocates a picture with samples of `sample` bytes.
     fn allocate(
         input: &SliceInput<'_>,
+        sample: usize,
         reference: Option<ReferenceState>,
         fixed: usize,
         limit: usize,
@@ -500,30 +494,23 @@ impl Frame {
             .checked_mul(height / 4)
             .ok_or(Error::Limit("picture_cells"))?;
         let spare = spare.filter(|spare| {
-            let [y, cb, cr] = &spare.planes;
-            y.len() == luma
-                && cb.len() == chroma
-                && cr.len() == chroma
+            spare.planes.sample_size() == sample
+                && spare.planes.lengths() == [luma, chroma, chroma]
                 && spare.cells.len() == cells
-                && spare.cells.capacity() == cells
         });
         let (planes, cells, reused) = match spare {
             Some(RetainedPicture { planes, cells, .. }) => {
-                let planes = planes.map(ReferencePlane::into_samples);
-                let capacities = planes.each_ref().map(Vec::capacity);
-                memory.charge(sample_bytes(capacities, cells.capacity())?)?;
-                (planes, cells, true)
+                let planes = planes.into_samples();
+                memory.charge(picture_bytes(planes.bytes()?, cells.len())?)?;
+                (planes, cells.into_vec(), true)
             }
             None => (
-                [
-                    memory.allocate(luma, 0)?,
-                    memory.allocate(chroma, 0)?,
-                    memory.allocate(chroma, 0)?,
-                ],
+                Planes::allocate(&mut memory, [luma, chroma, chroma], sample)?,
                 memory.allocate(cells, Cell::empty())?,
                 false,
             ),
         };
+        let predicted = if reference.is_some() { 4096 } else { 0 };
         let mut frame = Self {
             deadline: None,
             #[cfg(test)]
@@ -548,13 +535,16 @@ impl Frame {
             scratch: Scratch {
                 coefficients: memory.allocate(1024, 0)?,
                 residual: memory.allocate(1024, 0)?,
-                output: memory.allocate(1024, 0)?,
                 scaling: Factors::new(memory.allocate(Factors::LEN, 0)?),
                 predictors: [
-                    memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,
-                    memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,
+                    memory.allocate(predicted, 0)?,
+                    memory.allocate(predicted, 0)?,
                 ],
-                inter_output: memory.allocate(if reference.is_some() { 4096 } else { 0 }, 0)?,
+                inter_output: if sample == 1 {
+                    u8::store(memory.allocate(predicted, 0)?)
+                } else {
+                    u16::store(memory.allocate(predicted, 0)?)
+                },
             },
         };
         if reused {
@@ -584,18 +574,15 @@ impl Frame {
 
     pub(crate) fn heap_bytes(&self) -> Result<usize> {
         let scratch = self.scratch.heap_bytes()?;
-        sample_bytes(
-            self.planes.each_ref().map(Vec::capacity),
-            self.cells.capacity(),
-        )?
-        .checked_add(
-            self.filter_ctus
-                .capacity()
-                .checked_mul(core::mem::size_of::<filter::Ctu>())
-                .ok_or(Error::Limit("reconstruction_memory"))?,
-        )
-        .and_then(|n| n.checked_add(scratch))
-        .ok_or(Error::Limit("reconstruction_memory"))
+        picture_bytes(self.planes.bytes()?, self.cells.capacity())?
+            .checked_add(
+                self.filter_ctus
+                    .capacity()
+                    .checked_mul(core::mem::size_of::<filter::Ctu>())
+                    .ok_or(Error::Limit("reconstruction_memory"))?,
+            )
+            .and_then(|n| n.checked_add(scratch))
+            .ok_or(Error::Limit("reconstruction_memory"))
     }
 
     pub(crate) fn complete(&self) -> bool {
@@ -638,10 +625,9 @@ impl Frame {
         }
         self.hash_seen = true;
         if let Some(expected) = sei.picture_hash {
-            let [y, cb, cr] = &self.planes;
             picture_hash::verify(
                 &expected,
-                [y, cb, cr],
+                self.planes.views(),
                 self.info.width as usize,
                 self.info.height as usize,
                 self.info.bit_depth,
@@ -653,8 +639,7 @@ impl Frame {
     }
 
     pub(crate) fn view(&self) -> IntraPicture<'_> {
-        let planes = self.planes.each_ref().map(Vec::as_slice);
-        picture_view(self.index, self.info, self.stats, planes)
+        picture_view(self.index, self.info, self.stats, self.planes.views())
     }
 
     pub(crate) fn retain(
@@ -665,14 +650,11 @@ impl Frame {
         if !self.complete() || !self.filtered {
             return Err(Error::InvalidData("unfinalized_reference_picture"));
         }
-        let [y, cb, cr] = self
-            .planes
-            .map(|plane| ReferencePlane::checked(plane, self.depth));
         Ok(RetainedPicture {
             index: self.index,
             info: self.info,
-            planes: [y?, cb?, cr?],
-            cells: self.cells,
+            planes: ReferencePlanes::checked(self.planes, self.depth)?,
+            cells: self.cells.into_boxed_slice(),
             timestamp,
             origin,
             stats: self.stats,
@@ -690,11 +672,14 @@ fn picture_view(
     index: u64,
     info: PictureInfo,
     stats: IntraStats,
-    planes: [&[u16]; 3],
+    planes: PlaneViews<'_>,
 ) -> IntraPicture<'_> {
     let width = info.width as usize;
     let height = info.height as usize;
-    let [y, cb, cr] = planes;
+    let [y, cb, cr] = match planes {
+        Storage::Bytes(planes) => planes.map(Samples::Bits8),
+        Storage::Words(planes) => planes.map(Samples::Bits16),
+    };
     IntraPicture {
         index,
         info,

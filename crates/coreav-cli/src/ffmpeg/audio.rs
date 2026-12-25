@@ -254,7 +254,7 @@ pub(super) fn write(
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         let mut limits = coreav_audio::Limits::default();
-        limits.matroska.max_large_tag_bytes = super::LARGE_TAG_BYTES;
+        limits.matroska.max_large_tag_bytes = crate::ffprobe::LARGE_TAG_BYTES;
         let encoded = audio::encode(
             source,
             &encode,

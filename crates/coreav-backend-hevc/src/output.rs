@@ -5,7 +5,7 @@ use coreav_decode::picture_pool::Pool;
 use coreav_decode::{Error, Limits};
 use coreav_frame::{Chroma, ChromaLocation, ColorInfo, Frame, Picture, PixelFormat, Pixels, Plane};
 use coreav_hevc::{
-    DecodedPicture, IntraPlane, OutputMemory, PictureInfo,
+    DecodedPicture, IntraPlane, OutputMemory, PictureInfo, Samples,
     native_rows::{OutputHeader, SinkCost},
 };
 
@@ -395,7 +395,6 @@ impl Output {
         sources: [IntraPlane<'_>; 3],
         destination: &mut Picture,
     ) -> Result<(), Error> {
-        let sample_bytes = if info.bit_depth == 8 { 1 } else { 2 };
         for (component, source) in sources.into_iter().enumerate() {
             let scale = if component == 0 { 2usize } else { 1 };
             let width = info.visible_width as usize * scale / 2;
@@ -429,15 +428,25 @@ impl Output {
                     .row_mut(component, row)
                     .ok_or(invalid("prepared HEVC row is short"))?;
                 let mut high = 0;
-                if sample_bytes == 1 {
-                    for (packed, sample) in target.iter_mut().zip(samples) {
-                        high |= *sample;
-                        *packed = *sample as u8;
+                match samples {
+                    Samples::Bits8(samples) if info.bit_depth == 8 => target
+                        .get_mut(..width)
+                        .ok_or(invalid("prepared HEVC row is short"))?
+                        .copy_from_slice(samples),
+                    Samples::Bits8(_) => {
+                        return Err(invalid("HEVC samples are narrower than their depth"));
                     }
-                } else {
-                    for (packed, sample) in target.chunks_exact_mut(2).zip(samples) {
-                        high |= *sample;
-                        packed.copy_from_slice(&sample.to_le_bytes());
+                    Samples::Bits16(samples) if info.bit_depth == 8 => {
+                        for (packed, sample) in target.iter_mut().zip(samples) {
+                            high |= *sample;
+                            *packed = *sample as u8;
+                        }
+                    }
+                    Samples::Bits16(samples) => {
+                        for (packed, sample) in target.chunks_exact_mut(2).zip(samples) {
+                            high |= *sample;
+                            packed.copy_from_slice(&sample.to_le_bytes());
+                        }
                     }
                 }
                 if u32::from(high) >= 1u32 << info.bit_depth {
@@ -531,11 +540,16 @@ mod tests {
         })
     }
 
-    fn sources(planes: &[Vec<u16>; 3], width: usize, height: usize) -> [IntraPlane<'_>; 3] {
+    fn sources<'a, T>(
+        planes: &'a [Vec<T>; 3],
+        samples: fn(&'a [T]) -> Samples<'a>,
+        width: usize,
+        height: usize,
+    ) -> [IntraPlane<'a>; 3] {
         core::array::from_fn(|component| {
             let scale = if component == 0 { 1 } else { 2 };
             IntraPlane {
-                samples: planes.get(component).map_or(&[][..], Vec::as_slice),
+                samples: samples(planes.get(component).map_or(&[][..], Vec::as_slice)),
                 width: width / scale,
                 height: height / scale,
                 stride: width / scale,
@@ -571,29 +585,47 @@ mod tests {
                 let bytes = if depth == 8 { 1 } else { 2 };
                 let (visible_width, visible_height) =
                     (info.visible_width as usize, info.visible_height as usize);
-                let mut destination = Picture::new(
-                    info.visible_width,
-                    info.visible_height,
-                    PixelFormat::Yuv {
-                        chroma: Chroma::Cs420,
-                        depth: depth as u8,
-                    },
-                    vec![
-                        Plane::new(
-                            vec![0; visible_width * visible_height * bytes],
-                            visible_width * bytes,
-                        ),
-                        Plane::new(
-                            vec![0; visible_width * visible_height / 4 * bytes],
-                            visible_width / 2 * bytes,
-                        ),
-                        Plane::new(
-                            vec![0; visible_width * visible_height / 4 * bytes],
-                            visible_width / 2 * bytes,
-                        ),
-                    ],
-                )?;
-                Output::fill_planes(info, sources(&planes, width, height), &mut destination)?;
+                let new_destination = || {
+                    Picture::new(
+                        info.visible_width,
+                        info.visible_height,
+                        PixelFormat::Yuv {
+                            chroma: Chroma::Cs420,
+                            depth: depth as u8,
+                        },
+                        vec![
+                            Plane::new(
+                                vec![0; visible_width * visible_height * bytes],
+                                visible_width * bytes,
+                            ),
+                            Plane::new(
+                                vec![0; visible_width * visible_height / 4 * bytes],
+                                visible_width / 2 * bytes,
+                            ),
+                            Plane::new(
+                                vec![0; visible_width * visible_height / 4 * bytes],
+                                visible_width / 2 * bytes,
+                            ),
+                        ],
+                    )
+                };
+                let mut destination = new_destination()?;
+                let narrow = planes
+                    .each_ref()
+                    .map(|plane| plane.iter().map(|&n| n as u8).collect::<Vec<_>>());
+                let narrow = sources(&narrow, Samples::Bits8, width, height);
+                let rows = |picture: &Picture| -> Vec<Vec<u8>> {
+                    let rows = (0..3).flat_map(|component| picture.rows(component));
+                    rows.map(<[u8]>::to_vec).collect()
+                };
+                let blank = rows(&destination);
+                let filled = Output::fill_planes(info, narrow, &mut destination);
+                assert_eq!(filled.is_ok(), depth == 8);
+                let packed = core::mem::replace(&mut destination, new_destination()?);
+                assert_eq!(rows(&packed) == blank, depth == 10);
+                let wide = sources(&planes, Samples::Bits16, width, height);
+                Output::fill_planes(info, wide, &mut destination)?;
+                assert!(depth == 10 || rows(&packed) == rows(&destination));
                 for (component, plane) in planes.iter().enumerate() {
                     let scale = if component == 0 { 2 } else { 1 };
                     let stride = width * scale / 2;
@@ -623,7 +655,7 @@ mod tests {
                     assert_eq!(
                         Output::fill_planes(
                             info,
-                            sources(&excessive, width, height),
+                            sources(&excessive, Samples::Bits16, width, height),
                             &mut destination
                         )
                         .map_err(|error| error.to_string()),

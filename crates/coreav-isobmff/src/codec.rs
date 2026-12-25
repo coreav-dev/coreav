@@ -1066,7 +1066,12 @@ pub fn avc_parameter_sets_with_planning<'a>(
 /// seconds and a frame twice that. `None` when the set states no timing
 /// information or cannot be read.
 pub fn avc_timing(avcc: &[u8]) -> Option<(u32, u32)> {
-    bitstream::avc_timing(avcc)
+    match bitstream::avc_clock(avcc)? {
+        bitstream::AvcClock::Stated { units, scale } => {
+            (units > 0 && scale > 0).then_some((units, scale))
+        }
+        bitstream::AvcClock::Unstated { .. } => None,
+    }
 }
 
 /// The AAC profile of an `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1),

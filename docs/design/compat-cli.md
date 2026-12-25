@@ -68,7 +68,7 @@ Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qua
 **Refused by design,** although common in the set, each because the job
 itself is not native yet: `-vf`, `-af`, `-filter_complex` and `-filter:*` (filtering),
 encoder values outside the native encoders described below, `-f lavfi`,
-`-f null`, `-re`, `-loop`, `-ignore_loop`, `-bsf:*`
+`-f null`, `-loop`, `-ignore_loop`, `-bsf:*`
 (bitstream filters), `-ar`, `-ac`,
 `-ab`, `-profile:*`,
 plain `-b` (use `-b:v` or `-b:a`),
@@ -99,6 +99,8 @@ to FFmpeg") and is refused in strict-safe mode, where nothing runs. A
 backend, its `aac` encoder the `ffmpeg` program run as a process of its
 own (`coreav transcode --audio aac`), so strict-safe mode refuses every
 such line before the input is read.
+
+An encode with `libx264` also writes FLV (`.flv`, `-f flv`), and takes `-re` before its one input file ([flv-output.md](flv-output.md)). When a command with `-re` is stopped before its end, it leaves no output, where FFmpeg leaves the part it has written.
 
 Native H.264 output accepts `-b:v`, `-crf`, `-preset` and `-s` within the transcode pipeline's limits, and in MP4 `-ss` and an output `-frames:v` or `-t` ([transcode.md](transcode.md), "Seeks and output limits"). The frame-rate mode option `-vsync` accepts only `0` or `passthrough`; other values still fall back or are refused in strict-safe mode.
 
@@ -1724,7 +1726,7 @@ comparisons and baseline reporting are retained. The report adds separate
 refused, verified, unverified and failed counts. These are current-CI
 outcomes, not revised historical B1 verdicts or measured V2 coverage.
 
-**Mapped copies in current CI.** A single MP4 or Matroska output can
+**Mapped copies in current CI.** A single MP4, Matroska or MPEG-TS output can
 qualify copied H.264, AAC, VP9 and Opus streams for exact decoded-output
 verification. The successful pinned reference command must report a
 complete `Stream mapping:` block: every output stream has exactly one
@@ -1732,6 +1734,8 @@ mapping, every mapping says `copy`, and every source file and stream
 index exists. Missing, mixed encode/copy, duplicate or malformed mappings
 do not qualify. Other output formats and codecs retain their existing
 eligibility rules. This does not change the V2 copy predicate.
+A copy to MPEG-TS must also state the packets, tags and marks of the
+reference, and a clock that is regular and ahead of the data.
 
 Every qualified stream still needs the same decoded samples or pixels,
 stream fields and available rational timing as the same-command reference.
@@ -2335,6 +2339,27 @@ a program's streams, empty unless `-show_entries` names their entries,
 whenever the program's streams are printed; a printed program prints its
 streams, as empty objects when none of their entries is selected
 (`-show_entries program=program_id`).
+
+**Long tags.** Sections are read with 16 MiB for tags over 1 MiB, all together,
+as an audio encode reads them ("Source tags over 1 MiB" in
+[transcode.md](transcode.md)). Where that does not give the tags `ffprobe`
+shows, the file is read again without the long ones, under the reader's normal
+limits (`Report::long_tags_differ`). The long tags are used only if:
+
+- They all fit, in the reader and in the report, and the elements in them stay
+  within `max_elements`.
+- In an MP4 file, each tag is set once, by an item with one value of the kind its
+  key has, no two keys differ only in case, and no text is invalid. `ffprobe`
+  joins the values of a key, takes keys that differ in case for one, reads `loci`
+  and `name` list items, and places the characters that replace invalid bytes
+  otherwise.
+- In a Matroska file with a long title, no text is invalid.
+
+Read without them, a Matroska file is printed without its long tags, and an MP4
+file is refused where all its tags are printed. A Matroska title over 1 MiB is
+refused, since the reader cannot leave it out. Nothing is said of a tag that is
+left out. Rejected: a message that names the tags left out. The reader has to
+search the tags it skips for their names, which costs a crafted file time.
 
 **Prior art.** None read: every rule above was found by running the
 pinned `ffprobe` on the fixtures, the development files and files crafted

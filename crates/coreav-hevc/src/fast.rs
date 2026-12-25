@@ -153,8 +153,131 @@ impl Decide for Bmi {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bmi, Context, Decide};
-    use crate::cabac::Portable;
+    use super::{Bmi, Cabac, Context, Decide};
+    use crate::cabac::{BYPASS_WINDOW, Portable, reference};
+
+    #[test]
+    #[ignore = "fails on a CPU without BMI2; CI runs it on Linux x86-64"]
+    fn this_cpu_runs_the_assembly() {
+        assert!(Bmi::detect().is_some());
+        assert!(Cabac::new(&[0; 8], &mut 0).unwrap().bmi.is_some());
+    }
+
+    #[test]
+    fn assembly_matches_the_serial_engine_among_all_other_operations() {
+        let Some(bmi) = Bmi::detect() else {
+            return;
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |end: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 16) % end
+        };
+        let (mut runs, mut errors, mut restarts) = (0, 0, 0);
+        for round in 0..4000 {
+            let dense = below(3) == 0;
+            let mut bytes: Vec<u8> = (0..below(200))
+                .map(|_| if dense { 255 } else { below(256) as u8 })
+                .collect();
+            if let Some(first) = bytes.first_mut() {
+                *first = (*first).min(254);
+            }
+            let budget = if below(4) == 0 { below(60) } else { 1 << 40 };
+            let (mut fast_budget, mut serial_budget) = (budget, budget);
+            let (mut fast, mut serial) = match (
+                Cabac::new(&bytes, &mut fast_budget),
+                reference::Cabac::new(&bytes, &mut serial_budget),
+            ) {
+                (Ok(fast), Ok(serial)) => (fast, serial),
+                (fast, serial) => {
+                    assert_eq!(fast.err(), serial.err());
+                    continue;
+                }
+            };
+            let mut contexts: [Context; 24] =
+                std::array::from_fn(|_| Context::from_byte(below(128) as u8));
+            let mut serial_contexts = contexts;
+            let alternate = round % 2 == 0;
+            loop {
+                let portable = alternate && below(2) == 0;
+                let operation = below(28);
+                let (got, expected) = match operation {
+                    0..=3 => (
+                        fast.terminate().map(u32::from),
+                        serial.terminate().map(u32::from),
+                    ),
+                    4..=5 => (fast.bypass().map(u32::from), serial.bypass().map(u32::from)),
+                    6..=7 => {
+                        let count = 1 + below(16) as u32;
+                        match fast.bypass_window() {
+                            Some(window) if fast.consume_bypass(window, count) => (
+                                Ok(window >> (BYPASS_WINDOW - count)),
+                                (0..count).try_fold(0, |bins, _| {
+                                    Ok(bins << 1 | u32::from(serial.bypass()?))
+                                }),
+                            ),
+                            _ => continue,
+                        }
+                    }
+                    8..=14 => {
+                        runs += 1;
+                        let increments: [u8; 16] = std::array::from_fn(|_| below(9) as u8);
+                        let (base, positions) = (below(15) as usize, 2 + below(15) as usize);
+                        let got = if portable {
+                            fast.decision_run(Portable, &mut contexts, base, &increments, positions)
+                        } else {
+                            fast.decision_run(bmi, &mut contexts, base, &increments, positions)
+                        };
+                        let expected = increments[1..positions].iter().rev().try_fold(
+                            0,
+                            |flags, &increment| {
+                                let context = &mut serial_contexts[base + usize::from(increment)];
+                                Ok(flags << 1 | u32::from(serial.decision(context)?))
+                            },
+                        );
+                        (got.map(u32::from), expected)
+                    }
+                    _ => {
+                        let index = below(24) as usize;
+                        let context = &mut contexts[index];
+                        let got = if portable {
+                            fast.decide(Portable, context)
+                        } else {
+                            fast.decide(bmi, context)
+                        };
+                        let expected = serial.decision(&mut serial_contexts[index]);
+                        (got.map(u32::from), expected.map(u32::from))
+                    }
+                };
+                assert_eq!(got, expected, "round {round}, operation {operation}");
+                assert_eq!(contexts, serial_contexts, "round {round}");
+                assert!(fast.agrees(&serial), "round {round}, operation {operation}");
+                if got.is_err() {
+                    errors += 1;
+                    break;
+                }
+                if operation < 4 && got == Ok(1) {
+                    let width = below(33) as u32;
+                    assert_eq!(fast.raw_bits(width), serial.raw_bits(width));
+                    let padding = (8 - fast.position() as u32 % 8) % 8;
+                    assert_eq!(fast.raw_bits(padding), serial.raw_bits(padding));
+                    let restarted = fast.restart();
+                    assert_eq!(restarted, serial.restart());
+                    if restarted.is_err() {
+                        break;
+                    }
+                    assert!(fast.agrees(&serial), "round {round}");
+                    restarts += 1;
+                }
+            }
+        }
+        assert!(
+            runs > 10_000 && errors > 1000 && restarts > 100,
+            "{runs} {errors} {restarts}"
+        );
+    }
 
     #[test]
     fn assembly_decisions_match_portable_ones_for_every_state_and_range() {

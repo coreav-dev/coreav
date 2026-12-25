@@ -129,7 +129,7 @@ Source dispositions other than the default one, tag names that end in a language
 
 ### Large source tags
 
-An encode of audio alone to Ogg, MP3, WebM or Matroska keeps source tags over 1 MiB, such as long lyrics or a transcript. Together they can take 16 MiB. A Matroska file usually stores all its tags in one element, and then the limit applies to all of them once they pass 1 MiB. Ogg and MP3 output leaves out tags past the limit; WebM and Matroska output is not native for such a source. Matroska titles share the limit, and a file with a title past it fails in all four outputs. Cover pictures do not count.
+An encode of audio alone to Ogg, MP3, WebM or Matroska keeps source tags over 1 MiB, such as long lyrics or a transcript. Together they can take 16 MiB. A Matroska file usually stores all its tags in one element, and then the limit applies to all of them once they pass 1 MiB. Ogg and MP3 output leaves out tags past the limit; WebM and Matroska output is not native for such a source. Matroska titles share the limit, and no output is native for a file with a title past it. Cover pictures do not count.
 
 ### MP3 output
 
@@ -183,6 +183,19 @@ coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4
 
 The output starts at the first frame that starts at or after the time, and the audio at the nearest sample, as with FFmpeg. The audio must start at time 0 and be encoded as AAC or, without `-frames:v`, as MP3, or be left out with `-an`. Every frame must last equally long. An output that starts after the audio ends, or whose one video frame is shorter than an AAC frame, has no audio track, as with FFmpeg. One that would have no video frame is refused. Also refused are `-ss` or `-t` in both places, `-t` together with `-frames:v`, `-t` before `-i` with `-ss` after it, `-to`, and other audio codecs. AAC audio is decoded only where the output needs it. FLAC, MP3 and Opus audio is decoded from its start, so a seek far into a long file takes longer with them.
 
+### FLV and real-time input
+
+An encode with libx264 also writes FLV, with `.flv` or `-f flv`. `-re` before the input makes the command take as long as FFmpeg takes to read the file at its own pace, which is about the length of the media.
+
+```sh
+coreav ffmpeg -i input.mp4 -c:v libx264 -b:v 1M -c:a aac -b:a 128k output.flv
+coreav ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac output.flv
+```
+
+FLV output needs an MP4 or MOV source whose audio is mono or stereo and starts at time 0, or `-an`. `-re` also works for libx264 encodes of one MP4 or MOV file to MP4 and Matroska. Neither works with `-ss`, `-t` or `-frames:v`. Stream copies to FLV, FLV on standard output and network addresses go to the real `ffmpeg`.
+
+If you stop a command with `-re` before its end, CoreAV leaves no output, and keeps a file that was there before. FFmpeg leaves the part it has written.
+
 ### PCM in MP4
 
 `-c:a pcm_s16le` writes signed 16-bit PCM into MP4 beside video encoded with libx264. The PCM needs no external encoder.
@@ -232,7 +245,7 @@ Every stage must have an eligibility registration. Current exact decoder rows co
 
 Decoder eligibility distinguishes exact output from specification-conformance-only output. MPEG-1 Layer III MP3 in MP4 runs natively when every frame and the native presentation timeline satisfy the [decoder eligibility record](https://github.com/coreav-dev/coreav/blob/main/docs/design/lossy-pcm-eligibility.md). Opus MP4 also runs natively for mapping family 0, mono or stereo, zero output gain and native 48 kHz decoding, with a supported warning-free timeline that inserts no silence. Finite edits own their complete sample window; without an edit, actual PreSkip trims the decoded packet sequence. These lossy outputs are conformance-only, not byte-identical to FFmpeg. MPEG-2 and MPEG-2.5 MP3, AAC, other Opus configurations, and lossy Matroska presentation remain refused. Conformance-only decoder registration never relaxes the exact bar for channel conversion, rate conversion or packing.
 
-Input `-`, `pipe:` and `pipe:0` accept encoded container bytes. CoreAV spools only the encoded input to a private temporary file with a 1 GiB cap because container decoding needs positioned reads. Declared raw S16 stdin streams directly without a whole-input spool. Unsupported encoded input is replayed from its start to the fallback with the original arguments. Decoded audio is never collected as a whole file; a discard decode validates presentation before stdout begins, so this safety check costs an extra decode. Any failure after output begins is terminal and never starts fallback.
+Input `-`, `pipe:` and `pipe:0` accept encoded container bytes. CoreAV spools only the encoded input to a private temporary file with a 1 GiB cap because container decoding needs positioned reads. Declared raw S16 stdin streams directly without a whole-input spool. Unsupported encoded input is replayed from its start to the fallback with the original arguments. Decoded audio is never collected as a whole file; a discard decode validates presentation before stdout begins, so this safety check costs an extra decode. Any failure after output begins is terminal and never starts fallback. An input path that is not a regular file, such as a named pipe, is not opened: the command goes to the fallback, which can then read it.
 
 Standalone RIFF/WAVE, RF64 and BW64 input uses the existing parser's validated PCM data span. Full-width unsigned 8-bit and signed 16/24/32-bit little-endian PCM support S16 and F32 output with unchanged mono or stereo channels. Finite F32 input supports unchanged-rate F32 output only, preserving sample bits including signed zero. F32-to-S16 packing and rate conversion from F32 WAVE input remain unregistered; the pinned macOS oracle disagrees at rounding boundaries and finite extrema. Changed-rate U8-to-S16 also falls back because the complete source command differs from the existing rate stages. Other integer-source rate conversion still requires its existing Linux x86-64 registration and exact source composition.
 

@@ -317,7 +317,7 @@ impl Reconstruction<'_> {
         filter: [InterpFilter; 2],
         compound: bool,
         warp: Option<[i64; 6]>,
-        pred: &mut Vec<i32>,
+        pred: &mut Vec<i16>,
     ) -> Result<()> {
         let reference = self.refs.get(ref_frame).ok_or(Error::Invalid(
             "an inter block's reference frame is not a reference",
@@ -492,7 +492,7 @@ impl Reconstruction<'_> {
         b: &Block,
         plane: usize,
         (w, h): (usize, usize),
-        preds: &[Vec<i32>; 2],
+        preds: &[Vec<i16>; 2],
         bit_depth: BitDepth,
     ) -> Result<()> {
         let done = match b.compound_type {
@@ -587,7 +587,7 @@ fn prediction<P: Pixel>(
     plane: usize,
     block: &InterBlock,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) -> Option<()> {
     let (w, h) = from.size(plane)?;
     block_inter_prediction(&from.plane(plane, w, h)?, block, bit_depth, pred)
@@ -612,7 +612,7 @@ fn write_single<P: Pixel>(
     plane: usize,
     (x, y): (usize, usize),
     (w, h): (usize, usize),
-    pred: &[i32],
+    pred: &[i16],
     bit_depth: BitDepth,
 ) -> Option<()> {
     let (vw, vh) = visible(planes, plane, (x, y), (w, h))?;
@@ -637,7 +637,7 @@ fn blend_into<P: Pixel>(
     plane: usize,
     (x, y): (usize, usize),
     (w, h): (usize, usize),
-    preds: &[Vec<i32>; 2],
+    preds: &[Vec<i16>; 2],
     blend: Option<Blend<'_>>,
     mask: &Mask<'_>,
     bit_depth: BitDepth,
@@ -667,7 +667,7 @@ fn warped<P: Pixel>(
     plane: usize,
     block: &WarpBlock,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) -> Option<()> {
     let (w, h) = from.size(plane)?;
     block_warp(&from.plane(plane, w, h)?, block, bit_depth, pred)
@@ -679,7 +679,7 @@ fn overlap_into<P: Pixel>(
     planes: &mut Planes<P>,
     plane: usize,
     ((x, y), (w, h)): ((usize, usize), (usize, usize)),
-    pred: &[i32],
+    pred: &[i16],
     mask: &[u8],
     from_left: bool,
     bit_depth: BitDepth,

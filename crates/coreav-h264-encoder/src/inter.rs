@@ -1007,7 +1007,7 @@ impl Search<'_> {
                 .decision
                 .contexts
                 .motion_rates(self.motion_increments(part)),
-            weight: t::absolute_rate_weight(self.decision.qp)?,
+            weight: self.motion_weight()?,
         })
     }
 
@@ -1061,8 +1061,17 @@ impl Search<'_> {
         )
     }
 
+    fn motion_weight(&self) -> Result<u64> {
+        let weight = t::absolute_rate_weight(self.decision.qp)?;
+        Ok(if self.decision.shifted {
+            weight * SHIFTED_MOTION_WEIGHT
+        } else {
+            weight
+        })
+    }
+
     fn motion_cost(&self, rate: u32) -> Result<u64> {
-        Ok(satd_rate(t::absolute_rate_weight(self.decision.qp)?, rate))
+        Ok(satd_rate(self.motion_weight()?, rate))
     }
 
     /// The CABAC rate of the macroblock type, sub-macroblock types and motion
@@ -2495,6 +2504,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2567,6 +2577,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -2630,6 +2641,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         for phase in 0..4 {
@@ -2744,6 +2756,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2822,6 +2835,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 let search = Search {
@@ -2894,6 +2908,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -2988,6 +3003,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let mut estimate = decision.contexts.estimate();
@@ -3084,6 +3100,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let moving = MotionMb {
@@ -3191,6 +3208,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3267,6 +3285,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3333,6 +3352,7 @@ mod tests {
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -3442,6 +3462,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let search = Search {
@@ -3579,6 +3600,7 @@ mod tests {
                 contexts: &contexts,
                 qp,
                 compact: false,
+                shifted: false,
                 pending_skip: 0,
             };
             let store = Reference::of(&reference);
@@ -3682,6 +3704,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         for previous in [0, 12, 15, 16] {
@@ -3906,6 +3929,7 @@ mod tests {
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
                             compact: false,
+                            shifted: false,
                             pending_skip: 7,
                         };
                         let search = Search {
@@ -4015,6 +4039,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     compact: false,
+                    shifted: false,
                     pending_skip: 7,
                 };
                 let search = Search {
@@ -4151,6 +4176,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let edges = |extent: i32| {
@@ -4329,6 +4355,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         for (width, height) in [(4, 4), (4, 8), (8, 4), (16, 8), (8, 16), (16, 16)] {
@@ -4415,6 +4442,7 @@ mod tests {
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
                     compact: false,
+                    shifted: false,
                     pending_skip: 0,
                 };
                 for origin in [0, 1] {
@@ -4510,6 +4538,7 @@ mod tests {
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4557,6 +4586,112 @@ mod tests {
             Some((cost, rate, mv))
         );
         assert!(motions.ranked.contains(&Some(probed((cost, rate, mv)))));
+
+        let shifted = Decision {
+            shifted: true,
+            ..decision
+        };
+        let search = Search {
+            decision: &shifted,
+            ..search
+        };
+        let weight = t::absolute_rate_weight(10).unwrap();
+        let probing = search.probing(part, Mv::default()).unwrap();
+        assert_eq!(probing.weight, 3 * weight);
+        assert_eq!(
+            search.motion_cost(rate).unwrap(),
+            satd_rate(3 * weight, rate)
+        );
+    }
+
+    #[test]
+    fn motion_bits_count_three_times_in_a_shifted_picture_alone() {
+        use crate::lookahead::Brightness;
+        let (width, height) = (96, 64);
+        let encoder = Encoder::with_threads(
+            crate::Settings {
+                width,
+                height,
+                frame_rate: Default::default(),
+                sample_aspect_ratio: Default::default(),
+                colour: crate::Colour {
+                    primaries: 1,
+                    transfer: 1,
+                    matrix: 1,
+                    full_range: false,
+                    chroma_location: 0,
+                },
+                rate_mode: crate::RateMode::FixedQp(28),
+                deblocking: Deblocking::Enabled,
+                gop: crate::Gop::Fixed { idr_interval: 250 },
+            },
+            crate::Limits::default(),
+            1,
+        )
+        .unwrap();
+        let mut planes = [
+            FramePlane::new(width, height).unwrap(),
+            FramePlane::new(width / 2, height / 2).unwrap(),
+            FramePlane::new(width / 2, height / 2).unwrap(),
+        ];
+        for plane in &mut planes {
+            plane.data.fill(128);
+        }
+        for (at, sample) in planes[0].data.iter_mut().enumerate() {
+            let noise = (at as u32 + 1).wrapping_mul(2_654_435_761) >> 24;
+            *sample = (40 + at % width + at / width / 2 + noise as usize % 12) as u8;
+        }
+        let y: Vec<u8> = planes[0].data.iter().map(|sample| sample + 6).collect();
+        let reference = Reference::of(&planes);
+        let list = [&reference];
+        let vectors = |b, compact, brightness| {
+            let coded = picture(
+                &encoder,
+                Job {
+                    input: Picture {
+                        y: Plane::new(&y, width, width, height).unwrap(),
+                        cb: Plane::new(&planes[1].data, width / 2, width / 2, height / 2).unwrap(),
+                        cr: Plane::new(&planes[2].data, width / 2, width / 2, height / 2).unwrap(),
+                    },
+                    slice: syntax::Slice {
+                        idr: false,
+                        b,
+                        reference: !b,
+                        release: false,
+                        active: [1, u8::from(b)],
+                        order: 1,
+                        id: 0,
+                        frame_num: 1,
+                        qp: 28,
+                        compact,
+                        brightness,
+                    },
+                    refs: [&list, if b { &list } else { &[] }],
+                    distances: [1; REFERENCES],
+                    colocated: &[],
+                    hints: &[],
+                    spare: None,
+                    reference: None,
+                },
+            )
+            .unwrap();
+            coded
+                .motion
+                .iter()
+                .flat_map(|motion| motion.vectors.into_iter().chain(motion.back))
+                .filter(|vector| *vector != Mv::default())
+                .count()
+        };
+        for b in [false, true] {
+            let different = vectors(b, false, Brightness::Different);
+            assert_eq!(vectors(b, false, Brightness::Same), different);
+            assert!(vectors(b, false, Brightness::Shifted) < different);
+            // Coded for size, no picture spends bits on this.
+            assert_eq!(
+                vectors(b, true, Brightness::Shifted),
+                vectors(b, true, Brightness::Different)
+            );
+        }
     }
 
     #[test]
@@ -4610,6 +4745,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -4696,6 +4832,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
                 compact: false,
+                shifted: false,
                 pending_skip: 7,
             };
             for corner in [0, 1] {
@@ -4990,6 +5127,7 @@ mod tests {
                         contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                         qp,
                         compact: false,
+                        shifted: false,
                         pending_skip: 0,
                     };
                     let search = Search {
@@ -5039,6 +5177,7 @@ mod tests {
                         frame_num: 1,
                         qp,
                         compact: false,
+                        brightness: Default::default(),
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
@@ -5212,6 +5351,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let search = Search {
@@ -5298,6 +5438,7 @@ mod tests {
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         for mv in [Mv { x: -8192, y: -2048 }, Mv { x: 8191, y: 2047 }] {
@@ -5392,6 +5533,7 @@ mod tests {
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
                 compact: false,
+                shifted: false,
                 pending_skip,
             };
             for skip in [false, true] {
@@ -5447,6 +5589,7 @@ mod tests {
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
             compact: false,
+            shifted: false,
             pending_skip: 0,
         };
         let prediction = Inter::new(Layout::Whole).unwrap();
@@ -5525,6 +5668,7 @@ mod tests {
         assert!((3138..=3200).contains(&payload));
         let with_run = Decision {
             compact: false,
+            shifted: false,
             pending_skip: u32::MAX - 1,
             ..decision
         };

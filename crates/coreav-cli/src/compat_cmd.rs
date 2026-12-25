@@ -689,8 +689,32 @@ fn run<S: Source>(
     options: &ffprobe::args::Options,
 ) -> Result<(), Outcome> {
     let mut source = BufferedSource::new(source);
-    let mut probed =
-        ffprobe::probe(&mut source, size, name, options.force).map_err(Outcome::Read)?;
+    let long = ffprobe::probe_limited(
+        &mut source,
+        size,
+        name,
+        options.force,
+        &ffprobe::large_tags(),
+    );
+    let mut probed = if long
+        .as_ref()
+        .is_ok_and(|long| !long.report.long_tags_differ)
+    {
+        long
+    } else {
+        drop(long);
+        ffprobe::probe(&mut source, size, name, options.force)
+    }
+    .map_err(|failure| {
+        Outcome::Read(if ffprobe::element_too_large(&failure) {
+            Failure::Unsupported(
+                "a Matroska element over the size limit, such as a long title, is not supported"
+                    .to_owned(),
+            )
+        } else {
+            failure
+        })
+    })?;
     if probed.report.format.iter().any(|(key, value)| {
         *key == "format_name" && matches!(value, Value::Str(kind) if kind == "mpegts")
     }) && probed.report.streams.iter().any(|stream| {

@@ -3,8 +3,8 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, copy, load, load_half, load_samples, store, store_half};
-use crate::compound::inter_rounds;
+use super::{Avx2, copy, load, load_half, load_samples, store, store_half, store_quarter};
+use crate::compound::{COMPOUND_BIAS, inter_rounds};
 use crate::sealed::Samples;
 use crate::tables::SUBPEL_FILTERS;
 use crate::{BitDepth, InterBlock, Pixel, Plane};
@@ -20,7 +20,7 @@ impl Avx2 {
         reference: &Plane<'_, P>,
         block: &InterBlock,
         bit_depth: BitDepth,
-        pred: &mut [i32],
+        pred: &mut [i16],
     ) -> Option<()> {
         // SAFETY: `self` proves that the CPU has AVX2.
         unsafe { predict(reference, block, bit_depth, pred) }
@@ -80,23 +80,24 @@ fn predict<P: Pixel>(
     reference: &Plane<'_, P>,
     block: &InterBlock,
     bit_depth: BitDepth,
-    pred: &mut [i32],
+    pred: &mut [i16],
 ) -> Option<()> {
     let mut padded = Vec::new();
     let window = window(reference, block, &mut padded)?;
     let horizontal = Filter::new(block.filter[1].kernel(block.w), block.x)?;
     let vertical = Filter::new(block.filter[0].kernel(block.h), block.y)?;
     let rounds = inter_rounds(bit_depth, block.compound);
+    let bias = if block.compound { COMPOUND_BIAS } else { 0 } as i32;
     let size = (block.w, block.h);
     macro_rules! run {
         ($($h:literal)*) => {
             match horizontal.pairs() {
                 $($h => match vertical.pairs() {
-                    0 => run::<P, $h, 0>(&window, &horizontal, &vertical, size, rounds, pred),
-                    1 => run::<P, $h, 1>(&window, &horizontal, &vertical, size, rounds, pred),
-                    2 => run::<P, $h, 2>(&window, &horizontal, &vertical, size, rounds, pred),
-                    3 => run::<P, $h, 3>(&window, &horizontal, &vertical, size, rounds, pred),
-                    _ => run::<P, $h, 4>(&window, &horizontal, &vertical, size, rounds, pred),
+                    0 => run::<P, $h, 0>(&window, &horizontal, &vertical, size, rounds, bias, pred),
+                    1 => run::<P, $h, 1>(&window, &horizontal, &vertical, size, rounds, bias, pred),
+                    2 => run::<P, $h, 2>(&window, &horizontal, &vertical, size, rounds, bias, pred),
+                    3 => run::<P, $h, 3>(&window, &horizontal, &vertical, size, rounds, bias, pred),
+                    _ => run::<P, $h, 4>(&window, &horizontal, &vertical, size, rounds, bias, pred),
                 },)*
                 _ => return None,
             }
@@ -250,7 +251,8 @@ fn run<P: Pixel, const H: usize, const V: usize>(
     vertical: &Filter,
     (w, h): (usize, usize),
     (round0, round1): (u32, u32),
-    pred: &mut [i32],
+    bias: i32,
+    pred: &mut [i16],
 ) {
     let across = Horizontal::<H>::new::<P>(horizontal, round0);
     let mut down = [_mm256_setzero_si256(); V];
@@ -263,18 +265,17 @@ fn run<P: Pixel, const H: usize, const V: usize>(
             // The vertical filter is 128 times one row: only the rounding of
             // both filters is left, less the 7 bits of the 128.
             let shift = _mm_cvtsi32_si128(round1 as i32 - 7);
-            let round = _mm256_set1_epi16(((1i32 << round1) >> 8) as i16);
+            let round = ((1i32 << round1) >> 8) - (bias << (round1 - 7));
+            let round = _mm256_set1_epi16(round as i16);
             for r in 0..h {
                 let row = across.row(window.data, row_at(r + 3, x));
                 let v = _mm256_sra_epi16(_mm256_add_epi16(row, round), shift);
-                let low = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v));
-                let high = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(v));
-                store_columns(pred, r * w + x, w - x, [low, high]);
+                store_columns(pred, r * w + x, w - x, v);
             }
             continue;
         }
         let shift = _mm_cvtsi32_si128(round1 as i32);
-        let round = _mm256_set1_epi32(1 << (round1 - 1));
+        let round = _mm256_set1_epi32((1 << (round1 - 1)) - (bias << round1));
         // The last `2 * V` rows: those of the taps, one row further down for
         // each row predicted.
         let mut rows = [[_mm256_setzero_si256(); 2]; V];
@@ -294,12 +295,8 @@ fn run<P: Pixel, const H: usize, const V: usize>(
                 high = _mm256_add_epi32(high, _mm256_madd_epi16(h, taps));
             }
             let (low, high) = (_mm256_sra_epi32(low, shift), _mm256_sra_epi32(high, shift));
-            // Undo the interleaving, which is within each half.
-            let columns = [
-                _mm256_permute2x128_si256::<0x20>(low, high),
-                _mm256_permute2x128_si256::<0x31>(low, high),
-            ];
-            store_columns(pred, r * w + x, w - x, columns);
+            // Packing undoes the interleaving: both are within each half.
+            store_columns(pred, r * w + x, w - x, _mm256_packs_epi32(low, high));
         }
     }
 }
@@ -308,18 +305,14 @@ fn run<P: Pixel, const H: usize, const V: usize>(
 /// `at` of `pred`.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn store_columns(pred: &mut [i32], at: usize, left: usize, [low, high]: [__m256i; 2]) {
+fn store_columns(pred: &mut [i16], at: usize, left: usize, columns: __m256i) {
     match left {
-        LANES.. => {
-            store(pred, at, low);
-            store(pred, at + 8, high);
-        }
-        8 => store(pred, at, low),
-        4 => store_half(pred, at, _mm256_castsi256_si128(low)),
+        LANES.. => store(pred, at, columns),
+        8 => store_half(pred, at, _mm256_castsi256_si128(columns)),
+        4 => store_quarter(pred, at, _mm256_castsi256_si128(columns)),
         _ => {
             let mut row = [0; LANES];
-            store(&mut row, 0, low);
-            store(&mut row, 8, high);
+            store(&mut row, 0, columns);
             if let Some(pred) = pred.get_mut(at..at + left) {
                 copy(pred, &row);
             }
