@@ -1,0 +1,3 @@
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "llvm-args=-align-all-functions=5 -align-all-nofallthru-blocks=5"]
