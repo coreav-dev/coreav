@@ -19,11 +19,13 @@ use std::fmt::Write as _;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
-/// Writes the playlist and the segments of `command`, all or none. `encode`
-/// runs a command that writes an MP4 file.
+/// Writes the playlist and the segments of `command`, all or none. `read`
+/// becomes what the input holds once it is read, and `encode` runs a command
+/// that writes an MP4 file.
 pub(super) fn run(
     command: &Command,
     hls: Hls,
+    read: &mut Option<Vec<Report>>,
     encode: impl FnOnce(Command) -> Result<serde_json::Value, Stop>,
 ) -> Result<serde_json::Value, Stop> {
     let playlist = PathBuf::from(&command.output);
@@ -31,9 +33,15 @@ pub(super) fn run(
     admit(command)?;
     destination(command, &playlist)?;
     let input = Path::new(&command.input);
-    let report = probe(input)?;
+    // A pipe can be read once, and the fallback has to read it.
+    if std::fs::metadata(input).is_ok_and(|found| !found.is_file()) {
+        return Err(Refusal::not_native("an input that is not a regular file").into());
+    }
+    let [report] = read.insert(vec![probe(input)?]).as_slice() else {
+        return Err(Refusal::not_native("HLS output of several inputs").into());
+    };
     let mut temporary = None;
-    let (source, streams, encoded) = match source(command, &report)? {
+    let (source, streams, encoded) = match source(command, report)? {
         Origin::Input(streams) => (input, streams, false),
         Origin::Encode { shape, audio } => {
             let path = output::tagged_temporary_path(&playlist, "-mp4");
@@ -90,7 +98,7 @@ pub(super) fn run(
     if let Err(error) = written {
         return Err(refused.map_or_else(|| WriteFailure::output(&error).into(), Stop::from));
     }
-    output::place_all(&held).map_err(|error| match error {
+    output::place_listed(&held).map_err(|error| match error {
         PlaceError::Undone(_) => Refusal::not_native("replacing HLS segments here").into(),
         PlaceError::Partial(error) => Stop::Failed(WriteFailure::output(&error)),
     })?;
@@ -126,6 +134,11 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
     ts::describes_nothing(report, &output)?;
     let decided = codecs(command, &output);
     if decided.iter().all(|codec| *codec == Some(Codec::Copy)) {
+        if command.encoding != Encoding::default() {
+            return Err(Refusal::not_native(
+                "encoder options while every selected stream is copied",
+            ));
+        }
         let command = Command {
             muxer: Muxer::Mpegts,
             ..command.clone()
@@ -241,7 +254,10 @@ impl Names {
         let name = playlist.file_name().and_then(|name| name.to_str());
         let name = name.ok_or_else(unnameable)?;
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-        if stem.is_empty() || stem.contains(['%', '#', '?', '\n', '\r']) {
+        // FFmpeg cuts the whole path at its last period, also one in a folder.
+        let folder = playlist.parent().unwrap_or(Path::new(""));
+        let elsewhere = !name.contains('.') && folder.to_string_lossy().contains('.');
+        if elsewhere || stem.is_empty() || stem.contains(['%', '#', '?', '\n', '\r']) {
             return Err(unnameable());
         }
         Ok(Self {

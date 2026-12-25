@@ -442,10 +442,21 @@ fn every_other_input_is_encoded_by_the_fallback() {
             (&["-re"], "out.flv"),
             (&["-re"], "out.mp4"),
             (&["-re"], "out.mkv"),
+            (&[], "out.m3u8"),
+            (&["-level", "3"], "level.mp4"),
+            (
+                &["-profile:v", "main", "-pix_fmt", "yuv420p"],
+                "profile.mkv",
+            ),
         ] {
             let output = files.path(name);
-            let args = [options, &["-i", input], &ENCODE, &[&output]].concat();
-            let writer = (*input == pipe).then(|| {
+            let input = ["-i", input];
+            let args = if options.contains(&"-re") {
+                [options, &input, &ENCODE, &[&output]].concat()
+            } else {
+                [&input, &ENCODE[..], options, &[&output]].concat()
+            };
+            let writer = (input[1] == pipe).then(|| {
                 let copy = ["-c", "exec cat \"$0\" > \"$1\"", &whole, &pipe];
                 Command::new("sh").args(copy).spawn().unwrap()
             });
@@ -457,7 +468,13 @@ fn every_other_input_is_encoded_by_the_fallback() {
             }
             let messages = String::from_utf8_lossy(&run.stderr);
             assert!(run.status.success(), "{args:?}: {messages}");
-            assert!(messages.contains("instead (not native: "), "{args:?}");
+            let native =
+                input[1].ends_with("mkv") && !options.contains(&"-re") && !name.ends_with("flv");
+            assert_eq!(
+                !native,
+                messages.contains("instead (not native: "),
+                "{args:?}"
+            );
             oracle(&["-i", &output, "-f", "null", "-"]);
             std::fs::remove_file(&output).unwrap();
         }

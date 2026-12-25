@@ -1114,6 +1114,11 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("m3u8")),
     };
     transport_options(&input_options, &output_options, transport)?;
+    if playlist && output.starts_with("file:") {
+        return Err(Refusal::not_native(
+            "an HLS playlist named with a protocol, which its lines repeat",
+        ));
+    }
     let mut command = Command {
         input: file_path(input),
         stored: None,
@@ -1482,6 +1487,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     if option == "-start_number" {
                         hls.start_number = number.into();
                     } else {
+                        // FFmpeg takes no more than an `int` holds.
+                        let number = i32::try_from(number).map_err(|_| outside())?;
                         hls.list_size = usize::try_from(number).map_err(|_| outside())?;
                     }
                 }

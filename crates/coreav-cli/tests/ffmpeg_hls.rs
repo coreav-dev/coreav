@@ -146,7 +146,7 @@ fn copies_match_the_pinned_ffmpeg() {
     let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
     let early = files.make("early.mp4", &[&args[..], &maps].concat());
     // Without a list of sync samples, every sample counts as one.
-    let unlisted = files.encoded("unlisted.mp4", "rate=25", &["-x264-params", "open-gop=1"]);
+    let unlisted = files.encoded("unlisted.mp4", "rate=25", &[]);
     let mut bytes = std::fs::read(&unlisted).unwrap();
     let list = bytes.windows(4).position(|kind| kind == b"stss").unwrap();
     bytes[list..list + 4].copy_from_slice(b"free");
@@ -175,6 +175,90 @@ fn copies_match_the_pinned_ffmpeg() {
         }
     }
     assert!(most > 9, "{most}");
+}
+
+/// How many pictures a decoder gets that has only this segment.
+fn decoded_alone(segment: &Path) -> usize {
+    let mut command = Command::new(test_oracle::require().ffmpeg());
+    command.args(["-nostdin", "-v", "quiet", "-i"]).arg(segment);
+    command.args(["-map", "0:v", "-fps_mode", "passthrough"]);
+    let output = command.args(["-f", "framemd5", "-"]).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    text.lines().filter(|line| !line.starts_with('#')).count()
+}
+
+/// Cuts are where FFmpeg has them, whatever the list of sync samples says. Its
+/// own segments have no parameter sets there, and no picture on their own.
+#[test]
+fn each_segment_decodes_alone() {
+    let files = Files::new("alone");
+    let held = "nal-hrd=vbr:vbv-maxrate=500:vbv-bufsize=500:keyint=1";
+    let intra = "ref=1:bframes=0:keyint=250:min-keyint=100";
+    let turned = "rate=25,negate=enable='gte(t,2)'";
+    let encoded = |name: &str, picture: &str, params: &str| {
+        files.encoded(name, picture, &["-an", "-x264-params", params])
+    };
+    let listing = |name: &str, params: &str, numbers: &[u32]| {
+        let path = encoded(name, "rate=25", params);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let list = bytes.windows(4).position(|kind| kind == b"stss").unwrap();
+        let (count, entries) = bytes[list + 8..].split_at_mut(4);
+        let old = u32::from_be_bytes((&*count).try_into().unwrap());
+        assert!(numbers.len() <= old as usize, "{name}");
+        count.copy_from_slice(&(numbers.len() as u32).to_be_bytes());
+        for (entry, number) in entries.chunks_exact_mut(4).zip(numbers) {
+            entry.copy_from_slice(&number.to_be_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    for (name, source, expected) in [
+        ("held", encoded("held.mp4", "rate=25", held), 5),
+        ("open", encoded("open.mp4", "rate=25", "open-gop=1"), 5),
+        ("intra", encoded("intra.mp4", turned, intra), 2),
+        ("wrong", listing("wrong.mp4", "", &[1, 20, 41, 62]), 5),
+        ("empty", listing("empty.mp4", "open-gop=1", &[]), 5),
+    ] {
+        let options = ["-c", "copy", "-hls_time", "0.9", "-hls_list_size", "0"];
+        let [ours, theirs] = files.both(name, &source, &options);
+        let count = names(&ours).len() - 1;
+        assert_eq!(count, expected, "{name}");
+        for number in 0..count {
+            let pictures = decoded_alone(&ours.join(format!("o{number}.ts")));
+            assert!(pictures > 0, "{name} {number}");
+        }
+        for (ours, theirs) in segments(&ours).iter().zip(segments(&theirs)) {
+            assert!(ours[1..] == theirs[1..], "{name}");
+            assert_eq!(ours[0].1, theirs[0].1, "{name}");
+        }
+    }
+}
+
+/// Only a command that is stopped while it moves the files can fail here. One
+/// that ends before that proves nothing, but does not fail either.
+#[test]
+fn a_stopped_command_leaves_no_playlist_of_two_runs() {
+    let files = Files::new("stopped");
+    let old = files.encoded("old.mp4", "rate=25", &["-an"]);
+    let new = files.encoded("new.mp4", "rate=250", &["-an", "-g", "1"]);
+    let options = ["-c", "copy", "-hls_list_size", "0", "-hls_time"];
+    for run in 0..5 {
+        let name = format!("out{run}");
+        let dir = files.output(coreav(), &name, &old, &[&options[..], &["1"]].concat());
+        let before = contents(&dir);
+        let mut command = coreav();
+        command.current_dir(&dir).args(["-i", &new]).args(options);
+        let mut child = command.args(["0", "o.m3u8"]).spawn().unwrap();
+        while child.try_wait().unwrap().is_none() {
+            if std::fs::read(dir.join("o0.ts")).unwrap() != before["o0.ts"] {
+                child.kill().unwrap();
+            }
+        }
+        if let Ok(list) = std::fs::read(dir.join("o.m3u8")) {
+            let replaced = std::fs::read(dir.join("o0.ts")).unwrap() != before["o0.ts"];
+            assert!(!replaced || list != before["o.m3u8"], "{run}");
+        }
+    }
 }
 
 #[test]
@@ -240,6 +324,8 @@ fn what_would_differ_is_left_to_the_fallback() {
         (&source, copy(&["-hls_flags", "single_file"]), "o.m3u8"),
         (&source, copy(&["-hls_time", "-1"]), "o.m3u8"),
         (&source, copy(&["-start_number", "-1"]), "o.m3u8"),
+        (&source, copy(&["-hls_list_size", "-1"]), "o.m3u8"),
+        (&source, copy(&["-hls_list_size", "2147483648"]), "o.m3u8"),
         (&source, copy(&["-hls_time", "1"]), "o.ts"),
         (&source, copy(&["-ss", "1"]), "o.m3u8"),
         (&source, copy(&["-t", "1"]), "o.m3u8"),
@@ -248,6 +334,9 @@ fn what_would_differ_is_left_to_the_fallback() {
         (&source, copy(&[]), "o%d.m3u8"),
         (&source, copy(&[]), "#o.m3u8"),
         (&source, copy(&[]), "o?.m3u8"),
+        (&source, copy(&[]), "file:o.m3u8"),
+        (&source, copy(&["-f", "hls"]), "./o"),
+        (&source, copy(&["-f", "hls"]), "../out/o"),
         (&source, copy(&["-c:a", "aac"]), "o.m3u8"),
         (&titled, copy(&[]), "o.m3u8"),
         (&titled, vec!["-an"], "o.m3u8"),
@@ -262,6 +351,21 @@ fn what_would_differ_is_left_to_the_fallback() {
         }
         command.args(["-i", source]);
         let result = command.args(&options).arg(output).output().unwrap();
+        assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
+        assert!(names(&dir).is_empty(), "{options:?}");
+    }
+    // FFmpeg leaves out the frames before the first keyframe.
+    let late = ["-i", &source, "-ss", "0.3", "-an", "-c", "copy"];
+    let late = [&late[..], &["-copyinkf", "-use_editlist", "0"]].concat();
+    let late = files.make("late.mp4", &late);
+    for (source, options) in [
+        (&late, &["-hls_time", "1"][..]),
+        (&source, &["-level", "bogus"]),
+        (&source, &["-profile:v", "high"]),
+    ] {
+        let mut command = coreav();
+        command.current_dir(&dir).args(["-i", source, "-c", "copy"]);
+        let result = command.args(options).arg("o.m3u8").output().unwrap();
         assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
         assert!(names(&dir).is_empty(), "{options:?}");
     }
@@ -328,6 +432,12 @@ fn encodes_match_the_pinned_ffmpeg() {
         assert_eq!(sound.is_empty(), options.contains(&"-an"));
         assert_eq!(shape(&ours), "10:11");
     }
+    // The encoder is told the rate, which so few frames do not show.
+    let sources = "testsrc2=size=96x64:rate=1:duration=2,setsar=1";
+    let slow = ["-f", "lavfi", "-i", sources, "-c:v", "libx264", "-bf", "0"];
+    let slow = files.make("slow.mp4", &slow);
+    let [ours, theirs] = files.both("slow", &slow, &["-threads", "1"]);
+    assert!(segments(&ours) == segments(&theirs));
     // The profile holds 8-bit 4:2:0 only.
     let dir = files.0.join("refused");
     std::fs::create_dir(&dir).unwrap();

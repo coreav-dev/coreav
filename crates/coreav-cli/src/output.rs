@@ -534,6 +534,29 @@ pub(crate) fn place_all(outputs: &[Held]) -> Result<(), PlaceError> {
     })
 }
 
+/// [`place_all`] for files that the last of `outputs` lists. The list that it
+/// replaces is taken away first, so that a command that is stopped on the way
+/// leaves none that names files of two runs.
+pub(crate) fn place_listed(outputs: &[Held]) -> Result<(), PlaceError> {
+    let Some((list, old)) = outputs
+        .last()
+        .and_then(|list| Some((list, std::fs::symlink_metadata(&list.path).ok()?)))
+    else {
+        return place_all(outputs);
+    };
+    let number = free_number(&list.path, outputs.len(), &[]);
+    let aside = Held::new(list.path.clone(), number, true);
+    check_regular_file(&list.path)
+        .and_then(|()| std::fs::set_permissions(&list.file, kept_permissions(&old)))
+        .and_then(|()| std::fs::rename(&list.path, &aside.file))
+        .map_err(PlaceError::Undone)?;
+    let placed = place_all(outputs);
+    if let Err(PlaceError::Undone(_)) = placed {
+        std::fs::rename(&aside.file, &list.path).map_err(PlaceError::Partial)?;
+    }
+    placed
+}
+
 /// Gives each of two files the other's name in one step, where the system and
 /// the file system can.
 fn trade_names(a: &Path, b: &Path) -> std::io::Result<()> {
@@ -571,6 +594,40 @@ mod tests {
         let path = temporary_path(&Path::new("dir").join(name));
         assert_eq!(path.parent(), Some(Path::new("dir")));
         path.file_name().unwrap().to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_list_is_away_while_its_files_are_replaced() {
+        let dir = scratch("listed");
+        let names = ["first", "second", "list"].map(|name| dir.join(name));
+        let held = || {
+            let held = |(index, path): (usize, &PathBuf)| Held::new(path.clone(), index, true);
+            let outputs = names.iter().enumerate().map(held).collect::<Vec<_>>();
+            for held in &outputs {
+                std::fs::write(&held.file, "new").unwrap();
+            }
+            outputs
+        };
+        let read = || {
+            let read = |path: &PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+            let files = std::fs::read_dir(&dir).unwrap().count();
+            (files, names.each_ref().map(read))
+        };
+        for name in &names {
+            std::fs::write(name, "old").unwrap();
+        }
+        let old = ["old"; 3].map(String::from);
+        let outputs = held();
+        std::fs::remove_file(&outputs[1].file).unwrap();
+        let stopped = place_listed(&outputs);
+        assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
+        drop(outputs);
+        assert_eq!(read(), (3, old));
+
+        let outputs = held();
+        place_listed(&outputs).unwrap();
+        drop(outputs);
+        assert_eq!(read(), (3, ["new"; 3].map(String::from)));
     }
 
     #[test]

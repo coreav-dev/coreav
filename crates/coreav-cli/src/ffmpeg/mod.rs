@@ -518,9 +518,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g` or FLV encode: FFmpeg reads more
-/// formats and larger pictures, has no time limit, and writes over a file in
-/// a directory that takes no new ones.
+/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, or
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
+/// time limit, and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -568,17 +568,22 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv
-        || failure.is_strict_safe()
-    {
+    let encoding = &command.encoding;
+    let handed = command.realtime
+        || [&encoding.gop, &encoding.profile, &encoding.level]
+            .into_iter()
+            .any(Option::is_some)
+        || command.muxer == Muxer::Flv
+        || command.hls.is_some();
+    if !handed || failure.is_strict_safe() {
         return None;
     }
     Some(if read.is_none() {
-        "-re, -g or FLV output with an input that cannot be read"
+        "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
     } else if failure.is_timeout() {
-        "-re, -g or FLV output of an encode that takes over an hour"
+        "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
-        "-re, -g or FLV output of an encode that fails"
+        "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
 }
 
@@ -669,7 +674,7 @@ fn plan_and_write(
             return Err(Refusal::not_native("HLS output of a captured or stored input").into());
         }
         command.to_mut().hls = None;
-        return hls::run(&command, hls, |command| {
+        return hls::run(&command, hls, read, |command| {
             run_command(
                 command,
                 strict_safe,
@@ -3578,13 +3583,17 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_when_they_fail() {
+    fn only_commands_with_these_options_go_to_ffmpeg_when_they_fail() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
             ("-re -i in.mp4 -c:v libx264 out.mp4", true),
             ("-re -i in.mp4 -c:v libx264 out.mkv", true),
             ("-i in.mp4 -c:v libx264 -g 10 out.mp4", true),
+            ("-i in.mp4 out.m3u8", true),
+            ("-i in.mp4 -c copy -f hls out", true),
+            ("-i in.mp4 -c:v libx264 -level 3 out.mp4", true),
+            ("-i in.mp4 -c:v libx264 -profile:v main out.mkv", true),
             ("-i in.mp4 -c:v libx264 out.mp4", false),
         ] {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
