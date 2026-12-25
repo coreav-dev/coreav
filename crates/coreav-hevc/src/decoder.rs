@@ -303,6 +303,7 @@ impl PictureDecoder {
 
     /// Creates an opt-in decoder without allocating picture samples.
     pub fn new(mut limits: DecodeLimits) -> Self {
+        crate::fast::keep_heap();
         limits.threads = worker_count(limits.threads, std::thread::available_parallelism().ok());
         Self {
             limits,

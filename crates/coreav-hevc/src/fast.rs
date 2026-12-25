@@ -16,6 +16,18 @@ use crate::{
     residual::{self, Block, Contexts, Decoded},
 };
 
+unsafe extern "C" {
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+pub(crate) fn keep_heap() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        mallopt(-4, 0);
+        mallopt(-1, i32::MAX);
+    });
+}
+
 /// Evidence that the CPU has BMI1, BMI2, LZCNT, MOVBE and POPCNT. [`Bmi::detect`] is the only
 /// constructor.
 #[derive(Clone, Copy)]
