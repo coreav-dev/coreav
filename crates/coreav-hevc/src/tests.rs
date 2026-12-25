@@ -470,16 +470,30 @@ fn a_nal_unit_after_the_bitstream_is_refused_before_its_size() -> Result<()> {
     let mut limits = DecodeLimits::default();
     limits.headers.max_nal_bytes = 256;
     let mut decoder = PictureDecoder::new(limits).with_picture_hash_checks(true);
-    let mut parser = HeaderParser::new(limits.headers);
-    let end = vec![74, 1];
-    for nal in fixture.sets.iter().chain([&fixture.nal, &end]) {
+    for nal in fixture.sets.iter().chain([&fixture.nal, &vec![74, 1]]) {
         decoder.read_nal(nal, None, |_| Ok(()))?;
+    }
+    assert_eq!(
+        decoder.read_nal(&escaped(40, &[1; 300]), None, |_| Ok(())),
+        Err(Error::InvalidData("nal_after_eob"))
+    );
+    Ok(())
+}
+
+#[test]
+fn the_header_parser_refuses_a_nal_unit_after_the_bitstream_before_its_size() -> Result<()> {
+    let fixture = pcm_fixture(8, 8, false)?;
+    let mut parser = HeaderParser::new(Limits {
+        max_nal_bytes: 256,
+        ..Limits::default()
+    });
+    for nal in fixture.sets.iter().chain([&fixture.nal, &vec![74, 1]]) {
         parser.read_nal(nal, |_| Ok(()))?;
     }
-    let late = escaped(40, &[1; 300]);
-    let error = Error::InvalidData("nal_after_eob");
-    assert_eq!(decoder.read_nal(&late, None, |_| Ok(())), Err(error));
-    assert_eq!(parser.read_nal(&late, |_| Ok(())).err(), Some(error));
+    assert_eq!(
+        parser.read_nal(&escaped(40, &[1; 300]), |_| Ok(())).err(),
+        Some(Error::InvalidData("nal_after_eob"))
+    );
     Ok(())
 }
 
