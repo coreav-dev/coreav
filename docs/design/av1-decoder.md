@@ -341,6 +341,8 @@ The fourth round keeps only the coefficients that are not 0, each with its posit
 
 The fifth round holds inter predictions in 16 bits instead of 32 between the filters and the write into the frame: 0.944 times the instructions (0.80 to 1.00) and 0.958 of the time (0.85 to 1.01). Every row was stored as 32-bit values, twice the stores and loads, and narrowed again to be blended or written. Pinned to one CPU, the decoder then takes 2.14 times FFmpeg's time at one thread.
 
+The sixth round keeps the mode info of a block once, with a 4-byte index at each 4x4 position it covers, instead of 20 bytes at every one: 0.962 of the time (0.85 to 1.09) for 1.006 times the instructions (1.00 to 1.02), since a reader goes through the index. The array of a tile is reserved at the size it has when every position is a block of its own, which the memory budget counts. An array that grew would hold its old and its new copy at once and pass that count. Pinned to one CPU, the decoder then takes 2.09 times FFmpeg's time at one thread.
+
 ## SIMD kernels
 
 Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
