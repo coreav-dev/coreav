@@ -150,7 +150,7 @@ impl InterPrediction {
     }
 
     #[doc(hidden)]
-    #[inline]
+    #[inline(never)]
     pub fn support(
         self,
         reference_width: usize,

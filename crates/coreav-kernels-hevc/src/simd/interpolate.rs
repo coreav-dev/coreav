@@ -96,7 +96,7 @@ impl Avx2 {
     }
 
     /// Asks for the cache lines of a block before filtering starts to wait for them one by one.
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn prefetch<S: Sample>(self, source: Source<'_, S>) {
         let last = source.width - 1;
         for y in 0..source.rows {
@@ -290,7 +290,7 @@ impl<E: Element> Out<E> {
     }
 
     /// Asks for the cache lines of the output before the filter writes them.
-    #[inline(always)]
+    #[inline(never)]
     fn prefetch(self) {
         let last = self.width - 1;
         for y in 0..self.height {
@@ -542,7 +542,7 @@ unsafe fn column<S: Sample, E: Element, const W: usize, const N: usize, const NA
 }
 
 /// Uses samples as they are, or as predictors.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 unsafe fn copy<S: Sample, E: Element, const W: usize>(
     source: Source<'_, S>,
@@ -777,7 +777,7 @@ fn add_pair(sums: &mut [__m256i; 2], rows: [__m256i; 2], taps: &[__m256i]) {
 }
 
 /// Filters a column in one direction, over samples that are `step` apart.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 unsafe fn one<S: Sample, E: Element, const W: usize, const N: usize, const NARROW: bool>(
     source: Source<'_, S>,
@@ -811,7 +811,7 @@ unsafe fn one<S: Sample, E: Element, const W: usize, const N: usize, const NARRO
 
 /// Filters a column across and then down, up to `BAND` output rows at a time. Every two adjacent
 /// rows of the first stage are interleaved once and serve all the output rows that need them.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2")]
 unsafe fn both<S: Sample, E: Element, const W: usize, const N: usize, const NARROW: bool>(
     source: Source<'_, S>,

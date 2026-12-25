@@ -19,6 +19,7 @@ fn nearby(first: MotionReference, second: MotionReference) -> bool {
         && (i32::from(first.vector.y) - i32::from(second.vector.y)).abs() < 4
 }
 
+#[inline(never)]
 fn strength(
     p: Cell,
     q: Cell,
@@ -345,6 +346,7 @@ impl<'a> Filter<'a> {
 
     /// Filters the boundaries of one CTU at luma row `y`: every vertical boundary over four
     /// lines, or the one horizontal boundary above `y`.
+    #[inline(never)]
     fn deblock_ctu<S: Sample, const HORIZONTAL: bool>(
         &self,
         planes: &mut [&mut [S]; 3],
