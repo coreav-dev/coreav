@@ -346,6 +346,23 @@ mod tests {
         assert_eq!(*out.0.lock().unwrap(), mp3);
     }
 
+    #[test]
+    fn a_process_that_leaves_the_group_and_keeps_the_output_is_not_waited_for() {
+        let (dir, _, mut encode) = encode(
+            "left-behind",
+            "cat >/dev/null; cat \"$out\"\n\
+             perl -MPOSIX -e 'if (!fork) { setsid; sleep 15; exit } select undef, undef, undef, 0.3'",
+            2,
+            Box::new(Kept::default()),
+        );
+        encode.write(&FRAME).unwrap();
+        let start = Instant::now();
+        let error = encode.finish().unwrap_err().to_string();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(error.contains("took no input"), "{error}");
+        assert!(start.elapsed() < PATIENCE * 4);
+    }
+
     /// A reader of the output that waits before it takes the first bytes.
     struct Late(Option<Duration>, Kept);
 

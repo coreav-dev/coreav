@@ -1667,7 +1667,7 @@ impl<S: Sink> Process<S> {
     /// Waits for what a thread sends when it is `done`, until the limit.
     fn wait<T>(&self, done: &Receiver<T>) -> Result<T, RecvTimeoutError> {
         loop {
-            match done.recv_timeout(self.shared.left(self.limit)) {
+            match done.recv_timeout(self.shared.left(self.limit).min(EXIT_POLL)) {
                 Err(RecvTimeoutError::Timeout) if !self.shared.left(self.limit).is_zero() => {}
                 outcome => return outcome,
             }
