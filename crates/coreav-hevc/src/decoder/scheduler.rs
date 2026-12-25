@@ -8,7 +8,6 @@ use crate::{
     reconstruction::{
         RetainedPicture, RowPublisher, RowStore,
         raster::{Completion, Producer, row_allowance},
-        storage::sample_size,
     },
 };
 use std::sync::{
@@ -77,7 +76,7 @@ pub(super) fn continuation_job_bytes(
         .checked_mul(info.height as usize)
         .ok_or_else(overflow)?;
     let fallback = area
-        .checked_mul(2 * sample_size(info.bit_depth))
+        .checked_mul(2 * crate::reconstruction::storage::sample_size(info.bit_depth))
         .and_then(|n| n.checked_add(nal))
         .and_then(|n| n.checked_add(4096 + 32))
         .ok_or_else(overflow)?;
