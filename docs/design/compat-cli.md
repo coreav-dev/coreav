@@ -2286,6 +2286,10 @@ on crafted files and the development set:
     second or more.
   - The others count until they last five seconds. The picture after those,
     whatever its clock, still counts as the last, and no later one does anything.
+  - While no picture has counted, the timestamps show the five seconds. The first
+    picture 450,000 ticks or more after the stream's first one, and the one after
+    it, are the last that can count. (Three clocks at five rates, and jumps
+    forward of 1, 2.5 and 10 seconds. A step back in the timestamps does not fit.)
   - They also end with the picture that takes the payload of all streams past
     5,000,000 bytes, where no later one counts. Neither rate then uses a later
     time, nor the 64 pictures that it needs otherwise.
@@ -2305,10 +2309,6 @@ on crafted files and the development set:
     1,988 of 2,000 that the bytes end. Of 1,477 that also mix frames, fields and
     repeated pictures, 1,438 do. In the others `ffprobe` counts another number of
     ticks, most often where fields follow frames; that rule was not found.
-  - Where a joined file starts with a stream of 1,000 frames a second or more by
-    its clock, `ffprobe` stops sooner than `coreav`, by a rule that was not found.
-    The average then can miss (5 of 118 files joined from streams of 2 to 20
-    seconds).
 - Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
   pictures or more state different times that never go back, and their mean step
   is within one tick of that rate's, so that times rounded to a millisecond keep

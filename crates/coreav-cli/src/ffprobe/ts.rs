@@ -542,6 +542,11 @@ struct Head {
     /// the durations it gives the pictures.
     clock: Option<Clock>,
     span: rates::Span,
+    /// While no picture of an H.264 stream had a duration to average: the time
+    /// of its first one, and whether a later one was five seconds after it and
+    /// whether the picture after that was read.
+    since: Option<i64>,
+    past: (bool, bool),
     /// The first access unit that carries the stream's configuration: the
     /// parameter sets of a coded video stream, the sequence header of
     /// MPEG video, the first frame of audio.
@@ -1020,12 +1025,21 @@ fn head<S: Source>(
                 note_aac_rate(h, st.codec, &packet);
             }
             let bytes = analysis.over == Some(AnalysisStop::Bytes);
+            let ended = h.past.1;
+            if st.codec == Codec::H264 && h.span.is_short() {
+                h.past.1 = h.past.0;
+                if let Some(time) = times.1.or(times.0) {
+                    let first = *h.since.get_or_insert(time);
+                    h.past.0 |= time - first >= ANALYSIS_SPAN;
+                }
+            }
             if let Some((tick, ticks)) = shown
+                && !ended
                 && (analysed || (!bytes && (!was_over || alone || h.span.is_short())))
             {
                 h.span.note(tick, ticks, lasts);
             }
-            if (st.codec == Codec::H264 && analysed)
+            if (st.codec == Codec::H264 && analysed && !ended)
                 || (h.times.len() < HEAD_UNITS && (st.codec != Codec::H264 || !bytes))
             {
                 // MPEG video by its presentation times: a stream that

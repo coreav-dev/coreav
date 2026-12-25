@@ -596,6 +596,35 @@ fn h264_packets_and_their_average_follow_each_pictures_clock_as_the_pinned_ffmpe
             "30/1 1800*251 N/A*28 3000*61",
         ),
         (
+            "fast-to-five-seconds",
+            switching(
+                &[Some((1, 2000)), Some((1, 96))],
+                &[(126, 0), (40, 1)],
+                3600,
+                Sent::Always,
+            ),
+            "48/1 N/A*126 1875*40",
+        ),
+        (
+            "fast-past-five-seconds",
+            switching(
+                &[Some((1, 2000)), Some((1, 96))],
+                &[(127, 0), (40, 1)],
+                3600,
+                Sent::Always,
+            ),
+            "25/1 N/A*127 1875*40",
+        ),
+        (
+            "joined-after-fast",
+            [
+                with_clock(Some((1, 2000)), &every(3600, 200)),
+                with_clock(Some((1, 100)), &every(1800, 150)),
+            ]
+            .concat(),
+            "25/1 N/A*200 1800*150",
+        ),
+        (
             "slow-second",
             switching(
                 &[Some((1970, 21_517)), Some((1330, 16_699)), Some((7, 400))],
