@@ -105,7 +105,9 @@ impl Avx2 {
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, x).cast()) };
                 x += LINE / size_of::<S>();
             }
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, last).cast()) };
+            if (source.at(y, 0) as usize ^ source.at(y, last) as usize) >= LINE {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(source.at(y, last).cast()) };
+            }
         }
     }
 
@@ -299,7 +301,9 @@ impl<E: Element> Out<E> {
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, x).cast()) };
                 x += LINE / size_of::<E>();
             }
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, last).cast()) };
+            if (self.at(y, 0) as usize ^ self.at(y, last) as usize) >= LINE {
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(self.at(y, last).cast()) };
+            }
         }
     }
 
