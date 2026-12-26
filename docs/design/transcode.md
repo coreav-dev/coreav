@@ -207,10 +207,18 @@ reading of the programs' help:
   parameter set of the stream. That holds only where the frames come
   without a shape. The Matroska stream they come in otherwise makes FFmpeg take
   square pixels, which overrides the option, so the H.264 stream says 1:1 and
-  only the output file states the ratio. For HLS, where nothing but the stream
-  can state it, the Matroska display unit is "unknown", and the ratio reaches
-  the stream. x264's `--sar` is exact too. A ratio whose
-  reduced terms exceed H.264's 16 bits is refused.
+  only the output file states the ratio. `coreav transcode` keeps that. For
+  `coreav ffmpeg` the Matroska display unit is "unknown", so the stream states
+  the ratio, as FFmpeg's does, and none where the source states none. x264's
+  `--sar` is exact too. `coreav transcode` refuses a ratio whose reduced terms
+  exceed H.264's 16 bits.
+- FFmpeg's libx264 states the closest ratio with terms of at most 4096, and
+  ignores a shape with which the picture, scaled down to square pixels, would
+  have no pixel left in one direction. `coreav ffmpeg` does the same with both
+  external encoder programs, by the size and shape of the output. FFmpeg's
+  binary was measured on 316 ratios, and on 13 shapes in 7 sizes. The native
+  encoder keeps the exact ratio that the file states, as `coreav transcode`
+  does, and states no ratio for square pixels.
 
 FFmpeg's colour options work as input options (on the raw video: the
 frames carry the description to libx264, as a decoder's frames do) and as
@@ -406,10 +414,21 @@ same rule (`decode.md`, "The FFmpeg fallback").
   (`pasp` or Matroska's display size) reaches the encoder, output `pasp`
   and summary, including a declared square ratio reduced to 1:1. An
   unstated or invalid source ratio stays unstated by the pipeline.
+  `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
+  that only the source's video stream states is kept too. Matroska output
+  has no statement for an unknown ratio: its header then means square pixels,
+  where FFmpeg writes the display unit "unknown". The header also states a
+  ratio so close to 1:1 that it moves the width by less than half a pixel,
+  such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
+  in the header and says square there, although its H.264 stream has 712:711.
   With a scale request, the output ratio is the source's (1:1 when not
   stated) times `(in_w × out_h) / (in_h × out_w)`, reduced; it reaches the
   encoder, `pasp` and the track header's stretched width only when it is
-  not 1:1. An identity scale request retains this normalization. The size
+  not 1:1. An identity scale request retains this normalization.
+  `coreav ffmpeg` with an external encoder does as FFmpeg does instead: a
+  stated ratio that becomes 1:1 is written as 1:1, and an unstated ratio
+  stays unstated whatever the scale. It leaves a ratio with a term past 31
+  bits, which FFmpeg reads as a negative number, to FFmpeg. The size
   comes from the first presented frame, and the encoder
   starts with it: a format the encoder does not take, an odd size, or a
   `--scale` that gives none is refused then, before the encoder runs; a

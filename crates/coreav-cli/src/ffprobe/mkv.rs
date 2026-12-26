@@ -701,26 +701,35 @@ fn params(track: &Track, early: &Early) -> (Option<video::Params>, Option<usize>
             }
         }
         Codec::Hevc => {
-            let Some(p) = private else {
-                return (None, None);
-            };
-            let nals = if p.first() == Some(&1) {
-                video::hvcc_nals(p)
-            } else {
-                video::annexb_nals(p)
-            };
-            let mut params = video::first_hevc_sps(nals);
-            if let (Some(params), Some(&chroma), Some(&depth)) =
-                (params.as_mut(), p.get(16), p.get(17))
-            {
-                params.chroma_format = u32::from(chroma & 3);
-                params.bit_depth = u32::from(depth & 7) + 8;
-            }
+            let params = private.and_then(|p| {
+                let info = hevc_info(p)?;
+                Some(video::Params {
+                    chroma_format: u32::from(p.get(16)? & 3),
+                    bit_depth: u32::from(p.get(17)? & 7) + 8,
+                    // At most 16 frames wait (H.265 A.4.2).
+                    reorder: info.has_b_frames.filter(|n| *n <= 16),
+                    sar: info.sar.ratio(),
+                    ..video::Params::default()
+                })
+            });
             (params, None)
         }
         Codec::Av1 => (private.and_then(video::av1c), None),
         _ => (None, None),
     }
+}
+
+/// What the first readable H.265 sequence parameter set of a CodecPrivate
+/// says.
+fn hevc_info(private: &[u8]) -> Option<super::video::VideoInfo> {
+    let nals = if private.first() == Some(&1) {
+        video::hvcc_nals(private)
+    } else {
+        video::annexb_nals(private)
+    };
+    nals.into_iter()
+        .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
+        .find_map(|nal| super::video::hevc_sps(nal, false))
 }
 
 fn int(v: impl TryInto<i64>) -> Value {
@@ -2597,18 +2606,7 @@ fn chroma_location(track: &Track, info: &Info) -> Option<&'static str> {
             }
         }
         // 4:2:0 only: the VUI's location of the first SPS, else left.
-        Codec::Hevc => {
-            let p = track.codec_private.as_deref()?;
-            let nals = if p.first() == Some(&1) {
-                video::hvcc_nals(p)
-            } else {
-                video::annexb_nals(p)
-            };
-            nals.into_iter()
-                .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
-                .find_map(|nal| super::video::hevc_sps(nal, false))
-                .and_then(|sps| sps.chroma_location)
-        }
+        Codec::Hevc => hevc_info(track.codec_private.as_deref()?)?.chroma_location,
         // MPEG-1 sites chroma in the middle, MPEG-2 to the left.
         Codec::Mpeg2Video | Codec::Mpeg1Video => {
             info.mpeg2.filter(|m| m.chroma_format == 1).map(|m| {

@@ -2291,10 +2291,12 @@ impl Run<'_> {
         }
         let sample_aspect = match self.options.constraints.shape {
             PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
-            PixelShape::Stream(shape) => shape.map(|(h, v)| {
-                let shape = Some((u64::from(h), u64::from(v)));
-                sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
-            }),
+            PixelShape::Stream(shape) => shape
+                .map(|(h, v)| {
+                    let shape = Some((u64::from(h), u64::from(v)));
+                    sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
+                })
+                .filter(|shape| shows(*shape, (out_w, out_h))),
         };
         let color = output_color(self.video.stream.color.or(frame.color));
         #[cfg(feature = "h264-native")]
@@ -2325,7 +2327,7 @@ impl Run<'_> {
             threads: self.options.threads,
             keyint: self.options.keyint,
             min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
-            even_rate: rate.filter(|_| self.options.constraints.shape != PixelShape::File),
+            even_rate: rate.filter(|_| self.options.constraints.exact_rate),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]
@@ -2483,6 +2485,14 @@ fn output_color(color: ColorInfo) -> ColorInfo {
         chroma_location: None,
         ..color
     }
+}
+
+/// Whether a picture of this size has at least one pixel in each direction
+/// when its longer pixel side is scaled down to the shorter one. FFmpeg's
+/// observed behavior is to ignore any other shape.
+fn shows((h, v): (u32, u32), (width, height): (u32, u32)) -> bool {
+    let (side, by, of) = if h > v { (height, v, h) } else { (width, h, v) };
+    u64::from(side) * u64::from(by) >= u64::from(of) && of > 0
 }
 
 /// The output's sample aspect ratio: the source's (`pixel_aspect`, 1:1
@@ -3378,6 +3388,15 @@ mod tests {
         let ms: Vec<i64> = (0..300).map(|n| n * 1001 / 30).collect();
         let r = presented(&ms, 33).frame_rate(Rational::new(1, 1000).unwrap());
         assert_eq!((r.num, r.den), (30_000, 1001));
+    }
+
+    #[test]
+    fn a_shape_shows_a_pixel_of_the_shorter_side() {
+        assert!(shows((48, 1), (64, 48)));
+        assert!(!shows((49, 1), (64, 48)));
+        assert!(shows((1, 64), (64, 48)));
+        assert!(!shows((1, 65), (64, 48)));
+        assert!(!shows((1, 0), (64, 48)));
     }
 
     #[test]

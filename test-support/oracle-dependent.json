@@ -198,6 +198,7 @@
     "a_file_with_the_temporary_name_of_an_encode_is_kept",
     "a_stopped_command_leaves_no_playlist_of_two_runs",
     "a_stream_states_the_pixel_shape_that_ffmpeg_finds",
+    "an_hevc_stream_states_the_pixel_shape",
     "copies_match_the_pinned_ffmpeg",
     "each_segment_decodes_alone",
     "encodes_match_the_pinned_ffmpeg",

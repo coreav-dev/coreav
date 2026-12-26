@@ -196,6 +196,103 @@ def native_facts(ffprobe, path):
     return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
 
 
+def unshaped_facts(ffprobe, path):
+    """The facts of a file that a corrected pixel shape leaves alone: what
+    ffprobe reports, with the times and bytes of every packet, an MP4 file's
+    boxes, and which parts a Matroska file has, such as its index. The shape is left out, which `container_shape` gives, and
+    so is what the length of the parameter sets decides."""
+    info = json.loads(run([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-show_packets',
+                           '-show_data_hash', 'sha256', '-of', 'json', path]).stdout)
+    for field in ('filename', 'size', 'bit_rate'):
+        info['format'].pop(field, None)
+    for stream in info['streams']:
+        if stream.get('codec_name') == 'h264':
+            for field in ('sample_aspect_ratio', 'display_aspect_ratio', 'extradata_size', 'extradata_hash'):
+                stream.pop(field, None)
+    for packet in info['packets']:
+        packet.pop('pos', None)
+
+    def unshaped(nodes, video=False):
+        kept = []
+        for kind, *rest in nodes:
+            if kind == b'trak':
+                video = is_video(rest[0])
+            if kind == b'pasp':
+                continue
+            if kind == b'tkhd' and video:
+                rest = [rest[0][:-8]]
+            kept.append((kind, *(unshaped(part, video) if isinstance(part, list) else part for part in rest)))
+        return kept
+
+    structure = None
+    if Path(path).suffix == '.mp4':
+        structure = unshaped(mp4_structure(Path(path).read_bytes()))
+    elif Path(path).suffix == '.mkv':
+        structure = matroska.parts(Path(path).read_bytes())
+    return dict(probe=info, structure=structure)
+
+
+def is_video(track):
+    return any(child[0] == b'vmhd' for mdia in track if mdia[0] == b'mdia'
+               for minf in mdia[1] if minf[0] == b'minf' for child in minf[1])
+
+
+def container_shape(path):
+    """What the container itself states: an MP4 file's `pasp` ratio and the
+    track's presentation size in 1/65536 pixels (ISO/IEC 14496-12 12.1.4 and
+    8.3.2), a Matroska file's display size and its unit."""
+    data = Path(path).read_bytes()
+    if Path(path).suffix == '.mkv':
+        return matroska.display(data)
+    if Path(path).suffix != '.mp4':
+        return None
+    moov, = [node[1] for node in mp4_structure(data) if node[0] == b'moov']
+    track, = [node[1] for node in moov if node[0] == b'trak' and is_video(node[1])]
+    header, = [node[1] for node in track if node[0] == b'tkhd']
+    aspect = entry_aspect(data)
+    return dict(pasp=aspect and Fraction(*struct.unpack_from('>II', data, aspect[0])),
+                size=struct.unpack('>II', header[-8:]))
+
+
+def same_container_shape(actual, expected):
+    """Whether two files state the same shape. FFmpeg may round the width of
+    the track up, by 1/65536 pixel."""
+    if not isinstance(actual, dict) or not isinstance(expected, dict):
+        return actual == expected
+    return (actual['pasp'] == expected['pasp'] and actual['size'][1] == expected['size'][1]
+            and abs(actual['size'][0] - expected['size'][0]) <= 1)
+
+
+def stated(ffmpeg, ffprobe, root, path):
+    """The video's decoded pictures with their times, its H.264 stream with a
+    pixel shape of 1:1 put in, and the pixel shapes that the stream and the
+    container state."""
+    copy = [ffmpeg, '-v', 'error', '-y', '-i', path, '-map', '0:v', '-c', 'copy']
+    elementary, square = root / 'reshaped.h264', root / 'reshaped-square.h264'
+    run([*copy, elementary])
+    # The first filter keeps the parameter sets, which are outside the packets.
+    run([*copy, '-bsf:v', 'h264_mp4toannexb,h264_metadata=sample_aspect_ratio=1/1', square])
+    shape = run([ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
+                 'stream=sample_aspect_ratio', '-of', 'csv=p=0', elementary]).stdout.decode().strip()
+    rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
+                '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
+    pictures = [row for row in rows if not row.startswith(b'#')]
+    return dict(kept=(pictures, square.read_bytes()), shape=shape, container=container_shape(path))
+
+
+def reshaped(ffmpeg, ffprobe, root, current, previous, options):
+    """Whether two encodes differ in the stated pixel shape alone. The stream
+    states that of the pinned FFmpeg's encode, and the container that or the
+    base's."""
+    oracle = root / f'reshaped{current.suffix}'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
+    now, before, expected = (stated(ffmpeg, ffprobe, root, path) for path in (current, previous, oracle))
+    return (now['kept'] == before['kept'] and now['shape'] == expected['shape']
+            and (now['shape'], now['container']) != (before['shape'], before['container'])
+            and any(same_container_shape(now['container'], other['container']) for other in (expected, before))
+            and unshaped_facts(ffprobe, current) == unshaped_facts(ffprobe, previous))
+
+
 def rate_argument(command):
     """The driver's rate argument for a native command: its -qp, its -crf,
     or the native default CRF 23."""
@@ -393,10 +490,11 @@ def oracle_rates(stream, rate, common):
 
 
 def unchanged_outputs(args, root, source_path, environment, fallback_environment, *, commands=None,
-                      skip=()):
+                      skip=(), reshaped=None):
     """Compares outputs with those of the base binaries: whole bytes, or, of
     a Matroska copy whose bytes changed, all but its tags, title and track
-    names, which `ffmpeg_matroska.rs` compares with FFmpeg's."""
+    names, which `ffmpeg_matroska.rs` compares with FFmpeg's. `reshaped` says
+    whether only the pixel shape was corrected."""
     if commands is None:
         commands = [('default-copy', ['-c', 'copy']),
                     ('external', ['-an', '-c:v', 'libx264', '-crf', '23'])]
@@ -418,7 +516,8 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 if actual != expected and (container, label) == ('mkv', 'default-copy'):
                     actual, expected = map(matroska.without_tags, (actual, expected))
                     compared = 'elements without tags'
-                same(actual, expected, f'actual-base/{container}/{label}/{mode}/{compared}')
+                if actual == expected or not reshaped or not reshaped(current, previous, ['-i', source_path, *command]):
+                    same(actual, expected, f'actual-base/{container}/{label}/{mode}/{compared}')
                 groups.setdefault(f'{container}-{mode}', []).append(label)
     return groups
 
@@ -801,6 +900,14 @@ def verify(args):
     facts = (lambda path: native_facts(tools.ffprobe, path)) if encoder_changed else None
     anchors = {}
 
+    reshapes = []
+
+    def reshape(current, previous, options):
+        found = reshaped(tools.ffmpeg, tools.ffprobe, root, current, previous, options)
+        if found:
+            reshapes.append(current.name)
+        return found
+
     def native(command, group, label):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
                     group=group, label=label, groups=baseline_groups, facts=facts)
@@ -826,7 +933,8 @@ def verify(args):
          ['bt709'] * 3, 'generated BT.709 source metadata')
     fallback_environment = {**environment, 'COREAV_FALLBACK': str(deterministic_fallback(
         tools.ffmpeg, root / 'deterministic-fallback'))}
-    unchanged_groups = unchanged_outputs(args, root, source_path, environment, fallback_environment)
+    unchanged_groups = unchanged_outputs(args, root, source_path, environment, fallback_environment,
+                                         reshaped=reshape)
     raw = root / 'decoded-source.yuv'
     run([tools.ffmpeg, '-v', 'error', '-i', source_path, '-an', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
     rows = []
@@ -1094,7 +1202,9 @@ def verify(args):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
                 newly.append(f'{label}/{name}')
-            else:
+            elif output.read_bytes() == outputs[0] or not reshape(
+                    root / f'fallback-{label}-{selected}.{container}', output,
+                    ['-i', source_path, '-an', '-c:v', 'libx264', *extra]):
                 same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
@@ -1173,9 +1283,11 @@ def verify(args):
     last_unequal = root / 'unequal-final-duration.mp4'
     last_unequal.write_bytes(terminal_duration(source_path.read_bytes(), 1024))
     compare(last_unequal, (), 'unequal-final-duration')
-    for label, sar in [('unsupported-aspect', (65536, 65535)), ('display-overflow', (65535, 1))]:
-        data = bytearray(square_bytes)
-        struct.pack_into('>II', data, pasp[0], *sar)
+    large = source('large-square-declaration', width=1920, height=1080, frames=1, extra=('-vf', 'setsar=1')).read_bytes()
+    for label, original, sar in [('unsupported-aspect', square_bytes, (65536, 65535)),
+                                 ('display-overflow', large, (35, 1))]:
+        data = bytearray(original)
+        struct.pack_into('>II', data, entry_aspect(original)[0], *sar)
         path = root / f'{label}.mp4'
         path.write_bytes(data)
         compare(path, (), label)
@@ -1218,7 +1330,7 @@ def verify(args):
     opus_edit_command = ['-c:v', 'libx264', '-c:a', 'copy', '-fps_mode', 'passthrough']
     for group, labels in unchanged_outputs(
         args, root, opus_edit_source, environment, fallback_environment,
-        commands=[('opus-source-edit', opus_edit_command)], skip={('mkv', 'unselected')},
+        commands=[('opus-source-edit', opus_edit_command)], skip={('mkv', 'unselected')}, reshaped=reshape,
     ).items():
         unchanged_groups[group].extend(labels)
     ordinary_opus_edit = edited_opus_matroska(args, tools.ffmpeg, tools.ffprobe, root, opus_edit_source,
@@ -1237,6 +1349,7 @@ def verify(args):
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
+                   actual_base_reshaped=reshapes,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

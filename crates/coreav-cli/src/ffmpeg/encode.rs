@@ -304,6 +304,7 @@ pub fn request(
         audio,
         audio_encoder,
         left_out_covers,
+        shape,
         ..
     } = job;
     let Encoding {
@@ -318,7 +319,7 @@ pub fn request(
         size,
         pixel_format,
         passthrough: _,
-        stream_shape,
+        exact_rate,
         audio_bitrate,
         audio_quality,
         opus: _,
@@ -452,7 +453,8 @@ pub fn request(
             .as_deref()
             .map(|text| h264_level(text).ok_or_else(|| refused("-level", text, "an unknown level")))
             .transpose()?,
-        shape: stream_shape.map_or(PixelShape::File, PixelShape::Stream),
+        shape: PixelShape::Stream(*shape),
+        exact_rate: *exact_rate,
     };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,
@@ -931,6 +933,16 @@ pub(super) fn write_inner(
         opus.options = opus_options(command, source)?;
     }
     #[cfg(feature = "native-h264-encoder")]
+    if attempt.is_some_and(|attempt| attempt.native.is_some()) {
+        request.constraints.shape = PixelShape::File;
+    }
+    if let PixelShape::Stream(Some((h, v))) = request.constraints.shape {
+        // FFmpeg reads the terms as signed numbers.
+        if h.max(v) > i32::MAX.unsigned_abs() {
+            return Err(Refusal::not_native("an encode of a pixel shape past 31 bits").into());
+        }
+    }
+    #[cfg(feature = "native-h264-encoder")]
     let request = Request {
         native_h264: attempt.and_then(|attempt| attempt.native),
         deadline: attempt.map(|attempt| attempt.deadline),
@@ -1290,6 +1302,7 @@ mod tests {
             audio: vec![1],
             audio_encoder: Some(audio_encoder),
             pcm: None,
+            shape: None,
             reordered: false,
             left_out_covers: Vec::new(),
             flv_tags: None,

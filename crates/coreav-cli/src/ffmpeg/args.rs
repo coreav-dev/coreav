@@ -218,9 +218,9 @@ pub struct Encoding {
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
     pub passthrough: bool,
-    /// Not an option: the pixel shape, if any, that an H.264 stream which
-    /// leaves its file has to state itself.
-    pub stream_shape: Option<Option<(u32, u32)>>,
+    /// Not an option: whether FFmpeg as the encoder program times the frames
+    /// by the source's rate.
+    pub exact_rate: bool,
 }
 
 impl Encoding {
@@ -2387,7 +2387,7 @@ mod tests {
                 size: text("640x360"),
                 pixel_format: text("yuv420p"),
                 passthrough: true,
-                stream_shape: None,
+                exact_rate: false,
                 audio_bitrate: None,
                 audio_quality: None,
                 opus: Vec::new(),

@@ -387,10 +387,15 @@ fn what_would_differ_is_left_to_the_fallback() {
 
 #[cfg(feature = "native-h264")]
 fn shape(dir: &Path) -> String {
+    shape_of(&dir.join("o0.ts"))
+}
+
+#[cfg(feature = "native-h264")]
+fn shape_of(file: &Path) -> String {
     let output = Command::new(test_oracle::require().ffprobe())
         .args(["-v", "error", "-select_streams", "v", "-show_entries"])
         .args(["stream=sample_aspect_ratio", "-of", "csv=p=0"])
-        .arg(dir.join("o0.ts"))
+        .arg(file)
         .output()
         .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
@@ -469,6 +474,83 @@ fn encodes_match_the_pinned_ffmpeg() {
     }
 }
 
+/// The ratio in an MP4 file's `pasp` box and the display size in the header
+/// of its only track.
+#[cfg(feature = "native-h264")]
+fn mp4_shape(file: &Path) -> (Option<(u32, u32)>, [u32; 2]) {
+    let bytes = std::fs::read(file).unwrap();
+    let find = |kind: &[u8]| bytes.windows(4).position(|w| w == kind);
+    let term = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let ratio = find(b"pasp").map(|at| (term(at + 4), term(at + 8)));
+    let size = find(b"tkhd").unwrap() + 80;
+    (ratio, [term(size), term(size + 4)])
+}
+
+/// The files themselves state the shape that FFmpeg's do. FFmpeg may round
+/// the width in the track header up. In Matroska it takes a shape that moves
+/// the width by less than half a pixel for square, and writes an unknown one.
+#[cfg(feature = "native-h264")]
+fn same_in_container(ours: &Path, theirs: &Path, stated: Option<&str>) {
+    if ours.ends_with("o.mp4") {
+        let (ours, theirs) = (mp4_shape(ours), mp4_shape(theirs));
+        assert_eq!(ours.0, theirs.0);
+        assert_eq!(ours.1[1], theirs.1[1]);
+        assert!(ours.1[0].abs_diff(theirs.1[0]) <= 1, "{ours:?} {theirs:?}");
+    } else if ours.ends_with("o.mkv") {
+        let (ours, theirs) = (shape_of(ours), shape_of(theirs));
+        match (theirs.as_str(), stated) {
+            ("1:1", Some(stated)) => assert_eq!(ours, stated),
+            ("N/A", None) => assert_eq!(ours, "1:1"),
+            (_, stated) => assert!(ours == theirs && stated.is_none(), "{ours} {theirs}"),
+        }
+    }
+}
+
+/// Encodes to files, of a size or unscaled, have the given shapes in their
+/// H.264 streams, and FFmpeg's in the files. A scaled picture may differ by
+/// rounding.
+#[cfg(feature = "native-h264")]
+fn in_files(name: &str, source: &str, dirs: [&Path; 2], encodes: [(Option<&str>, &str); 2]) {
+    let oracle = || {
+        let mut command = Command::new(test_oracle::require().ffmpeg());
+        command.args(["-nostdin", "-v", "error"]);
+        command
+    };
+    let stream = |mut program: Command, dir: &Path, options: &[&str], file: &str| {
+        let encode = program.current_dir(dir).args(["-y", "-i", source]);
+        let encode = encode.args(["-c:v", "libx264", "-threads", "1"]);
+        let output = encode.args(options).arg(file).output().unwrap();
+        assert!(output.status.success(), "{name} {file}: {output:?}");
+        let stream = dir.join("stream.h264");
+        let mut copy = oracle();
+        copy.current_dir(dir).args(["-y", "-i", file, "-c", "copy"]);
+        assert!(copy.arg(&stream).status().unwrap().success());
+        (shape_of(&stream), std::fs::read(stream).unwrap())
+    };
+    for file in ["o.mp4", "o.mkv", "o.flv"] {
+        if file == "o.flv" && source.ends_with(".mkv") {
+            continue;
+        }
+        for (size, expected) in encodes {
+            let filter = size.map(|size| format!("scale={size}"));
+            let options = filter.iter().flat_map(|filter| ["-vf", filter]);
+            let options: Vec<_> = options.collect();
+            let ours = stream(coreav(), dirs[0], &options, file);
+            let theirs = stream(oracle(), dirs[1], &options, file);
+            assert_eq!(ours.0, expected, "{name} {file} {options:?}");
+            assert_eq!(theirs.0, expected, "{name} {file} {options:?}");
+            assert!(!options.is_empty() || ours.1 == theirs.1, "{name} {file}");
+            let stated = match (name, size) {
+                ("long", None) => Some("5000:4999"),
+                ("resized", Some(_)) => Some(expected),
+                _ => None,
+            };
+            let [ours, theirs] = dirs.map(|dir| dir.join(file));
+            same_in_container(&ours, &theirs, stated);
+        }
+    }
+}
+
 /// Only the H.264 stream says how wide a pixel is in HLS. The source says it
 /// in the file, in its own stream, or nowhere.
 #[cfg(feature = "native-h264")]
@@ -521,6 +603,20 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             "4:3",
             "8:3",
         ),
+        // FFmpeg shortens the terms to 4096, and ignores a shape that leaves
+        // no pixel of the height.
+        (
+            "long",
+            patched("long.mp4", "4/3", Some([5000, 4999]), false),
+            "4096:4095",
+            "4095:2047",
+        ),
+        (
+            "extreme",
+            patched("extreme.mp4", "4/3", Some([100_000, 3]), false),
+            "N/A",
+            "N/A",
+        ),
         ("square", matroska("square", "1"), "1:1", "2:1"),
         ("unknown", matroska("unknown", "0"), "N/A", "N/A"),
     ] {
@@ -534,6 +630,71 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             let [ours, theirs] = files.both(&name, &source, &options);
             assert_eq!(shape(&theirs), expected, "{name}");
             assert_eq!(shape(&ours), expected, "{name}");
+        }
+        let encodes = [(None, expected), (Some("48:64"), scaled)];
+        in_files(name, &source, [&ours, &theirs], encodes);
+    }
+    // The height is rounded to a whole pixel, so the pixels are not quite
+    // square.
+    let picture = ["-f", "lavfi", "-i", "testsrc2=size=320x180:duration=1"];
+    let source = files.make(
+        "resized.mp4",
+        &[&picture[..], &["-c:v", "libx264"]].concat(),
+    );
+    let dirs = ["resized-ours", "resized-theirs"].map(|name| files.0.join(name));
+    for dir in &dirs {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let encodes = [(None, "1:1"), (Some("316:178"), "712:711")];
+    in_files("resized", &source, [&dirs[0], &dirs[1]], encodes);
+    // FFmpeg ignores a shape by the size of the output, not of the source.
+    for (shape_in, scale, expected) in [
+        ([100, 1], "scale=192:64", "50:1"),
+        ([40, 1], "scale=48:64", "N/A"),
+        ([40, 1], "scale=96:128", "80:1"),
+    ] {
+        let name = format!("wide-{}", expected[..2].replace('/', "-"));
+        let source = patched(&format!("{name}.mp4"), "4/3", Some(shape_in), false);
+        let options = ["-c:v", "libx264", "-threads", "1", "-vf", scale];
+        for dir in files.both(&name, &source, &options) {
+            assert_eq!(shape(&dir), expected, "{name}");
+        }
+    }
+}
+
+/// Only the HEVC stream states the shape. The encodes need the HEVC decoder,
+/// which is not in the default build.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_hevc_stream_states_the_pixel_shape() {
+    let files = Files::new("hevc-shapes");
+    let picture = ["-f", "lavfi", "-i", "testsrc2=size=128x96:duration=0.6"];
+    let codec = ["-vf", "setsar=0", "-pix_fmt", "yuv420p", "-c:v", "libx265"];
+    for (index, expected, scaled) in [
+        ("1", "1:1", "16:9"),
+        ("7", "20:11", "320:99"),
+        ("0", "N/A", "N/A"),
+    ] {
+        for container in ["mkv", "mp4"] {
+            let name = format!("{container}-{index}");
+            let params = format!("log-level=none:sar={index}");
+            let options = [&picture[..], &codec, &["-x265-params", &params]].concat();
+            let source = files.make(&format!("{name}.{container}"), &options);
+            assert_eq!(shape_of(Path::new(&source)), expected, "{name}");
+            let mut probe = Command::new(env!("CARGO_BIN_EXE_coreav"));
+            probe.args(["ffprobe", "-v", "error", "-show_entries"]);
+            probe.args(["stream=sample_aspect_ratio", "-of", "csv=p=0", &source]);
+            let output = probe.env("COREAV_FALLBACK", "none").output().unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            assert_eq!(output.stdout, format!("{expected}\n").as_bytes(), "{name}");
+            if cfg!(feature = "native-hevc") {
+                let dirs = ["ours", "theirs"].map(|side| files.0.join(format!("{name}-{side}")));
+                for dir in &dirs {
+                    std::fs::create_dir(dir).unwrap();
+                }
+                let encodes = [(None, expected), (Some("48:64"), scaled)];
+                in_files(&name, &source, [&dirs[0], &dirs[1]], encodes);
+            }
         }
     }
 }

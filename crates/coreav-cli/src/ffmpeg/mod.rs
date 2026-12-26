@@ -241,6 +241,8 @@ pub struct TranscodeJob {
     /// The decode of the audio stream, then the only one, when it is written
     /// as 16-bit PCM.
     pub pcm: Option<raw_audio::Plan>,
+    /// The pixel shape of the source, if it states one.
+    pub shape: Option<(u32, u32)>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -2037,6 +2039,10 @@ fn transcode_job(
         audio: others.iter().map(|(i, _)| *i).collect(),
         audio_encoder,
         pcm,
+        shape: output
+            .iter()
+            .find(|(i, _)| i == video)
+            .and_then(|(_, stream)| shape(stream)),
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
@@ -2044,6 +2050,17 @@ fn transcode_job(
         flv_tags,
         pace: None,
     }))
+}
+
+/// The pixel shape as `ffprobe` gives it, from the container or the stream.
+fn shape(video: &Stream) -> Option<(u32, u32)> {
+    let mut entries = video.entries.iter();
+    let (_, value) = entries.find(|(name, _)| *name == "sample_aspect_ratio")?;
+    let Value::Str(ratio) = value else {
+        return None;
+    };
+    let (h, v) = ratio.split_once(':')?;
+    h.parse().ok().zip(v.parse().ok())
 }
 
 /// The refusals of an encode that `-ss` starts late, or `-frames:v` or `-t`
