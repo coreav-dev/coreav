@@ -2316,21 +2316,39 @@ on crafted files and the development set:
   is within one tick of that rate's, so that times rounded to a millisecond keep
   it; and 0/0 otherwise. It is 0/0 for rates of 1,000 a second or more (streams
   crafted with 2,500 patterns of times).
+  - The decoding times that `ffprobe` rebuilds must keep to the rate too, if
+    there are four or more (`docs/known-divergences-ts.md`, KD-TS-DECODE-TIME).
+    They repeat one at each key frame of a recording that states a decoding time
+    after the presentation time of every other picture, which so has 0/0 (four
+    captures of the corpus). Of 2,700 streams crafted with one picture held back
+    or none and no clock, 2,678 agree. In 18 of the others it is 0/0 where
+    `ffprobe` states a rate, and in four of up to ten pictures the reverse. Of
+    1,000 more of 3 to 12 pictures, 965 agree. Rejected: the stated times alone,
+    which gave 246 of the 2,700 a rate that `ffprobe` does not state.
 - The packets of a picture whose clock gives 1,000 frames a second or more have
   no duration.
-- The `r_frame_rate` of H.264 is the common step of the times that the file
-  states in those five seconds or bytes, when there are at least 17 and fewer than 500 of
-  the steps fit in a second. A time worked out for a second field does not
-  count. Otherwise it is the standard rate that three times or more stray least
-  from, by a variance under 0.01 pictures, if their mean step is over 0.8
-  pictures. Otherwise it is one over the clock's tick, or 90000/1 where there is
+- An H.264 picture that the file gives no time, such as the second field of a
+  frame in one PES packet, has one only if its timing message states its delays
+  (a sequence with an HRD). It decodes its `cpb_removal_delay` after the start
+  of the buffering period, counted from the last time the file states, and is
+  shown its `dpb_output_delay` later (H.264 C.1.2), each delay rounded to the
+  nearest 90 kHz tick. (1,000 streams with one frame to a PES packet, with and
+  without an HRD, fields in either order, frames and MBAFF: all times agree.)
+  Rejected: a second field one tick after its first, which gave times that
+  `ffprobe` does not have.
+- The `r_frame_rate` of H.264 is the common step of the times in those five
+  seconds or bytes, those from delays included, when there are at least 17 and
+  fewer than 500 of the steps fit in a second. Otherwise it is the standard rate
+  that three times or more stray least from, by a variance under 0.01 pictures,
+  if their mean step is over 0.8 pictures. Otherwise it is one over the clock's tick, or 90000/1 where there is
   no clock or its ticks are shorter than 1/90000 second. 2^31 units in a tick
   count as no clock. (3,400 patterns of times; in 1 of 100 `ffprobe` states
   another rate, by a rule that was not found.)
 - Those rules are not known to hold where a time is before the last one, where one
   comes half a second or more later than the least gap and there is no common
   step, and for three times whose two gaps differ by more than a tick. There the
-  `r_frame_rate` is that of the first 64 pictures, as for other codecs. Of 800
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs, where a
+  second field without a time counts one tick after its first. Of 800
   streams crafted with a step back, that made none worse, where the common step
   of all times made 48 durations worse and 157 right.
   - Where no picture counts for the average, it is that rate too, if the first

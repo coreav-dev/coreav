@@ -18,8 +18,8 @@
 //!
 //! - Packets. A PES payload is read in pieces of 204,800 bytes as they
 //!   arrive (`coreav-mpegts`); the later units of a PES packet, and the
-//!   pictures of one that states no time, take no time; a second field
-//!   takes its first field's times one tick later ([`field_times`]). An
+//!   pictures of one that states no time, take no time unless a timing
+//!   message states their delays ([`delayed_times`]). An
 //!   H.264 picture lasts its ticks, rounded down ([`Clock::duration`]), a
 //!   stream without a clock the period of its `r_frame_rate`; an MPEG-1 or
 //!   MPEG-2 picture its frame period rounded down ([`floor_ticks`]), and
@@ -35,8 +35,8 @@
 //!   Visual picture lasts what its layer's clock gives ([`mpeg4_ticks`]).
 //! - Streams. `has_b_frames` of H.264 without `bitstream_restriction` is
 //!   what the order of its first frames shows within what `ffprobe`
-//!   decodes ([`Order`]); `avg_frame_rate` counts frames, not fields, and
-//!   is `0/0` for H.264 without a clock; a stream ends one `r_frame_rate`
+//!   decodes ([`Order`]); `avg_frame_rate` counts frames, not fields
+//!   ([`rates`]); a stream ends one `r_frame_rate`
 //!   period after its latest time (H.264, and MPEG-2 video one picture
 //!   after, [`reported_end`]), from the last
 //!   250,000 bytes of the file, or 500,000 for a stream not found there
@@ -198,22 +198,7 @@ pub fn probe<'a, S: Source + 'a>(
                         i64::try_from(den.checked_mul(90_000)?.checked_div(num)?).ok()
                     });
             }
-            // A stream that reorders two pictures or more and states
-            // decoding times of its own keeps the presentation time as the
-            // decoding time of a picture whose PES packet states none; one
-            // that reorders one picture, or never states one, has it
-            // rebuilt (streams crafted with the first PES packets stating
-            // no decoding time and the others stating theirs, reordering
-            // one picture and two).
-            slot.reorder = matches!(
-                st.codec,
-                Codec::H264 | Codec::Hevc | Codec::Mpeg1Video | Codec::Mpeg2Video
-            )
-            .then(|| has_b_frames(st, facts))
-            .flatten()
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| *n <= MAX_REORDER)
-            .filter(|n| *n <= 1 || !h.stated_dts);
+            slot.reorder = rebuilt_depth(st, facts, h);
         }
         let end = ends.get(i).copied().flatten();
         let mut times = timing(st, end, &file);
@@ -449,70 +434,48 @@ impl Clock {
             .filter(|d| *d > 0)
     }
 
-    /// How far after the first field of a frame `ffprobe` places the
-    /// second when the file times only the first: one tick, rounded to
-    /// the nearest 90 kHz tick, halves up (1,501.5 ticks is 1,502).
-    fn field_step(&self) -> Option<i64> {
+    /// `ticks` of the clock in 90 kHz ticks, rounded to the nearest, halves up,
+    /// as `ffprobe` counts a delay (1,501.5 ticks is 1,502). `None` where that
+    /// is longer than the 33 bits of a stated time can count.
+    fn delay(&self, ticks: u32) -> Option<i64> {
         let (units, scale) = self.tick?;
-        let scale = u64::from(scale);
-        let num = u64::from(units).checked_mul(180_000)?.checked_add(scale)?;
-        i64::try_from(num.checked_div(scale.checked_mul(2)?)?)
-            .ok()
-            .filter(|d| *d > 0)
+        let (units, scale) = (u128::from(units), u128::from(scale));
+        let num = units * u128::from(ticks) * 180_000 + scale;
+        let delay = i64::try_from(num.checked_div(2 * scale)?).ok();
+        delay.filter(|delay| *delay < 1 << 33)
     }
 }
 
-/// The first field of a frame, while its second is awaited: its parity
-/// and its times.
-type OpenField = Option<(bool, Option<i64>, Option<i64>)>;
-
 /// The times of an H.264 picture the file gives none of its own (one
 /// after the first in its PES packet, or the first of a PES packet that
-/// states no time): a second field takes the first field's times one
-/// [`Clock::field_step`] later, as `ffprobe` gives them on every
-/// interlaced capture of the v1-ts-audio corpus, in the first field's PES
-/// packet or in one of its own; any other such picture has none, as
-/// `ffprobe` reports on streams crafted with two frames to a PES packet
-/// and with frames in PES packets that state no time; but a picture whose
-/// timing message states its `dpb_output_delay` (a sequence with an HRD)
-/// decodes when the picture before it ends and is shown that delay later,
-/// as `ffprobe` gives it on a capture of the corpus and on streams crafted
-/// with `nal-hrd`, with and without B-pictures, five frames to a PES
-/// packet. `open` tracks the first field of a frame, `next` when the
-/// picture after this one decodes.
-fn field_times(
+/// states no time), `None` where it has none. Only a picture whose timing
+/// message states its delays (a sequence with an HRD) has such times: it
+/// decodes its `cpb_removal_delay` after the picture that started the
+/// buffering period before it, and is shown its `dpb_output_delay` after that
+/// (C.1.2). `ffprobe` gives them so on streams crafted with frames and with
+/// fields, up to six to a PES packet, and none to other such pictures, second
+/// fields included. `start` is when a picture without a removal delay would
+/// decode; each stated time sets it anew.
+fn delayed_times(
     clock: &Clock,
-    picture: Option<params::Picture>,
-    untimed: bool,
-    mut times: (Option<i64>, Option<i64>),
-    open: &mut OpenField,
-    next: &mut Option<i64>,
+    timing: params::Timing,
+    (mut pts, mut dts): (Option<i64>, Option<i64>),
+    start: &mut Option<i64>,
 ) -> (Option<i64>, Option<i64>) {
-    let field = picture.and_then(|p| p.field);
-    let ticks = picture.map_or(2, params::Picture::ticks);
-    if untimed {
-        if let (Some(bottom), Some((first, pts, dts))) = (field, *open) {
-            if bottom != first {
-                *open = None;
-                let step = clock.field_step();
-                let later = |t: Option<i64>| t.zip(step).map(|(t, s)| t + s);
-                times = (later(pts), later(dts));
-                *next = times.1.zip(clock.duration(ticks)).map(|(d, t)| d + t);
-                return times;
-            }
+    let delays = timing
+        .delays
+        .and_then(|(removal, output)| Some((clock.delay(removal)?, clock.delay(output)?)));
+    if let Some((removal, output)) = delays {
+        if let (None, None, Some(start)) = (pts, dts, *start) {
+            dts = Some(start + removal);
+            pts = dts.map(|dts| dts + output);
         }
-        if let (Some(delay), Some(dts)) = (picture.and_then(|p| p.output_delay), *next) {
-            let delay = if delay == 0 {
-                Some(0)
-            } else {
-                clock.duration(delay)
-            };
-            times = (delay.map(|d| dts + d), Some(dts));
+        if let Some(decoded) = dts.or(pts) {
+            let before = if timing.buffering { 0 } else { removal };
+            *start = Some(decoded - before);
         }
     }
-    *open = field.map(|bottom| (bottom, times.0, times.1));
-    *next = times.1.zip(clock.duration(ticks)).map(|(d, t)| d + t);
-    times
+    (pts, dts)
 }
 
 #[derive(Default)]
@@ -534,6 +497,12 @@ struct Head {
     /// shows the rate of its pictures, not a quarter of it (a capture of
     /// the corpus, and streams crafted with three pictures to a PES packet).
     times: Vec<Option<i64>>,
+    /// The first [`HEAD_UNITS`] of them, where a second field without a time
+    /// comes a tick after its first field. The rate is theirs where the rules
+    /// for H.264 are not known to hold.
+    first: Vec<Option<i64>>,
+    /// For H.264: the presentation times of the pictures of `times`.
+    presented: Vec<Option<i64>>,
     /// For MPEG-1 and MPEG-2 video: the times of the pictures no PES
     /// packet times, and the picture duration its sequence header gives.
     mpeg: MpegTimes,
@@ -547,6 +516,9 @@ struct Head {
     /// whether the picture after that was read. If neither had one, none counts.
     since: Option<i64>,
     past: (bool, bool),
+    /// When an H.264 picture without a removal delay would decode
+    /// ([`delayed_times`]).
+    start: Option<i64>,
     /// The first access unit that carries the stream's configuration: the
     /// parameter sets of a coded video stream, the sequence header of
     /// MPEG video, the first frame of audio.
@@ -968,9 +940,11 @@ fn head<S: Source>(
                 times = h.mpeg.next(&packet, times, h.mpeg_ticks);
             }
             let mut lasts = None;
-            let mut shown = None;
+            let (mut shown, mut half) = (None, None);
             if let Some(clock) = &mut h.clock {
                 let picture = clock.picture(&packet.data);
+                let timing = picture.map(|p| p.timing).unwrap_or_default();
+                times = delayed_times(clock, timing, times, &mut h.start);
                 let ticks = picture.map_or(2, params::Picture::ticks);
                 lasts = clock.duration(ticks);
                 shown = Some((clock.tick, ticks));
@@ -979,6 +953,7 @@ fn head<S: Source>(
                 let field = picture.and_then(|p| p.field);
                 let second = matches!((field, h.pairing), (Some(b), Some(f)) if b != f);
                 h.pairing = if second { None } else { field };
+                half = clock.delay(1).filter(|_| second);
                 if !second {
                     h.order.note(packet.pts, packet.dts, packet.pes_offset);
                 }
@@ -1047,11 +1022,19 @@ fn head<S: Source>(
                 // capture of the corpus) shows its rate there, where
                 // `ffprobe` rebuilds the decoding times it lists.
                 let mpeg = matches!(st.codec, Codec::Mpeg1Video | Codec::Mpeg2Video);
-                h.times.push(if mpeg {
+                let time = if mpeg {
                     times.0.or(times.1)
                 } else {
                     times.1.or(times.0)
-                });
+                };
+                h.times.push(time);
+                if st.codec == Codec::H264 {
+                    h.presented.push(times.0);
+                }
+                if h.first.len() < HEAD_UNITS {
+                    let after = h.first.last().copied().flatten().zip(half);
+                    h.first.push(time.or(after.map(|(time, half)| time + half)));
+                }
             }
             if analysed {
                 admitted_pes = Some(packet_pes);
@@ -1164,18 +1147,17 @@ impl Facts {
         // Where the rules for H.264 are not known to hold: the rate of the
         // first pictures, as for the other codecs. It is the average too where
         // the first clock gives a frame a duration or the times step evenly.
-        let first = head.times.get(..HEAD_UNITS).unwrap_or(&head.times);
         (facts.rate, facts.even) = match &head.clock {
             Some(clock) if rates::settled(&head.times) => {
                 let rate = rates::shown(&head.times).unwrap_or_else(|| rates::clock(clock.tick));
                 (Some(rate), rates::keeps(&head.times, rate))
             }
             clock => {
-                let rate = picture_rate(first);
+                let rate = picture_rate(&head.first);
                 let stated = (clock.as_ref().and_then(|_| h264_sps(unit)))
                     .filter(|sps| sps.vui.timing.is_some());
                 let even = stated.zip(rate).is_some_and(|(sps, rate)| {
-                    Clock::of(sps).duration(2).is_some() || steps_evenly(first, rate)
+                    Clock::of(sps).duration(2).is_some() || steps_evenly(&head.first, rate)
                 });
                 (rate, even)
             }
@@ -1206,6 +1188,9 @@ impl Facts {
                     .sps
                     .and_then(|sps| sps.vui.timing)
                     .and_then(|(units, scale)| exact_ticks(2 * u64::from(units), u64::from(scale)));
+                facts.even &= facts.average.is_some()
+                    || !rates::settled(&head.times)
+                    || (facts.rate).is_some_and(|rate| rebuilt_keep(st, &facts, head, rate));
             }
             Codec::Hevc => {
                 facts.sps = params::find_nal(unit, |nal| {
@@ -1267,6 +1252,28 @@ impl Facts {
         }
         facts
     }
+}
+
+/// Whether the decoding times that `ffprobe` lists for the pictures of the head
+/// keep to `rate` as those of the file do. They do not where one is rebuilt out
+/// of step: streams that state a decoding time after the presentation time of
+/// their B-pictures repeat one at each key frame (four captures of the corpus).
+/// Fewer than four show nothing (clips of four pictures that hold two back).
+fn rebuilt_keep(st: &coreav_mpegts::Stream, facts: &Facts, head: &Head, rate: (u64, u64)) -> bool {
+    if has_b_frames(st, facts).is_none() {
+        return false;
+    }
+    let Some(reorder) = rebuilt_depth(st, facts, head) else {
+        return true;
+    };
+    let mut decode = DecodeTimes::default();
+    let rebuilt: Vec<Option<i64>> = (head.presented.iter().zip(&head.times))
+        .map(|(pts, dts)| match pts {
+            Some(pts) => decode.of(*pts, *dts, reorder, false),
+            None => *dts,
+        })
+        .collect();
+    rebuilt.iter().flatten().count() < 4 || rates::keeps(&rebuilt, rate)
 }
 
 /// The extradata of an H.264 or H.265 stream: the parameter sets the head
@@ -2434,8 +2441,8 @@ struct Listed {
     /// How many pictures an H.264 or H.265 stream reorders.
     reorder: Option<usize>,
     /// The clock of an H.264 stream's pictures, which gives each its
-    /// duration ([`Clock::duration`]) and a second field its times
-    /// ([`field_times`]).
+    /// duration ([`Clock::duration`]) and the delays of one without a time
+    /// ([`delayed_times`]).
     clock: Option<Clock>,
     /// The header of a Blu-ray LPCM stream's first frame, which gives each
     /// frame its duration from its size.
@@ -2486,6 +2493,50 @@ impl DecodeTimes {
         }
         self.window.first().copied().flatten()
     }
+
+    /// The decoding time `ffprobe` lists for the next picture, presented at
+    /// `pts`, whose PES packet states `dts`: the rebuilt one where it states
+    /// none of its own, unless the picture `keeps` its times.
+    ///
+    /// A rebuilt time that does not move past the last one (a picture lost
+    /// before it) is not taken. The last one counts as no later than its own
+    /// picture's presentation time: a muxer that states decoding times after
+    /// the presentation times of its B-pictures has `ffprobe` take a rebuilt
+    /// time equal to such a stated one (two real captures), while a lost
+    /// picture has it keep the presentation time (`ts_lost_packets`).
+    fn of(&mut self, pts: i64, dts: Option<i64>, reorder: usize, keeps: bool) -> Option<i64> {
+        let rebuilt = self.next(pts, reorder);
+        let forward = match (rebuilt, self.last) {
+            (Some(r), Some(last)) => r > last,
+            _ => true,
+        };
+        let dts = if dts.is_none_or(|d| d == pts) && forward && !keeps {
+            rebuilt
+        } else {
+            dts
+        };
+        self.last = dts.map(|d| d.min(pts));
+        dts
+    }
+}
+
+/// How many pictures the decoding times of a video stream are rebuilt over
+/// ([`DecodeTimes`]), if they are. A stream that reorders two pictures or more
+/// and states decoding times of its own keeps the presentation time as the
+/// decoding time of a picture whose PES packet states none; one that reorders
+/// one picture, or never states one, has it rebuilt (streams crafted with the
+/// first PES packets stating no decoding time and the others stating theirs,
+/// reordering one picture and two).
+fn rebuilt_depth(st: &coreav_mpegts::Stream, facts: &Facts, head: &Head) -> Option<usize> {
+    matches!(
+        st.codec,
+        Codec::H264 | Codec::Hevc | Codec::Mpeg1Video | Codec::Mpeg2Video
+    )
+    .then(|| has_b_frames(st, facts))
+    .flatten()
+    .and_then(|n| usize::try_from(n).ok())
+    .filter(|n| *n <= MAX_REORDER)
+    .filter(|n| *n <= 1 || !head.stated_dts)
 }
 
 /// The times `ffprobe` gives the pictures of MPEG-1 and MPEG-2 video that
@@ -2559,8 +2610,7 @@ impl<S: Source> PacketSource for TsPackets<S> {
         let known = self.listed.len();
         let mut decode: Vec<DecodeTimes> =
             self.listed.iter().map(|_| DecodeTimes::default()).collect();
-        let mut fields: Vec<(OpenField, Option<i64>)> =
-            self.listed.iter().map(|_| (None, None)).collect();
+        let mut starts: Vec<Option<i64>> = self.listed.iter().map(|_| None).collect();
         let mut clocks: Vec<Option<Clock>> = self.listed.iter().map(|l| l.clock.clone()).collect();
         let mut mpeg: Vec<MpegTimes> = self.listed.iter().map(|_| MpegTimes::default()).collect();
         // Per stream, how many of its first frames were timed back, or
@@ -2594,40 +2644,24 @@ impl<S: Source> PacketSource for TsPackets<S> {
                     }
                 }
             }
+            let mut clock = clocks.get_mut(p.stream).and_then(Option::as_mut);
+            let picture = clock.as_mut().and_then(|c| c.picture(&p.data));
+            if let (Some(clock), Some(start)) = (&clock, starts.get_mut(p.stream)) {
+                let timing = picture.map(|p| p.timing).unwrap_or_default();
+                (pts, dts) = delayed_times(clock, timing, (pts, dts), start);
+            }
             if let (Some(reorder), Some(t), Some(times)) = (
                 listed.and_then(|l| l.reorder),
-                p.pts,
+                pts,
                 decode.get_mut(p.stream),
             ) {
-                let rebuilt = times.next(t, reorder);
-                // A rebuilt time that does not move past the last one
-                // (a picture lost before it) is not taken. The last one
-                // counts as no later than its own picture's presentation
-                // time: a muxer that states decoding times after the
-                // presentation times of its B-pictures has `ffprobe` take
-                // a rebuilt time equal to such a stated one (two real
-                // captures), while a lost picture has it keep the
-                // presentation time (`ts_lost_packets`).
-                let forward = match (rebuilt, times.last) {
-                    (Some(r), Some(last)) => r > last,
-                    _ => true,
-                };
                 // An MPEG-1 or MPEG-2 B-picture is never held back for
                 // reordering (13818-2 6.1.1.11: no picture refers to it):
                 // it keeps its presentation time as its decoding time.
                 let b_picture = listed.is_some_and(|l| {
                     l.mpeg_video && params::mpeg2_picture_type(&p.data) == Some(3)
                 });
-                if p.dts.is_none_or(|d| d == t) && forward && !b_picture {
-                    dts = rebuilt;
-                }
-                times.last = dts.map(|d| d.min(t));
-            }
-            let mut clock = clocks.get_mut(p.stream).and_then(Option::as_mut);
-            let picture = clock.as_mut().and_then(|c| c.picture(&p.data));
-            if let (Some(clock), Some((open, next))) = (&clock, fields.get_mut(p.stream)) {
-                let untimed = p.pts.is_none() && p.dts.is_none();
-                (pts, dts) = field_times(clock, picture, untimed, (pts, dts), open, next);
+                dts = times.of(t, dts, reorder, b_picture);
             }
             let duration = match clock {
                 Some(c) if c.tick.is_some() => (c
@@ -2888,14 +2922,16 @@ mod tests {
     }
 
     #[test]
-    fn picture_clock_durations_and_field_steps() {
+    fn picture_clock_durations_and_delays() {
         let mut sps = Sps::default();
         // 59.94 fields a second: a field is 1,501.5 ticks.
         sps.vui.timing = Some((1001, 60_000));
         let clock = Clock::of(sps);
         assert_eq!(clock.duration(1), Some(1501));
         assert_eq!(clock.duration(2), Some(3003));
-        assert_eq!(clock.field_step(), Some(1502));
+        assert_eq!(clock.delay(1), Some(1502));
+        assert_eq!(clock.delay(2), Some(3003));
+        assert_eq!(clock.delay(u32::MAX), None);
         // 23.976... frames of 3,749.994 ticks last 3,749.
         sps.vui.timing = Some((208_333, 10_000_000));
         assert_eq!(Clock::of(sps).duration(2), Some(3749));
@@ -2908,8 +2944,10 @@ mod tests {
         let ticks = |field, pic_struct| {
             params::Picture {
                 field,
-                pic_struct,
-                output_delay: None,
+                timing: params::Timing {
+                    pic_struct,
+                    ..Default::default()
+                },
             }
             .ticks()
         };
@@ -2922,95 +2960,37 @@ mod tests {
     }
 
     #[test]
-    fn a_second_field_takes_the_first_fields_times() {
+    fn a_picture_without_a_time_takes_its_stated_delays() {
         let mut sps = Sps::default();
-        sps.vui.timing = Some((1, 50));
+        sps.vui.timing = Some((1001, 60_000));
         let clock = Clock::of(sps);
-        let field = |bottom| {
-            Some(params::Picture {
-                field: Some(bottom),
-                ..Default::default()
-            })
+        let timing = |delays, buffering| params::Timing {
+            delays,
+            buffering,
+            pic_struct: None,
         };
-        let (mut open, mut next) = (None, None);
-        let first = field_times(
-            &clock,
-            field(false),
-            false,
-            (Some(100), Some(90)),
-            &mut open,
-            &mut next,
-        );
-        assert_eq!(first, (Some(100), Some(90)));
-        let second = field_times(
-            &clock,
-            field(true),
-            true,
-            (None, None),
-            &mut open,
-            &mut next,
-        );
-        assert_eq!(second, (Some(1900), Some(1890)));
-        // A frame the file gives no time of its own takes none.
-        let frame = Some(params::Picture::default());
-        assert_eq!(
-            field_times(&clock, frame, true, (None, None), &mut open, &mut next),
-            (None, None)
-        );
-        // Nor does a field of the same parity as the open one.
-        field_times(
-            &clock,
-            field(false),
-            false,
-            (Some(5), None),
-            &mut open,
-            &mut next,
-        );
-        assert_eq!(
-            field_times(
-                &clock,
-                field(false),
-                true,
-                (None, None),
-                &mut open,
-                &mut next
-            ),
-            (None, None)
-        );
-    }
-
-    #[test]
-    fn a_picture_with_an_output_delay_decodes_after_the_one_before() {
-        let mut sps = Sps::default();
-        sps.vui.timing = Some((1001, 30_000));
-        let clock = Clock::of(sps);
-        let frame = |delay| {
-            Some(params::Picture {
-                output_delay: Some(delay),
-                ..Default::default()
-            })
-        };
-        let (mut open, mut next) = (None, None);
-        let stated = (Some(138_012), Some(126_000));
-        assert_eq!(
-            field_times(&clock, frame(4), false, stated, &mut open, &mut next),
-            stated
-        );
-        // Two ticks of 3,003 later it decodes, and is shown its delay later.
-        assert_eq!(
-            field_times(&clock, frame(8), true, (None, None), &mut open, &mut next),
-            (Some(156_030), Some(132_006))
-        );
-        assert_eq!(
-            field_times(&clock, frame(0), true, (None, None), &mut open, &mut next),
-            (Some(138_012), Some(138_012))
-        );
-        // A picture without the message still takes no time.
-        let plain = Some(params::Picture::default());
-        assert_eq!(
-            field_times(&clock, plain, true, (None, None), &mut open, &mut next),
-            (None, None)
-        );
+        let mut start = None;
+        let mut next = |timing, pts, dts| delayed_times(&clock, timing, (pts, dts), &mut start);
+        // None before a stated time.
+        assert_eq!(next(timing(Some((1, 0)), false), None, None), (None, None));
+        let stated = (Some(6003), Some(3000));
+        assert_eq!(next(timing(Some((9, 2)), true), stated.0, stated.1), stated);
+        let second = next(timing(Some((1, 2)), false), None, None);
+        assert_eq!(second, (Some(7505), Some(4502)));
+        // Without the message it has none, and the next one keeps its own.
+        assert_eq!(next(timing(None, false), None, None), (None, None));
+        let fourth = next(timing(Some((3, 0)), false), None, None);
+        assert_eq!(fourth, (Some(7505), Some(7505)));
+        // Delays count from the start of a buffering period.
+        let period = next(timing(Some((4, 0)), true), None, None);
+        assert_eq!(period, (Some(9006), Some(9006)));
+        let after = next(timing(Some((2, 0)), false), None, None);
+        assert_eq!(after, (Some(12_009), Some(12_009)));
+        // A stated time counts, and a presentation time alone is both.
+        let stated = (Some(20_000), None);
+        assert_eq!(next(timing(Some((4, 0)), false), stated.0, None), stated);
+        let after = next(timing(Some((5, 0)), false), None, None);
+        assert_eq!(after, (Some(21_502), Some(21_502)));
     }
 
     #[test]

@@ -150,8 +150,8 @@ pub(super) fn settled(times: &[Option<i64>]) -> bool {
         && (common_step(&known).is_some() || !gaps.iter().any(late))
 }
 
-/// Whether [`settled`] `times` keep to `rate`: their mean step is that of the
-/// rate, give or take a tick. A repeated time counts once. Three times or fewer
+/// Whether `times` that do not go back keep to `rate`: their mean step is that of
+/// the rate, give or take a tick. A repeated time counts once. Three times or fewer
 /// keep to none, nor do any to one of [`TOO_FAST`].
 pub(super) fn keeps(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
     let mut known: Vec<i64> = times.iter().flatten().copied().collect();

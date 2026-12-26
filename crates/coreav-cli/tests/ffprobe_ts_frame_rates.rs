@@ -37,6 +37,16 @@ fn ordered_sequence((units, scale): (u32, u32)) -> Vec<u8> {
     nal.u(0b1_0011, 5).u(1, 1).ue(&[0, 0, 10, 10, 0, 1]).end()
 }
 
+/// The same without a clock, and with up to `held` pictures held back.
+fn reordered_sequence(held: u32) -> Vec<u8> {
+    let nal = Nal::new(0x67).u(77, 8).u(0, 8).u(30, 8).ue(&[0, 0, 2]);
+    let nal = nal.ue(&[1]).u(0, 1).ue(&[0, 0]).u(0b110, 3);
+    nal.u(0b1_0000_0001, 9)
+        .u(1, 1)
+        .ue(&[0, 0, 10, 10, held, held])
+        .end()
+}
+
 fn picture_set(id: u32, sequence: u32) -> Vec<u8> {
     let nal = Nal::new(0x68).ue(&[id, sequence]).u(0, 2);
     nal.ue(&[0, 0, 0]).u(0, 3).ue(&[0, 0, 0]).u(0, 3).end()
@@ -50,12 +60,56 @@ fn field_sequence((units, scale): (u32, u32)) -> Vec<u8> {
     nal.u(0b1_0010, 5).end()
 }
 
+/// The same with a buffer model (E.1.2), whose removal delays have 24 bits and
+/// output delays 8, for `adaptive` pairs of macroblocks, and with pictures held
+/// back where `reorder`.
+fn buffered_sequence((units, scale): (u32, u32), adaptive: bool, reorder: bool) -> Vec<u8> {
+    let nal = Nal::new(0x67).u(77, 8).u(0, 8).u(30, 8).ue(&[0, 0, 2]);
+    let nal = nal.ue(&[1]).u(0, 1).ue(&[0, 0]).u(0, 1);
+    let nal = nal.u(u32::from(adaptive), 1).u(0b10, 2);
+    let nal = nal.u(0b10_0001, 6).u(units, 32).u(scale, 32).u(0b11, 2);
+    let nal = nal.ue(&[0]).u(0x11, 8).ue(&[1000, 1000]).u(0, 1);
+    let nal = nal.u(23, 5).u(23, 5).u(7, 5).u(24, 5).u(0b001, 3);
+    let nal = nal.u(u32::from(reorder), 1);
+    let nal = if reorder {
+        nal.u(1, 1).ue(&[0, 0, 10, 10, 1, 1])
+    } else {
+        nal
+    };
+    nal.end()
+}
+
+/// The start of a buffering period (D.1.2).
+fn buffering() -> Vec<u8> {
+    let nal = Nal::new(0x06).u(0, 8).u(7, 8).ue(&[0]);
+    nal.u(45_000, 24).u(0, 24).align().end()
+}
+
+/// The removal and output delay and the structure of a picture (D.1.3).
+fn delays(removal: u32, output: u32, structure: u32) -> Vec<u8> {
+    let stamps = if structure < 3 { 1 } else { 2 };
+    let nal = Nal::new(0x06).u(1, 8).u(5, 8).u(removal, 24).u(output, 8);
+    nal.u(structure, 4).u(0, stamps).u(1, 1).align().end()
+}
+
 /// The top or the bottom field of an IDR picture.
 fn field(bottom: bool) -> Vec<u8> {
     let nal = Nal::new(0x65).ue(&[0, 7, 0]).u(0, 4).u(1, 1);
     let nal = nal.u(u32::from(bottom), 1).ue(&[0]);
     let nal = nal.u(0, 2).se(0).ue(&[25]).align();
     (0..384).fold(nal, |nal, _| nal.u(100, 8)).end()
+}
+
+/// An IDR picture of a sequence that allows fields, coded as one frame of two
+/// macroblocks, a pair of its own mode where `adaptive`.
+fn frame(adaptive: bool) -> Vec<u8> {
+    let nal = Nal::new(0x65).ue(&[0, 7, 0]).u(0, 5).ue(&[0]);
+    let mut nal = nal.u(0, 2).se(0).u(0, usize::from(adaptive));
+    for _ in 0..2 {
+        nal = nal.ue(&[25]).align();
+        nal = (0..384).fold(nal, |nal, _| nal.u(100, 8));
+    }
+    nal.end()
 }
 
 /// An IDR picture of one macroblock of raw samples (`I_PCM`).
@@ -68,6 +122,11 @@ fn picture(set: u32) -> Vec<u8> {
 /// Access units, each in a PES packet of its own that states its time, where
 /// it has one, after the first second.
 fn packets(units: impl Iterator<Item = (Vec<u8>, Option<u64>)>) -> Vec<u8> {
+    stamped(units.map(|(unit, time)| (unit, time.map(|time| (time, None)))))
+}
+
+/// Pictures with a presentation time and a decoding time, if any.
+fn stamped(units: impl Iterator<Item = (Vec<u8>, Option<(u64, Option<u64>)>)>) -> Vec<u8> {
     let mut mux = Mux::default();
     mux.pat(&[(1, 0x1000)]);
     mux.pmt(0x1000, 1, &[(0x1B, 0x101)]);
@@ -78,7 +137,10 @@ fn packets(units: impl Iterator<Item = (Vec<u8>, Option<u64>)>) -> Vec<u8> {
     for (nals, time) in units {
         let unit = [vec![0, 0, 0, 1, 0x09, 0xF0], nals].concat();
         match time {
-            Some(time) => mux.pes(0x101, 0xE0, 90_000 + time, &unit, false),
+            Some((shown, decoded)) => {
+                let decoded = decoded.map(|time| 90_000 + time);
+                mux.pes_times(0x101, 0xE0, 90_000 + shown, decoded, &unit, false);
+            }
             None => mux.unit(
                 0x101,
                 &[&[0, 0, 1, 0xE0, 0, 0, 0x80, 0, 0], &*unit].concat(),
@@ -1001,6 +1063,227 @@ fn h264_field_pictures_keep_their_rates_and_duration() {
     ] {
         same(name, &fields(clock, step, pair), expected);
     }
+    // The second half comes hours later.
+    let sets = [field_sequence((1, 50)), picture_set(0, 0)].concat();
+    let unit = [
+        sets,
+        field(false),
+        vec![0, 0, 0, 1, 0x09, 0xF0],
+        field(true),
+    ]
+    .concat();
+    let times = (0..244).map(|n| n * 3600 + n / 122 * 3_000_000_001);
+    let later = packets(times.map(|time| (unit.clone(), Some(time))));
+    same("fields-later", &later, "50/1,25/1,3000876601");
+}
+
+/// Requires the times of the first six packets of the pinned `ffprobe`, less
+/// the first second, and its rates and duration, and that they are `expected`.
+fn same_times(name: &str, bytes: &[u8], expected: &str) {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("ts-times-{name}-{}.ts", std::process::id()));
+    std::fs::write(&path, bytes).unwrap();
+    let read = |program: &OsStr, options: &[&str]| {
+        let text = output(program, options, "packet=pts,dts", &path);
+        let time = |time: &str| {
+            let time = time.parse::<i64>();
+            time.map_or("-".to_owned(), |time| (time - 90_000).to_string())
+        };
+        let packets = text.lines().take(6).map(|line| {
+            let mut times = line.split(',').map(time);
+            format!(" {}/{}", times.next().unwrap(), times.next().unwrap())
+        });
+        let packets: String = packets.collect();
+        summary(program, options, &path) + &packets
+    };
+    let native = read(env!("CARGO_BIN_EXE_coreav").as_ref(), &["ffprobe"]);
+    let reference = read(test_oracle::require().ffprobe().as_ref(), &[]);
+    std::fs::remove_file(&path).unwrap();
+    check(name, &native, &reference, expected);
+}
+
+/// How the frames of a stream are coded.
+#[derive(Clone, Copy, PartialEq)]
+enum Coding {
+    TopFirst,
+    BottomFirst,
+    Frames,
+    Adaptive,
+}
+
+/// A stream of 60 pictures with a buffer model.
+#[derive(Clone, Copy)]
+struct Buffered {
+    clock: (u32, u32),
+    coding: Coding,
+    /// Pictures to a stated time, in one PES packet unless `apart`.
+    together: u32,
+    apart: bool,
+    /// Ticks from the start of a buffering period to the next.
+    period: u32,
+    reorder: bool,
+}
+
+const FIELDS: Buffered = Buffered {
+    clock: (1, 50),
+    coding: Coding::TopFirst,
+    together: 2,
+    apart: false,
+    period: 1000,
+    reorder: false,
+};
+
+/// Each picture has the delays that `stated` gives for its tick, if any.
+fn buffered(stream: Buffered, stated: impl Fn(u32) -> Option<(u32, u32)>) -> Vec<u8> {
+    let Buffered {
+        clock: (units, scale),
+        coding,
+        together,
+        ..
+    } = stream;
+    let adaptive = coding == Coding::Adaptive;
+    let sets = buffered_sequence(stream.clock, adaptive, stream.reorder);
+    let sets = [sets, picture_set(0, 0)].concat();
+    let (top, bottom) = ((1, field(false)), (2, field(true)));
+    let (each, coded) = match coding {
+        Coding::TopFirst => (1, vec![top, bottom]),
+        Coding::BottomFirst => (1, vec![bottom, top]),
+        Coding::Frames => (2, vec![(3, frame(false))]),
+        Coding::Adaptive => (2, vec![(3, frame(true))]),
+    };
+    let mut out: Vec<(Vec<u8>, Option<u64>)> = Vec::new();
+    for (number, (structure, slice)) in (0..60).zip(coded.iter().cycle()) {
+        let tick = number * each;
+        let message = stated(tick).map(|(removal, output)| delays(removal, output, *structure));
+        let mut unit = if number == 0 {
+            sets.clone()
+        } else {
+            Vec::new()
+        };
+        if tick % stream.period == 0 {
+            unit.extend(buffering());
+        }
+        unit.extend(message.unwrap_or_default());
+        unit.extend(slice);
+        let time = u64::from(tick) * 90_000 * u64::from(units) / u64::from(scale);
+        let first = number % together == 0;
+        match out.last_mut() {
+            Some((last, _)) if !first && !stream.apart => {
+                last.extend([0, 0, 0, 1, 0x09, 0xF0]);
+                last.extend(unit);
+            }
+            _ => out.push((unit, first.then_some(time))),
+        }
+    }
+    packets(out.into_iter())
+}
+
+#[test]
+fn h264_pictures_without_a_time_take_their_stated_delays_as_the_pinned_ffmpeg_has_them() {
+    let counted = |tick: u32| Some((tick, 0));
+    let ntsc = Buffered {
+        clock: (1001, 60_000),
+        ..FIELDS
+    };
+    let apart = Buffered {
+        coding: Coding::BottomFirst,
+        apart: true,
+        ..ntsc
+    };
+    let six = Buffered {
+        together: 6,
+        ..FIELDS
+    };
+    let frames = Buffered {
+        coding: Coding::Frames,
+        together: 3,
+        ..ntsc
+    };
+    let adaptive = Buffered {
+        clock: (1001, 48_000),
+        coding: Coding::Adaptive,
+        ..frames
+    };
+    let bottom = Buffered {
+        coding: Coding::BottomFirst,
+        ..FIELDS
+    };
+    let periods = Buffered { period: 4, ..six };
+    let reordered = Buffered {
+        reorder: true,
+        ..FIELDS
+    };
+    let first = |tick: u32| (tick % 2 == 0).then_some((tick, 0));
+    let from_period = |tick: u32| Some((if tick == 0 { 0 } else { (tick - 1) % 4 + 1 }, 0));
+    for (name, bytes, expected) in [
+        (
+            "delays-top",
+            buffered(FIELDS, counted),
+            "50/1,25/1,106200 0/0 1800/1800 3600/3600 5400/5400 7200/7200 9000/9000",
+        ),
+        (
+            "delays-bottom",
+            buffered(bottom, counted),
+            "50/1,25/1,106200 0/0 1800/1800 3600/3600 5400/5400 7200/7200 9000/9000",
+        ),
+        (
+            "delays-ntsc",
+            buffered(ntsc, counted),
+            "60000/1001,30000/1001,88588 0/0 1502/1502 3003/3003 4505/4505 6006/6006 7508/7508",
+        ),
+        (
+            "delays-apart",
+            buffered(apart, counted),
+            "60000/1001,30000/1001,88588 0/0 1502/1502 3003/3003 4505/4505 6006/6006 7508/7508",
+        ),
+        (
+            "delays-unstated",
+            buffered(FIELDS, |_| None),
+            "25/1,25/1,108000 0/0 -/- 3600/3600 -/- 7200/7200 -/-",
+        ),
+        (
+            "delays-first-stated",
+            buffered(FIELDS, first),
+            "25/1,25/1,108000 0/0 -/- 3600/3600 -/- 7200/7200 -/-",
+        ),
+        (
+            "delays-shown-later",
+            buffered(ntsc, |tick| Some((tick, tick % 2))),
+            "60000/1001,30000/1001,88588 0/0 3004/1502 3003/3003 6007/4505 6006/6006 9010/7508",
+        ),
+        (
+            "delays-reordered",
+            buffered(reordered, |tick| Some((tick, 2))),
+            "50/1,25/1,106200 0/- 5400/1800 3600/3600 9000/5400 7200/7200 12600/9000",
+        ),
+        (
+            "delays-halved",
+            buffered(six, |tick| Some((tick / 2, 0))),
+            "50/1,25/1,99000 0/0 0/0 1800/1800 1800/1800 3600/3600 3600/3600",
+        ),
+        (
+            "delays-periods",
+            buffered(periods, from_period),
+            "50/1,25/1,99000 0/0 1800/1800 3600/3600 5400/5400 7200/7200 9000/9000",
+        ),
+        (
+            "delays-frames",
+            buffered(frames, counted),
+            "30000/1001,30000/1001,174174 0/0 3003/3003 6006/6006 9009/9009 12012/12012 15015/15015",
+        ),
+        (
+            "delays-adaptive",
+            buffered(adaptive, counted),
+            "24000/1001,24000/1001,217716 0/0 3754/3754 7508/7508 11261/11261 15015/15015 18769/18769",
+        ),
+        (
+            "delays-frames-unstated",
+            buffered(frames, |_| None),
+            "10000/1001,30000/1001,180180 0/0 -/- -/- 9009/9009 -/- -/-",
+        ),
+    ] {
+        same_times(name, &bytes, expected);
+    }
 }
 
 #[test]
@@ -1095,6 +1378,61 @@ fn joined_h264_clips_timed_in_milliseconds_keep_their_average_as_the_pinned_ffmp
 
 /// A step back in the times: `ffprobe`'s rule for the average is not known
 /// (docs/design/compat-cli.md).
+#[test]
+fn h264_without_a_clock_averages_the_decoding_times_that_the_pinned_ffmpeg_rebuilds() {
+    let unit = [reordered_sequence(1), picture_set(0, 0), picture(0)].concat();
+    // Each picture is shown in the place of another, and states when it decodes.
+    let shown = |place: &dyn Fn(u64) -> u64, late: u64| {
+        let times = (0..60).map(|n| (3003 * (place(n) + late), Some(3003 * n)));
+        stamped(times.map(|times| (unit.clone(), Some(times))))
+    };
+    let pair = |n: u64| if n % 2 == 0 { n - 1 } else { n + 1 };
+    let all = |n: u64| if n == 0 || n == 59 { n } else { pair(n) };
+    let groups = |n: u64| if n % 12 % 11 == 0 { n } else { pair(n) };
+    let once = |n: u64| if n / 2 == 10 { n ^ 1 } else { n };
+    let two = [reordered_sequence(2), picture_set(0, 0)];
+    let twice = |n: u64| if (1..5).contains(&n) { pair(n) } else { n };
+    for (name, bytes, expected) in [
+        (
+            "rebuilt-few",
+            transport(&two, 0, &every(3003, 4)),
+            "30000/1001,30000/1001,12012",
+        ),
+        (
+            "rebuilt-late",
+            shown(&all, 0),
+            "30000/1001,30000/1001,180180",
+        ),
+        (
+            "rebuilt-late-groups",
+            shown(&groups, 0),
+            "30000/1001,0/0,180180",
+        ),
+        (
+            "rebuilt-late-once",
+            shown(&once, 0),
+            "30000/1001,0/0,180180",
+        ),
+        (
+            "rebuilt-late-twice",
+            shown(&twice, 0),
+            "30000/1001,30000/1001,180180",
+        ),
+        (
+            "rebuilt-early-groups",
+            shown(&groups, 1),
+            "30000/1001,30000/1001,180180",
+        ),
+        (
+            "rebuilt-early-twice",
+            shown(&twice, 2),
+            "30000/1001,30000/1001,180180",
+        ),
+    ] {
+        same(name, &bytes, expected);
+    }
+}
+
 #[test]
 fn h264_averages_after_a_step_back_that_differ_from_the_pinned_ffmpeg() {
     let mut swapped = every(3600, 40);

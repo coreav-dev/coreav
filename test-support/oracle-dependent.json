@@ -354,11 +354,13 @@
     "h264_averages_after_a_step_back_that_differ_from_the_pinned_ffmpeg",
     "h264_field_pictures_keep_their_rates_and_duration",
     "h264_packets_and_their_average_follow_each_pictures_clock_as_the_pinned_ffmpeg_has_them",
+    "h264_pictures_without_a_time_take_their_stated_delays_as_the_pinned_ffmpeg_has_them",
     "h264_rates_end_with_the_picture_past_five_million_bytes_as_the_pinned_ffmpeg_has_them",
     "h264_rates_follow_the_clock_and_the_times_as_the_pinned_ffmpeg_has_them",
     "h264_repeated_pictures_and_fields_count_in_the_average_as_the_pinned_ffmpeg_has_it",
     "h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_has_it",
     "h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg",
+    "h264_without_a_clock_averages_the_decoding_times_that_the_pinned_ffmpeg_rebuilds",
     "joined_h264_clips_timed_in_milliseconds_keep_their_average_as_the_pinned_ffmpeg_has_it",
     "the_input_summary_has_the_h264_rates_of_the_pinned_ffmpeg"
   ],
