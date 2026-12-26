@@ -2381,6 +2381,7 @@ impl Marked {
         let b = r.ue() == 6;
         let cabac = r.ue() == 0;
         let number = r.u(4);
+        assert!(!self.short.contains(&number), "{number} is held");
         r.u(crate::syntax::POC_LSB_BITS);
         if b {
             r.bit();
@@ -2616,6 +2617,56 @@ fn flashes_kept_at_any_point_of_a_sequence_decode_to_the_reconstruction() {
         }
     }
     assert!(kept > 300, "{kept}");
+}
+
+#[test]
+fn the_oldest_reference_picture_goes_before_its_frame_num_comes_round() {
+    let mut seed = 7u64;
+    let mut fill = |frame: &mut [u8], blocks: std::ops::Range<usize>| {
+        for block in blocks {
+            for p in 0..256 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let (x, y) = (block % 6 * 16 + p % 16, block / 6 * 16 + p / 16);
+                frame[y * 96 + x] = 20 + ((seed >> 33) % 200) as u8;
+            }
+        }
+        (seed >> 40) as usize
+    };
+    let mut scene = vec![128; 96 * 64 * 3 / 2];
+    fill(&mut scene, 0..24);
+    let mut light = scene.clone();
+    let mut next = fill(&mut light, 0..24);
+    let mut kept = 0;
+    for rounds in 0..7 {
+        // After each three lit pictures one light stays on: d and x show the
+        // scene with other blocks of their own, and y changes it.
+        let pattern = format!("aaaLy{}yyyyyyyyyyyy", "LLLdLxy".repeat(rounds));
+        let frames: Vec<_> = pattern
+            .bytes()
+            .map(|at| {
+                let mut frame = scene.clone();
+                match at {
+                    b'L' => frame.clone_from(&light),
+                    b'd' => next = fill(&mut frame, 0..3),
+                    b'x' => next = fill(&mut frame, 3..6),
+                    b'y' => {
+                        let block = 8 + next % 12;
+                        next = fill(&mut scene, block..block + 1);
+                        frame.clone_from(&scene);
+                    }
+                    _ => {}
+                }
+                frame
+            })
+            .collect();
+        let mut held = Marked::default();
+        for unit in coded_calls(&frames, 250, UNCAPPED).iter().flatten() {
+            kept += usize::from(held.mark(unit.nals.last().unwrap()));
+        }
+    }
+    assert!(kept > 40, "{kept}");
 }
 
 #[test]

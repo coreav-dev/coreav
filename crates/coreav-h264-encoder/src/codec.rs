@@ -2892,6 +2892,7 @@ mod tests {
                 reference: true,
                 release: false,
                 keep: None,
+                dropped: None,
                 forget: false,
                 active: [0; 2],
                 order: 0,

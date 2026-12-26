@@ -311,6 +311,9 @@ pub const B_PICTURES: usize = 3;
 /// The most entries of a P picture's reference picture list.
 pub(crate) const REFERENCES: usize = 4;
 
+/// MaxFrameNum.
+const FRAME_NUMS: u8 = 16;
+
 /// A run may hold more than one B picture whatever its pictures change by
 /// after a reference picture whose bytes were more than this many times the
 /// mean bytes of the B pictures coded with it.
@@ -1143,7 +1146,7 @@ impl Encoder {
     fn mark(
         &mut self,
         (idr, long): (bool, bool),
-        released: bool,
+        (released, drops): (bool, bool),
         anchor: Option<codec::Reference>,
         index: u64,
         middle: Option<(codec::Reference, u64)>,
@@ -1154,7 +1157,7 @@ impl Encoder {
             if released {
                 dropped.extend(self.older.pop());
             }
-            if self.older.len() + 1 >= capacity {
+            if drops {
                 dropped.push(self.older.remove(0));
             }
             let kept = anchor.map(|store| (Arc::new(store), index));
@@ -1173,6 +1176,9 @@ impl Encoder {
             if released {
                 dropped.extend(self.older.pop());
             }
+            if drops {
+                dropped.push(self.older.remove(0));
+            }
             if self.releases(index) {
                 dropped.extend(self.long.take());
             }
@@ -1185,12 +1191,30 @@ impl Encoder {
         };
         slide(&mut self.older, capacity.saturating_sub(1));
         if let Some(middle) = middle {
+            check_number(middle.0.number, &self.older);
             slide(&mut self.older, capacity.saturating_sub(2));
             self.older.push((Arc::new(middle.0), middle.1));
         }
         self.reference = anchor.map(Arc::new);
         self.reference_at = index;
         self.spare(dropped);
+    }
+
+    /// How many frame_num values back the oldest short-term reference picture
+    /// is when the P picture at output position `index` marks it unused for
+    /// reference (memory management operation 1): when `long`, the picture is
+    /// kept itself, and there is no room. Without that operation, a picture
+    /// kept or one that releases the long-term reference picture leaves the
+    /// oldest in place, and the next frame_num must not reach it again.
+    fn dropped(&self, (idr, long): (bool, bool), index: u64) -> Option<u8> {
+        if idr || !(long || self.releases(index)) {
+            return None;
+        }
+        let short = 1 + self.older.len() - usize::from(self.middle);
+        let (oldest, _) = self.older.first()?;
+        let back = self.next_frame_num.wrapping_sub(oldest.number) % FRAME_NUMS;
+        let full = long && short >= self.held_references();
+        (full || back == FRAME_NUMS - 1).then_some(back)
     }
 
     /// Whether the P picture at output position `index`, not kept itself,
@@ -1283,6 +1307,7 @@ impl Encoder {
             None
         };
         let middle = self.pyramid() && held.len() == 3;
+        let drops = self.dropped((idr, look.kept.is_some()), index).is_some();
         let first = self.code((anchor, false), look, index, held, store.as_mut(), middle);
         let coded = match first {
             Err(error) if too_large(error) && (whole || !self.divides(held.len(), error)) => {
@@ -1299,7 +1324,13 @@ impl Encoder {
                 if idr {
                     self.next_idr_id ^= 1;
                 }
-                self.mark((idr, look.kept.is_some()), released, store, index, kept);
+                self.mark(
+                    (idr, look.kept.is_some()),
+                    (released, drops),
+                    store,
+                    index,
+                    kept,
+                );
                 self.spare_planes = planes;
                 let previous = std::mem::replace(&mut self.previous_motion, motion);
                 self.spare_motion.recycle(previous);
@@ -1387,14 +1418,12 @@ impl Encoder {
                 .min(Brightness::Different)
         };
         let frame_num = if idr { 0 } else { self.next_frame_num };
-        let short = 1 + self.older.len() - usize::from(!idr && self.middle);
+        let dropped = self.dropped((idr, look.kept.is_some()), index);
+        if !idr {
+            check_number(frame_num, &self.older);
+        }
         let keep = look.kept.map(|_| syntax::Keep {
             first: self.long.is_some(),
-            dropped: self
-                .older
-                .first()
-                .filter(|_| short >= self.held_references())
-                .map(|(store, _)| (frame_num + 16 - store.number) % 16),
         });
         if let Some(store) = store.as_deref_mut() {
             store.number = frame_num;
@@ -1405,6 +1434,7 @@ impl Encoder {
             reference: true,
             release: !idr && self.middle,
             keep,
+            dropped,
             forget: !idr && look.kept.is_none() && self.releases(index),
             active: [u8::try_from(list0.len()).map_err(|_| Error::Internal)?, 0],
             id: self.next_idr_id,
@@ -1473,6 +1503,7 @@ impl Encoder {
                 (self.coded_width, self.coded_height),
                 (self.coded_width / 2, self.coded_height / 2),
             )?;
+            kept.number = frame_num;
             let previous = self.reference.as_deref().ok_or(Error::Internal)?;
             let next = &*store.ok_or(Error::Internal)?;
             let first = index - 3;
@@ -1485,6 +1516,7 @@ impl Encoder {
                         reference,
                         release: false,
                         keep: None,
+                        dropped: None,
                         forget: false,
                         active: [1; 2],
                         id: self.next_idr_id,
@@ -1621,6 +1653,7 @@ impl Encoder {
                         reference: false,
                         release: false,
                         keep: None,
+                        dropped: None,
                         forget: false,
                         active: [1; 2],
                         id: self.next_idr_id,
@@ -1751,6 +1784,15 @@ fn extend(units: &mut Vec<AccessUnit>, more: Vec<AccessUnit>) -> Result<()> {
         .map_err(|_| Error::Allocation)?;
     units.extend(more);
     Ok(())
+}
+
+/// Debug builds and tests stop when a picture takes the frame_num of an
+/// `older` short-term reference picture that the decoder still holds: clause
+/// 8.2.5.3 would then remove another picture than the oldest.
+fn check_number(number: u8, older: &[(Arc<codec::Reference>, u64)]) {
+    if cfg!(any(test, debug_assertions)) {
+        assert!(older.iter().all(|(store, _)| store.number != number));
+    }
 }
 
 /// Whether a group failed because a picture or macroblock of it is too large.

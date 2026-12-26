@@ -83,7 +83,7 @@ pub(crate) struct Reference {
     planes: Vec<u8>,
     quarter: [[Range<usize>; 2]; 16],
     chroma_planes: [Vec<u8>; 2],
-    /// The frame_num of an I or P picture.
+    /// The picture's frame_num.
     pub(crate) number: u8,
 }
 

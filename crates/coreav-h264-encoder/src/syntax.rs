@@ -128,9 +128,6 @@ pub(crate) struct Keep {
     /// There is a long-term reference picture before it, and list 0 is
     /// modified to start with that picture (clause 8.2.4.3.2).
     pub(crate) first: bool,
-    /// How many frame_num values back the short-term reference picture is
-    /// that is marked unused for reference to make room.
-    pub(crate) dropped: Option<u8>,
 }
 
 #[derive(Clone, Copy)]
@@ -150,6 +147,9 @@ pub(crate) struct Slice {
     pub(crate) release: bool,
     /// A P slice whose picture becomes the long-term reference picture.
     pub(crate) keep: Option<Keep>,
+    /// How many frame_num values back the short-term reference picture is
+    /// that a P slice marks unused for reference.
+    pub(crate) dropped: Option<u8>,
     /// The long-term reference picture is marked unused for reference.
     pub(crate) forget: bool,
     /// The number of active entries in each reference picture list.
@@ -243,17 +243,18 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.flag(false)?;
         w.flag(false)?;
     } else if slice.reference {
-        let marks = slice.release || slice.keep.is_some() || slice.forget;
+        let marks =
+            slice.release || slice.keep.is_some() || slice.dropped.is_some() || slice.forget;
         w.flag(marks)?;
         if slice.release {
             w.ue(1)?;
             w.ue(0)?;
         }
-        if let Some(keep) = slice.keep {
-            if let Some(back) = keep.dropped {
-                w.ue(1)?;
-                w.ue(u32::from(back.saturating_sub(1)))?;
-            }
+        if let Some(back) = slice.dropped {
+            w.ue(1)?;
+            w.ue(u32::from(back.saturating_sub(1)))?;
+        }
+        if slice.keep.is_some() {
             w.ue(4)?;
             w.ue(1)?;
             w.ue(6)?;
