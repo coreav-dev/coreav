@@ -165,7 +165,9 @@ pub enum RateMode {
     /// Use this luma QP, from 10 through 51, for P pictures and for the
     /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
     /// pictures; and three less, at least 10, for other I pictures, unless the
-    /// picture would then pass a size limit.
+    /// picture would then pass a size limit. A repeated flash that is kept as
+    /// a reference picture uses up to five more, and a P picture after it, up
+    /// to the next IDR picture, uses six more when it would pass a size limit.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
@@ -443,6 +445,9 @@ pub struct Encoder {
     /// since the last flash kept. The first P picture from there on releases
     /// the long-term reference picture, if there is one.
     stays: Option<u64>,
+    /// A flash was kept since the last IDR picture, so later groups may start
+    /// at other pictures than they would without it.
+    regrouped: bool,
     /// The most B pictures the next run holds unless its pictures change
     /// little.
     run: usize,
@@ -515,6 +520,7 @@ impl Encoder {
             threads,
             next_idr_id: 0,
             next_frame_num: 0,
+            regrouped: false,
             held: Vec::new(),
             spare_held: Vec::new(),
             anchor: Lowres::default(),
@@ -1285,7 +1291,9 @@ impl Encoder {
     /// pictures predicted from the reference picture before them and from
     /// `anchor`. Sequence state changes only when every picture is coded. A
     /// group past a size limit is coded once more for size, but without `whole`
-    /// only when its caller cannot code shorter groups instead.
+    /// only when its caller cannot code shorter groups instead. A P picture
+    /// may then be one that would have been a B picture had no flash been
+    /// kept, so past the limit again it takes the quantizer of an outer one.
     fn group(
         &mut self,
         anchor: Picture<'_>,
@@ -1308,17 +1316,31 @@ impl Encoder {
         };
         let middle = self.pyramid() && held.len() == 3;
         let drops = self.dropped((idr, look.kept.is_some()), index).is_some();
-        let first = self.code((anchor, false), look, index, held, store.as_mut(), middle);
-        let coded = match first {
-            Err(error) if too_large(error) && (whole || !self.divides(held.len(), error)) => {
-                self.code((anchor, true), look, index, held, store.as_mut(), middle)
-            }
-            coded => coded,
+        let offset = look.kept.unwrap_or(0);
+        let last = whole || !self.divides(held.len(), Error::Limit);
+        let coarser = self.regrouped && !idr && look.kept.is_none();
+        let mut code = |offset, compact| {
+            self.code(
+                (anchor, offset, compact),
+                look,
+                index,
+                held,
+                store.as_mut(),
+                middle,
+            )
         };
+        let mut coded = code(offset, false);
+        if last && matches!(coded, Err(error) if too_large(error)) {
+            coded = code(offset, true);
+            if coarser && matches!(coded, Err(error) if too_large(error)) {
+                coded = code(crate::rate::OUTER_QP_OFFSET, true);
+            }
+        }
         match coded {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
                 self.bytes = bytes;
                 self.next_frame_num = frame_num;
+                self.regrouped = !idr && (self.regrouped || look.kept.is_some());
                 let released = !idr && self.middle;
                 self.middle = middle;
                 if idr {
@@ -1352,13 +1374,13 @@ impl Encoder {
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
     /// and each outer picture is predicted from it and from the reference
-    /// picture on its other side. With `compact`, intra macroblocks are
-    /// decided for size, and an I picture keeps the QP it has in a sequence
-    /// of I pictures alone.
+    /// picture on its other side. A P picture is quantized `offset` coarser.
+    /// With `compact`, intra macroblocks are decided for size, and an I
+    /// picture keeps the QP it has in a sequence of I pictures alone.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        (anchor, compact): (Picture<'_>, bool),
+        (anchor, offset, compact): (Picture<'_>, i8, bool),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -1447,7 +1469,7 @@ impl Encoder {
                 if idr && interval > 1 && !compact {
                     crate::rate::I_QP_OFFSET
                 } else {
-                    look.kept.unwrap_or(0)
+                    offset
                 },
             )?,
             compact,

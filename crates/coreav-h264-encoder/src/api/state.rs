@@ -225,36 +225,40 @@ fn a_picture_like_the_one_before_it_starts_no_flash() {
     assert_eq!(held.costs, costs);
 }
 
-#[test]
-fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
-    let random = |seed: u64| {
-        let mut frame = vec![128; 64 * 48 * 3 / 2];
-        blocks(&mut Random(seed), &mut frame, (64, 48), (0, 0, 64));
-        frame
+/// Whether an encoder with this limit codes a 64x48 sequence of pictures of a
+/// still scene (`.`), a flash (`#`) and another scene (`x`), the last two with
+/// new noise of up to `noise` levels each time. With `forget`, no flash
+/// repeats.
+fn codes(sequence: &str, (qp, noise): (u8, usize), cap: usize, forget: bool) -> bool {
+    let limits = Limits {
+        access_unit_bytes: cap,
+        ..Limits::default()
     };
-    let (still, flash, other) = (random(1), random(2), random(4));
-    let codes = |frames: &str, cap: usize, forget: bool| {
-        let limits = Limits {
-            access_unit_bytes: cap,
-            ..Limits::default()
-        };
-        let mut encoder = Encoder::with_threads(settings_of(64, 48, 28, 250), limits, 1).unwrap();
-        let mut fits = true;
-        for at in frames.bytes() {
-            let raw = match at {
-                b'#' => &flash,
-                b'x' => &other,
-                _ => &still,
-            };
-            fits &= encoder.encode(picture(raw, 64, 48)).is_ok();
-            if forget {
-                encoder.flash = Lowres::default();
+    let mut encoder = Encoder::with_threads(settings_of(64, 48, qp, 250), limits, 1).unwrap();
+    let mut noisy = Random(9);
+    let mut fits = true;
+    for at in sequence.bytes() {
+        let scene = [b'.', b'#', b'x'].iter().position(|kind| *kind == at);
+        let mut frame = vec![128; 64 * 48 * 3 / 2];
+        let mut random = Random([1, 2, 4][scene.unwrap()]);
+        blocks(&mut random, &mut frame, (64, 48), (0, 0, 64));
+        if at != b'.' {
+            for sample in &mut frame[..64 * 48] {
+                *sample = sample.saturating_add(noisy.below(noise + 1) as u8);
             }
         }
-        fits && encoder.finish().is_ok()
-    };
+        fits &= encoder.encode(picture(&frame, 64, 48)).is_ok();
+        if forget {
+            encoder.flash = Lowres::default();
+        }
+    }
+    fits && encoder.finish().is_ok()
+}
+
+#[test]
+fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
     let (mut both, mut neither) = (0, 0);
-    for frames in [
+    for sequence in [
         "....#....#x.....",
         "...#...#x...#..",
         "...#...#.x..#..",
@@ -262,13 +266,31 @@ fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
         "...#...####x..",
     ] {
         for cap in (150..400).step_by(2) {
-            let (without, with) = (codes(frames, cap, true), codes(frames, cap, false));
-            assert!(with || !without, "{frames} {cap}");
+            let [without, with] = [true, false].map(|forget| codes(sequence, (28, 0), cap, forget));
+            assert!(with || !without, "{sequence} {cap}");
             both += usize::from(with && without);
             neither += usize::from(!with && !without);
         }
     }
     assert!(both > 50 && neither > 50, "{both} {neither}");
+}
+
+#[test]
+fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
+    let mut both = 0;
+    for (sequence, caps) in [
+        (".....#...#...##.....x.", 1380..1580),
+        (".....#.#.#.#x...", 1360..1580),
+        (".....#.#.#.xx...", 1360..1700),
+    ] {
+        for cap in caps.step_by(40) {
+            let [without, with] =
+                [true, false].map(|forget| codes(sequence, (16, 32), cap, forget));
+            assert!(with || !without, "{sequence} {cap}");
+            both += usize::from(with && without);
+        }
+    }
+    assert!(both > 15, "{both}");
 }
 
 fn settings_of(width: usize, height: usize, qp: u8, idr_interval: u32) -> Settings {
@@ -408,7 +430,12 @@ fn state(encoder: &Encoder) -> impl PartialEq + use<> {
     (
         (encoder.frames, encoder.bytes, encoder.reference_at),
         (encoder.next_idr_id, encoder.next_frame_num),
-        (encoder.middle, encoder.run, encoder.trend),
+        (
+            encoder.middle,
+            encoder.regrouped,
+            encoder.run,
+            encoder.trend,
+        ),
         (
             encoder.lit.len(),
             encoder.stays,
