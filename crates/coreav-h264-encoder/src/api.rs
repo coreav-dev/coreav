@@ -322,7 +322,7 @@ const B_RUN_RATIO: usize = 10;
 /// picture's, and how much it changed from it.
 #[derive(Default)]
 struct Held {
-    samples: Vec<u8>,
+    samples: Arc<Vec<u8>>,
     lowres: Lowres,
     forward: Vec<(i32, i32)>,
     costs: Costs,
@@ -349,7 +349,7 @@ impl Held {
 
     fn duplicate(&self) -> Result<Self> {
         Ok(Self {
-            samples: duplicate(&self.samples)?,
+            samples: Arc::clone(&self.samples),
             lowres: self.lowres.duplicate()?,
             forward: duplicate(&self.forward)?,
             costs: self.costs,
@@ -891,8 +891,8 @@ impl Encoder {
         }
     }
 
-    /// A copy of the sequence state that shares the reference pictures and
-    /// takes the spare buffers.
+    /// A copy of the sequence state that shares the reference pictures and the
+    /// planes of the pictures that wait, and takes the spare buffers.
     fn duplicate(&mut self) -> Result<Self> {
         let mut older = Vec::new();
         older
@@ -1011,7 +1011,10 @@ impl Encoder {
         }
     }
 
-    fn recycle(&mut self, held: Held) {
+    fn recycle(&mut self, mut held: Held) {
+        if Arc::get_mut(&mut held.samples).is_none() {
+            held.samples = Arc::default();
+        }
         if self.spare_held.try_reserve(1).is_ok() {
             self.spare_held.push(held);
         }
@@ -1208,8 +1211,12 @@ impl Encoder {
     }
 
     /// Copies the visible planes of `picture` into `samples`, tightly packed.
-    fn copy(&self, picture: Picture<'_>, samples: &mut Vec<u8>) -> Result<()> {
+    fn copy(&self, picture: Picture<'_>, samples: &mut Arc<Vec<u8>>) -> Result<()> {
         let (width, height) = (self.settings.width, self.settings.height);
+        if Arc::get_mut(samples).is_none() {
+            *samples = Arc::default();
+        }
+        let samples = Arc::get_mut(samples).ok_or(Error::Internal)?;
         let size = width * height * 3 / 2;
         samples
             .try_reserve_exact(size.saturating_sub(samples.len()))
