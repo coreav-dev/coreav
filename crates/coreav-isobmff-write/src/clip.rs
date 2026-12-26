@@ -59,7 +59,7 @@ pub fn clip_mp4<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, false)
+    clip_mp4_inner(source, limits, allowlist, options, out, Kind::Video)
 }
 
 /// Copies an input-seek interval only when native clipping preserves its
@@ -75,7 +75,35 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, true)
+    clip_mp4_inner(source, limits, allowlist, options, out, Kind::InputSeek)
+}
+
+/// [`clip_mp4`] with all of the range, as FFmpeg copies it, where the video
+/// covers less of it than the audio does. Where the first sync sample that
+/// can start the video is presented after `options.start`, the output's time
+/// 0 is `options.start` and the video starts later, with an empty edit. The
+/// audio lasts to `options.end`, or to its own end without one, also where
+/// the video ends earlier. [`ClipSummary::snapped_start`] is the output's
+/// time 0.
+pub fn clip_mp4_range<S: Source, W: Write>(
+    source: S,
+    limits: &Limits,
+    allowlist: &Allowlist,
+    options: &ClipOptions,
+    out: W,
+) -> Result<ClipSummary, ExtractError> {
+    clip_mp4_inner(source, limits, allowlist, options, out, Kind::Range)
+}
+
+/// What a clip of video and audio keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// What the video covers ([`clip_mp4`]).
+    Video,
+    /// All of the range ([`clip_mp4_range`]).
+    Range,
+    /// Whole packets ([`clip_mp4_input_seek`]).
+    InputSeek,
 }
 
 fn clip_mp4_inner<S: Source, W: Write>(
@@ -84,8 +112,9 @@ fn clip_mp4_inner<S: Source, W: Write>(
     allowlist: &Allowlist,
     options: &ClipOptions,
     mut out: W,
-    input_seek: bool,
+    kind: Kind,
 ) -> Result<ClipSummary, ExtractError> {
+    let input_seek = kind == Kind::InputSeek;
     let mut source = source;
     let movie = probe(&mut source, limits, allowlist)?;
     let video = select_video(&movie, options.video)?;
@@ -126,7 +155,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     let video_timeline = Timeline::with_several(video, &movie, None)?;
     let start_v = scale(start, video.timescale, 1)?;
     let end_v = end.map(|e| scale(e, video.timescale, 1)).transpose()?;
-    let plan = plan_video(
+    let mut plan = plan_video(
         &movie,
         video,
         &video_timeline,
@@ -136,6 +165,19 @@ fn clip_mp4_inner<S: Source, W: Write>(
         limits,
         &mut budget,
     )?;
+    if kind == Kind::Range && lt(start_v, plan.zero)? {
+        // With several edits, every edit is a whole number of movie ticks:
+        // a gap of whole video ticks keeps the timescale they need.
+        plan.origin = if video_timeline.has_windows() {
+            sub(plan.zero, int(to_i64(round(sub(plan.zero, start_v)?))?))?
+        } else {
+            start_v
+        };
+    }
+    let audio_end = match kind {
+        Kind::Range => end_v,
+        Kind::Video | Kind::InputSeek => Some(plan.end),
+    };
     let audio_plan = match selected_audio {
         Some(track) => {
             let gapless = gapless(&movie, track, &mut source)?;
@@ -146,7 +188,9 @@ fn clip_mp4_inner<S: Source, W: Write>(
                 track,
                 timeline,
                 scale(plan.origin, ta, video.timescale)?,
-                Some(scale(plan.end, ta, video.timescale)?),
+                audio_end
+                    .map(|end| scale(end, ta, video.timescale))
+                    .transpose()?,
                 &mut source,
                 limits,
                 &mut budget,
@@ -290,7 +334,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         video: head.video,
         audio: head.audio,
         start,
-        snapped_start: seconds(plan.zero)?,
+        snapped_start: seconds(plan.origin)?,
         end,
         written_end: seconds(add(plan.zero, head.presented)?)?,
         bytes_written: head.data_start.saturating_add(head.data_bytes),

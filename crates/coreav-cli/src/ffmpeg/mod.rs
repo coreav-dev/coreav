@@ -3438,7 +3438,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             let summary = if command.input_seek.is_some() {
                 crate::clip::run_input_seek(input, options, &allowlist, out)
             } else {
-                crate::clip::run(input, options, &allowlist, out)
+                crate::clip::run_range(input, options, &allowlist, out)
             }?;
             Ok(crate::clip::document(&summary))
         }
