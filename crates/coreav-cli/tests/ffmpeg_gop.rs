@@ -1,4 +1,5 @@
-//! `-g` beside libx264: the coded video is the pinned FFmpeg's.
+//! `-g` beside libx264, and unusual frame rates: the coded video is the
+//! pinned FFmpeg's.
 #![cfg(all(
     feature = "native-h264",
     feature = "aac",
@@ -88,6 +89,35 @@ fn gop_lengths_match_the_pinned_ffmpeg() {
                 "{file} {options:?}"
             );
         }
+    }
+}
+
+/// The encoder is told a rate that FFmpeg would guess wrong from rounded
+/// times, such as 7.3 frames a second.
+#[test]
+fn unusual_rates_encode_as_the_pinned_ffmpeg_does() {
+    let fixture = Fixture::new("gop-rates");
+    let dir = &fixture.0;
+    let rates = [
+        "7.3",
+        "14.7",
+        "23.7",
+        "90",
+        "12000/1001",
+        "30000/1001",
+        "60000/1001",
+        "25",
+    ];
+    for rate in rates {
+        source(dir, "source.mp4", rate);
+        let options = ["-c:v", "libx264", "-preset", "fast", "-an"];
+        let result = native(dir, &[], "source.mp4", &options, "native.mp4");
+        assert!(result.status.success(), "{rate}: {result:?}");
+        ffmpeg(
+            &[&["-i", "source.mp4"], &options[..], &["oracle.mp4"]].concat(),
+            dir,
+        );
+        assert_eq!(video(dir, "native.mp4"), video(dir, "oracle.mp4"), "{rate}");
     }
 }
 

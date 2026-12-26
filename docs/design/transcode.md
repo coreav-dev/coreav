@@ -204,7 +204,12 @@ reading of the programs' help:
   `-aspect` takes a display aspect ratio as a number, and 4095:4096 at
   720x480 came back as 8:9. With `-x264-params` the stream's VUI has the
   ratio asked for (10:11, 64:45 and 4095:4096 checked), in every sequence
-  parameter set of the stream. x264's `--sar` is exact too. A ratio whose
+  parameter set of the stream. That holds only where the frames come
+  without a shape. The Matroska stream they come in otherwise makes FFmpeg take
+  square pixels, which overrides the option, so the H.264 stream says 1:1 and
+  only the output file states the ratio. For HLS, where nothing but the stream
+  can state it, the Matroska display unit is "unknown", and the ratio reaches
+  the stream. x264's `--sar` is exact too. A ratio whose
   reduced terms exceed H.264's 16 bits is refused.
 
 FFmpeg's colour options work as input options (on the raw video: the
@@ -316,8 +321,14 @@ same rule (`decode.md`, "The FFmpeg fallback").
     names the rate, the track's `DefaultDuration` at the summary's
     `frame_rate`, and its encode is the baseline's; CoreAV holds the
     first frame until the second or the end of the input says which. A
-    stream of more frames names none: FFmpeg times the frames by a rate it
-    is told, which changed the encode of frames at irregular times. On
+    stream of more frames names the rate only when the frames are evenly
+    spaced and their times are rounded to 1 ns: from the rounded times at
+    7.3 frames a second FFmpeg found 175/12, and 17 of 43 pictures differed
+    from the baseline's. A rate with a term above 30,000 is not named, as
+    FFmpeg does not find it again from the duration (60000/1001 became
+    19001/317, and it finds that one from the times). Other streams name
+    none: FFmpeg times the frames by a rate it is told, which changed the
+    encode of frames at irregular times. On
     `vfr.mp4` the H.264 stream is then byte for byte the baseline's
     (`ffmpeg -noautorotate -i vfr.mp4 -map 0:0 -c:v libx264 -preset
     veryfast -crf 23 -fps_mode passthrough`), and x264's decodes to the
@@ -1787,6 +1798,8 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-b:v RATE` | `--bitrate`: FFmpeg's number syntax (`k`, `M`, a fraction), in bits a second, divided by 1,000 with the remainder dropped as libx264 receives it (`1M` 1,000, `1234567` 1,234 kbit/s, checked on the pinned FFmpeg as a black box); a rate below 1,000 is refused |
 | `-preset P` | `--preset` |
 | `-g N` | the longest GOP, in frames: x264's `--keyint N`, or `-g N` of the FFmpeg encoder, with the minimum GOP length x264 would choose beside it. A whole number from 0 to 2147483647, written in digits, the last one given; 0 is 1, as in FFmpeg. Other spellings that FFmpeg takes (`+10`, `10.5`, `1e2`, `10k`) and negative numbers, which mean the default, are refused, and so are `-keyint_min`, a concat list, and `-fps_mode passthrough`, where FFmpeg takes each decode time from an earlier frame and CoreAV's MP4 writer moves all of them by one delay |
+| `-profile:v P` | the H.264 profile, `baseline`, `main` or `high`, passed to the encoder program (`Constraints::profile`); others are refused, and so is 10-bit, 4:2:2 or 4:4:4 video with one |
+| `-level L`, `-level:v L` | the H.264 level, as `4`, `4.1` or `41`, passed to the encoder program (`Constraints::level`); 1b and unknown levels are refused |
 | `-threads N` after the input | `--threads`; `0` is the encoder's own choice |
 | `-vf`, `-filter:v` `scale=W:H` | `--scale W:H`, the forms it takes; filter chains are refused |
 | `-vf`, `-filter:v` `crop=W:H:X:Y` | one literal even-aligned rectangle on planar 8-bit 4:2:0 frames, preserving source SAR; no scale beside it ([plan](transcode-literal-crop.md)) |
@@ -1795,6 +1808,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-strict -2`, `-strict experimental` after the input | nothing, when every selected stream is encoded with libx264, aac, libmp3lame or libopus: the pinned FFmpeg writes the same file without it. Refused where FFmpeg's output changes or is not known to stay the same: a copied stream, another encoder, and a video that is or may be stereo or spherical, whose layout FFmpeg then writes to MP4. That is a source with stream side data or a clean aperture; an MP4 file with the name of an `st3d`, `sv3d`, `uuid`, `vexu`, `hfov` or `cmov` box anywhere outside its media data, or with more than 16 MiB there (FFmpeg reads the first five at any level of the file); an H.264 stream with a frame packing SEI message, a unit type outside 1 to 13, a start code inside a unit (FFmpeg reads another unit after it), another unit than parameter sets in its configuration, or packets that add up to more than the file; and a codec other than H.264, VP8, VP9 and AV1. Copied H.264 video beside encoded AAC has its own rule ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)). Other levels are refused |
 | `-movflags +faststart`, `faststart` | nothing: the movie box is always first |
 | `-f mp4`, an output named `.mp4` | the output container |
+| `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
 | `-noautorotate` before the input | rotation kept as metadata, which this pipeline always does |
 | `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps |
 

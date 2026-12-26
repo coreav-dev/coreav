@@ -20,10 +20,14 @@ def record(**changes):
             'args': ['-i', 'INPUT', '-c', 'copy', 'OUTPUT'], 'detail': {'streams': []}, **changes}
 
 
+EXTRACTION = record(job='extract-audio', output='out.m4a', detail={'stream': {'stream_index': 1}})
+
+
 class Scope(unittest.TestCase):
     def test_only_whole_iso_copies_that_start_after_zero_leave_the_registered_oracle(self):
         cases = [(record(), 1, True), (record(), 0, False), (record(), -1, False),
                  (record(source='late.mkv'), 1, False), (record(detail={'stream': {}}), 1, False),
+                 (EXTRACTION, 1, True), (EXTRACTION, 0, False),
                  *((record(job=job), 1, False) for job in ('clip', 'split', 'join'))]
         for row, start, expected in cases:
             with self.subTest(record=row, start=start), \
@@ -49,6 +53,23 @@ class Scope(unittest.TestCase):
                       'mediainfo:0:Width', 'format:tag:title', 'layout'):
             with self.subTest(field=field):
                 self.assertEqual(self.judge([*moved, field]), [field])
+
+    def test_only_times_of_an_extraction_are_judged_by_the_reference(self):
+        import extract_check
+        moved = ["stream start_pts: source 21026, output 0", "stream start_time: source '0.5', output '0.0'",
+                 'packets differ at [0, 1] (88 source, 88 output packets)',
+                 'framemd5 differs (88 source, 88 output frames)', "MediaInfo Duration: source '2.5', output '2.0'",
+                 "MediaInfo FrameCount: source '108', output '88'"]
+        others = ['packets differ at [0, 1] (88 source, 87 output packets)',
+                  'framemd5 differs (88 source, 87 output frames)', "stream codec_name: source 'aac', output 'mp3'",
+                  'audio samples: 1 differ']
+        for found, times, expected in ((moved, [], []), (moved, ['late'], ['late']), *(([*moved, x], [], [x]) for x in others),
+                                       ([], [], ['the copy of a late file keeps its times'])):
+            with self.subTest(found=found), mock.patch.object(copy_check, 'streams', return_value=[]), \
+                    mock.patch.object(extract_check, 'check', return_value=(found, [], [])), \
+                    mock.patch.object(checker, 'pinned_copy'), \
+                    mock.patch.object(checker, 'time_problems', return_value=times):
+                self.assertEqual(checker.problems(EXTRACTION, {'ffmpeg': '', 'ffprobe': '', 'mediainfo': None}), expected)
 
     def test_a_copy_that_keeps_the_late_times_fails(self):
         self.assertEqual(self.judge([]), ['the copy of a late file keeps its times'])
@@ -81,10 +102,27 @@ class GeneratedRecords(unittest.TestCase):
         records = json.loads((Path(os.environ['COREAV_FFMPEG_OUT']) / 'records.json').read_text())
         cls.record = next(r for r in records if r['status'] == 'written' and Path(r['source']).name == 'edit_list.mp4'
                           and r['args'] == ['-i', 'INPUT', '-c', 'copy', 'OUTPUT'])
+        cls.extraction = next(r for r in records if r['status'] == 'written' and Path(r['source']).name == 'edit_list.mp4'
+                              and r['args'] == ['-i', 'INPUT', '-vn', '-c:a', 'copy', 'OUTPUT'])
 
     def test_a_late_copy_passes_here_and_fails_the_registered_oracle(self):
         self.assertEqual(flac_concat_ci.current_oracle(self.record, self.tools), [])
         self.assertTrue(copy_check.oracle(self.record, self.tools))
+
+    def test_a_late_extraction_passes_here_and_fails_with_other_times_or_bytes(self):
+        self.assertEqual(flac_concat_ci.current_oracle(self.extraction, self.tools), [])
+        self.assertTrue(copy_check.oracle(self.extraction, self.tools))
+        original = Path(self.extraction['output']).read_bytes()
+        length = edit_list(original, 0) + 16
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, at, value in (('sample', original.index(b'mdat') + 40, original[original.index(b'mdat') + 40] ^ 1),
+                                    ('media time', length + 7, original[length + 7] ^ 1),
+                                    ('length', length + 2, original[length + 2] ^ 1)):
+                with self.subTest(fault=name):
+                    changed = copy.deepcopy(self.extraction)
+                    changed['output'] = str(Path(temporary) / 'fault.m4a')
+                    Path(changed['output']).write_bytes(original[:at] + bytes([value]) + original[at + 1:])
+                    self.assertTrue(flac_concat_ci.current_oracle(changed, self.tools))
 
     def test_a_copy_with_other_times_or_bytes_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

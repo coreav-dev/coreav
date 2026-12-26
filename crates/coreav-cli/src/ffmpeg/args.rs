@@ -196,6 +196,10 @@ pub struct Encoding {
     pub preset: Option<String>,
     /// `-g`.
     pub gop: Option<String>,
+    /// `-profile:v`.
+    pub profile: Option<String>,
+    /// `-level` or `-level:v`.
+    pub level: Option<String>,
     /// `-threads` after the input.
     pub threads: Option<String>,
     /// `-vf` or `-filter:v`.
@@ -214,6 +218,39 @@ pub struct Encoding {
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
     pub passthrough: bool,
+    /// Not an option: the pixel shape, if any, that an H.264 stream which
+    /// leaves its file has to state itself.
+    pub stream_shape: Option<Option<(u32, u32)>>,
+}
+
+impl Encoding {
+    /// Whether `-g`, `-profile:v` or `-level` is given.
+    pub fn constrains(&self) -> bool {
+        [&self.gop, &self.profile, &self.level]
+            .into_iter()
+            .any(Option::is_some)
+    }
+}
+
+/// The options of the `hls` muxer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hls {
+    /// `-hls_time`, in microseconds.
+    pub time: u64,
+    /// `-hls_list_size`: the most segments a playlist names, 0 for all.
+    pub list_size: usize,
+    /// `-start_number`: the number of the first segment.
+    pub start_number: u64,
+}
+
+impl Default for Hls {
+    fn default() -> Self {
+        Self {
+            time: 2_000_000,
+            list_size: 5,
+            start_number: 0,
+        }
+    }
 }
 
 /// What `-y` and `-n` say about an existing output.
@@ -319,6 +356,8 @@ pub struct Command {
     pub input: String,
     /// What [`stdin`] input was stored as, to be read in its place.
     pub stored: Option<Stored>,
+    /// Whether `-loglevel` shows warnings.
+    pub warnings: bool,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -335,6 +374,9 @@ pub struct Command {
     pub output: String,
     /// How the output is written.
     pub muxer: Muxer,
+    /// The output is an HLS playlist, whose segments come from what
+    /// [`Self::muxer`] (then MP4) would write.
+    pub hls: Option<Hls>,
     /// `-ss` after `-i`: output seeking.
     pub seek: Option<Rational>,
     /// `-t` after `-i`.
@@ -486,6 +528,12 @@ const PER_FILE: &[(&str, Arity)] = &[
     ("-q", Arity::Value),
     ("-preset", Arity::Value),
     ("-g", Arity::Value),
+    ("-profile:v", Arity::Value),
+    ("-level", Arity::Value),
+    ("-level:v", Arity::Value),
+    ("-hls_time", Arity::Value),
+    ("-hls_list_size", Arity::Value),
+    ("-start_number", Arity::Value),
     ("-vf", Arity::Value),
     ("-filter:v", Arity::Value),
     ("-s", Arity::Value),
@@ -527,8 +575,6 @@ const REFUSED: &[(&str, &str)] = &[
     ),
     ("-segment_list", "segment lists are not native yet"),
     ("-shortest", "-shortest is not native yet"),
-    ("-hls_time", "HLS output is not native yet"),
-    ("-hls_list_size", "HLS output is not native yet"),
 ];
 
 fn not_native(option: &str, value: Option<&str>, why: &str) -> Refusal {
@@ -1022,8 +1068,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         outputs,
         yes,
         no,
-        ..
+        level,
     } = grouped;
+    let level = crate::ffprobe::args::loglevel(level).ok().flatten();
     let overwrite = match (yes, no) {
         (true, true) => return Err(usage("Error, both -y and -n supplied. Exiting.")),
         (true, false) => Overwrite::Yes,
@@ -1069,10 +1116,22 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         None => extension_muxer(output) == Some(Muxer::Mpegts),
         _ => false,
     };
+    let playlist = match format {
+        Some(format) => format == "hls",
+        None => std::path::Path::new(output)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("m3u8")),
+    };
     transport_options(&input_options, &output_options, transport)?;
+    if playlist && output.starts_with("file:") {
+        return Err(Refusal::not_native(
+            "an HLS playlist named with a protocol, which its lines repeat",
+        ));
+    }
     let mut command = Command {
         input: file_path(input),
         stored: None,
+        warnings: level.is_none_or(|level| level >= 24),
         more_inputs,
         demuxer: None,
         input_seek: None,
@@ -1081,6 +1140,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         input_threads: None,
         output: file_path(output),
         muxer: Muxer::Mp4,
+        hls: playlist.then(Hls::default),
         sample_rate: None,
         channels: None,
         seek: None,
@@ -1224,6 +1284,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-b:v" => encoding.bitrate = value,
             "-preset" => encoding.preset = value,
             "-g" => encoding.gop = value,
+            "-profile:v" => encoding.profile = value,
+            "-level" | "-level:v" => encoding.level = value,
             "-vf" | "-filter:v" => encoding.filter = value,
             "-s" => encoding.size = value,
             "-pix_fmt" => encoding.pixel_format = value,
@@ -1262,6 +1324,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 | "-b:v"
                 | "-preset"
                 | "-g"
+                | "-profile:v"
+                | "-level"
+                | "-level:v"
                 | "-vf"
                 | "-filter:v"
                 | "-s"
@@ -1406,6 +1471,37 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 });
             }
             "-segment_format" => segment_format = Some(text),
+            "-hls_time" | "-hls_list_size" | "-start_number" => {
+                let Some(hls) = command.hls.as_mut() else {
+                    return Err(not_native(option, None, "it is an option of the hls muxer"));
+                };
+                let outside = || {
+                    not_native(
+                        option,
+                        Some(text),
+                        "a value outside the native numeric syntax",
+                    )
+                };
+                if option == "-hls_time" {
+                    let time = time(option, text)?;
+                    let micros = time
+                        .num
+                        .checked_mul(1_000_000)
+                        .map(|n| n / i128::from(time.den));
+                    hls.time = micros
+                        .and_then(|micros| u64::try_from(micros).ok())
+                        .ok_or_else(outside)?;
+                } else {
+                    let number = text.parse::<u32>().map_err(|_| outside())?;
+                    if option == "-start_number" {
+                        hls.start_number = number.into();
+                    } else {
+                        // FFmpeg takes no more than an `int` holds.
+                        let number = i32::try_from(number).map_err(|_| outside())?;
+                        hls.list_size = usize::try_from(number).map_err(|_| outside())?;
+                    }
+                }
+            }
             "-threads" => {
                 threads(text)?;
                 command.encoding.threads = Some(text.to_owned());
@@ -1440,7 +1536,11 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             }
         }
     }
-    command.muxer = muxer(format, output)?;
+    if command.hls.is_none() {
+        command.muxer = muxer(format, output)?;
+    } else if movflags || command.experimental || command.aac_filter {
+        return Err(Refusal::not_native("these options on HLS output"));
+    }
     if movflags && command.muxer == Muxer::Flv {
         return Err(not_native(
             "-movflags",
@@ -2260,6 +2360,7 @@ mod tests {
     fn libx264_commands_keep_their_encoder_options() {
         let c = parse(&args(
             "-noautorotate -i in.mp4 -c copy -c:v libx264 -crf 19 -preset slow -preset fast -b:v 1M \
+             -profile:v main -level 3 -level:v 4.1 \
              -g 10 -g 48 -vf scale=-2:360 -s 640x360 -pix_fmt yuv420p -threads 2 -vsync 0 out.mp4",
         ))
         .unwrap();
@@ -2279,11 +2380,14 @@ mod tests {
                 bitrate: text("1M"),
                 preset: text("fast"),
                 gop: text("48"),
+                profile: text("main"),
+                level: text("4.1"),
                 threads: text("2"),
                 filter: text("scale=-2:360"),
                 size: text("640x360"),
                 pixel_format: text("yuv420p"),
                 passthrough: true,
+                stream_shape: None,
                 audio_bitrate: None,
                 audio_quality: None,
                 opus: Vec::new(),

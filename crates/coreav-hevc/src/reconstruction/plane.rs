@@ -1,5 +1,6 @@
 use crate::{Error, Result};
 use coreav_kernels_hevc as kernels;
+use std::sync::Arc;
 
 /// One component of a picture that later pictures predict from.
 ///
@@ -8,9 +9,12 @@ use coreav_kernels_hevc as kernels;
 /// most the picture's bit depth, and no kernel takes samples out of it. With debug assertions,
 /// `check` verifies that before it extends the checked part. Writing samples ends the checked
 /// part where the write starts.
+///
+/// A frame that the caller holds can share the samples. They are written only while nothing else
+/// refers to them.
 #[derive(Debug)]
 pub(crate) struct ReferencePlane<S> {
-    samples: Box<[S]>,
+    samples: Arc<Vec<S>>,
     checked: u32,
     depth: kernels::BitDepth,
 }
@@ -19,7 +23,7 @@ impl<S: kernels::Sample> ReferencePlane<S> {
     /// Takes samples that have not been checked.
     pub(super) fn unchecked(samples: Vec<S>, depth: kernels::BitDepth) -> Self {
         Self {
-            samples: samples.into_boxed_slice(),
+            samples: Arc::new(samples),
             checked: 0,
             depth,
         }
@@ -51,7 +55,7 @@ impl<S: kernels::Sample> ReferencePlane<S> {
     pub(super) fn write(&mut self, start: usize, samples: &[S]) -> Result<()> {
         let target = start
             .checked_add(samples.len())
-            .and_then(|end| self.samples.get_mut(start..end))
+            .and_then(|end| Arc::get_mut(&mut self.samples)?.get_mut(start..end))
             .ok_or(Error::InvalidData("reference_sample_write"))?;
         self.checked = self.checked.min(u32::try_from(start).unwrap_or(u32::MAX));
         target.copy_from_slice(samples);
@@ -79,7 +83,17 @@ impl<S: kernels::Sample> ReferencePlane<S> {
     }
 
     pub(super) fn into_samples(self) -> Vec<S> {
-        self.samples.into_vec()
+        Arc::unwrap_or_clone(self.samples)
+    }
+
+    /// The samples, for a frame that keeps them after the decoder drops this picture.
+    pub(super) fn share(&self) -> Arc<Vec<S>> {
+        Arc::clone(&self.samples)
+    }
+
+    /// Whether nothing else refers to the samples, so that another picture can use the memory.
+    pub(super) fn is_unshared(&mut self) -> bool {
+        Arc::get_mut(&mut self.samples).is_some()
     }
 
     #[cfg(test)]
@@ -90,7 +104,7 @@ impl<S: kernels::Sample> ReferencePlane<S> {
     #[cfg(test)]
     pub(crate) fn samples_mut(&mut self) -> &mut [S] {
         self.checked = 0;
-        &mut self.samples
+        Arc::make_mut(&mut self.samples).as_mut_slice()
     }
 }
 
@@ -112,7 +126,7 @@ impl<S: PartialEq> PartialEq for ReferencePlane<S> {
 #[cfg(test)]
 impl<S: PartialEq> PartialEq<Vec<S>> for ReferencePlane<S> {
     fn eq(&self, other: &Vec<S>) -> bool {
-        *self.samples == **other
+        *self.samples == *other
     }
 }
 
@@ -177,7 +191,7 @@ mod tests {
         let depth = kernels::BitDepth::new(8)?;
         let mut plane = ReferencePlane::unchecked(vec![255; 32 * 32], depth);
         plane.check(20 * 32)?;
-        plane.samples[3 * 32 + 9] = 256;
+        Arc::make_mut(&mut plane.samples)[3 * 32 + 9] = 256;
         for rows in [8, 19, 20] {
             assert!(interpolate(&plane, rows).is_ok(), "{rows}");
         }

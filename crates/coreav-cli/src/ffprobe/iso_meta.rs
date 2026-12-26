@@ -51,7 +51,7 @@
 //! was not established.
 
 use super::model::{Value, s, time};
-use super::{Chapter, Entries};
+use super::{Chapter, Entries, iso_speakers};
 use crate::error::Failure;
 use coreav_isobmff::metadata::{
     self, Item, ItemData, ItemValue, ListKey, ListPlace, Metadata, SampleEntry, TimecodeEntry,
@@ -79,17 +79,17 @@ pub struct IsoMeta {
     /// Per track: `extradata_size` as `ffprobe` prints it, `None` where it
     /// prints no `extradata_size`.
     pub extradata_sizes: Vec<Option<usize>>,
-    /// The chapters `ffprobe` lists (`-show_chapters`).
-    pub chapters: Vec<Chapter>,
+    /// The chapters `ffprobe` lists (`-show_chapters`), for [`with_ends`].
+    pub chapters: Vec<Listed>,
+    /// A chapter of a text track is not in `chapters` for a limit.
+    pub chapters_incomplete: bool,
     /// Per track: what a protected sample entry wraps.
     pub protected: Vec<Option<Protected>>,
     /// Per track: a timecode entry's `timescale` and `frameDuration`, the
     /// rate `ffprobe` prints as its stream's `avg_frame_rate`, unreduced.
     pub timecode_rates: Vec<Option<(u32, u32)>>,
-    /// Per track: for the integer and floating-point PCM entries of
-    /// ISO/IEC 23003-5 (`ipcm`, `fpcm`), the channel layout `ffprobe`
-    /// names from their `chnl` box, `Some(None)` when it names none.
-    pub pcm_layouts: Vec<Option<Option<&'static str>>>,
+    /// Per track: the channel layout of [`iso_speakers::layout`].
+    pub pcm_layouts: Vec<Option<Option<String>>>,
     /// Per track: the field order a QuickTime `fiel` box of the sample
     /// entry states.
     pub field_orders: Vec<Option<&'static str>>,
@@ -125,7 +125,7 @@ pub struct StreamMeta {
     /// See [`IsoMeta::field_orders`].
     pub field_order: Option<&'static str>,
     /// See [`IsoMeta::pcm_layouts`].
-    pub pcm_layout: Option<Option<&'static str>>,
+    pub pcm_layout: Option<Option<String>>,
     /// The disposition flags in `ffprobe`'s order.
     pub disposition: Entries,
     /// `extradata_size`, `None` where `ffprobe` prints none.
@@ -290,7 +290,10 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             ),
             extradata_size: track.sample_entry.as_ref().and_then(extradata_size),
             protected: track.sample_entry.as_ref().and_then(protected),
-            pcm_layout: track.sample_entry.as_ref().and_then(pcm_layout),
+            pcm_layout: track
+                .sample_entry
+                .as_ref()
+                .and_then(|entry| iso_speakers::layout(entry, kept?.description.channels?)),
             field_order: track.sample_entry.as_ref().and_then(field_order),
             timecode_rate: track
                 .sample_entry
@@ -308,6 +311,13 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             matches!(&item.value, ItemValue::ListItem { data, .. }
                 if data.iter().any(|data| data.value.len() as u64 + 8 > limits.max_box_bytes))
         });
+    let (listed, chapters_incomplete) = chapters(
+        &chapter_list,
+        &meta,
+        &mut *source,
+        limits,
+        &mut summary_complete,
+    )?;
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
         tags_complete: meta.complete_but_covers
@@ -319,14 +329,8 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,
-        chapters: chapters(
-            movie,
-            &chapter_list,
-            &meta,
-            &mut *source,
-            limits,
-            &mut summary_complete,
-        )?,
+        chapters: listed,
+        chapters_incomplete,
         summary_complete,
         chapter_pictures,
         protection_headers: meta.protection_headers > 0,
@@ -1137,54 +1141,6 @@ fn field_order(entry: &SampleEntry) -> Option<&'static str> {
     }
 }
 
-/// The channel layout of an `ipcm` or `fpcm` entry (ISO/IEC 23003-5),
-/// from its `chnl` box (ISO/IEC 14496-12 12.2.4): none without the box
-/// (`ffmpeg` writes none for mono), else the layout of its
-/// `definedLayout` (a `ChannelConfiguration` of ISO/IEC 23091-3) or of
-/// its explicit speaker positions. The table is what `ffprobe` names on
-/// files `ffmpeg` wrote with each of its named layouts; anything else is
-/// not named.
-fn pcm_layout(entry: &SampleEntry) -> Option<Option<&'static str>> {
-    if !matches!(&entry.kind.0, b"ipcm" | b"fpcm") {
-        return None;
-    }
-    let Some(chnl) = entry.children.iter().find(|c| c.kind.0 == *b"chnl") else {
-        return Some(None);
-    };
-    // Version 0 and a channel structure (`stream_structure` 1).
-    let Some([0, _, _, _, 1, defined, positions @ ..]) = chnl.payload.get(..) else {
-        return Some(None);
-    };
-    Some(match (defined, positions) {
-        (2, _) => Some("stereo"),
-        (3, _) => Some("3.0"),
-        (4, _) => Some("4.0"),
-        (5, _) => Some("5.0(side)"),
-        (6, _) => Some("5.1(side)"),
-        (7, _) => Some("7.1(wide-side)"),
-        (9, _) => Some("3.0(back)"),
-        (10, _) => Some("quad(side)"),
-        (11, _) => Some("6.1"),
-        (12, _) => Some("7.1"),
-        (13, _) => Some("22.2"),
-        (14, _) => Some("5.1.2"),
-        (0, [0, 1, 3]) => Some("2.1"),
-        (0, [0, 1, 8, 9]) => Some("quad"),
-        (0, [0, 1, 2, 3]) => Some("3.1"),
-        (0, [0, 1, 2, 8, 9]) => Some("5.0"),
-        (0, [0, 1, 2, 3, 10]) => Some("4.1"),
-        (0, [0, 1, 2, 3, 8, 9]) => Some("5.1"),
-        (0, [0, 1, 2, 10, 13, 14]) => Some("6.0"),
-        (0, [0, 1, 2, 3, 8, 9, 10]) => Some("6.1(back)"),
-        (0, [0, 1, 2, 8, 9, 13, 14]) => Some("7.0"),
-        (0, [0, 1, 2, 3, 8, 9, 6, 7]) => Some("7.1(wide)"),
-        (0, [0, 1, 2, 8, 9, 10]) => Some("hexagonal"),
-        (0, [0, 1, 2, 8, 9, 10, 13, 14]) => Some("octagonal"),
-        (0, [0, 1, 2, 3, 8, 9, 13, 14, 17, 18, 20, 21]) => Some("7.1.4"),
-        _ => None,
-    })
-}
-
 /// The size of the extradata `ffprobe` gives the stream.
 fn extradata_size(entry: &SampleEntry) -> Option<usize> {
     let child = |kind: &[u8; 4]| {
@@ -1344,17 +1300,16 @@ fn chapter_list(meta: &Metadata) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// The chapters: those of the text tracks of the chapter list
-/// ([`chapter_list`]) when they have any, else those of the Nero chapter
-/// list.
+/// The chapters: those of the Nero chapter list, each replaced by the one of
+/// its number in the text tracks of the chapter list ([`chapter_list`]), and
+/// whether one of those is left out for a limit.
 fn chapters<S: Source>(
-    movie: &Movie,
     list: &[u32],
     meta: &Metadata,
     source: &mut S,
     limits: &Limits,
     summary_complete: &mut bool,
-) -> Result<Vec<Chapter>, Failure> {
+) -> Result<(Vec<Listed>, bool), Failure> {
     let text_limits = coreav_text::TextLimits::default();
     // Every referenced text track in turn, each chapter replacing the one
     // of the same number before it (found black box: of `chap` 2, 1 with
@@ -1368,36 +1323,60 @@ fn chapters<S: Source>(
         }
     }
     ids.reverse();
-    // The title bytes limit holds for the merged list too: a track whose
-    // chapters would take it over, with what they replace and what they
-    // keep, is left out, as a track over the limit on its own is.
-    let mut listed: Vec<Chapter> = Vec::new();
-    let mut title_sizes: Vec<u64> = Vec::new();
+    // The title bytes limit holds for the merged list too. The chapters of a
+    // track up to a limit replace those before them, and the rest of the list
+    // stays. Where there is no list yet, a track over a limit is left out.
+    let mut listed: Vec<Listed> = meta
+        .nero_chapters
+        .iter()
+        .flatten()
+        .map(|c| Listed {
+            den: NERO_DEN,
+            start: i64::try_from(c.start).unwrap_or(i64::MAX),
+            end: None,
+            title: utf8(&c.title),
+        })
+        .collect();
     let mut title_bytes = 0u64;
+    let mut incomplete = false;
     let read =
         coreav_text::read_chapter_tracks(&mut *source, &ids, limits, &text_limits, |result| {
             match result {
-                Ok(list) => {
-                    let replaced: u64 = title_sizes.iter().take(list.chapters.len()).sum();
-                    let added: u64 = list.chapters.iter().map(|c| c.title.len() as u64).sum();
-                    let merged = title_bytes.saturating_sub(replaced).saturating_add(added);
-                    if merged > text_limits.max_title_bytes {
+                Ok((list, exceeded)) => {
+                    if exceeded.is_some() {
                         *summary_complete = false;
-                        return ControlFlow::Continue(());
+                        incomplete = true;
+                        if listed.is_empty() {
+                            return ControlFlow::Continue(());
+                        }
                     }
-                    title_bytes = merged;
                     let den = i64::from(list.timescale.max(1));
+                    let size = |chapter: &Listed| match chapter.end {
+                        Some(_) => chapter.title.len() as u64,
+                        None => 0,
+                    };
+                    let kept: u64 = listed.iter().skip(list.chapters.len()).map(size).sum();
+                    let added: u64 = list.chapters.iter().map(|c| c.title.len() as u64).sum();
+                    let all_fit = kept.saturating_add(added) <= text_limits.max_title_bytes;
                     for (n, c) in list.chapters.iter().enumerate() {
+                        let replaced = listed.get(n).map_or(0, size);
                         let start = crate::time::rounded(c.start).unwrap_or(0);
-                        let end = crate::time::rounded(c.end).unwrap_or(start);
-                        let one = chapter(n, den, start, end, &c.title);
-                        let size = c.title.len() as u64;
-                        match (listed.get_mut(n), title_sizes.get_mut(n)) {
-                            (Some(slot), Some(slot_size)) => (*slot, *slot_size) = (one, size),
-                            _ => {
-                                listed.push(one);
-                                title_sizes.push(size);
-                            }
+                        let one = Listed {
+                            den,
+                            start,
+                            end: Some(crate::time::rounded(c.end).unwrap_or(start)),
+                            title: c.title.clone(),
+                        };
+                        let merged = (title_bytes - replaced).saturating_add(size(&one));
+                        if !all_fit && merged > text_limits.max_title_bytes {
+                            *summary_complete = false;
+                            incomplete = true;
+                            break;
+                        }
+                        title_bytes = merged;
+                        match listed.get_mut(n) {
+                            Some(slot) => *slot = one,
+                            None => listed.push(one),
                         }
                     }
                     ControlFlow::Continue(())
@@ -1422,33 +1401,49 @@ fn chapters<S: Source>(
     if chapter_read_failed {
         *summary_complete = false;
     }
-    if !listed.is_empty() {
-        return Ok(listed);
-    }
-    let Some(list) = &meta.nero_chapters else {
-        return Ok(Vec::new());
-    };
-    const DEN: i64 = 10_000_000;
-    let duration = movie
-        .ffprobe_format_duration_micros()
-        .and_then(|us| i64::try_from(us).ok())
-        .and_then(|us| us.checked_mul(10));
-    let starts: Vec<i64> = list
-        .iter()
-        .map(|c| i64::try_from(c.start).unwrap_or(i64::MAX))
-        .collect();
-    Ok(list
-        .iter()
-        .enumerate()
-        .map(|(id, c)| {
-            let start = starts.get(id).copied().unwrap_or(0);
-            let end = starts.get(id + 1).copied().or(duration).unwrap_or(start);
-            chapter(id, DEN, start, end, &utf8(&c.title))
-        })
-        .collect())
+    Ok((listed, incomplete))
 }
 
-fn chapter(id: usize, den: i64, start: i64, end: i64, title: &str) -> Chapter {
+/// Ticks of a Nero chapter list in a second.
+const NERO_DEN: i64 = 10_000_000;
+
+/// A chapter in ticks of `1 / den` seconds. A Nero list states no ends.
+#[derive(Clone, Debug)]
+pub struct Listed {
+    den: i64,
+    start: i64,
+    end: Option<i64>,
+    title: String,
+}
+
+/// These chapters of a file with this start and duration in microseconds, those
+/// without an end up to the next start in time, whichever list that is from,
+/// or the end of the file.
+pub fn with_ends(timing: (Option<i64>, Option<i64>), listed: Vec<Listed>) -> Vec<Chapter> {
+    let (start, duration) = timing;
+    let end = duration
+        .and_then(|us| us.checked_add(start.unwrap_or(0)))
+        .and_then(|us| us.checked_mul(10));
+    let times: Vec<_> = listed
+        .iter()
+        .zip(0..)
+        .map(|(c, id)| (rescaled(c.start, c.den), id, c.end))
+        .collect();
+    let ends = super::chapter_ends(&times, end);
+    let chapters = listed.into_iter().zip(ends).enumerate();
+    chapters
+        .map(|(id, (c, end))| chapter(id, c.den, c.start, end, c.title))
+        .collect()
+}
+
+/// Ticks of `1 / den` seconds in those of a Nero list, to the nearest.
+fn rescaled(ticks: i64, den: i64) -> i64 {
+    let ticks = i128::from(ticks) * i128::from(NERO_DEN) * 2 + i128::from(den);
+    let ticks = ticks.div_euclid(2 * i128::from(den));
+    i64::try_from(ticks).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
+}
+
+fn chapter(id: usize, den: i64, start: i64, end: i64, title: String) -> Chapter {
     Chapter {
         entries: vec![
             ("id", Value::Int(i64::try_from(id).unwrap_or(i64::MAX))),
@@ -1458,7 +1453,7 @@ fn chapter(id: usize, den: i64, start: i64, end: i64, title: &str) -> Chapter {
             ("end", Value::Int(end)),
             ("end_time", time(end, 1, den)),
         ],
-        tags: vec![("title".to_owned(), title.to_owned())],
+        tags: vec![("title".to_owned(), title)],
     }
 }
 

@@ -1,6 +1,6 @@
 # H.264 and AAC copy into MPEG-TS
 
-`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with two exceptions: the time of audio after a gap ("Times and order") and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
+`coreav ffmpeg -i in.mp4 -c copy -f mpegts out.ts` copies one H.264 stream and at most one AAC-LC stream of an MP4 file into a transport stream. The packets read back from it, their bytes, times, durations, flags and order, are those of the pinned FFmpeg 9.0.2, with three exceptions: the time of audio after a gap and of a file cut inside its last audio frame ("Times and order"), and the place of the last audio ("Transport packets"). The output is written as the source is read, so memory grows only with the sample tables of the file.
 
 ## What is copied
 
@@ -19,7 +19,7 @@
 
 FFmpeg's observed behavior, reproduced because every packet read back depends on it:
 
-- The start of the file is the earliest start of its streams, copied or not, in whole microseconds. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
+- The start of the file is the earliest start of its audio and video, copied or not, in whole microseconds. Another stream sets it where it starts less than one second before them. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
 - The output starts at 126,000 ticks (1.4 s), where the earliest decode time stands if it is before the start of the file, and else the start of the file.
 - An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start. Of an audio that ends before that, the last frame is written.
 - An edit that starts between two frames is left to FFmpeg, which moves the video to its start but not the audio.
@@ -27,6 +27,10 @@ FFmpeg's observed behavior, reproduced because every packet read back depends on
 - Audio frames share PES packets, and only the first has a time. The others follow it without a gap. A PES packet ends when the next frame, with its 7-byte ADTS header, would take it past 2,930 bytes, or starts 0.35 s or more after its first one. It is written then, so it follows the video packets before that frame.
 
 **Audio after a gap differs from FFmpeg.** Where a frame starts later than the frames before it last, it starts a PES packet and so has its own time, as H.222.0 2.7.5 requires after a decoding discontinuity. FFmpeg keeps such a frame in the same PES packet, and a reader then places it and the frames up to the next stated time too early, by up to the 0.35 s that a PES packet spans. Gaps of this kind come from cut or dropped audio, and from files that FFmpeg writes with `-use_editlist 0`, whose first audio frame lasts longer than its samples. Rounding is not a gap: a frame may be late by one tick of the file's clock and two of 90 kHz. A frame that starts before the end of the frames ahead of it stays in their PES packet, as with FFmpeg, and a reader places it at that end.
+
+**A cut inside the last audio frame differs too.** With `-ss 1.995 -c:v libx264 -c:a copy` and 2 s of audio, the audio from before the cut is all that the file has, and it starts about a second before the video. FFmpeg warns of times that do not increase and squeezes that audio into 43 ms, which moves the video to the start. Here both streams keep the times of the source.
+
+Where every stream starts late, the audio can be two ticks (0.02 ms) later than FFmpeg's. This was seen only in files written with `-use_editlist 0 -avoid_negative_ts make_non_negative`.
 
 At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for the frames of a PES packet when they are grouped in another way.
 
@@ -47,10 +51,10 @@ The writer keeps these rules of H.222.0 and stops with an error where a file wou
 - Continuity counters advance with each payload (2.4.3.3).
 - PAT and PMT come at least every 0.5 s.
 - A video whose SPS states no timing has an AVC timing and HRD descriptor in the PMT (2.6.66). FFmpeg writes none. Where every frame lasts equally long, the descriptor gives the clock: two ticks a frame, from the sample table. Otherwise it only says that no timing is known, because the file does not tell which clock the stream was coded for. The same holds where the SPS has HRD parameters or announces picture timing messages, which count in ticks of that clock, and where the clock would be faster than 27 MHz. It never claims a fixed frame rate or a buffer schedule.
-- Every PES packet ends before the decode time of its first frame, counted between the clocks before and after it. What follows the last clock has no arrival time to check. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it, and those before a gap in the audio at the end of the gap. Here they are written in time. That is the exception for the order: the frames and their times are the same.
+- Every PES packet ends before the decode time of its first frame, counted between the clocks before and after it. What follows the last clock has no arrival time to check. FFmpeg writes the last audio frames after all the video, which is too late when the audio ends 0.35 s or more before it, and those before a gap in the audio at the end of the gap. Here they are written in time. That is the exception for the order: the frames and their times are the same. Written that late, 0.2 s of audio beside 15 s of video reaches the decoder about 14 s after its time, and its buffer runs empty, which 2.4.2 does not allow.
 - Where the audio starts long before the video, the clock starts with the audio. FFmpeg states none until the first video packet.
 
-FFmpeg sets the random access indicator also on some I pictures that are not IDR pictures, in streams with one reference frame. Here only sync samples of the source have it. The packets read back are the same.
+The random access indicator stands where FFmpeg sets it: at IDR pictures, at recovery points, and at I pictures of streams that keep at most one reference frame. The list of sync samples in the file does not count.
 
 **One rule stays broken, as in FFmpeg's output.** Video with frames more than 0.7 s apart must state a clock in the stream or in the descriptor (2.7.4). Where the SPS states none and the descriptor cannot give one, as above, the copy has none.
 

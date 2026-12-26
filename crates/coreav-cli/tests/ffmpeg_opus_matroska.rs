@@ -875,6 +875,22 @@ fn late_audio_keeps_its_start_in_webm() {
     assert_eq!(read["packets"][0]["pts"], 673);
 }
 
+/// WebM has no FlagOriginal. MP4 states a dub in a box of its own, for which
+/// the whole command goes to the fallback.
+#[test]
+fn a_dub_from_matroska_is_encoded() {
+    let fixture = fixture("dub");
+    let dir = &fixture.0;
+    let copy = ["-c", "copy", "-disposition:a", "dub", "dub.mkv"];
+    oracle(dir, &[&["-i", "in.mkv"], &copy[..]].concat());
+    compare(dir, &["-i", "dub.mkv"], "webm");
+    let copy = ["-vn", "-c", "copy", "-disposition:a", "dub", "dub.mp4"];
+    oracle(dir, &[&["-i", "in.mp4"], &copy[..]].concat());
+    let refused = coreav(dir, &["-i", "dub.mp4", "refused.webm"]);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("source dispositions"));
+    assert!(!dir.join("refused.webm").exists());
+}
+
 /// The oracle cannot go back to write the encoded duration into a pipe.
 #[test]
 fn webm_goes_to_standard_output_whole() {

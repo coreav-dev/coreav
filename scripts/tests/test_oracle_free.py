@@ -101,7 +101,7 @@ class ExplicitSelection(unittest.TestCase):
 
     def test_encode_limit_fixture_tests_are_excluded_on_unregistered_platforms(self):
         for target in ('ffmpeg_encode_limits', 'ffmpeg_flv', 'ffmpeg_mp3_mp4', 'ffmpeg_pcm_mp4_video', 'ffmpeg_encode_seek',
-                       'ffmpeg_several_outputs', 'ffmpeg_gop'):
+                       'ffmpeg_several_outputs', 'ffmpeg_gop', 'ffmpeg_hls'):
             source = (ROOT / f'crates/coreav-cli/tests/{target}.rs').read_text()
             names = re.findall(r'#\[test\]\s*fn\s+(\w+)', source)
             self.assertTrue(names)

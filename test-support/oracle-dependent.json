@@ -168,7 +168,8 @@
     "gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does",
     "gop_lengths_leave_inputs_that_only_ffmpeg_reads_to_the_fallback",
     "gop_lengths_match_the_pinned_ffmpeg",
-    "other_gop_lengths_refuse_without_touching_the_destination"
+    "other_gop_lengths_refuse_without_touching_the_destination",
+    "unusual_rates_encode_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_input_seek.rs": [
     "audio_bearing_input_seek_matches_complete_packets_and_presented_samples",
@@ -177,6 +178,7 @@
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
+    "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
@@ -186,8 +188,16 @@
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
+    "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
+    "a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does",
+    "a_copy_of_audio_that_starts_before_zero_starts_as_the_oracles_does",
+    "a_copy_that_leaves_tags_out_says_so_unless_told_not_to",
+    "a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does",
     "a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does",
+    "a_late_file_with_only_a_nero_list_keeps_its_chapters",
+    "a_late_video_after_an_early_subtitle_is_copied_into_mp4",
     "a_map_selects_by_the_tags_that_a_long_one_leaves",
+    "a_subtitle_before_zero_does_not_move_the_copied_video",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",
@@ -205,6 +215,16 @@
     "aac_copy_is_exactly_clocked_or_preserved_fallback",
     "one_tick_source_changes_refuse_without_changing_fallback",
     "unselected_aac_and_iso_copy_keep_their_native_paths"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_hls.rs": [
+    "a_file_with_the_temporary_name_of_an_encode_is_kept",
+    "a_stopped_command_leaves_no_playlist_of_two_runs",
+    "a_stream_states_the_pixel_shape_that_ffmpeg_finds",
+    "copies_match_the_pinned_ffmpeg",
+    "each_segment_decodes_alone",
+    "encodes_match_the_pinned_ffmpeg",
+    "existing_files_are_replaced_together_or_not_at_all",
+    "what_would_differ_is_left_to_the_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_mp3_mp4.rs": [
     "boundary_lengths_keep_whole_frames_and_the_presented_samples",
@@ -281,6 +301,7 @@
     "the_encoder_rate_is_the_oracles"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "a_dub_from_matroska_is_encoded",
     "a_language_tag_in_capitals_is_the_stream_language",
     "a_last_packet_of_less_than_half_a_tick_adds_no_time",
     "a_long_title_displaces_no_other_tag",
@@ -373,12 +394,31 @@
     "a_time_code_counts_frames_in_the_digits_its_rate_needs",
     "a_pipe_lacks_what_ffprobe_would_have_to_go_back_for",
     "a_pipe_that_cat_writes_can_be_read_again_in_part",
+    "a_nero_chapter_stands_where_the_text_track_has_none",
+    "each_quicktime_metadata_box_has_its_own_keys",
     "many_values_of_a_long_key_are_joined_once",
     "one_edit_is_listed_between_the_key_frames_shown_around_it",
     "one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start"
   ],
   "crates/coreav-cli/tests/ffprobe_stdin.rs": [
     "structured_stdin_and_complete_pinned_replay"
+  ],
+  "crates/coreav-cli/tests/ffprobe_ts_frame_rates.rs": [
+    "a_bit_rate_below_one_is_not_available_as_in_the_pinned_ffmpeg",
+    "a_repeated_picture_and_an_unused_clock_leave_the_h264_rates_alone",
+    "an_h264_stream_beside_a_slow_one_keeps_its_average",
+    "h264_averages_after_a_step_back_that_differ_from_the_pinned_ffmpeg",
+    "h264_field_pictures_keep_their_rates_and_duration",
+    "h264_packets_and_their_average_follow_each_pictures_clock_as_the_pinned_ffmpeg_has_them",
+    "h264_pictures_without_a_time_take_their_stated_delays_as_the_pinned_ffmpeg_has_them",
+    "h264_rates_end_with_the_picture_past_five_million_bytes_as_the_pinned_ffmpeg_has_them",
+    "h264_rates_follow_the_clock_and_the_times_as_the_pinned_ffmpeg_has_them",
+    "h264_repeated_pictures_and_fields_count_in_the_average_as_the_pinned_ffmpeg_has_it",
+    "h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_has_it",
+    "h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg",
+    "h264_without_a_clock_averages_the_decoding_times_that_the_pinned_ffmpeg_rebuilds",
+    "joined_h264_clips_timed_in_milliseconds_keep_their_average_as_the_pinned_ffmpeg_has_it",
+    "the_input_summary_has_the_h264_rates_of_the_pinned_ffmpeg"
   ],
   "crates/coreav-cli/tests/frame_handoff.rs": [
     "shared_and_copied_handoffs_produce_identical_files"
@@ -390,6 +430,14 @@
     "audio_beside_an_encoded_video_is_native_too",
     "every_other_command_keeps_its_bytes",
     "native_files_have_the_packets_and_times_of_libopus_files"
+  ],
+  "crates/coreav-cli/tests/pcm_speakers.rs": [
+    "channel_configurations_and_positions_name_the_oracles_speakers",
+    "every_core_audio_tag_names_the_oracles_speakers",
+    "labels_and_bitmaps_name_the_oracles_speakers",
+    "later_core_audio_tags_and_labels_name_apples_speakers",
+    "many_wave_boxes_are_each_read_once",
+    "pcm_that_ffmpeg_writes_keeps_the_oracles_layout"
   ],
   "crates/coreav-cli/tests/probe_tuning.rs": [
     "probe_defaults_leave_pinned_output_byte_identical"

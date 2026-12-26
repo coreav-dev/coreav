@@ -48,8 +48,8 @@ use crate::audio::{
     AudioEnd, AudioPlacement, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio,
 };
 use crate::encoder::{
-    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
-    Sink, Timing, find_encoder, min_keyint,
+    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, PixelShape,
+    RateControl, Sink, Timing, find_encoder, min_keyint,
 };
 use crate::mp3::Mp3Audio;
 use crate::pcm::PcmAudio;
@@ -195,6 +195,8 @@ pub struct TranscodeOptions {
     /// native H.264 encoder takes its own IDR interval, which this must equal
     /// when both are given.
     pub keyint: Option<u32>,
+    /// The profile and level of the H.264 stream.
+    pub constraints: crate::encoder::Constraints,
     /// The output size; `None` for the first frame's.
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
@@ -276,6 +278,7 @@ impl Default for TranscodeOptions {
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
             keyint: None,
+            constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
             pixel_format: None,
@@ -1082,7 +1085,8 @@ fn execute<S: Source, W: Write>(
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
             streams,
-            tags: None,
+            metadata: None,
+            origin: Rational::from_int(0),
         };
         let summary = match native_cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(
@@ -2295,7 +2299,13 @@ impl Run<'_> {
         if self.options.native_h264.is_some() {
             crate::native_h264::aspect(self.video.pixel_aspect)?;
         }
-        let sample_aspect = sample_aspect(self.video.pixel_aspect, (width, height), scaled_to);
+        let sample_aspect = match self.options.constraints.shape {
+            PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
+            PixelShape::Stream(shape) => shape.map(|(h, v)| {
+                let shape = Some((u64::from(h), u64::from(v)));
+                sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
+            }),
+        };
         let color = output_color(self.video.stream.color.or(frame.color));
         #[cfg(feature = "h264-native")]
         let color = if self.options.native_h264.is_some() {
@@ -2304,24 +2314,28 @@ impl Run<'_> {
             color
         };
         let (num, den) = time_base_terms(self.video.time_base)?;
+        let mut rates = self.options.frame_rates.iter();
+        let rate =
+            rates.find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate));
         let settings = EncoderSettings {
             timing: Timing::Timestamps {
                 num,
                 den,
+                interval: self
+                    .presented
+                    .interval()
+                    .and_then(|ticks| u64::try_from(ticks).ok()),
                 timecodes: self.timecodes.clone(),
             },
             color,
             sample_aspect,
             preset: self.options.preset.clone(),
+            constraints: self.options.constraints,
             rate: self.options.rate,
             threads: self.options.threads,
             keyint: self.options.keyint,
-            min_keyint: self
-                .options
-                .frame_rates
-                .iter()
-                .find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate))
-                .map(|rate| min_keyint(rate, self.options.keyint)),
+            min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
+            even_rate: rate.filter(|_| self.options.constraints.shape != PixelShape::File),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]

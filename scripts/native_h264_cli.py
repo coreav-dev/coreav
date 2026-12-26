@@ -1047,6 +1047,19 @@ def verify(args):
 
     fallback_cases = []
     fallback_results = []
+    newly = []
+
+    def newly_native(binary, selected, source_path, extra, container):
+        """Whether `binary` hands to FFmpeg a command that the candidate runs itself."""
+        codes = []
+        for program in (binary, args.candidate):
+            command = [program, *(['--native-h264-encoder'] if selected else []), 'ffmpeg', '-y', '-i', source_path,
+                       '-an', '-c:v', 'libx264', *extra, root / f'newly-native.{container}']
+            codes.append(run(command, env={**environment, 'COREAV_FALLBACK': 'none'}, success=False).returncode)
+        return codes == [4, 0]
+
+    def pictures(path):
+        return run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', path, '-an', '-f', 'rawvideo', '-']).stdout
 
     def compare(source_path, extra, label, container='mp4'):
         comparison_environment = fallback_environment if container in ('mkv', 'webm') else environment
@@ -1086,7 +1099,12 @@ def verify(args):
                           '-y', '-i', source_path, '-an', '-c:v', 'libx264', *extra, output],
                          env=comparison_environment, success=False)
             same(result.returncode, statuses[0], f'actual-base/fallback/{label}/{name}/status')
-            same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
+            if output.read_bytes() != outputs[0] and newly_native(binary, selected, source_path, extra, container):
+                same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
+                     f'actual-base/fallback/{label}/{name}/pictures')
+                newly.append(f'{label}/{name}')
+            else:
+                same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
             receipt[name] = result.returncode
@@ -1226,7 +1244,8 @@ def verify(args):
                    **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
                       byte_groups(baseline_groups)},
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
-                   actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2, cases=fallback_cases),
+                   actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
+                   actual_base_fallback_newly_native=newly,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

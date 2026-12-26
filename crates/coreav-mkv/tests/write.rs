@@ -7,8 +7,8 @@
 )]
 
 use coreav_mkv::write::{
-    CodecId, Media, Metadata, Options, Packet, Tag, Track, duration_tag, plan, plan_with_metadata,
-    source_tags,
+    Chapter, CodecId, Flags, Media, Metadata, Options, Packet, Tag, Target, Track, duration_tag,
+    plan, plan_with_metadata, source_tags,
 };
 use coreav_mkv::{
     Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe, probe_with_metadata,
@@ -35,7 +35,7 @@ fn video(codec: CodecId) -> Track {
         seek_pre_roll_ns: 0,
         language: "und".to_owned(),
         name: Some("Video".to_owned()),
-        default: true,
+        flags: Flags::default(),
     }
 }
 
@@ -58,7 +58,7 @@ fn opus() -> Track {
         seek_pre_roll_ns: 80_000_000,
         language: "eng".to_owned(),
         name: None,
-        default: true,
+        flags: Flags::default(),
     }
 }
 
@@ -420,12 +420,13 @@ fn source_tags_take_matroska_names_and_languages() {
     ]
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
     .to_vec();
-    let (title, tags) = source_tags(Some(0), &source, &["ENCODER"]);
+    let (title, tags) = source_tags(Target::Track(0), &source, &["ENCODER"]);
     assert_eq!(title.as_deref(), Some("Name"));
     let tracks = [opus()];
     let metadata = Metadata {
         title,
         tags: [tags, vec![duration_tag(0, 3_723_004)]].concat(),
+        chapters: Vec::new(),
         duration_ns: None,
     };
     let limits = Limits::default();
@@ -464,8 +465,8 @@ fn source_tags_take_matroska_names_and_languages() {
 
 #[test]
 fn title_tags_and_duration_describe_the_file_and_its_tracks() {
-    let tag = |track, name: &str, value: &str| Tag {
-        track,
+    let tag = |target, name: &str, value: &str| Tag {
+        target,
         name: name.to_owned(),
         language: None,
         value: value.to_owned(),
@@ -475,10 +476,11 @@ fn title_tags_and_duration_describe_the_file_and_its_tracks() {
     let mut metadata = Metadata {
         title: Some("Títle".to_owned()),
         tags: vec![
-            tag(Some(1), "ENCODER", "e"),
-            tag(None, "DATE", "2020"),
-            tag(Some(1), "COMMENT", ""),
+            tag(Target::Track(1), "ENCODER", "e"),
+            tag(Target::File, "DATE", "2020"),
+            tag(Target::Track(1), "COMMENT", ""),
         ],
+        chapters: Vec::new(),
         duration_ns: Some(47_000_000),
     };
     let limits = Limits::default();
@@ -540,9 +542,9 @@ fn title_tags_and_duration_describe_the_file_and_its_tracks() {
     assert!(!refused(&metadata, &element));
     metadata.tags[2].value = "x".repeat(500);
     assert!(refused(&metadata, &element), "tags of a track share a Tag");
-    metadata.tags[0].track = Some(2);
+    metadata.tags[0].target = Target::Track(2);
     assert!(refused(&metadata, &limits), "a tag of no track");
-    metadata.tags[0].track = None;
+    metadata.tags[0].target = Target::File;
     metadata.title = Some("a\0b".to_owned());
     assert!(refused(&metadata, &limits), "NUL");
 }
@@ -762,4 +764,129 @@ fn multibyte_track_numbers_and_interleaved_tracks_roundtrip() {
     let index = segment.index(SliceSource::new(&data), &limits).unwrap();
     assert_eq!(index.points.len(), 128);
     assert!(index.warnings.is_empty());
+}
+
+#[test]
+fn chapters_and_flags_are_read_back() {
+    let chapter = |uid, start_ns, end_ns, title: Option<&str>| Chapter {
+        uid,
+        start_ns,
+        end_ns,
+        title: title.map(str::to_owned),
+    };
+    let mut commented = opus();
+    commented.flags = Flags {
+        default: false,
+        forced: true,
+        hearing_impaired: true,
+        visual_impaired: true,
+        original: Some(true),
+        commentary: true,
+    };
+    let tracks = [opus(), commented];
+    let packets = [packet(0, 0, true), packet(1, 0, true)];
+    let metadata = |chapters| Metadata {
+        chapters,
+        tags: vec![Tag {
+            target: Target::Chapter(1),
+            name: "ARTIST".to_owned(),
+            language: None,
+            value: "a".to_owned(),
+        }],
+        ..Metadata::default()
+    };
+    let limits = Limits::default();
+    let good = metadata(vec![
+        chapter(u64::MAX, 0, 20_000_000, Some("Öne")),
+        chapter(7, 20_000_000, 20_000_000, None),
+    ]);
+    let layout = plan_with_metadata(&tracks, &packets, Options::default(), &good, &limits).unwrap();
+    let mut data = Vec::new();
+    layout
+        .write(&mut data, |_, out| {
+            out.write_all(&[1, 2, 3]).map_err(|e| Error::Io(e.kind()))
+        })
+        .unwrap();
+    let segment = probe_with_metadata(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+    assert!(segment.warnings.is_empty(), "{:?}", segment.warnings);
+    let find = |bytes: &[u8]| data.windows(bytes.len()).position(|w| w == bytes).unwrap();
+    let segment_start = find(&[0x11, 0x4D, 0x9B, 0x74]);
+    let id = [0x10, 0x43, 0xA7, 0x70];
+    let seek = find(&[&[0x53, 0xAB, 0x84][..], &id, &[0x53, 0xAC, 0x88]].concat()) + 10;
+    let position = u64::from_be_bytes(data[seek..seek + 8].try_into().unwrap());
+    let chapters = segment_start + usize::try_from(position).unwrap();
+    assert_eq!(data[chapters..chapters + 4], id);
+    let [edition] = segment.editions.as_slice() else {
+        panic!("{:?}", segment.editions);
+    };
+    assert!(edition.default && !edition.hidden && !edition.ordered);
+    let read: Vec<_> = edition
+        .chapters
+        .iter()
+        .map(|c| (c.uid, c.start, c.end, c.displays.clone()))
+        .collect();
+    let und = |title: &str| vec![(title.to_owned(), vec!["und".to_owned()])];
+    assert_eq!(
+        read,
+        [
+            (Some(u64::MAX), Some(0), Some(20_000_000), und("Öne")),
+            (Some(7), Some(20_000_000), Some(20_000_000), vec![]),
+        ]
+    );
+    assert_eq!(segment.tags[0].chapter_uids, [7]);
+    let flags = |t: &coreav_mkv::Track| {
+        (
+            [t.default, t.forced],
+            [t.hearing_impaired, t.visual_impaired, t.commentary],
+            t.original,
+        )
+    };
+    assert_eq!(flags(&segment.tracks[0]), ([true, false], [false; 3], None));
+    assert_eq!(
+        flags(&segment.tracks[1]),
+        ([false, true], [true; 3], Some(true))
+    );
+
+    let webm = Options {
+        doc_type: DocType::Webm,
+        ..Options::default()
+    };
+    let layout = plan_with_metadata(&tracks, &packets, webm, &good, &limits).unwrap();
+    let mut data = Vec::new();
+    layout
+        .write(&mut data, |_, out| {
+            out.write_all(&[1, 2, 3]).map_err(|e| Error::Io(e.kind()))
+        })
+        .unwrap();
+    let segment = probe_with_metadata(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+    let [edition] = segment.editions.as_slice() else {
+        panic!("{:?}", segment.editions);
+    };
+    assert!(!edition.default && edition.chapters.len() == 2);
+    assert_eq!(flags(&segment.tracks[1]), ([false, true], [false; 3], None));
+    assert!(segment.tags.is_empty());
+    // The four flags, TagChapterUID and EditionFlagDefault.
+    for id in [0x55AB_u16, 0x55AC, 0x55AE, 0x55AF, 0x63C4, 0x45DB] {
+        let id = id.to_be_bytes();
+        assert!(!data.windows(2).any(|bytes| bytes == id), "{id:x?}");
+    }
+
+    for bad in [
+        vec![chapter(1, 0, 1, None)],
+        vec![chapter(1, 0, 1, None), chapter(1, 1, 2, None)],
+        vec![chapter(1, 0, 1, None), chapter(0, 1, 2, None)],
+        vec![chapter(1, 0, 1, None), chapter(2, 2, 1, None)],
+        vec![chapter(1, 0, 1, None), chapter(2, 1, 2, Some("a\0"))],
+        vec![
+            chapter(1, 0, 1, None),
+            chapter(2, 1, 2, Some(&"a".repeat(1 << 20))),
+        ],
+    ] {
+        let metadata = metadata(bad);
+        assert!(
+            plan_with_metadata(&tracks, &packets, Options::default(), &metadata, &limits).is_err(),
+            "{:?}",
+            metadata.chapters.len()
+        );
+    }
 }

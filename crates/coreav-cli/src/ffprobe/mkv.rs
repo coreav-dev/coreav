@@ -1003,8 +1003,20 @@ fn report(
             .collect()
     };
     let earliest = |starts: &[Option<i64>]| {
-        let known = starts.iter().flatten();
-        known.filter_map(|t| to_micros(*t, tb)).min()
+        let of = |media: bool| {
+            let tracks = segment.tracks.iter().zip(starts);
+            tracks
+                .filter(|(track, _)| {
+                    matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media
+                })
+                .filter_map(|(_, start)| to_micros((*start)?, tb))
+                .min()
+        };
+        // `ffprobe` replaces the time of a subtitle packet before 0, which
+        // then seldom sets the start of the file.
+        let media = of(true);
+        let other = of(false).filter(|start| *start >= 0 || media.is_none());
+        super::format_start(media, other)
     };
     let starts = starts_from(false);
     let format_start = earliest(&starts);
@@ -1088,7 +1100,7 @@ fn report(
             "AAC decoder extensions are not explicitly ruled out by the configuration",
         );
     }
-    if format_start.is_some_and(|start| start < 0) {
+    if starts.iter().flatten().any(|start| *start < 0) {
         report.summary = super::SummaryEvidence::Unsupported(
             "negative Matroska diagnostic timing has not been qualified",
         );
@@ -1168,20 +1180,24 @@ fn to_micros(ticks: i64, (num, den): (i64, i64)) -> Option<i64> {
 /// packets, as many as its decoder may reorder. An audio stream whose
 /// `CodecDelay` its decoder discards starts with the first sample played:
 /// at its first block's own timestamp, which the presentation time is
-/// that delay before (RFC 9559 5.1.4.1.25). With `decoded`, the track and
-/// its time base, it is the start `ffmpeg` counts from: pictures that can't be
-/// decoded after a cut don't count, and Opus has its `CodecDelay` counted at
-/// the input rate that the track states.
+/// that delay before (RFC 9559 5.1.4.1.25). `ffprobe` leaves the delay out
+/// only from 0 on: a stream whose first block is before 0 starts at the
+/// presentation time. With `decoded`, the track and its time base, it is the
+/// start `ffmpeg` counts from: pictures that can't be decoded after a cut
+/// don't count, and Opus has its `CodecDelay` counted at the input rate that
+/// the track states.
 fn start_pts(early: &Early, info: &Info, decoded: Option<(&Track, (i64, i64))>) -> Option<i64> {
     if info.skip > 0 {
         let (first, _, _) = early.packets.first()?;
         let stated = decoded
             .filter(|(track, _)| track.codec == Codec::Opus)
             .and_then(|(track, tb)| Some((track.audio?.sample_rate()?, tb)));
-        if let (Some((rate, tb)), Some(pts)) = (stated, first.pts) {
-            return pts.checked_add(rounded_ticks(info.skip, rate, tb)?);
-        }
-        return first.pts.map(|_| first.block_timestamp);
+        let pts = first.pts?;
+        let block = match stated {
+            Some((rate, tb)) => pts.checked_add(rounded_ticks(info.skip, rate, tb)?)?,
+            None => first.block_timestamp,
+        };
+        return Some(if block < 0 { pts } else { block });
     }
     let n = info.delay.map_or(1, |d| d as usize + 1);
     let first = early.packets.first().filter(|(p, _, _)| p.keyframe);
@@ -1304,65 +1320,81 @@ fn format(
 }
 
 /// The chapters `ffprobe` lists, found black box: the top-level atoms of
-/// the first edition that have a UID and a start, in order of start (an
-/// atom starting before the last one listed is left out), and that do not
-/// end before they start; titled by their last display. An atom without
-/// `ChapterTimeEnd` ends where the next listed one starts or where the
-/// format ends, whichever comes first, and not before it starts.
+/// every edition that have a UID and start after the one before them, or
+/// anywhere while that one starts at 0, and that do not end before they
+/// start; titled by their last display. An atom takes the place of an earlier
+/// one with its UID. Times are signed 64-bit numbers, the lowest of which is
+/// none. `ffprobe` also lists some that start below 0. Where the first edition
+/// has no such atom even with unsigned times, which RFC 9559 does not allow,
+/// there are none, though `ffprobe` lists those of the next ones.
 fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
-    let Some(edition) = segment.editions.first() else {
-        return Vec::new();
-    };
-    let mut listed = Vec::new();
-    let mut last_start = 0u64;
-    for chapter in &edition.chapters {
-        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), chapter.start) else {
+    let signed = |v: u64| i64::from_ne_bytes(v.to_ne_bytes());
+    let time_of = |v: Option<u64>| v.map(signed).filter(|v| *v != i64::MIN);
+    let mut listed: Vec<(u64, i64, Option<i64>, &coreav_mkv::Chapter)> = Vec::new();
+    let mut places = std::collections::HashMap::new();
+    let mut last_start = 0i64;
+    // Whether the first edition's chapters are none only as signed times.
+    let signed_out = segment.editions.first().is_some_and(|first| {
+        first.chapters.iter().any(|c| {
+            c.uid.is_some_and(|uid| uid != 0)
+                && c.start
+                    .is_some_and(|start| c.end.is_none_or(|end| start <= end))
+        })
+    });
+    let atoms = segment.editions.iter().enumerate();
+    let atoms = atoms.flat_map(|(edition, e)| e.chapters.iter().map(move |c| (edition, c)));
+    for (edition, chapter) in atoms {
+        if edition > 0 && listed.is_empty() && !signed_out {
+            break;
+        }
+        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), time_of(chapter.start))
+        else {
             continue;
         };
-        if start < last_start || chapter.end.is_some_and(|end| end < start) {
+        if start < 0 || (last_start != 0 && start <= last_start) {
             continue;
         }
         last_start = start;
-        listed.push((uid, start, chapter));
+        let end = time_of(chapter.end);
+        if end.is_some_and(|end| end < start) {
+            continue;
+        }
+        let place = *places.entry(uid).or_insert(listed.len());
+        let one = (uid, start, end, chapter);
+        match listed.get_mut(place) {
+            Some(slot) => *slot = one,
+            None => listed.push(one),
+        }
     }
     // The format's duration in nanoseconds, from its microseconds.
-    let duration = format_duration(segment)
-        .and_then(|us| u64::try_from(us).ok())
-        .and_then(|us| us.checked_mul(1000));
-    let starts: Vec<u64> = listed.iter().map(|(_, start, _)| *start).collect();
-    let mut out = Vec::new();
-    for (i, (uid, start, chapter)) in listed.into_iter().enumerate() {
-        let mut dict = meta.dict();
-        if let Some((title, _)) = chapter.displays.last() {
-            dict.set("title", title);
-        }
-        meta.add(&mut dict, &meta.by_chapter, uid);
-        let end = chapter.end.unwrap_or_else(|| {
-            let next = starts.get(i + 1).copied();
-            let end = match (next, duration) {
-                (Some(n), Some(d)) => n.min(d),
-                (Some(n), None) => n,
-                (None, Some(d)) => d,
-                (None, None) => start,
-            };
-            end.max(start)
-        });
-        let ns = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        // The UID as `ffprobe` prints it: a signed 64-bit number.
-        let id = i64::from_ne_bytes(uid.to_ne_bytes());
-        out.push(Chapter {
-            entries: vec![
-                ("id", Value::Int(id)),
-                ("time_base", s("1/1000000000")),
-                ("start", Value::Int(ns(start))),
-                ("start_time", time(ns(start), 1, 1_000_000_000)),
-                ("end", Value::Int(ns(end))),
-                ("end_time", time(ns(end), 1, 1_000_000_000)),
-            ],
-            tags: dict.into_entries(),
-        });
-    }
-    out
+    let duration = format_duration(segment).and_then(|us| us.checked_mul(1000));
+    let times: Vec<_> = listed
+        .iter()
+        .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
+        .collect();
+    let ends = super::chapter_ends(&times, duration);
+    listed
+        .into_iter()
+        .zip(ends)
+        .map(|((uid, start, _, chapter), end)| {
+            let mut dict = meta.dict();
+            if let Some((title, _)) = chapter.displays.last() {
+                dict.set("title", title);
+            }
+            meta.add(&mut dict, &meta.by_chapter, uid);
+            Chapter {
+                entries: vec![
+                    ("id", Value::Int(signed(uid))),
+                    ("time_base", s("1/1000000000")),
+                    ("start", Value::Int(start)),
+                    ("start_time", time(start, 1, 1_000_000_000)),
+                    ("end", Value::Int(end)),
+                    ("end_time", time(end, 1, 1_000_000_000)),
+                ],
+                tags: dict.into_entries(),
+            }
+        })
+        .collect()
 }
 
 /// `ffprobe`'s `codec_name`.
@@ -1413,7 +1445,7 @@ fn frame_rate(default_duration: u64) -> Option<String> {
 
 /// The fraction closest to `num / den` whose terms are at most `max`:
 /// continued fraction convergents, then the best semiconvergent.
-fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
+pub(super) fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
     if den == 0 {
         return None;
     }
@@ -1449,12 +1481,8 @@ fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
             let (ps, qs) = (k * p1 + p0, k * q1 + q0);
             if qs > 0 && k > 0 && 2 * k >= a {
                 // Closer of the semiconvergent and the last convergent.
-                let err = |p: u128, q: u128| -> u128 {
-                    let x = p * den;
-                    let y = num * q;
-                    (x.abs_diff(y)) * 1_000_000 / (q * den).max(1)
-                };
-                if err(ps, qs) < err(p1, q1) {
+                let err = |p: u128, q: u128| (p * den).abs_diff(num * q);
+                if err(ps, qs) * q1 < err(p1, q1) * qs {
                     return Some((ps, qs));
                 }
             }
@@ -2050,17 +2078,45 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 w.saturating_sub(v.crop[2]).saturating_sub(v.crop[3]),
                 h.saturating_sub(v.crop[0]).saturating_sub(v.crop[1]),
             );
-            let (mut dw, mut dh) = v.display_aspect().unwrap_or(shown);
-            // A frame packing two views declares the display size of one.
-            match v.stereo_mode {
-                1 | 11 => dw = dw.saturating_mul(2),
-                2 | 3 => dh = dh.saturating_mul(2),
-                _ => {}
+            // The display size is the shown one by default in pixels alone,
+            // and says nothing in an unknown unit (RFC 9559 5.1.4.1.28.12
+            // to 5.1.4.1.28.14).
+            let or_shown = |size: Option<u64>, shown| match v.display_unit {
+                0 => size.or(Some(shown)),
+                1..=3 => size,
+                _ => None,
+            };
+            let stated = or_shown(v.display_width, shown.0)
+                .zip(or_shown(v.display_height, shown.1))
+                .filter(|(dw, dh)| *dw > 0 && *dh > 0);
+            let signalled = match track.codec {
+                Codec::H264 | Codec::Hevc => params.and_then(|p| p.sar),
+                Codec::Av1 => Some((1, 1)),
+                _ => (info.mpeg2.is_some() || info.mpeg4.is_some()).then_some((1, 1)),
+            };
+            match (stated, signalled) {
+                (Some((mut dw, mut dh)), _) => {
+                    // A frame packing two views declares the display size
+                    // of one.
+                    match v.stereo_mode {
+                        1 | 11 => dw = dw.saturating_mul(2),
+                        2 | 3 => dh = dh.saturating_mul(2),
+                        _ => {}
+                    }
+                    (
+                        ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
+                        ratio(dw, dh),
+                    )
+                }
+                (None, Some((sw, sh))) => {
+                    let (sw, sh) = (u64::from(sw), u64::from(sh));
+                    (
+                        ratio(sw, sh),
+                        ratio(sw.saturating_mul(w), sh.saturating_mul(h)),
+                    )
+                }
+                (None, None) => (None, None),
             }
-            (
-                ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
-                ratio(dw, dh),
-            )
         }
         None => (None, None),
     };
@@ -2776,8 +2832,9 @@ fn extradata_size(track: &Track, info: &Info) -> Option<usize> {
 fn disposition(track: &Track) -> Entries {
     [
         ("default", track.default),
-        ("dub", false),
-        ("original", track.original),
+        // Black box: a track that is not in the original language.
+        ("dub", track.original == Some(false)),
+        ("original", track.original == Some(true)),
         ("comment", track.commentary),
         ("lyrics", false),
         ("karaoke", false),
@@ -3842,6 +3899,56 @@ mod tests {
     }
 
     #[test]
+    fn a_display_size_that_states_no_shape_leaves_it_to_the_stream() {
+        const AVC: &[u8] = b"V_MPEG4/ISO/AVC";
+        const HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
+        let whole = (Some(20), Some(16));
+        let none = (None, None);
+        for (codec, display, unit, sar, expected) in [
+            (AVC, none, 0, Some((4, 3)), Some("1:1")),
+            (AVC, none, 3, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, None, None),
+            (AVC, whole, 1, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 2, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (AVC, whole, 5, None, None),
+            (AVC, (Some(0), Some(16)), 0, Some((4, 3)), Some("4:3")),
+            (HEVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (b"V_VP9", none, 4, None, None),
+            (b"V_AV1", none, 4, None, Some("1:1")),
+        ] {
+            let data = summary_fixture(codec, 1, &[], &[]);
+            let mut source = Reads {
+                data: &data,
+                read: &Cell::new(0),
+            };
+            let mut segment =
+                coreav_mkv::probe_with_metadata(&mut source, &Limits::default(), &Allowlist::any())
+                    .unwrap();
+            let video = segment.tracks[0].video.as_mut().unwrap();
+            (video.display_width, video.display_height) = display;
+            video.display_unit = unit;
+            let mut info = Info::new(&segment, &segment.tracks[0], &Early::default(), Some(0));
+            info.params = Some(video::Params {
+                sar,
+                ..video::Params::default()
+            });
+            let mut entries = Entries::new();
+            video_entries(&mut entries, &segment.tracks[0], &info, &mut Vec::new());
+            let shape = entries
+                .iter()
+                .find(|(key, _)| *key == "sample_aspect_ratio")
+                .map(|(_, value)| value);
+            let shown = match shape.unwrap() {
+                Value::Str(shape) => Some(shape.as_str()),
+                _ => None,
+            };
+            assert_eq!(shown, expected, "{display:?} {unit} {sar:?}");
+        }
+    }
+
+    #[test]
     fn a_padded_lace_holds_its_frames_without_their_payloads() {
         // One block of 256 PCM frames of 4,096 bytes with end padding: the
         // frames wait for the last one, but a frame's payload is read only
@@ -3944,6 +4051,8 @@ mod tests {
             (33_000_000, "1000/33"),
             (33_426_183, "359/12"),
             (1_000_000, "1000/1"),
+            (8_262_871, "25899/214"),
+            (202_877_756, "25089/5090"),
         ] {
             assert_eq!(frame_rate(dd).as_deref(), Some(rate), "{dd}");
         }

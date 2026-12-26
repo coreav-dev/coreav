@@ -80,10 +80,7 @@ pub(super) fn plan(
             "vendor_id" | "encoder" | "ENCODER" | "DURATION" | "duration" => false,
             _ => true,
         })
-        || stream
-            .disposition
-            .iter()
-            .any(|(key, value)| *key != "default" && matches!(value, Value::Int(n) if *n != 0))
+        || super::has_disposition(report, stream)
     {
         return Err(Refusal::not_native(
             "FFV1 source metadata or dispositions the output cannot preserve",

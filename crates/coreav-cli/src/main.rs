@@ -1211,6 +1211,7 @@ fn run_transcode(
         bitrate: args.bitrate,
         preset: args.preset.clone(),
         keyint: None,
+        constraints: coreav_transcode::encoder::Constraints::default(),
         scale,
         crop: None,
         no_audio: args.audio == "none",

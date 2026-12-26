@@ -479,6 +479,7 @@ pub(super) fn probe<S: Source>(
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
+    report.chapters_incomplete = meta.chapters_incomplete;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
@@ -509,7 +510,7 @@ pub(super) fn probe<S: Source>(
                 .iter()
                 .any(|config| config.kind.0 == *b"clap")
             && (track.description.codec != Codec::Pcm
-                || meta.pcm_layouts.get(i).copied().flatten().is_some());
+                || matches!(&track.description.fourcc.0, b"ipcm" | b"fpcm"));
         if track.description.codec == Codec::Aac {
             aac_qualified &= matches!(
                 track.description.profile,
@@ -723,7 +724,6 @@ pub(super) fn probe<S: Source>(
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
-    report.chapters = meta.chapters;
     for (i, stream) in report.streams.iter_mut().enumerate() {
         if let Some(tags) = meta.stream_tags.get(i) {
             stream.tags.clone_from(tags);
@@ -751,7 +751,7 @@ pub(super) fn probe<S: Source>(
         if let Some(Some(layout)) = meta.pcm_layouts.get(i) {
             for (k, v) in &mut stream.entries {
                 if *k == "channel_layout" {
-                    *v = layout.map_or(Value::Unset("unknown"), s);
+                    *v = layout.clone().map_or(Value::Unset("unknown"), s);
                 }
             }
         }
@@ -765,9 +765,6 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
-    report.long_tags_differ = meta
-        .long_tags_plain
-        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
         .streams
         .iter()
@@ -802,6 +799,10 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    report.chapters = super::iso_meta::with_ends(output_timing, meta.chapters);
+    report.long_tags_differ = meta
+        .long_tags_plain
+        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
@@ -1871,9 +1872,11 @@ pub(super) fn stream(
         e.push(("closed_captions", Value::Int(0)));
         e.push(("film_grain", Value::Int(0)));
         e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
-        // The container's ratio (`pasp`), else the one the stream signals.
+        // The container's ratio (`pasp`, else the track header's size), else
+        // the one the stream signals.
         let header = header_aspect(track.presentation_size, &matrix, w, h);
-        let aspect = d.pixel_aspect.or(info.sar.ratio()).or(header).or_else(|| {
+        let stated = d.pixel_aspect.filter(|(h, v)| *h > 0 && *v > 0);
+        let aspect = stated.or(header).or(info.sar.ratio()).or_else(|| {
             (d.codec == Codec::Av1 && d.parameter_set_size.is_some()).then_some((1, 1))
         });
         let (sar, dar) = match (aspect, w, h) {
@@ -2637,7 +2640,7 @@ fn compose(track: &[i32; 9], movie: &[i32; 9]) -> [i32; 9] {
 /// that only scales, over the picture's size: none when they are the
 /// same size. Found black box on entries without `pasp`: a 640×240
 /// header over a 320×240 picture is 2:1, a 400×300 one 1:1, a matrix
-/// that doubles the width 2:1.
+/// that doubles the width 2:1, and only whole pixels of the size count.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
@@ -2648,9 +2651,9 @@ fn header_aspect(
         return None;
     };
     let (w, h) = (u128::from(w?), u128::from(h?));
-    let dw = u128::from(size.0) * u128::from(sx.unsigned_abs());
-    let dh = u128::from(size.1) * u128::from(sy.unsigned_abs());
-    if dw == 0 || dh == 0 || (dw == w << 32 && dh == h << 32) {
+    let dw = u128::from(size.0 >> 16) * u128::from(sx.unsigned_abs());
+    let dh = u128::from(size.1 >> 16) * u128::from(sy.unsigned_abs());
+    if dw == 0 || dh == 0 || (dw == w << 16 && dh == h << 16) {
         return None;
     }
     let (n, m) = (dw * h, dh * w);
@@ -2760,12 +2763,7 @@ fn output_span(
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
-    let first = match (av_start, other_start) {
-        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
-            Some(av.min(other))
-        }
-        (av, other) => av.or(other),
-    };
+    let first = super::format_start(av_start, other_start);
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))

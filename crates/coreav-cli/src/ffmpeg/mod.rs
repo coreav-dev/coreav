@@ -22,6 +22,7 @@ pub mod encode;
 mod ffv1;
 #[cfg(feature = "thumbnail")]
 mod frames;
+mod hls;
 #[cfg(feature = "input-capture")]
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
@@ -49,7 +50,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
-use coreav_isobmff_write::mkv_output::SourceTags;
+use coreav_isobmff_write::mkv_output::{SourceChapter, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
@@ -158,8 +159,13 @@ pub enum Job {
         streams: Vec<usize>,
         /// Matroska source rather than ISO media.
         matroska: bool,
-        /// The source's tags.
-        tags: SourceTags,
+        /// What the source says beside its streams, read once the job is
+        /// planned.
+        metadata: SourceMetadata,
+        /// Whether some of its tags are missing there, being too long.
+        incomplete: bool,
+        /// Source time that becomes 0 in the output.
+        origin: Rational,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -181,6 +187,8 @@ pub enum Job {
         stream: usize,
         /// The header metadata: none with `-map_metadata -1`.
         metadata: HeaderMetadata,
+        /// Source time that becomes 0 in the output.
+        origin: Rational,
     },
     /// A keyframe-aligned clip.
     Clip(ClipOptions),
@@ -246,6 +254,9 @@ pub struct TranscodeJob {
     pub pace: Option<std::time::Duration>,
 }
 
+/// Printed when a copy lacks tags or chapters of its source.
+const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
+
 /// Why a clip, a segment or a join of audio selected before its video is
 /// refused: its writer writes the video first, where `ffmpeg` keeps the
 /// selection's order.
@@ -268,7 +279,9 @@ The common ffmpeg stream-copy command lines (-c copy), over CoreAV's own
 writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   a copy to .mp4 (or -f mp4) from MP4, MOV, Matroska or WebM: a remux
   a copy to .mkv, .mka or .webm (or -f matroska/webm): container output
-  a copy to .ts (or -f mpegts): qualified ISO H.264 video with -an
+  a copy to .ts (or -f mpegts): H.264 video and AAC audio from MP4 or MOV
+  a copy to .m3u8 (or -f hls): the same as HLS segments, with -hls_time,
+    -hls_list_size and -start_number
   a copy of one audio stream to .m4a (or -f ipod): an audio extraction
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
@@ -294,7 +307,7 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   changed-rate stages are restricted to verified Linux x86-64
   one 16-bit or 24-bit FLAC audio stream to .flac: native FLAC encoding
 Builds with a decoder backend also encode the video with -c:v libx264
-into MP4 or Matroska. Matroska defaults to libx264 video; name the audio
+into MP4, Matroska or HLS. Matroska defaults to libx264 video; name the audio
 codec explicitly because its Vorbis default is not implemented.
 They also encode one progressive 8-bit planar YUV video stream with
 -c:v ffv1 into .mkv, without an external encoder. Exclude other streams
@@ -511,9 +524,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g` or FLV encode: FFmpeg reads more
-/// formats and larger pictures, has no time limit, and writes over a file in
-/// a directory that takes no new ones.
+/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, or
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
+/// time limit, and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -564,17 +577,19 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv
-        || failure.is_strict_safe()
-    {
+    let handed = command.realtime
+        || command.encoding.constrains()
+        || command.muxer == Muxer::Flv
+        || command.hls.is_some();
+    if !handed || failure.is_strict_safe() {
         return None;
     }
     Some(if read.is_none() {
-        "-re, -g or FLV output with an input that cannot be read"
+        "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
     } else if failure.is_timeout() {
-        "-re, -g or FLV output of an encode that takes over an hour"
+        "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
-        "-re, -g or FLV output of an encode that fails"
+        "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
 }
 
@@ -660,18 +675,35 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    if let Some(hls) = command.hls {
+        if capture.is_some() || image_capture.is_some() || spooled.is_some() {
+            return Err(Refusal::not_native("HLS output of a captured or stored input").into());
+        }
+        command.to_mut().hls = None;
+        return hls::run(&command, hls, read, |command| {
+            run_command(
+                command,
+                strict_safe,
+                None,
+                None,
+                None,
+                #[cfg(feature = "native-h264-encoder")]
+                attempt,
+            )
+        });
+    }
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
     }
+    // Refused before the list is read: it may come from a pipe, which the
+    // fallback has to read.
+    if command.encoding.constrains() && matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
+        return Err(Refusal::not_native("-g, a profile or a level with a concat list").into());
+    }
     if command.encoding.gop.is_some() {
-        // Refused before the list is read: it may come from a pipe, which
-        // the fallback has to read.
-        if matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
-            return Err(Refusal::not_native("-g with a concat list").into());
-        }
         #[cfg(feature = "native-h264-encoder")]
         let external = native.is_none();
         #[cfg(not(feature = "native-h264-encoder"))]
@@ -758,16 +790,24 @@ fn plan_and_write(
     // The tags of a copy. A long tag can hide the one that a map selects by.
     let mut long_tags = None;
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
+        let copy = probed
+            .as_mut()
+            .ok()
+            .filter(|report| copies_to_matroska(&command, report));
+        let copies = copy.is_some();
+        // The chapters can be most of a report, and a copy takes them from the
+        // second one.
+        if let Some(report) = copy {
+            report.chapters = Vec::new();
+        }
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
-        if let Ok(large) = large.map(|large| large.report) {
-            if probed
-                .as_ref()
-                .is_ok_and(|report| copies_to_matroska(&command, report))
-            {
-                long_tags = Some(large);
-            } else if encodes_audio_alone(&command, &large) {
-                probed = Ok(large);
+        match large.map(|large| large.report) {
+            Ok(large) if copies => long_tags = Some(large),
+            Ok(large) if encodes_audio_alone(&command, &large) => probed = Ok(large),
+            Err(_) if copies => {
+                probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
             }
+            _ => {}
         }
     }
     let report = probed.map_err(probe_failure)?;
@@ -823,13 +863,6 @@ fn plan_and_write(
         job.pace = Some(time.ok_or_else(|| {
             Refusal::not_native("-re with a stream whose packets state no decode time")
         })?);
-    }
-    if let Some(long) = &long_tags {
-        for job in std::iter::once(&mut job).chain(&mut corrected) {
-            if let Job::MatroskaOutput { tags, .. } = job {
-                *tags = source_tags(long);
-            }
-        }
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
@@ -898,6 +931,29 @@ fn plan_and_write(
         return audio::write(&command, report, stream, encoder, strict_safe);
     }
     drop(file);
+    let source = long_tags
+        .as_mut()
+        .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
+    if let Some(source) = source {
+        // Either copy can be the one that is written.
+        let mut chapters = match corrected {
+            Some(Job::MatroskaOutput { .. }) => source.chapters.clone(),
+            _ => Vec::new(),
+        };
+        for job in [&mut job].into_iter().chain(corrected.as_mut()) {
+            if let Job::MatroskaOutput {
+                metadata,
+                incomplete,
+                origin,
+                ..
+            } = job
+            {
+                *incomplete = source.tags_incomplete || source.chapters_incomplete;
+                *metadata = source_metadata(source, *origin);
+                source.chapters = std::mem::take(&mut chapters);
+            }
+        }
+    }
     write(&command, &job, corrected.as_ref())
 }
 
@@ -932,11 +988,73 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
         && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
 }
 
-fn source_tags(report: &Report) -> SourceTags {
-    SourceTags {
-        file: report.format_tags.clone(),
-        streams: report.streams.iter().map(|s| s.tags.clone()).collect(),
+/// What a copy that starts at `origin` keeps of the source beside its streams. The chapters move out
+/// of the report: one tag can name them all, and its text is then in each.
+fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
+    let streams = report.streams.iter().map(|stream| {
+        let set = |name: &str| {
+            let mut flags = stream.disposition.iter();
+            flags.any(|(key, value)| *key == name && matches!(value, Value::Int(1)))
+        };
+        SourceStream {
+            tags: stream.tags.clone(),
+            flags: coreav_mkv::write::Flags {
+                default: set("default"),
+                forced: set("forced"),
+                hearing_impaired: set("hearing_impaired"),
+                visual_impaired: set("visual_impaired"),
+                original: match (set("original"), set("dub")) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                },
+                commentary: set("comment"),
+            },
+        }
+    });
+    SourceMetadata {
+        streams: streams.collect(),
+        tags: report.format_tags.clone(),
+        chapters: std::mem::take(&mut report.chapters)
+            .into_iter()
+            .filter_map(|chapter| source_chapter(chapter, origin))
+            .collect(),
     }
+}
+
+/// A chapter with its times in nanoseconds from `origin` on, unless it ends
+/// before that. One that starts before it starts there, as `ffmpeg` has it.
+fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<SourceChapter> {
+    let entry = |name: &str| {
+        let mut entries = chapter.entries.iter();
+        entries.find_map(|(key, value)| (*key == name).then_some(value))
+    };
+    let int = |name: &str| match entry(name) {
+        Some(Value::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let Some(Value::Str(base)) = entry("time_base") else {
+        return None;
+    };
+    let ticks = base
+        .strip_prefix("1/")?
+        .parse::<i128>()
+        .ok()
+        .filter(|n| *n > 0)?;
+    let origin = Rational::new(origin.num.checked_mul(ticks)?, origin.den)?.round();
+    let ns = |time: i128| {
+        let time = time.checked_mul(1_000_000_000)?.checked_add(ticks / 2)?;
+        u64::try_from(time.div_euclid(ticks)).ok()
+    };
+    let (start, end) = (i128::from(int("start")?), i128::from(int("end")?));
+    let start_ns = ns(start.checked_sub(origin)?.max(0))?;
+    let end_ns = ns(end.checked_sub(origin)?)?;
+    (start >= 0 && end >= start).then(|| SourceChapter {
+        id: u64::from_ne_bytes(int("id").unwrap_or_default().to_ne_bytes()),
+        start_ns,
+        end_ns,
+        tags: chapter.tags,
+    })
 }
 
 fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
@@ -1359,7 +1477,9 @@ pub fn plan(
             ));
         }
         return Ok(Job::MatroskaOutput {
-            tags: source_tags(report),
+            metadata: SourceMetadata::default(),
+            incomplete: false,
+            origin: copy_origin(report),
             streams: selected,
             matroska: container == Container::Matroska,
         });
@@ -1401,9 +1521,7 @@ pub fn plan(
                 || output.iter().any(|(_, stream)| {
                     stream.kind == StreamKind::Video
                         && (!stream.side_data.is_empty()
-                            || stream.disposition.iter().any(|(key, value)| {
-                                *key != "default" && !matches!(value, Value::Int(0))
-                            })
+                            || has_disposition(report, stream)
                             || stream.tags.iter().any(|(key, value)| match key.as_str() {
                                 "language" | "encoder" => false,
                                 "handler_name" => value != "VideoHandler",
@@ -1464,6 +1582,9 @@ pub fn plan(
         }
         return Ok(Job::ExtractAudio {
             stream: *stream,
+            origin: Some(copy_origin(report))
+                .filter(|origin| origin.num > 0)
+                .unwrap_or(Rational::from_int(0)),
             metadata: match command.map_metadata {
                 MapMetadata::Default => HeaderMetadata::Copy,
                 MapMetadata::Strip => HeaderMetadata::Clear,
@@ -1494,12 +1615,11 @@ pub fn plan(
             "cover pictures alone (ffmpeg writes an MP4 file without a track, which ISO/IEC 14496-12 8.3.1 does not allow)",
         ));
     }
-    let start = input_start(report);
-    let origin = if start == Rational::from_int(0) {
+    let origin = if starts_at_zero(report) {
         None
     } else {
         let origin = copy_origin(report);
-        if start.num < 0
+        if input_start(report).num < 0
             || origin.num < 0
             || container != Container::Isobmff
             || !pictures.is_empty()
@@ -1890,9 +2010,7 @@ fn transcode_job(
             ));
         }
     };
-    if (command.input_seek.is_some() || command.seek.is_some())
-        && input_start(report) != Rational::from_int(0)
-    {
+    if (command.input_seek.is_some() || command.seek.is_some()) && !starts_at_zero(report) {
         return Err(Refusal::not_native(
             "seeking while encoding in an input that does not start at time 0",
         ));
@@ -2234,6 +2352,24 @@ fn input_start(report: &Report) -> Rational {
         .unwrap_or(Rational::from_int(0))
 }
 
+/// Whether the input starts at time 0, or is a Matroska file whose earliest
+/// stream does. A subtitle a second or more before the audio and video does not
+/// set the start of such a file, and the times of its streams are then kept.
+/// Neither does one before 0, but `ffmpeg` can start that file at a time that
+/// its packets do not state.
+fn starts_at_zero(report: &Report) -> bool {
+    let file = input_start(report).num;
+    if format_name(report) != Some("matroska,webm") || file < 0 {
+        return file == 0;
+    }
+    let streams = report.streams.iter();
+    let starts = streams.filter_map(|stream| entry_micros(&stream.entries, "start_time"));
+    match starts.min() {
+        Some(first) => first == 0 || file == 0 && first > 0,
+        None => file == 0,
+    }
+}
+
 /// How long after the file's start a stream starts, both as `ffprobe`
 /// prints them: where `ffmpeg` places it in an output of its own. `None`
 /// for a stream that does not start after time 0.
@@ -2367,6 +2503,15 @@ fn int(stream: &Stream, key: &str) -> i64 {
             _ => None,
         })
         .unwrap_or(0)
+}
+
+/// Whether a stream has a disposition other than `default`, which most writers
+/// here do not keep. `dub` from Matroska is no reason to refuse a command.
+fn has_disposition(report: &Report, stream: &Stream) -> bool {
+    let matroska = format_name(report) == Some("matroska,webm");
+    stream.disposition.iter().any(|(key, value)| {
+        *key != "default" && !(matroska && *key == "dub") && !matches!(value, Value::Int(0))
+    })
 }
 
 fn is_default(stream: &Stream) -> bool {
@@ -3184,7 +3329,9 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         Job::MatroskaOutput {
             streams,
             matroska,
-            tags,
+            metadata,
+            incomplete,
+            origin,
         } => {
             let source = coreav_isobmff::BufferedSource::new(
                 FileSource::open(input).map_err(WriteFailure::from)?,
@@ -3198,7 +3345,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .matroska()
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
-                    tags: Some(tags.clone()),
+                    metadata: Some(metadata),
+                    origin: *origin,
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),
@@ -3208,7 +3356,12 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 },
                 out,
             )
-            .map(|_| serde_json::Value::Null)
+            .map(|summary| {
+                if command.warnings && (*incomplete || summary.left_out > 0) {
+                    let _ = writeln!(std::io::stderr(), "{LEFT_OUT}");
+                }
+                serde_json::Value::Null
+            })
             .map_err(|e| WriteFailure::Rejected(Failure::Matroska(e)))
         }
         Job::Remux {
@@ -3256,11 +3409,16 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             .map_err(WriteFailure::from)
             .map(|summary| crate::remux::matroska_document(&summary))
         }
-        Job::ExtractAudio { stream, metadata } => crate::extract::run(
+        Job::ExtractAudio {
+            stream,
+            metadata,
+            origin,
+        } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
             &allowlist,
             *metadata,
+            *origin,
             out,
         )
         .map(|summary| crate::extract::document(&summary)),
@@ -3395,6 +3553,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stream_that_is_both_original_and_dub_states_neither() {
+        for (names, original) in [
+            (&["original"][..], Some(true)),
+            (&["dub"], Some(false)),
+            (&["original", "dub"], None),
+            (&[], None),
+        ] {
+            let set = names.iter().map(|name| (*name, Value::Int(1)));
+            let mut report = Report {
+                streams: vec![Stream {
+                    disposition: set.collect(),
+                    ..assumed(StreamKind::Audio)
+                }],
+                ..Report::default()
+            };
+            let source = source_metadata(&mut report, Rational::from_int(0));
+            assert_eq!(source.streams[0].flags.original, original, "{names:?}");
+        }
+    }
+
+    /// The times are those that the pinned FFmpeg writes into Matroska.
+    #[test]
+    fn chapter_times_are_rounded_to_the_nearest_nanosecond() {
+        let times = |base: &str, start: i64, end: i64| {
+            let chapter = crate::ffprobe::Chapter {
+                entries: vec![
+                    ("id", Value::Int(-1)),
+                    ("time_base", Value::Str(base.to_owned())),
+                    ("start", Value::Int(start)),
+                    ("end", Value::Int(end)),
+                ],
+                tags: Vec::new(),
+            };
+            source_chapter(chapter, Rational::from_int(0)).map(|c| (c.id, c.start_ns, c.end_ns))
+        };
+        let read = times("1/48000", 500, 2_000);
+        assert_eq!(read, Some((u64::MAX, 10_416_667, 41_666_667)));
+        let read = times("1/7000", 500, 2_000);
+        assert_eq!(read, Some((u64::MAX, 71_428_571, 285_714_286)));
+        assert_eq!(times("1/1000", -1, 5), None);
+        assert_eq!(times("1/1000", 5, 4), None);
+    }
+
+    /// The start of a stream and of its file can round to different
+    /// microseconds where the Matroska clock is finer than that.
+    #[test]
+    fn a_matroska_file_starts_at_zero_unless_a_stream_starts_before() {
+        let starts = |name: &str, file: f64, streams: &[f64]| {
+            let stream = |start: &f64| Stream {
+                entries: vec![("start_time", Value::Time(*start))],
+                ..assumed(StreamKind::Video)
+            };
+            starts_at_zero(&Report {
+                format: vec![
+                    ("format_name", Value::Str(name.to_owned())),
+                    ("start_time", Value::Time(file)),
+                ],
+                streams: streams.iter().map(stream).collect(),
+                ..Report::default()
+            })
+        };
+        let matroska = "matroska,webm";
+        for (file, streams, expected) in [
+            (0.0, &[0.0, 0.021][..], true),
+            (0.0, &[0.000_001], true),
+            (0.0, &[], true),
+            (1.5, &[0.0, 1.5], true),
+            (1.5, &[1.5, 1.521], false),
+            (0.0, &[-0.5, 0.0], false),
+            (1.5, &[-0.5, 1.5], false),
+            (-0.021, &[-0.021, 0.0], false),
+            (-0.000_001, &[0.0], false),
+        ] {
+            assert_eq!(starts(matroska, file, streams), expected, "{streams:?}");
+        }
+        assert!(!starts("mov,mp4,m4a,3gp,3g2,mj2", 1.5, &[0.0, 1.5]));
+    }
+
+    /// As the pinned FFmpeg has them in the copy of a file that starts late.
+    #[test]
+    fn chapters_of_a_late_file_count_from_its_start() {
+        let origin = Rational::new(1_500_400, 1_000_000).unwrap();
+        let moved = |start: i64, end: i64| {
+            let chapter = crate::ffprobe::Chapter {
+                entries: vec![
+                    ("id", Value::Int(1)),
+                    ("time_base", Value::Str("1/1000".to_owned())),
+                    ("start", Value::Int(start)),
+                    ("end", Value::Int(end)),
+                ],
+                tags: Vec::new(),
+            };
+            let chapter = source_chapter(chapter, origin)?;
+            Some((chapter.start_ns / 1_000_000, chapter.end_ns / 1_000_000))
+        };
+        assert_eq!(moved(0, 1_499), None);
+        assert_eq!(moved(0, 1_500), Some((0, 0)));
+        assert_eq!(moved(1_000, 2_000), Some((0, 500)));
+        assert_eq!(moved(2_000, 9_000), Some((500, 7_500)));
+    }
+
+    #[test]
     fn only_a_lossy_encode_beside_video_goes_to_ffmpeg_when_the_source_is_damaged() {
         for (line, expected) in [
             ("-i in.mp4 out.mp4", true),
@@ -3425,13 +3685,17 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_when_they_fail() {
+    fn only_commands_with_these_options_go_to_ffmpeg_when_they_fail() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
             ("-re -i in.mp4 -c:v libx264 out.mp4", true),
             ("-re -i in.mp4 -c:v libx264 out.mkv", true),
             ("-i in.mp4 -c:v libx264 -g 10 out.mp4", true),
+            ("-i in.mp4 out.m3u8", true),
+            ("-i in.mp4 -c copy -f hls out", true),
+            ("-i in.mp4 -c:v libx264 -level 3 out.mp4", true),
+            ("-i in.mp4 -c:v libx264 -profile:v main out.mkv", true),
             ("-i in.mp4 -c:v libx264 out.mp4", false),
         ] {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
@@ -3760,6 +4024,7 @@ mod tests {
             guessed_rates: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
+            chapters_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),
@@ -3821,6 +4086,7 @@ mod tests {
             guessed_rates: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
+            chapters_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,
             summary: Default::default(),

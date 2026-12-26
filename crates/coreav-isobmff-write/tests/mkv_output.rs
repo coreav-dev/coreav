@@ -11,26 +11,33 @@ mod common;
 #[path = "../../coreav-mkv/tests/common/mod.rs"]
 mod mkv;
 mod movies;
-use coreav_isobmff::{Limits, SliceSource};
-use coreav_isobmff_write::mkv_output::{OutputOptions, SourceTags, copied_audio, write_output};
+use coreav_isobmff::{Limits, Rational, SliceSource};
+use coreav_isobmff_write::mkv_output::{
+    OutputOptions, SourceChapter, SourceMetadata, SourceStream, Tags, copied_audio, write_output,
+};
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, Replacement, ReplacementSample, Replacements,
 };
+use coreav_mkv::write::Flags;
 use coreav_mkv::{Allowlist, DocType};
 
-fn options() -> OutputOptions {
+fn options() -> OutputOptions<'static> {
     OutputOptions {
         matroska_source: false,
         doc_type: DocType::Matroska,
         streams: None,
-        tags: None,
+        metadata: None,
+        origin: Rational::from_int(0),
     }
 }
 fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {
+    copy_with(input, &options())
+}
+fn copy_with(input: &[u8], options: &OutputOptions<'_>) -> Result<Vec<u8>, coreav_mkv::Error> {
     let mut out = Vec::new();
     write_output(
         SliceSource::new(input),
-        &options(),
+        options,
         &Limits::default(),
         &coreav_mkv::Limits::default(),
         Replacements::<SliceSource<'_>> {
@@ -59,22 +66,46 @@ fn copied_times(
     file: &[(&str, &str)],
     track: &[(&str, &str)],
 ) -> coreav_mkv::Segment {
-    let owned = |tags: &[(&str, &str)]| {
-        let tags = tags.iter();
-        tags.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect::<Vec<_>>()
+    let metadata = SourceMetadata {
+        tags: owned(file),
+        streams: vec![SourceStream {
+            tags: owned(track),
+            ..SourceStream::default()
+        }],
+        chapters: Vec::new(),
     };
+    copied(input, matroska_source, &vec![0; count], metadata).0
+}
+fn owned(tags: &[(&str, &str)]) -> Tags {
+    let tags = tags.iter();
+    tags.map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+/// A copy of these streams, and how much of `metadata` it leaves out.
+fn copied(
+    input: &[u8],
+    matroska_source: bool,
+    streams: &[usize],
+    metadata: SourceMetadata,
+) -> (coreav_mkv::Segment, usize) {
+    copied_into(DocType::Matroska, input, matroska_source, streams, metadata)
+}
+fn copied_into(
+    doc_type: DocType,
+    input: &[u8],
+    matroska_source: bool,
+    streams: &[usize],
+    metadata: SourceMetadata,
+) -> (coreav_mkv::Segment, usize) {
     let options = OutputOptions {
         matroska_source,
-        streams: Some(vec![0; count]),
-        tags: Some(SourceTags {
-            file: owned(file),
-            streams: vec![owned(track)],
-        }),
+        doc_type,
+        streams: Some(streams.to_vec()),
+        metadata: Some(&metadata),
         ..options()
     };
     let mut out = Vec::new();
-    write_output(
+    let summary = write_output(
         SliceSource::new(input),
         &options,
         &Limits::default(),
@@ -90,7 +121,9 @@ fn copied_times(
         max_large_tag_bytes: 16 << 20,
         ..coreav_mkv::Limits::default()
     };
-    coreav_mkv::probe_with_metadata(SliceSource::new(&out), &limits, &Allowlist::any()).unwrap()
+    let source = SliceSource::new(&out);
+    let segment = coreav_mkv::probe_with_metadata(source, &limits, &Allowlist::any()).unwrap();
+    (segment, summary.left_out)
 }
 fn tag_texts(segment: &coreav_mkv::Segment) -> Vec<(&str, &str)> {
     let simple = segment.tags.iter().flat_map(|tag| &tag.simple_tags);
@@ -331,9 +364,14 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         presentation_time: 0,
     }];
     let mut output = Vec::new();
+    // The origin does not move a replaced stream.
+    let options = OutputOptions {
+        origin: Rational::from_int(1),
+        ..options()
+    };
     write_output(
         SliceSource::new(&input),
-        &options(),
+        &options,
         &Limits::default(),
         &coreav_mkv::Limits::default(),
         Replacements {
@@ -359,6 +397,7 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].pts, Some(0));
     assert_eq!(output[packets[0].offset as usize], 7);
 }
 
@@ -620,12 +659,12 @@ fn a_copy_holds_the_tags_that_a_reader_takes() {
 #[test]
 fn a_copy_that_fits_without_tags_fits_with_them() {
     let input = opus_movie(48_000, 9, vec![(4000, 312)]);
-    let fits = |max_retained_bytes, tags| {
+    let fits = |max_retained_bytes, metadata| {
         write_output(
             SliceSource::new(&input),
             &OutputOptions {
                 streams: Some(vec![0; 8]),
-                tags,
+                metadata,
                 ..options()
             },
             &Limits::default(),
@@ -642,29 +681,334 @@ fn a_copy_that_fits_without_tags_fits_with_them() {
         .is_ok()
     };
     let least = (0..8_192).find(|&bytes| fits(bytes, None)).unwrap();
-    let tags = SourceTags {
-        file: vec![("title".to_owned(), "T".to_owned())],
-        streams: Vec::new(),
+    let metadata = SourceMetadata {
+        tags: vec![("title".to_owned(), "T".to_owned())],
+        ..SourceMetadata::default()
     };
-    assert!(fits(least, Some(tags)));
+    assert!(fits(least, Some(&metadata)));
+}
+
+/// A Matroska file with a frame of each of these tracks.
+fn video_tracks(extra: &[Vec<u8>]) -> Vec<u8> {
+    let tracks = extra.iter().zip(1u8..);
+    let tracks: Vec<_> = tracks
+        .map(|(extra, n)| mkv::video_track(u64::from(n), "V_VP9", 16, 16, extra))
+        .collect();
+    let blocks: Vec<_> = (1..=extra.len() as u64)
+        .map(|n| mkv::simple_block(n, 0, true, &[1, 2, 3]))
+        .collect();
+    let children = [
+        mkv::info(None),
+        mkv::el(mkv::TRACKS, &mkv::cat(&tracks)),
+        mkv::cluster(0, &blocks),
+    ];
+    mkv::file("matroska", &children)
 }
 
 #[test]
-fn codec_data_leaves_less_room_for_the_tags_of_a_copy() {
-    let private = mkv::el(0x63A2, &vec![1; 500_000]);
-    let input = mkv::file(
-        "matroska",
-        &[
+fn an_origin_moves_the_packets_by_whole_ticks_of_the_source() {
+    for (scale, micros, first) in [
+        (1, 0, 1_500),
+        (1, 1_500_000, 0),
+        (1, 1_479_400, 21),
+        (1, 1_479_600, 20),
+        (1, 2_000_000, -500),
+        (10, 1_474_000, 30),
+        (10, 1_476_000, 20),
+    ] {
+        let info = mkv::el(mkv::INFO, &mkv::uint(0x2A_D7B1, scale * 1_000_000));
+        let blocks = [(0, true), (40 / scale as i16, false)];
+        let blocks = blocks.map(|(at, key)| mkv::simple_block(1, at, key, &[1]));
+        let children = [
+            info,
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(1_500 / scale, &blocks),
+        ];
+        let options = OutputOptions {
+            matroska_source: true,
+            origin: Rational::new(micros, 1_000_000).unwrap(),
+            ..options()
+        };
+        let out = copy_with(&mkv::file("matroska", &children), &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let times = packets.map(|p| p.unwrap().pts_ns(&segment).unwrap() / 1_000_000);
+        assert_eq!(
+            times.collect::<Vec<_>>(),
+            [first, first + 40],
+            "{scale} {micros}"
+        );
+    }
+}
+
+/// A block states its time in 16 bits from its cluster's, which is not negative.
+#[test]
+fn an_origin_leaves_no_packet_before_the_earliest_block_time() {
+    let children = |early: i16| {
+        let blocks = [(1_500, true), (early, false), (1_580, false)];
+        let blocks = blocks.map(|(at, key)| mkv::simple_block(1, at, key, &[1]));
+        let children = [
             mkv::info(None),
-            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &private)),
-            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
-        ],
-    );
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(0, &blocks),
+        ];
+        mkv::file("matroska", &children)
+    };
+    for (early, micros, wanted) in [
+        (-31_740, 0, [1_500, -31_740, 1_580]),
+        (-31_740, 1_000_000, [500, -32_740, 580]),
+        (-31_740, 1_500_000, [0, -32_768, 80]),
+        (-32_768, 1_500_000, [0, -32_768, 80]),
+    ] {
+        let options = OutputOptions {
+            matroska_source: true,
+            origin: Rational::new(micros, 1_000_000).unwrap(),
+            ..options()
+        };
+        let out = copy_with(&children(early), &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let times = packets.map(|p| p.unwrap().pts_ns(&segment).unwrap() / 1_000_000);
+        assert_eq!(times.collect::<Vec<_>>(), wanted, "{early} {micros}");
+    }
+}
+
+#[test]
+fn an_origin_moves_the_end_of_the_edit_with_the_packets() {
+    let input = movies::movie(&[movies::aac_audio(6, vec![(100, -1), (40, 1024)])]);
+    let packets = |origin: Rational| {
+        let options = OutputOptions {
+            origin,
+            ..options()
+        };
+        let out = copy_with(&input, &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let packets = packets.map(|p| {
+            let p = p.unwrap();
+            (
+                p.pts_ns(&segment).unwrap(),
+                p.block_duration,
+                p.discard_padding,
+            )
+        });
+        packets.collect::<Vec<_>>()
+    };
+    let mut wanted = packets(Rational::from_int(0));
+    assert_eq!(wanted.len(), 3);
+    wanted.iter_mut().for_each(|p| p.0 -= 100_000_000);
+    assert_eq!(packets(Rational::new(1, 10).unwrap()), wanted);
+}
+
+#[test]
+fn codec_data_and_names_leave_less_room_for_the_tags_of_a_copy() {
     let text = "t".repeat(900_000);
-    let segment = copied_times(16, &input, true, &[], &[("comment", &text)]);
-    assert_eq!(segment.tracks.len(), 16);
-    assert_eq!(tag_texts(&segment).len(), 9);
+    for id in [0x63A2, 0x536E] {
+        let input = video_tracks(&[mkv::el(id, &[b'a'; 500_000])]);
+        let segment = copied_times(16, &input, true, &[], &[("comment", &text)]);
+        assert_eq!(segment.tracks.len(), 16);
+        assert_eq!(tag_texts(&segment).len(), 9);
+        assert!(segment.metadata_complete);
+    }
+}
+
+#[test]
+fn tracks_without_tags_leave_less_room_for_the_tags_of_a_copy() {
+    let rate = mkv::uint(0x23_E383, 40_000_000);
+    let input = video_tracks(&[rate.clone(), rate]);
+    let stream = |tags: &[(&str, &str)]| SourceStream {
+        tags: owned(tags),
+        ..SourceStream::default()
+    };
+    let text = "t".repeat((1 << 20) - 600);
+    let metadata = SourceMetadata {
+        streams: vec![stream(&[("comment", &text)]), stream(&[])],
+        ..SourceMetadata::default()
+    };
+    let streams = [vec![0; 16], vec![1; 900]].concat();
+    let (segment, left_out) = copied(&input, true, &streams, metadata);
     assert!(segment.metadata_complete);
+    assert_eq!(tag_texts(&segment).len(), 916 + 16 - left_out);
+    assert_eq!(left_out, 1);
+}
+
+#[test]
+fn a_long_tag_is_one_over_a_mebibyte_and_gives_way() {
+    let input = video_tracks(&[Vec::new()]);
+    let long = "l".repeat(1 << 20);
+    let short = "s".repeat((1 << 20) - 3);
+    let names: Vec<_> = (100..115).map(|n| n.to_string()).collect();
+    let mut tags = vec![("L", long.as_str())];
+    tags.extend(names.iter().map(|name| (name.as_str(), short.as_str())));
+    let segment = copied_tags(&input, true, &tags, &[]);
+    let kept: Vec<_> = tag_texts(&segment).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(kept, names);
+}
+
+#[test]
+fn a_language_counts_even_past_the_tags_that_fit() {
+    let input = video_tracks(&[mkv::string(0x22_B59C, "kor")]);
+    let text = "t".repeat(1 << 19);
+    let names: Vec<_> = (0..40).map(|n| format!("N{n}")).collect();
+    let mut tags: Vec<_> = names.iter().map(|n| (n.as_str(), text.as_str())).collect();
+    tags.push(("language", "fre"));
+    let segment = copied_tags(&input, true, &[], &tags);
+    assert!(tag_texts(&segment).len() < 40);
+    assert_eq!(segment.tracks[0].language, "fre");
+}
+
+#[test]
+fn a_copy_keeps_the_flags_and_names_a_default_among_several() {
+    let input = video_tracks(&[Vec::new(), Vec::new()]);
+    let none = Flags {
+        default: false,
+        ..Flags::default()
+    };
+    let forced = Flags {
+        forced: true,
+        original: Some(false),
+        ..none
+    };
+    let set = Flags {
+        default: true,
+        commentary: true,
+        ..none
+    };
+    for (flags, streams, defaults) in [
+        ([none, none], &[0, 1][..], &[true, false][..]),
+        ([forced, none], &[1, 0], &[true, false]),
+        ([none, set], &[0, 1], &[false, true]),
+        ([none, none], &[1], &[false]),
+        ([none, none], &[1, 1], &[true, false]),
+        ([set, set], &[0, 1], &[true, true]),
+    ] {
+        let metadata = SourceMetadata {
+            streams: flags
+                .map(|flags| SourceStream {
+                    flags,
+                    tags: Vec::new(),
+                })
+                .to_vec(),
+            ..SourceMetadata::default()
+        };
+        let (segment, _) = copied(&input, true, streams, metadata);
+        let tracks = segment.tracks.iter().zip(streams).zip(defaults);
+        for ((track, &source), &default) in tracks {
+            assert_eq!(track.default, default, "{flags:?} {streams:?}");
+            assert_eq!(track.forced, flags[source].forced);
+            assert_eq!(track.commentary, flags[source].commentary);
+            assert_eq!(track.original, flags[source].original);
+        }
+    }
+}
+
+#[test]
+fn a_copy_keeps_the_chapters_that_a_reader_takes() {
+    let input = video_tracks(&[Vec::new()]);
+    let chapter = |id: u64, tags: &[(&str, &str)]| SourceChapter {
+        id,
+        start_ns: id * 1_000,
+        end_ns: id * 1_000 + 500,
+        tags: owned(tags),
+    };
+    let chapters = |first: u64| {
+        vec![
+            chapter(
+                first,
+                &[("title", "One"), ("artist", "A"), ("DURATION", "1")],
+            ),
+            chapter(first + 1, &[("title-fra", "Deux"), ("CREATION_TIME", "2")]),
+        ]
+    };
+    let copy = |chapters| {
+        let metadata = SourceMetadata {
+            chapters,
+            ..SourceMetadata::default()
+        };
+        let (segment, left_out) = copied(&input, true, &[0], metadata);
+        assert!(segment.metadata_complete);
+        (segment, left_out)
+    };
+    // MP4 counts from 0, a number that Matroska does not have.
+    for (first, uids) in [(0, [1, 2]), (5, [5, 6])] {
+        let (segment, left_out) = copy(chapters(first));
+        assert_eq!(left_out, 0);
+        let read = &segment.editions[0].chapters;
+        assert_eq!(
+            read.iter().map(|c| c.uid.unwrap()).collect::<Vec<_>>(),
+            uids
+        );
+        assert_eq!(
+            read[0].displays,
+            [("One".to_owned(), vec!["und".to_owned()])]
+        );
+        assert!(read[1].displays.is_empty());
+        assert_eq!(read[1].start, Some((first + 1) * 1_000));
+        assert_eq!(read[1].end, Some((first + 1) * 1_000 + 500));
+        assert_eq!(tag_texts(&segment), [("ARTIST", "A"), ("TITLE", "Deux")]);
+        let targets: Vec<_> = segment.tags.iter().map(|t| t.chapter_uids[0]).collect();
+        assert_eq!(targets, uids);
+    }
+
+    let title = "t".repeat(1_000);
+    let many = (1..=2_000).map(|id| chapter(id, &[("TITLE", &title), ("a", "b")]));
+    let (segment, left_out) = copy(many.collect());
+    let read = &segment.editions[0].chapters;
+    assert_eq!(read.len(), 2_000);
+    let titled = read.iter().take_while(|c| !c.displays.is_empty()).count();
+    assert!((900..1_048).contains(&titled), "{titled}");
+    assert!(read[titled..].iter().all(|c| c.displays.is_empty()));
+    assert_eq!(left_out, 2_000 - titled);
+    assert_eq!(tag_texts(&segment).len(), 2_000);
+
+    let (segment, left_out) = copy((1..=20_000).map(|id| chapter(id, &[])).collect());
+    let kept = segment.editions[0].chapters.len();
+    assert!(kept > 10_000 && left_out == 20_000 - kept, "{kept}");
+}
+
+#[test]
+fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
+    let input = video_tracks(&[Vec::new()]);
+    let text = "t".repeat(1_000_000);
+    let chapter = |id: u64| SourceChapter {
+        id,
+        start_ns: id * 1_000,
+        end_ns: id * 1_000 + 500,
+        tags: owned(&[("Title", "One"), ("title-fra", "Un"), ("artist", &text)]),
+    };
+    let metadata = SourceMetadata {
+        tags: owned(&[("album", "A")]),
+        streams: vec![SourceStream {
+            flags: Flags {
+                default: false,
+                forced: true,
+                hearing_impaired: true,
+                visual_impaired: true,
+                original: Some(true),
+                commentary: true,
+            },
+            tags: owned(&[("mood", "M")]),
+        }],
+        chapters: (1..=20).map(chapter).collect(),
+    };
+    let (matroska, left_out) = copied(&input, true, &[0], metadata.clone());
+    assert!(matroska.tracks[0].commentary && left_out > 0);
+
+    let (webm, left_out) = copied_into(DocType::Webm, &input, true, &[0], metadata);
+    assert_eq!(left_out, 0);
+    let track = &webm.tracks[0];
+    assert!(track.forced && !track.default);
+    assert!(!track.hearing_impaired && !track.visual_impaired);
+    assert!(track.original.is_none() && !track.commentary);
+    let chapters = &webm.editions[0].chapters;
+    assert_eq!(chapters.len(), 20);
+    for chapter in chapters {
+        assert_eq!(
+            chapter.displays,
+            [("One".to_owned(), vec!["und".to_owned()])]
+        );
+    }
+    assert_eq!(tag_texts(&webm), [("ALBUM", "A"), ("MOOD", "M")]);
 }
 
 #[test]

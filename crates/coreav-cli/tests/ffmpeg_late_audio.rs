@@ -414,6 +414,32 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
     }
 }
 
+/// The packets of the audio show another start than its edit list.
+#[test]
+fn a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters() {
+    let fixture = fixture("edits-tags");
+    let dir = &fixture.0;
+    let metadata =
+        ";FFMETADATA1\ntitle=T\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1000\nEND=2000\ntitle=c\n";
+    std::fs::write(dir.join("tags.txt"), metadata).unwrap();
+    let tagged = "-i both.mp4 -i tags.txt -map 0 -map_metadata 1 -c copy tagged.mp4";
+    ffmpeg(dir, &tagged.split(' ').collect::<Vec<_>>());
+    let later = [(2000, None), (1000, Some(0.0))];
+    edited(dir, "tagged.mp4", 0, &later, "later.mp4");
+    let again = [(1000, None), (500, Some(1.0)), (500, Some(0.0))];
+    edited(dir, "later.mp4", 1, &again, "source.mp4");
+    let copy = ["-i", "source.mp4", "-map", "0:v", "-c", "copy"];
+    let result = native(dir, &[&copy[..], &["mine.mkv"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    ffmpeg(dir, &[&copy[..], &["theirs.mkv"]].concat());
+    let entries = "format=start_time:format_tags=title:chapter=start,end:chapter_tags=title";
+    let read = |file: &str| {
+        let mut ffprobe = Command::new(test_oracle::require().ffprobe());
+        probe(&mut ffprobe, dir, &["-show_entries", entries], file)
+    };
+    assert_eq!(read("mine.mkv"), read("theirs.mkv"));
+}
+
 #[test]
 fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     let fixture = fixture("edits");

@@ -15,6 +15,7 @@ mod frames;
 mod iso;
 mod iso_meta;
 mod iso_pipe;
+mod iso_speakers;
 mod limits;
 mod metadata;
 mod mkv;
@@ -171,6 +172,45 @@ pub struct Chapter {
     pub tags: Vec<(String, String)>,
 }
 
+/// The start of a file, in microseconds: its earliest audio or video start, or
+/// that of its other streams where it is less than one second earlier.
+fn format_start(media: Option<i64>, other: Option<i64>) -> Option<i64> {
+    match (media, other) {
+        (Some(media), Some(other)) if i128::from(other) > i128::from(media) - 1_000_000 => {
+            Some(media.min(other))
+        }
+        (media, other) => media.or(other),
+    }
+}
+
+/// The end of each chapter of these starts, numbers and ends: where a chapter
+/// states none, the start of the next one in time or the end of the file,
+/// whichever comes first, and not before it starts. Of those that start
+/// together, the one with the highest number comes last, and the others end
+/// with the file. Found black box.
+fn chapter_ends(times: &[(i64, i64, Option<i64>)], file: Option<i64>) -> Vec<i64> {
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times.get(i).map(|(start, id, _)| (*start, *id)));
+    let mut ends: Vec<i64> = times
+        .iter()
+        .map(|(start, _, end)| end.unwrap_or(*start))
+        .collect();
+    for (place, &i) in order.iter().enumerate() {
+        let (Some(&(start, _, None)), Some(slot)) = (times.get(i), ends.get_mut(i)) else {
+            continue;
+        };
+        let next = order.get(place + 1).and_then(|&next| times.get(next));
+        let next = next.map(|(next, _, _)| *next).filter(|next| *next > start);
+        *slot = next
+            .into_iter()
+            .chain(file)
+            .min()
+            .unwrap_or(start)
+            .max(start);
+    }
+    ends
+}
+
 /// One program, with the indexes of its streams.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -314,6 +354,9 @@ pub struct Report {
     /// The file has metadata these tags leave out, such as a tag over the
     /// reader's limits.
     pub tags_incomplete: bool,
+    /// The file has chapters that `chapters` leaves out for a limit, or lists
+    /// with the shorter title of its Nero list.
+    pub chapters_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the

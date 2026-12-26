@@ -150,9 +150,21 @@ fn text(kind: &[u8; 4], values: &[&str]) -> Vec<u8> {
 
 /// QuickTime metadata with the one key `name`, whose value is `data`.
 fn key(name: &[u8], data: &[u8]) -> Vec<u8> {
+    keyed(&[name], &[(1, data)])
+}
+
+/// QuickTime metadata with the keys `names`, whose items are each the number
+/// of a key and its value.
+fn keyed(names: &[&[u8]], items: &[(u8, &[u8])]) -> Vec<u8> {
     let handler = boxed(b"hdlr", &[&[0; 8][..], b"mdta", &[0; 13]].concat());
-    let keys = [&[0, 0, 0, 0, 0, 0, 0, 1][..], &boxed(b"mdta", name)].concat();
-    let items = boxed(b"ilst", &boxed(&[0, 0, 0, 1], data));
+    let count = u32::try_from(names.len()).unwrap().to_be_bytes();
+    let names: Vec<_> = names.iter().map(|name| boxed(b"mdta", name)).collect();
+    let keys = [&[0; 4][..], &count, &names.concat()].concat();
+    let items: Vec<_> = items
+        .iter()
+        .map(|(number, data)| boxed(&[0, 0, 0, *number], data))
+        .collect();
+    let items = boxed(b"ilst", &items.concat());
     boxed(b"meta", &[handler, boxed(b"keys", &keys), items].concat())
 }
 
@@ -319,6 +331,51 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
         let options = ["-show_entries", "stream_tags:format_tags"];
         let found = same(name, &options, &path, From::Disk);
         assert!(found.contains(stated), "{name}: {found}");
+    }
+}
+
+/// Two boxes in one place break Apple's rule. The pinned FFmpeg reads the
+/// second with the numbered keys of the first
+/// (docs/known-divergences-ffprobe9.md).
+#[test]
+fn each_quicktime_metadata_box_has_its_own_keys() {
+    let fixtures = Fixtures::new("keys");
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=1", "-c:a", "aac"];
+    let file = fixtures.make("sound.mov", &sound);
+    let (one, two) = (data(1, b"One"), data(1, b"Two"));
+    let first = || key(b"a", &one);
+    for (name, second, own, oracle) in [
+        ("the same key", key(b"a", &two), "a=One;Two", "a=One;Two"),
+        ("another key", key(b"b", &two), "a=One b=Two", "a=One;Two"),
+        (
+            "the key in another place",
+            keyed(&[b"b", b"a"], &[(2, &one)]),
+            "a=One;One",
+            "a=One",
+        ),
+        (
+            "two keys",
+            keyed(&[b"b", b"a"], &[(1, &two), (2, &one)]),
+            "b=Two a=One;One",
+            "a=One;Two",
+        ),
+    ] {
+        let movie = [first(), second].concat();
+        let path = fixtures.write("keys.mov", &with_boxes(&file, &movie, &[]));
+        let tags = |command: Command| {
+            let options = ["-show_entries", "format_tags=a,b", "-of", "default=nw=1"];
+            let output = run(command, &options, &path, From::Disk);
+            assert!(output.status.success(), "{name}: {output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = text.lines().map(|line| line.replace("TAG:", "")).collect();
+            lines.join(" ")
+        };
+        let reference = Command::new(test_oracle::require().ffprobe());
+        assert_eq!(
+            (&*tags(native()), &*tags(reference)),
+            (own, oracle),
+            "{name}"
+        );
     }
 }
 
@@ -538,4 +595,50 @@ fn one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start() {
     let path = fixtures.write("early.mp4", &file);
     let found = same("early.mp4", &["-show_packets"], &path, From::Disk);
     assert_eq!(found.matches("[PACKET]").count(), 38);
+}
+
+#[test]
+fn a_nero_chapter_stands_where_the_text_track_has_none() {
+    let fixtures = Fixtures::new("nero");
+    let list = "[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=A\n[CHAPTER]\nTIMEBASE=1/1\nSTART=1\nEND=2\ntitle=B\n";
+    let list = fixtures.write("list.txt", format!(";FFMETADATA1\n{list}").as_bytes());
+    let video = ["-f", "lavfi", "-i", "color=s=64x48:r=25:d=2", "-i"];
+    let named = [list.to_str().unwrap(), "-map_metadata", "1"];
+    let file = fixtures.make("two.mp4", &[&video[..], &named].concat());
+    let at = |kind: &[u8; 4]| file.windows(4).rposition(|w| w == kind).unwrap() - 4;
+    let length = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let (moov, udta, chpl) = (at(b"moov"), at(b"udta"), at(b"chpl"));
+    let end = chpl + usize::try_from(length(chpl)).unwrap();
+    let chapters = "-show_chapters";
+    for (name, texts) in [
+        ("three.mp4", &[(0_u64, "a"), (10, "b"), (15, "c")][..]),
+        ("one.mp4", &[(5, "a")]),
+        // The third ends where the second starts, which the text track says.
+        ("before.mp4", &[(0, "a"), (8, "b"), (9, "c")]),
+    ] {
+        let mut body = [
+            &[1, 0, 0, 0, 0, 0, 0, 0][..],
+            &[u8::try_from(texts.len()).unwrap()],
+        ]
+        .concat();
+        for (tenths, text) in texts {
+            body.extend((tenths * 1_000_000).to_be_bytes());
+            body.push(u8::try_from(text.len()).unwrap());
+            body.extend(text.as_bytes());
+        }
+        let list = boxed(b"chpl", &body);
+        let mut out = [&file[..chpl], &list, &file[end..]].concat();
+        for parent in [moov, udta] {
+            let length = length(parent) + u32::try_from(list.len()).unwrap() - length(chpl);
+            out[parent..parent + 4].copy_from_slice(&length.to_be_bytes());
+        }
+        let path = fixtures.write(name, &out);
+        let found = same(name, &["-of", "json", chapters], &path, From::Disk);
+        assert_eq!(
+            found.matches("\"id\"").count(),
+            texts.len().max(2),
+            "{found}"
+        );
+        assert!(found.contains("\"title\": \"A\""), "{found}");
+    }
 }

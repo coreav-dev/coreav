@@ -16,6 +16,8 @@ import Help from '/snippets/help/ffmpeg.mdx';
 |---|---|
 | A copy to `.mp4` (or `-f mp4`) from MP4, MOV, Matroska or WebM | [`coreav remux`](/commands/remux) of the selected streams |
 | A copy of one audio stream to `.m4a` (or `-f ipod`) | [`coreav extract-audio`](/commands/extract-audio) |
+| A copy to `.ts` (or `-f mpegts`) from MP4 or MOV | One H.264 video and at most one mono or stereo AAC audio in an MPEG transport stream |
+| A copy to `.m3u8` (or `-f hls`) from MP4 or MOV | The same, cut into HLS segments with a playlist. Takes `-hls_time`, `-hls_list_size` and `-start_number` |
 | A copy to `.avi` (or `-f avi`) from MP4 or MOV | Bounded H.264, MP3 and integer PCM packet output |
 | `-ss`, `-t` or `-to`, before or after `-i` | [`coreav clip`](/commands/clip), or for a copy of one audio stream and no video, a clip of that audio alone |
 | `-f segment` with MP4 segments | [`coreav split --every`](/commands/split) at `-segment_time` |
@@ -130,7 +132,15 @@ Source dispositions other than the default one, tag names that end in a language
 
 ### Tags in WebM and Matroska copies
 
-`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. Creation times are left out, as FFmpeg leaves them out. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play. Chapters, attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags.
+`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. Creation times are left out, as FFmpeg leaves them out. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play.
+
+A copy also keeps the source's chapters, with their titles and tags, and each stream's default, forced, hearing impaired, visual impaired, original, dub and comment dispositions. Matroska has no flag for the others. WebM has fewer elements, so a `.webm` copy keeps the chapters with their titles and the default and forced dispositions, but not the chapters' other tags or the other dispositions, as in FFmpeg. The chapters are those that [`coreav ffprobe`](/commands/ffprobe) lists. When the first edition of a Matroska file has no valid chapter, that is none, although FFmpeg lists those of the next edition. When the output has several video or several audio streams and none of that type is a default, the first one becomes the default, as in FFmpeg.
+
+A copy holds up to 16 MiB of tags, at most about 32,000 of them, and 1 MiB of chapters. Past that, chapters keep their times but not their titles. When something is left out or a title is shortened for a limit, a warning on standard error says so; `-v error` hides it.
+
+A copy subtracts the start of the file from its streams and chapters, as FFmpeg does, so a file that starts late starts at 0. The start of the file is that of its first audio or video stream. If the earliest of its other streams, such as subtitles and timecode, starts less than one second before that, the file starts there. In Matroska a subtitle before 0 does not count, and copies of the video of such a file into MP4 are not native. Copies into MP4, M4A and MPEG-TS do the same; FFmpeg and CoreAV both start MPEG-TS a little after 0. A copy of video from Matroska into MP4 keeps its times where only a subtitle starts at 0. In an M4A copy the last chapter lasts until the end of the file, and chapters stored only as a QuickTime chapter track are left out. [`coreav remux`](/commands/remux) and [`coreav extract-audio`](/commands/extract-audio) keep the file's own times.
+
+Attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags, chapters or dispositions.
 
 ### Large source tags
 

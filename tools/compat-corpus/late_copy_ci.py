@@ -1,5 +1,6 @@
-"""Current fixture CI policy for whole copies of MP4 and MOV files that start
-after time 0. Never use this adapter to judge a frozen round.
+"""Current fixture CI policy for whole copies and audio extractions of MP4 and
+MOV files that start after time 0. Never use this adapter to judge a frozen
+round.
 
 The registered oracle requires the source's own times, and ffmpeg subtracts
 the file's start from them. Everything but the times is judged by that oracle;
@@ -13,6 +14,9 @@ import tempfile
 import copy_check
 
 TIMING = re.compile(r'stream:\d+:(packet:\d+|start_pts)|box:\d+:(edits|duration)|mediainfo:\d+:(Duration|FrameCount)')
+# The extraction oracle's messages, where the packet and frame counts agree.
+EXTRACT_TIMING = re.compile(r'stream start_(pts|time): .*|packets differ at .* \((\d+) source, \2 output packets\)'
+                            r'|framemd5 differs \((\d+) source, \3 output frames\)|MediaInfo (Duration|FrameCount): .*')
 STREAM_TIMES = ('start_pts', 'duration_ts', 'time_base', 'nb_frames')
 FORMAT_TIMES = ('start_time', 'duration')
 # MediaInfo counts the frames a track's duration has room for, its empty edit included.
@@ -20,8 +24,10 @@ MEDIAINFO_TIMES = ('Duration', 'FrameCount')
 
 
 def applies(record, tools):
-    detail = record.get('detail')
-    return (isinstance(detail, dict) and 'streams' in detail and record.get('job') not in ('clip', 'split', 'join')
+    detail, job = record.get('detail'), record.get('job')
+    if not isinstance(detail, dict) or job in ('clip', 'split', 'join'):
+        return False
+    return (('streams' in detail or job == 'extract-audio' and 'stream' in detail)
             and not record['source'].endswith(copy_check.MATROSKA)
             and copy_check.start_time(tools['ffprobe'], record['source']) > 0)
 
@@ -82,12 +88,22 @@ def edit_problems(output, reference):
     return found
 
 
-def problems(record, tools):
+def registered(record, tools):
+    """The problems the registered oracle finds, and those of them that are not
+    about times."""
+    import extract_check
     import remux_check
-    source = record['source']
-    item = copy_check.entry(record, None, copy_check.streams(tools['ffprobe'], source) or [])
-    found = remux_check.check(item, tools['ffprobe'], tools['ffmpeg'], tools['mediainfo'])[0]
-    result = [p['message'] for p in found if not TIMING.fullmatch(p['field'])]
+    item = copy_check.entry(record, None, copy_check.streams(tools['ffprobe'], record['source']) or [])
+    programs = tools['ffprobe'], tools['ffmpeg'], tools['mediainfo']
+    if 'stream_index' in item:
+        found = extract_check.check(item, *programs)[0]
+        return found, [message for message in found if not EXTRACT_TIMING.fullmatch(message)]
+    found = remux_check.check(item, *programs)[0]
+    return found, [p['message'] for p in found if not TIMING.fullmatch(p['field'])]
+
+
+def problems(record, tools):
+    found, result = registered(record, tools)
     if len(result) == len(found):
         result.append('the copy of a late file keeps its times')
     with tempfile.TemporaryDirectory(prefix='late-copy-ci-') as temporary:

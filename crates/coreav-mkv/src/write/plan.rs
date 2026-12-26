@@ -1,7 +1,8 @@
 use super::codec::{self, invalid};
 use super::ebml::{element, header, id_bytes, sint, uint, write};
-use super::{Media, Metadata, Options, Packet, Track, WriteLimits};
+use super::{Chapter, Media, Metadata, Options, Packet, Target, Track, WriteLimits};
 use crate::{DocType, Error, LimitKind, ids};
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::ops::Range;
 
@@ -96,7 +97,9 @@ pub fn plan_with_metadata<'a>(
         .tags
         .iter()
         .flat_map(|t| [&t.name, &t.value].into_iter().chain(&t.language));
-    for text in metadata.title.iter().chain(texts) {
+    let titles = metadata.chapters.iter().map(|c| &c.title);
+    let titles = titles.chain([&metadata.title]).flatten();
+    for text in titles.chain(texts) {
         retained = add(retained, add(text.len() as u64, 64)?)?;
         if retained > limits.max_retained_bytes {
             return Err(limit(LimitKind::RetainedBytes));
@@ -105,12 +108,12 @@ pub fn plan_with_metadata<'a>(
             return Err(invalid("a title or tag cannot contain NUL"));
         }
     }
-    if metadata
-        .tags
-        .iter()
-        .any(|t| t.track.is_some_and(|track| track >= tracks.len()))
-    {
-        return Err(invalid("tag track is out of range"));
+    if metadata.tags.iter().any(|t| match t.target {
+        Target::File => false,
+        Target::Track(track) => track >= tracks.len(),
+        Target::Chapter(chapter) => chapter >= metadata.chapters.len(),
+    }) {
+        return Err(invalid("tag target is out of range"));
     }
     let mut blocks = Vec::with_capacity(packets.len());
     let mut clusters: Vec<Cluster> = Vec::new();
@@ -196,8 +199,9 @@ pub fn plan_with_metadata<'a>(
         duration,
         metadata.title.as_deref(),
     )?;
-    let tags = tags(tracks.len(), metadata, limits.max_element_bytes)?;
-    let tracks_bytes = track_entries(tracks, limits.max_element_bytes)?;
+    let chapters = chapters(&metadata.chapters, options.doc_type, limits)?;
+    let tags = tags(metadata, options.doc_type, limits.max_element_bytes)?;
+    let tracks_bytes = track_entries(tracks, options.doc_type, limits.max_element_bytes)?;
     if info.len() as u64 > limits.max_element_bytes
         || tracks_bytes.len() as u64 > limits.max_retained_bytes
     {
@@ -215,13 +219,22 @@ pub fn plan_with_metadata<'a>(
     let cues_len = result.cues()?.len() as u64;
     let has_cues = cues_len != 0;
     let has_tags = !tags.is_empty();
-    let seek_len = seek_head(0, 0, has_tags.then_some(0), has_cues.then_some(0))?.len() as u64;
+    let has_chapters = !chapters.is_empty();
+    let seek_len = seek_head([
+        (ids::INFO, true, 0),
+        (ids::TRACKS, true, 0),
+        (ids::CHAPTERS, has_chapters, 0),
+        (ids::TAGS, has_tags, 0),
+        (ids::CUES, has_cues, 0),
+    ])?
+    .len() as u64;
     if seek_len > limits.max_element_bytes {
         return Err(limit(LimitKind::ElementBytes));
     }
     let info_pos = seek_len;
     let tracks_pos = add(info_pos, info.len() as u64)?;
-    let tags_pos = add(tracks_pos, tracks_bytes.len() as u64)?;
+    let chapters_pos = add(tracks_pos, tracks_bytes.len() as u64)?;
+    let tags_pos = add(chapters_pos, chapters.len() as u64)?;
     let cues_pos = add(tags_pos, tags.len() as u64)?;
     if cues_len > limits.max_index_bytes {
         return Err(limit(LimitKind::IndexBytes));
@@ -256,14 +269,16 @@ pub fn plan_with_metadata<'a>(
     result.head = element(ids::EBML, &ebml)?;
     result.head.extend(header(ids::SEGMENT, position)?);
     result.bytes = add(result.head.len() as u64, position)?;
-    result.head.extend(seek_head(
-        info_pos,
-        tracks_pos,
-        has_tags.then_some(tags_pos),
-        has_cues.then_some(cues_pos),
-    )?);
+    result.head.extend(seek_head([
+        (ids::INFO, true, info_pos),
+        (ids::TRACKS, true, tracks_pos),
+        (ids::CHAPTERS, has_chapters, chapters_pos),
+        (ids::TAGS, has_tags, tags_pos),
+        (ids::CUES, has_cues, cues_pos),
+    ])?);
     result.head.extend(info);
     result.head.extend(tracks_bytes);
+    result.head.extend(chapters);
     result.head.extend(tags);
     result.head.extend(result.cues()?);
     Ok(result)
@@ -349,7 +364,11 @@ impl Plan<'_> {
     }
 }
 
-fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Error> {
+fn track_entries(
+    tracks: &[Track],
+    doc_type: DocType,
+    max_element_bytes: u64,
+) -> Result<Vec<u8>, Error> {
     let mut entries = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
         let number = index as u64 + 1;
@@ -364,7 +383,26 @@ fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Er
             },
         )?);
         data.extend(uint(ids::FLAG_LACING, 0)?);
-        data.extend(uint(ids::FLAG_DEFAULT, u64::from(track.default))?);
+        data.extend(uint(ids::FLAG_DEFAULT, u64::from(track.flags.default))?);
+        if track.flags.forced {
+            data.extend(uint(ids::FLAG_FORCED, 1)?);
+        }
+        for (id, set) in [
+            (
+                ids::FLAG_HEARING_IMPAIRED,
+                track.flags.hearing_impaired.then_some(true),
+            ),
+            (
+                ids::FLAG_VISUAL_IMPAIRED,
+                track.flags.visual_impaired.then_some(true),
+            ),
+            (ids::FLAG_ORIGINAL, track.flags.original),
+            (ids::FLAG_COMMENTARY, track.flags.commentary.then_some(true)),
+        ] {
+            if let (Some(set), DocType::Matroska) = (set, doc_type) {
+                data.extend(uint(id, u64::from(set))?);
+            }
+        }
         data.extend(element(ids::CODEC_ID, track.codec.as_str().as_bytes())?);
         data.extend(element(ids::LANGUAGE, track.language.as_bytes())?);
         if let Some(name) = &track.name {
@@ -449,24 +487,67 @@ fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Er
     element(ids::TRACKS, &entries)
 }
 
-fn tags(tracks: usize, metadata: &Metadata, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
-    let mut data = Vec::new();
-    for target in std::iter::once(None).chain((0..tracks).map(Some)) {
-        let mut simple = Vec::new();
-        for tag in metadata.tags.iter().filter(|t| t.track == target) {
-            let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
-            if let Some(language) = &tag.language {
-                fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);
-            }
-            fields.extend(element(ids::TAG_STRING, tag.value.as_bytes())?);
-            simple.extend(element(ids::SIMPLE_TAG, &fields)?);
+fn chapters(
+    chapters: &[Chapter],
+    doc_type: DocType,
+    limits: &WriteLimits,
+) -> Result<Vec<u8>, Error> {
+    if chapters.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut uids = HashSet::new();
+    // WebM has no flags of an edition.
+    let mut edition = match doc_type {
+        DocType::Matroska => uint(ids::EDITION_FLAG_DEFAULT, 1)?,
+        DocType::Webm => Vec::new(),
+    };
+    for chapter in chapters {
+        if chapter.uid == 0 || !uids.insert(chapter.uid) || chapter.end_ns < chapter.start_ns {
+            return Err(invalid(
+                "a chapter needs a UID of its own and an end not before its start",
+            ));
         }
-        if simple.is_empty() {
+        let mut atom = uint(ids::CHAPTER_UID, chapter.uid)?;
+        atom.extend(uint(ids::CHAPTER_TIME_START, chapter.start_ns)?);
+        atom.extend(uint(ids::CHAPTER_TIME_END, chapter.end_ns)?);
+        if let Some(title) = &chapter.title {
+            let mut display = element(ids::CHAP_STRING, title.as_bytes())?;
+            display.extend(element(ids::CHAP_LANGUAGE, b"und")?);
+            atom.extend(element(ids::CHAPTER_DISPLAY, &display)?);
+        }
+        edition.extend(element(ids::CHAPTER_ATOM, &atom)?);
+        if edition.len() as u64 > limits.max_element_bytes {
+            return Err(limit(LimitKind::ElementBytes));
+        }
+    }
+    element(ids::CHAPTERS, &element(ids::EDITION_ENTRY, &edition)?)
+}
+
+fn tags(metadata: &Metadata, doc_type: DocType, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
+    let mut targets: BTreeMap<Target, Vec<u8>> = BTreeMap::new();
+    for tag in &metadata.tags {
+        if doc_type == DocType::Webm && matches!(tag.target, Target::Chapter(_)) {
             continue;
         }
+        let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
+        if let Some(language) = &tag.language {
+            fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);
+        }
+        fields.extend(element(ids::TAG_STRING, tag.value.as_bytes())?);
+        targets
+            .entry(tag.target)
+            .or_default()
+            .extend(element(ids::SIMPLE_TAG, &fields)?);
+    }
+    let mut data = Vec::new();
+    for (target, simple) in targets {
         let uid = match target {
-            Some(track) => uint(ids::TAG_TRACK_UID, track as u64 + 1)?,
-            None => Vec::new(),
+            Target::File => Vec::new(),
+            Target::Track(track) => uint(ids::TAG_TRACK_UID, track as u64 + 1)?,
+            Target::Chapter(chapter) => {
+                let chapter = metadata.chapters.get(chapter).ok_or_else(overflow)?;
+                uint(ids::TAG_CHAPTER_UID, chapter.uid)?
+            }
         };
         let mut tag = element(ids::TARGETS, &uid)?;
         tag.extend(simple);
@@ -496,22 +577,10 @@ fn info(scale: u64, end_ns: Option<i128>, title: Option<&str>) -> Result<Vec<u8>
     element(ids::INFO, &data)
 }
 
-fn seek_head(
-    info: u64,
-    tracks: u64,
-    tags: Option<u64>,
-    cues: Option<u64>,
-) -> Result<Vec<u8>, Error> {
+/// The entries of `(id, whether it is written, position)`.
+fn seek_head(elements: [(u32, bool, u64); 5]) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
-    for (id, position) in [
-        (ids::INFO, Some(info)),
-        (ids::TRACKS, Some(tracks)),
-        (ids::TAGS, tags),
-        (ids::CUES, cues),
-    ] {
-        let Some(position) = position else {
-            continue;
-        };
+    for (id, _, position) in elements.into_iter().filter(|(_, written, _)| *written) {
         let mut seek = element(ids::SEEK_ID, &id_bytes(id))?;
         seek.extend(element(ids::SEEK_POSITION, &position.to_be_bytes())?);
         data.extend(element(ids::SEEK, &seek)?);

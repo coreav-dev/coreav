@@ -105,6 +105,7 @@ fn admit(command: &Command, before: &[Command]) -> Result<(), Refusal> {
         || args::stdout(&command.output)
         || command.muxer.frames()
         || command.muxer == Muxer::Segment
+        || command.hls.is_some()
     {
         return Err(Refusal::not_native(
             "several outputs that are not one file each",
