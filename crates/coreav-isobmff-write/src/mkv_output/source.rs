@@ -167,7 +167,10 @@ pub(super) fn isobmff<S: Source>(
                 config::set_delay(&mut header, trim, t.timescale)?;
             }
         }
-        let origin = origin_ticks(options.origin, Rational::from_int(i128::from(t.timescale)))?;
+        let origin = match replacement {
+            None => origin_ticks(options.origin, Rational::from_int(i128::from(t.timescale)))?,
+            Some(_) => 0,
+        };
         let shift = shift
             .checked_add(Rational::from_int(-i128::from(origin)))
             .ok_or_else(overflow)?;

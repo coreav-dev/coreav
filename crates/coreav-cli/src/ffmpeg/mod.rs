@@ -820,7 +820,7 @@ fn plan_and_write(
     let Some(report) = reports.first() else {
         return Err(Refusal::not_native("a command without an input").into());
     };
-    let (mut job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+    let (mut job, mut corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
@@ -907,18 +907,25 @@ fn plan_and_write(
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
-    if let (
-        Job::MatroskaOutput {
-            metadata,
-            incomplete,
-            origin,
-            ..
-        },
-        Some(source),
-    ) = (&mut job, source)
-    {
-        *incomplete = source.tags_incomplete || source.chapters_incomplete;
-        *metadata = source_metadata(source, *origin);
+    if let Some(source) = source {
+        // Either copy can be the one that is written.
+        let mut chapters = match corrected {
+            Some(Job::MatroskaOutput { .. }) => source.chapters.clone(),
+            _ => Vec::new(),
+        };
+        for job in [&mut job].into_iter().chain(corrected.as_mut()) {
+            if let Job::MatroskaOutput {
+                metadata,
+                incomplete,
+                origin,
+                ..
+            } = job
+            {
+                *incomplete = source.tags_incomplete || source.chapters_incomplete;
+                *metadata = source_metadata(source, *origin);
+                source.chapters = std::mem::take(&mut chapters);
+            }
+        }
     }
     write(&command, &job, corrected.as_ref())
 }

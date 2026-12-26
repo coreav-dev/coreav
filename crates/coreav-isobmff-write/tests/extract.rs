@@ -534,7 +534,9 @@ fn an_origin_shortens_the_leading_empty_edits() {
         let wanted: Vec<_> = after(&[(20, 1_024), (30, -1), (40, 2_048)]);
         assert_eq!(edits_from(&two, origin).unwrap(), wanted, "{origin:?}");
     }
-    assert!(edits_from(&one, seconds(-1, 1)).is_err());
+    for origin in [seconds(-1, 1), seconds(-1, 1_000_000)] {
+        assert!(edits_from(&one, origin).is_err());
+    }
 }
 
 #[test]
@@ -580,6 +582,24 @@ fn an_origin_moves_the_nero_chapters() {
         assert!(holds(&extracted(stored.clone(), zero), &stored));
         let moved = extracted(stored.clone(), start);
         assert!(holds(&moved, &list(version, &late)), "{version}");
+        // Of two that start together, the first ends with the file.
+        let tied = list(version, &[(0, "file"), (0, "gone"), (1_000, "in")]);
+        let moved = extracted(tied, start);
+        assert!(holds(&moved, &list(version, &[(0, "file"), (0, "in")])));
+        // A size of 64 bits, here and in the box before.
+        let wide = |kind: &[u8], payload: &[u8]| {
+            let size = (payload.len() as u64 + 16).to_be_bytes();
+            cat(&[
+                1u32.to_be_bytes().to_vec(),
+                kind.to_vec(),
+                size.to_vec(),
+                payload.to_vec(),
+            ])
+        };
+        let before = wide(b"abcd", b"wide");
+        let boxes = cat(&[before.clone(), wide(b"chpl", &stored[8..])]);
+        let moved = extracted(boxes, start);
+        assert!(holds(&moved, &cat(&[before, list(version, &late)])));
         // A list cut short stays as it is.
         let cut = bx(b"chpl", &stored[8..stored.len() - 3]);
         assert!(holds(&extracted(cut.clone(), start), &cut));

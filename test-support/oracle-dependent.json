@@ -156,6 +156,7 @@
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
+    "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",

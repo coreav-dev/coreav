@@ -13,8 +13,8 @@ use crate::scan::Path;
 use crate::tables::Tables;
 use crate::{ExtractError, HeaderMetadata, Summary, TrackChoice};
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Profile,
-    Rational, Source, Track, TrackKind, probe,
+    Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Parsed,
+    Profile, Rational, Source, Track, TrackKind, parse_box_header, probe,
 };
 use std::io::Write;
 
@@ -490,23 +490,25 @@ fn described<'m, S: Source>(
 /// that starts before it starts at 0.
 fn move_chapters(user_data: &mut Vec<u8>, origin: u64) {
     let mut at = 0usize;
-    while let Some((size, kind)) = user_data
-        .get(at..)
-        .and_then(|rest| rest.split_first_chunk::<4>())
-        .and_then(|(size, rest)| Some((u32::from_be_bytes(*size), rest.first_chunk::<4>()?)))
-    {
-        let end = usize::try_from(size).ok().and_then(|n| at.checked_add(n));
-        let Some(end) = end.filter(|end| size >= 8 && *end <= user_data.len()) else {
+    while let Some(rest) = user_data.get(at..) {
+        let header = parse_box_header(rest, 0, rest.len() as u64);
+        let Ok(Parsed::Done(header)) = header else {
             return;
         };
-        if origin > 0 && kind == b"chpl" {
+        let end = usize::try_from(header.size)
+            .ok()
+            .and_then(|n| at.checked_add(n));
+        let Some(end) = end else {
+            return;
+        };
+        if origin > 0 && header.kind.0 == *b"chpl" {
             let moved = user_data
-                .get(at + 8..end)
-                .and_then(|c| moved_chapters(c, origin));
-            if let Some(list) = moved {
-                let size = u32::try_from(list.len() + 8).unwrap_or(size).to_be_bytes();
-                let list = size.into_iter().chain(*b"chpl").chain(list);
-                user_data.splice(at..end, list);
+                .get(at + usize::from(header.header_len)..end)
+                .and_then(|list| moved_chapters(list, origin))
+                .and_then(|list| Some((u32::try_from(list.len() + 8).ok()?, list)));
+            if let Some((size, list)) = moved {
+                let size = size.to_be_bytes().into_iter();
+                user_data.splice(at..end, size.chain(*b"chpl").chain(list));
             }
             return;
         }
@@ -528,7 +530,13 @@ fn moved_chapters(payload: &[u8], origin: u64) -> Option<Vec<u8>> {
         rest = after.get(title.len()..)?;
     }
     let starts: Vec<u64> = chapters.iter().map(|(start, _)| *start).collect();
-    chapters.retain(|(start, _)| !starts.iter().any(|next| start < next && *next < origin));
+    // Of those that start together, all but the last end with the file.
+    let mut place = 0;
+    chapters.retain(|(start, _)| {
+        place += 1;
+        let again = starts.iter().skip(place).any(|other| other == start);
+        again || !starts.iter().any(|next| start < next && *next < origin)
+    });
     let mut out = head.to_vec();
     out.push(u8::try_from(chapters.len()).ok()?);
     for (start, title) in chapters {
@@ -602,9 +610,9 @@ impl Header {
         if origin.num == 0 {
             return Ok(());
         }
-        let mut early = origin
-            .num
-            .checked_mul(i128::from(self.movie_timescale))
+        let mut early = Some(origin.num)
+            .filter(|num| *num > 0)
+            .and_then(|num| num.checked_mul(i128::from(self.movie_timescale)))
             .and_then(|num| Rational::new(num, origin.den))
             .and_then(|ticks| u64::try_from(ticks.round()).ok())
             .ok_or(unsupported("an origin that is not a time from 0 on"))?;

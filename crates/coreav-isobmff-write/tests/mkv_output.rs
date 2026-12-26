@@ -364,9 +364,14 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         presentation_time: 0,
     }];
     let mut output = Vec::new();
+    // The origin does not move a replaced stream.
+    let options = OutputOptions {
+        origin: Rational::from_int(1),
+        ..options()
+    };
     write_output(
         SliceSource::new(&input),
-        &options(),
+        &options,
         &Limits::default(),
         &coreav_mkv::Limits::default(),
         Replacements {
@@ -392,6 +397,7 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].pts, Some(0));
     assert_eq!(output[packets[0].offset as usize], 7);
 }
 
