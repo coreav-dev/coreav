@@ -20,7 +20,7 @@ use crate::frame::FrameHeader;
 use crate::parser::{Frame, Sources, frame_bytes};
 use crate::recon::{Samples, Scratch};
 use crate::sequence::SequenceHeader;
-use crate::stored::{Run, Stored};
+use crate::stored::{Buffers, Final, Stored};
 use crate::tile::ParsedFrame;
 
 const PANICKED: Error = Error::Invalid("the decoding of a frame panicked");
@@ -117,7 +117,7 @@ impl Grain {
     pub(crate) fn run(&self) -> Result<()> {
         let mut samples = self.source.samples()?.try_clone()?;
         add_film_grain(&self.sequence, &self.header, &mut samples)?;
-        self.output.finish(Arc::new(samples));
+        self.output.finish(Final::frame(samples, None));
         #[cfg(test)]
         if self.header.show_existing_frame || !self.header.frame_type.is_intra() {
             crate::tile::tests::coverage::grain_output();
@@ -183,6 +183,7 @@ fn lock(records: &Records) -> MutexGuard<'_, Vec<ParsedFrame>> {
 /// What a thread keeps from one frame to the next.
 struct Worker {
     records: Arc<Records>,
+    buffers: Arc<Buffers>,
     scratch: Scratch,
 }
 
@@ -197,14 +198,14 @@ impl FrameTask {
     /// the frames it reads are finished.
     fn run_in_order(&self) -> Result<()> {
         let (seq, hdr) = (&self.sequence, &self.header);
-        let mut frame = Frame::new(hdr, seq, &self.sources)?;
+        let mut frame = Frame::new(hdr, seq, &self.sources, Samples::none())?;
         for (tile_num, data) in self.tiles.iter() {
             frame.decode_tile(hdr, seq, tile_num, data)?;
         }
         if self.is_whole() {
             let (saved, samples) = frame.finish(hdr, seq)?;
             self.output.save(saved);
-            self.output.finish(Arc::new(samples));
+            self.output.finish(Final::frame(samples, None));
         }
         Ok(())
     }
@@ -222,7 +223,7 @@ impl FrameTask {
     /// does.
     fn by_rows(&self, worker: &mut Worker, order: &Order) -> Result<()> {
         let (seq, hdr) = (&self.sequence, &self.header);
-        let mut frame = Frame::new(hdr, seq, &self.sources)?;
+        let mut frame = Frame::new(hdr, seq, &self.sources, worker.buffers.take_frame())?;
         let mut parsed = lock(&worker.records).pop().unwrap_or_default();
         let scratch = &mut worker.scratch;
         parsed.start(seq, hdr)?;
@@ -257,15 +258,15 @@ impl FrameTask {
                 let last = filter.advance(samples, end)?;
                 if self.output.is_referenced() && end < mi_rows {
                     let rows = core::mem::replace(&mut published, last)..last;
-                    self.output.publish(Run {
-                        samples: filter.copy_rows(samples, rows.clone())?,
-                        rows,
-                    })?;
+                    self.output
+                        .publish(filter.run(samples, rows, &worker.buffers)?)?;
                 }
                 Ok(())
             },
         )?;
-        self.output.finish(Arc::new(filter.finish(samples)?));
+        let samples = filter.finish(samples)?;
+        self.output
+            .finish(Final::frame(samples, Some(&worker.buffers)));
         lock(&worker.records).push(parsed);
         Ok(())
     }
@@ -315,6 +316,7 @@ pub(crate) struct Threads {
     work: Option<Sender<(u64, Work)>>,
     threads: Vec<JoinHandle<()>>,
     records: Arc<Records>,
+    buffers: Arc<Buffers>,
     /// The number of the next frame, the bytes of the last one admitted and
     /// those of the ones before it that may still be in flight.
     next: u64,
@@ -322,6 +324,8 @@ pub(crate) struct Threads {
     recent: VecDeque<u64>,
     /// How many frames the last one may be in flight with, itself included.
     depth: usize,
+    /// The bytes of the samples of the last frame admitted.
+    samples: u64,
 }
 
 impl Threads {
@@ -332,11 +336,13 @@ impl Threads {
         let receiver = Arc::new(Mutex::new(receiver));
         let order = Arc::new(Order::default());
         let records = Arc::new(Records::default());
+        let buffers = Arc::new(Buffers::default());
         let threads: Vec<_> = (0..count)
             .map_while(|_| {
                 let (receiver, order) = (Arc::clone(&receiver), Arc::clone(&order));
                 let mut worker = Worker {
                     records: Arc::clone(&records),
+                    buffers: Arc::clone(&buffers),
                     scratch: Scratch::default(),
                 };
                 std::thread::Builder::new()
@@ -351,9 +357,11 @@ impl Threads {
             depth: threads.len(),
             threads,
             records,
+            buffers,
             next: 0,
             last: 0,
             recent: VecDeque::new(),
+            samples: 0,
         };
         (started.threads.len() > 1).then_some(started)
     }
@@ -380,6 +388,11 @@ impl Threads {
     #[cfg(test)]
     pub(crate) fn in_flight(&self) -> u64 {
         self.order.unfinished(self.next)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> &Buffers {
+        &self.buffers
     }
 
     #[cfg(test)]
@@ -417,6 +430,7 @@ impl Threads {
         tiles: usize,
         room: u64,
     ) -> Result<bool> {
+        self.samples = Samples::bytes_for(seq, hdr);
         self.make_room(Threads::bytes(seq, hdr, tiles), room)?;
         lock(&self.records).retain(|r| r.is_for(seq, hdr));
         Ok(self.depth > 1)
@@ -436,6 +450,16 @@ impl Threads {
                 .saturating_sub(self.order.unfinished(self.next) as usize)
         };
         lock(&self.records).truncate(records);
+        // The budget has room for a copy of each frame that may be in flight
+        // beside its own samples: that of its rows while it is, or samples
+        // that nothing reads.
+        let copies = if self.depth == 1 {
+            0
+        } else {
+            self.depth as u64
+        };
+        self.buffers
+            .set_limit(copies.saturating_mul(self.samples.min(largest)));
         Ok(())
     }
 
@@ -539,6 +563,17 @@ mod tests {
             let _ = threads.make_room(1, 100);
             let depth = if small_after < 4 { 2 } else { 4 };
             assert_eq!(threads.depth(), depth, "{small_after}");
+        }
+    }
+
+    #[test]
+    fn samples_are_kept_up_to_a_copy_of_each_frame_that_may_be_in_flight() {
+        let mut threads = Threads::start(4).unwrap();
+        threads.samples = 30;
+        // The bytes of the next frame or grain copy, the room, and the limit.
+        for (bytes, room, limit) in [(50, 100, 60), (30, 90, 90), (20, 90, 80), (50, 99, 0)] {
+            threads.make_room(bytes, room).unwrap();
+            assert_eq!(threads.buffers().limit(), limit, "{bytes} {room}");
         }
     }
 

@@ -11,6 +11,7 @@ use crate::error::{Error, LimitKind};
 use crate::limits::Limits;
 use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
+use crate::recon::Samples;
 use crate::stored::Stored;
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
@@ -172,6 +173,39 @@ fn records_of_finished_frames_are_kept_for_the_next_ones_within_the_budget() {
         }
     }
     assert!(kept > 0 && lowered > 0, "{kept} {lowered}");
+}
+
+#[test]
+fn samples_nothing_reads_are_kept_for_later_frames_within_the_budget() {
+    let (mut frames, mut runs, mut lowered) = (0, 0, 0);
+    for stream in streams(19, 12) {
+        let mut parser = within(ROOM).with_threads(4);
+        for unit in &stream.units {
+            read(&mut parser, unit).unwrap();
+        }
+        parser.finish().unwrap();
+        frames += parser.buffers().kept().0;
+        runs += parser.buffers().kept().1;
+        for n in (0..128).rev() {
+            parser.set_max_memory_bytes(n << 18);
+            if read(&mut parser, &stream.units[0]).is_err() {
+                break;
+            }
+            let depth = parser.frames_in_flight() as u64;
+            let (header, _) = parser.last_frame().unwrap();
+            parser.finish().unwrap();
+            let frame = Samples::bytes_for(parser.sequence_header().unwrap(), &header);
+            let (kept, used) = parser.buffers().bytes();
+            assert_eq!(used, 0);
+            let limit = if depth == 1 { 0 } else { depth * frame };
+            assert!(kept <= limit, "{kept} {depth} {frame}");
+            lowered += usize::from((2..4).contains(&depth) && kept > 0);
+        }
+    }
+    assert!(
+        frames > 0 && runs > 0 && lowered > 0,
+        "{frames} {runs} {lowered}"
+    );
 }
 
 /// The copy with film grain of a frame shown again is as large as the frame,

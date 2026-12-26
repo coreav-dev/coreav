@@ -18,7 +18,9 @@ use crate::picture::Picture;
 use crate::recon::Samples;
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference};
 use crate::sequence::SequenceHeader;
-use crate::stored::{Saved, Stored};
+#[cfg(test)]
+use crate::stored::Buffers;
+use crate::stored::{Final, Saved, Stored};
 use crate::symbol::SymbolDecoder;
 use crate::threads::{FrameTask, Grain, QueuedTiles, Threads};
 use crate::tile::{ParsedFrame, TileFrame, decode_tile};
@@ -182,11 +184,13 @@ impl Frame {
     /// (`init_non_coeff_cdfs` and `init_coeff_cdfs`, or `load_cdfs`), and
     /// what it reads from `sources` once they are parsed: its references,
     /// the motion field estimated from them (7.9) and `PrevSegmentIds`
-    /// (`load_previous_segment_ids`).
+    /// (`load_previous_segment_ids`). Its samples are 0, in the memory of
+    /// `idle` where that fits.
     pub(crate) fn new(
         header: &FrameHeader,
         sequence: &SequenceHeader,
         sources: &Sources,
+        idle: Samples,
     ) -> Result<Frame> {
         let primary = match &sources.primary {
             Some(p) => Some((&p.slot, p.stored.saved()?)),
@@ -228,7 +232,7 @@ impl Frame {
                     usize::from(sequence.color.subsampling_y),
                 ),
             )?,
-            samples: Samples::new(sequence, header)?,
+            samples: idle.renew(sequence, header)?,
             cdfs,
             saved_cdfs: None,
             refs,
@@ -418,6 +422,12 @@ impl Parser {
     /// it, once that many frames follow it.
     pub fn frames_in_flight(&self) -> usize {
         self.threads.as_ref().map_or(1, Threads::depth)
+    }
+
+    /// The samples that nothing reads any more.
+    #[cfg(test)]
+    pub(crate) fn buffers(&self) -> &Buffers {
+        self.threads.as_ref().unwrap().buffers()
     }
 
     /// Keeps `count` more records of frames like the last one.
@@ -656,7 +666,12 @@ impl Parser {
                     if self.threads.is_some() {
                         Tiles::Queued(Box::new(sources), QueuedTiles::default())
                     } else {
-                        Tiles::Decoded(Box::new(Frame::new(&frame, &sequence, &sources)?))
+                        Tiles::Decoded(Box::new(Frame::new(
+                            &frame,
+                            &sequence,
+                            &sources,
+                            Samples::none(),
+                        )?))
                     }
                 } else {
                     Tiles::Skipped
@@ -810,7 +825,7 @@ impl Parser {
             if threads.admit(sequence, &pending.header, tiles.len() + sz, room)? {
                 tiles.reserve((tg_end - tg_start + 1) as usize, sz)?;
             } else {
-                let mut frame = Frame::new(&pending.header, sequence, sources)?;
+                let mut frame = Frame::new(&pending.header, sequence, sources, Samples::none())?;
                 for (tile_num, tile) in tiles.iter() {
                     frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
                 }
@@ -879,7 +894,7 @@ impl Parser {
             Tiles::Decoded(frame) => {
                 let (saved, samples) = frame.finish(&header, sequence)?;
                 stored.save(saved);
-                stored.finish(Arc::new(samples));
+                stored.finish(Final::frame(samples, None));
                 #[cfg(test)]
                 if self.in_runs {
                     stored.split(usize::from(sequence.color.subsampling_y));
