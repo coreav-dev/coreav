@@ -166,8 +166,9 @@ pub enum RateMode {
     /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
     /// pictures; and three less, at least 10, for other I pictures, unless the
     /// picture would then pass a size limit. A repeated flash that is kept as
-    /// a reference picture uses up to five more. After one, a P picture that
-    /// no grouping brings under a size limit uses six more.
+    /// a reference picture uses up to five more. After one, the P
+    /// and B pictures of a group that nothing else brings under a size limit
+    /// use six more.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
@@ -448,8 +449,8 @@ pub struct Encoder {
     /// A flash was kept, so later groups may start at other pictures than
     /// they would without it, also after an IDR picture.
     regrouped: bool,
-    /// P pictures past a size limit may take the quantizer of outer B
-    /// pictures. Set only within [`Encoder::fitting`].
+    /// The pictures of a group past a size limit may take the quantizer of
+    /// outer B pictures. Set only within [`Encoder::fitting`].
     coarser: bool,
     /// The most B pictures the next run holds unless its pictures change
     /// little.
@@ -568,9 +569,9 @@ impl Encoder {
 
     /// Runs `code`, which changes no sequence state when it fails. After a
     /// kept flash, a picture past a size limit may be one that would have been
-    /// a B picture without that flash. When no grouping fits, `code` therefore
-    /// runs again with the quantizer of an outer B picture for P pictures that
-    /// are too large.
+    /// an outer B picture without that flash. When no grouping fits, `code`
+    /// therefore runs again, with the quantizer of outer B pictures for every
+    /// picture of a group that is too large.
     fn fitting<T>(&mut self, mut code: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
         let coded = code(self);
         if !self.regrouped || !matches!(coded, Err(error) if too_large(error)) {
@@ -1397,9 +1398,10 @@ impl Encoder {
     /// spare reconstruction planes and `anchor`'s motion. With `middle`,
     /// the middle picture of `held` is coded first as a reference picture,
     /// and each outer picture is predicted from it and from the reference
-    /// picture on its other side. A P picture is quantized `offset` coarser.
-    /// With `compact`, intra macroblocks are decided for size, and an I
-    /// picture keeps the QP it has in a sequence of I pictures alone.
+    /// picture on its other side. A P picture is quantized `offset` coarser
+    /// and B pictures at least as much. With `compact`, intra macroblocks are
+    /// decided for size, and an I picture keeps the QP it has in a sequence
+    /// of I pictures alone.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
@@ -1572,7 +1574,7 @@ impl Encoder {
                             input.y,
                             false,
                             if reference {
-                                crate::rate::MIDDLE_QP_OFFSET
+                                crate::rate::MIDDLE_QP_OFFSET.max(offset)
                             } else {
                                 crate::rate::OUTER_QP_OFFSET
                             },
@@ -1708,7 +1710,7 @@ impl Encoder {
                             self.settings.rate_mode,
                             input.y,
                             false,
-                            crate::rate::B_QP_OFFSET,
+                            crate::rate::B_QP_OFFSET.max(offset),
                         )?,
                         compact,
                         brightness,
