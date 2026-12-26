@@ -2822,6 +2822,14 @@ fn matroska_chapters_are_those_that_ffprobe_lists() {
             ],
             "",
         ),
+        (
+            "chapters-signed.webm",
+            vec![
+                edition(&[atom(1, 1 << 63, None, "below zero")]),
+                edition(&[atom(2, 0, None, "b")]),
+            ],
+            "2,0,20000000,b\n",
+        ),
     ];
     let entries = "chapter=id,start,end:chapter_tags=title";
     let args = ["-v", "error", "-show_entries", entries, "-of", "csv=p=0"];

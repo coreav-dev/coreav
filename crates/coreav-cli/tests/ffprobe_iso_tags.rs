@@ -613,6 +613,8 @@ fn a_nero_chapter_stands_where_the_text_track_has_none() {
     for (name, texts) in [
         ("three.mp4", &[(0_u64, "a"), (10, "b"), (15, "c")][..]),
         ("one.mp4", &[(5, "a")]),
+        // The third ends where the second starts, which the text track says.
+        ("before.mp4", &[(0, "a"), (8, "b"), (9, "c")]),
     ] {
         let mut body = [
             &[1, 0, 0, 0, 0, 0, 0, 0][..],

@@ -200,8 +200,8 @@ pub fn plan_with_metadata<'a>(
         metadata.title.as_deref(),
     )?;
     let chapters = chapters(&metadata.chapters, options.doc_type, limits)?;
-    let tags = tags(metadata, limits.max_element_bytes)?;
-    let tracks_bytes = track_entries(tracks, limits.max_element_bytes)?;
+    let tags = tags(metadata, options.doc_type, limits.max_element_bytes)?;
+    let tracks_bytes = track_entries(tracks, options.doc_type, limits.max_element_bytes)?;
     if info.len() as u64 > limits.max_element_bytes
         || tracks_bytes.len() as u64 > limits.max_retained_bytes
     {
@@ -364,7 +364,11 @@ impl Plan<'_> {
     }
 }
 
-fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Error> {
+fn track_entries(
+    tracks: &[Track],
+    doc_type: DocType,
+    max_element_bytes: u64,
+) -> Result<Vec<u8>, Error> {
     let mut entries = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
         let number = index as u64 + 1;
@@ -380,15 +384,23 @@ fn track_entries(tracks: &[Track], max_element_bytes: u64) -> Result<Vec<u8>, Er
         )?);
         data.extend(uint(ids::FLAG_LACING, 0)?);
         data.extend(uint(ids::FLAG_DEFAULT, u64::from(track.flags.default))?);
+        if track.flags.forced {
+            data.extend(uint(ids::FLAG_FORCED, 1)?);
+        }
         for (id, set) in [
-            (ids::FLAG_FORCED, track.flags.forced),
-            (ids::FLAG_HEARING_IMPAIRED, track.flags.hearing_impaired),
-            (ids::FLAG_VISUAL_IMPAIRED, track.flags.visual_impaired),
+            (
+                ids::FLAG_HEARING_IMPAIRED,
+                track.flags.hearing_impaired.then_some(true),
+            ),
+            (
+                ids::FLAG_VISUAL_IMPAIRED,
+                track.flags.visual_impaired.then_some(true),
+            ),
             (ids::FLAG_ORIGINAL, track.flags.original),
-            (ids::FLAG_COMMENTARY, track.flags.commentary),
+            (ids::FLAG_COMMENTARY, track.flags.commentary.then_some(true)),
         ] {
-            if set {
-                data.extend(uint(id, 1)?);
+            if let (Some(set), DocType::Matroska) = (set, doc_type) {
+                data.extend(uint(id, u64::from(set))?);
             }
         }
         data.extend(element(ids::CODEC_ID, track.codec.as_str().as_bytes())?);
@@ -511,9 +523,12 @@ fn chapters(
     element(ids::CHAPTERS, &element(ids::EDITION_ENTRY, &edition)?)
 }
 
-fn tags(metadata: &Metadata, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
+fn tags(metadata: &Metadata, doc_type: DocType, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
     let mut targets: BTreeMap<Target, Vec<u8>> = BTreeMap::new();
     for tag in &metadata.tags {
+        if doc_type == DocType::Webm && matches!(tag.target, Target::Chapter(_)) {
+            continue;
+        }
         let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
         if let Some(language) = &tag.language {
             fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);

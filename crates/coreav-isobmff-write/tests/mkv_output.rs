@@ -21,7 +21,7 @@ use coreav_isobmff_write::{
 use coreav_mkv::write::Flags;
 use coreav_mkv::{Allowlist, DocType};
 
-fn options() -> OutputOptions {
+fn options() -> OutputOptions<'static> {
     OutputOptions {
         matroska_source: false,
         doc_type: DocType::Matroska,
@@ -84,11 +84,20 @@ fn copied(
     streams: &[usize],
     metadata: SourceMetadata,
 ) -> (coreav_mkv::Segment, usize) {
+    copied_into(DocType::Matroska, input, matroska_source, streams, metadata)
+}
+fn copied_into(
+    doc_type: DocType,
+    input: &[u8],
+    matroska_source: bool,
+    streams: &[usize],
+    metadata: SourceMetadata,
+) -> (coreav_mkv::Segment, usize) {
     let options = OutputOptions {
         matroska_source,
+        doc_type,
         streams: Some(streams.to_vec()),
-        metadata: Some(metadata),
-        ..options()
+        metadata: Some(&metadata),
     };
     let mut out = Vec::new();
     let summary = write_output(
@@ -665,7 +674,7 @@ fn a_copy_that_fits_without_tags_fits_with_them() {
         tags: vec![("title".to_owned(), "T".to_owned())],
         ..SourceMetadata::default()
     };
-    assert!(fits(least, Some(metadata)));
+    assert!(fits(least, Some(&metadata)));
 }
 
 /// A Matroska file with a frame of each of these tracks.
@@ -751,6 +760,7 @@ fn a_copy_keeps_the_flags_and_names_a_default_among_several() {
     };
     let forced = Flags {
         forced: true,
+        original: Some(false),
         ..none
     };
     let set = Flags {
@@ -781,6 +791,7 @@ fn a_copy_keeps_the_flags_and_names_a_default_among_several() {
             assert_eq!(track.default, default, "{flags:?} {streams:?}");
             assert_eq!(track.forced, flags[source].forced);
             assert_eq!(track.commentary, flags[source].commentary);
+            assert_eq!(track.original, flags[source].original);
         }
     }
 }
@@ -836,10 +847,62 @@ fn a_copy_keeps_the_chapters_that_a_reader_takes() {
     let title = "t".repeat(1_000);
     let many = (1..=2_000).map(|id| chapter(id, &[("TITLE", &title), ("a", "b")]));
     let (segment, left_out) = copy(many.collect());
+    let read = &segment.editions[0].chapters;
+    assert_eq!(read.len(), 2_000);
+    let titled = read.iter().take_while(|c| !c.displays.is_empty()).count();
+    assert!((900..1_048).contains(&titled), "{titled}");
+    assert!(read[titled..].iter().all(|c| c.displays.is_empty()));
+    assert_eq!(left_out, 2_000 - titled);
+    assert_eq!(tag_texts(&segment).len(), 2_000);
+
+    let (segment, left_out) = copy((1..=20_000).map(|id| chapter(id, &[])).collect());
     let kept = segment.editions[0].chapters.len();
-    assert!((950..1_048).contains(&kept), "{kept}");
-    assert_eq!(left_out, 2_000 - kept);
-    assert_eq!(tag_texts(&segment).len(), kept);
+    assert!(kept > 10_000 && left_out == 20_000 - kept, "{kept}");
+}
+
+#[test]
+fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
+    let input = video_tracks(&[Vec::new()]);
+    let text = "t".repeat(1_000_000);
+    let chapter = |id: u64| SourceChapter {
+        id,
+        start_ns: id * 1_000,
+        end_ns: id * 1_000 + 500,
+        tags: owned(&[("Title", "One"), ("title-fra", "Un"), ("artist", &text)]),
+    };
+    let metadata = SourceMetadata {
+        tags: owned(&[("album", "A")]),
+        streams: vec![SourceStream {
+            flags: Flags {
+                default: false,
+                forced: true,
+                hearing_impaired: true,
+                visual_impaired: true,
+                original: Some(true),
+                commentary: true,
+            },
+            tags: owned(&[("mood", "M")]),
+        }],
+        chapters: (1..=20).map(chapter).collect(),
+    };
+    let (matroska, left_out) = copied(&input, true, &[0], metadata.clone());
+    assert!(matroska.tracks[0].commentary && left_out > 0);
+
+    let (webm, left_out) = copied_into(DocType::Webm, &input, true, &[0], metadata);
+    assert_eq!(left_out, 0);
+    let track = &webm.tracks[0];
+    assert!(track.forced && !track.default);
+    assert!(!track.hearing_impaired && !track.visual_impaired);
+    assert!(track.original.is_none() && !track.commentary);
+    let chapters = &webm.editions[0].chapters;
+    assert_eq!(chapters.len(), 20);
+    for chapter in chapters {
+        assert_eq!(
+            chapter.displays,
+            [("One".to_owned(), vec!["und".to_owned()])]
+        );
+    }
+    assert_eq!(tag_texts(&webm), [("ALBUM", "A"), ("MOOD", "M")]);
 }
 
 #[test]

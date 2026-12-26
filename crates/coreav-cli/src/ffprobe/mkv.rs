@@ -1281,18 +1281,27 @@ fn format(
 /// anywhere while that one starts at 0, and that do not end before they
 /// start; titled by their last display. An atom takes the place of an earlier
 /// one with its UID. Times are signed 64-bit numbers, the lowest of which is
-/// none. Where the first edition has no such atom, which RFC 9559 does not
-/// allow, there are none, though `ffprobe` lists those of the next ones.
+/// none. `ffprobe` also lists some that start below 0. Where the first edition
+/// has no such atom even with unsigned times, which RFC 9559 does not allow,
+/// there are none, though `ffprobe` lists those of the next ones.
 fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
     let signed = |v: u64| i64::from_ne_bytes(v.to_ne_bytes());
     let time_of = |v: Option<u64>| v.map(signed).filter(|v| *v != i64::MIN);
     let mut listed: Vec<(u64, i64, Option<i64>, &coreav_mkv::Chapter)> = Vec::new();
     let mut places = std::collections::HashMap::new();
     let mut last_start = 0i64;
+    // Whether the first edition's chapters are none only as signed times.
+    let signed_out = segment.editions.first().is_some_and(|first| {
+        first.chapters.iter().any(|c| {
+            c.uid.is_some_and(|uid| uid != 0)
+                && c.start
+                    .is_some_and(|start| c.end.is_none_or(|end| start <= end))
+        })
+    });
     let atoms = segment.editions.iter().enumerate();
     let atoms = atoms.flat_map(|(edition, e)| e.chapters.iter().map(move |c| (edition, c)));
     for (edition, chapter) in atoms {
-        if edition > 0 && listed.is_empty() {
+        if edition > 0 && listed.is_empty() && !signed_out {
             break;
         }
         let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), time_of(chapter.start))
@@ -2737,8 +2746,9 @@ fn extradata_size(track: &Track, info: &Info) -> Option<usize> {
 fn disposition(track: &Track) -> Entries {
     [
         ("default", track.default),
-        ("dub", false),
-        ("original", track.original),
+        // Black box: a track that is not in the original language.
+        ("dub", track.original == Some(false)),
+        ("original", track.original == Some(true)),
         ("comment", track.commentary),
         ("lyrics", false),
         ("karaoke", false),

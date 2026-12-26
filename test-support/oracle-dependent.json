@@ -164,6 +164,7 @@
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
+    "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
     "a_copy_that_leaves_tags_out_says_so_unless_told_not_to",
     "a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does",
     "a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does",
@@ -261,6 +262,7 @@
     "the_encoder_rate_is_the_oracles"
   ],
   "crates/coreav-cli/tests/ffmpeg_opus_matroska.rs": [
+    "a_dub_from_matroska_is_encoded",
     "a_language_tag_in_capitals_is_the_stream_language",
     "a_last_packet_of_less_than_half_a_tick_adds_no_time",
     "a_long_title_displaces_no_other_tag",

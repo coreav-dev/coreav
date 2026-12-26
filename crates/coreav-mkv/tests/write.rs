@@ -780,7 +780,7 @@ fn chapters_and_flags_are_read_back() {
         forced: true,
         hearing_impaired: true,
         visual_impaired: true,
-        original: true,
+        original: Some(true),
         commentary: true,
     };
     let tracks = [opus(), commented];
@@ -837,16 +837,15 @@ fn chapters_and_flags_are_read_back() {
     let flags = |t: &coreav_mkv::Track| {
         (
             [t.default, t.forced],
-            [
-                t.hearing_impaired,
-                t.visual_impaired,
-                t.original,
-                t.commentary,
-            ],
+            [t.hearing_impaired, t.visual_impaired, t.commentary],
+            t.original,
         )
     };
-    assert_eq!(flags(&segment.tracks[0]), ([true, false], [false; 4]));
-    assert_eq!(flags(&segment.tracks[1]), ([false, true], [true; 4]));
+    assert_eq!(flags(&segment.tracks[0]), ([true, false], [false; 3], None));
+    assert_eq!(
+        flags(&segment.tracks[1]),
+        ([false, true], [true; 3], Some(true))
+    );
 
     let webm = Options {
         doc_type: DocType::Webm,
@@ -864,6 +863,13 @@ fn chapters_and_flags_are_read_back() {
         panic!("{:?}", segment.editions);
     };
     assert!(!edition.default && edition.chapters.len() == 2);
+    assert_eq!(flags(&segment.tracks[1]), ([false, true], [false; 3], None));
+    assert!(segment.tags.is_empty());
+    // The four flags, TagChapterUID and EditionFlagDefault.
+    for id in [0x55AB_u16, 0x55AC, 0x55AE, 0x55AF, 0x63C4, 0x45DB] {
+        let id = id.to_be_bytes();
+        assert!(!data.windows(2).any(|bytes| bytes == id), "{id:x?}");
+    }
 
     for bad in [
         vec![chapter(1, 0, 1, None)],

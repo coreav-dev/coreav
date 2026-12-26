@@ -5,7 +5,7 @@ use super::{
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
 pub(super) struct IsoOptions<'a> {
-    pub output: &'a OutputOptions,
+    pub output: &'a OutputOptions<'a>,
     pub preserve_opus_edit: bool,
 }
 
@@ -287,7 +287,7 @@ pub(super) fn isobmff<S: Source>(
 
 pub(super) fn matroska<S: Source>(
     source: &mut S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
     total: &mut usize,

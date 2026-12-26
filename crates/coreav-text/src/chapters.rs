@@ -71,20 +71,25 @@ pub fn read_chapters<S: Source>(
     else {
         return Ok(None);
     };
-    track_chapters(&movie, track, &mut source, limits, text_limits).map(Some)
+    match track_chapters(&movie, track, &mut source, limits, text_limits)? {
+        (_, Some(exceeded)) => Err(exceeded),
+        (list, None) => Ok(Some(list)),
+    }
 }
 
 /// [`read_chapters`], from each text track `track_ids` names, in order,
 /// whether or not a `chap` reference names it, the file probed once:
 /// `each` gets the result of each ID of a text track as it is read, so
 /// only one track's chapters are held at a time, and none for other IDs.
+/// Where a track goes past `text_limits`, that is the chapters before it and
+/// the error that [`read_chapters`] fails with.
 /// Stops at the first `ControlFlow::Break` and returns it.
 pub fn read_chapter_tracks<S: Source, B>(
     source: S,
     track_ids: &[u32],
     limits: &Limits,
     text_limits: &TextLimits,
-    mut each: impl FnMut(Result<Chapters, TextError>) -> ControlFlow<B>,
+    mut each: impl FnMut(Result<(Chapters, Option<TextError>), TextError>) -> ControlFlow<B>,
 ) -> Result<ControlFlow<B>, TextError> {
     let mut source = source;
     let movie = probe_text(&mut source, limits)?;
@@ -113,14 +118,14 @@ fn probe_text<S: Source>(source: &mut S, limits: &Limits) -> Result<Movie, Error
     )
 }
 
-/// The chapters of one text track of `movie`.
+/// The chapters of one text track of `movie`, and the limit that ended them.
 fn track_chapters<S: Source>(
     movie: &Movie,
     track: &Track,
     source: &mut S,
     limits: &Limits,
     text_limits: &TextLimits,
-) -> Result<Chapters, TextError> {
+) -> Result<(Chapters, Option<TextError>), TextError> {
     check(track)?;
     let mut edit = Edit::of(track, movie.timescale)?;
     let mut list = Chapters {
@@ -147,10 +152,11 @@ fn track_chapters<S: Source>(
         }
         list.samples = list.samples.saturating_add(1);
         if packet.size > text_limits.max_sample_bytes {
-            return Err(TextError::LimitExceeded {
+            let exceeded = TextError::LimitExceeded {
                 limit: TextLimitKind::SampleBytes,
                 offset: packet.offset,
-            });
+            };
+            return Ok((list, Some(exceeded)));
         }
         // Every part of the sample the edits present; a chapter each.
         if edit.intervals(&packet, &mut shown).is_none() || shown.is_empty() {
@@ -178,10 +184,11 @@ fn track_chapters<S: Source>(
                 None
             };
             if let Some(limit) = exceeded {
-                return Err(TextError::LimitExceeded {
+                let exceeded = TextError::LimitExceeded {
                     limit,
                     offset: packet.offset,
-                });
+                };
+                return Ok((list, Some(exceeded)));
             }
             list.chapters.push(Chapter {
                 start: *start,
@@ -190,7 +197,7 @@ fn track_chapters<S: Source>(
             });
         }
     }
-    Ok(list)
+    Ok((list, None))
 }
 
 fn check(track: &Track) -> Result<(), Error> {

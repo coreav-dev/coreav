@@ -305,6 +305,9 @@ pub struct Report {
     /// The file has metadata these tags leave out, such as a tag over the
     /// reader's limits.
     pub tags_incomplete: bool,
+    /// The file has chapters that `chapters` leaves out for a limit, or lists
+    /// with the shorter title of its Nero list.
+    pub chapters_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the

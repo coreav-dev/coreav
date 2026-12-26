@@ -71,7 +71,8 @@ pub struct Track {
     pub flags: Flags,
 }
 
-/// The flags of a track (RFC 9559 5.1.4.1.5 to 5.1.4.1.11).
+/// The flags of a track (RFC 9559 5.1.4.1.5 to 5.1.4.1.11). WebM has only the
+/// first two, and the others are not written there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Flags {
@@ -83,8 +84,8 @@ pub struct Flags {
     pub hearing_impaired: bool,
     /// For viewers who see badly.
     pub visual_impaired: bool,
-    /// In the content's original language.
-    pub original: bool,
+    /// Whether it is in the content's original language, where that is known.
+    pub original: Option<bool>,
     /// Commentary.
     pub commentary: bool,
 }
@@ -96,7 +97,7 @@ impl Default for Flags {
             forced: false,
             hearing_impaired: false,
             visual_impaired: false,
-            original: false,
+            original: None,
             commentary: false,
         }
     }
@@ -174,7 +175,8 @@ pub enum Target {
     File,
     /// The track at this position in the track slice.
     Track(usize),
-    /// The chapter at this position in [`Metadata::chapters`].
+    /// The chapter at this position in [`Metadata::chapters`]. WebM has no
+    /// such tags, and they are not written there.
     Chapter(usize),
 }
 
