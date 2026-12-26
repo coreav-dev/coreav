@@ -662,6 +662,39 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
     }
 }
 
+/// The encoder program is FFmpeg, which gets the pixel shape apart from the
+/// pictures.
+#[cfg(feature = "native-h264")]
+#[test]
+fn a_lossless_encode_keeps_every_picture() {
+    let files = Files::new("lossless");
+    let pictures = |path: &Path| {
+        let output = Command::new(test_oracle::require().ffmpeg())
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(path)
+            .args(["-map", "0:v", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    for (name, shape) in [("square", "1"), ("wide", "4/3"), ("unknown", "0")] {
+        let picture = format!("rate=25,setsar={shape}");
+        let encoded = files.encoded(&format!("{name}.mp4"), &picture, &["-an"]);
+        let source = files.make(&format!("{name}.mkv"), &["-i", &encoded, "-c", "copy"]);
+        let expected = pictures(Path::new(&source));
+        assert!(!expected.is_empty());
+        let output = files.0.join(format!("{name}-lossless.mp4"));
+        let run = coreav()
+            .args(["-i", &source, "-c:v", "libx264", "-crf", "0"])
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{name}: {run:?}");
+        assert!(pictures(&output) == expected, "{name}");
+    }
+}
+
 /// Only the HEVC stream states the shape. The encodes need the HEVC decoder,
 /// which is not in the default build.
 #[cfg(feature = "native-h264")]
