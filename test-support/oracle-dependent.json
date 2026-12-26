@@ -157,6 +157,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
     "a_copy_of_a_range_keeps_the_audio_outside_the_video",
+    "a_cut_counts_from_a_subtitle_or_chapter_ahead",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_short_last_packet_ends_every_output",
