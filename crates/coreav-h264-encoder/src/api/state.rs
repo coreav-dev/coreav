@@ -225,20 +225,33 @@ fn a_picture_like_the_one_before_it_starts_no_flash() {
     assert_eq!(held.costs, costs);
 }
 
-/// Whether an encoder with this limit codes a 64x48 sequence of pictures of a
-/// still scene (`.`), a flash (`#`) and another scene (`x`), the last two with
-/// new noise of up to `noise` levels each time. With `forget`, no flash
-/// repeats.
-fn codes(sequence: &str, (qp, noise): (u8, usize), cap: usize, forget: bool) -> bool {
-    let limits = Limits {
-        access_unit_bytes: cap,
-        ..Limits::default()
-    };
-    let mut encoder = Encoder::with_threads(settings_of(64, 48, qp, 250), limits, 1).unwrap();
+/// The bytes of each 64x48 picture of a still scene (`.`), a flash (`#`) and
+/// another scene (`x`), the last two with new noise of up to `noise` levels
+/// each time, in decoding order, and how many calls fail. The limit holds
+/// from picture `from` on. With `forget`, no flash repeats.
+fn sizes(
+    sequence: &str,
+    (qp, noise, idr_interval): (u8, usize, u32),
+    (from, cap): (usize, usize),
+    forget: bool,
+) -> (Vec<usize>, usize) {
+    let settings = settings_of(64, 48, qp, idr_interval);
+    let mut encoder = Encoder::with_threads(settings, Limits::default(), 1).unwrap();
     let mut noisy = Random(9);
-    let mut fits = true;
-    for at in sequence.bytes() {
-        let scene = [b'.', b'#', b'x'].iter().position(|kind| *kind == at);
+    let (mut sizes, mut failed) = (Vec::new(), 0);
+    let mut take = |units: Result<Vec<AccessUnit>>| match units {
+        Ok(units) => sizes.extend(
+            units
+                .iter()
+                .map(|unit| unit.nals.iter().map(Vec::len).sum::<usize>()),
+        ),
+        Err(_) => failed += 1,
+    };
+    for (index, at) in sequence.bytes().enumerate() {
+        if index == from {
+            encoder.limits.access_unit_bytes = cap;
+        }
+        let scene = b".#x".iter().position(|kind| *kind == at);
         let mut frame = vec![128; 64 * 48 * 3 / 2];
         let mut random = Random([1, 2, 4][scene.unwrap()]);
         blocks(&mut random, &mut frame, (64, 48), (0, 0, 64));
@@ -247,12 +260,36 @@ fn codes(sequence: &str, (qp, noise): (u8, usize), cap: usize, forget: bool) -> 
                 *sample = sample.saturating_add(noisy.below(noise + 1) as u8);
             }
         }
-        fits &= encoder.encode(picture(&frame, 64, 48)).is_ok();
+        take(encoder.encode(picture(&frame, 64, 48)));
         if forget {
             encoder.flash = Lowres::default();
         }
     }
-    fits && encoder.finish().is_ok()
+    take(encoder.finish());
+    (sizes, failed)
+}
+
+fn codes(sequence: &str, (qp, noise): (u8, usize), cap: usize, forget: bool) -> bool {
+    sizes(sequence, (qp, noise, 250), (0, cap), forget).1 == 0
+}
+
+#[test]
+fn an_idr_picture_ends_the_effect_of_a_kept_flash_on_size_limits() {
+    let mut refused = 0;
+    let sequence = "....#...#...#.........xxxx......";
+    for cap in (900..1900).step_by(50) {
+        let [without, with] =
+            [true, false].map(|forget| sizes(sequence, (16, 32, 16), (17, cap), forget));
+        // Two flashes repeat, and then the streams are the same.
+        assert_ne!(without.0[..16], with.0[..16]);
+        assert_eq!(
+            (&without.0[16..], without.1),
+            (&with.0[16..], with.1),
+            "{cap}"
+        );
+        refused += usize::from(with.1 > 0);
+    }
+    assert!((4..=16).contains(&refused), "{refused}");
 }
 
 #[test]
