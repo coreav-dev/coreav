@@ -544,7 +544,7 @@ struct Head {
     span: rates::Span,
     /// While no picture of an H.264 stream had a duration to average: the time
     /// of its first one, and whether a later one was five seconds after it and
-    /// whether the picture after that was read.
+    /// whether the picture after that was read. If neither had one, none counts.
     since: Option<i64>,
     past: (bool, bool),
     /// The first access unit that carries the stream's configuration: the
@@ -1025,7 +1025,7 @@ fn head<S: Source>(
                 note_aac_rate(h, st.codec, &packet);
             }
             let bytes = analysis.over == Some(AnalysisStop::Bytes);
-            let ended = h.past.1;
+            let ended = h.past.1 && h.span.is_short();
             if st.codec == Codec::H264 && h.span.is_short() {
                 h.past.1 = h.past.0;
                 if let Some(time) = times.1.or(times.0) {
@@ -2748,6 +2748,15 @@ mod tests {
         );
         assert_eq!(picture_rate(&[Some(0)]), None);
         assert_eq!(picture_rate(&[Some(10), Some(10)]), None);
+    }
+
+    #[test]
+    fn even_steps() {
+        let times = |t: &[i64]| t.iter().map(|v| Some(*v)).collect::<Vec<_>>();
+        assert!(steps_evenly(&times(&[0, 3751, 7500, 11250]), (24, 1)));
+        // A picture missing, or a drift of two ticks a picture.
+        assert!(!steps_evenly(&times(&[0, 7500, 11250]), (24, 1)));
+        assert!(!steps_evenly(&times(&[0, 3752, 7504]), (24, 1)));
     }
 
     #[test]

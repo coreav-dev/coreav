@@ -622,6 +622,26 @@ fn h264_packets_and_their_average_follow_each_pictures_clock_as_the_pinned_ffmpe
             "25/1 N/A*127 1875*40",
         ),
         (
+            "slow-at-five-seconds",
+            switching(
+                &[Some((1, 2000)), c25, c30],
+                &[(125, 0), (1, 1), (40, 2)],
+                3600,
+                Sent::Always,
+            ),
+            "30/1 N/A*125 3600*1 3000*40",
+        ),
+        (
+            "slow-after-five-seconds",
+            switching(
+                &[Some((1, 2000)), c30, c25],
+                &[(126, 0), (1, 1), (40, 2)],
+                3600,
+                Sent::Always,
+            ),
+            "25/1 N/A*126 3000*1 3600*40",
+        ),
+        (
             "joined-after-fast",
             [
                 with_clock(Some((1, 2000)), &every(3600, 200)),
@@ -789,6 +809,8 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
         .collect();
     let ordered = [ordered_sequence((1, 60)), picture_set(0, 0)];
     let restarted = [every(900, 60), every(3600, 20)].concat();
+    let later = every(3000, 40).into_iter().map(|time| time + 457_200);
+    let later: Vec<u64> = every(3600, 127).into_iter().chain(later).collect();
     // Steps of 41 and 42 milliseconds.
     let film: Vec<u64> = (0..40).map(|n| n * 1001 / 24 * 90).collect();
     let film = with_clock(Some((1, 2_000_000)), &film);
@@ -839,6 +861,11 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
             "steps-after-64",
             transport(&ordered, 0, &slower),
             "150/1,30/1,315000",
+        ),
+        (
+            "steps-after-five-seconds",
+            with_clock(fast, &later),
+            "25/1,25/1,577800",
         ),
         ("restarted-uneven", film.repeat(2), "24000/1001,0/0,150093"),
         (

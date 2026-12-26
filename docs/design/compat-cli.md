@@ -2288,8 +2288,10 @@ on crafted files and the development set:
     whatever its clock, still counts as the last, and no later one does anything.
   - While no picture has counted, the timestamps show the five seconds. The first
     picture 450,000 ticks or more after the stream's first one, and the one after
-    it, are the last that can count. (Three clocks at five rates, and jumps
-    forward of 1, 2.5 and 10 seconds. A step back in the timestamps does not fit.)
+    it, are the last that can count. If one of the two does, the five seconds of
+    those that count begin with it. (Three clocks at five rates, 504 streams with
+    the first such picture around that time, and jumps forward of 1, 2.5 and 10
+    seconds. A step back in the timestamps does not fit.)
   - They also end with the picture that takes the payload of all streams past
     5,000,000 bytes, where no later one counts. Neither rate then uses a later
     time, nor the 64 pictures that it needs otherwise.
