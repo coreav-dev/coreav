@@ -551,6 +551,7 @@ mod tests {
         let tall = Planes::<u8>::new([(64, 64), (32, 64), (32, 64)]).unwrap();
         let six = tall.run(0..6, [0..6, 0..6, 0..6], &buffers).unwrap();
         assert_eq!(buffers.bytes(), (0, bytes(12)));
+        assert_eq!(six.samples.allocated(), bytes(8));
         for (plane, width) in [(0, 64), (1, 32), (2, 32)] {
             assert_eq!(first(&six, plane, width), [0; 6]);
         }

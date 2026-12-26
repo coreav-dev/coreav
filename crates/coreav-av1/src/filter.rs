@@ -22,7 +22,7 @@ use crate::stored::{Buffers, Run};
 use crate::tables::{
     CDEF_UV_DIR, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MI_SIZE, NEARESTMV,
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_ALT_LF_Y_V,
-    SGR_PARAMS, SUBSAMPLED_SIZE, TX_HEIGHT, TX_WIDTH,
+    SGR_PARAMS, SUBSAMPLED_SIZE, TX_HEIGHT, TX_SIZES_ALL, TX_WIDTH,
 };
 use crate::tile::at;
 
@@ -114,6 +114,31 @@ struct Frame<'a> {
     sub_y: usize,
     num_planes: usize,
     buffers: BufferRows,
+}
+
+/// The sides of `of` in 4x4 blocks.
+#[expect(clippy::indexing_slicing, reason = "evaluated when compiling")]
+const fn in_blocks(of: &[u8; TX_SIZES_ALL]) -> [u8; 32] {
+    let mut sides = [1; 32];
+    let mut i = 0;
+    while i < TX_SIZES_ALL {
+        sides[i] = of[i] / MI_SIZE as u8;
+        i += 1;
+    }
+    sides
+}
+
+const TX_WIDTH_IN_BLOCKS: [u8; 32] = in_blocks(&TX_WIDTH);
+const TX_HEIGHT_IN_BLOCKS: [u8; 32] = in_blocks(&TX_HEIGHT);
+
+/// The strengths a plane and pass have used so far, by `segment_id`,
+/// `RefFrame[ 0 ]` and mode type, all they depend on without `DeltaLFs`.
+struct Strengths([Option<(i32, Strength)>; 8 * 8 * 2]);
+
+/// `modeType` (7.14.4).
+fn mode_type(y_mode: u8) -> usize {
+    let mode = usize::from(y_mode);
+    usize::from(mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV)
 }
 
 const GRAIN_ERROR: Error = Error::Invalid("film grain synthesis reads samples outside the frame");
@@ -216,13 +241,14 @@ impl<'a> Frame<'a> {
         let rows_on_screen = (size.frame_height as usize).div_ceil(MI_SIZE);
         let cols = mi_cols.min((size.frame_width as usize).div_ceil(MI_SIZE));
         let rows = rows.start..rows.end.min(rows_on_screen);
+        let mut known = Strengths([None; 128]);
         match pass {
             Pass::Vertical => {
                 for col in (0..cols).step_by(1 << sub_x) {
                     let mut row = rows.start;
                     while row < rows.end {
                         let left = (rows.end - row).div_ceil(1 << sub_y);
-                        row += self.edge(view, plane, pass, (row, col), left)? << sub_y;
+                        row += self.edge(view, plane, pass, (row, col), left, &mut known)? << sub_y;
                     }
                 }
             }
@@ -231,7 +257,7 @@ impl<'a> Frame<'a> {
                     let mut col = 0;
                     while col < cols {
                         let left = (cols - col).div_ceil(1 << sub_x);
-                        col += self.edge(view, plane, pass, (row, col), left)? << sub_x;
+                        col += self.edge(view, plane, pass, (row, col), left, &mut known)? << sub_x;
                     }
                 }
             }
@@ -252,26 +278,27 @@ impl<'a> Frame<'a> {
         pass: Pass,
         (row, col): (usize, usize),
         left: usize,
+        known: &mut Strengths,
     ) -> Result<usize> {
         let (sub_x, sub_y) = self.subsampling(plane);
         let (x4, y4) = (col >> sub_x, row >> sub_y);
         let (row, col) = (row | sub_y, col | sub_x);
         // Every transform and block side is a power of two.
-        let past = |v: usize, side: usize| v & (side.max(1) - 1);
-        let tx_side = |sides: &[u8], t: usize| usize::from(at(sides, t)) / MI_SIZE;
+        let past = |v: usize, side: usize| v & side.wrapping_sub(1);
+        let tx_side = |sides: &[u8; 32], t: usize| usize::from(at(sides, t % 32));
         let (at_edge, tx_sides, block_sides) = match pass {
-            Pass::Vertical => (x4, &TX_WIDTH, &NUM_4X4_BLOCKS_WIDE),
-            Pass::Horizontal => (y4, &TX_HEIGHT, &NUM_4X4_BLOCKS_HIGH),
+            Pass::Vertical => (x4, &TX_WIDTH_IN_BLOCKS, &NUM_4X4_BLOCKS_WIDE),
+            Pass::Horizontal => (y4, &TX_HEIGHT_IN_BLOCKS, &NUM_4X4_BLOCKS_HIGH),
         };
         let (along, tx_lengths) = match pass {
-            Pass::Vertical => (y4, &TX_HEIGHT),
-            Pass::Horizontal => (x4, &TX_WIDTH),
+            Pass::Vertical => (y4, &TX_HEIGHT_IN_BLOCKS),
+            Pass::Horizontal => (x4, &TX_WIDTH_IN_BLOCKS),
         };
         let to_the_end = |t: usize| {
-            let length = tx_side(tx_lengths, t).max(1);
+            let length = tx_side(tx_lengths, t);
             length - past(along, length)
         };
-        let blocks = self.blocks.tile_at(row, col).ok_or(FILTER_ERROR)?;
+        let blocks = self.blocks.tile_of(row, col).ok_or(FILTER_ERROR)?;
         let tx_sz = blocks.lf_tx_size(plane, row, col);
         let same = to_the_end(tx_sz);
         let is_tx_edge = past(at_edge, tx_side(tx_sides, tx_sz)) == 0;
@@ -298,7 +325,7 @@ impl<'a> Frame<'a> {
         let (prev_row, prev_col) = (prev_row.ok_or(FILTER_ERROR)?, prev_col.ok_or(FILTER_ERROR)?);
         let prev = self
             .blocks
-            .tile_at(prev_row, prev_col)
+            .tile_of(prev_row, prev_col)
             .ok_or(FILTER_ERROR)?;
         let prev_tx_sz = prev.lf_tx_size(plane, prev_row, prev_col);
         let base_size = tx_side(tx_sides, prev_tx_sz).min(tx_side(tx_sides, tx_sz));
@@ -308,9 +335,9 @@ impl<'a> Frame<'a> {
             _ => FilterSize::Four,
         };
         let same = same.min(to_the_end(prev_tx_sz)).min(left);
-        let mut strength = self.strength(blocks, (row, col), plane, pass);
+        let mut strength = self.known_strength(blocks, (row, col), plane, pass, known);
         if strength.0 == 0 {
-            strength = self.strength(prev, (prev_row, prev_col), plane, pass);
+            strength = self.known_strength(prev, (prev_row, prev_col), plane, pass, known);
         }
         let (lvl, strength) = strength;
         if lvl > 0 {
@@ -330,6 +357,30 @@ impl<'a> Frame<'a> {
         Ok(same)
     }
 
+    /// [`Frame::strength`], from `known` where it depends on nothing else.
+    fn known_strength(
+        &self,
+        blocks: &TileBlocks,
+        (row, col): (usize, usize),
+        plane: usize,
+        pass: Pass,
+        known: &mut Strengths,
+    ) -> (i32, Strength) {
+        let find = || self.strength(blocks, (row, col), plane, pass);
+        let mi = blocks.mi(row, col);
+        let ref_frame = usize::try_from(mi.ref_frame[0]).ok();
+        let slot = ref_frame
+            .filter(|&r| r < 8 && !self.hdr.delta_lf_present)
+            .and_then(|r| {
+                let i = 16 * usize::from(mi.segment_id) + 2 * r + mode_type(mi.y_mode);
+                known.0.get_mut(i)
+            });
+        match slot {
+            Some(slot) => *slot.get_or_insert_with(find),
+            None => find(),
+        }
+    }
+
     /// The adaptive filter strength process (7.14.4): `lvl` with `limit`,
     /// `blimit` and `thresh`, at a position `blocks` holds.
     fn strength(
@@ -340,9 +391,6 @@ impl<'a> Frame<'a> {
         pass: Pass,
     ) -> (i32, Strength) {
         let mi = blocks.mi(row, col);
-        let mode = usize::from(mi.y_mode);
-        let mode_type =
-            usize::from(mode >= NEARESTMV && mode != GLOBALMV && mode != GLOBAL_GLOBALMV);
         let i = match (plane, pass) {
             (0, Pass::Vertical) => 0,
             (0, Pass::Horizontal) => 1,
@@ -353,7 +401,7 @@ impl<'a> Frame<'a> {
         let lvl = self.level(
             usize::from(mi.segment_id),
             mi.ref_frame[0],
-            mode_type,
+            mode_type(mi.y_mode),
             delta_lf,
             i,
         );
@@ -1151,7 +1199,10 @@ mod whole;
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::blocks::ModeInfo;
     use crate::parser::frame_bytes;
     use crate::tile::tests::random_streams::frames;
 
@@ -1167,18 +1218,131 @@ mod tests {
         (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
     }
 
+    /// `lvl`, `limit`, `blimit` and `thresh` as 7.14.4 and 7.14.5 write them,
+    /// for the block at a position. `i` counts the planes and passes.
+    fn strength_by_the_spec(
+        f: &Frame<'_>,
+        tile: &TileBlocks,
+        at: (usize, usize),
+        i: usize,
+    ) -> [i32; 4] {
+        let (hdr, mi) = (f.hdr, tile.mi(at.0, at.1));
+        // Neither an intra mode, GLOBALMV nor GLOBAL_GLOBALMV.
+        let mode_type = usize::from(mi.y_mode >= 14 && mi.y_mode != 16 && mi.y_mode != 24);
+        let delta_lf = tile.delta_lf(at.0, at.1)[if hdr.delta_lf_multi { i } else { 0 }];
+        let lf = &hdr.loop_filter;
+        let mut lvl = (i32::from(delta_lf) + i32::from(lf.level[i])).clamp(0, 63);
+        let (seg, segment) = (&hdr.segmentation, usize::from(mi.segment_id));
+        if seg.enabled && seg.feature_enabled[segment][1 + i] {
+            lvl = (lvl + i32::from(seg.feature_data[segment][1 + i])).clamp(0, 63);
+        }
+        if lf.delta_enabled {
+            let scale = if lvl >= 32 { 2 } else { 1 };
+            lvl += scale * i32::from(lf.ref_deltas[mi.ref_frame[0] as usize]);
+            if mi.ref_frame[0] > 0 {
+                lvl += scale * i32::from(lf.mode_deltas[mode_type]);
+            }
+            lvl = lvl.clamp(0, 63);
+        }
+        let limit = match i32::from(lf.sharpness) {
+            0 => lvl.max(1),
+            sharp @ 1..=4 => (lvl / 2).clamp(1, 9 - sharp),
+            sharp => (lvl / 4).clamp(1, 9 - sharp),
+        };
+        [lvl, limit, 2 * (lvl + 2) + limit, lvl / 16]
+    }
+
+    /// Every segment, reference frame and mode of every plane and pass, found
+    /// anew and found again, against the specification for each block.
+    #[test]
+    fn known_strengths_are_those_of_each_block() {
+        let mut below = xorshift();
+        let (mut levels, mut told_apart) = (HashSet::new(), 0);
+        for (k, frame) in frames(29, 48).into_iter().enumerate() {
+            let (seq, mut hdr) = (frame.seq, frame.hdr);
+            hdr.delta_lf_present = k % 6 == 5;
+            hdr.delta_lf_multi = k % 12 == 5;
+            let lf = &mut hdr.loop_filter;
+            lf.level = std::array::from_fn(|_| below(64) as u8);
+            lf.sharpness = (k % 8) as u8;
+            lf.delta_enabled = k % 3 != 0;
+            lf.ref_deltas = std::array::from_fn(|_| below(127) as i8 - 63);
+            lf.mode_deltas = std::array::from_fn(|_| below(127) as i8 - 63);
+            let seg = &mut hdr.segmentation;
+            seg.enabled = k % 4 != 0;
+            for segment in 0..8 {
+                for feature in SEG_LVL_ALT_LF_Y_V..SEG_LVL_ALT_LF_Y_V + 4 {
+                    seg.feature_enabled[segment][feature] = below(2) == 1;
+                    seg.feature_data[segment][feature] = below(127) as i16 - 63;
+                }
+            }
+            let blocks = FrameBlocks::new(&hdr, (0, 0)).unwrap();
+            let f = Frame::new(&seq, &hdr, &blocks).unwrap();
+            let passes = [Pass::Vertical, Pass::Horizontal];
+            for (plane, pass) in (0..3).flat_map(|plane| passes.map(|pass| (plane, pass))) {
+                let mut known = Strengths([None; 128]);
+                for _ in 0..2 {
+                    for of in (0..8 * 8 * 26).collect::<Vec<_>>().chunks(256) {
+                        let mut tile = TileBlocks::new(0..16, 0..16, (0, 0)).unwrap();
+                        for (i, &n) in of.iter().enumerate() {
+                            let mi = ModeInfo {
+                                segment_id: (n % 8) as u8,
+                                ref_frame: [(n / 8 % 8) as i8, 0],
+                                y_mode: (n / 64) as u8,
+                                ..ModeInfo::default()
+                            };
+                            let at = (i / 16, i % 16);
+                            tile.set(at.0, at.1, 1, 1, mi).unwrap();
+                            if hdr.delta_lf_present {
+                                let delta = std::array::from_fn(|_| below(127) as i8 - 63);
+                                tile.fill_delta_lf(at.0, at.1, 1, 1, delta);
+                            }
+                        }
+                        for at in (0..of.len()).map(|i| (i / 16, i % 16)) {
+                            let i = if plane == 0 {
+                                usize::from(pass == Pass::Horizontal)
+                            } else {
+                                plane + 1
+                            };
+                            let (lvl, s) = f.known_strength(&tile, at, plane, pass, &mut known);
+                            let found = [lvl, s.limit.into(), s.blimit.into(), s.thresh.into()];
+                            assert_eq!(found, strength_by_the_spec(&f, &tile, at, i));
+                            levels.insert(lvl);
+                        }
+                    }
+                }
+                let known: HashSet<_> = known.0.iter().flatten().map(|s| s.0).collect();
+                assert_eq!(known.is_empty(), hdr.delta_lf_present);
+                told_apart += usize::from(known.len() > 8);
+            }
+        }
+        assert!(levels.len() == 64 && told_apart > 20, "{told_apart}");
+    }
+
+    #[test]
+    fn sides_in_blocks_are_those_of_each_transform_size() {
+        for (tx_sz, (&w, &h)) in TX_WIDTH.iter().zip(&TX_HEIGHT).enumerate() {
+            assert_eq!(4 * TX_WIDTH_IN_BLOCKS[tx_sz], w);
+            assert_eq!(4 * TX_HEIGHT_IN_BLOCKS[tx_sz], h);
+        }
+    }
+
+    fn xorshift() -> impl FnMut(u64) -> u64 {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        move |n| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        }
+    }
+
     /// Every mix of CDEF strengths that are all 0 and that are not, on flat
     /// and on textured blocks, against [`Frame::whole`], which filters them
     /// all.
     #[test]
     fn cdef_leaves_out_only_what_changes_nothing() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut below = |n: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % n
-        };
+        let mut below = xorshift();
         let mut changed = [0; 16];
         for (k, frame) in frames(23, 96).into_iter().enumerate() {
             let (seq, mut hdr) = (frame.seq, frame.hdr);
