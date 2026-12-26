@@ -1212,11 +1212,15 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 .full(self.pictures.limits.threads)
             {
                 crate::thread_diagnostic!(barrier WindowFull);
-                let oldest = self.pictures.frame.scheduler.oldest();
+                let fence = self
+                    .pictures
+                    .frame
+                    .scheduler
+                    .full_fence(self.pictures.limits.threads);
                 self.pictures.frame.scheduler.drain(
                     &mut self.pictures.summary,
                     &mut self.pictures.stream_remaining,
-                    oldest,
+                    fence,
                 )?;
                 dpb.unshare();
             }

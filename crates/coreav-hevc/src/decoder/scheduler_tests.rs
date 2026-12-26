@@ -2515,10 +2515,9 @@ fn a_spare_picture_is_decoded_beside_one_per_cpu() -> Result<()> {
         let full = progress.iter().position(|&jobs| jobs == pictures - 1);
         let rest = &progress[full.ok_or(Error::Internal("pictures_in_progress"))?..];
         assert!(rest.len() > pictures, "spare={spare} {progress:?}");
-        assert!(
-            rest.iter().all(|&jobs| jobs == pictures - 1),
-            "spare={spare} {progress:?}"
-        );
+        let least = if spare { pictures - 1 } else { 0 };
+        assert_eq!(rest.iter().min(), Some(&least), "{progress:?}");
+        assert_eq!(rest.iter().max(), Some(&(pictures - 1)), "{progress:?}");
         assert_eq!(output, expected, "spare={spare}");
     }
     Ok(())

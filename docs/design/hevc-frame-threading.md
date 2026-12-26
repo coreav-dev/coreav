@@ -203,11 +203,13 @@ Pictures decoded in rows catch up with their references and wait, which leaves C
 - **The workers cover every available CPU**, and are fewer than sixteen. A caller that asks for fewer threads than there are CPUs gets no more than it asked for.
 - **The picture has at least 1920x1080 luma samples** and is decoded in rows, without tiles or wavefronts. The benchmark inputs below that size have at most 1.15 million samples and gained nothing; none lies between.
 - **The memory limit admits the whole plan with one more picture and one more held-back output.** Otherwise the plan without them is used, so the spare picture takes no memory that the others need.
-- **The memory limit also admits any later picture size up to level 6.2 (A.4.1, A.4.2) with every held-back output still unreceived.** One more held-back output could otherwise make a later, larger sequence parameter set fail at a limit that worked before. Sizes beyond level 6.2 have no such guarantee.
+- **The memory limit also admits any later picture size up to level 6.2 (A.4.1, A.4.2) with every held-back output still unreceived**, and with a queue record for each of the most pictures that a stream may have. One more held-back output could otherwise make a later, larger sequence parameter set fail at a limit that works without the spare picture. The records count because the frames that the caller leaves unread can grow in number until then. Sizes beyond level 6.2 have no such guarantee.
 
 The held-back output is necessary. With one more picture but the old output lag, decoding the four slowest benchmark inputs took 1.005 of the time instead of 0.936: when every picture outputs one frame, the lag bounds the pictures in progress.
 
-When the window is full, the caller waits for the oldest picture only, not for all of them.
+When the window is full, a plan with a spare picture waits for the oldest picture only. Any other plan waits for all of them, which publishes every output due so far. With reordered pictures, waiting for the oldest only would leave more outputs owed to a caller that keeps reading, and a later, larger sequence parameter set could then be refused at a limit that works when all are waited for. Only the admission of a spare picture has checked that the limit has room for them.
+
+A caller that stops reading at the first call that returns nothing, and does not read after every packet, can need a pending limit one frame larger with a spare picture. With one more output held back, that call can come one frame earlier, so the caller makes fewer calls. A caller that reads after every packet, or that makes the same receive calls whatever they return, needs no more.
 
 ### Required implementation evidence, after design clearance
 

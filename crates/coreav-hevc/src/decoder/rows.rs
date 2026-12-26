@@ -100,8 +100,8 @@ fn dpb_capacity(sps: &Sps) -> Result<usize> {
 
 impl Admission {
     /// Whether the stream could go on with any picture size up to level 6.2 (A.4.1) while the
-    /// caller has yet to take every frame that this plan holds back. Smaller pictures may be kept
-    /// in larger numbers, but not in more memory (A.4.2).
+    /// caller has yet to take every frame that this plan holds back, and any number of others.
+    /// Smaller pictures may be kept in larger numbers, but not in more memory (A.4.2).
     fn leaves_room_for_any_level(&self) -> Result<bool> {
         let info = PictureInfo {
             width: 8192,
@@ -115,12 +115,13 @@ impl Admission {
         let held = (self.pictures - 1)
             .checked_mul(frame_bytes(info)?)
             .ok_or(Error::Limit("reconstruction_memory"))?;
+        let unread = usize::try_from(self.limits.headers.max_pictures).unwrap_or(usize::MAX);
         let largest = Self {
             info,
             ctus: (info.width / 16 * (info.height / 16)) as usize,
             dpb: 6,
             sink: SinkCost {
-                queued_frames: self.sink.queued_frames.max(self.pictures - 1),
+                queued_frames: unread,
                 debt_peak_bytes: held,
                 ..self.sink
             },

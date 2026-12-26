@@ -784,10 +784,6 @@ impl Scheduler {
         true
     }
 
-    pub(super) fn oldest(&self) -> Option<u64> {
-        self.jobs.first().map(|job| job.index)
-    }
-
     /// The most pictures that may be decoded at once.
     fn pictures(&self, threads: usize) -> usize {
         #[cfg(feature = "native-hevc-rows-private")]
@@ -797,6 +793,14 @@ impl Scheduler {
 
     pub(super) fn full(&self, threads: usize) -> bool {
         self.jobs.len() >= self.pictures(threads)
+    }
+
+    /// The last picture to wait for when the window is full; `None` for all of them. Waiting for
+    /// the oldest only leaves more frames held back, which a later, larger picture size needs
+    /// memory for. Only the admission of a spare picture has made sure of that memory.
+    pub(super) fn full_fence(&self, threads: usize) -> Option<u64> {
+        let oldest = self.jobs.first()?;
+        (self.pictures(threads) > threads).then_some(oldest.index)
     }
 
     pub(super) fn release_tiles(&mut self) {
@@ -1267,7 +1271,7 @@ impl Scheduler {
     ) -> Result<()> {
         if self.full(limits.threads) {
             crate::thread_diagnostic!(barrier WindowFull);
-            self.drain(summary, remaining, self.oldest())?;
+            self.drain(summary, remaining, self.full_fence(limits.threads))?;
         }
         #[cfg(feature = "native-hevc-rows-private")]
         let tiles = self
