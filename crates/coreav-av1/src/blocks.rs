@@ -461,6 +461,15 @@ impl FrameBlocks {
         self.tiles.get(tile_row * self.tile_cols + tile_col)
     }
 
+    /// [`FrameBlocks::tile_at`] of a position inside the frame.
+    #[inline]
+    pub(crate) fn tile_of(&self, row: usize, col: usize) -> Option<&TileBlocks> {
+        match self.tiles.as_slice() {
+            [tile] => Some(tile),
+            _ => self.tile_at(row, col),
+        }
+    }
+
     /// `MiRows` and `MiCols`.
     pub(crate) fn mi_dims(&self) -> (usize, usize) {
         (self.mi_rows, self.mi_cols)
