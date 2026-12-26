@@ -223,6 +223,15 @@ pub struct Encoding {
     pub stream_shape: Option<Option<(u32, u32)>>,
 }
 
+impl Encoding {
+    /// Whether `-g`, `-profile:v` or `-level` is given.
+    pub fn constrains(&self) -> bool {
+        [&self.gop, &self.profile, &self.level]
+            .into_iter()
+            .any(Option::is_some)
+    }
+}
+
 /// The options of the `hls` muxer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hls {

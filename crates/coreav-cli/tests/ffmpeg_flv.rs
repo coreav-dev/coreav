@@ -384,6 +384,8 @@ fn a_named_pipe_is_left_to_the_fallback() {
     let list = files.path("list.txt");
     std::fs::write(&list, "file in.fifo\n").unwrap();
     let encode = ["-c:v", "libx264", "-an"];
+    let level = ["-c:v", "libx264", "-an", "-level", "3.0"];
+    let profile = ["-c:v", "libx264", "-an", "-profile:v", "main"];
     let concat = ["-f", "concat", "-safe", "0"];
     for (input, path, options, output) in [
         (&[][..], &pipe, &encode[..], "out.flv"),
@@ -391,6 +393,9 @@ fn a_named_pipe_is_left_to_the_fallback() {
         (&[], &pipe, &encode, "out.mp4"),
         (&[], &pipe, &["-c", "copy"], "out.mp4"),
         (&concat, &list, &["-c", "copy"], "out.mp4"),
+        (&concat, &pipe, &level, "out.mp4"),
+        (&concat, &pipe, &profile, "out.mkv"),
+        (&concat, &pipe, &["-c", "copy"], "out.m3u8"),
     ] {
         let output = files.path(output);
         let args = [input, &["-i", path], options, &[&output]].concat();

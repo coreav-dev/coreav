@@ -568,11 +568,8 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    let encoding = &command.encoding;
     let handed = command.realtime
-        || [&encoding.gop, &encoding.profile, &encoding.level]
-            .into_iter()
-            .any(Option::is_some)
+        || command.encoding.constrains()
         || command.muxer == Muxer::Flv
         || command.hls.is_some();
     if !handed || failure.is_strict_safe() {
@@ -692,12 +689,12 @@ fn plan_and_write(
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
     }
+    // Refused before the list is read: it may come from a pipe, which the
+    // fallback has to read.
+    if command.encoding.constrains() && matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
+        return Err(Refusal::not_native("-g, a profile or a level with a concat list").into());
+    }
     if command.encoding.gop.is_some() {
-        // Refused before the list is read: it may come from a pipe, which
-        // the fallback has to read.
-        if matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
-            return Err(Refusal::not_native("-g with a concat list").into());
-        }
         #[cfg(feature = "native-h264-encoder")]
         let external = native.is_none();
         #[cfg(not(feature = "native-h264-encoder"))]
