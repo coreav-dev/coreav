@@ -118,6 +118,12 @@ impl Idle {
         self.bytes -= samples.allocated();
         samples
     }
+
+    fn trim(&mut self) {
+        for kind in [Kind::Frame, Kind::Run] {
+            while self.bytes + self.used > self.limit && self.take(kind).allocated() > 0 {}
+        }
+    }
 }
 
 impl Buffers {
@@ -130,16 +136,23 @@ impl Buffers {
         self.lock().take(Kind::Frame)
     }
 
-    /// The samples of an earlier run, or none, for one that takes `bytes`.
+    /// The samples of an earlier run that took `bytes`, or none, for one that
+    /// takes as many.
     pub(crate) fn take_run(self: &Arc<Self>, bytes: u64) -> Final {
         let mut idle = self.lock();
+        if let Some(i) = idle.runs.iter().rposition(|r| r.allocated() == bytes) {
+            let last = idle.runs.len() - 1;
+            idle.runs.swap(i, last);
+        }
         let samples = idle.take(Kind::Run);
-        let used = bytes.max(samples.allocated());
-        idle.used += used;
+        idle.used += bytes;
+        idle.trim();
+        drop(idle);
+        let same = samples.allocated() == bytes;
         Final {
-            samples,
+            samples: if same { samples } else { Samples::none() },
             kind: Kind::Run,
-            used,
+            used: bytes,
             buffers: Some(Arc::clone(self)),
         }
     }
@@ -164,9 +177,7 @@ impl Buffers {
     pub(crate) fn set_limit(&self, limit: u64) {
         let mut idle = self.lock();
         idle.limit = limit;
-        for kind in [Kind::Frame, Kind::Run] {
-            while idle.bytes + idle.used > limit && idle.take(kind).allocated() > 0 {}
-        }
+        idle.trim();
     }
 
     #[cfg(test)]
@@ -515,8 +526,9 @@ mod tests {
         assert_eq!(first(&long, 0, 64), (8..64).collect::<Vec<_>>());
         assert_eq!(first(&short, 2, 32), [30, 31]);
         drop(long);
+        // Nor do four rows take the memory of 56.
         let short = [short, run(&wide, 2..6, &buffers)];
-        assert_eq!(buffers.bytes(), (0, bytes(60)));
+        assert_eq!(buffers.bytes(), (0, bytes(8)));
         assert_eq!(first(&short[1], 0, 64), [2, 3, 4, 5]);
         assert_eq!(first(&short[1], 1, 32), [1, 2]);
         drop(short);
@@ -525,7 +537,19 @@ mod tests {
         assert_eq!(first(&other, 0, 32), [100, 101, 102, 103]);
         drop(other);
         let (kept, used) = buffers.bytes();
-        assert!(kept < bytes(60) && used == 0, "{kept} {used}");
+        assert!(kept < bytes(8) && used == 0, "{kept} {used}");
+        // The memory of a run of the same size is found under another's.
+        let mut both = [run(&wide, 0..8, &buffers), run(&wide, 0..4, &buffers)];
+        let at = |run: &Run| match &*run.samples {
+            Samples::Eight(planes) => planes.row(0, 0, 1).unwrap().as_ptr(),
+            Samples::High(_) => panic!("8-bit rows"),
+        };
+        let eight = at(&both[0]);
+        both.reverse();
+        drop(both);
+        let four = run(&wide, 4..8, &buffers);
+        assert_eq!(at(&run(&wide, 8..16, &buffers)), eight);
+        assert_eq!(first(&four, 0, 64), [4, 5, 6, 7]);
     }
 
     #[test]
@@ -590,6 +614,26 @@ mod tests {
         drop(used);
         ended(Samples::Eight(frame(64, 0)), &buffers);
         assert_eq!((buffers.kept(), buffers.bytes()), ((0, 1), (bytes, 0)));
+        // As many samples in planes of other sizes are not the same.
+        let tall = Planes::<u8>::new([(32, 128), (16, 64), (16, 64)]).unwrap();
+        assert_eq!(tall.bytes(), bytes);
+        let again = Planes::<u8>::zeroed(Samples::Eight(tall), sizes).unwrap();
+        assert_eq!(again, Samples::Eight(Planes::new(sizes).unwrap()));
+    }
+
+    #[test]
+    fn a_run_in_new_memory_leaves_no_more_kept_than_the_limit() {
+        let buffers = Arc::<Buffers>::default();
+        let small = frame(32, 0).bytes();
+        buffers.set_limit(4 * small);
+        for _ in 0..4 {
+            ended(Samples::Eight(frame(32, 0)), &buffers);
+        }
+        assert_eq!((buffers.kept(), buffers.bytes()), ((4, 0), (4 * small, 0)));
+        let used = run(&frame(64, 0), 0..64, &buffers);
+        assert_eq!(buffers.bytes().1, 2 * small);
+        assert_eq!((buffers.kept(), buffers.bytes().0), ((2, 0), 2 * small));
+        drop(used);
     }
 
     #[test]

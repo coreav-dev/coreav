@@ -1,7 +1,7 @@
 //! Frames decoded at once give the frames, their order and the first error of
 //! one thread, whole streams and damaged ones, within any memory budget.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use super::inter_streams::{Stream, damage, streams};
@@ -11,7 +11,9 @@ use crate::error::{Error, LimitKind};
 use crate::limits::Limits;
 use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
+use crate::recon::Samples;
 use crate::stored::Stored;
+use crate::threads::Threads;
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
 
@@ -205,6 +207,30 @@ fn samples_nothing_reads_are_kept_for_later_frames_within_the_budget() {
     );
 }
 
+/// Whatever the size of the frame admitted before it.
+#[test]
+fn the_samples_kept_leave_room_for_what_the_frames_in_flight_need() {
+    let mut threads = Threads::start(4).unwrap();
+    let mut sizes = HashSet::new();
+    for stream in streams(19, 12) {
+        let mut parser = within(ROOM);
+        for unit in &stream.units {
+            read(&mut parser, unit).unwrap();
+            let (hdr, _) = parser.last_frame().unwrap();
+            let seq = parser.sequence_header().unwrap();
+            let samples = Samples::bytes_for(seq, &hdr);
+            let all = Threads::bytes(seq, &hdr, 100);
+            for frames in 2..=4 {
+                threads.admit(seq, &hdr, 100, frames * all).unwrap();
+                assert_eq!(threads.depth() as u64, frames);
+                assert_eq!(threads.buffers().limit(), frames * samples);
+            }
+            sizes.insert(samples);
+        }
+    }
+    assert!(sizes.len() > 1);
+}
+
 /// The copy with film grain of a frame shown again is as large as the frame,
 /// however small the last one decoded was.
 #[test]
@@ -225,6 +251,7 @@ fn grain_copies_of_frames_shown_again_count_in_the_budget() {
                 parser.read_obu(rest).unwrap();
                 if shown && copied {
                     assert_eq!(parser.frames_in_flight(), 1);
+                    assert_eq!(parser.buffers().limit(), 0);
                     parser.set_max_memory_bytes(ROOM);
                     again += 1;
                 }
@@ -354,4 +381,24 @@ fn threads_that_end_keep_no_samples_for_the_frames_still_held() {
             drop(parser);
         }
     }
+}
+
+/// A picture that outlives its decoder keeps its own samples alone.
+#[test]
+fn a_picture_that_outlives_the_decoder_keeps_no_other_samples() {
+    let mut most = 0;
+    for stream in streams(19, 12) {
+        let mut parser = within(ROOM).with_threads(4);
+        let mut pictures = Vec::new();
+        for unit in &stream.units {
+            read(&mut parser, unit).unwrap();
+            pictures.extend(parser.picture().cloned());
+        }
+        parser.finish().unwrap();
+        let buffers = parser.shared_buffers();
+        drop(parser);
+        pictures.truncate(1);
+        most = most.max(buffers.bytes().0);
+    }
+    assert_eq!(most, 0);
 }
