@@ -79,8 +79,8 @@ pub struct IsoMeta {
     /// Per track: `extradata_size` as `ffprobe` prints it, `None` where it
     /// prints no `extradata_size`.
     pub extradata_sizes: Vec<Option<usize>>,
-    /// The chapters `ffprobe` lists (`-show_chapters`).
-    pub chapters: Vec<Chapter>,
+    /// The chapters `ffprobe` lists (`-show_chapters`), for [`with_ends`].
+    pub chapters: Vec<Listed>,
     /// A chapter of a text track is not in `chapters` for a limit.
     pub chapters_incomplete: bool,
     /// Per track: what a protected sample entry wraps.
@@ -312,7 +312,6 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
                 if data.iter().any(|data| data.value.len() as u64 + 8 > limits.max_box_bytes))
         });
     let (listed, chapters_incomplete) = chapters(
-        movie,
         &chapter_list,
         &meta,
         &mut *source,
@@ -1305,13 +1304,12 @@ fn chapter_list(meta: &Metadata) -> Vec<u32> {
 /// its number in the text tracks of the chapter list ([`chapter_list`]), and
 /// whether one of those is left out for a limit.
 fn chapters<S: Source>(
-    movie: &Movie,
     list: &[u32],
     meta: &Metadata,
     source: &mut S,
     limits: &Limits,
     summary_complete: &mut bool,
-) -> Result<(Vec<Chapter>, bool), Failure> {
+) -> Result<(Vec<Listed>, bool), Failure> {
     let text_limits = coreav_text::TextLimits::default();
     // Every referenced text track in turn, each chapter replacing the one
     // of the same number before it (found black box: of `chap` 2, 1 with
@@ -1403,33 +1401,35 @@ fn chapters<S: Source>(
     if chapter_read_failed {
         *summary_complete = false;
     }
-    Ok((with_ends(movie, listed), incomplete))
+    Ok((listed, incomplete))
 }
 
 /// Ticks of a Nero chapter list in a second.
 const NERO_DEN: i64 = 10_000_000;
 
 /// A chapter in ticks of `1 / den` seconds. A Nero list states no ends.
-struct Listed {
+#[derive(Clone, Debug)]
+pub struct Listed {
     den: i64,
     start: i64,
     end: Option<i64>,
     title: String,
 }
 
-/// These chapters, those without an end up to the next start in time, whichever
-/// list that is from.
-fn with_ends(movie: &Movie, listed: Vec<Listed>) -> Vec<Chapter> {
-    let duration = movie
-        .ffprobe_format_duration_micros()
-        .and_then(|us| i64::try_from(us).ok())
+/// These chapters of a file with this start and duration in microseconds, those
+/// without an end up to the next start in time, whichever list that is from,
+/// or the end of the file.
+pub fn with_ends(timing: (Option<i64>, Option<i64>), listed: Vec<Listed>) -> Vec<Chapter> {
+    let (start, duration) = timing;
+    let end = duration
+        .and_then(|us| us.checked_add(start.unwrap_or(0)))
         .and_then(|us| us.checked_mul(10));
     let times: Vec<_> = listed
         .iter()
         .zip(0..)
         .map(|(c, id)| (rescaled(c.start, c.den), id, c.end))
         .collect();
-    let ends = super::chapter_ends(&times, duration);
+    let ends = super::chapter_ends(&times, end);
     let chapters = listed.into_iter().zip(ends).enumerate();
     chapters
         .map(|(id, (c, end))| chapter(id, c.den, c.start, end, c.title))

@@ -534,6 +534,16 @@ fn an_origin_shortens_the_leading_empty_edits() {
         let wanted: Vec<_> = after(&[(20, 1_024), (30, -1), (40, 2_048)]);
         assert_eq!(edits_from(&two, origin).unwrap(), wanted, "{origin:?}");
     }
+    let three = [(1_000, -1, 0), (500, -1, 0), (60, 1_024, 1 << 16)];
+    let three = aac_movie_with_edits(4, 20, &three);
+    for (origin, starts) in [
+        (seconds(2, 5), &[(600, -1), (500, -1)][..]),
+        (seconds(6, 5), &[(300, -1)]),
+        (seconds(3, 2), &[]),
+    ] {
+        let wanted = [starts, &[(60, 1_024)]].concat();
+        assert_eq!(edits_from(&three, origin).unwrap(), wanted, "{origin:?}");
+    }
     for origin in [seconds(-1, 1), seconds(-1, 1_000_000)] {
         assert!(edits_from(&one, origin).is_err());
     }
@@ -600,6 +610,10 @@ fn an_origin_moves_the_nero_chapters() {
         let boxes = cat(&[before.clone(), wide(b"chpl", &stored[8..])]);
         let moved = extracted(boxes, start);
         assert!(holds(&moved, &cat(&[before, list(version, &late)])));
+        // Bytes after the last chapter stay.
+        let longer = |list: Vec<u8>| bx(b"chpl", &cat(&[list[8..].to_vec(), b"tail".to_vec()]));
+        let moved = extracted(longer(stored.clone()), start);
+        assert!(holds(&moved, &longer(list(version, &late))));
         // A list cut short stays as it is.
         let cut = bx(b"chpl", &stored[8..stored.len() - 3]);
         assert!(holds(&extracted(cut.clone(), start), &cut));

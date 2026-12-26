@@ -20,15 +20,18 @@ Alternatives: reusing the seek/clip writer did not produce exact output on an un
 
 Copies into Matroska and WebM, from ISO media and from Matroska, and audio copies into M4A subtract the same start. The planner passes it to the writer: `OutputOptions::origin` of `mkv_output`, and the `origin` of `extract_audio_from`. `coreav remux` and `coreav extract-audio` pass none and keep the source's times.
 
-- Matroska output: the start is rounded to ticks of the source, the track's own clock for ISO media and TimestampScale for Matroska, and subtracted there. What a time rounds to in the output is decided after that. A Matroska source that starts before 0 moves to 0 too.
+- Matroska output: the start is rounded to ticks of the source, the track's own clock for ISO media and TimestampScale for Matroska, and subtracted there. What a time rounds to in the output is decided after that. A Matroska source that starts before 0 moves to 0 too, its audio with the encoder delay that `CodecDelay` states. FFmpeg recounts the times of packets before 0 from the first packet at or after 0, in whole milliseconds a packet, so its distance between audio and video can be shorter than the stored timestamps (RFC 9559 section 11.2) by up to a millisecond a packet. CoreAV keeps the stored ones.
 - Chapters in Matroska output move by the start, rounded to ticks of the chapter's time base. One that ends before the start is left out, and one that starts before it starts at 0. One that ends exactly at the start stays, with no length, as in FFmpeg's copy.
-- M4A: the leading empty edits get shorter by the start, to the nearest tick of the movie timescale. The media edits, the samples and their tables are the source's. A Nero chapter list, which the copy carries as stored, moves by the same rule as above, each chapter ending where the next one starts. FFmpeg writes a chapter track as well, and CoreAV does not.
+- M4A: the leading empty edits get shorter by the start, to the nearest tick of the movie timescale. The media edits, the samples and their tables are the source's. A Nero chapter list, which the copy carries as stored, moves by the same rule as above, each chapter ending where the next one starts. FFmpeg writes a chapter track as well, and CoreAV does not. A source with only a chapter track therefore loses its chapters, and the last chapter ends with the file, not where the source's track ends it.
+- A Nero list states no ends. Its last chapter ends with the file, at the start plus the duration that `coreav ffprobe` prints, as in FFmpeg. Both count in the source's time, so the end moves with the start.
 
 Where the reported start and the one the packets show differ, there are two planned copies (below), and both carry the source's tags and chapters, each moved by its own start.
 
 The writers do not refuse an origin that they cannot subtract exactly, because these commands ran natively before with the source's times.
 
 **The start of a Matroska file.** `coreav ffprobe` applies the one-second rule for subtitles to Matroska as it does to ISO media, and audio encodes count from that start. A file whose subtitle starts at 0, with the audio and video a second or more later, therefore starts late. Copies of its video into MP4, and encodes that seek in it, were native because the file seemed to start at 0. They stay native and keep the source's times. Rejected: refusing them like other late Matroska files, which would move them to the fallback.
+
+A subtitle that starts before 0, as in a file cut with `-copyts -avoid_negative_ts disabled`, does not set the start. FFmpeg replaces the times of packets before 0: a subtitle there gets no time of its own, or one counted back from the next subtitle. In the second case FFmpeg's start is one that the file does not state, and CoreAV keeps the start of the audio and video. Copies of such files into MP4 are therefore refused, as before.
 
 ### Files with edit lists beyond the simple model
 

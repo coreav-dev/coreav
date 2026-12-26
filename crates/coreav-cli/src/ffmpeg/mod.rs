@@ -2325,18 +2325,18 @@ fn input_start(report: &Report) -> Rational {
         .unwrap_or(Rational::from_int(0))
 }
 
-/// Whether the input starts at time 0, or is a Matroska file whose earliest
-/// stream does. A subtitle that starts a second or more before the audio and
-/// video does not set the start of such a file, and the times of its streams
-/// are then kept.
+/// Whether the input starts at time 0. For a Matroska file that is where its
+/// earliest stream starts, which its start time leaves out if it is a subtitle
+/// before 0, or a second or more before the audio and video. The times of the
+/// streams are kept in the second case. In the first, `ffmpeg` can start the
+/// file at a time that its packets do not state.
 fn starts_at_zero(report: &Report) -> bool {
     let streams = report.streams.iter();
-    input_start(report).num == 0
-        || format_name(report) == Some("matroska,webm")
-            && streams
-                .filter_map(|stream| entry_micros(&stream.entries, "start_time"))
-                .min()
-                == Some(0)
+    let first = streams
+        .filter_map(|stream| entry_micros(&stream.entries, "start_time"))
+        .min()
+        .filter(|_| format_name(report) == Some("matroska,webm"));
+    first.map_or(input_start(report).num == 0, |first| first == 0)
 }
 
 /// How long after the file's start a stream starts, both as `ffprobe`

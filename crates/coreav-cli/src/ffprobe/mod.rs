@@ -152,7 +152,7 @@ fn format_start(media: Option<i64>, other: Option<i64>) -> Option<i64> {
 /// whichever comes first, and not before it starts. Of those that start
 /// together, the one with the highest number comes last, and the others end
 /// with the file. Found black box.
-fn chapter_ends(times: &[(i64, i64, Option<i64>)], duration: Option<i64>) -> Vec<i64> {
+fn chapter_ends(times: &[(i64, i64, Option<i64>)], file: Option<i64>) -> Vec<i64> {
     let mut order: Vec<usize> = (0..times.len()).collect();
     order.sort_by_key(|&i| times.get(i).map(|(start, id, _)| (*start, *id)));
     let mut ends: Vec<i64> = times
@@ -167,7 +167,7 @@ fn chapter_ends(times: &[(i64, i64, Option<i64>)], duration: Option<i64>) -> Vec
         let next = next.map(|(next, _, _)| *next).filter(|next| *next > start);
         *slot = next
             .into_iter()
-            .chain(duration)
+            .chain(file)
             .min()
             .unwrap_or(start)
             .max(start);
