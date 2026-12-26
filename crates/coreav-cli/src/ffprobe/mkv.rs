@@ -990,24 +990,25 @@ fn report(
         })
         .max()
         .filter(|_| !undecoded);
-    let starts: Vec<Option<i64>> = segment
-        .tracks
-        .iter()
-        .zip(infos)
-        .zip(early)
-        .map(|((_, info), e)| {
-            let first = e.packets.first()?;
-            if window.is_some_and(|w| first.2 > w) {
-                return None;
-            }
-            start_pts(e, info)
-        })
-        .collect();
-    let format_start = starts
-        .iter()
-        .flatten()
-        .filter_map(|t| to_micros(*t, tb))
-        .min();
+    let starts_from = |decoded: bool| -> Vec<Option<i64>> {
+        let tracks = segment.tracks.iter().zip(infos).zip(early);
+        tracks
+            .map(|((track, info), e)| {
+                let first = e.packets.first()?;
+                if window.is_some_and(|w| first.2 > w) {
+                    return None;
+                }
+                start_pts(e, info, decoded.then_some((track, tb)))
+            })
+            .collect()
+    };
+    let earliest = |starts: &[Option<i64>]| {
+        let known = starts.iter().flatten();
+        known.filter_map(|t| to_micros(*t, tb)).min()
+    };
+    let starts = starts_from(false);
+    let format_start = earliest(&starts);
+    report.decoded_start = earliest(&starts_from(true)).filter(|us| Some(*us) != format_start);
     let duration_us = format_duration(segment);
     // Every track is kept (`Allowlist::any`), so none is dropped.
     for ((track, info), start) in segment.tracks.iter().zip(infos).zip(&starts) {
@@ -1167,17 +1168,39 @@ fn to_micros(ticks: i64, (num, den): (i64, i64)) -> Option<i64> {
 /// packets, as many as its decoder may reorder. An audio stream whose
 /// `CodecDelay` its decoder discards starts with the first sample played:
 /// at its first block's own timestamp, which the presentation time is
-/// that delay before (RFC 9559 5.1.4.1.25).
-fn start_pts(early: &Early, info: &Info) -> Option<i64> {
+/// that delay before (RFC 9559 5.1.4.1.25). With `decoded`, the track and
+/// its time base, it is the start `ffmpeg` counts from: pictures that can't be
+/// decoded after a cut don't count, and Opus has its `CodecDelay` counted at
+/// the input rate that the track states.
+fn start_pts(early: &Early, info: &Info, decoded: Option<(&Track, (i64, i64))>) -> Option<i64> {
     if info.skip > 0 {
         let (first, _, _) = early.packets.first()?;
+        let stated = decoded
+            .filter(|(track, _)| track.codec == Codec::Opus)
+            .and_then(|(track, tb)| Some((track.audio?.sample_rate()?, tb)));
+        if let (Some((rate, tb)), Some(pts)) = (stated, first.pts) {
+            return pts.checked_add(rounded_ticks(info.skip, rate, tb)?);
+        }
         return first.pts.map(|_| first.block_timestamp);
     }
     let n = info.delay.map_or(1, |d| d as usize + 1);
+    let first = early.packets.first().filter(|(p, _, _)| p.keyframe);
+    let first = first.and_then(|(p, _, _)| p.pts);
+    let skipped = |pts: Option<i64>, head: &[u8]| {
+        decoded.is_some_and(|(track, _)| match track.codec {
+            Codec::H264 => pts < first,
+            Codec::Hevc => track
+                .codec_private
+                .as_deref()
+                .is_some_and(|hvcc| super::video::hevc_skipped_leading(hvcc, head)),
+            _ => false,
+        })
+    };
     early
         .packets
         .iter()
         .take(n)
+        .filter(|(p, head, _)| !skipped(p.pts, head))
         .filter_map(|(p, _, _)| p.pts)
         .min()
 }

@@ -852,6 +852,195 @@ fn cut_files_start_where_the_pinned_ffmpeg_starts() {
     }
 }
 
+/// The pictures between the first keyframe of a cut and the next shown one
+/// reference pictures before the cut. FFmpeg leaves them out of the start.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("h265-cut") else { return };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=3.6")
+            .args(["-c:v", "libx265", "-g", "30", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .arg(&source),
+    );
+    for start in ["1.03", "1.6", "2.5"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(["-f", "lavfi", "-i", "sine=r=48000:duration=1"])
+                .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                .args(["-c:a", "pcm_s16le"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &[]);
+        same_raw_frames(&f, &cut, &["-ss", "0.3"], &[]);
+        same_raw_frames(&f, &cut, &[], &["-t", "0.7"]);
+    }
+}
+
+/// An H.265 cut copied from Matroska to MP4 has timestamps that stop
+/// increasing, and pictures that give no frame before them.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_h265_cut_copied_to_mp4_keeps_every_frame_of_the_pinned_ffmpeg() {
+    let Some(f) = fixture("h265-cut-mp4") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=5:duration=30")
+            .args(["-c:v", "libx265", "-g", "12", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .arg(&source),
+    );
+    for start in ["6.33", "8.2", "21"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        let copy = f.dir.join(format!("{start}.mp4"));
+        for (input, output) in [(&source, &cut), (&cut, &copy)] {
+            let mut command = Command::new(f.oracle.ffmpeg());
+            command.args(["-v", "error", "-y"]);
+            if input == &source {
+                command.args(["-ss", start]);
+            }
+            command.arg("-i").arg(input).args(["-c", "copy"]);
+            checked(command.arg(output));
+        }
+        same_raw_frames(&f, &copy, &[], &[]);
+        same_raw_frames(&f, &copy, &[], &["-t", "1"]);
+    }
+}
+
+/// An H.264 cut can begin with pictures shown before its first keyframe,
+/// which can't be decoded and don't move the start of the file.
+#[test]
+fn an_open_gop_h264_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("open-gop-cut") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=3")
+            .args(["-c:v", "libx264", "-g", "12", "-pix_fmt", "yuv420p"])
+            .args(["-threads", "1", "-x264-params"])
+            .arg("open-gop=1:bframes=1:b-adapt=0:ref=1")
+            .arg(&source),
+    );
+    for start in ["1.0", "2.0"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(["-f", "lavfi", "-i", "sine=r=48000:duration=1"])
+                .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                .args(["-c:a", "pcm_s16le"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &[]);
+        same_raw_frames(&f, &cut, &["-ss", "0.3"], &[]);
+    }
+}
+
+/// `-ss` half an output frame before a frame: rounding decides whether the
+/// first frame is written twice.
+#[test]
+fn a_start_between_two_frames_rounds_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("start-ties") else {
+        return;
+    };
+    for (rate, starts) in [
+        ("12", ["0.291667", "0.291668"]),
+        ("15", ["0.3", "0.5"]),
+        ("24", ["0.1875", "0.3125"]),
+        ("30", ["0.116667", "0.316667"]),
+        ("90", ["0.038889", "0.238889"]),
+    ] {
+        let clip = timed_clip(
+            &f,
+            &format!("{rate}.mp4"),
+            (rate, 40),
+            &format!("N*90000/{rate}"),
+            &[X264, &["-video_track_timescale", "1000000"]].concat(),
+        );
+        for start in starts {
+            same_raw_frames(&f, &clip, &[], &["-ss", start, "-frames:v", "4"]);
+        }
+    }
+}
+
+/// FFmpeg gives up on the start of AC-3 whose second packet follows more than
+/// five seconds of video.
+#[test]
+fn ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("ac3-gap") else { return };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=15:duration=9")
+            .args(["-c:v", "libx264", "-g", "250", "-sc_threshold", "0"])
+            .args(["-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg(&source),
+    );
+    let fragments = ["-movflags", "frag_keyframe+empty_moov"];
+    for (codec, layout) in [
+        ("ac3", ["-use_editlist", "0"]),
+        ("ac3", fragments),
+        ("eac3", fragments),
+        ("aac", fragments),
+    ] {
+        for start in ["3", "4.5", "5.5"] {
+            let cut = f.dir.join(format!("{codec}-{}-{start}.mov", layout[1]));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-ss", start, "-i"])
+                    .arg(&source)
+                    .args(["-f", "lavfi", "-i", "sine=r=48000:duration=3"])
+                    .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                    .args(["-c:a", codec])
+                    .args(layout)
+                    .arg(&cut),
+            );
+            same_raw_frames(&f, &cut, &[], &[]);
+        }
+    }
+}
+
+/// FFmpeg counts the delay of an Opus track at the input rate it states, so
+/// a file with sound from 8 kHz starts 32 ms later.
+#[test]
+fn late_video_beside_opus_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("opus-start") else {
+        return;
+    };
+    for rate in ["8000", "16000", "24000", "48000"] {
+        for late in ["0.105", "0.115", "0.125", "0.14"] {
+            let input = f.dir.join(format!("{rate}-{late}.mkv"));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-itsoffset", late, "-i"])
+                    .arg(&f.input)
+                    .args(["-f", "lavfi", "-i"])
+                    .arg(format!("sine=sample_rate={rate}:duration=1"))
+                    .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                    .args(["-c:a", "libopus"])
+                    .arg(&input),
+            );
+            same_raw_frames(&f, &input, &[], &[]);
+        }
+    }
+}
+
 /// An edit that starts at a later keyframe leaves samples unread, and FFmpeg
 /// then takes the durations from the start of the sample tables.
 #[test]

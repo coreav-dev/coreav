@@ -472,6 +472,31 @@ fn hrd(b: &mut Bits<'_>) -> Option<()> {
     Some(())
 }
 
+/// Whether a frame, given from its start, is a picture that a decoder
+/// starting at the random access picture before it leaves out: an RASL
+/// picture (H.265 7.4.2.2, `nal_unit_type` 8 and 9). `hvcc` is the track's
+/// configuration record.
+pub fn hevc_skipped_leading(hvcc: &[u8], frame: &[u8]) -> bool {
+    let (Some(1), Some(lengths)) = (hvcc.first(), hvcc.get(21)) else {
+        return false;
+    };
+    let length_size = usize::from(lengths & 3) + 1;
+    let mut rest = frame;
+    loop {
+        let Some((prefix, unit)) = rest.split_at_checked(length_size) else {
+            return false;
+        };
+        let len = prefix
+            .iter()
+            .fold(0usize, |len, b| (len << 8) | usize::from(*b));
+        match unit.first().map(|header| (header >> 1) & 0x3F) {
+            Some(8 | 9) => return true,
+            None | Some(..32) => return false,
+            Some(_) => rest = unit.get(len..).unwrap_or_default(),
+        }
+    }
+}
+
 /// An `hvcC` record's first sequence parameter set.
 pub fn hevc(hvcc: &[u8], full_range: bool) -> Option<VideoInfo> {
     let arrays = usize::from(*hvcc.get(22)?);

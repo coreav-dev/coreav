@@ -6,18 +6,18 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Frame, Packet};
+use coreav_decode::{ConfigKind, Frame, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
-use coreav_isobmff::{BufferedSource, FileSource, Rational};
+use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
 use super::pacing::{Pacer, Window};
 use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
-use crate::ffprobe::{Report, Stream, model::Value};
+use crate::ffprobe::{Report, Stream, model::Value, video::hevc_skipped_leading};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
@@ -161,7 +161,7 @@ fn validate(
 /// The rate an H.264 stream's own clock states.
 fn stated_rate(video: &VideoStream) -> Option<(u64, u64)> {
     let config = video.stream.config.as_ref()?;
-    if config.kind != coreav_decode::ConfigKind::Avcc {
+    if config.kind != ConfigKind::Avcc {
         return None;
     }
     crate::ffprobe::video::avc(&config.data, false)?.frame_rate
@@ -281,7 +281,8 @@ struct Believed {
 }
 
 impl Believed {
-    fn new(container: Container, packets: &[StreamPacket], delay: usize) -> Self {
+    /// The `skipped` packets after the first give no frame.
+    fn new(container: Container, packets: &[StreamPacket], skipped: usize, delay: usize) -> Self {
         if container == Container::Matroska {
             return Self::default();
         }
@@ -289,10 +290,12 @@ impl Believed {
         // frame's timestamp.
         let late = packets.iter().filter_map(|p| p.dts?.checked_sub(p.pts));
         let shift = late.max().unwrap_or(0).max(0);
-        let presented = packets.iter().enumerate().filter(|(_, p)| p.presented);
+        let rest = packets.iter().skip(1).skip(skipped);
+        let decoded: Vec<_> = packets.iter().take(1).chain(rest).collect();
+        let presented = decoded.iter().enumerate().filter(|(_, p)| p.presented);
         let decode_times = presented
             .map(|(index, _)| {
-                let packet = packets.get(index.checked_add(delay)?)?;
+                let packet = decoded.get(index.checked_add(delay)?)?;
                 packet.dts?.checked_sub(shift)
             })
             .collect();
@@ -317,6 +320,23 @@ impl Believed {
             .filter(|_| self.wrong > self.wrong_decode)
             .unwrap_or(pts)
     }
+}
+
+/// How many packets after the first of an H.265 track in MP4 or MOV give no
+/// frame, because they reference pictures cut off before it.
+fn skipped_leading<S: Source>(video: &VideoStream, source: &mut S, max: u64) -> usize {
+    let config = video.stream.config.as_ref();
+    let hvcc = match config.filter(|c| c.kind == ConfigKind::Hvcc) {
+        Some(config) if video.container != Container::Matroska => &config.data,
+        _ => return 0,
+    };
+    (1..video.packets.len())
+        .take_while(|index| {
+            video
+                .read_packet(source, *index, max)
+                .is_ok_and(|data| hevc_skipped_leading(hvcc, &data))
+        })
+        .count()
 }
 
 /// The longest time between two timestamps that FFmpeg believes: 30 hours.
@@ -500,7 +520,10 @@ pub(super) fn write(
     let start = if start_unknown(report, &video) {
         Rational::from_int(0)
     } else {
-        input_start(report)
+        report
+            .decoded_start
+            .and_then(|us| Rational::new(us.into(), 1_000_000))
+            .unwrap_or_else(|| input_start(report))
     };
     let start_pts = report.streams.get(stream).and_then(Stream::start_pts);
     let delay = report.streams.get(stream).and_then(reordering).unwrap_or(0);
@@ -542,6 +565,7 @@ pub(super) fn write(
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
     let mut decoder = opened.decoder;
+    let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -549,7 +573,7 @@ pub(super) fn write(
         pixel_aspect: video.pixel_aspect,
         quarter_turns: video.quarter_turns,
         times,
-        believed: Believed::new(video.container, &video.packets, delay),
+        believed: Believed::new(video.container, &video.packets, skipped, delay),
         pacer,
         rate,
         count: 0,
@@ -1200,8 +1224,9 @@ mod tests {
     }
 
     /// The timestamps believed for frames that a decoder gives back `delay`
-    /// packets late, from each packet's timestamp and decode time.
-    fn believed(packets: &[(i64, i64)], delay: usize) -> Vec<i64> {
+    /// packets late, from each packet's timestamp and decode time. The
+    /// `skipped` packets after the first give no frame.
+    fn believed(packets: &[(i64, i64)], skipped: usize, delay: usize) -> Vec<i64> {
         let packets: Vec<_> = packets
             .iter()
             .map(|&(pts, dts)| StreamPacket {
@@ -1215,8 +1240,9 @@ mod tests {
                 presented: true,
             })
             .collect();
-        let mut believed = Believed::new(Container::Mp4, &packets, delay);
-        let mut shown: Vec<_> = packets.iter().map(|p| p.pts).collect();
+        let mut believed = Believed::new(Container::Mp4, &packets, skipped, delay);
+        let rest = packets.iter().skip(1).skip(skipped);
+        let mut shown: Vec<_> = packets.iter().take(1).chain(rest).map(|p| p.pts).collect();
         if delay > 0 {
             shown.sort_unstable();
         }
@@ -1226,12 +1252,12 @@ mod tests {
     #[test]
     fn decode_times_replace_timestamps_that_stop_increasing() {
         let jump = [(0, 0), (1, 1), (9, 2), (3, 3), (4, 4)];
-        assert_eq!(believed(&jump, 0), [0, 1, 9, 3, 4]);
+        assert_eq!(believed(&jump, 0, 0), [0, 1, 9, 3, 4]);
         let back = [(5, 0), (6, 1), (2, 2), (8, 3), (9, 4)];
-        assert_eq!(believed(&back, 0), [5, 6, 2, 3, 4]);
+        assert_eq!(believed(&back, 0, 0), [5, 6, 2, 3, 4]);
         // Decode times later than their frames count from before 0.
         let repeated = [(0, 0), (3, 0), (1, 1), (0, 2), (2, 3), (4, 4)];
-        assert_eq!(believed(&repeated, 2), [0, 0, 1, 2, 3, 4]);
+        assert_eq!(believed(&repeated, 0, 2), [0, 0, 1, 2, 3, 4]);
     }
 
     #[test]

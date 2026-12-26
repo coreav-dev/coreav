@@ -786,6 +786,13 @@ pub(super) fn probe<S: Source>(
         })
         .collect();
     let (start, duration) = span(&spans);
+    let mut decoded = spans.clone();
+    for (track, (.., start, _)) in movie.tracks.iter().zip(&mut decoded) {
+        if start_lost(movie, track, &mut *source, limits) {
+            *start = None;
+        }
+    }
+    report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);
     report.format = format(
         movie,
         &probed,
@@ -1208,6 +1215,56 @@ pub(super) struct Head {
     /// The decode times of the first packets, in ticks.
     decode_times: Vec<i64>,
     first_duration: Option<u32>,
+}
+
+/// Whether `ffmpeg` counts a track's start from the file's: it knows where
+/// AC-3 and E-AC-3 start only from the second packet, and stops looking once
+/// it has read five seconds of video. It reads packets by decode time, but
+/// takes those stored earlier in the file first, up to one second ahead.
+fn start_lost<S: Source>(movie: &Movie, track: &Track, source: &mut S, limits: &Limits) -> bool {
+    if !matches!(track.description.codec, Codec::Ac3 | Codec::Eac3) {
+        return false;
+    }
+    let mut budget = Budget::new(limits);
+    let second = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(mut packets) => match packets.nth(1) {
+            Some(Ok(packet)) => Some((packet.dts, packet.offset)),
+            Some(Err(_)) => return false,
+            None => None,
+        },
+        Err(_) => return false,
+    };
+    let ticks = |seconds: i64, track: &Track| seconds.checked_mul(track.timescale.into());
+    // Before four seconds it is read in time wherever it is stored.
+    if second.is_some_and(|(dts, _)| ticks(4, track).is_none_or(|early| dts < early)) {
+        return false;
+    }
+    movie
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .any(|video| {
+            let Some(enough) = ticks(5, video) else {
+                return false;
+            };
+            let mut budget = Budget::new(limits);
+            let Ok(packets) = movie.packets(video.index, &mut *source, limits, &mut budget) else {
+                return false;
+            };
+            let read_before = |dts: i64, offset: u64| {
+                let Some((second, stored)) = second else {
+                    return true;
+                };
+                let behind = i128::from(dts) * i128::from(track.timescale);
+                let ahead = i128::from(second) + i128::from(track.timescale);
+                offset < stored && behind <= ahead * i128::from(video.timescale)
+            };
+            let mut first = None;
+            packets
+                .map_while(Result::ok)
+                .find(|p| p.dts.saturating_sub(*first.get_or_insert(p.dts)) >= enough)
+                .is_some_and(|p| read_before(p.dts, p.offset))
+        })
 }
 
 pub(super) fn head<S: Source>(

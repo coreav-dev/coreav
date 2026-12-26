@@ -10,12 +10,15 @@ const MAX_REPEATS: i128 = 3_240_000;
 /// Steps of [`Pacer`]'s positions per output frame are multiples of this,
 /// so that 1.1 and 0.6 frames, a microsecond at any rate, and the parts of
 /// [`Pacer::placed`] are whole numbers of steps.
-const PARTS: i128 = 10_000_000 << 9;
+const PARTS: i128 = 10_000_000 << 10;
 
-/// The finest parts of an output frame, as a power of two, that
-/// [`Pacer::placed`] rounds to. Finer ones change less than the lateness
-/// that [`Pacer::take`] gives a frame, and rounding would break its ties.
+/// The finest parts of an output frame, as a power of two, that FFmpeg
+/// rounds times to.
 const FINEST: u32 = 16;
+
+/// How late FFmpeg places a frame that lies between two output frames, as a
+/// power of two that divides an output frame.
+const LATE: u32 = 17;
 
 /// `-ss` and `-t` on one side of `-i`, in ticks: they choose the frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,9 +81,11 @@ pub(super) struct Pacer {
     /// Positions per tick and per output frame.
     per_tick: i128,
     per_frame: i128,
-    /// The steps of [`Pacer::placed`], unless they are too fine to matter.
-    part: Option<i128>,
-    /// The output's `-ss`, to which FFmpeg shifts the times unrounded.
+    /// The steps of [`Pacer::placed`].
+    part: i128,
+    /// How late a frame between two output frames is placed.
+    late: i128,
+    /// The output's `-ss`, which the times count from.
     start: i128,
     /// The first frame starts the output wherever it lies.
     starts_anywhere: bool,
@@ -134,10 +139,8 @@ impl Pacer {
             output: Trim::new(output),
             per_tick,
             per_frame,
-            part: match parts(rate.num)? {
-                parts if parts > FINEST => None,
-                parts => Some(per_frame.checked_div(1_i128.checked_shl(parts)?)?),
-            },
+            part: per_frame.checked_div(1_i128.checked_shl(parts(rate.num)?)?)?,
+            late: per_frame.checked_div(1_i128.checked_shl(LATE)?)?,
             start: steps(start)?,
             starts_anywhere,
             next: 0,
@@ -202,30 +205,21 @@ impl Pacer {
         }
         let first = !std::mem::replace(&mut self.any, true);
         let mut position = self.placed(time)?;
-        // FFmpeg places a frame between two output frames a little late:
-        // an exact half counts as more than one half.
-        let mut late = position.checked_rem(self.per_frame)? != 0;
         if first && self.starts_anywhere && position.checked_mul(2)? >= self.per_frame {
-            self.next = round(position, self.per_frame, late)?;
+            self.next = round(position, self.per_frame)?;
             position = self.next.checked_mul(self.per_frame)?;
-            late = false;
         }
         let ahead = position.checked_sub(self.next.checked_mul(self.per_frame)?)?;
         let reach = ahead.checked_add(duration.checked_mul(self.per_tick)?)?;
         let tenth = self.per_frame.checked_div(10)?;
         let margin = tenth.checked_mul(11)?;
-        let above = |value: i128| value > margin || (late && value == margin);
         let (mut total, mut previous) = (1, 0);
         if reach < margin.checked_neg()? {
             total = 0;
-        } else if above(reach) {
-            total = round(reach, self.per_frame, late)?;
-            if above(ahead) {
-                previous = round(
-                    ahead.checked_sub(tenth.checked_mul(6)?)?,
-                    self.per_frame,
-                    late,
-                )?;
+        } else if reach > margin {
+            total = round(reach, self.per_frame)?;
+            if ahead > margin {
+                previous = round(ahead.checked_sub(tenth.checked_mul(6)?)?, self.per_frame)?;
             }
         }
         if total > MAX_REPEATS {
@@ -242,14 +236,21 @@ impl Pacer {
         }))
     }
 
-    /// Where a frame lies in the output. FFmpeg rounds it to a part of an
-    /// output frame, [`parts`].
+    /// Where a frame lies in the output. FFmpeg rounds its time and the start
+    /// each to a part of an output frame, [`parts`], and places a frame
+    /// between two output frames a little late.
     fn placed(&self, time: i128) -> Option<i128> {
-        let position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
-        match self.part {
-            Some(part) => round(position, part, true)?.checked_mul(part),
-            None => Some(position),
+        let rounded = |value: i128| {
+            let half = self.part.checked_div(2)?;
+            let parts = value.checked_add(half)?.div_euclid(self.part);
+            parts.checked_mul(self.part)
+        };
+        let position = rounded(time.checked_mul(self.per_tick)?)?;
+        let position = position.checked_sub(rounded(self.start)?)?;
+        if position.checked_rem(self.per_frame)? == 0 {
+            return Some(position);
         }
+        position.checked_add(self.late)
     }
 
     /// How often to write the last frame again at the end of the input.
@@ -280,17 +281,18 @@ impl Pacer {
 }
 
 /// Into how many parts FFmpeg divides an output frame, as a power of two:
-/// 29 less the whole part of the rate's numerator's base-2 logarithm.
+/// 29 less the whole part of the rate's numerator's base-2 logarithm, and at
+/// most [`FINEST`].
 fn parts(rate: i128) -> Option<u32> {
-    Some(29_u32.saturating_sub(rate.checked_ilog2()?))
+    Some(29_u32.saturating_sub(rate.checked_ilog2()?).min(FINEST))
 }
 
-/// `value / per` rounded to the nearest whole number; an exact half goes up
-/// when `late`, else to the even number.
-fn round(value: i128, per: i128, late: bool) -> Option<i128> {
+/// `value / per` rounded to the nearest whole number, an exact half to the
+/// even one.
+fn round(value: i128, per: i128) -> Option<i128> {
     let whole = value.div_euclid(per);
     let twice = value.rem_euclid(per).checked_mul(2)?;
-    let up = twice > per || (twice == per && (late || whole.rem_euclid(2) == 1));
+    let up = twice > per || (twice == per && whole.rem_euclid(2) == 1);
     whole.checked_add(i128::from(up))
 }
 
@@ -352,7 +354,7 @@ mod tests {
     /// numerator allows only steps of 1/64 it falls just short of a half.
     #[test]
     fn a_large_numerator_places_frames_on_a_coarse_grid() {
-        assert_eq!(parts(25), Some(25));
+        assert_eq!(parts(25), Some(16));
         assert_eq!(parts(132_400), Some(12));
         assert_eq!(parts(1_241_250), Some(9));
         assert_eq!(parts(8_550_000), Some(6));
@@ -371,10 +373,35 @@ mod tests {
         assert_eq!(writes(Rational::new(599_903, 10_000).unwrap()), 2);
     }
 
-    /// A frame that ends exactly 1.1 output frames before the next one is
-    /// still written: 7.9 output frames have no exact binary fraction.
+    /// `-ss` leaves the first frame almost half an output frame late, and it
+    /// ends almost 1.5 frames after the start. How the frame's time and the
+    /// start are each rounded decides whether it is written twice.
     #[test]
-    fn a_small_numerator_keeps_exact_times() {
+    fn a_frame_and_the_start_are_rounded_separately() {
+        let writes = |rate, start, time, duration| {
+            let window = Window {
+                start: Some(start),
+                duration: None,
+            };
+            let time_base = Rational::new(1, 1_000_000).unwrap();
+            let rate = Rational::from_int(rate);
+            let span = (start, None);
+            let mut pacer =
+                Pacer::new(time_base, rate, Window::default(), window, span, true).unwrap();
+            pacer.take(time, duration).unwrap().unwrap().current
+        };
+        assert_eq!(writes(12, 291_667, 333_333, 83_334), 1);
+        assert_eq!(writes(12, 291_668, 333_333, 83_334), 2);
+        assert_eq!(writes(24, 187_500, 208_333, 41_667), 2);
+        assert_eq!(writes(30, 116_667, 133_333, 33_334), 1);
+        assert_eq!(writes(120, 29_167, 33_333, 8_334), 1);
+        assert_eq!(writes(90, 38_889, 44_444, 11_112), 2);
+    }
+
+    /// A frame that ends 1.1 output frames before the next one is still
+    /// written: rounded, its time is a little later.
+    #[test]
+    fn a_frame_at_the_margin_is_written() {
         let window = Window::default();
         let time_base = Rational::new(1, 1000).unwrap();
         let rate = Rational::from_int(25);

@@ -3450,6 +3450,7 @@ mod tests {
     fn input_seek_preflight_refuses_unpreserved_context() {
         let report = Report {
             guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3561,6 +3562,7 @@ mod tests {
     fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
             guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3659,6 +3661,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let report = Report {
             guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Audio,
                 attached_pic: false,
@@ -3755,6 +3758,7 @@ mod tests {
         };
         let report = Report {
             guessed_rates: Vec::new(),
+            decoded_start: None,
             tags_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,
@@ -3815,6 +3819,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
             guessed_rates: Vec::new(),
+            decoded_start: None,
             tags_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,

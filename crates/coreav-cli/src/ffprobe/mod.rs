@@ -327,6 +327,11 @@ pub struct Report {
     /// long one, and the fragmented ISO ones of a few frames, whose `r_frame_rate` is a guess
     /// that can differ from `ffprobe`'s.
     pub guessed_rates: Vec<usize>,
+    /// Where the file starts in microseconds for `ffmpeg`, when that isn't
+    /// the start time above: after a cut of H.264 or H.265 in Matroska,
+    /// beside Opus in Matroska whose track states another rate than 48 kHz,
+    /// and beside AC-3 in MP4 whose second packet comes late.
+    pub decoded_start: Option<i64>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item
