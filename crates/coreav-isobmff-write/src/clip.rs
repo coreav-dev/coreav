@@ -289,6 +289,19 @@ fn clip_mp4_inner<S: Source, W: Write>(
         audio,
     };
     let mut cut = cut;
+    if kind == Kind::Range {
+        // The copy reads both runs again, and a limit it exceeds must show
+        // before anything is written.
+        let audio = cut.audio.as_ref().map_or(0, |a| a.plan.last + 1);
+        let copied = budget.used().saturating_add(plan.last + 1 + audio);
+        if copied > limits.max_sample_work {
+            return Err(Error::LimitExceeded {
+                limit: coreav_isobmff::LimitKind::SampleWork,
+                offset: 0,
+            }
+            .into());
+        }
+    }
     let head = write_cut_head(&mut cut, &mut out)?;
 
     // Listing 3: the samples, in the order of the chunks in `mdat`.
