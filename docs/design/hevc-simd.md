@@ -82,9 +82,33 @@ Combination validates every predictor against the internal range first, as befor
 - **Decoding rows straight into the picture's storage.** Pictures decoded in rows are built in a small work buffer, and finished rows are copied out. Each copy was timed per row with four CPUs, and the decode was replayed without it. Without the row copy, the motion copy and moving the work buffer, the four slowest inputs would take at least 0.976 of the time and all 23 at least 0.986. The cache misses on the storage are not counted as saved, because decoding in place still has them. Decoding with one thread makes none of these copies. Other pictures read finished rows while later rows are written, so safe code would need storage split into separately owned bands.
 - **Writing the sample adaptive offset output straight into storage.** This removes the copy of the deblocked rows that the offset reads. The same replay gives at least 0.989 on the four slowest inputs and 0.993 on all 23, too little to build alone.
 
+## Comparison with FFmpeg 9
+
+Commit `a6b8aa1b3` was timed against FFmpeg 9 on the 23 benchmark inputs without picture hashes, with up to 32 pictures each. Each input ran five times on one shared x86-64 runner with four virtual processors. Figures are multiples of FFmpeg's time, so below 1 is faster. "Before" is the same decoder without [the spare picture](hevc-frame-threading.md#a-spare-picture), timed in the same jobs.
+
+| All 23 inputs | Before | With the spare picture | Inputs faster than FFmpeg |
+|---|---|---|---|
+| One thread | 0.965 | 0.966 (95% interval over the runs 0.962 to 0.968) | 13 |
+| Default threads | 0.840 | 0.830 (0.824 to 0.834) | 18 |
+
+Over the choice of inputs, the interval is 0.901 to 1.018 with one thread and 0.760 to 0.900 with default threads. The lead with one thread therefore holds for these inputs, not for HEVC in general. Not measured: more than four processors, and aarch64.
+
+These inputs are slower than FFmpeg with default threads, or were before the spare picture:
+
+| Input | Default threads, before | Default threads | One thread | Processor time, default threads |
+|---|---|---|---|---|
+| d18 | 1.161 | 1.085 | 1.044 | 1.35 |
+| d04 | 1.158 | 1.079 | 1.111 | 1.35 |
+| d25 | 1.134 | 1.068 | 1.012 | 1.33 |
+| d09 | 1.053 | 1.054 | 1.055 | 1.38 |
+| d23 | 1.030 | 1.030 | 1.147 | 1.49 |
+| d02 | 1.061 | 0.988 | 1.095 | 1.26 |
+
+**What the spare picture costs.** On d02, d04, d18 and d25 it takes 0.93 to 0.94 of the time and 7 to 11% more processor time: 1.32 times FFmpeg's on average, up from 1.21. The decoder keeps 3.3 to 3.5 processors busy on them, and FFmpeg 2.6 to 2.8. The extra processor time is 13 to 17% on c00 and c01, and 2% on d05 and d09, which gain little or nothing. Its cause was not measured.
+
 ## Where the remaining time goes
 
-Four of the 20 8-bit benchmark inputs (d02, d04, d18 and d25) take 11 to 22% longer than FFmpeg 9 with default threads, on runners with four virtual processors, and 9 to 16% longer with one thread. They have a low bitrate but many small blocks, and they are decoded in rows rather than tiles. Fast entropy decoding saves little on them, so the cost of each block decides. The figures below are for these four inputs, 32 frames each. The comparison with FFmpeg predates the 16-byte escape search, which saves about 1%.
+The inputs d02, d04, d18 and d25 have a low bitrate but many small blocks, and they are decoded in rows rather than tiles. Fast entropy decoding saves little on them, so the cost of each block decides. The table was measured on these four inputs, 32 frames each, before the 16-byte escape search, which saves about 1%, and before the spare picture.
 
 | Cause | Share of our processor time | Share of FFmpeg's | Most that removing it could save |
 |---|---|---|---|
@@ -92,5 +116,14 @@ Four of the 20 8-bit benchmark inputs (d02, d04, d18 and d25) take 11 to 22% lon
 | Copying finished rows for other threads | 10 to 13% with default threads, with every other copy and buffer clearing | about 0.1% | about 2.5% of the wall time with default threads |
 | Locking a reference before each read | part of the 10 to 13% | not measured | about 2% of the wall time with default threads |
 
-- **Block walk.** Profile-guided builds trained on a different input took 0.934 of the time with one thread and 0.952 with default threads. They are no way to ship this: one input became 6 to 7% slower with another input's profile. Inlining the same functions by hand gave almost none of it (see above), so most of the gain comes from something else that the compiler does with the profile. Which part has not been measured.
-- **Row copies and lock.** The figures come from builds that did the work twice, so they are estimates of what it costs once. Code layout alone moved the build with the second lock by up to 2% on some inputs. Neither change was built. References are read as one continuous plane, so avoiding the copies needs another way to store them. Pictures decoded in tiles do not use this path.
+- **Block walk.** The extra time with one thread is spread over many small functions. Inlining them by hand gained almost nothing (see above).
+- **Profile-guided builds** give the largest gain measured, but no build with native HEVC uses a profile. Each input was timed with a profile trained on the other half of the inputs, before the spare picture and on one runner per input:
+
+  | Threads | d02, d04, d18, d25 | All 23 |
+  |---|---|---|
+  | One | 0.900 | 0.940 |
+  | Default | 0.915 | 0.944 |
+
+  With one thread, the 10-bit inputs c02, d20 and d23 became 2.1%, 2.6% and 3.5% slower, c02 although its profile included three other 10-bit inputs. In an earlier test with a profile from a single input, one input became 6 to 7% slower. Which part of the compiler's work gives the gain has not been measured.
+- **Row copies and lock.** The figures come from builds that did the work twice, so they are estimates of what it costs once. Code layout alone moved the build with the second lock by up to 2% on some inputs. Neither change was built. A later replay with the spare picture gives the bounds listed above: at least 0.976 of the time on the four inputs without the copies into storage, 0.989 without the copy for the sample adaptive offset, and 0.965 without either (0.979 on all 23). This cost comes from the design: other threads read the finished rows of a picture while its later rows are written. Pictures decoded in tiles do not use this path.
+- **d23 is an open question.** It is a 10-bit input with tiles, and the slowest against FFmpeg with one thread (1.147). It never waits for rows of a reference and makes no row copies, so neither the spare picture nor cheaper row sharing changes it, and the profile-guided build made it slower. With four threads, only one thread runs for 28% of the time. The cause of the gap with one thread is not known. Finding it needs a function profile of this input against another 10-bit input with tiles, such as d20 (1.073).
