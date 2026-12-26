@@ -72,8 +72,15 @@ pub fn extract_audio<S: Source, W: Write>(
     metadata: HeaderMetadata,
     out: W,
 ) -> Result<Summary, ExtractError> {
-    let origin = Rational::from_int(0);
-    extract_audio_from(source, limits, allowlist, choice, metadata, origin, out)
+    extract(
+        source,
+        limits,
+        allowlist,
+        choice,
+        metadata,
+        |_, _| Ok(()),
+        out,
+    )
 }
 
 /// [`extract_audio`] with the time `origin` of the source, in seconds, at 0 in
@@ -88,6 +95,29 @@ pub fn extract_audio_from<S: Source, W: Write>(
     choice: TrackChoice,
     metadata: HeaderMetadata,
     origin: Rational,
+    out: W,
+) -> Result<Summary, ExtractError> {
+    let start = |header: &mut Header, described: &mut Described<'_>| {
+        header.start_at(origin)?;
+        for user_data in described.movie.iter_mut().filter(|b| b.kind.0 == *b"udta") {
+            let start = Rational::new(origin.num.saturating_mul(10_000_000), origin.den);
+            let start = start.and_then(|ticks| u64::try_from(ticks.round()).ok());
+            move_chapters(&mut user_data.payload, start.unwrap_or(0));
+        }
+        Ok(())
+    };
+    extract(source, limits, allowlist, choice, metadata, start, out)
+}
+
+/// [`extract_audio`] with `adjust` applied to the output's header before it is
+/// written.
+fn extract<S: Source, W: Write>(
+    source: S,
+    limits: &Limits,
+    allowlist: &Allowlist,
+    choice: TrackChoice,
+    metadata: HeaderMetadata,
+    adjust: impl FnOnce(&mut Header, &mut Described<'_>) -> Result<(), Error>,
     mut out: W,
 ) -> Result<Summary, ExtractError> {
     let mut source = source;
@@ -169,7 +199,6 @@ pub fn extract_audio_from<S: Source, W: Write>(
         scale,
         metadata,
     )?;
-    header.start_at(origin)?;
     let mut described = match metadata {
         HeaderMetadata::Copy => described(
             &movie,
@@ -180,11 +209,7 @@ pub fn extract_audio_from<S: Source, W: Write>(
         )?,
         HeaderMetadata::Clear | HeaderMetadata::MediaTime => Described::default(),
     };
-    for user_data in described.movie.iter_mut().filter(|b| b.kind.0 == *b"udta") {
-        let start = Rational::new(origin.num.saturating_mul(10_000_000), origin.den);
-        let start = start.and_then(|ticks| u64::try_from(ticks.round()).ok());
-        move_chapters(&mut user_data.payload, start.unwrap_or(0));
-    }
+    adjust(&mut header, &mut described)?;
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]),

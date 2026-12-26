@@ -962,7 +962,20 @@ impl Movie {
     /// fragmented track is [`DurationSource::Unknown`] and needed. Fragment
     /// count, box size and work are bounded by `limits`; a truncated or
     /// malformed fragment is an error. Calling it again gives the same result.
-    pub fn scan_fragments<S: Source>(&mut self, source: S, limits: &Limits) -> Result<(), Error> {
+    pub fn scan_fragments<S: Source>(
+        &mut self,
+        mut source: S,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        self.scan_every_fragment(&mut source, limits)
+    }
+
+    /// [`Movie::scan_fragments`], compiled once for every kind of source.
+    fn scan_every_fragment(
+        &mut self,
+        mut source: &mut dyn Source,
+        limits: &Limits,
+    ) -> Result<(), Error> {
         let planning = self.planning.as_ref();
         if let Some(planning) = planning {
             planning.charge(0).map_err(|_| crate::planning::limit(0))?;
@@ -970,7 +983,6 @@ impl Movie {
         let Some(mut at) = self.first_fragment else {
             return Ok(());
         };
-        let mut source = source;
         let mut work = Work::new(limits);
         let mut totals = crate::planning::filled(planning, (0u64, 0u64), self.tracks.len(), 0)?;
         let mut first_offsets: Vec<Option<i64>> =
