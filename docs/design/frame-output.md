@@ -8,6 +8,7 @@ These bars are committed before the comparisons that judge this change. No speed
 
 - A PNG or BMP decoded by the pinned oracle must reproduce every input image sample bit for bit. For video converted to RGB, the reference samples are CoreAV's existing frame conversion, not the compressed source's YUV samples.
 - Native raw video must match the pinned FFmpeg output byte for byte when both decoders produce the requested format. Padding in a decoder's planes must never enter the output.
+- Raw `rgb24` must hold the pixels of the PNG files that the same command writes, and `bgr24` the same pixels with blue first. Frame count, size, row layout, matrix, range and chroma placement must match the pinned FFmpeg. Values may differ only by its rounding ("RGB values", below).
 - For the same command and input, compare the output's codec, dimensions and pixel format with the pinned FFmpeg's `ffprobe`. Compare sequence names, frame count and frame selection too. An unsupported command is a refusal, not a passing comparison.
 - YUV4MPEG2 must decode to the same packed samples as raw output and report the source frame rate, aspect ratio and chroma layout. A format or timing the header cannot describe is refused.
 - Command tests must prove that strict-safe mode never invokes FFmpeg, unsupported conversion is refused before output creation, and overwriting never replaces the input.
@@ -18,13 +19,13 @@ The thumbnail crate owns the image encoders. The existing PNG writer remains the
 
 BMP follows Microsoft's [BITMAPINFOHEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader): one plane, 24 bits per pixel, BI_RGB, positive height for bottom-up rows and DWORD row alignment. PNG retains the existing ISO/IEC 15948 writer, with channel-aware filter distances, big-endian 16-bit samples and an optional `pHYs` aspect ratio.
 
-Raw output accepts only the decoded pixel format. There is no new colour conversion or resampler. Images reuse CoreAV's existing RGB conversion. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
+Raw output accepts the decoded pixel format, or `rgb24` and `bgr24` from 8-bit video. `-s` is accepted with raw video when it names the picture's size after autorotation; any other size is refused, because it needs a scaler. There is no new colour conversion or resampler: images and raw RGB share one conversion. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
 
 The packet reader supplies presentation seconds relative to the input start, including leading empty edits. Frame selection never treats a media timestamp as a presentation timestamp. This retains one optional rational per packet that the thumbnail planner already computed. Stream-copy commands add an output-family/default-codec check; their instruction-count guard and tolerance are unchanged.
 
 The output loop drains ready frames before sending more packets. Pacing starts at 64 pending packets or one quarter of the decoder's pending-byte budget. A five-second no-frame stall clears the pacing estimate and starts a fresh observation interval, because a decoder may consume packets without producing pictures. The default decoded-byte limit is 4 GiB per decoder. Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a 60-second decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink can make the next decoder call time out. The command adds no separate wall-clock deadline. File outputs use a temporary file; image sequences commit each image independently, and a pipe cannot be rolled back. Binary stdout uses the shared duplicated-descriptor writer and checks its final flush. A closed reader exits with status 141. After any output is emitted, an error can no longer become an FFmpeg fallback.
 
-Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. Image conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
+Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
 
 `-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
 
@@ -61,6 +62,27 @@ Some differences from FFmpeg remain:
 - An unevenly timed VP9 track in MP4 or MOV whose rate is its `avg_frame_rate` (the first rule above) is also written once per frame. How long FFmpeg takes such a frame to last changes within the stream.
 - In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
 - In a damaged file the two decoders can recover different frames.
+
+## RGB values
+
+CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to the nearest integer, so a file gives the same bytes on every machine. FFmpeg uses fixed-point approximations that depend on the processor, and its own builds disagree with each other. The table compares CoreAV with the pinned FFmpeg on random 4:2:0 pictures of 320 by 192 and 322 by 182, one set over all sample values and one kept inside the RGB range. The mean is the lowest and highest of the four clips, over all bytes.
+
+| Matrix | Range | Linux x86-64: largest | Linux x86-64: mean | macOS arm64: largest | macOS arm64: mean |
+|---|---|---|---|---|---|
+| BT.601, or none stated | limited, or none stated | 3 | 0.72 to 1.14 | 3 | 0.21 to 1.49 |
+| BT.709 | limited, or none stated | 3 | 0.92 to 1.14 | 3 | 0.27 to 2.04 |
+| BT.2020 | limited, or none stated | 3 | 0.92 to 1.13 | 4 | 0.27 to 1.81 |
+| SMPTE 240M | limited, or none stated | 3 | 0.92 to 1.14 | 3 | 0.27 to 1.87 |
+| FCC | limited, or none stated | 3 | 0.92 to 1.12 | 3 | 0.26 to 1.61 |
+| BT.601, or none stated | full | 2 | 0.47 to 0.65 | 2 | 0.07 to 0.31 |
+| BT.709 | full | 2 | 0.59 to 0.65 | 2 | 0.08 to 0.31 |
+| BT.2020 | full | 2 | 0.59 to 0.65 | 2 | 0.08 to 0.48 |
+| SMPTE 240M | full | 2 | 0.59 to 0.65 | 2 | 0.08 to 0.47 |
+| FCC | full | 2 | 0.59 to 0.65 | 1 | 0.08 to 0.38 |
+
+Against the same equations in 64-bit floating point, CoreAV's values were at most 1 apart, and equal in at least 99.8% of the bytes of every clip. Monochrome video gives FFmpeg's bytes.
+
+Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg interpolates chroma instead of repeating it, and so does CoreAV ("Chroma" in `docs/design/thumbnails.md`); the largest difference there is 4. At an odd width and an even height, the pinned FFmpeg for macOS arm64 leaves the last column of 4:2:0 and 4:2:2 pictures black. CoreAV writes that column, as FFmpeg does on Linux.
 
 ## Local correctness comparison
 

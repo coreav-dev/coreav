@@ -373,7 +373,19 @@ impl Picture {
                     axis_taps(src_h, dst_h, lh, fy, siting.1, false, filter)?,
                 )
             } else if unscaled {
-                (nearest_taps(dst_w, fx)?, nearest_taps(dst_h, fy)?)
+                let odd = (dst_w % 2 != 0, dst_h % 2 != 0);
+                (
+                    if odd == (true, true) {
+                        ffmpeg_taps(src_w, dst_w, filter)?
+                    } else {
+                        nearest_taps(dst_w, fx)?
+                    },
+                    if odd.1 {
+                        ffmpeg_taps(src_h, dst_h, filter)?
+                    } else {
+                        nearest_taps(dst_h, fy)?
+                    },
+                )
             } else {
                 (
                     pair_taps(src_w, chroma_w, lw, fx, siting.0, filter)?,
@@ -537,7 +549,8 @@ pub enum ChromaUpsampling {
     /// the stream signals, resampled to half the output width (rounded up)
     /// and the full output height, and each chroma sample is shown on two
     /// output pixels; at the source size, each chroma sample is repeated
-    /// over the pixels it covers.
+    /// over the pixels it covers, but an odd height resamples chroma
+    /// between rows, and an odd width with it also between columns.
     #[default]
     FfmpegCompatible,
 }
@@ -1055,6 +1068,35 @@ mod tests {
                 Err(FrameError::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn rgb_has_the_same_bytes_on_every_machine() {
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for matrix in [None, Some(1), Some(4), Some(7), Some(9)] {
+            for full_range in [false, true] {
+                for (w, h) in [(64, 48), (65, 48), (64, 47), (63, 47)] {
+                    let color = ColorInfo {
+                        matrix,
+                        full_range: Some(full_range),
+                        ..ColorInfo::default()
+                    };
+                    let rgb = gradient(w, h, PixelFormat::YUV420P)
+                        .resize_to_rgb(
+                            w,
+                            h,
+                            Filter::Bicubic,
+                            &color,
+                            ChromaUpsampling::FfmpegCompatible,
+                        )
+                        .expect("rgb");
+                    for byte in rgb.rows(0).flatten() {
+                        digest = (digest ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(digest, 0x389b_1ffc_5508_2ff7, "{digest:#018x}");
     }
 
     #[test]

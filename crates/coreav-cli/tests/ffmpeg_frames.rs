@@ -335,7 +335,15 @@ fn dropping_frames_matches_the_oracles_raw_samples() {
 fn unsupported_conversion_and_duplication_create_no_output() {
     let Some(f) = fixture("refusals") else { return };
     for (args, name) in [
-        (vec!["-pix_fmt", "rgb24"], "conversion.yuv"),
+        (vec!["-pix_fmt", "yuv444p"], "conversion.yuv"),
+        (vec!["-pix_fmt", "rgb24", "-s", "32x24"], "scaled-rgb.yuv"),
+        (vec!["-pix_fmt", "bgr24", "-s", "48x64"], "scaled-bgr.yuv"),
+        (vec!["-pix_fmt", "rgb24"], "colours.y4m"),
+        (
+            vec!["-pix_fmt", "bgr24", "-c:v", "rawvideo", "-f", "image2"],
+            "colours%d.raw",
+        ),
+        (vec!["-s", "64x48"], "sized%d.png"),
         (vec!["-r", "1000"], "duplicate%07d.png"),
         (vec!["-s", "1920x1080"], "scaled.yuv"),
         (vec!["-vf", "scale=32:24"], "filtered.png"),
@@ -1306,4 +1314,185 @@ fn y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does() {
     let samples = f.decode("native.y4m", "yuv420p");
     assert_eq!(samples.len(), 28 * 64 * 48 * 3 / 2);
     assert!(samples == f.decode("reference.y4m", "yuv420p"));
+}
+
+/// How far a colour value may be from the pinned FFmpeg's. Its fixed-point
+/// conversions round differently on each processor, CoreAV's rounds to
+/// nearest everywhere (`docs/design/frame-output.md`). Another matrix, range
+/// or chroma place moves values much further.
+const COLOUR_ROUNDING: u8 = 4;
+
+/// Two slow waves of colour, so that every matrix, range and chroma place
+/// gives other values.
+fn colour_clip(f: &Fixture, name: &str, size: &str, options: &[&str]) -> PathBuf {
+    let path = f.dir.join(name);
+    let waves = "format=yuv444p,geq=lum='128+60*sin((X+3*N)/3.1+Y/7)'\
+                 :cb='128+50*sin(X/5.3+Y/2.7+N)':cr='128+50*cos(X/2.9-Y/6.1+N)'";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "nullsrc=size={size}:rate=5:duration=0.8,{waves},setparams=range=tv"
+            ))
+            .args(["-c:v", "libx264", "-qp", "8", "-threads", "1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+/// The largest difference between two pictures of the same size.
+fn furthest(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// Raw `rgb24` and `bgr24` of the fixture's input, compared with its PNG
+/// files byte for byte and with the pinned FFmpeg's raw output.
+fn check_raw_colours(f: &Fixture, options: &[&str], frames: usize) -> Vec<u8> {
+    let raw = |format: &str| {
+        let with = [&["-f", "rawvideo", "-pix_fmt", format], options].concat();
+        let reference = checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .args(&with)
+                .arg("-"),
+        );
+        let native = f.success(&with, "-");
+        let far = furthest(&native, &reference);
+        assert!(
+            far <= COLOUR_ROUNDING,
+            "{} {with:?}: {far}",
+            f.input.display()
+        );
+        native
+    };
+    let (rgb, bgr) = (raw("rgb24"), raw("bgr24"));
+    assert_eq!(rgb.len(), 64 * 48 * 3 * frames);
+    let swapped: Vec<u8> = (bgr.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]])).collect();
+    assert!(rgb == swapped);
+    let images = f.input.file_stem().unwrap().to_str().unwrap();
+    let images = format!("{images}{}-%d.png", options.concat());
+    let cut: Vec<&str> = match options.iter().position(|o| *o == "-s") {
+        Some(at) => [&options[..at], &options[at + 2..]].concat(),
+        None => options.to_vec(),
+    };
+    f.success(&cut, &images);
+    assert!(rgb == f.decode(&images, "rgb24"), "{images}");
+    rgb
+}
+
+#[test]
+fn raw_colours_are_the_png_pixels_for_every_matrix_and_range() {
+    let Some(mut f) = fixture("raw-colours") else {
+        return;
+    };
+    let mut pictures = Vec::new();
+    for matrix in ["", "smpte170m", "bt709", "bt2020nc", "smpte240m", "fcc"] {
+        for range in ["", "tv", "pc"] {
+            let mut tags = Vec::new();
+            if !matrix.is_empty() {
+                tags.extend(["-colorspace", matrix]);
+            }
+            if !range.is_empty() {
+                tags.extend(["-color_range", range]);
+            }
+            f.input = colour_clip(&f, &format!("{matrix}-{range}.mp4"), "64x48", &tags);
+            pictures.push(((matrix, range), check_raw_colours(&f, &[], 4)));
+        }
+    }
+    let of = |matrix, range| &pictures.iter().find(|p| p.0 == (matrix, range)).unwrap().1;
+    assert!(of("", "") == of("smpte170m", "tv"));
+    assert!(furthest(of("smpte170m", "tv"), of("bt709", "tv")) > 2 * COLOUR_ROUNDING);
+    assert!(furthest(of("bt709", "tv"), of("bt709", "pc")) > 2 * COLOUR_ROUNDING);
+}
+
+#[test]
+fn raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn() {
+    let Some(mut f) = fixture("raw-colour-frames") else {
+        return;
+    };
+    check_raw_colours(&f, &[], 10);
+    check_raw_colours(&f, &["-s", "64x48"], 10);
+    check_raw_colours(&f, &["-ss", "0.4", "-t", "0.6"], 3);
+    check_raw_colours(&f, &["-frames:v", "2", "-s", "64x48"], 2);
+    let turned = f.dir.join("turned.mp4");
+    let upright = colour_clip(&f, "upright.mp4", "64x48", &[]);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-display_rotation:v:0", "90", "-i"])
+            .arg(upright)
+            .args(["-c", "copy"])
+            .arg(&turned),
+    );
+    f.input = turned;
+    check_raw_colours(&f, &["-s", "48x64"], 4);
+    let stored = f.coreav(
+        &["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48"],
+        "stored.rgb",
+    );
+    assert_eq!(stored.status.code(), Some(4));
+    assert!(!f.dir.join("stored.rgb").exists());
+}
+
+/// FFmpeg repeats chroma samples at even heights and interpolates them at odd
+/// ones, where an odd width also interpolates between columns.
+#[test]
+fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
+    use coreav_frame::{Chroma, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat};
+    let Some(f) = fixture("odd-colours") else {
+        return;
+    };
+    for (chroma, name) in [
+        (Chroma::Cs420, "yuv420p"),
+        (Chroma::Cs422, "yuv422p"),
+        (Chroma::Cs444, "yuv444p"),
+    ] {
+        for (width, height) in [(64, 48), (64, 47), (65, 48), (63, 47), (17, 33), (18, 17)] {
+            let mut picture =
+                Picture::zeroed(width, height, PixelFormat::Yuv { chroma, depth: 8 }).unwrap();
+            for plane in 0..3 {
+                for y in 0..picture.plane_rows(plane).unwrap().0 {
+                    let row = picture.row_mut(plane, y).unwrap();
+                    for (x, value) in row.iter_mut().enumerate() {
+                        *value = (64 + (x * 37 + y * 53 + plane * 29) % 128) as u8;
+                    }
+                }
+            }
+            let mut samples = Vec::new();
+            picture.write_packed(&mut samples).unwrap();
+            std::fs::write(f.dir.join("samples.yuv"), samples).unwrap();
+            let reference = checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", name])
+                    .args(["-s", &format!("{width}x{height}"), "-i"])
+                    .arg(f.dir.join("samples.yuv"))
+                    .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]),
+            );
+            let mut native = Vec::new();
+            picture
+                .resize_to_rgb(
+                    width,
+                    height,
+                    Filter::Bicubic,
+                    &ColorInfo::default(),
+                    ChromaUpsampling::FfmpegCompatible,
+                )
+                .unwrap()
+                .write_packed(&mut native)
+                .unwrap();
+            // The pinned FFmpeg for arm64 leaves the last column black at an
+            // odd width and an even height.
+            let last = usize::from(cfg!(target_arch = "aarch64") && width % 2 != 0);
+            let stride = width as usize * 3;
+            for (a, b) in native.chunks(stride).zip(reference.chunks(stride)) {
+                let seen = stride - 3 * last;
+                let far = furthest(&a[..seen], &b[..seen]);
+                assert!(far <= COLOUR_ROUNDING, "{name} {width}x{height}: {far}");
+            }
+            assert_eq!(native.len(), reference.len());
+        }
+    }
 }

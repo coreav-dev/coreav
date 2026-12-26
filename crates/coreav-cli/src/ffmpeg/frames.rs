@@ -801,7 +801,8 @@ impl Run<'_> {
                 "YUV4MPEG autorotation without chroma resiting (use -noautorotate)",
             ));
         }
-        let convert_first = self.encoder != VideoEncoder::Rawvideo
+        let raw_rgb = self.raw_rgb();
+        let convert_first = (self.encoder != VideoEncoder::Rawvideo || raw_rgb.is_some())
             && turns % 2 != 0
             && matches!(
                 picture.format(),
@@ -827,7 +828,8 @@ impl Run<'_> {
             {
                 picture
             }
-            VideoEncoder::Png | VideoEncoder::Bmp => {
+            VideoEncoder::Rawvideo if raw_rgb.is_none() => picture,
+            _ => {
                 if picture.format().depth() > 8 {
                     return Err(unsupported("high-bit-depth colour image conversion"));
                 }
@@ -841,13 +843,18 @@ impl Run<'_> {
                     )
                     .map_err(frame_error)?
             }
-            VideoEncoder::Rawvideo => picture,
         };
         if convert_first {
             picture = picture.rotate(turns).map_err(frame_error)?;
         }
+        if let Some(size) = &self.command.encoding.size {
+            if *size != format!("{}x{}", picture.width(), picture.height()) {
+                return Err(unsupported("scaling of raw video"));
+            }
+        }
         let name = match self.encoder {
             VideoEncoder::Bmp => "bgr24".to_owned(),
+            VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => "bgr24".to_owned(),
             VideoEncoder::Png
                 if picture.format()
                     == (PixelFormat::Yuv {
@@ -894,8 +901,23 @@ impl Run<'_> {
             VideoEncoder::Bmp => {
                 Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
             }
+            VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => {
+                Encoded::Bytes(blue_first(&picture))
+            }
             VideoEncoder::Rawvideo => Encoded::Raw(picture),
         })
+    }
+
+    /// The packed colours that raw video asks for, if any.
+    fn raw_rgb(&self) -> Option<Rgb> {
+        if self.command.muxer != Muxer::Rawvideo {
+            return None;
+        }
+        match self.command.encoding.pixel_format.as_deref() {
+            Some("rgb24") => Some(Rgb::Rgb24),
+            Some("bgr24") => Some(Rgb::Bgr24),
+            _ => None,
+        }
     }
 
     fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
@@ -997,6 +1019,20 @@ impl Run<'_> {
             }
         })
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Rgb {
+    Rgb24,
+    Bgr24,
+}
+
+/// The packed rows of an RGB picture with each pixel's blue byte first.
+fn blue_first(picture: &Picture) -> Vec<u8> {
+    let pixels = picture.rows(0).flat_map(|row| row.chunks_exact(3));
+    pixels
+        .flat_map(|pixel| pixel.iter().rev().copied())
+        .collect()
 }
 
 fn pixel_name(format: PixelFormat) -> String {
@@ -1313,6 +1349,58 @@ mod tests {
             matches!(run.take(frame), Err(Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(error)))) if error.kind == coreav_decode::ErrorKind::InvalidData)
         );
         assert_eq!(run.count, 3);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn raw_colours_of_4_2_2_video_are_converted_before_a_turn() {
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        let command = crate::ffmpeg::args::parse(&args).unwrap();
+        let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
+        let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
+        let rate = Rational::from_int(5);
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs422,
+            depth: 8,
+        };
+        let mut pixels = Picture::zeroed(16, 8, format).unwrap();
+        for (plane, y) in (0..3).flat_map(|plane| (0..8).map(move |y| (plane, y))) {
+            for (x, value) in pixels.row_mut(plane, y).unwrap().iter_mut().enumerate() {
+                *value = u8::try_from(60 + (plane * 31 + y * 17 + x * x * 5) % 130).unwrap();
+            }
+        }
+        let written = |quarter_turns| {
+            let mut run = Run {
+                command: &command,
+                stream: &stream,
+                encoder: VideoEncoder::Rawvideo,
+                pixel_aspect: None,
+                quarter_turns,
+                times: BTreeMap::new(),
+                believed: Believed::default(),
+                pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
+                rate,
+                count: 0,
+                last: None,
+                header: None,
+                shape: None,
+                input_shape: None,
+                continuous: None,
+                #[cfg(feature = "input-capture")]
+                capture: None,
+            };
+            let frame = Frame {
+                pts: Some(0),
+                color: ColorInfo::default(),
+                pixels: pixels.clone().into(),
+            };
+            match run.encode(frame) {
+                Ok(Encoded::Raw(picture)) => picture,
+                _ => panic!("no raw picture"),
+            }
+        };
+        assert!(written(1) == written(0).rotate(1).unwrap());
     }
 
     #[test]

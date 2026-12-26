@@ -356,7 +356,10 @@ FFmpeg's default scaler does when it converts to RGB, measured as a black
 box with chroma impulses: chroma is taken as centred whatever the stream
 signals, resampled to half the output width (rounded up) at the full
 output height, and each chroma sample shown on two output pixels; at the
-source size each chroma sample is repeated over its pixels; on the
+source size each chroma sample is repeated over its pixels, unless the
+height is odd: then chroma is interpolated between rows, and with an odd
+width also between columns, on its own grid as in "Y'CbCr to Y'CbCr"
+below (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights); on the
 development set this lifted the files that agreed worst with FFmpeg's
 images (the results are in `docs/spikes/thumbnail-bench/`). `Full` (each chroma plane from its own siting
 to every output pixel) keeps more chroma detail and stays available; for a
