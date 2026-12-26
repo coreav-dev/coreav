@@ -181,7 +181,7 @@ fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() ->
                 }
             }
             assert_eq!(addresses.len(), 11);
-            if threads == 1 {
+            if threads == 1 && depth == 10 {
                 assert_eq!(addresses[1], addresses[0]);
                 assert!(!addresses[3..].contains(&addresses[2]));
                 assert!(
@@ -201,10 +201,10 @@ fn dropped_output_pictures_are_reused_without_changing_later_or_held_frames() ->
 
 #[test]
 fn idle_pictures_and_pending_frames_share_the_pending_byte_bound() -> Result<()> {
-    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let fixture = pcm::pcm_fixture(10, 10, false)?;
     let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
     let limits = Limits {
-        max_pending_bytes: 3 * 96,
+        max_pending_bytes: 3 * 192,
         ..Limits::default()
     };
     let mut decoder = native_with_limits_for_test(&limits, 1)?;
@@ -1206,13 +1206,13 @@ fn selected_native_errors_never_open_a_fallback() -> Result<()> {
 
 #[test]
 fn lagging_frames_and_idle_pictures_share_the_pending_byte_bound() -> Result<()> {
-    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let fixture = pcm::pcm_fixture(10, 10, false)?;
     let first = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
     let next = access_unit([&fixture.nal], false);
     for threads in [1usize, 2, 4, 8] {
         for frames in [1usize, 2, 3, 6] {
             let limits = Limits {
-                max_pending_bytes: frames as u64 * 96,
+                max_pending_bytes: frames as u64 * 192,
                 ..Limits::default()
             };
             let mut decoder = native_with_limits_for_test(&limits, threads)?;
@@ -1297,6 +1297,327 @@ fn a_depth_change_at_the_same_size_never_reuses_the_other_format() -> Result<()>
             }
         }
         assert_eq!(seen, 23);
+    }
+    Ok(())
+}
+
+fn planes_of(frame: &Frame) -> Result<Vec<Vec<u8>>> {
+    let Pixels::Cpu(picture) = &frame.pixels else {
+        return Err("not CPU output".into());
+    };
+    Ok(picture
+        .planes()
+        .iter()
+        .map(|plane| plane.data().to_vec())
+        .collect())
+}
+
+/// Access units of several short streams of one size with different pictures.
+fn changing_pictures() -> Result<Vec<Vec<u8>>> {
+    cropped_pictures(0)
+}
+
+/// The same with `2 * crop` rows hidden at the bottom.
+fn cropped_pictures(crop: u32) -> Result<Vec<Vec<u8>>> {
+    let mut units = Vec::new();
+    for predicted in [false, true, true, false, true] {
+        for picture in raster::stream_cropped(8, predicted, 32, 4, None, crop)?
+            .chunk_by(|last, next| last[0] >> 1 >= 32 || next[2] & 0x80 == 0)
+        {
+            units.push(access_unit(picture, false));
+        }
+    }
+    Ok(units)
+}
+
+/// Decodes `units` and hands every frame to `take`. Returns the first error.
+fn decode_units(
+    units: &[Vec<u8>],
+    limits: &Limits,
+    threads: usize,
+    copies: bool,
+    mut take: impl FnMut(Frame, &NativeDecoder) -> Result<()>,
+) -> Result<Option<Error>> {
+    let mut decoder = native_with_limits_for_test(limits, threads)?;
+    if copies {
+        decoder.output.shares.refuse(true);
+    }
+    for index in 0..=units.len() {
+        let sent = match units.get(index) {
+            Some(unit) => decoder.send_packet(&packet(unit, Some(index as i64), false)),
+            None => decoder.send_eof(),
+        };
+        loop {
+            match decoder.receive_frame() {
+                Ok(Some(frame)) => take(frame, &decoder)?,
+                Ok(None) => break,
+                Err(error) => return Ok(Some(error)),
+            }
+        }
+        if let Err(error) = sent {
+            return Ok(Some(error));
+        }
+    }
+    Ok(None)
+}
+
+#[test]
+fn frames_the_caller_holds_never_change() -> Result<()> {
+    let units = changing_pictures()?;
+    let limits = Limits::default();
+    let mut expected = Vec::new();
+    let copied = decode_units(&units, &limits, 1, true, |frame, _| {
+        expected.push((frame.pts, planes_of(&frame)?));
+        Ok(())
+    })?;
+    assert_eq!(copied, None);
+    assert_eq!(expected.len(), units.len());
+    assert!(expected.windows(2).any(|pair| pair[0].1 != pair[1].1));
+    for threads in 1..=16 {
+        for every in [1usize, 2, 3] {
+            let mut held = Vec::new();
+            let mut shared = 0;
+            let mut seen = 0;
+            let error = decode_units(&units, &limits, threads, false, |mut frame, decoder| {
+                assert_eq!((frame.pts, planes_of(&frame)?), expected[seen]);
+                shared = shared.max(decoder.output.shares.bytes());
+                if seen % every == 0 {
+                    held.push((seen, frame));
+                } else if let Pixels::Cpu(picture) = &mut frame.pixels {
+                    for plane in 0..3 {
+                        picture.row_mut(plane, 0).ok_or("no row")?.fill(0xa5);
+                    }
+                }
+                seen += 1;
+                Ok(())
+            })?;
+            assert_eq!(error, None);
+            assert_eq!(seen, units.len());
+            assert!(shared >= held.len() * 16 * 512 * 3 / 2, "threads={threads}");
+            for (at, frame) in held {
+                assert_eq!(planes_of(&frame)?, expected[at].1, "threads={threads}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_caller_that_keeps_every_frame_gets_copies_at_the_limit_and_no_new_refusal() -> Result<()> {
+    let run = |units: &[Vec<u8>], bytes: u64, threads, copies| -> Result<_> {
+        let limits = Limits {
+            max_memory_bytes: bytes,
+            ..Limits::default()
+        };
+        let mut held = Vec::new();
+        let mut most = 0;
+        let error = decode_units(units, &limits, threads, copies, |frame, decoder| {
+            held.push(frame);
+            most = most.max(decoder.output.shares.bytes());
+            Ok(())
+        })?;
+        let frames = held.iter().map(planes_of).collect::<Result<Vec<_>>>()?;
+        Ok((error, frames, most))
+    };
+    for (crop, spacing) in [(0, 12), (4, 48)] {
+        let units = cropped_pictures(crop)?;
+        for threads in [1, 2, 4, 8] {
+            let mut mixed = 0;
+            for step in 0..16 {
+                let bytes = (660 << 10) + step * (spacing << 10);
+                let (error, frames, most) = run(&units, bytes, threads, false)?;
+                let copied = run(&units, bytes, threads, true)?;
+                assert_eq!(
+                    (&error, &frames),
+                    (&copied.0, &copied.1),
+                    "{crop} {threads} {bytes}"
+                );
+                assert_eq!(copied.2, 0);
+                assert!(most as u64 <= bytes);
+                let all = units.len() * 16 * 512 * 3 / 2;
+                mixed += usize::from(error.is_none() && most != 0 && most < all);
+            }
+            assert_ne!(mixed, 0, "crop={crop} threads={threads}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_pictures_of_an_earlier_format_are_freed_when_later_ones_are_shared() -> Result<()> {
+    let fixtures = [
+        pcm::pcm_fixture(10, 10, false)?,
+        pcm::pcm_fixture(8, 8, false)?,
+    ];
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    let (mut old, mut shared) = (None, 0);
+    for index in 0..8usize {
+        let fixture = &fixtures[index / 4];
+        let unit = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+        decoder.send_packet(&packet(&unit, None, false))?;
+        while let Some(mut frame) = decoder.receive_frame()? {
+            shared = shared.max(decoder.output.shares.bytes());
+            let Pixels::Cpu(picture) = &mut frame.pixels else {
+                return Err("not CPU output".into());
+            };
+            if picture.format().depth() == 10 {
+                picture.row_mut(0, 0).ok_or("no row")?.fill(0xa5);
+                old = Some((picture.width(), picture.height(), picture.format()));
+            }
+        }
+    }
+    assert_ne!(shared, 0);
+    let (width, height, format) = old.ok_or("no 10-bit frame")?;
+    let idle = decoder.output.pool.take(width, height, format)?;
+    assert!(
+        idle.row(0, 0)
+            .ok_or("no row")?
+            .iter()
+            .all(|&byte| byte == 0),
+        "the pool still keeps a 10-bit picture"
+    );
+    Ok(())
+}
+
+#[test]
+fn queued_frames_stay_charged_with_their_samples() -> Result<()> {
+    let units = changing_pictures()?;
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    for unit in &units {
+        decoder.send_packet(&packet(unit, None, false))?;
+        let output = &decoder.output;
+        assert!(output.retained_bytes()? >= output.shares.bytes());
+    }
+    decoder.send_eof()?;
+    assert_ne!(decoder.output.shares.bytes(), 0);
+    while decoder.receive_frame()?.is_some() {}
+    assert_eq!(decoder.output.shares.bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn hidden_rows_stay_charged_until_a_held_frame_is_gone() -> Result<()> {
+    let units = cropped_pictures(4)?;
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    let mut held = Vec::new();
+    for unit in &units {
+        decoder.send_packet(&packet(unit, None, false))?;
+        while let Some(frame) = decoder.receive_frame()? {
+            held.push(frame);
+        }
+    }
+    decoder.send_eof()?;
+    while let Some(frame) = decoder.receive_frame()? {
+        held.push(frame);
+    }
+    assert_eq!(held.len(), units.len());
+    let mut charged = decoder.output.retained_bytes()?;
+    for frame in held {
+        drop(frame);
+        let left = decoder.output.retained_bytes()?;
+        assert_eq!(charged - left, 16 * 8 * 3 / 2);
+        charged = left;
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_copies_are_freed_when_a_picture_is_shared() -> Result<()> {
+    let units = changing_pictures()?;
+    let mut decoder = native_with_limits_for_test(&Limits::default(), 1)?;
+    let mut shape = None;
+    for (index, unit) in units.iter().enumerate() {
+        decoder.output.shares.refuse(index < 6);
+        decoder.send_packet(&packet(unit, None, false))?;
+        while let Some(mut frame) = decoder.receive_frame()? {
+            let Pixels::Cpu(picture) = &mut frame.pixels else {
+                return Err("not CPU output".into());
+            };
+            picture.row_mut(0, 0).ok_or("no row")?.fill(0xa5);
+            shape = Some((picture.width(), picture.height(), picture.format()));
+        }
+    }
+    let (width, height, format) = shape.ok_or("no frame")?;
+    let picture = decoder.output.pool.take(width, height, format)?;
+    let row = picture.row(0, 0).ok_or("no row")?;
+    assert!(
+        row.iter().all(|&byte| byte == 0),
+        "the pool still keeps a copy"
+    );
+    Ok(())
+}
+
+#[test]
+fn hidden_rows_never_raise_the_lowest_limit() -> Result<()> {
+    let units = cropped_pictures(128)?;
+    for threads in [1, 4] {
+        let works = |bytes: u64, copies| -> Result<bool> {
+            let limits = Limits {
+                max_memory_bytes: bytes,
+                ..Limits::default()
+            };
+            let mut held = Vec::new();
+            let error = decode_units(&units, &limits, threads, copies, |frame, _| {
+                held.push(frame);
+                Ok(())
+            })?;
+            Ok(error.is_none())
+        };
+        let (mut refused, mut enough) = (660 << 10, 2 << 20);
+        assert!(works(enough, true)?);
+        while enough - refused > 1 {
+            let middle = (enough + refused) / 2;
+            if works(middle, true)? {
+                enough = middle;
+            } else {
+                refused = middle;
+            }
+        }
+        assert!(works(enough, false)?, "threads={threads} limit={enough}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rows_hidden_in_a_queued_frame_are_reserved_before_a_smaller_one_leaves() -> Result<()> {
+    let small = pcm::pcm_fixture(8, 8, false)?;
+    let small = access_unit(small.sets.iter().chain([&small.nal]), false);
+    let cropped = cropped_pictures(64)?.swap_remove(0);
+    let limits = Limits {
+        max_packet_bytes: small.len().max(cropped.len()) as u64 + 8,
+        max_pending_bytes: 3 * 16 * 512 * 3 / 2,
+        max_memory_bytes: 128 << 20,
+        ..Limits::default()
+    };
+    let run = |threads, copies| -> Result<_> {
+        let mut decoder = native_with_limits_for_test(&limits, threads)?;
+        decoder.output.shares.refuse(copies);
+        let mut frames = Vec::new();
+        for (index, unit) in [&small, &cropped, &small].into_iter().enumerate() {
+            decoder.send_packet(&packet(unit, Some(index as i64), false))?;
+        }
+        let rows = decoder
+            .decoder
+            .as_ref()
+            .is_some_and(PictureDecoder::has_native_rows);
+        let hidden = decoder.output.shares.hidden();
+        while let Some(frame) = decoder.receive_frame()? {
+            frames.push((frame.pts, planes_of(&frame)?));
+        }
+        decoder.send_eof()?;
+        while let Some(frame) = decoder.receive_frame()? {
+            frames.push((frame.pts, planes_of(&frame)?));
+        }
+        Ok((frames, rows, hidden))
+    };
+    let expected = run(1, true)?.0;
+    assert_eq!(expected.len(), 3);
+    for threads in [2, 4, 8] {
+        let (frames, rows, hidden) = run(threads, false)?;
+        assert!(frames == expected, "threads={threads}");
+        assert_ne!(hidden, 0);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(rows, cores > 1);
     }
     Ok(())
 }

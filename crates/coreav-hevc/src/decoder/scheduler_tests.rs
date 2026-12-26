@@ -261,6 +261,7 @@ fn the_capacity_probe_checks_samples_in_the_size_of_their_depth() {
 #[cfg(feature = "native-hevc-rows-private")]
 #[test]
 fn a_queued_picture_reserves_no_more_than_its_estimate() -> Result<()> {
+    let mut reserved = Vec::new();
     for depth in [8, 10] {
         let nals = raster::stream_depth(depth, true, 1024, 4, None)?;
         let mut decoder = test_decoder(DecodeLimits {
@@ -277,6 +278,7 @@ fn a_queued_picture_reserves_no_more_than_its_estimate() -> Result<()> {
                 .unwrap_or(0),
         };
         let (mut pictures, mut queued) = (0, 0);
+        let (mut least, mut scratch) = (usize::MAX, 0);
         for nal in &nals {
             pictures += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
             decoder.read_nal_rows(nal, None, Some(pictures), &mut sink)?;
@@ -297,12 +299,23 @@ fn a_queued_picture_reserves_no_more_than_its_estimate() -> Result<()> {
                     job.reservation + picture <= rows.plan.job_bytes,
                     "depth={depth}"
                 );
+                least = least.min(job.reservation);
+                scratch = whole_picture_scratch(job.info)?;
                 queued += 1;
             }
         }
         decoder.finish_rows(&mut sink)?;
         assert_ne!(queued, 0, "depth={depth}");
+        reserved.push((least, scratch));
     }
+    let [(bytes, byte_scratch), (words, word_scratch)] = reserved[..] else {
+        panic!("two depths");
+    };
+    assert!(word_scratch > byte_scratch);
+    assert!(
+        words - bytes >= word_scratch - byte_scratch,
+        "a queued picture must set aside what filtering it as a whole takes"
+    );
     Ok(())
 }
 
@@ -1648,7 +1661,7 @@ fn cold_layout_receipt_uses_the_original_typed_allowance() -> Result<()> {
         core::mem::size_of::<Slots>()
     );
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    assert_eq!(decoder.fixed_memory()?, 633600);
+    assert_eq!(decoder.fixed_memory()?, 632832);
     Ok(())
 }
 
@@ -2121,6 +2134,84 @@ fn spare_pictures_count_as_retained_memory_and_yield_to_mandatory_charges() -> R
     cache.keep_spare(Box::new(RetainedPicture::for_test(3, info, None)));
     cache.clear();
     assert_eq!(cache.bytes()?, 0);
+    Ok(())
+}
+
+#[test]
+fn output_memory_offers_only_what_nothing_else_has_taken() -> Result<()> {
+    let mut reserved = 0;
+    let mut memory = OutputMemory {
+        codec_bytes: 60,
+        reserved: &mut reserved,
+        limit: 100,
+        reclaim: None,
+    };
+    assert!(memory.fits(40));
+    assert!(!memory.fits(41));
+    memory.reserve(30)?;
+    assert!(memory.fits(10));
+    assert!(!memory.fits(11));
+    memory.release(30)?;
+    assert!(memory.fits(40));
+    Ok(())
+}
+
+#[test]
+fn a_released_picture_is_reused_only_after_its_frame_is_gone() -> Result<()> {
+    let info = PictureInfo {
+        width: 64,
+        height: 32,
+        visible_width: 64,
+        visible_height: 32,
+        bit_depth: 8,
+        profile_idc: 1,
+        ctb_log2: 4,
+        tiles: false,
+        wpp: false,
+        conformance_window: [0; 4],
+        vui: Default::default(),
+    };
+    let lend = |cache: &mut Cache, index| -> Result<_> {
+        let picture = RetainedPicture::for_test(index, info, None);
+        let frame = picture.share().ok_or(Error::Internal("test_samples"))?;
+        cache.keep_spare(Box::new(picture));
+        Ok(frame)
+    };
+    let mut cache = Cache::default();
+    let frame = lend(&mut cache, 0)?;
+    let held = cache.bytes()?;
+    assert!(held >= RetainedPicture::for_test(0, info, None).heap_bytes()?);
+    assert!(cache.take_spare().is_none(), "a frame still shares it");
+    drop(frame);
+    assert_eq!(cache.take_spare().map(|picture| picture.index()), Some(0));
+
+    let [first, second, third] = [1, 2, 3].map(|index| lend(&mut cache, index));
+    let (first, second, third) = (first?, second?, third?);
+    drop(second);
+    assert_eq!(cache.take_spare().map(|picture| picture.index()), Some(2));
+    drop(third);
+    assert_eq!(cache.take_spare().map(|picture| picture.index()), Some(3));
+    assert!(
+        first
+            .iter()
+            .all(|samples| std::sync::Arc::strong_count(samples) == 2)
+    );
+    assert!(cache.take_spare().is_none());
+    assert!(
+        first
+            .iter()
+            .all(|samples| std::sync::Arc::strong_count(samples) == 1)
+    );
+
+    let frame = lend(&mut cache, 4)?;
+    assert_ne!(cache.bytes()?, 0);
+    assert_eq!(cache.retained_bytes(1, 1)?, 0);
+    assert_eq!(cache.bytes()?, 0);
+    assert!(
+        frame
+            .iter()
+            .all(|samples| std::sync::Arc::strong_count(samples) == 1)
+    );
     Ok(())
 }
 

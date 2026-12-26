@@ -5,6 +5,7 @@
 
 mod configuration;
 mod output;
+mod share;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
