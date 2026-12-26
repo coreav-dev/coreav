@@ -294,9 +294,10 @@ pub struct EncoderSettings {
     /// one frame, whose time gives it none ([`crate::rawmkv`]); of evenly
     /// spaced frames it can be told the `interval`.
     pub frame_rate: FrameRate,
-    /// The rate that FFmpeg is told with [`Timing::Timestamps`] whatever the
-    /// number of frames, which must then be evenly spaced. Without it, FFmpeg
-    /// guesses one from their times, wrongly for low rates and few frames.
+    /// The rate that FFmpeg times the frames by with [`Timing::Timestamps`],
+    /// in place of their times. They must then be evenly spaced. Without it,
+    /// FFmpeg finds a rate from the times, a wrong one for some rates and few
+    /// frames.
     pub even_rate: Option<FrameRate>,
     /// Constant rate or each frame's own time.
     pub timing: Timing,
@@ -726,7 +727,12 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         ]),
         // The frames with their times, in Matroska: the size, format and
         // time base come from the stream (`crate::rawmkv`).
-        Timing::Timestamps { .. } => args.extend([s("-f"), s("matroska")]),
+        Timing::Timestamps { .. } => {
+            args.extend([s("-f"), s("matroska")]);
+            if let Some(rate) = settings.even_rate {
+                args.extend([s("-r"), format!("{}/{}", rate.num, rate.den)]);
+            }
+        }
     }
     // Input options: they describe the raw frames, as a decoder's frames
     // carry their description to libx264.
@@ -1128,16 +1134,6 @@ impl<S: Sink> Encoder<S> {
             ) => {
                 let timescale = crate::rawmkv::Timescale::new(*num, *den)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidData, "time base of 0"))?;
-                // A frame of one tick has the rate FFmpeg takes from the scale.
-                let timescale = match settings.even_rate {
-                    Some(rate)
-                        if u128::from(rate.num) * u128::from(*num)
-                            != u128::from(rate.den) * u128::from(*den) =>
-                    {
-                        timescale.fine()
-                    }
-                    _ => timescale,
-                };
                 let fourcc = crate::rawmkv::fourcc(settings.format).ok_or_else(|| {
                     Error::new(ErrorKind::Unsupported, "no Matroska layout for the format")
                 })?;
@@ -1164,10 +1160,10 @@ impl<S: Sink> Encoder<S> {
                     settings.frame_rate.num,
                     settings.frame_rate.den,
                 );
-                let interval = interval.and_then(|ticks| timescale.interval_ns(ticks));
-                let even = settings.even_rate;
-                let even = even.and_then(|rate| crate::rawmkv::rate_ns(rate.num, rate.den));
-                let headers = (header(even.or(interval)), header(even.or(frame_ns)));
+                let headers = (
+                    header(interval.and_then(|ticks| timescale.interval_ns(ticks))),
+                    header(frame_ns),
+                );
                 Some(Blocks {
                     timescale,
                     headers: Some(headers),

@@ -88,17 +88,10 @@ impl Timescale {
             u32::try_from(seconds.den).ok()?,
             u32::try_from(seconds.num).ok()?,
         );
-        rate_ns(num, den)
-    }
-
-    /// The same times in ticks of a millisecond at most, where the scale has
-    /// one: FFmpeg takes the inverse of a coarse scale such as 1/25 for the
-    /// frame rate, whatever rate the track names (checked as a black box).
-    pub fn fine(mut self) -> Self {
-        while self.scale_ns > 1_000_000 && self.scale_ns % 10 == 0 {
-            self.scale_ns /= 10;
+        if num.max(den) > MAX_RATE_TERM {
+            return None;
         }
-        self
+        frame_duration_ns(num, den)
     }
 
     /// The Segment Ticks of a time `ticks` after the first frame, rounded
@@ -145,15 +138,6 @@ pub fn frame_duration_ns(num: u32, den: u32) -> Option<u64> {
         return None;
     }
     Some((u64::from(den) * 1_000_000_000 + num / 2) / num).filter(|ns| *ns > 0)
-}
-
-/// [`frame_duration_ns`] of a rate that FFmpeg finds again from it: `None`
-/// when a term is above [`MAX_RATE_TERM`].
-pub fn rate_ns(num: u32, den: u32) -> Option<u64> {
-    if num.max(den) > MAX_RATE_TERM {
-        return None;
-    }
-    frame_duration_ns(num, den)
 }
 
 /// The EBML header, the start of a Segment of unknown size, its Info and

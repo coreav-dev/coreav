@@ -437,13 +437,24 @@ fn encodes_match_the_pinned_ffmpeg() {
         assert_eq!(sound.is_empty(), options.contains(&"-an"));
         assert_eq!(shape(&ours), "10:11");
     }
-    // The encoder is told the rate, which so few frames do not show.
-    let sources = "testsrc2=size=96x64:rate=1:duration=2,setsar=1";
-    let slow = ["-f", "lavfi", "-i", sources, "-c:v", "libx264", "-bf", "0"];
-    for (name, scale) in [("slow", "16384"), ("coarse", "25")] {
-        let slow = [&slow[..], &["-video_track_timescale", scale]].concat();
-        let slow = files.make(&format!("{name}.mp4"), &slow);
-        let [ours, theirs] = files.both(name, &slow, &["-threads", "1"]);
+    // The encoder is told the rate, which the times of these frames do not show.
+    for (name, rate, scale) in [
+        ("slow", "1", "16384"),
+        ("coarse", "1", "25"),
+        ("fast", "120000/1001", "120000"),
+    ] {
+        let picture = format!("testsrc2=size=96x64:rate={rate}:duration=2,setsar=1");
+        let encode = [
+            "-c:v",
+            "libx264",
+            "-bf",
+            "0",
+            "-video_track_timescale",
+            scale,
+        ];
+        let made = [&["-f", "lavfi", "-i", &picture], &encode[..]].concat();
+        let made = files.make(&format!("{name}.mp4"), &made);
+        let [ours, theirs] = files.both(name, &made, &["-threads", "1"]);
         assert!(segments(&ours) == segments(&theirs), "{name}");
     }
     // The profile holds 8-bit 4:2:0 only.

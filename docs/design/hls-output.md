@@ -26,7 +26,7 @@ The command first writes the MP4 file that the same options give, beside the pla
 
 The H.264 stream states the pixel shape, because a segment has no other place for it. It is the shape that `coreav ffprobe` reports for the source, from the file or from its video stream, and none where the source states none.
 
-FFmpeg as the encoder program is told the rate of the source (`EncoderSettings::even_rate`). It would guess another one from the times of the frames where the rate is low or there are few frames: 14.58 for 7.3 frames a second, and level 6.2 instead of 1.0 for two frames, 1 s apart. An encode to MP4 leaves the guess as it is.
+FFmpeg as the encoder program times the frames by the rate of the source (`EncoderSettings::even_rate`, its `-r` before the input), which `coreav ffprobe` reports; the frames are evenly spaced. From their times it would find another rate in some files: 120 for 120000/1001 frames a second, 25 for one frame a second in a file that counts in 1/25 s, and level 6.2 instead of 1.0 for two frames at 24000/1001. An encode to MP4 leaves that as it is ([transcode.md](transcode.md)).
 
 One thing differs from a copy of an MP4 file: in FFmpeg's direct encode, the parameter sets are the first units of every keyframe, before the SEI. The writer puts them there when it is told that the video was encoded for this output.
 
