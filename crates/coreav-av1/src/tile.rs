@@ -174,10 +174,10 @@ pub(crate) struct Tile<'a, S> {
     /// `AboveSegPredContext` and `LeftSegPredContext`.
     pub(crate) above_seg_pred: Vec<u8>,
     pub(crate) left_seg_pred: Vec<u8>,
-    /// The levels in `Quant`, up to 15, while a transform block's coefficients
-    /// are read, in rows with a border of zeros (`coeffs::QUANT_SIZE`), and
-    /// zeros between transform blocks.
-    pub(crate) quant: Vec<u8>,
+    /// The levels in `Quant`, as `coeffs::both_limits` gives them, while a
+    /// transform block's coefficients are read, in rows with a border of zeros
+    /// (`coeffs::QUANT_SIZE`), and zeros between transform blocks.
+    pub(crate) quant: Vec<u16>,
     /// What the superblocks being parsed leave for reconstruction.
     pub(crate) parsed: ParsedSuperblock,
     /// `TxTypes` of the block being decoded, indexed by its 4x4 rows and
