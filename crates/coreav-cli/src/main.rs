@@ -1210,6 +1210,7 @@ fn run_transcode(
         crf: args.crf,
         bitrate: args.bitrate,
         preset: args.preset.clone(),
+        keyint: None,
         scale,
         crop: None,
         no_audio: args.audio == "none",

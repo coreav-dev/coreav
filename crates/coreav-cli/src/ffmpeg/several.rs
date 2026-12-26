@@ -20,7 +20,12 @@ pub(super) fn run(
 ) -> Result<serde_json::Value, Stop> {
     for command in &commands {
         let listed = inputs(command)?;
-        also_an_input(command, Path::new(&command.output), &listed)?;
+        also_an_input(command, Path::new(&command.output), &listed).map_err(
+            |refusal| match refusal {
+                Refusal::Exists(_) => refused(refusal.into()),
+                refusal => refusal.into(),
+            },
+        )?;
     }
     for (index, command) in commands.iter().enumerate() {
         admit(command, commands.get(..index).unwrap_or_default())?;
@@ -133,7 +138,7 @@ fn may_be_one_file(a: &Path, b: &Path) -> bool {
 
 fn refused(stop: Stop) -> Stop {
     let message = match stop {
-        Stop::Refused(Refusal::Usage(message)) => message,
+        Stop::Refused(Refusal::Usage(message) | Refusal::Exists(message)) => message,
         Stop::Failed(failure) if !failure.is_strict_safe() => failure
             .to_json()
             .get("message")

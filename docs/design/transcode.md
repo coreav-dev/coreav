@@ -323,9 +323,10 @@ same rule (`decode.md`, "The FFmpeg fallback").
     veryfast -crf 23 -fps_mode passthrough`), and x264's decodes to the
     same frames.
   - **Minimum GOP length.** x264 chooses its shortest GOP from the rate
-    it is told: a second of frames, rounded down, from 1 to 25 (a tenth
-    of `--keyint`, 250). FFmpeg tells libx264 the rate it finds for the
-    source stream, its `r_frame_rate`: Matroska's `DefaultDuration`
+    it is told: a second of frames, rounded down, from 1 to a tenth
+    of the longest GOP (`--keyint`, 250 by default, so 25). FFmpeg tells
+    libx264 the rate it finds for the source stream, its
+    `r_frame_rate`: Matroska's `DefaultDuration`
     where the track has one, whatever the frames' times, else a guess
     from the timestamps. x264 with `--tcfile-in` takes 25 frames a second
     and refuses `--fps`, and FFmpeg finds a rate of its own in the raw
@@ -354,7 +355,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
 - **Options.** `--preset` (x264's names), `--crf` (default 23, x264's and
   FFmpeg's default) or `--bitrate` (single pass, ABR), and `--threads`
   (default: the encoder's own choice). Nothing else of x264's option space
-  is exposed in this version; profile and level are x264's choice for the
+  is exposed in this version, except the longest GOP through
+  `coreav ffmpeg` (`-g`); profile and level are x264's choice for the
   input format.
 
 ### Frames to the encoder
@@ -535,10 +537,11 @@ scale. Decode times are the sorted presentation times shifted back by the
 largest reorder lead, `D[k] = T[k] − δ` with
 `δ = max(T[k] − T[r(k)])`, so decode times increase and never pass
 presentation times (`ctts` offsets are non-negative). In an encode with a
-seek or an output limit ("Seeks and output limits") by the x264 or FFmpeg encoder, whose stream
-declares `max_num_reorder_frames` R, `δ` is at least `T[R] − T[0]` once
-there are more than R frames: FFmpeg times libx264's output that way even
-when a short stream reorders less. The edit list maps
+seek or an output limit ("Seeks and output limits") or a maximum GOP length
+(`-g`) by the x264 or FFmpeg encoder, whose stream declares
+`max_num_reorder_frames` R, `δ` is at least `T[R] − T[0]` once there are
+more than R frames: FFmpeg times libx264's output that way even when a
+short stream or short GOPs reorder less. The edit list maps
 the first presented time to where the source track's presentation started,
 so the video keeps its place against the copied audio. The last sample's
 duration is the source frame's: the packet duration of the last frame
@@ -1693,7 +1696,9 @@ when a damaged or cut source stops it, while it is read, decoded or encoded:
 FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
 and writes the output. With a seek or an output limit, any other decoding or
 encoding failure is one too. An I/O error always fails, and without a seek or
-a limit so do a time limit reached and an encoder that fails. Encodes to AVI or
+a limit so do a time limit reached and an encoder that fails. With `-g`, `-re`
+or FLV output every failure is a refusal instead ([flv-output.md](flv-output.md),
+"What is refused"). Encodes to AVI or
 with FFV1 and lists of files fail on a damaged source, and so do stream copies
 and audio-only encodes, except of some cut files (below). An output that is also
 an input is the usual usage error (exit status 2): FFmpeg would write over a
@@ -1781,6 +1786,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-q Q` | `-q:v Q` and `-q:a Q` together, so only with libmp3lame: with aac it changes FFmpeg's output, and with libopus FFmpeg fails |
 | `-b:v RATE` | `--bitrate`: FFmpeg's number syntax (`k`, `M`, a fraction), in bits a second, divided by 1,000 with the remainder dropped as libx264 receives it (`1M` 1,000, `1234567` 1,234 kbit/s, checked on the pinned FFmpeg as a black box); a rate below 1,000 is refused |
 | `-preset P` | `--preset` |
+| `-g N` | the longest GOP, in frames: x264's `--keyint N`, or `-g N` of the FFmpeg encoder, with the minimum GOP length x264 would choose beside it. A whole number from 0 to 2147483647, written in digits, the last one given; 0 is 1, as in FFmpeg. Other spellings that FFmpeg takes (`+10`, `10.5`, `1e2`, `10k`) and negative numbers, which mean the default, are refused, and so are `-keyint_min`, a concat list, and `-fps_mode passthrough`, where FFmpeg takes each decode time from an earlier frame and CoreAV's MP4 writer moves all of them by one delay |
 | `-threads N` after the input | `--threads`; `0` is the encoder's own choice |
 | `-vf`, `-filter:v` `scale=W:H` | `--scale W:H`, the forms it takes; filter chains are refused |
 | `-vf`, `-filter:v` `crop=W:H:X:Y` | one literal even-aligned rectangle on planar 8-bit 4:2:0 frames, preserving source SAR; no scale beside it ([plan](transcode-literal-crop.md)) |

@@ -190,6 +190,9 @@ pub struct TranscodeOptions {
     /// One of x264's presets ([`crate::encoder::PRESETS`]): `medium` by
     /// default.
     pub preset: String,
+    /// The encoder's maximum GOP length, 1 to
+    /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250.
+    pub keyint: Option<u32>,
     /// The output size; `None` for the first frame's.
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
@@ -270,6 +273,7 @@ impl Default for TranscodeOptions {
             flv_output: None,
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
+            keyint: None,
             scale: None,
             crop: None,
             pixel_format: None,
@@ -2000,24 +2004,25 @@ impl Run<'_> {
         let last_duration = self
             .presented
             .last_duration(&self.sent_pts, self.last.map(|(source, _)| source));
+        let declared = self.keep.is_some() || self.options.keyint.is_some();
         let times = timing::sample_times_reordered(
             &self.sent_pts,
             &order,
             u64::from(last_duration),
-            self.keep.and(match self.program {
-                H264Program::External(_) => config.max_num_reorder_frames,
+            match self.program {
+                H264Program::External(_) => config.max_num_reorder_frames.filter(|_| declared),
                 #[cfg(feature = "h264-native")]
                 H264Program::Native(_) => None,
-            }),
+            },
         )
         .map_err(|e| encode_error(e.to_string()))?;
-        if self.keep.is_some()
+        if declared
             && times
                 .iter()
                 .any(|t| u32::try_from(t.composition_offset).is_err())
         {
             return Err(unsupported(
-                "a seek or an output limit whose decode times need composition offsets above 32 bits",
+                "a seek, an output limit or a GOP length whose decode times need composition offsets above 32 bits",
             ));
         }
         let samples = encoded
@@ -2300,12 +2305,13 @@ impl Run<'_> {
             preset: self.options.preset.clone(),
             rate: self.options.rate,
             threads: self.options.threads,
+            keyint: self.options.keyint,
             min_keyint: self
                 .options
                 .frame_rates
                 .iter()
                 .find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate))
-                .map(min_keyint),
+                .map(|rate| min_keyint(rate, self.options.keyint)),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]
