@@ -179,7 +179,7 @@ stream out:
          (-f matroska | -f rawvideo -pix_fmt <fmt> -video_size WxH -framerate N/D)
          [-color_primaries .. -color_trc .. -colorspace ..] [-color_range R]
          -i pipe:0 -map 0:v:0 -fps_mode passthrough
-         -c:v libx264 -preset P (-crf Q | -b:v Kk) [-x264-params sar=N/D]
+         -c:v libx264 -preset P (-crf Q | -b:v Kk) [-vf setsar=N/D:max=65535]
          [-threads T] -f h264 pipe:1
 
 (`coreav-transcode`'s `encoder::x264_args` and `encoder::ffmpeg_args`.)
@@ -200,14 +200,17 @@ reading of the programs' help:
   maximum (8 and 10 bits) decode to 0 and the maximum again, with either
   program; an unknown range is not signalled (`--range auto`, and no
   `-color_range`), which H.264 reads as limited.
-- The sample aspect ratio through `-x264-params sar=N/D`, not `-aspect`:
-  `-aspect` takes a display aspect ratio as a number, and 4095:4096 at
-  720x480 came back as 8:9. With `-x264-params` the stream's VUI has the
-  ratio asked for (10:11, 64:45 and 4095:4096 checked), in every sequence
-  parameter set of the stream. That holds only where the frames come
-  without a shape. The Matroska stream they come in otherwise makes FFmpeg take
-  square pixels, which overrides the option, so the H.264 stream says 1:1 and
-  only the output file states the ratio. `coreav transcode` keeps that. For
+- The sample aspect ratio through `-vf setsar=N/D`, not `-aspect` or
+  `-x264-params sar=N/D`: `-aspect` takes a display aspect ratio as a number,
+  and 4095:4096 at 720x480 came back as 8:9. `-x264-params` gives the encoder
+  a ratio that the frames do not state, and then `-crf 0` and `-qp 0` are not
+  lossless: 79 dB, with `trellis=1 fast_pskip=1` in the stream's settings
+  where a lossless encode has 0. With `setsar` the frames state the ratio, the
+  stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and lossless
+  encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
+  ratios) only lossless ones differ between the two. `coreav transcode` passes
+  no ratio to FFmpeg: the Matroska stream makes FFmpeg take square pixels, so
+  the H.264 stream says 1:1 and only the output file states the ratio. For
   `coreav ffmpeg` the Matroska display unit is "unknown", so the stream states
   the ratio, as FFmpeg's does, and none where the source states none. x264's
   `--sar` is exact too. `coreav transcode` refuses a ratio whose reduced terms

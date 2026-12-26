@@ -802,12 +802,17 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         RateControl::Crf(q) => args.extend([s("-crf"), q.to_string()]),
         RateControl::Bitrate(k) => args.extend([s("-b:v"), format!("{k}k")]),
     }
-    if let Some((n, d)) = settings.stream_aspect()? {
-        // Straight to libx264: `-aspect` goes through a display aspect
-        // ratio as a double and comes back rounded (4095:4096 at 720x480
-        // became 8:9), and the wrapper reduces a frame's ratio to terms of
-        // at most 4096.
-        args.extend([s("-x264-params"), format!("sar={n}/{d}")]);
+    // The frames in Matroska are square where only the file states the shape.
+    let shape = match (&settings.timing, settings.constraints.shape) {
+        (Timing::Timestamps { .. }, PixelShape::File) => None,
+        _ => settings.stream_aspect()?,
+    };
+    if let Some((n, d)) = shape {
+        // The frames state it, not `-x264-params sar=`: where the two differ,
+        // the pinned FFmpeg's `-crf 0` is not lossless. `-aspect` goes
+        // through a display aspect ratio as a double and comes back rounded
+        // (4095:4096 at 720x480 became 8:9).
+        args.extend([s("-vf"), format!("setsar={n}/{d}:max={}", u16::MAX)]);
     }
     if let Some(t) = settings.threads {
         args.extend([s("-threads"), t.to_string()]);
@@ -2306,7 +2311,7 @@ mod tests {
                  -pix_fmt yuv444p10le -video_size 1920x1080 -framerate 30000/1001 \
                  -color_trc gamma22 -colorspace ictcp \
                  -color_range tv -i pipe:0 -map 0:v:0 -fps_mode passthrough -c:v libx264 \
-                 -preset medium -crf 18.5 -x264-params sar=4095/4096 -threads 2 \
+                 -preset medium -crf 18.5 -vf setsar=4095/4096:max=65535 -threads 2 \
                  -g 300 -keyint_min 30 -f h264 pipe:1"
             )
         );
@@ -2583,7 +2588,7 @@ mod tests {
         assert!(
             ffmpeg_args(&reduced)
                 .unwrap()
-                .contains(&"sar=65535/65534".to_owned())
+                .contains(&"setsar=65535/65534:max=65535".to_owned())
         );
     }
 
