@@ -23,7 +23,7 @@ const REFMVS_LIMIT: i32 = (1 << 12) - 1;
 /// `MotionFieldMvs`: the saved motion vector and `refOffset`, the distance
 /// it spans, from which `MotionFieldMvs[ ref ]` follows for every `ref`.
 /// The distance is above 0, or 0 where no vector was projected.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Projected {
     mv: [i16; 2],
     ref_offset: u8,
@@ -150,41 +150,78 @@ fn projection(
         return Ok(true);
     }
     let from = r.stored.saved()?;
+    #[cfg(test)]
+    let mut one_by_one = field.projected.clone();
+    #[cfg(test)]
+    tests::project_one_by_one(
+        &from.mvs,
+        &ref_offsets,
+        ref_to_cur,
+        dst_sign,
+        (w8, h8),
+        &mut one_by_one,
+    );
+    project_mvs(
+        &from.mvs,
+        &ref_offsets,
+        ref_to_cur,
+        dst_sign,
+        (w8, h8),
+        &mut field.projected,
+    );
+    #[cfg(test)]
+    assert_eq!(field.projected, one_by_one);
+    Ok(true)
+}
+
+/// Projects each of the saved vectors `mvs` of a reference (7.9.2) to where
+/// it leads on a grid `w8` by `h8`, finding that once for each run of equal
+/// ones in a row.
+fn project_mvs(
+    mvs: &[SavedMv],
+    ref_offsets: &[u8; ALTREF_FRAME + 1],
+    ref_to_cur: i32,
+    dst_sign: i32,
+    (w8, h8): (usize, usize),
+    projected: &mut [Projected],
+) {
     let mut projection = MvProjection::new(ref_to_cur * dst_sign);
-    for (y8, row) in from.mvs.chunks_exact(w8).take(h8).enumerate() {
+    for (y8, row) in mvs.chunks_exact(w8).take(h8).enumerate() {
+        let mut last = None;
+        // Where the row it leads to starts, the columns it moves by and what
+        // it leaves there.
+        let mut to = None;
         for (x8, saved) in row.iter().enumerate() {
-            let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(&ref_offsets, i));
-            if ref_offset == 0 {
-                continue;
+            if last != Some(saved) {
+                last = Some(saved);
+                let ref_offset = usize::try_from(saved.ref_frame).map_or(0, |i| at(ref_offsets, i));
+                to = if ref_offset == 0 {
+                    None
+                } else {
+                    let [down, right] = projection.of(saved.mv, ref_offset);
+                    let pos_y8 = moved(y8, offset8(down, dst_sign), h8, MAX_OFFSET_HEIGHT);
+                    let left = Projected {
+                        mv: saved.mv,
+                        ref_offset,
+                    };
+                    pos_y8.map(|pos_y8| (pos_y8 * w8, offset8(right, dst_sign), left))
+                };
             }
-            let proj_mv = projection.of(saved.mv, ref_offset);
-            #[cfg(test)]
-            assert_eq!(
-                proj_mv,
-                get_mv_projection(
-                    saved.mv.map(i32::from),
-                    ref_to_cur * dst_sign,
-                    i32::from(ref_offset)
-                )
-            );
-            let pos_y8 = project(y8, proj_mv[0], dst_sign, h8, MAX_OFFSET_HEIGHT);
-            let pos_x8 = project(x8, proj_mv[1], dst_sign, w8, MAX_OFFSET_WIDTH);
-            let (Some(pos_y8), Some(pos_x8)) = (pos_y8, pos_x8) else {
+            let Some((start, right, left)) = to else {
+                continue;
+            };
+            let Some(pos_x8) = moved(x8, right, w8, MAX_OFFSET_WIDTH) else {
                 continue;
             };
             #[cfg(test)]
             if dst_sign > 0 {
                 crate::tile::tests::coverage::backward_projection();
             }
-            if let Some(p) = field.projected.get_mut(pos_y8 * w8 + pos_x8) {
-                *p = Projected {
-                    mv: saved.mv,
-                    ref_offset,
-                };
+            if let Some(p) = projected.get_mut(start + pos_x8) {
+                *p = left;
             }
         }
     }
-    Ok(true)
 }
 
 /// The get mv projection process (7.9.3) with one numerator, which keeps
@@ -231,18 +268,23 @@ pub(crate) fn get_mv_projection(mv: Mv, numerator: i32, denominator: i32) -> Mv 
     })
 }
 
-/// `project( v8, delta, dstSign, max8, maxOff8 )` of the get block
-/// position process (7.9.4): the projected position, or `None` where it
-/// clears `posValid`.
-fn project(v8: usize, delta: i32, dst_sign: i32, max8: usize, max_off8: usize) -> Option<usize> {
+/// `dstSign * offset8` of `project( v8, delta, dstSign, max8, maxOff8 )` in
+/// the get block position process (7.9.4).
+fn offset8(delta: i32, dst_sign: i32) -> i64 {
     let shift = 3 + 1 + MI_SIZE_LOG2 as u32;
-    let base8 = ((v8 >> 3) << 3) as i64;
     let offset8 = if delta >= 0 {
-        i64::from(delta >> shift)
+        delta >> shift
     } else {
-        -i64::from((-delta) >> shift)
+        -((-delta) >> shift)
     };
-    let v8 = v8 as i64 + i64::from(dst_sign) * offset8;
+    i64::from(dst_sign * offset8)
+}
+
+/// The rest of `project( )`: `v8` moved by `offset8`, or `None` where it
+/// clears `posValid`.
+fn moved(v8: usize, offset8: i64, max8: usize, max_off8: usize) -> Option<usize> {
+    let base8 = ((v8 >> 3) << 3) as i64;
+    let v8 = v8 as i64 + offset8;
     let max_off8 = max_off8 as i64;
     let valid = v8 >= 0 && v8 < max8 as i64 && v8 >= base8 - max_off8 && v8 < base8 + 8 + max_off8;
     valid.then_some(v8 as usize)
@@ -275,20 +317,21 @@ pub(crate) fn stored_mvs(
     }
     for (y8, row) in out.chunks_exact_mut(w8.max(1)).enumerate() {
         blocks.for_odd_cols(2 * y8 + 1, |x8, mi| {
-            let Some(saved) = row.get_mut(x8) else {
-                return;
-            };
+            let mut saved = none;
             for (list, &r) in mi.ref_frame.iter().enumerate() {
                 if !usize::try_from(r).is_ok_and(|r| at(&before, r)) {
                     continue;
                 }
                 let mv = mi.mv_at(list);
                 if mv[0].abs() <= REFMVS_LIMIT && mv[1].abs() <= REFMVS_LIMIT {
-                    *saved = SavedMv {
+                    saved = SavedMv {
                         ref_frame: r,
                         mv: [mv[0] as i16, mv[1] as i16],
                     };
                 }
+            }
+            if let Some(to) = row.get_mut(x8) {
+                to.fill(saved);
             }
         });
     }
@@ -339,10 +382,95 @@ mod tests {
             .collect()
     }
 
+    /// The projection process (7.9.2) at every position alone, with 7.9.4 as it
+    /// is written.
+    pub(super) fn project_one_by_one(
+        mvs: &[SavedMv],
+        ref_offsets: &[u8; ALTREF_FRAME + 1],
+        ref_to_cur: i32,
+        dst_sign: i32,
+        (w8, h8): (usize, usize),
+        projected: &mut [Projected],
+    ) {
+        let project = |v8: usize, delta: i32, max8: usize, max_off8: i32| {
+            let v8 = v8 as i32;
+            let base8 = (v8 >> 3) << 3;
+            let offset8 = delta.signum() * (delta.abs() >> 6);
+            let to = v8 + dst_sign * offset8;
+            let out =
+                to < 0 || to >= max8 as i32 || to < base8 - max_off8 || to >= base8 + 8 + max_off8;
+            (!out).then_some(to as usize)
+        };
+        for (y8, x8) in (0..h8).flat_map(|y8| (0..w8).map(move |x8| (y8, x8))) {
+            let saved = mvs[y8 * w8 + x8];
+            if saved.ref_frame <= INTRA_FRAME as i8 {
+                continue;
+            }
+            let ref_offset = ref_offsets[saved.ref_frame as usize];
+            if ref_offset == 0 {
+                continue;
+            }
+            let [down, right] = get_mv_projection(
+                saved.mv.map(i32::from),
+                ref_to_cur * dst_sign,
+                i32::from(ref_offset),
+            );
+            let to = (project(y8, down, h8, 0), project(x8, right, w8, 8));
+            if let (Some(pos_y8), Some(pos_x8)) = to {
+                projected[pos_y8 * w8 + pos_x8] = Projected {
+                    mv: saved.mv,
+                    ref_offset,
+                };
+            }
+        }
+    }
+
+    /// Runs of every length, some past a row's end, whose vectors lead over
+    /// each edge of the frame and of the 64x64 blocks and as far as columns
+    /// may move.
+    #[test]
+    fn projected_runs_are_their_vectors_one_by_one() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as usize
+        };
+        let (mut kept, mut left_out) = (0, 0);
+        for round in 0..4000 {
+            let (w8, h8) = (1 + below(40), 1 + below(20));
+            let ref_offsets = std::array::from_fn(|r| if r == 0 { 0 } else { below(5) as u8 });
+            let ref_to_cur = below(9) as i32 - 4;
+            let dst_sign = if round % 2 == 0 { 1 } else { -1 };
+            let mut mvs = Vec::new();
+            while mvs.len() < w8 * h8 {
+                let most = [1, 64, 700, REFMVS_LIMIT as u64][below(4)];
+                let mv = [0; 2].map(|_: i32| below(2 * most + 1) as i16 - most as i16);
+                let ref_frame = below(9) as i8 - 1;
+                let length = 1 + below(2 * w8 as u64);
+                mvs.extend((0..length).map(|_| SavedMv { ref_frame, mv }));
+            }
+            mvs.truncate(w8 * h8);
+            let mut runs = vec![Projected::default(); w8 * h8];
+            let mut alone = runs.clone();
+            let size = (w8, h8);
+            project_mvs(&mvs, &ref_offsets, ref_to_cur, dst_sign, size, &mut runs);
+            project_one_by_one(&mvs, &ref_offsets, ref_to_cur, dst_sign, size, &mut alone);
+            assert_eq!(runs, alone, "{round}");
+            kept += runs.iter().filter(|p| p.ref_offset != 0).count();
+            left_out += runs.iter().filter(|p| p.ref_offset == 0).count();
+        }
+        assert!(kept > 100_000 && left_out > 100_000, "{kept} {left_out}");
+    }
+
     /// 7.9.3 and 7.9.4 worked by hand: rounding away from zero at a half, both
     /// clips, and the row or column of 8 a position may not leave.
     #[test]
     fn projection_by_hand() {
+        let project = |v8, delta, dst_sign, max8, max_off8| {
+            moved(v8, offset8(delta, dst_sign), max8, max_off8)
+        };
         assert_eq!(get_mv_projection([1, -1], 1, 2), [1, -1]);
         assert_eq!(get_mv_projection([1, -1], 1, 3), [0, 0]);
         assert_eq!(get_mv_projection([10, -10], 40, 1), [310, -310]);
