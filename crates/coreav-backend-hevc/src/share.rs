@@ -86,8 +86,9 @@ impl Shares {
     /// take less memory than one copy. A caller that keeps its frames gets copies from then on.
     ///
     /// Hidden rows stay charged while a frame is held, and a copy has none. A cropped picture is
-    /// shared only while all the pictures that the decoder can still allocate fit too, so that
-    /// this charge never refuses a picture that copies would leave room for.
+    /// shared only while the pictures that the decoder can still allocate at this size fit too.
+    /// That keeps this charge from refusing later pictures, except near the limit when the size
+    /// grows or the decoder's other memory does.
     pub(super) fn admits(&self, info: PictureInfo, fits: impl FnOnce(usize) -> bool) -> bool {
         let [left, right, top, _] = info.conformance_window;
         if info.bit_depth != 8 || [left, right, top] != [0; 3] {

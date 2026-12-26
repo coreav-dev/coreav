@@ -1577,3 +1577,47 @@ fn hidden_rows_never_raise_the_lowest_limit() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn rows_hidden_in_a_queued_frame_are_reserved_before_a_smaller_one_leaves() -> Result<()> {
+    let small = pcm::pcm_fixture(8, 8, false)?;
+    let small = access_unit(small.sets.iter().chain([&small.nal]), false);
+    let cropped = cropped_pictures(64)?.swap_remove(0);
+    let limits = Limits {
+        max_packet_bytes: small.len().max(cropped.len()) as u64 + 8,
+        max_pending_bytes: 3 * 16 * 512 * 3 / 2,
+        max_memory_bytes: 128 << 20,
+        ..Limits::default()
+    };
+    let run = |threads, copies| -> Result<_> {
+        let mut decoder = native_with_limits_for_test(&limits, threads)?;
+        decoder.output.shares.refuse(copies);
+        let mut frames = Vec::new();
+        for (index, unit) in [&small, &cropped, &small].into_iter().enumerate() {
+            decoder.send_packet(&packet(unit, Some(index as i64), false))?;
+        }
+        let rows = decoder
+            .decoder
+            .as_ref()
+            .is_some_and(PictureDecoder::has_native_rows);
+        let hidden = decoder.output.shares.hidden();
+        while let Some(frame) = decoder.receive_frame()? {
+            frames.push((frame.pts, planes_of(&frame)?));
+        }
+        decoder.send_eof()?;
+        while let Some(frame) = decoder.receive_frame()? {
+            frames.push((frame.pts, planes_of(&frame)?));
+        }
+        Ok((frames, rows, hidden))
+    };
+    let expected = run(1, true)?.0;
+    assert_eq!(expected.len(), 3);
+    for threads in [2, 4, 8] {
+        let (frames, rows, hidden) = run(threads, false)?;
+        assert!(frames == expected, "threads={threads}");
+        assert_ne!(hidden, 0);
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(rows, cores > 1);
+    }
+    Ok(())
+}
