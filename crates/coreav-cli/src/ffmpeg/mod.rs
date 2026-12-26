@@ -2331,15 +2331,15 @@ fn input_start(report: &Report) -> Rational {
 /// Neither does one before 0, but `ffmpeg` can start that file at a time that
 /// its packets do not state.
 fn starts_at_zero(report: &Report) -> bool {
-    let zero = input_start(report).num == 0;
-    if format_name(report) != Some("matroska,webm") {
-        return zero;
+    let file = input_start(report).num;
+    if format_name(report) != Some("matroska,webm") || file < 0 {
+        return file == 0;
     }
     let streams = report.streams.iter();
     let starts = streams.filter_map(|stream| entry_micros(&stream.entries, "start_time"));
     match starts.min() {
-        Some(first) => first == 0 || zero && first > 0,
-        None => zero,
+        Some(first) => first == 0 || file == 0 && first > 0,
+        None => file == 0,
     }
 }
 
@@ -3597,6 +3597,7 @@ mod tests {
             (0.0, &[-0.5, 0.0], false),
             (1.5, &[-0.5, 1.5], false),
             (-0.021, &[-0.021, 0.0], false),
+            (-0.000_001, &[0.0], false),
         ] {
             assert_eq!(starts(matroska, file, streams), expected, "{streams:?}");
         }
