@@ -10,6 +10,8 @@
 //! Sans-IO and bounded: every read stops at the end of its bytes, and a
 //! field that cannot be read is `None`, never a panic.
 
+use std::collections::BTreeMap;
+
 /// Most bytes of a parameter set read: far more than any real one holds.
 const MAX_PARAMETER_SET: usize = 4096;
 
@@ -584,7 +586,8 @@ pub fn h264_sps(nal: &[u8]) -> Option<Sps> {
         let units = bits.bits(32)?;
         let scale = bits.bits(32)?;
         bits.skip(1)?;
-        vui.timing = (units > 0 && scale > 0).then_some((units, scale));
+        // `ffprobe` takes 2^31 units for no clock.
+        vui.timing = (units > 0 && units != 1 << 31 && scale > 0).then_some((units, scale));
     }
     if bits.flag()? {
         sps.slices.delays = Some(h264_hrd(&mut bits)?);
@@ -792,28 +795,20 @@ fn h264_pps_bottom_poc(nal: &[u8]) -> Option<bool> {
 }
 
 /// What the picture timing message (D.1.3, D.2.3) before a picture states,
-/// if there is one: its `dpb_output_delay`, when the sequence has an HRD,
-/// and its `pic_struct`, when the sequence has it state one. `ffprobe`
-/// takes the last of several (found black box), which H.264 7.4.1.2.3 does
-/// not allow.
-fn h264_pic_timing<'a>(
-    units: impl Iterator<Item = &'a [u8]>,
-    syntax: &SliceSyntax,
-) -> (Option<u32>, Option<u32>) {
-    let mut last = Default::default();
+/// if there is one, and whether a buffering period starts with the picture
+/// (D.1.2). `ffprobe` takes the last of several timing messages (found black
+/// box), which H.264 7.4.1.2.3 does not allow.
+fn h264_pic_timing<'a>(units: impl Iterator<Item = &'a [u8]>, syntax: &SliceSyntax) -> Timing {
+    let mut last = Timing::default();
     for nal in units.filter(|nal| nal_type(nal) == Some(6)) {
         last_pic_timing(&rbsp(nal), syntax, &mut last);
     }
     last
 }
 
-/// Sets `last` to what the last picture timing message of an SEI NAL unit
-/// states. `None` is the end of the messages.
-fn last_pic_timing(
-    nal: &[u8],
-    syntax: &SliceSyntax,
-    last: &mut (Option<u32>, Option<u32>),
-) -> Option<()> {
+/// Sets `last` to what the last messages of an SEI NAL unit state. `None` is
+/// the end of the messages.
+fn last_pic_timing(nal: &[u8], syntax: &SliceSyntax, last: &mut Timing) -> Option<()> {
     let mut rest = nal.get(1..)?;
     loop {
         let mut kind = 0u32;
@@ -836,19 +831,19 @@ fn last_pic_timing(
         }
         let payload = rest.get(..size)?;
         rest = rest.get(size..)?;
+        last.buffering |= kind == 0;
         if kind == 1 {
             let mut bits = Bits::new(payload);
-            let mut output_delay = None;
-            if let Some((cpb, dpb)) = syntax.delays {
-                bits.skip(cpb)?;
-                output_delay = Some(bits.bits(dpb)?);
-            }
+            let delays = match syntax.delays {
+                Some((cpb, dpb)) => Some((bits.bits(cpb)?, bits.bits(dpb)?)),
+                None => None,
+            };
             let pic_struct = if syntax.pic_struct_present {
                 Some(bits.bits(4)?)
             } else {
                 None
             };
-            *last = (output_delay, pic_struct);
+            (last.delays, last.pic_struct) = (delays, pic_struct);
         }
     }
 }
@@ -858,17 +853,26 @@ fn last_pic_timing(
 /// shorter.
 const MAX_PICTURE_HEAD: usize = 64 * 1024;
 
-/// What the first picture of an H.264 access unit states of its timing:
-/// whether it is a field (and which), and the `pic_struct` of its picture
-/// timing message, when the sequence carries one (D.2.3).
+/// What the messages before an H.264 picture state of its timing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// `cpb_removal_delay` and `dpb_output_delay` of its picture timing
+    /// message, in ticks of the sequence's clock, when the sequence has an HRD
+    /// (C.1.2).
+    pub delays: Option<(u32, u32)>,
+    /// Whether a buffering period starts with it.
+    pub buffering: bool,
+    /// The `pic_struct` of its picture timing message, when the sequence
+    /// carries one (D.2.3).
+    pub pic_struct: Option<u32>,
+}
+
+/// What the first picture of an H.264 access unit states of its timing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Picture {
     /// `Some(bottom_field_flag)` for a field picture.
     pub field: Option<bool>,
-    pub pic_struct: Option<u32>,
-    /// `dpb_output_delay` of its picture timing message, in ticks of the
-    /// sequence's clock, when the sequence has an HRD (C.1.2).
-    pub output_delay: Option<u32>,
+    pub timing: Timing,
 }
 
 impl Picture {
@@ -880,7 +884,7 @@ impl Picture {
         if self.field.is_some() {
             return 1;
         }
-        match self.pic_struct {
+        match self.timing.pic_struct {
             Some(1 | 2) => 1,
             Some(5 | 6) => 3,
             Some(7) => 4,
@@ -908,9 +912,10 @@ fn units_to_first_slice(data: &[u8]) -> Vec<&[u8]> {
     while let Some(start) = at {
         let kind = data.get(start).map(|b| b & 0x1F);
         if matches!(kind, Some(1 | 5)) {
-            // The slice header is all a reader of the picture needs.
+            // The header as far as its field flags, 27 bytes at most, is all a
+            // reader of the picture needs.
             let slice = data.get(start..).unwrap_or_default();
-            out.push(slice.get(..64).unwrap_or(slice));
+            out.push(slice.get(..48).unwrap_or(slice));
             break;
         }
         at = next(start);
@@ -924,21 +929,62 @@ fn units_to_first_slice(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// The parameter sets an H.264 stream has sent so far, by their ids: a set
+/// replaces the one of its id, and each picture names its own (7.4.1.2.1).
+#[derive(Clone, Default)]
+pub struct Sets {
+    sequence: BTreeMap<u32, Sps>,
+    /// The id of the sequence parameter set each picture parameter set names.
+    picture: BTreeMap<u32, u32>,
+}
+
+impl Sets {
+    /// Takes in a parameter set, read as [`rbsp`] gives it.
+    fn take(&mut self, nal: &[u8]) {
+        match nal_type(nal) {
+            Some(7) => {
+                if let (Some(id @ 0..=31), Some(sps)) = (payload_ue(nal, 24, 0), h264_sps(nal)) {
+                    self.sequence.insert(id, sps);
+                }
+            }
+            Some(8) => {
+                let ids = payload_ue(nal, 0, 0).zip(payload_ue(nal, 0, 1));
+                if let Some((id @ 0..=255, sps)) = ids {
+                    self.picture.insert(id, sps);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The sequence parameter set that a slice names, read the same way.
+    fn named(&self, slice: &[u8]) -> Option<Sps> {
+        let sps = self.picture.get(&payload_ue(slice, 0, 2)?)?;
+        self.sequence.get(sps).copied()
+    }
+}
+
 /// Reads [`Picture`] from an H.264 access unit, `None` when it has no
-/// slice header that can be read.
-pub fn h264_picture(unit: &[u8], sps: &Sps) -> Option<Picture> {
-    let syntax = sps.slices;
+/// slice header that can be read. `sps` becomes the sequence parameter set
+/// the picture names, when the stream has sent it.
+pub fn h264_picture(unit: &[u8], sets: &mut Sets, sps: &mut Sps) -> Option<Picture> {
     let units = units_to_first_slice(unit);
-    let (output_delay, pic_struct) = h264_pic_timing(units.iter().copied(), &syntax);
+    for nal in units
+        .iter()
+        .filter(|nal| matches!(nal_type(nal), Some(7 | 8)))
+    {
+        sets.take(&rbsp(nal));
+    }
     let slice = units
         .iter()
-        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))?;
-    let field = slice_field(slice, sps)?;
-    Some(Picture {
-        field,
-        pic_struct,
-        output_delay,
-    })
+        .find(|nal| matches!(nal_type(nal), Some(1 | 5)))
+        .map(|nal| rbsp(nal));
+    if let Some(named) = slice.as_ref().and_then(|slice| sets.named(slice)) {
+        *sps = named;
+    }
+    let timing = h264_pic_timing(units.iter().copied(), &sps.slices);
+    let (_, field) = field_flags(&slice?, sps)?;
+    Some(Picture { field, timing })
 }
 
 /// The field order `ffprobe` reports for an H.264 stream whose sequence
@@ -1026,7 +1072,7 @@ impl<'a> PictureHead<'a> {
         if let Some(bottom) = slice_field(slice, sps)? {
             return Some(if bottom { "bb" } else { "tt" });
         }
-        match h264_pic_timing(self.before.iter().copied(), &syntax).1 {
+        match h264_pic_timing(self.before.iter().copied(), &syntax).pic_struct {
             Some(0..=2 | 7 | 8) => return Some("progressive"),
             Some(3 | 5) => return Some("tt"),
             Some(4 | 6) => return Some("bb"),
@@ -1072,8 +1118,12 @@ fn nal_type(nal: &[u8]) -> Option<u8> {
 /// The Exp-Golomb code number of a NAL unit's payload that follows `skip`
 /// bits and `before` others.
 fn nth_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
-    let payload = rbsp(nal);
-    let mut bits = Bits::new(payload.get(1..)?);
+    payload_ue(&rbsp(nal), skip, before)
+}
+
+/// [`nth_ue`] of a NAL unit without its emulation prevention bytes.
+fn payload_ue(nal: &[u8], skip: u32, before: usize) -> Option<u32> {
+    let mut bits = Bits::new(nal.get(1..)?);
     bits.skip(skip)?;
     for _ in 0..before {
         bits.ue()?;

@@ -2302,9 +2302,104 @@ on crafted files and the development set:
 - H.264 `extradata` is every SPS and PPS from the first SPS to the first
   slice after it, across access units. Rejected: the first access unit's
   only, which halved it on streams that repeat their sets.
-- An H.264 stream whose VUI clock cannot time one picture (a picture lasts
-  under one tick) has `avg_frame_rate` 0/0 unless the first 64 units step
-  evenly, within one tick; then it is `r_frame_rate`.
+- The `avg_frame_rate` of H.264 comes from the VUI clock of the sequence
+  parameter set that each picture names, not from the timestamps. It is half the
+  ticks of that clock that the pictures are shown, one a field, over the time
+  that those ticks last. A picture's time is in whole 90 kHz ticks, rounded
+  down. A set that states no clock keeps the one before.
+  - The first two pictures of the stream are left out, whatever their clock, and
+    so are those without a clock and those whose clock gives 1,000 frames a
+    second or more.
+  - The others count until they last five seconds. The picture after those,
+    whatever its clock, still counts as the last, and no later one does anything.
+  - While no picture has counted, the timestamps show the five seconds. The first
+    picture 450,000 ticks or more after the stream's first one, and the one after
+    it, are the last that can count. If one of the two does, the five seconds of
+    those that count begin with it. (Three clocks at five rates, 504 streams with
+    the first such picture around that time, and jumps forward of 1, 2.5 and 10
+    seconds. A step back in the timestamps does not fit.)
+  - They also end with the picture that takes the payload of all streams past
+    5,000,000 bytes, where no later one counts. Neither rate then uses a later
+    time, nor the 64 pictures that it needs otherwise.
+  - If the stream ends before, its last picture counts as two ticks, however long
+    it lasts. That is how repeated pictures and fields change the average of a
+    short stream.
+  - The rate is the standard one nearest to that average or to the last
+    picture's clock, relative to the standard rate, when within 1/100 of it, and
+    otherwise the average, with terms of at most 60,000. The standard rates are
+    the twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
+    24, 30, 48 and 60 times 1000/1001.
+  - Measured on streams crafted with 700 clocks, on 7,000 that switch between
+    two or three of them, of which 839 last over five seconds, and on 1,000 with
+    clocks around 1,000 frames a second: all agree but one, whose average is
+    within a millionth of one standard rate while its last clock is another. So
+    do 3,000 that change their clock around the end of the five seconds, and
+    1,988 of 2,000 that the bytes end. Of 1,477 that also mix frames, fields and
+    repeated pictures, 1,438 do. In the others `ffprobe` counts another number of
+    ticks, most often where fields follow frames; that rule was not found.
+- Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
+  pictures or more state different times that never go back, and their mean step
+  is within one tick of that rate's, so that times rounded to a millisecond keep
+  it; and 0/0 otherwise. It is 0/0 for rates of 1,000 a second or more (streams
+  crafted with 2,500 patterns of times).
+  - The decoding times that `ffprobe` rebuilds must keep to the rate too, if
+    there are four or more (`docs/known-divergences-ts.md`, KD-TS-DECODE-TIME).
+    They repeat one at each key frame of a recording that states a decoding time
+    after the presentation time of every other picture, which so has 0/0 (four
+    captures of the corpus). Of 2,700 streams crafted with one picture held back
+    or none and no clock, 2,678 agree. In 18 of the others it is 0/0 where
+    `ffprobe` states a rate, and in four of up to ten pictures the reverse. Of
+    1,000 more of 3 to 12 pictures, 965 agree. Rejected: the stated times alone,
+    which gave 246 of the 2,700 a rate that `ffprobe` does not state.
+  - It is 0/0 too for a stream that holds back two pictures or more, states a
+    decoding time for some, has two less than half a picture apart, and lasts over
+    five seconds. VideoToolbox makes such streams with B-pictures, and there
+    `ffprobe` states the rate or 0/0 by the picture that ends its reading. Of 252
+    such clips, 0/0 is right for 123. Rejected: a reading that ends with the
+    picture after the first whose decoding time, rebuilt over one picture, is five
+    seconds after the third's. It is wrong for 7 of the clips timed in
+    milliseconds, one of them a clip for which 0/0 is right.
+- The packets of a picture whose clock gives 1,000 frames a second or more have
+  no duration.
+- An H.264 picture that the file gives no time, such as the second field of a
+  frame in one PES packet, has one only if its timing message states its delays
+  (a sequence with an HRD). It decodes its `cpb_removal_delay` after the start
+  of the buffering period, counted from the last time the file states, and is
+  shown its `dpb_output_delay` later (H.264 C.1.2), each delay rounded to the
+  nearest 90 kHz tick. (1,000 streams with one frame to a PES packet, with and
+  without an HRD, fields in either order, frames and MBAFF: all times agree.)
+  Rejected: a second field one tick after its first, which gave times that
+  `ffprobe` does not have.
+- The `r_frame_rate` of H.264 is the common step of the times in those five
+  seconds or bytes, those from delays included, when there are at least 17 and
+  fewer than 500 of the steps fit in a second. Otherwise it is the standard rate
+  that three times or more stray least from, by a variance under 0.01 pictures,
+  if their mean step is over 0.8 pictures. Otherwise it is one over the clock's tick, or 90000/1 where there is
+  no clock or its ticks are shorter than 1/90000 second. 2^31 units in a tick
+  count as no clock. (3,400 patterns of times; in 1 of 100 `ffprobe` states
+  another rate, by a rule that was not found.)
+- Those rules are not known to hold where a time is before the last one, where one
+  comes half a second or more later than the least gap and there is no common
+  step, and for three times whose two gaps differ by more than a tick. There the
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs. There a
+  second field without a time counts one tick after its first, and a picture
+  that states its delays when the one before it ends. Of 800
+  streams crafted with a step back, that made none worse, where the common step
+  of all times made 48 durations worse and 157 right. Rejected: the times that
+  the delays give, which can step back or be a tick off after a lost message
+  (109 of 4,000 crafted streams worse, where this has 11).
+  - Where no picture counts for the average, it is that rate too, if the first
+    clock gives a frame of two ticks a duration, or if those times, sorted, step
+    by that rate's period, give or take a tick; and 0/0 otherwise. Two clips
+    timed in milliseconds and joined keep their average so, where 0/0 was wrong
+    for 202 of 216 such files. `ffprobe` states 0/0 for some others: its rule was
+    not found.
+- Rejected for both rates: the closest common rate to the mean step, which
+  gave no rate for uneven times; the clock of the first picture for the whole
+  stream, which gave wrong averages and packet durations after a change of
+  parameter sets; and an average of frames of two ticks each, which was wrong in
+  short streams of repeated pictures or fields, and where those come before
+  others.
 - Opus channel layouts follow the Vorbis order (RFC 7845 5.1.1.2), and an
   ISO 639 `audio_type` 3 sets the `visual_impaired` and `descriptions`
   dispositions.
@@ -2405,10 +2500,10 @@ by half a frame is not used, since no measured file needs it.
 `amve` ambient viewing environment of MP4 video, and other values only
 decoding shows;
 TrueHD's sample format and DTS-HD profiles in Matroska; `r_frame_rate` where
-`ffprobe` guesses from irregular timing; and the packet times of MP4 edit
-lists `ffprobe` rewrites (`KD-EDIT-*` of `docs/known-divergences.md`
-describe the same differences for the packet oracle). Each key's agreement
-is measured below.
+`ffprobe` guesses from irregular timing, except for H.264 in MPEG-TS; and
+the packet times of MP4 edit lists `ffprobe` rewrites (`KD-EDIT-*` of
+`docs/known-divergences.md` describe the same differences for the packet
+oracle). Each key's agreement is measured below.
 
 ### Frames
 
