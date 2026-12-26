@@ -539,7 +539,10 @@ fn run_command(
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
         return Err(Stop::Failed(failure));
     };
-    also_an_input(&command, Path::new(&command.output), &[])?;
+    // With `-n` FFmpeg writes over nothing, and can fail on the input first.
+    if command.overwrite != Overwrite::No {
+        also_an_input(&command, Path::new(&command.output), &[])?;
+    }
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
