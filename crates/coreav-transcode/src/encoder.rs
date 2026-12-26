@@ -17,10 +17,10 @@
 //!   [`Sink`], so the encoder never blocks on a full output pipe;
 //! - a standard-error reader, which keeps the last [`KEPT_STDERR`] bytes
 //!   for an error message and discards the rest;
-//! - a keeper, which owns the process and kills its process group at the
-//!   deadline, on an error, or when the encoder is dropped.
+//! - a keeper, which owns the process and kills its process group at its
+//!   [`Limit`], on an error, or when the encoder is dropped.
 //!
-//! Every wait of the caller ends at the deadline. A sink that refuses
+//! Every wait of the caller ends at the limit. A sink that refuses
 //! bytes ends the encode with its error and kills the encoder.
 
 use std::collections::VecDeque;
@@ -713,8 +713,8 @@ where
 
 /// The encoder process's resource limits, set by the sandbox launcher
 /// (`docs/design/transcode.md`, "Sandbox"). The CPU time is bounded by the
-/// time left to the deadline times the CPU count; no core files and no
-/// regular-file writes always.
+/// time left to the deadline times the CPU count, where there is a deadline;
+/// no core files and no regular-file writes always.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderLimits {
     /// Address space in bytes (`RLIMIT_AS`).
@@ -758,6 +758,93 @@ const EXIT_SETTLE: Duration = Duration::from_millis(250);
 /// look at the deadline again.
 const QUEUE_POLL: Duration = Duration::from_millis(50);
 
+/// The most bytes one write to a watched encoder's input has
+/// ([`Limit::Stall`]). A pipe takes a write of at most `PIPE_BUF` whole, so
+/// what waits in it changes with every byte the encoder takes, not only once a
+/// long write has gone in.
+const WATCHED_WRITE: usize = if cfg!(target_os = "macos") { 512 } else { 4096 };
+
+/// How often the writer looks whether the encoder has taken the last of its
+/// input, before it closes it.
+const DRAIN_POLL: Duration = Duration::from_millis(5);
+
+/// When the encoder is killed and every wait on it ends.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Limit {
+    /// At this time.
+    Deadline(Instant),
+    /// Once the encoder has neither taken any of its input nor given output
+    /// for this long, while a chunk waits for it or after the input has
+    /// ended. Time without input, time the sink takes and time in which this
+    /// process does not run do not count.
+    Stall(Duration),
+}
+
+impl From<Instant> for Limit {
+    fn from(deadline: Instant) -> Self {
+        Self::Deadline(deadline)
+    }
+}
+
+/// The CPU time of an encoder without a deadline. An encoder that loops would
+/// otherwise go on for ever when nothing is left to watch it, because the
+/// process that started it was killed.
+const WATCHED_CPU_SECONDS: u64 = 24 * 60 * 60;
+
+impl Limit {
+    /// The CPU time the encoder may take: what is left to the deadline times
+    /// the CPU count, or [`WATCHED_CPU_SECONDS`].
+    fn cpu_seconds(self) -> u64 {
+        let Self::Deadline(deadline) = self else {
+            return WATCHED_CPU_SECONDS;
+        };
+        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .saturating_add(1)
+            .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
+            .saturating_add(10)
+    }
+
+    /// The time left when the encode is in the state of `queue`.
+    fn left(self, queue: &mut Queue) -> Duration {
+        // The keeper looks every [`EXIT_POLL`]. A long gap is time in which
+        // this process did not run (stopped, or its container frozen).
+        let now = Instant::now();
+        let gap = queue
+            .looked
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+        queue.looked = Some(now);
+        if gap > REPORT_PATIENCE {
+            queue.moved = queue.moved.map(|at| at + gap);
+        }
+        match self {
+            Self::Deadline(at) => at.saturating_duration_since(Instant::now()),
+            Self::Stall(patience) if queue.delivering || !queue.waiting() => patience,
+            Self::Stall(patience) => patience.saturating_sub(
+                queue
+                    .moved
+                    .map_or(Duration::ZERO, |at| now.saturating_duration_since(at)),
+            ),
+        }
+    }
+
+    /// The error of an encode by the encoder `name` that this ended.
+    fn error(self, name: &str) -> Error {
+        match self {
+            Self::Deadline(_) => timeout(),
+            Self::Stall(patience) => Error::new(
+                ErrorKind::Timeout,
+                format!(
+                    "{name} took no input and gave no output for {} seconds",
+                    patience.as_secs()
+                ),
+            ),
+        }
+    }
+}
+
 /// How the encoder process ended, as its keeper saw it.
 #[derive(Clone, Copy, Debug)]
 struct Exit {
@@ -781,6 +868,9 @@ struct Shared {
     stderr: Mutex<Vec<u8>>,
     /// How the encoder ended, once its keeper has reaped it.
     exit: Mutex<Option<Exit>>,
+    /// A watched encoder's input, until the writer closes it.
+    #[cfg(unix)]
+    input: Mutex<Option<std::fs::File>>,
     _keep_alive: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -795,6 +885,24 @@ struct Queue {
     stopped: bool,
     /// Frames written whole to the encoder's input.
     written: u64,
+    /// The writer is writing a frame.
+    writing: bool,
+    /// The sink is taking output.
+    delivering: bool,
+    /// When the encoder last took input or gave output, or began to have
+    /// something to do.
+    moved: Option<Instant>,
+    /// When the time left was last looked at.
+    looked: Option<Instant>,
+    /// The bytes a watched encoder's input held when last looked at.
+    unread: Option<u64>,
+}
+
+impl Queue {
+    /// Whether the encoder has something to do.
+    fn waiting(&self) -> bool {
+        self.writing || self.input_done || !self.frames.is_empty()
+    }
 }
 
 impl Shared {
@@ -813,6 +921,50 @@ impl Shared {
             queue.stopped = true;
         }
         self.changed.notify_all();
+    }
+
+    /// The time `limit` leaves the encoder.
+    fn left(&self, limit: Limit) -> Duration {
+        let unread = match limit {
+            Limit::Deadline(_) => None,
+            Limit::Stall(_) => self.unread(),
+        };
+        let Ok(mut queue) = self.queue.lock() else {
+            return Duration::ZERO;
+        };
+        // The end of a stopped encoder empties its input too.
+        if unread.is_some() && unread != queue.unread && !queue.stopped {
+            queue.unread = unread;
+            queue.moved = Some(Instant::now());
+        }
+        limit.left(&mut queue)
+    }
+
+    /// The bytes in a watched encoder's input that it has not taken, where
+    /// the system says.
+    fn unread(&self) -> Option<u64> {
+        #[cfg(unix)]
+        return exec::unread(self.input.lock().ok()?.as_ref()?);
+        #[cfg(not(unix))]
+        None
+    }
+
+    /// Records that the encoder's input took bytes, or the encoder the last of
+    /// them.
+    fn fed(&self) {
+        if let Ok(mut queue) = self.queue.lock()
+            && !queue.stopped
+        {
+            queue.moved = Some(Instant::now());
+        }
+    }
+
+    /// Records output from the encoder: the sink begins to take it, or has.
+    fn output(&self, delivering: bool) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.delivering = delivering;
+            queue.moved = Some(Instant::now());
+        }
     }
 
     /// Records how the encoder ended and stops the session, which wakes a
@@ -883,7 +1035,7 @@ pub(crate) struct Process<S: Sink> {
     name: &'static str,
     /// What a chunk of the input is, for messages (`frames`).
     unit: &'static str,
-    deadline: Instant,
+    limit: Limit,
     /// Chunks queued so far.
     queued: u64,
     /// The error the encode already ended with.
@@ -957,29 +1109,21 @@ pub fn write_timecodes(
 }
 
 /// The command that runs `program` with `args`: through `launcher` with
-/// `limits`, `huge_pages` and a CPU time of what is left to `deadline`
-/// times the CPU count (the sandbox), or directly when `launcher` is
-/// `None` (no limits; for tests).
+/// `limits`, `huge_pages` and the CPU time that `limit` allows (the sandbox),
+/// or directly when `launcher` is `None` (no limits; for tests).
 pub(crate) fn command(
     program: &Path,
     args: &[OsString],
     huge_pages: HugePages,
     launcher: Option<&ExecLauncher>,
     limits: &EncoderLimits,
-    deadline: Instant,
+    limit: impl Into<Limit>,
 ) -> std::process::Command {
     match launcher {
         Some(launcher) => {
-            let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
-            let cpu_seconds = deadline
-                .saturating_duration_since(Instant::now())
-                .as_secs()
-                .saturating_add(1)
-                .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
-                .saturating_add(10);
             let sandbox = SandboxLimits {
                 address_space: limits.address_space,
-                cpu_seconds: Some(cpu_seconds),
+                cpu_seconds: Some(limit.into().cpu_seconds()),
                 open_files: limits.open_files,
             };
             launcher.command(&sandbox, huge_pages, program, args)
@@ -1209,23 +1353,23 @@ impl<S: Sink> Encoder<S> {
 struct Start<'a, S> {
     command: std::process::Command,
     program: &'a Path,
-    deadline: Instant,
+    limit: Limit,
     sink: S,
     keep_alive: Option<Arc<dyn Send + Sync>>,
 }
 
 impl<S: Sink> Process<S> {
     /// Starts `command` (running `program`), its output going to `sink`;
-    /// every wait ends at `deadline`, when the process is killed.
+    /// every wait ends at `limit`, when the process is killed.
     pub(crate) fn spawn(
         name: &'static str,
         unit: &'static str,
         command: std::process::Command,
         program: &Path,
-        deadline: Instant,
+        limit: impl Into<Limit>,
         sink: S,
     ) -> Result<Self, Error> {
-        Self::spawn_retaining(name, unit, command, program, deadline, sink, None)
+        Self::spawn_retaining(name, unit, command, program, limit, sink, None)
     }
 
     pub(crate) fn spawn_retaining(
@@ -1233,21 +1377,25 @@ impl<S: Sink> Process<S> {
         unit: &'static str,
         command: std::process::Command,
         program: &Path,
-        deadline: Instant,
+        limit: impl Into<Limit>,
         sink: S,
         keep_alive: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, Error> {
+        let limit = limit.into();
         Self::spawn_using(
             name,
             unit,
             Start {
                 command,
                 program,
-                deadline,
+                limit,
                 sink,
                 keep_alive,
             },
-            |stdin, shared| {
+            move |stdin, shared| {
+                if matches!(limit, Limit::Stall(_)) {
+                    return write_watched(stdin, shared);
+                }
                 #[cfg(unix)]
                 let pipe = stdin.as_fd().try_clone_to_owned().ok();
                 #[cfg(not(unix))]
@@ -1272,7 +1420,7 @@ impl<S: Sink> Process<S> {
             Start {
                 command,
                 program,
-                deadline,
+                limit: deadline.into(),
                 sink,
                 keep_alive: None,
             },
@@ -1300,7 +1448,7 @@ impl<S: Sink> Process<S> {
         let Start {
             mut command,
             program,
-            deadline,
+            limit,
             sink,
             keep_alive,
         } = start;
@@ -1324,7 +1472,7 @@ impl<S: Sink> Process<S> {
             let shared = Arc::clone(&shared);
             let started = spawn_thread("coreav-encoder-keeper", move || {
                 if let Some(child) = kept.lock().ok().and_then(|mut c| c.take()) {
-                    keep(child, deadline, &orders, &shared);
+                    keep(child, limit, &orders, &shared);
                 }
             });
             if let Err(e) = started {
@@ -1378,14 +1526,14 @@ impl<S: Sink> Process<S> {
             stderr_done,
             name,
             unit,
-            deadline,
+            limit,
             queued: 0,
             error: None,
         })
     }
 
     /// Queues one chunk of the input for the writer, waiting while
-    /// [`QUEUED_FRAMES`] are queued, at most until the deadline.
+    /// [`QUEUED_FRAMES`] are queued, at most until the limit.
     pub(crate) fn enqueue(&mut self, chunk: impl Into<Chunk>) -> Result<(), Error> {
         let chunk = chunk.into();
         if let Some(e) = &self.error {
@@ -1400,12 +1548,15 @@ impl<S: Sink> Process<S> {
                     break Err(stopped_reading(self.name));
                 }
                 if queue.frames.len() < QUEUED_FRAMES {
+                    if !queue.waiting() {
+                        queue.moved = Some(Instant::now());
+                    }
                     queue.frames.push_back(chunk);
                     break Ok(());
                 }
-                let remaining = self.deadline.saturating_duration_since(Instant::now());
+                let remaining = self.limit.left(&mut queue);
                 if remaining.is_zero() {
-                    break Err(timeout());
+                    break Err(self.limit.error(self.name));
                 }
                 match self
                     .shared
@@ -1427,9 +1578,21 @@ impl<S: Sink> Process<S> {
         }
     }
 
+    /// The encode's error once it has stopped, for a caller that waits for
+    /// its next chunk.
+    pub(crate) fn check(&mut self) -> Result<(), Error> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        if self.shared.queue.lock().is_ok_and(|queue| !queue.stopped) {
+            return Ok(());
+        }
+        Err(self.fail(stopped_reading(self.name)))
+    }
+
     /// Closes the input once every queued chunk is written, takes the rest
     /// of the output, and waits for the process to exit, at most until the
-    /// deadline. Returns the sink; a process that exited with an error, was
+    /// limit. Returns the sink; a process that exited with an error, was
     /// killed or did not read every chunk is an error carrying the end of
     /// its standard error.
     pub(crate) fn finish(self) -> Result<S, Error> {
@@ -1445,17 +1608,25 @@ impl<S: Sink> Process<S> {
             return Err(e);
         }
         if let Ok(mut queue) = self.shared.queue.lock() {
+            if !queue.waiting() {
+                queue.moved = Some(Instant::now());
+            }
             queue.input_done = true;
         }
         self.shared.changed.notify_all();
         // The keeper reaps the encoder when it exits, after it has killed
         // what is left of its group, which ends any process that inherited
         // its pipes (and so the writer's and the reader's waits); at the
-        // deadline it kills it.
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let exit = self
-            .shared
-            .wait_exit(remaining.saturating_add(REPORT_PATIENCE));
+        // limit it kills it.
+        let exit = loop {
+            let remaining = self.shared.left(self.limit);
+            let exit = self
+                .shared
+                .wait_exit(remaining.saturating_add(REPORT_PATIENCE));
+            if exit.is_some() || self.shared.left(self.limit).is_zero() {
+                break exit;
+            }
+        };
         let status = match exit {
             Some(Exit {
                 status: Some(status),
@@ -1470,24 +1641,24 @@ impl<S: Sink> Process<S> {
                     format!("cannot read how {} ended", self.name),
                 )));
             }
-            // Killed: at the deadline, or after the sink's error (which
+            // Killed: at the limit, or after the sink's error (which
             // `fail` reports first).
             Some(_) => return Err(self.fail(stopped_reading(self.name))),
-            None => return Err(self.fail(timeout())),
+            None => return Err(self.fail(self.limit.error(self.name))),
         };
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let _ = self.writer_done.recv_timeout(remaining);
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let outcome = self.reader_done.recv_timeout(remaining);
+        let _ = self.wait(&self.writer_done);
+        let outcome = self.wait(&self.reader_done);
         let _ = self
             .stderr_done
-            .recv_timeout(REPORT_PATIENCE.min(remaining));
+            .recv_timeout(REPORT_PATIENCE.min(self.shared.left(self.limit)));
         if let Some(e) = self.shared.failure() {
             return Err(e);
         }
         let (sink, read) = match outcome {
             Ok(outcome) => outcome,
-            Err(RecvTimeoutError::Timeout) => return Err(self.fail(timeout())),
+            Err(RecvTimeoutError::Timeout) => {
+                return Err(self.fail(self.limit.error(self.name)));
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(self.fail(Error::new(ErrorKind::Backend, "encoder output lost")));
             }
@@ -1516,6 +1687,16 @@ impl<S: Sink> Process<S> {
         ))
     }
 
+    /// Waits for what a thread sends when it is `done`, until the limit.
+    fn wait<T>(&self, done: &Receiver<T>) -> Result<T, RecvTimeoutError> {
+        loop {
+            match done.recv_timeout(self.shared.left(self.limit).min(EXIT_POLL)) {
+                Err(RecvTimeoutError::Timeout) if !self.shared.left(self.limit).is_zero() => {}
+                outcome => return outcome,
+            }
+        }
+    }
+
     /// Ends the encode with `error`: stops the writer, kills the encoder,
     /// and adds how it ended and the end of its messages. A failure a
     /// thread saw first (the sink's error) wins, then the encoder's own
@@ -1542,9 +1723,9 @@ impl<S: Sink> Process<S> {
                         status: Some(status),
                         by_itself: true,
                     }) if !status.success() => exit_error(self.name, status),
-                    // The keeper's kill at the deadline can wake a waiting
-                    // caller before the caller sees the deadline itself.
-                    _ if Instant::now() >= self.deadline => timeout(),
+                    // The keeper's kill at the limit can wake a waiting
+                    // caller before the caller sees the limit itself.
+                    _ if self.shared.left(self.limit).is_zero() => self.limit.error(self.name),
                     _ => error,
                 };
                 let _ = self.stderr_done.recv_timeout(REPORT_PATIENCE);
@@ -1610,14 +1791,18 @@ fn exit_error(name: &str, status: ExitStatus) -> Error {
 
 /// Owns the encoder process (`docs/design/transcode.md`, "Sandbox"). It
 /// looks every [`EXIT_POLL`] whether the encoder has exited; when it has,
-/// or at the deadline, or when told, it kills the encoder's process group
+/// or at the limit, or when told, it kills the encoder's process group
 /// and only then reaps it, so the group's id cannot have been reused, and
 /// records how it ended ([`Shared::ended`]), which stops the session.
-fn keep(mut child: Child, deadline: Instant, orders: &Receiver<()>, shared: &Shared) {
+fn keep(mut child: Child, limit: Limit, orders: &Receiver<()>, shared: &Shared) {
     let mut stopped_at = None;
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = shared.left(limit);
         if remaining.is_zero() {
+            if matches!(limit, Limit::Stall(_)) {
+                // What the kill empties is not taken.
+                shared.stop();
+            }
             break;
         }
         match orders.recv_timeout(remaining.min(EXIT_POLL)) {
@@ -1798,6 +1983,7 @@ fn write_frames(mut stdin: impl Write, shared: &Shared, pipe: Option<Pipe>) -> b
                     return false;
                 }
                 if let Some(frame) = queue.frames.pop_front() {
+                    queue.writing = true;
                     break frame;
                 }
                 if queue.input_done {
@@ -1821,7 +2007,51 @@ fn write_frames(mut stdin: impl Write, shared: &Shared, pipe: Option<Pipe>) -> b
         }
         if let Ok(mut queue) = shared.queue.lock() {
             queue.written += 1;
+            queue.writing = false;
         }
+    }
+}
+
+/// [`write_frames`] for an encoder whose [`Limit::Stall`] counts every byte
+/// it takes. The input is closed only once it is empty, as nothing says what
+/// a closed one still holds.
+fn write_watched(stdin: ChildStdin, shared: &Shared) {
+    #[cfg(unix)]
+    if let (Ok(mut input), Ok(watched)) = (shared.input.lock(), stdin.as_fd().try_clone_to_owned())
+    {
+        *input = Some(watched.into());
+    }
+    let whole = write_frames(Watched { stdin, shared }, shared, None);
+    while whole
+        && shared.unread().is_some_and(|bytes| bytes > 0)
+        && shared.queue.lock().is_ok_and(|queue| !queue.stopped)
+    {
+        std::thread::sleep(DRAIN_POLL);
+    }
+    shared.fed();
+    #[cfg(unix)]
+    if let Ok(mut input) = shared.input.lock() {
+        *input = None;
+    }
+}
+
+/// A watched encoder's input.
+struct Watched<'a> {
+    stdin: ChildStdin,
+    shared: &'a Shared,
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let taken = self
+            .stdin
+            .write(bytes.get(..WATCHED_WRITE).unwrap_or(bytes))?;
+        self.shared.fed();
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stdin.flush()
     }
 }
 
@@ -1841,7 +2071,10 @@ fn read_output<S: Sink>(
                 let Some(bytes) = buf.get(..n) else {
                     break Err(Error::new(ErrorKind::Backend, "short read"));
                 };
-                if let Err(e) = sink.write(bytes) {
+                shared.output(true);
+                let taken = sink.write(bytes);
+                shared.output(false);
+                if let Err(e) = taken {
                     shared.record(e.clone());
                     shared.stop();
                     let _ = keeper.send(());
@@ -1896,6 +2129,23 @@ mod tests {
             let n = rest.len().min(out.len());
             out.get_mut(..n)?.copy_from_slice(rest.get(..n)?);
             Some(n)
+        }
+    }
+
+    #[test]
+    fn time_in_which_the_process_did_not_run_does_not_count() {
+        let ago = |seconds| Instant::now().checked_sub(Duration::from_secs(seconds));
+        for (moved, looked, spent) in [(7, 5, 2), (7, 0, 7), (5, 5, 0)] {
+            let mut queue = Queue {
+                writing: true,
+                moved: ago(moved),
+                looked: ago(looked),
+                ..Queue::default()
+            };
+            for _ in 0..2 {
+                let left = Limit::Stall(Duration::from_secs(100)).left(&mut queue);
+                assert_eq!(left.as_secs_f64().round(), f64::from(100 - spent));
+            }
         }
     }
 
@@ -2007,7 +2257,7 @@ mod tests {
             Start {
                 command: exec::direct_command(program, &["30".into()]),
                 program,
-                deadline: Instant::now() + Duration::from_secs(20),
+                limit: Limit::Deadline(Instant::now() + Duration::from_secs(20)),
                 sink: |_: &[u8]| Ok(()),
                 keep_alive: None,
             },

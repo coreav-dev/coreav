@@ -1358,6 +1358,60 @@ and stereo, MPEG-1, MPEG-2 and MPEG-2.5, tonal and silent input, with no change 
 or native command admission. Existing non-frame-aligned EOF differences
 remain outside complete-file equality.
 
+**MP3 while the input arrives.** A program can write raw PCM into
+`coreav ffmpeg` and read the MP3 as it is made, for speech or a live stream,
+so an encode of `-f s16le` input to `-f mp3` on standard output has a path of
+its own (`audio::LiveMp3`) with no spool file:
+
+- *Same encoder and samples.* The encoder's command is the one above, and it
+  gets the samples as floats. FFmpeg writes the same bytes for them as for
+  the 16-bit samples.
+- *Same bytes.* A pipe has no place for an information frame, whose counts are
+  known only at the end. FFmpeg leaves it out and writes the ID3 metadata and
+  the frames, which is what the encoder process writes too. There is no zero
+  guard, because nothing could tell a reader to trim it.
+- *Checked in passing.* `mp3::FrameReader` applies the readback's checks to
+  each frame and passes it on once it is complete, so that an encoder that
+  writes something else is stopped at that frame. The number of frames is
+  checked at the end.
+- *Same delay.* The PCM goes to the encoder as each read returns it, and every
+  frame is flushed. At 8, 16, 24 and 48 kHz the output is as far behind the
+  input as FFmpeg's.
+- *No refusal after the first read.* The options, the strict-safe mode, the
+  encoder program and its libmp3lame are all checked before the input is read,
+  so the fallback gets the whole pipe. A failure after that ends the command
+  with status 1.
+- *A limit on standing still, not on the time.* Whoever writes the input or
+  reads the output sets the pace, and a live stream may never end, so the
+  encode has no deadline. Instead, an encoder that takes no input and gives no output for an hour, the
+  time limit of the other encodes, is killed and the command fails
+  (`encoder::Limit::Stall`). The hour runs only while a block waits for the
+  encoder or after the input has ended. Waiting for the input does not count,
+  nor does the time a reader of the output takes, or time in which `coreav`
+  itself is stopped. An encoder that stops while the input is silent is noticed
+  once more input waits for it or the input ends.
+- *A day of processor time.* The sandbox gives the encoder 24 hours of processor
+  time, so that one that loops ends even after `coreav` was killed and nothing
+  watches it. On an Apple M5 Pro that is enough for about 100 days of 48 kHz
+  stereo or 320 days of 24 kHz mono. A longer stream ends with an error. The
+  limits on memory and open files and the rest of the sandbox are those of other
+  encodes.
+- *Every byte counts as progress.* The samples go into the encoder's pipe in
+  writes that a pipe takes whole, and what the pipe still holds is read with
+  `FIONREAD` on Linux and `fstat` on macOS, so a single byte the encoder takes
+  is seen. The pipe is closed only once it is empty, because nothing says
+  afterwards what the encoder still has to take. On other systems each write
+  of 4,096 bytes that the pipe takes counts, and the end of the input does.
+- *The end of the encoder ends the command.* The input is read on a thread of
+  its own, because a read that waits cannot be interrupted. When the encoder
+  exits or is killed, the command fails at once, also when whoever writes the
+  input keeps it open and sends nothing.
+
+An input that ends inside a sample loses that part, as with FFmpeg; one that
+has no whole sample is an error. `-ar` and `-ac` after the input may only
+repeat the input's rate and channels. Output to a file, and MP3 on standard
+output from other inputs, still go to the fallback.
+
 The compatibility surface is `-c:a` or `-acodec libmp3lame`, default MP3
 encoding for `.mp3` or `-f mp3`, `-b:a` and `-q:a`/`-qscale:a`/`-q`, with `-vn`
 or one selected audio stream. The source's supported MP3 sampling rate is

@@ -192,6 +192,16 @@
     "the_esds_states_the_buffer_and_the_bit_rates",
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],
+  "crates/coreav-cli/tests/ffmpeg_mp3_pipe.rs": [
+    "a_closed_reader_of_mp3_output_ends_it_quietly",
+    "a_live_encoder_has_the_limits_of_others_and_a_day_of_processor_time",
+    "a_refused_command_leaves_the_pipe_to_the_fallback",
+    "an_encoder_that_ends_ends_the_command_while_the_input_is_open",
+    "an_encoder_that_fails_after_the_input_started_is_an_error",
+    "mp3_frames_arrive_while_the_input_is_still_open",
+    "pcm_without_one_whole_sample_fails_as_the_oracle_does",
+    "piped_pcm_to_mp3_matches_the_oracle"
+  ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
     "a_failed_write_keeps_the_destination_and_starts_no_fallback",
     "audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it",

@@ -318,9 +318,62 @@ pub fn has_exited(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
+/// The bytes in the pipe that `input` writes to and its reader has not taken;
+/// `None` where the system does not say.
+#[cfg(target_os = "linux")]
+pub fn unread(input: &std::fs::File) -> Option<u64> {
+    rustix::io::ioctl_fionread(input).ok()
+}
+
+/// The bytes in the pipe that `input` writes to and its reader has not taken;
+/// `None` where the system does not say. macOS answers `FIONREAD` for the
+/// reading end only, and `fstat` for both.
+#[cfg(target_os = "macos")]
+pub fn unread(input: &std::fs::File) -> Option<u64> {
+    input.metadata().ok().map(|pipe| pipe.len())
+}
+
+/// The bytes in the pipe that `input` writes to and its reader has not taken;
+/// `None` where the system does not say.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn unread(_: &std::fs::File) -> Option<u64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a pipe still holds is known from the end that writes to it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_pipe_says_what_its_reader_has_not_taken() {
+        use std::io::Read;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "dd bs=100 count=1 2>/dev/null >/dev/null; echo; exec sleep 60",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = std::os::fd::OwnedFd::from(child.stdin.take().unwrap());
+        let mut input = std::fs::File::from(input);
+        assert_eq!(unread(&input), Some(0));
+        input.write_all(&[0; 5000]).unwrap();
+        let mut line = [0];
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut line)
+            .unwrap();
+        let left = unread(&input).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(left, 4900);
+    }
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()

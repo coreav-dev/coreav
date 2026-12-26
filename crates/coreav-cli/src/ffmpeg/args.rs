@@ -1451,12 +1451,14 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if command.experimental && raw {
         return Err(Refusal::not_native("-strict with raw PCM input"));
     }
-    if stdin(input) && !matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
+    let raw_to_mp3 = raw && command.muxer == Muxer::Mp3 && stdout(output);
+    if stdin(input) && !matches!(command.muxer, Muxer::S16le | Muxer::F32le) && !raw_to_mp3 {
         return Err(Refusal::not_native("an input from a pipe"));
     }
     if (output == "-" || output.starts_with("pipe:"))
         && !(stdout(output)
-            && (command.muxer.ogg()
+            && (raw_to_mp3
+                || command.muxer.ogg()
                 || command.muxer.matroska().is_some()
                 || matches!(command.muxer, Muxer::S16le | Muxer::F32le | Muxer::Wav))
             || output == "-" && command.muxer == Muxer::Rawvideo)
