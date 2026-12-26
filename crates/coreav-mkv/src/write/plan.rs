@@ -1,6 +1,6 @@
 use super::codec::{self, invalid};
 use super::ebml::{element, header, id_bytes, sint, uint, write};
-use super::{Chapter, Media, Metadata, Options, Packet, Target, Track, WriteLimits};
+use super::{Chapter, Media, Metadata, Options, Packet, Tag, Target, Track, WriteLimits};
 use crate::{DocType, Error, LimitKind, ids};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -30,6 +30,9 @@ pub struct Plan<'a> {
     blocks: Vec<Block>,
     clusters: Vec<Cluster>,
     head: Vec<u8>,
+    /// What follows it, apart so that long tags are not copied.
+    tags: Vec<u8>,
+    cues: Vec<u8>,
     bytes: u64,
 }
 
@@ -214,11 +217,13 @@ pub fn plan_with_metadata<'a>(
         blocks,
         clusters,
         head: Vec::new(),
+        tags,
+        cues: Vec::new(),
         bytes: 0,
     };
-    let cues_len = result.cues()?.len() as u64;
+    let cues_len = result.cue_points()?.len() as u64;
     let has_cues = cues_len != 0;
-    let has_tags = !tags.is_empty();
+    let has_tags = !result.tags.is_empty();
     let has_chapters = !chapters.is_empty();
     let seek_len = seek_head([
         (ids::INFO, true, 0),
@@ -235,7 +240,7 @@ pub fn plan_with_metadata<'a>(
     let tracks_pos = add(info_pos, info.len() as u64)?;
     let chapters_pos = add(tracks_pos, tracks_bytes.len() as u64)?;
     let tags_pos = add(chapters_pos, chapters.len() as u64)?;
-    let cues_pos = add(tags_pos, tags.len() as u64)?;
+    let cues_pos = add(tags_pos, result.tags.len() as u64)?;
     if cues_len > limits.max_index_bytes {
         return Err(limit(LimitKind::IndexBytes));
     }
@@ -279,8 +284,7 @@ pub fn plan_with_metadata<'a>(
     result.head.extend(info);
     result.head.extend(tracks_bytes);
     result.head.extend(chapters);
-    result.head.extend(tags);
-    result.head.extend(result.cues()?);
+    result.cues = result.cue_points()?;
     Ok(result)
 }
 
@@ -299,7 +303,9 @@ impl Plan<'_> {
         mut out: W,
         mut copy_payload: impl FnMut(usize, &mut dyn Write) -> Result<(), Error>,
     ) -> Result<u64, Error> {
-        write(&mut out, &self.head)?;
+        for part in [&self.head, &self.tags, &self.cues] {
+            write(&mut out, part)?;
+        }
         for cluster in &self.clusters {
             write(&mut out, &header(ids::CLUSTER, cluster.bytes)?)?;
             write(&mut out, &uint(ids::TIMESTAMP, cluster.timestamp)?)?;
@@ -327,7 +333,7 @@ impl Plan<'_> {
         Ok(self.bytes)
     }
 
-    fn cues(&self) -> Result<Vec<u8>, Error> {
+    fn cue_points(&self) -> Result<Vec<u8>, Error> {
         let video = self
             .tracks
             .iter()
@@ -524,20 +530,12 @@ fn chapters(
 }
 
 fn tags(metadata: &Metadata, doc_type: DocType, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
-    let mut targets: BTreeMap<Target, Vec<u8>> = BTreeMap::new();
+    let mut targets: BTreeMap<Target, Vec<&Tag>> = BTreeMap::new();
     for tag in &metadata.tags {
         if doc_type == DocType::Webm && matches!(tag.target, Target::Chapter(_)) {
             continue;
         }
-        let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
-        if let Some(language) = &tag.language {
-            fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);
-        }
-        fields.extend(element(ids::TAG_STRING, tag.value.as_bytes())?);
-        targets
-            .entry(tag.target)
-            .or_default()
-            .extend(element(ids::SIMPLE_TAG, &fields)?);
+        targets.entry(tag.target).or_default().push(tag);
     }
     let mut data = Vec::new();
     for (target, simple) in targets {
@@ -550,16 +548,24 @@ fn tags(metadata: &Metadata, doc_type: DocType, max_element_bytes: u64) -> Resul
             }
         };
         let mut tag = element(ids::TARGETS, &uid)?;
-        tag.extend(simple);
+        for one in simple {
+            let mut fields = element(ids::TAG_NAME, one.name.as_bytes())?;
+            if let Some(language) = &one.language {
+                fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);
+            }
+            fields.extend(element(ids::TAG_STRING, one.value.as_bytes())?);
+            tag.extend(element(ids::SIMPLE_TAG, &fields)?);
+        }
         if tag.len() as u64 > max_element_bytes {
             return Err(limit(LimitKind::ElementBytes));
         }
         data.extend(element(ids::TAG, &tag)?);
     }
-    if data.is_empty() {
-        return Ok(data);
+    if !data.is_empty() {
+        let header = header(ids::TAGS, data.len() as u64)?;
+        data.splice(..0, header);
     }
-    element(ids::TAGS, &data)
+    Ok(data)
 }
 
 fn info(scale: u64, end_ns: Option<i128>, title: Option<&str>) -> Result<Vec<u8>, Error> {
