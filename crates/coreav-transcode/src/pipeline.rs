@@ -2298,6 +2298,10 @@ impl Run<'_> {
             timing: Timing::Timestamps {
                 num,
                 den,
+                interval: self
+                    .presented
+                    .interval()
+                    .and_then(|ticks| u64::try_from(ticks).ok()),
                 timecodes: self.timecodes.clone(),
             },
             color,

@@ -22,11 +22,14 @@
 //! frame's time it finds none and takes the inverse of the time base
 //! (12,800 frames a second at 1/12,800), and libx264 then encoded the frame
 //! 7 dB below `ffmpeg -c:v libx264` on the source. A stream of more frames
-//! names no rate: FFmpeg times the frames by a rate it is told, which
-//! changed the encode of frames at irregular times (both checked as a black
+//! names the rate when the frames are evenly spaced and their times are
+//! rounded: FFmpeg took such times at 7.3 frames a second for 175/12. Other
+//! streams name none: FFmpeg times the frames by a rate it is told, which
+//! changed the encode of frames at irregular times (all checked as a black
 //! box).
 
 use coreav_frame::{Chroma, PixelFormat};
+use coreav_isobmff::Rational;
 
 /// The largest frame in bytes the pinned FFmpeg reads from this stream:
 /// its Matroska reader refuses an element longer than 2^28 bytes (checked
@@ -35,6 +38,12 @@ use coreav_frame::{Chroma, PixelFormat};
 /// bytes of headers. 16,384 × 5,461 at 4:4:4, 8 bits, fits; 8K 4:2:0 at
 /// 10 bits (99.5 MB) is far below.
 pub const MAX_FRAME_BYTES: usize = (1 << 28) - 32;
+
+/// The largest term of a frame rate the pinned FFmpeg finds again from a
+/// `DefaultDuration` in nanoseconds (checked as a black box: it read
+/// 30000/1001 back as it is and 60000/1001 as 19001/317, though it finds
+/// that one from the frames' times).
+const MAX_RATE_TERM: u32 = 30_000;
 
 /// How the frames' times become block timestamps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +70,28 @@ impl Timescale {
         }
         .unwrap_or(1);
         Some(Self { scale_ns, num, den })
+    }
+
+    /// The `DefaultDuration` that names the rate of frames `ticks` apart:
+    /// `None` when their times are exact, and when a term of the rate is
+    /// above [`MAX_RATE_TERM`].
+    pub fn interval_ns(&self, ticks: u64) -> Option<u64> {
+        let scale = u128::from(self.scale_ns).checked_mul(u128::from(self.den))?;
+        if scale == u128::from(self.num) * 1_000_000_000 {
+            return None;
+        }
+        let seconds = Rational::new(
+            i128::from(ticks).checked_mul(i128::from(self.num))?,
+            self.den,
+        )?;
+        let (num, den) = (
+            u32::try_from(seconds.den).ok()?,
+            u32::try_from(seconds.num).ok()?,
+        );
+        if num.max(den) > MAX_RATE_TERM {
+            return None;
+        }
+        frame_duration_ns(num, den)
     }
 
     /// The Segment Ticks of a time `ticks` after the first frame, rounded
@@ -227,6 +258,17 @@ mod tests {
         assert_eq!(t.ticks(-1), None);
         assert_eq!(Timescale::new(0, 1), None);
         assert_eq!(Timescale::new(1, 0), None);
+    }
+
+    #[test]
+    fn rates_are_named_for_rounded_times_only() {
+        let interval = |num, den, ticks| Timescale::new(num, den).unwrap().interval_ns(ticks);
+        assert_eq!(interval(1, 18_688, 2_560), Some(136_986_301));
+        assert_eq!(interval(1, 30_000, 1_001), Some(33_366_667));
+        assert_eq!(interval(1, 60_000, 1_001), None);
+        assert_eq!(interval(1, 12_800, 512), None);
+        assert_eq!(interval(1, 1_000, 40), None);
+        assert_eq!(interval(1, 90_000, 0), None);
     }
 
     #[test]

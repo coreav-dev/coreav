@@ -316,8 +316,14 @@ same rule (`decode.md`, "The FFmpeg fallback").
     names the rate, the track's `DefaultDuration` at the summary's
     `frame_rate`, and its encode is the baseline's; CoreAV holds the
     first frame until the second or the end of the input says which. A
-    stream of more frames names none: FFmpeg times the frames by a rate it
-    is told, which changed the encode of frames at irregular times. On
+    stream of more frames names the rate only when the frames are evenly
+    spaced and their times are rounded to 1 ns: from the rounded times at
+    7.3 frames a second FFmpeg found 175/12, and 17 of 43 pictures differed
+    from the baseline's. A rate with a term above 30,000 is not named, as
+    FFmpeg does not find it again from the duration (60000/1001 became
+    19001/317, and it finds that one from the times). Other streams name
+    none: FFmpeg times the frames by a rate it is told, which changed the
+    encode of frames at irregular times. On
     `vfr.mp4` the H.264 stream is then byte for byte the baseline's
     (`ffmpeg -noautorotate -i vfr.mp4 -map 0:0 -c:v libx264 -preset
     veryfast -crf 23 -fps_mode passthrough`), and x264's decodes to the
