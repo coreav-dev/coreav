@@ -1485,7 +1485,11 @@ After multi-input validation, a command whose final maps use only input zero fol
 
 **Times.** Every time counts from the input's start time (`ffprobe`'s
 `format.start_time`, 0 when it has none): on a file presented from 5 s,
-`-ss 6` before or after `-i` is 11 s on its timeline (black box). An input
+`-ss 6` before or after `-i` is 11 s on its timeline (black box). A subtitle,
+chapter or timecode track less than a second ahead of the audio and video sets
+that time (black box). `ffmpeg` writes no video for a range that then ends before
+the video starts. Where CoreAV would refuse such a range, it counts from the
+first audio or video instead. An input
 `-ss` moves the output's time 0 to it, so an output `-to` counts from there;
 an input `-t` or `-to` stops reading the input; an output `-t` counts from
 the output `-ss`; `-t` wins over `-to` given with it. Minutes and seconds of
@@ -1495,6 +1499,27 @@ edit list that presents from the start. `ffmpeg`'s output seeking with `-c
 copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
 the fixtures). The clip oracle is the bar, at its own rules.
+
+`coreav clip` starts and ends the audio with the video. `coreav ffmpeg` keeps
+all of the range (`clip_mp4_range`), as `ffmpeg` does: where no keyframe is
+presented at or before the start, the clip's time 0 is the start and the
+video comes later, after an empty edit, and the audio lasts to the end of the
+range or its own end where the video ends earlier (black box: `-t 1` on a
+file whose video starts 0.5 s after its audio presents the audio from 0 s and
+the video from 0.5 s). Where the range also starts inside the audio, the
+audio starts with the first packet that starts in the range and has no
+pre-roll (black box: with `-ss 0.145`, 48 kHz AAC starts at 0.004333 s). Where
+it starts with the audio, the priming before it is kept, also with `-ss 0`,
+where `ffmpeg` leaves it out. With several video edits the empty edit is rounded to
+a whole tick of the video's timescale. The clip oracle requires a clip to
+start and end with its video, so writer CI judges these clips with
+`tools/compat-corpus/clip_range_ci.py`: each stream must be shown when the
+source shows it within the range, to half a tick, the packets shown must be
+those of `ffmpeg`'s clip, and the clip oracle judges the rest. A range that
+presents no video is refused. Where the rest of the range cannot be written
+because its audio is damaged or a limit is exceeded, the audio starts and ends
+with the video, so such a command neither fails nor goes to `ffmpeg`. An error
+from reading the input is reported.
 
 A clip without video is not snapped: it presents the range exactly, through
 an edit list in the audio's media timescale, from one frame of pre-roll

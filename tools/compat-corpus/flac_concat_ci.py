@@ -12,6 +12,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / 'scripts')]
 
+import clip_range_ci
 import copy_check
 import decoded_output
 import enabled_copy_ci
@@ -270,6 +271,8 @@ def enabled_oracle(record, tools):
 def untimed_oracle(record, tools):
     if late_copy_ci.applies(record, tools):
         return late_copy_ci.problems(record, tools)
+    if clip_range_ci.applies(record, tools):
+        return clip_range_ci.problems(record, tools, LEGACY_ORACLE)
     expected_format = qualified_format(record, tools)
     if expected_format is None:
         return LEGACY_ORACLE(record, tools)

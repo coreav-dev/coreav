@@ -59,7 +59,7 @@ pub fn clip_mp4<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, false)
+    clip_mp4_inner(source, limits, allowlist, options, out, Kind::Video)
 }
 
 /// Copies an input-seek interval only when native clipping preserves its
@@ -75,7 +75,90 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, true)
+    clip_mp4_inner(source, limits, allowlist, options, out, Kind::InputSeek)
+}
+
+/// [`clip_mp4`] with all of the range, as FFmpeg copies it, where the video
+/// covers less of it than the audio does. Where the first sync sample that
+/// can start the video is presented after `options.start`, the output's time
+/// 0 is `options.start` and the video starts later, with an empty edit. The
+/// audio then starts with the first packet that starts there or later. It lasts to `options.end`, or to its own end without one, also
+/// where the video ends earlier. [`ClipSummary::snapped_start`] is the
+/// output's time 0. Where a limit, damaged audio after the video or a break
+/// in its times refuses that before anything is written, the clip is
+/// [`clip_mp4`]'s, with the limits anew. An error of `source` is returned.
+pub fn clip_mp4_range<S: Source, W: Write>(
+    source: S,
+    limits: &Limits,
+    allowlist: &Allowlist,
+    options: &ClipOptions,
+    out: W,
+) -> Result<ClipSummary, ExtractError> {
+    let mut source = Watched {
+        source,
+        failed: false,
+    };
+    let mut out = Started { out, any: false };
+    let range = clip_mp4_inner(
+        &mut source,
+        limits,
+        allowlist,
+        options,
+        &mut out,
+        Kind::Range,
+    );
+    match range {
+        Err(ExtractError::Source(_)) if !out.any && !source.failed => {
+            clip_mp4_inner(source, limits, allowlist, options, out.out, Kind::Video)
+        }
+        range => range,
+    }
+}
+
+/// A source, and whether it failed.
+struct Watched<S> {
+    source: S,
+    failed: bool,
+}
+
+impl<S: Source> Source for Watched<S> {
+    fn len(&mut self) -> Result<u64, Error> {
+        self.source.len().inspect_err(|_| self.failed = true)
+    }
+
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        self.source
+            .read_exact_at(offset, buf)
+            .inspect_err(|_| self.failed = true)
+    }
+}
+
+/// An output, and whether anything was written to it.
+struct Started<W> {
+    out: W,
+    any: bool,
+}
+
+impl<W: Write> Write for Started<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.any = true;
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+/// What a clip of video and audio keeps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// What the video covers ([`clip_mp4`]).
+    Video,
+    /// All of the range ([`clip_mp4_range`]).
+    Range,
+    /// Whole packets ([`clip_mp4_input_seek`]).
+    InputSeek,
 }
 
 fn clip_mp4_inner<S: Source, W: Write>(
@@ -84,8 +167,9 @@ fn clip_mp4_inner<S: Source, W: Write>(
     allowlist: &Allowlist,
     options: &ClipOptions,
     mut out: W,
-    input_seek: bool,
+    kind: Kind,
 ) -> Result<ClipSummary, ExtractError> {
+    let input_seek = kind == Kind::InputSeek;
     let mut source = source;
     let movie = probe(&mut source, limits, allowlist)?;
     let video = select_video(&movie, options.video)?;
@@ -126,7 +210,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     let video_timeline = Timeline::with_several(video, &movie, None)?;
     let start_v = scale(start, video.timescale, 1)?;
     let end_v = end.map(|e| scale(e, video.timescale, 1)).transpose()?;
-    let plan = plan_video(
+    let mut plan = plan_video(
         &movie,
         video,
         &video_timeline,
@@ -136,6 +220,20 @@ fn clip_mp4_inner<S: Source, W: Write>(
         limits,
         &mut budget,
     )?;
+    let late = kind == Kind::Range && lt(start_v, plan.zero)?;
+    if late {
+        // With several edits, every edit is a whole number of movie ticks:
+        // a gap of whole video ticks keeps the timescale they need.
+        plan.origin = if video_timeline.has_windows() {
+            sub(plan.zero, int(to_i64(round(sub(plan.zero, start_v)?))?))?
+        } else {
+            start_v
+        };
+    }
+    let audio_end = match kind {
+        Kind::Range => end_v,
+        Kind::Video | Kind::InputSeek => Some(plan.end),
+    };
     let audio_plan = match selected_audio {
         Some(track) => {
             let gapless = gapless(&movie, track, &mut source)?;
@@ -146,7 +244,14 @@ fn clip_mp4_inner<S: Source, W: Write>(
                 track,
                 timeline,
                 scale(plan.origin, ta, video.timescale)?,
-                Some(scale(plan.end, ta, video.timescale)?),
+                audio_end
+                    .map(|end| scale(end, ta, video.timescale))
+                    .transpose()?,
+                if late {
+                    FirstAudio::Whole
+                } else {
+                    FirstAudio::WithPreRoll
+                },
                 &mut source,
                 limits,
                 &mut budget,
@@ -156,6 +261,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     };
 
     // Listing 2: the output tables of the kept runs.
+    let planned = budget.used();
     let video_tables = build_tables(
         &movie,
         video,
@@ -210,6 +316,18 @@ fn clip_mp4_inner<S: Source, W: Write>(
         audio,
     };
     let mut cut = cut;
+    if kind == Kind::Range {
+        // The copy lists both runs once more, and a limit it exceeds must
+        // show before anything is written.
+        let listed = budget.used().saturating_sub(planned);
+        if budget.used().saturating_add(listed) > limits.max_sample_work {
+            return Err(Error::LimitExceeded {
+                limit: coreav_isobmff::LimitKind::SampleWork,
+                offset: 0,
+            }
+            .into());
+        }
+    }
     let head = write_cut_head(&mut cut, &mut out)?;
 
     // Listing 3: the samples, in the order of the chunks in `mdat`.
@@ -290,7 +408,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         video: head.video,
         audio: head.audio,
         start,
-        snapped_start: seconds(plan.zero)?,
+        snapped_start: seconds(plan.origin)?,
         end,
         written_end: seconds(add(plan.zero, head.presented)?)?,
         bytes_written: head.data_start.saturating_add(head.data_bytes),
@@ -351,6 +469,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
         timeline,
         scale(start, ta, 1)?,
         end.map(|e| scale(e, ta, 1)).transpose()?,
+        FirstAudio::WithPreRoll,
         &mut source,
         limits,
         &mut budget,
@@ -2353,10 +2472,27 @@ pub(crate) struct AudioPlan<'a> {
     pub(crate) keeps_last: bool,
 }
 
+const MICROSECOND_BEFORE: Rational = Rational {
+    num: -1,
+    den: 1_000_000,
+};
+const HALF_TICK_BEFORE: Rational = Rational { num: -1, den: 2 };
+
+/// Where a cut's audio starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstAudio {
+    /// At the clip's start, with one sample of pre-roll before the first one
+    /// presented.
+    WithPreRoll,
+    /// With the first sample that starts in the clip, as `ffmpeg` copies
+    /// from a time on. The pre-roll is kept only before the track's start.
+    Whole,
+}
+
 /// Listing 1 for the audio: the samples presented in the clip
 /// `[clip_start, clip_end)`, in audio media ticks (to the end of the track
-/// without `clip_end`), one sample of pre-roll before them. `None` when no
-/// audio is presented in the clip.
+/// without `clip_end`), from `begin` on. `None` when no audio is presented
+/// in the clip.
 #[allow(clippy::too_many_arguments)]
 fn plan_audio<'a, S: Source>(
     movie: &Movie,
@@ -2364,6 +2500,7 @@ fn plan_audio<'a, S: Source>(
     timeline: Timeline<'a>,
     clip_start: Rational,
     clip_end: Option<Rational>,
+    begin: FirstAudio,
     source: &mut S,
     limits: &Limits,
     budget: &mut Budget,
@@ -2373,9 +2510,21 @@ fn plan_audio<'a, S: Source>(
     // `q >= ceil(end)`, and ends after its start when `q_end > floor(start)`.
     let end_ceil = clip_end.map(|end| scaled.ceil(end)).transpose()?;
     let start_floor = scaled.floor(clip_start)?;
+    let whole = match begin {
+        FirstAudio::WithPreRoll => None,
+        FirstAudio::Whole => {
+            // `ffmpeg` rounds a packet's time to a whole media tick, and a
+            // start to a whole microsecond, which can be one later.
+            let from = add(clip_start, scale(MICROSECOND_BEFORE, track.timescale, 1)?)?;
+            let from = add(Rational::from_int(ceil(from)?), HALF_TICK_BEFORE)?;
+            let begins = scaled.ceil(from)?;
+            lt(timeline.window()?.0, from)?.then_some(begins)
+        }
+    };
     let mut first: Option<(u64, i64)> = None;
     let mut last: Option<(u64, i64)> = None;
     let mut previous = None;
+    let mut heard = false;
     let mut last_sample = None;
     let mut exhausted = true;
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
@@ -2392,14 +2541,17 @@ fn plan_audio<'a, S: Source>(
         let q_end = q
             .checked_add(scaled.span(packet.duration)?)
             .ok_or_else(overflow)?;
-        if scaled.presents(packet.dts, packet.duration)? && q_end > start_floor {
+        let starts = whole.map_or(q_end > start_floor, |begins| q >= begins);
+        let presented = scaled.presents(packet.dts, packet.duration)?;
+        if presented && starts {
             if first.is_none() {
-                // One sample of pre-roll before the first presented one.
-                let from = previous.unwrap_or(packet.sample);
+                let skipped = whole.is_some() && heard;
+                let from = previous.filter(|_| !skipped).unwrap_or(packet.sample);
                 first = Some((from, q));
             }
             last = Some((packet.sample, q_end));
         }
+        heard |= presented;
         previous = Some(packet.sample);
     }
     let (Some((first, first_at)), Some((last, last_end))) = (first, last) else {

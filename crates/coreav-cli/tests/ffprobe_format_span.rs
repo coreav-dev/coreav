@@ -179,7 +179,7 @@ fn output_span_does_not_change_copy_planning_or_trimmed_bytes() {
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(std::fs::read(&output).unwrap())),
-        "4064dba9ec64429a954c8492f77e7934b63348a6bc4d77ea2fb1346511d49c92"
+        "96f5bcbbf7749cc5a8cda54ca58beccaf2951aa069b66dec6f2c4822df58dfb8"
     );
     std::fs::remove_file(&output).unwrap();
     let pin = test_oracle::require().ffmpeg().to_path_buf();
