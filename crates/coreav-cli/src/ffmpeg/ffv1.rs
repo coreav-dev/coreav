@@ -180,6 +180,8 @@ mod tests {
 
     fn report() -> Report {
         Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             format: vec![("format_name", Value::Str("mov,mp4,m4a,3gp,3g2,mj2".into()))],
             streams: vec![Stream {
                 kind: StreamKind::Video,

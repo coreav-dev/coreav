@@ -6,17 +6,18 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Frame, Packet};
+use coreav_decode::{ConfigKind, Frame, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
-use coreav_isobmff::{BufferedSource, FileSource, Rational};
-use coreav_thumbnail::{ThumbnailOptions, VideoStream};
+use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
+use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
-use super::{Refusal, Stop, check_placed_output, clip_range};
+use super::pacing::{Pacer, Window};
+use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
-use crate::ffprobe::{Report, model::Value};
+use crate::ffprobe::{Report, Stream, model::Value, video::hevc_skipped_leading};
 use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
@@ -117,7 +118,13 @@ fn times_rate(video: &VideoStream) -> Result<Option<Rational>, Stop> {
     ))
 }
 
-fn validate(command: &Command, video: &VideoStream) -> Result<Option<Rational>, Stop> {
+/// The source's and the output's frame rates, after checking the options
+/// against the source.
+fn validate(
+    command: &Command,
+    video: &VideoStream,
+    decoded_rate: Option<(u64, u64)>,
+) -> Result<(Rational, Rational), Stop> {
     if command.frames.update && command.muxer != Muxer::Image2 {
         return Err(unsupported("-update on an output other than image2"));
     }
@@ -131,9 +138,9 @@ fn validate(command: &Command, video: &VideoStream) -> Result<Option<Rational>, 
             "an image name other than one %d or %0Nd pattern",
         ));
     }
-    let rate = times_rate(video)?;
+    let spacing = times_rate(video)?;
     if command.frames.rate.is_some() || command.muxer == Muxer::Yuv4mpeg {
-        let source = rate.ok_or_else(|| {
+        let source = spacing.ok_or_else(|| {
             unsupported("frame-rate selection or YUV4MPEG for variable or unknown frame timing")
         })?;
         if let Some(wanted) = command.frames.rate {
@@ -144,7 +151,313 @@ fn validate(command: &Command, video: &VideoStream) -> Result<Option<Rational>, 
             }
         }
     }
-    Ok(command.frames.rate.or(rate))
+    let source = decoded_rate
+        .and_then(|(n, d)| Rational::new(i128::from(n), d))
+        .or(spacing)
+        .unwrap_or(Rational::from_int(25));
+    Ok((source, command.frames.rate.unwrap_or(source)))
+}
+
+/// The rate an H.264 stream's own clock states.
+fn stated_rate(video: &VideoStream) -> Option<(u64, u64)> {
+    let config = video.stream.config.as_ref()?;
+    if config.kind != ConfigKind::Avcc {
+        return None;
+    }
+    crate::ffprobe::video::avc(&config.data, false)?.frame_rate
+}
+
+/// `seconds` in whole ticks of `time_base`, as FFmpeg rounds them.
+fn ticks(seconds: Rational, time_base: Rational) -> Option<i128> {
+    let num = seconds.num.checked_mul(i128::from(time_base.den))?;
+    let den = i128::from(seconds.den).checked_mul(time_base.num)?;
+    Some(Rational::new(num, u64::try_from(den).ok()?)?.round())
+}
+
+/// `-t`, or what `-to` leaves after `-ss`; the outer `None` is an overflow.
+fn duration(
+    start: Option<Rational>,
+    duration: Option<Rational>,
+    until: Option<Rational>,
+) -> Option<Option<Rational>> {
+    match (duration, until) {
+        (None, Some(until)) => {
+            let from = start.unwrap_or(Rational::from_int(0));
+            let before = Rational::new(from.num.checked_neg()?, from.den)?;
+            Some(Some(until.checked_add(before)?))
+        }
+        (duration, _) => Some(duration),
+    }
+}
+
+/// The output's `-ss` and its `-t` or `-to`, in microseconds.
+fn output_span(command: &Command) -> Option<(i128, Option<i128>)> {
+    let micros = |time: Rational| ticks(time, Rational::new(1, 1_000_000)?);
+    let start = command.seek.map_or(Some(0), micros)?;
+    match duration(command.seek, command.duration, command.until)? {
+        Some(duration) => Some((start, Some(micros(duration)?))),
+        None => Some((start, None)),
+    }
+}
+
+/// The options' time windows before and after `-i`, in ticks. FFmpeg takes
+/// a duration of no whole tick for no limit.
+fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
+    let window = |start: Option<Rational>, limit: Option<Rational>, until: Option<Rational>| {
+        let duration = duration(start, limit, until)?;
+        let whole = |time: Option<Rational>| match time {
+            Some(time) => ticks(time, time_base).map(Some),
+            None => Some(None),
+        };
+        Some(Window {
+            start: whole(start)?,
+            duration: whole(duration)?.filter(|ticks| *ticks != 0),
+        })
+    };
+    Some((
+        window(
+            command.input_seek,
+            command.input_duration,
+            command.input_until,
+        )?,
+        window(command.seek, command.duration, command.until)?,
+    ))
+}
+
+type FrameTimes = BTreeMap<i64, VecDeque<FrameTime>>;
+
+/// When a frame is shown, in ticks from the input's start.
+#[derive(Clone, Copy)]
+struct FrameTime {
+    start: i128,
+    duration: i128,
+    /// In seconds, as the source's packet list gives it.
+    #[cfg(feature = "input-capture")]
+    shown: Rational,
+}
+
+/// Whether FFmpeg finds no start time in the file and so counts times from
+/// 0: a Matroska file of one H.264 stream with fewer than eight packets, or,
+/// when frames are reordered, too few to fill the decoder's delay.
+fn start_unknown(report: &Report, video: &VideoStream) -> bool {
+    let [stream] = report.streams.as_slice() else {
+        return false;
+    };
+    let known_from = match reordering(stream).unwrap_or(0) {
+        0 => 8,
+        delay => delay.saturating_add(2),
+    };
+    video.container == Container::Matroska
+        && video.stream.codec == coreav_decode::Codec::H264
+        && video.packets.len() < known_from
+}
+
+/// Whether FFmpeg splits the packets into frames, which loses the durations
+/// that a VP9 track in MP4 states. Each frame then lasts one frame at a rate
+/// that FFmpeg guesses.
+fn split_into_frames(video: &VideoStream) -> bool {
+    video.container != Container::Matroska && video.stream.codec == coreav_decode::Codec::Vp9
+}
+
+fn reordering(stream: &Stream) -> Option<usize> {
+    stream.entries.iter().find_map(|(key, value)| match value {
+        Value::Int(delay) if *key == "has_b_frames" => usize::try_from(*delay).ok(),
+        _ => None,
+    })
+}
+
+/// Corrects the timestamps of an MP4 or MOV file's decoded frames as FFmpeg
+/// does: once more of them than of the decode times failed to increase, the
+/// decode times take their place.
+#[derive(Default)]
+struct Believed {
+    /// The decode times by decoded frame: a decoder gives a frame back when
+    /// it reads the packet that many places later as frames are reordered.
+    decode_times: VecDeque<Option<i64>>,
+    last: Option<i64>,
+    last_decode: Option<i64>,
+    wrong: u64,
+    wrong_decode: u64,
+}
+
+impl Believed {
+    /// The `skipped` packets after the first give no frame.
+    fn new(container: Container, packets: &[StreamPacket], skipped: usize, delay: usize) -> Self {
+        if container == Container::Matroska {
+            return Self::default();
+        }
+        // FFmpeg moves the decode times back until none is later than its
+        // frame's timestamp.
+        let late = packets.iter().filter_map(|p| p.dts?.checked_sub(p.pts));
+        let shift = late.max().unwrap_or(0).max(0);
+        let rest = packets.iter().skip(1).skip(skipped);
+        let decoded: Vec<_> = packets.iter().take(1).chain(rest).collect();
+        let presented = decoded.iter().enumerate().filter(|(_, p)| p.presented);
+        let decode_times = presented
+            .map(|(index, _)| {
+                let packet = decoded.get(index.checked_add(delay)?)?;
+                packet.dts?.checked_sub(shift)
+            })
+            .collect();
+        Self {
+            decode_times,
+            ..Self::default()
+        }
+    }
+
+    /// The timestamp to use for the next decoded frame instead of `pts`.
+    fn take(&mut self, pts: i64) -> i64 {
+        let decode = self.decode_times.pop_front().flatten();
+        if let Some(decode) = decode {
+            let wrong = self.last_decode.is_some_and(|last| decode <= last);
+            self.wrong_decode = self.wrong_decode.saturating_add(u64::from(wrong));
+            self.last_decode = Some(decode);
+        }
+        let wrong = self.last.is_some_and(|last| pts <= last);
+        self.wrong = self.wrong.saturating_add(u64::from(wrong));
+        self.last = Some(pts);
+        decode
+            .filter(|_| self.wrong > self.wrong_decode)
+            .unwrap_or(pts)
+    }
+}
+
+/// How many packets after the first of an H.265 track in MP4 or MOV give no
+/// frame, because they reference pictures cut off before it.
+fn skipped_leading<S: Source>(video: &VideoStream, source: &mut S, max: u64) -> usize {
+    let config = video.stream.config.as_ref();
+    let hvcc = match config.filter(|c| c.kind == ConfigKind::Hvcc) {
+        Some(config) if video.container != Container::Matroska => &config.data,
+        _ => return 0,
+    };
+    (1..video.packets.len())
+        .take_while(|index| {
+            video
+                .read_packet(source, *index, max)
+                .is_ok_and(|data| hevc_skipped_leading(hvcc, &data))
+        })
+        .count()
+}
+
+/// The longest time between two timestamps that FFmpeg believes: 30 hours.
+fn longest_jump(time_base: Rational) -> Option<i128> {
+    ticks(Rational::from_int(108_000), time_base)
+}
+
+/// Whether a damaged composition offset puts a frame of an MP4 or MOV file
+/// further from its decode time than FFmpeg believes. FFmpeg then loses the
+/// times of the whole track.
+fn times_lost(video: &VideoStream) -> Option<bool> {
+    let longest = longest_jump(video.time_base)?;
+    Some(
+        video.container != Container::Matroska
+            && video.packets.iter().any(|p| {
+                p.dts
+                    .is_some_and(|dts| i128::from(p.pts.abs_diff(dts)) > longest)
+            }),
+    )
+}
+
+/// The presented frames' times by timestamp, in decode order where several
+/// have the same; the inner `None` when one has no known time, the outer
+/// when a number is out of range. `start_pts` is what `ffprobe` prints for
+/// the stream, and `stated` the rate its own clock gives. `as_listed` keeps
+/// the times of the packet list.
+fn frame_times(
+    video: &VideoStream,
+    file_start: Rational,
+    start_pts: Option<i64>,
+    rate: Rational,
+    stated: Option<(u64, u64)>,
+    as_listed: bool,
+) -> Option<Option<FrameTimes>> {
+    let time_base = video.time_base;
+    let one_frame = ticks(
+        Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
+        time_base,
+    )?;
+    let matroska = video.container == Container::Matroska;
+    // What a sample of duration 0 lasts.
+    let empty = if matroska {
+        one_frame
+    } else if time_base.checked_lt(Rational::new(1, 1000)?)? {
+        match stated {
+            Some((n, d)) => ticks(Rational::new(i128::from(d), n)?, time_base)?,
+            None => one_frame,
+        }
+    } else {
+        1
+    };
+    // FFmpeg takes a longer jump between two Matroska frames for an error
+    // of the clock, and closes it.
+    let matroska = matroska && !as_listed;
+    let longest_jump = longest_jump(time_base)?;
+    let file_start = ticks(file_start, time_base)?;
+    // Where an edit starts inside a frame, FFmpeg drops that frame and
+    // starts the stream at the next one.
+    let skipped = match (start_pts, video.packets.iter()) {
+        (Some(start_pts), packets) if !matroska && !as_listed => packets
+            .filter(|p| p.presented)
+            .filter_map(|p| ticks(p.time?, time_base))
+            .filter(|time| *time >= 0)
+            .min()
+            .and_then(|first| first.checked_sub(i128::from(start_pts).checked_sub(file_start)?))
+            .filter(|skipped| *skipped > 0)
+            .unwrap_or(0),
+        _ => 0,
+    };
+    // Without composition offsets, FFmpeg reads the durations of a cut track
+    // from the start of its tables, not from the sample it starts at.
+    let unread = if matroska || video.packets.iter().any(|p| p.dts != Some(p.pts)) {
+        0
+    } else {
+        let first = video.packets.iter().position(|p| p.presented);
+        video
+            .packets
+            .iter()
+            .take(first.unwrap_or(0).saturating_add(1))
+            .rposition(|p| p.keyframe)
+            .unwrap_or(0)
+    };
+    let split = split_into_frames(video);
+    let durations = video.packets.iter().map(|p| p.duration.filter(|_| !split));
+    let mut times = FrameTimes::new();
+    let mut closed = 0_i128;
+    let mut expected = None;
+    let listed = video.packets.iter().skip(unread).zip(durations);
+    for (packet, duration) in listed.filter(|(p, _)| p.presented) {
+        let Some(time) = packet.time else {
+            return Some(None);
+        };
+        // A Matroska file does not start with the priming of its audio,
+        // which `time` counts from.
+        let start = if matroska {
+            i128::from(packet.pts).checked_sub(file_start)?
+        } else {
+            ticks(time, time_base)?.checked_sub(skipped)?
+        };
+        let mut start = start.checked_sub(closed)?;
+        let duration = match duration.map(i128::from) {
+            None => one_frame,
+            Some(0) => empty,
+            Some(duration) => duration,
+        };
+        if let Some(expected) = expected.filter(|_| matroska) {
+            let jump = start.checked_sub(expected)?;
+            if jump > longest_jump {
+                closed = closed.checked_add(jump)?;
+                start = expected;
+            }
+        }
+        expected = Some(start.checked_add(duration)?);
+        times.entry(packet.pts).or_default().push_back(FrameTime {
+            start,
+            duration,
+            #[cfg(feature = "input-capture")]
+            shown: time,
+        });
+    }
+    Some(Some(times))
 }
 
 pub(super) fn write(
@@ -169,7 +482,18 @@ pub(super) fn write(
     if !video.warnings.is_empty() {
         return Err(unsupported("a video stream with ambiguous packet timing"));
     }
-    let rate = validate(command, &video)?;
+    let stated = stated_rate(&video);
+    let guessed_rate = report.guessed_rates.contains(&stream);
+    let listed = report.streams.get(stream);
+    let decoded_rate = listed.and_then(|s| s.decoded_rate(stated));
+    // How long FFmpeg takes a split frame to last changes within the stream
+    // when its rate isn't the listed one.
+    let unknown_rate = guessed_rate
+        || (split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate));
+    // Even times then show the rate.
+    let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
+    let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
+    let (source_rate, rate) = validate(command, &video, decoded_rate)?;
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
             !s.entries.iter().any(|(key, value)| {
@@ -179,28 +503,50 @@ pub(super) fn write(
     {
         return Err(unsupported("YUV4MPEG without known progressive frames"));
     }
-    let source_duration = times_rate(&video)?
-        .and_then(|r| Rational::new(i128::from(r.den), u64::try_from(r.num).ok()?));
-    let times: BTreeMap<_, _> = video
+    let delayed = video
         .packets
         .iter()
         .filter(|p| p.presented)
-        .map(|p| {
-            p.time
-                .map(|time| (p.pts, time))
-                .ok_or_else(|| unsupported("a video without known presentation times"))
-        })
-        .collect::<Result<_, _>>()?;
-    if command.frames.rate.is_some()
-        && times
-            .first_key_value()
-            .is_some_and(|(_, time)| time.num != 0)
-    {
+        .min_by_key(|p| p.pts)
+        .and_then(|p| p.time)
+        .is_some_and(|time| time.num != 0);
+    if command.frames.rate.is_some() && delayed {
         return Err(unsupported(
             "frame-rate selection with a delayed video start",
         ));
     }
-    let (start, end) = checked(clip_range(command, Rational::from_int(0)))?;
+    let start = if start_unknown(report, &video) {
+        Rational::from_int(0)
+    } else {
+        report
+            .decoded_start
+            .and_then(|us| Rational::new(us.into(), 1_000_000))
+            .unwrap_or_else(|| input_start(report))
+    };
+    let start_pts = report.streams.get(stream).and_then(Stream::start_pts);
+    let delay = report.streams.get(stream).and_then(reordering).unwrap_or(0);
+    let times = checked(frame_times(
+        &video,
+        start,
+        start_pts,
+        source_rate,
+        stated,
+        each_once,
+    ))?
+    .ok_or_else(|| unsupported("a video without known presentation times"))?;
+    let (input, output) = checked(windows(command, video.time_base))?;
+    let span = checked(output_span(command))?;
+    let mut pacer = checked(Pacer::new(
+        video.time_base,
+        rate,
+        input,
+        output,
+        span,
+        report.streams.len() == 1,
+    ))?;
+    if each_once {
+        pacer.write_each_once();
+    }
     let this = std::env::current_exe().ok();
     let threads = command
         .encoding
@@ -217,6 +563,7 @@ pub(super) fn write(
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
     let mut decoder = opened.decoder;
+    let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -224,12 +571,12 @@ pub(super) fn write(
         pixel_aspect: video.pixel_aspect,
         quarter_turns: video.quarter_turns,
         times,
-        start,
-        end,
+        believed: Believed::new(video.container, &video.packets, skipped, delay),
+        pacer,
         rate,
-        source_duration,
         count: 0,
-        last_time: None,
+        last: None,
+        header: None,
         shape: None,
         input_shape: None,
         continuous: None,
@@ -295,6 +642,7 @@ pub(super) fn write(
         }
     }
     drop(decoder);
+    run.finish()?;
     if command.muxer != Muxer::Image2 {
         if command.muxer == Muxer::Yuv4mpeg && run.count == 0 {
             return Err(unsupported("YUV4MPEG output without a selected frame"));
@@ -320,13 +668,13 @@ struct Run<'a> {
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
     quarter_turns: u8,
-    times: BTreeMap<i64, Rational>,
-    start: Rational,
-    end: Option<Rational>,
-    rate: Option<Rational>,
-    source_duration: Option<Rational>,
+    times: FrameTimes,
+    believed: Believed,
+    pacer: Pacer,
+    rate: Rational,
     count: u64,
-    last_time: Option<Rational>,
+    last: Option<Last>,
+    header: Option<String>,
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
     continuous: Option<Continuous>,
@@ -340,14 +688,18 @@ impl Run<'_> {
             .frames
             .limit
             .is_some_and(|limit| self.count >= limit)
-            || self
-                .end
-                .zip(self.last_time)
-                .is_some_and(|(end, last)| last.checked_lt(end) == Some(false))
+            || self.pacer.done()
     }
 
     fn take(&mut self, frame: Frame) -> Result<(), Stop> {
-        match self.take_frame(frame) {
+        let taken = self.take_frame(frame);
+        self.kept_from_ffmpeg(taken)
+    }
+
+    /// `result`, but no refusal once output is written: FFmpeg must not
+    /// start the command again.
+    fn kept_from_ffmpeg(&self, result: Result<(), Stop>) -> Result<(), Stop> {
+        match result {
             Err(Stop::Refused(Refusal::NotNative(reason))) if self.count > 0 => Err(decode_error(
                 coreav_decode::Error::new(coreav_decode::ErrorKind::InvalidData, reason.message),
             )),
@@ -355,7 +707,7 @@ impl Run<'_> {
         }
     }
 
-    fn take_frame(&mut self, mut frame: Frame) -> Result<(), Stop> {
+    fn take_frame(&mut self, frame: Frame) -> Result<(), Stop> {
         if self.complete() {
             return Ok(());
         }
@@ -365,33 +717,69 @@ impl Run<'_> {
                 "a decoded frame without a presentation timestamp",
             ))
         })?;
-        let Some(&time) = self.times.get(&pts) else {
+        let Some(times) = self.times.get_mut(&pts) else {
             return Ok(());
         };
-        self.last_time = Some(time);
-        if checked(time.checked_lt(self.start))?
-            || self
-                .end
-                .is_some_and(|end| time.checked_lt(end) != Some(true))
-        {
+        let next = if times.len() > 1 {
+            times.pop_front()
+        } else {
+            times.front().copied()
+        };
+        let Some(mut time) = next else {
+            return Ok(());
+        };
+        let believed = self.believed.take(pts);
+        let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
+        time.start = checked(time.start.checked_add(correction))?;
+        let Some(writes) = checked(self.pacer.take(time.start, time.duration))? else {
+            return Ok(());
+        };
+        let previous = if self.last.is_some() {
+            writes.previous
+        } else {
+            0
+        };
+        self.write_last(previous)?;
+        self.last = Some(Last::Decoded(frame));
+        let current = writes.previous.saturating_sub(previous);
+        self.write_last(current.saturating_add(writes.current))
+    }
+
+    /// Repeats the last frame where FFmpeg does at the end of the input.
+    fn finish(&mut self) -> Result<(), Stop> {
+        if self.last.is_none() {
             return Ok(());
         }
-        if let Some(rate) = self.command.frames.rate {
-            let negative = checked(Rational::new(
-                checked(self.start.num.checked_neg())?,
-                self.start.den,
-            ))?;
-            let relative = checked(time.checked_add(negative))?;
-            let position = multiply(relative, rate)?;
-            let duration = self
-                .source_duration
-                .ok_or_else(|| unsupported("unknown frame rate"))?;
-            let end = checked(position.checked_add(multiply(duration, rate)?))?;
-            let delta = checked(end.checked_add(Rational::from_int(-i128::from(self.count))))?;
-            if checked(delta.checked_lt(checked(Rational::new(-11, 10))?))? {
-                return Ok(());
+        let times = checked(self.pacer.finish())?;
+        let written = self.write_last(times);
+        self.kept_from_ffmpeg(written)
+    }
+
+    /// Writes the last frame `times` times. It is converted and encoded
+    /// once.
+    fn write_last(&mut self, times: u64) -> Result<(), Stop> {
+        for _ in 0..times {
+            if self
+                .command
+                .frames
+                .limit
+                .is_some_and(|limit| self.count >= limit)
+            {
+                break;
             }
+            let image = match self.last.take() {
+                Some(Last::Decoded(frame)) => self.encode(frame)?,
+                Some(Last::Encoded(image)) => image,
+                None => break,
+            };
+            self.write_image(&image)?;
+            self.count += 1;
+            self.last = Some(Last::Encoded(image));
         }
+        Ok(())
+    }
+
+    fn encode(&mut self, mut frame: Frame) -> Result<Encoded, Stop> {
         let input_shape = (frame.width(), frame.height(), frame.format());
         if self.input_shape.is_some_and(|old| old != input_shape) {
             return Err(decode_error(coreav_decode::Error::new(
@@ -486,17 +874,19 @@ impl Run<'_> {
                 "video dimensions or pixel format changed",
             ))));
         }
-        let header = if self.shape.is_none() && self.command.muxer == Muxer::Yuv4mpeg {
-            Some(self.y4m(&picture, &frame.color)?)
-        } else {
-            None
-        };
+        if self.shape.is_none() && self.command.muxer == Muxer::Yuv4mpeg {
+            self.header = Some(self.y4m(&picture, &frame.color)?);
+        }
         self.shape = Some(shape);
         #[cfg(feature = "input-capture")]
         if let Some(capture) = &mut self.capture {
+            let (pts, time) = frame
+                .pts
+                .and_then(|pts| Some((pts, self.times.get(&pts)?.front()?.shown)))
+                .ok_or_else(|| unsupported("a video without known presentation times"))?;
             capture.picture(&picture, pts, time, pixel_name(input_shape.2), &frame.color)?;
         }
-        let bytes = match self.encoder {
+        Ok(match self.encoder {
             VideoEncoder::Png => Encoded::Bytes(
                 coreav_thumbnail::encode_png_with_aspect(&picture, self.aspect())
                     .map_err(image_error)?,
@@ -504,8 +894,11 @@ impl Run<'_> {
             VideoEncoder::Bmp => {
                 Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
             }
-            VideoEncoder::Rawvideo => Encoded::Raw(&picture),
-        };
+            VideoEncoder::Rawvideo => Encoded::Raw(picture),
+        })
+    }
+
+    fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
         if self.command.muxer == Muxer::Image2 {
             let path = if self.command.frames.update {
                 PathBuf::from(&self.command.output)
@@ -533,7 +926,7 @@ impl Run<'_> {
                 check_placed_output(self.command, &path)?
             };
             output::to_file(&path, force, |out| {
-                bytes.write(|chunk| out.write_all(chunk).map_err(|e| WriteFailure::output(&e)))
+                image.write(|chunk| out.write_all(chunk).map_err(|e| WriteFailure::output(&e)))
             })?;
             #[cfg(feature = "input-capture")]
             if let Some(capture) = &mut self.capture {
@@ -544,16 +937,15 @@ impl Run<'_> {
                 self.continuous = Some(Continuous::open(self.command)?);
             }
             if let Some(output) = &mut self.continuous {
-                if let Some(header) = header {
+                if let Some(header) = self.header.take() {
                     output.write(header.as_bytes())?;
                 }
                 if self.command.muxer == Muxer::Yuv4mpeg {
                     output.write(b"FRAME\n")?;
                 }
-                bytes.write(|chunk| output.write(chunk))?;
+                image.write(|chunk| output.write(chunk))?;
             }
         }
-        self.count += 1;
         Ok(())
     }
 
@@ -581,9 +973,6 @@ impl Run<'_> {
             } => "mono",
             _ => return Err(unsupported("a pixel format outside 8-bit planar YUV4MPEG")),
         };
-        let rate = self
-            .rate
-            .ok_or_else(|| unsupported("YUV4MPEG without a known frame rate"))?;
         let (a, b) = self.aspect().unwrap_or((0, 0));
         let range = match color.full_range {
             Some(true) => " XCOLORRANGE=FULL",
@@ -594,8 +983,8 @@ impl Run<'_> {
             "YUV4MPEG2 W{} H{} F{}:{} Ip A{a}:{b} C{chroma}{range}\n",
             picture.width(),
             picture.height(),
-            rate.num,
-            rate.den
+            self.rate.num,
+            self.rate.den
         ))
     }
 
@@ -642,12 +1031,19 @@ fn pixel_name(format: PixelFormat) -> String {
     }
 }
 
-enum Encoded<'a> {
-    Bytes(Vec<u8>),
-    Raw(&'a Picture),
+/// The last frame taken, kept because it may be written again: decoded
+/// until it is first written, then as the bytes written.
+enum Last {
+    Decoded(Frame),
+    Encoded(Encoded),
 }
 
-impl Encoded<'_> {
+enum Encoded {
+    Bytes(Vec<u8>),
+    Raw(Picture),
+}
+
+impl Encoded {
     fn write<E>(&self, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         match self {
             Self::Bytes(bytes) => write(bytes),
@@ -806,23 +1202,60 @@ mod tests {
             )
             .unwrap();
             let mut actual = Vec::new();
-            Encoded::Raw(&picture)
-                .write(|chunk| {
-                    assert!(picture.planes().iter().any(|plane| {
-                        let start = plane.data().as_ptr() as usize;
-                        let address = chunk.as_ptr() as usize;
-                        address >= start && address + chunk.len() <= start + plane.data().len()
-                    }));
-                    actual.extend_from_slice(chunk);
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
+            let raw = Encoded::Raw(picture.clone());
+            let Encoded::Raw(picture) = &raw else {
+                unreachable!()
+            };
+            raw.write(|chunk| {
+                assert!(picture.planes().iter().any(|plane| {
+                    let start = plane.data().as_ptr() as usize;
+                    let address = chunk.as_ptr() as usize;
+                    address >= start && address + chunk.len() <= start + plane.data().len()
+                }));
+                actual.extend_from_slice(chunk);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
             assert_eq!(actual, (1..=12).collect::<Vec<_>>());
-            assert_eq!(
-                Encoded::Raw(&picture).write(|_| Err("closed pipe")),
-                Err("closed pipe")
-            );
+            assert_eq!(raw.write(|_| Err("closed pipe")), Err("closed pipe"));
         }
+    }
+
+    /// The timestamps believed for frames that a decoder gives back `delay`
+    /// packets late, from each packet's timestamp and decode time. The
+    /// `skipped` packets after the first give no frame.
+    fn believed(packets: &[(i64, i64)], skipped: usize, delay: usize) -> Vec<i64> {
+        let packets: Vec<_> = packets
+            .iter()
+            .map(|&(pts, dts)| StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: Some(dts),
+                duration: None,
+                keyframe: false,
+                presented: true,
+            })
+            .collect();
+        let mut believed = Believed::new(Container::Mp4, &packets, skipped, delay);
+        let rest = packets.iter().skip(1).skip(skipped);
+        let mut shown: Vec<_> = packets.iter().take(1).chain(rest).map(|p| p.pts).collect();
+        if delay > 0 {
+            shown.sort_unstable();
+        }
+        shown.into_iter().map(|pts| believed.take(pts)).collect()
+    }
+
+    #[test]
+    fn decode_times_replace_timestamps_that_stop_increasing() {
+        let jump = [(0, 0), (1, 1), (9, 2), (3, 3), (4, 4)];
+        assert_eq!(believed(&jump, 0, 0), [0, 1, 9, 3, 4]);
+        let back = [(5, 0), (6, 1), (2, 2), (8, 3), (9, 4)];
+        assert_eq!(believed(&back, 0, 0), [5, 6, 2, 3, 4]);
+        // Decode times later than their frames count from before 0.
+        let repeated = [(0, 0), (3, 0), (1, 1), (0, 2), (2, 3), (4, 4)];
+        assert_eq!(believed(&repeated, 0, 2), [0, 0, 1, 2, 3, 4]);
     }
 
     #[test]
@@ -837,19 +1270,29 @@ mod tests {
         .unwrap();
         let original_shape = (2, 2, PixelFormat::Rgb24);
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::H264);
+        let time_base = Rational::new(1, 5).unwrap();
+        let (rate, window) = (command.frames.rate.unwrap(), Window::default());
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        assert_eq!(pacer.take(0, 15).unwrap().unwrap().current, 3);
+        let time = |start| FrameTime {
+            start,
+            duration: 1,
+            #[cfg(feature = "input-capture")]
+            shown: Rational::from_int(0),
+        };
         let mut run = Run {
             command: &command,
             stream: &stream,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             quarter_turns: 0,
-            times: BTreeMap::from([(0, Rational::from_int(1)), (1, Rational::from_int(2))]),
-            start: Rational::from_int(0),
-            end: None,
-            rate: command.frames.rate,
-            source_duration: Rational::new(1, 5),
+            times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+            believed: Believed::default(),
+            pacer,
+            rate,
             count: 3,
-            last_time: None,
+            last: None,
+            header: None,
             shape: Some(original_shape),
             input_shape: Some(original_shape),
             continuous: None,

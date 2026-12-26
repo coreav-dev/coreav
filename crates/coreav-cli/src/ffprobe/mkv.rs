@@ -1063,31 +1063,37 @@ fn report(
         })
         .max()
         .filter(|_| !undecoded);
-    let starts: Vec<Option<i64>> = segment
-        .tracks
-        .iter()
-        .zip(infos)
-        .zip(early)
-        .map(|((_, info), e)| {
-            let first = e.packets.first()?;
-            if window.is_some_and(|w| first.2 > w) {
-                return None;
-            }
-            start_pts(e, info)
-        })
-        .collect();
-    let earliest = |media: bool| {
-        let tracks = segment.tracks.iter().zip(&starts);
+    let starts_from = |decoded: bool| -> Vec<Option<i64>> {
+        let tracks = segment.tracks.iter().zip(infos).zip(early);
         tracks
-            .filter(|(track, _)| matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media)
-            .filter_map(|(_, start)| to_micros((*start)?, tb))
-            .min()
+            .map(|((track, info), e)| {
+                let first = e.packets.first()?;
+                if window.is_some_and(|w| first.2 > w) {
+                    return None;
+                }
+                start_pts(e, info, decoded.then_some((track, tb)))
+            })
+            .collect()
     };
-    // `ffprobe` replaces the time of a subtitle packet before 0, which then
-    // seldom sets the start of the file.
-    let media = earliest(true);
-    let other = earliest(false).filter(|start| *start >= 0 || media.is_none());
-    let format_start = super::format_start(media, other);
+    let earliest = |starts: &[Option<i64>]| {
+        let of = |media: bool| {
+            let tracks = segment.tracks.iter().zip(starts);
+            tracks
+                .filter(|(track, _)| {
+                    matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media
+                })
+                .filter_map(|(_, start)| to_micros((*start)?, tb))
+                .min()
+        };
+        // `ffprobe` replaces the time of a subtitle packet before 0, which
+        // then seldom sets the start of the file.
+        let media = of(true);
+        let other = of(false).filter(|start| *start >= 0 || media.is_none());
+        super::format_start(media, other)
+    };
+    let starts = starts_from(false);
+    let format_start = earliest(&starts);
+    report.decoded_start = earliest(&starts_from(true)).filter(|us| Some(*us) != format_start);
     let duration_us = format_duration(segment);
     // Every track is kept (`Allowlist::any`), so none is dropped.
     for ((track, info), start) in segment.tracks.iter().zip(infos).zip(&starts) {
@@ -1106,6 +1112,10 @@ fn report(
                 duration: duration_us.map(|us| from_micros(us, tb)),
             },
         };
+        let slow = track.default_duration.is_some_and(|ns| ns >= GUESSED_FROM);
+        if track.kind == TrackKind::Video && (slow || !info.rates.declared) {
+            report.guessed_rates.push(report.streams.len());
+        }
         report
             .streams
             .push(stream(&meta, track, info, index, timing, tb));
@@ -1245,20 +1255,41 @@ fn to_micros(ticks: i64, (num, den): (i64, i64)) -> Option<i64> {
 /// at its first block's own timestamp, which the presentation time is
 /// that delay before (RFC 9559 5.1.4.1.25). `ffprobe` leaves the delay out
 /// only from 0 on: a stream whose first block is before 0 starts at the
-/// presentation time.
-fn start_pts(early: &Early, info: &Info) -> Option<i64> {
+/// presentation time. With `decoded`, the track and its time base, it is the
+/// start `ffmpeg` counts from: pictures that can't be decoded after a cut
+/// don't count, and Opus has its `CodecDelay` counted at the input rate that
+/// the track states.
+fn start_pts(early: &Early, info: &Info, decoded: Option<(&Track, (i64, i64))>) -> Option<i64> {
     if info.skip > 0 {
         let (first, _, _) = early.packets.first()?;
-        return first.pts.map(|pts| match first.block_timestamp {
-            block if block < 0 => pts,
-            block => block,
-        });
+        let stated = decoded
+            .filter(|(track, _)| track.codec == Codec::Opus)
+            .and_then(|(track, tb)| Some((track.audio?.sample_rate()?, tb)));
+        let pts = first.pts?;
+        let block = match stated {
+            Some((rate, tb)) => pts.checked_add(rounded_ticks(info.skip, rate, tb)?)?,
+            None => first.block_timestamp,
+        };
+        return Some(if block < 0 { pts } else { block });
     }
     let n = info.delay.map_or(1, |d| d as usize + 1);
+    let first = early.packets.first().filter(|(p, _, _)| p.keyframe);
+    let first = first.and_then(|(p, _, _)| p.pts);
+    let skipped = |pts: Option<i64>, head: &[u8]| {
+        decoded.is_some_and(|(track, _)| match track.codec {
+            Codec::H264 => pts < first,
+            Codec::Hevc => track
+                .codec_private
+                .as_deref()
+                .is_some_and(|hvcc| super::video::hevc_skipped_leading(hvcc, head)),
+            _ => false,
+        })
+    };
     early
         .packets
         .iter()
         .take(n)
+        .filter(|(p, head, _)| !skipped(p.pts, head))
         .filter_map(|(p, _, _)| p.pts)
         .min()
 }
@@ -1585,7 +1616,19 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// first to its nearest frame; the lower rate on a tie), when that variance
 /// is under 0.01;
 /// else the base rate of the intervals.
-pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Estimate> {
+pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
+    estimate_rate_on(times, tb, 0.75, &[0.0])
+}
+
+/// [`estimate_rate`] among the standard rates whose frames cover at least
+/// `cover` of the intervals, on the best of the grids `shifts` of a frame
+/// from the first time.
+pub(super) fn estimate_rate_on(
+    times: &[i64],
+    (num, den): (i64, i64),
+    cover: f64,
+    shifts: &[f64],
+) -> Option<Estimate> {
     let first = *times.first()?;
     let last = *times.last()?;
     let deltas: Vec<i64> = times
@@ -1616,18 +1659,20 @@ pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Est
     for (n, d) in standard_rates() {
         #[allow(clippy::cast_precision_loss)]
         let fps = n as f64 / d as f64;
-        if fps * span < 0.75 * count {
+        if fps * span < cover * count {
             continue;
         }
         #[allow(clippy::cast_precision_loss)]
         let frames = |ticks: i64| ticks as f64 * tick * fps;
-        let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
-            let x = frames(t.saturating_sub(first));
-            let e = x - x.round();
-            (s + e, q + e * e)
+        let error = shifts.iter().fold(f64::INFINITY, |best, shift| {
+            let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
+                let x = frames(t.saturating_sub(first)) + shift;
+                let e = x - x.round();
+                (s + e, q + e * e)
+            });
+            let mean = sum / count;
+            best.min(squares / count - mean * mean)
         });
-        let mean = sum / count;
-        let error = squares / count - mean * mean;
         // A tie (the exact grids of a rate and of its multiples) keeps the
         // lower rate.
         if best.is_none_or(|(_, e)| error < e - 1e-9) {
@@ -1655,7 +1700,7 @@ pub(super) fn estimate_fraction(e: Estimate) -> (u64, u64) {
 /// the time base is half a millisecond or finer; else 41, or from the
 /// 32nd on, the first whose time, less two frames of the rate estimated
 /// up to it, is 5 seconds or more past the first.
-fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
+pub(super) fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     let fine = tb.1 >= tb.0.saturating_mul(2000);
     let cap = if fine { 21 } else { RATE_PACKETS };
     if fine || times.len() < 32 {
@@ -1681,6 +1726,11 @@ fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     }
     times.len().min(cap)
 }
+
+/// From which `DefaultDuration` on, in nanoseconds, FFmpeg guesses the rate
+/// all the same: crafted files that state 5 frames a second or fewer report
+/// another `r_frame_rate`, those that state 5.001 the stated one.
+const GUESSED_FROM: u64 = 200_000_000;
 
 /// What `ffprobe` shows of a video stream's frame rate and the durations
 /// of its packets.

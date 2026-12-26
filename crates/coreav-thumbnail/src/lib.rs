@@ -575,7 +575,7 @@ pub struct StreamPacket {
     /// Decode timestamp in the same units, when the container has one.
     pub dts: Option<i64>,
     /// Duration in the same units, when known: MP4, the decode duration;
-    /// Matroska, `BlockDuration`, else `DefaultDuration` rounded to a tick.
+    /// Matroska, `BlockDuration`, else `DefaultDuration` in whole ticks, rounded down.
     pub duration: Option<u64>,
     /// A sync sample (MP4) or a keyframe (Matroska).
     pub keyframe: bool,

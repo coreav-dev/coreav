@@ -715,6 +715,12 @@ pub(super) fn probe<S: Source>(
                 entries: vec![("side_data_type", s("Encryption initialization data"))],
             });
         }
+        if track.kind == TrackKind::Video
+            && movie.has_fragments()
+            && head.decode_times.len() < RATE_SKIP_FROM
+        {
+            report.guessed_rates.push(report.streams.len());
+        }
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
@@ -777,6 +783,13 @@ pub(super) fn probe<S: Source>(
         })
         .collect();
     let (start, duration) = span(&spans);
+    let mut decoded = spans.clone();
+    for (track, (.., start, _)) in movie.tracks.iter().zip(&mut decoded) {
+        if start_lost(movie, track, &mut *source, limits) {
+            *start = None;
+        }
+    }
+    report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);
     report.format = format(
         movie,
         &probed,
@@ -1203,6 +1216,56 @@ pub(super) struct Head {
     /// The decode times of the first packets, in ticks.
     decode_times: Vec<i64>,
     first_duration: Option<u32>,
+}
+
+/// Whether `ffmpeg` counts a track's start from the file's: it knows where
+/// AC-3 and E-AC-3 start only from the second packet, and stops looking once
+/// it has read five seconds of video. It reads packets by decode time, but
+/// takes those stored earlier in the file first, up to one second ahead.
+fn start_lost<S: Source>(movie: &Movie, track: &Track, source: &mut S, limits: &Limits) -> bool {
+    if !matches!(track.description.codec, Codec::Ac3 | Codec::Eac3) {
+        return false;
+    }
+    let mut budget = Budget::new(limits);
+    let second = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(mut packets) => match packets.nth(1) {
+            Some(Ok(packet)) => Some((packet.dts, packet.offset)),
+            Some(Err(_)) => return false,
+            None => None,
+        },
+        Err(_) => return false,
+    };
+    let ticks = |seconds: i64, track: &Track| seconds.checked_mul(track.timescale.into());
+    // Before four seconds it is read in time wherever it is stored.
+    if second.is_some_and(|(dts, _)| ticks(4, track).is_none_or(|early| dts < early)) {
+        return false;
+    }
+    movie
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .any(|video| {
+            let Some(enough) = ticks(5, video) else {
+                return false;
+            };
+            let mut budget = Budget::new(limits);
+            let Ok(packets) = movie.packets(video.index, &mut *source, limits, &mut budget) else {
+                return false;
+            };
+            let read_before = |dts: i64, offset: u64| {
+                let Some((second, stored)) = second else {
+                    return true;
+                };
+                let behind = i128::from(dts) * i128::from(track.timescale);
+                let ahead = i128::from(second) + i128::from(track.timescale);
+                offset < stored && behind <= ahead * i128::from(video.timescale)
+            };
+            let mut first = None;
+            packets
+                .map_while(Result::ok)
+                .find(|p| p.dts.saturating_sub(*first.get_or_insert(p.dts)) >= enough)
+                .is_some_and(|p| read_before(p.dts, p.offset))
+        })
 }
 
 pub(super) fn head<S: Source>(
@@ -2388,6 +2451,12 @@ const RATE_TIMES: std::ops::Range<usize> = 3..99;
 /// 17 to 21 frames only those after the 4th time.
 const RATE_SKIP_FROM: usize = 17;
 
+/// From how many of a fragmented track's first decode times `ffprobe`
+/// guesses the rate: 20, or 40 in a time base coarser than 1/2,000 s.
+fn fragment_rate_times(timescale: u32) -> usize {
+    if timescale < 2_000 { 40 } else { 20 }
+}
+
 /// Below how many intervals a second the step every interval of the
 /// window is a whole number of is the rate itself: crafted files whose
 /// intervals share a step of 181 ticks of a 90 kHz clock (497 a second)
@@ -2429,27 +2498,41 @@ pub(super) fn video_rates(
             "1/0".to_owned()
         }
     } else {
+        // An H.264 field, or an H.265 picture.
         let tick = info
             .frame_rate
-            .filter(|_| codec_name(movie, track).as_deref() == Some("h264"))
-            .map(|(n, d)| (n, d / 2));
-        real_rate(&head.decode_times, track.timescale, tick).unwrap_or_else(|| "0/0".to_owned())
+            .and_then(|(n, d)| match codec_name(movie, track).as_deref() {
+                Some("h264") => Some((n, d / 2)),
+                Some("hevc") => Some((n, d)),
+                _ => None,
+            });
+        let read = if movie.has_fragments() {
+            let first = fragment_rate_times(track.timescale);
+            head.decode_times.get(..first)
+        } else {
+            None
+        };
+        real_rate(read.unwrap_or(&head.decode_times), track.timescale, tick)
+            .unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
 
 /// `r_frame_rate`, `ffprobe`'s guess at the base frame rate, from the
 /// decode times of [`RATE_TIMES`]: the rate of the step every interval
-/// is a whole number of when that is a slow one ([`STEP_RATES`]), else
-/// the estimate the
+/// is a whole number of when that is a slow one ([`STEP_RATES`]) and the
+/// track has [`RATE_SKIP_FROM`] frames (shorter crafted tracks report a
+/// standard rate near it), else the estimate the
 /// Matroska builder uses too (`mkv::estimate_rate`: the exact rate of
 /// equal intervals, else the standard rate whose grid the times fit). When
-/// no standard rate fits uneven intervals it is the rate of the H.264
+/// no standard rate fits uneven intervals it is the rate of the H.264 or H.265
 /// clock's `tick` (`time_scale` over `num_units_in_tick`), else of the
 /// timescale: crafted files whose intervals share a step of 30 to 180
 /// ticks of a 90 kHz clock report `90000/1` without timing in their
 /// sequence parameter sets, and with it, whatever the step, the rate of
-/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000).
+/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000),
+/// unless that is above the timescale (1 in 12,801 on a 12,800 Hz clock
+/// reports `12800/1`).
 fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
@@ -2465,13 +2548,30 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
             _ => None,
         })
         .fold(0, compat::gcd);
-    if step > 0 && u64::from(timescale) < STEP_RATES.saturating_mul(step) {
+    if times.len() >= RATE_SKIP_FROM
+        && step > 0
+        && u64::from(timescale) < STEP_RATES.saturating_mul(step)
+    {
         return rate(u64::from(timescale), step);
     }
-    match super::mkv::estimate_rate(window, (1, i64::from(timescale.max(1))))? {
+    let tb = (1, i64::from(timescale.max(1)));
+    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5]);
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let guess = match estimate(all)? {
+        super::mkv::Estimate::Base(_, _, false) => estimate(
+            times
+                .get(..super::mkv::rate_window(times, tb))
+                .unwrap_or(times),
+        )?,
+        guess => guess,
+    };
+    match guess {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
-            let (n, d) = tick.unwrap_or((u64::from(timescale), 1));
+            let ticks = (u64::from(timescale), 1);
+            let (n, d) = tick
+                .filter(|(n, d)| *n <= ticks.0.saturating_mul(*d))
+                .unwrap_or(ticks);
             rate(n, d)
         }
     }
@@ -5088,8 +5188,19 @@ mod tests {
         let uneven: Vec<i64> = (0..60).map(|i| 90 * (15 + (i * 7) % 46)).collect();
         assert_eq!(rate(&uneven, None).as_deref(), Some("90000/1"));
         assert_eq!(rate(&uneven, Some((50, 1))).as_deref(), Some("50/1"));
+        assert_eq!(rate(&uneven, Some((90_001, 1))).as_deref(), Some("90000/1"));
         // Equal intervals are their own rate.
         assert_eq!(rate(&[150; 40], Some((50, 1))).as_deref(), Some("600/1"));
+        // Slow steps are the rate of a long track; a short one has the
+        // standard rate near it.
+        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None);
+        assert_eq!(rate(&[640, 3840]).as_deref(), Some("25/3"));
+        assert_eq!(rate(&[1216, 1520]).as_deref(), Some("21/2"));
+        let mut gap = vec![656; 15];
+        gap[4] = 6560;
+        assert_eq!(rate(&gap).as_deref(), Some("293/12"));
+        gap.extend([656; 9]);
+        assert_eq!(rate(&gap).as_deref(), Some("1000/41"));
     }
 
     /// The rotations the pinned `ffprobe` printed for these matrices.

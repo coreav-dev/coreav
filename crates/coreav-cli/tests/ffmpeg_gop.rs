@@ -219,9 +219,32 @@ fn an_existing_output_kept_by_n_ends_as_ffmpeg_does() {
         assert_eq!(codes, [Some(0); 2], "{options:?}");
     }
     assert_eq!(std::fs::read(dir.join("ten.mp4")).unwrap(), source);
-    let numbered = native(dir, &["-n"], "ten.mp4", &["-frames:v", "1"], "kept%d.png");
+    let coreav = |options: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command
+            .args(["ffmpeg", "-n", "-i"])
+            .args(options)
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .env("COREAV_FALLBACK", test_oracle::require().ffmpeg())
+            .current_dir(dir);
+        bounded::output(&mut command, None, LIMIT).unwrap()
+    };
+    let numbered = coreav(&["ten.mp4", "-frames:v", "1", "kept%d.png"]);
     assert_eq!(numbered.status.code(), Some(2), "{numbered:?}");
+    let message = String::from_utf8_lossy(&numbered.stderr);
+    assert!(message.contains("already exists"), "{message}");
     assert_eq!(std::fs::read(dir.join("kept1.png")).unwrap(), b"kept");
+    // FFmpeg fails on an input it can't read before it looks at the output.
+    let options = ["kept.mp4", "-c:v", "libx264", "-g", "10", "kept.mp4"];
+    let unread = coreav(&options);
+    let mut ffmpeg = Command::new(test_oracle::require().ffmpeg());
+    ffmpeg.args(["-n", "-i"]).args(options).current_dir(dir);
+    let reference = bounded::output(&mut ffmpeg, None, LIMIT).unwrap();
+    assert!(!reference.status.success(), "{reference:?}");
+    assert_eq!(unread.status.code(), reference.status.code(), "{unread:?}");
+    assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
 }
 
 /// An encode with `-g`, with `-re` or to FLV that fails after its input is

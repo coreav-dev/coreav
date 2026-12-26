@@ -18,7 +18,7 @@ The thumbnail crate owns the image encoders. The existing PNG writer remains the
 
 BMP follows Microsoft's [BITMAPINFOHEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader): one plane, 24 bits per pixel, BI_RGB, positive height for bottom-up rows and DWORD row alignment. PNG retains the existing ISO/IEC 15948 writer, with channel-aware filter distances, big-endian 16-bit samples and an optional `pHYs` aspect ratio.
 
-Raw output accepts only the decoded pixel format. There is no new colour conversion or resampler. Images reuse CoreAV's existing RGB conversion. Output rates may drop frames, but may not require duplicated frames. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
+Raw output accepts only the decoded pixel format. There is no new colour conversion or resampler. Images reuse CoreAV's existing RGB conversion. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
 
 The packet reader supplies presentation seconds relative to the input start, including leading empty edits. Frame selection never treats a media timestamp as a presentation timestamp. This retains one optional rational per packet that the thumbnail planner already computed. Stream-copy commands add an output-family/default-codec check; their instruction-count guard and tolerance are unchanged.
 
@@ -26,7 +26,41 @@ The output loop drains ready frames before sending more packets. Pacing starts a
 
 Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. Image conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
 
-Output-rate selection is limited to a video starting at the input's time zero, with constant presentation spacing. Each frame is judged at its end time in output-rate ticks; it is dropped when that end is more than 1.1 ticks behind the next output tick. This reproduces the pinned oracle's observed frame choices at lower rates without adding duplicate frames. Higher rates and delayed video starts are refused.
+`-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
+
+## Constant output rate
+
+Images and raw video carry no times, so FFmpeg repeats and drops frames to keep the output at a constant rate, and so does CoreAV. The rules below were found by running the pinned FFmpeg on crafted clips.
+
+- **Rate.** It is `-r`, else the source's rate, the first of these that applies:
+  1. `avg_frame_rate`, when it is below 70 and `r_frame_rate` is above 210: the times share no useful step.
+  2. The rate an H.264 stream states in its own headers, when it is below 0.7 times `r_frame_rate` and `avg_frame_rate` is more than 10% away from `r_frame_rate`.
+  3. The `r_frame_rate` that `ffprobe` prints.
+- **Position.** `ahead` is a frame's time in output frames, less the number of the next output frame, and `reach` is `ahead` plus the frame's duration in output frames.
+- **Rounding.** FFmpeg rounds a frame's time and the output's `-ss`, each in output frames, to a multiple of 1/2^k of an output frame, an exact half up. k is 29 less the whole part of the base-2 logarithm of the output rate's numerator, in lowest terms, and at most 16: 1/65,536 at 25/1, 1/32,768 at 30000/1001, but 1/64 at an average rate of 8550000/142523. A frame that then lies between two output frames is placed 1/2^17 of an output frame later. The steps were measured by moving one frame of a clip until FFmpeg wrote it twice, at 31 average rates with numerators from 2^9 to 2^27. For small numerators they were measured with `-ss` about half an output frame before a frame: the rule gives FFmpeg's count for all 2,499 different cases, at 18 rates from 3 to 144 and 5 time scales.
+- **Drop.** A frame whose `reach` is below -1.1 is not written. It is still the one that a later gap repeats.
+- **Repeat.** A frame whose `reach` is above 1.1 gives `reach` output frames, rounded. When `ahead` is above 1.1, the first `ahead - 0.6` of them, rounded, repeat the frame before it. Any other frame is written once.
+- **End.** The last frame is repeated by the median of how often the last three frames repeated the one before them.
+- **Durations.** A frame without a stated duration lasts one frame at the source's rate, whatever `-r` says. That includes every frame of a VP9 track in MP4 or MOV, whose stated durations FFmpeg loses when it splits the packets. When an MP4 or MOV track without composition offsets starts at a later keyframe, the durations are still read from the first sample on.
+- **Start.** An MP4 or MOV file cut between keyframes keeps the frames before the cut, and its edit list hides them. Its times count from the first frame shown whole. In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
+  A Matroska file of one H.264 stream has no start time for FFmpeg when it has fewer than eight packets, or, with reordered frames, fewer than the reordering delay plus two; its times count from 0.
+  An H.264 or H.265 track cut into Matroska can begin with pictures that reference others before the cut: in H.264, those shown before the first keyframe, and in H.265 the RASL pictures (ITU-T H.265 7.4.2.2). They can't be decoded, and the file starts at the first picture that can. `coreav ffprobe` still counts them in its start time.
+  FFmpeg counts the `CodecDelay` of an Opus track in Matroska at the input rate the track states, not at 48 kHz: the usual 312 samples are 39 ms at 8 kHz. The file then starts later, by 32 ms in that case, and `coreav ffprobe` doesn't follow this either.
+  FFmpeg knows where an AC-3 or E-AC-3 track in MP4 or MOV starts only once it has read the second packet, and it stops looking after 5 seconds of video. When a file without an edit list was cut long before a keyframe, that packet comes too late, and the file starts with the video. FFmpeg reads packets by decode time, but takes those stored earlier in the file first, up to one second ahead, so in a fragmented file a gap of 4 seconds can be enough. With one fragment for each frame, FFmpeg keeps the start up to two frames longer than CoreAV.
+- **Trims.** `-ss` and `-t` choose frames by times rounded to the source's ticks. `-t` counts from the first frame chosen, and it also limits the number of output frames. A `-t` of less than half a tick rounds to 0 and chooses every frame: before `-i` it limits nothing, and after `-i` the number of output frames is the only limit.
+- **Damaged times.** In an MP4 or MOV file, once more presentation times than decode times failed to increase, the decode times are used.
+- **Large gaps.** A frame that asks for more than 3,240,000 output frames, 36 hours at 25 frames a second, is skipped. A jump of more than 108,000 seconds between two Matroska frames counts as an error of the clock and is closed. When a damaged composition offset puts a frame of an MP4 or MOV file more than 108,000 seconds from its decode time, FFmpeg loses the times of the whole track and drops most of its frames; CoreAV writes each frame once. A small file can still give a very large output, as with FFmpeg; `-frames:v` and `-t` limit it.
+
+The last frame is kept, decoded until it is first written and then as the bytes written, so a repeat costs neither a second decode nor more memory. `-fps_mode` and `-vsync` are not native for these outputs.
+
+Some differences from FFmpeg remain:
+
+- `r_frame_rate` is a guess when times are uneven. For 5 of 4,500 crafted MP4 tracks it differs from `ffprobe`'s, and a different number of frames can follow.
+- A Matroska track that states no frame duration also has a guessed rate, and the guess differs from FFmpeg's more often. When such a track is unevenly timed, each frame in the time window is written once instead of being repeated or left out.
+- The same holds for a Matroska track that states 5 frames a second or fewer, whose rate FFmpeg guesses all the same. It holds for even times too, so a late first frame isn't repeated from time 0. And it holds for a fragmented MP4 or MOV track of fewer than 17 frames.
+- An unevenly timed VP9 track in MP4 or MOV whose rate is its `avg_frame_rate` (the first rule above) is also written once per frame. How long FFmpeg takes such a frame to last changes within the stream.
+- In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
+- In a damaged file the two decoders can recover different frames.
 
 ## Local correctness comparison
 

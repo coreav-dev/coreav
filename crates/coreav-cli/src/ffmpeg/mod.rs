@@ -27,6 +27,8 @@ mod hls;
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
 pub mod native_h264;
+#[cfg(feature = "thumbnail")]
+mod pacing;
 mod pcm;
 mod raw_audio;
 mod several;
@@ -552,7 +554,10 @@ fn run_command(
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
         return Err(Stop::Failed(failure));
     };
-    also_an_input(&command, Path::new(&command.output), &[])?;
+    // With `-n` FFmpeg writes over nothing, and can fail on the input first.
+    if command.overwrite != Overwrite::No {
+        also_an_input(&command, Path::new(&command.output), &[])?;
+    }
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Err(Refusal::NotNative(NotNative::property(
@@ -3728,6 +3733,8 @@ mod tests {
     #[test]
     fn input_seek_preflight_refuses_unpreserved_context() {
         let report = Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3839,6 +3846,8 @@ mod tests {
     #[test]
     fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3936,6 +3945,8 @@ mod tests {
     fn pcm_mp4_rate_and_channel_exception_uses_effective_output_codecs() {
         use crate::ffprobe::model::Unit;
         let report = Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Audio,
                 attached_pic: false,
@@ -4031,6 +4042,8 @@ mod tests {
             side_data: Vec::new(),
         };
         let report = Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,
             long_tags_differ: false,
@@ -4091,6 +4104,8 @@ mod tests {
     fn implicit_aac_takes_verified_opus_without_changing_explicit_choices() {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
+            guessed_rates: Vec::new(),
+            decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,
             long_tags_differ: false,

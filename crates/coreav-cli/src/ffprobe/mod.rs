@@ -99,9 +99,45 @@ pub struct Stream {
 impl Stream {
     /// `r_frame_rate` as numerator and denominator, when both are nonzero.
     pub fn r_frame_rate(&self) -> Option<(u64, u64)> {
+        self.rate("r_frame_rate")
+    }
+
+    /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
+    /// output rate (`docs/design/frame-output.md`, "Constant output rate").
+    /// `stated` is the rate an H.264 stream's own clock gives.
+    pub fn decoded_rate(&self, stated: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let real = self.r_frame_rate()?;
+        let Some(average) = self.rate("avg_frame_rate") else {
+            return Some(real);
+        };
+        let less = |a: (u64, u64), a_times: u64, b: (u64, u64), b_times: u64| {
+            let product = |x: u64, y: u64, times: u64| {
+                (u128::from(x) * u128::from(y)).saturating_mul(u128::from(times))
+            };
+            product(a.0, b.1, a_times) < product(b.0, a.1, b_times)
+        };
+        if less((210, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
+            return Some(average);
+        }
+        let uneven = less(average, 10, real, 9) || less(real, 11, average, 10);
+        stated
+            .filter(|stated| uneven && less(*stated, 10, real, 7))
+            .or(Some(real))
+    }
+
+    /// `start_pts`, when known.
+    #[cfg(feature = "thumbnail")]
+    pub fn start_pts(&self) -> Option<i64> {
+        self.entries.iter().find_map(|(key, value)| match value {
+            Value::Int(pts) if *key == "start_pts" => Some(*pts),
+            _ => None,
+        })
+    }
+
+    fn rate(&self, key: &str) -> Option<(u64, u64)> {
         self.entries
             .iter()
-            .find(|(k, _)| *k == "r_frame_rate")
+            .find(|(k, _)| *k == key)
             .and_then(|(_, v)| match v {
                 Value::Str(text) => parse_rate(text),
                 _ => None,
@@ -344,6 +380,15 @@ pub struct Report {
     pub chapters: Vec<Chapter>,
     /// The programs.
     pub programs: Vec<Program>,
+    /// The Matroska video streams without a stated frame duration, or with a
+    /// long one, and the fragmented ISO ones of a few frames, whose `r_frame_rate` is a guess
+    /// that can differ from `ffprobe`'s.
+    pub guessed_rates: Vec<usize>,
+    /// Where the file starts in microseconds for `ffmpeg`, when that isn't
+    /// the start time above: after a cut of H.264 or H.265 in Matroska,
+    /// beside Opus in Matroska whose track states another rate than 48 kHz,
+    /// and beside AC-3 in MP4 whose second packet comes late.
+    pub decoded_start: Option<i64>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item

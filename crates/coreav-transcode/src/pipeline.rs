@@ -191,7 +191,9 @@ pub struct TranscodeOptions {
     /// default.
     pub preset: String,
     /// The encoder's maximum GOP length, 1 to
-    /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250.
+    /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250. The
+    /// native H.264 encoder takes its own IDR interval, which this must equal
+    /// when both are given.
     pub keyint: Option<u32>,
     /// The profile and level of the H.264 stream.
     pub constraints: crate::encoder::Constraints,
@@ -727,6 +729,14 @@ fn execute<S: Source, W: Write>(
             #[cfg(feature = "h264-native")]
             let (program, frame_rate) = match options.native_h264 {
                 Some(native) => {
+                    if options
+                        .keyint
+                        .is_some_and(|k| k != native.idr_interval.get())
+                    {
+                        return Err(unsupported(
+                            "a maximum GOP length other than the native H.264 encoder's IDR interval",
+                        ));
+                    }
                     if options.matroska_output == Some(coreav_mkv::DocType::Webm) {
                         return Err(Error::NativeIneligible("native H.264 cannot write WebM"));
                     }
@@ -2964,6 +2974,31 @@ mod tests {
                 );
                 assert_eq!(opened, 1, "{timescale} {doc_type:?}");
             }
+        }
+        for (keyint, taken) in [(10, false), (250, true)] {
+            let backend = Opens(AtomicUsize::new(0));
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                keyint: Some(keyint),
+                ..TranscodeOptions::default()
+            };
+            let result = transcode(
+                coreav_isobmff::SliceSource::new(&movie(1000)),
+                SourceKind::Mp4,
+                &options,
+                &[&backend],
+                None,
+                &output,
+                Vec::new(),
+            );
+            assert_eq!(
+                matches!(result, Err(Error::Unsupported(_))),
+                !taken,
+                "{keyint}: {result:?}"
+            );
+            assert_eq!(backend.0.load(Ordering::SeqCst), usize::from(taken));
         }
     }
 
