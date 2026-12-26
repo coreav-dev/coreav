@@ -815,6 +815,28 @@ fn vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does() {
     same_raw_frames(&f, &input, &[], &["-frames:v", "7"]);
 }
 
+/// The rate of a short fragmented track is guessed, but even times show it,
+/// so a lower output rate leaves frames out.
+#[test]
+fn a_short_fragmented_file_keeps_a_lower_rate_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("short-fragments") else {
+        return;
+    };
+    let clips: &[(&str, &[&str])] = &[
+        ("h264", X264),
+        #[cfg(feature = "native-vp9")]
+        ("vp9", &["-c:v", "libvpx-vp9", "-deadline", "realtime"]),
+    ];
+    for (name, codec) in clips {
+        let options = [*codec, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+        let input = timed_clip(&f, &format!("{name}.mp4"), ("25", 10), "N*3600", &options);
+        assert_eq!(same_raw_frames(&f, &input, &[], &[]), 10);
+        assert_eq!(same_raw_frames(&f, &input, &[], &["-r", "5"]), 4);
+        same_raw_frames(&f, &input, &[], &["-r", "12.5"]);
+        same_raw_frames(&f, &input, &["-ss", "0.1"], &["-r", "5"]);
+    }
+}
+
 /// A copy that starts between keyframes keeps the frames before its start,
 /// and its edit list hides them.
 #[test]

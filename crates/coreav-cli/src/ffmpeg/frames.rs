@@ -485,16 +485,14 @@ pub(super) fn write(
     let stated = stated_rate(&video);
     let guessed_rate = report.guessed_rates.contains(&stream);
     let listed = report.streams.get(stream);
-    let decoded_rate = listed
-        .filter(|_| !guessed_rate)
-        .and_then(|s| s.decoded_rate(stated));
-    // How long FFmpeg takes a split frame to last then changes within the
-    // stream.
-    let unknown_durations =
-        split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate);
-    let each_once = (guessed_rate && times_rate(&video)?.is_none())
-        || unknown_durations
-        || checked(times_lost(&video))?;
+    let decoded_rate = listed.and_then(|s| s.decoded_rate(stated));
+    // How long FFmpeg takes a split frame to last changes within the stream
+    // when its rate isn't the listed one.
+    let unknown_rate = guessed_rate
+        || (split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate));
+    // Even times then show the rate.
+    let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
+    let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
     let (source_rate, rate) = validate(command, &video, decoded_rate)?;
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {

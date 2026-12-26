@@ -130,6 +130,7 @@
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
+    "a_short_fragmented_file_keeps_a_lower_rate_as_the_pinned_ffmpeg_does",
     "a_slow_stated_matroska_rate_is_not_believed",
     "a_start_between_two_frames_rounds_as_in_the_pinned_ffmpeg",
     "ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg",
