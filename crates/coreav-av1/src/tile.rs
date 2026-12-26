@@ -265,6 +265,8 @@ pub(crate) fn decode_tile<S: Symbols>(
 pub(crate) struct ParsedFrame {
     records: ParsedSuperblock,
     superblocks: Vec<Mark>,
+    /// Diagnosis: the records of each tile parsed by its own thread.
+    pub(crate) tiles: Vec<ParsedFrame>,
     /// What [`ParsedFrame::start`] allocated, for tests to check that it
     /// was enough.
     capacities: [usize; 5],
@@ -272,6 +274,7 @@ pub(crate) struct ParsedFrame {
 
 /// A superblock of a [`ParsedFrame`].
 struct Mark {
+    of: usize,
     /// Its 4x4 position.
     at: (usize, usize),
     tile_num: u32,
@@ -353,6 +356,11 @@ impl ParsedFrame {
         self.allocated().map(|n| n as u64) == ParsedFrame::capacities(seq, hdr)
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.records.clear();
+        self.superblocks.clear();
+    }
+
     fn allocated(&self) -> [usize; 5] {
         let r = &self.records;
         [
@@ -381,6 +389,7 @@ impl ParsedFrame {
         let done = tile.superblocks(|tile, at| {
             let ends = ends(&tile.parsed);
             superblocks.push(Mark {
+                of: usize::MAX,
                 at,
                 tile_num,
                 starts: core::mem::replace(&mut starts, ends),
@@ -394,7 +403,10 @@ impl ParsedFrame {
 
     /// Orders the superblocks by rows of the frame, whatever their tiles.
     pub(crate) fn order_by_rows(&mut self) {
-        debug_assert_eq!(self.capacities, self.allocated());
+        for (of, tile) in self.tiles.iter_mut().enumerate() {
+            self.superblocks
+                .extend(tile.superblocks.drain(..).map(|mark| Mark { of, ..mark }));
+        }
         self.superblocks.sort_by_key(|mark| mark.at.0);
     }
 
@@ -432,15 +444,19 @@ impl ParsedFrame {
     }
 
     fn superblock(&self, mark: &Mark) -> Superblock<'_> {
+        let records = self
+            .tiles
+            .get(mark.of)
+            .map_or(&self.records, |tile| &tile.records);
         fn part<'a, T>(records: &'a [T], mark: &Mark, kind: usize) -> &'a [T] {
             let (start, end) = (at(&mark.starts, kind), at(&mark.ends, kind));
             records.get(start..end).unwrap_or_default()
         }
         Superblock {
-            blocks: part(&self.records.blocks, mark, 0),
-            transforms: part(&self.records.transforms, mark, 1),
-            levels: part(&self.records.levels, mark, 2),
-            color_maps: &self.records.color_maps,
+            blocks: part(&records.blocks, mark, 0),
+            transforms: part(&records.transforms, mark, 1),
+            levels: part(&records.levels, mark, 2),
+            color_maps: &records.color_maps,
         }
     }
 }

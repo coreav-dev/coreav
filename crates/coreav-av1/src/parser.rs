@@ -280,6 +280,47 @@ impl Frame {
         Ok(())
     }
 
+    /// Diagnosis: parses every tile on a thread of its own.
+    pub(crate) fn parse_tiles(
+        &mut self,
+        header: &FrameHeader,
+        sequence: &SequenceHeader,
+        tiles: &[(u32, &[u8])],
+        parsed: &mut ParsedFrame,
+    ) -> Result<()> {
+        parsed.tiles.resize_with(tiles.len(), ParsedFrame::default);
+        let (cdfs, refs) = (&*self.cdfs, &self.refs);
+        let done: Vec<Result<Box<Cdfs>>> = std::thread::scope(|scope| {
+            let threads: Vec<_> = tiles
+                .iter()
+                .zip(self.blocks.tiles_mut())
+                .zip(&mut parsed.tiles)
+                .map(|((&(tile_num, data), blocks), parsed)| {
+                    scope.spawn(move || {
+                        parsed.clear();
+                        let sd = SymbolDecoder::init_symbol(data, header.disable_cdf_update);
+                        let (sd, cdfs) = parsed.parse_tile(
+                            sd,
+                            (sequence, header),
+                            (blocks, cdfs, refs),
+                            tile_num,
+                        )?;
+                        sd.exit_symbol()?;
+                        Ok(cdfs)
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap_or(Err(NO_TILE)))
+                .collect()
+        });
+        for (&(tile_num, _), cdfs) in tiles.iter().zip(done) {
+            self.tile_done(header, tile_num, cdfs?);
+        }
+        Ok(())
+    }
+
     /// Keeps the CDF arrays `cdfs` of the tile `tile_num` when they are the
     /// ones the frame saves.
     fn tile_done(&mut self, header: &FrameHeader, tile_num: u32, cdfs: Box<Cdfs>) {

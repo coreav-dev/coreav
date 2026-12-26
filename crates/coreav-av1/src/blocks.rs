@@ -448,6 +448,10 @@ impl FrameBlocks {
         u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
     }
 
+    pub(crate) fn tiles_mut(&mut self) -> &mut [TileBlocks] {
+        &mut self.tiles
+    }
+
     /// The arrays of tile `tile_num`.
     pub(crate) fn tile_mut(&mut self, tile_num: u32) -> Option<&mut TileBlocks> {
         self.tiles.get_mut(tile_num as usize)

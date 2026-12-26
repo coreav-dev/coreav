@@ -84,6 +84,8 @@ def scaling(args, stream, frames):
     for threads in args.threads:
         arms = {'candidate': [args.candidate, '--threads', str(threads), stream],
                 'oracle': oracle_command(args.ffmpeg, stream, threads)}
+        if args.baseline:
+            arms['baseline'] = [args.baseline, '--threads', str(threads), stream]
         times = {name: [] for name in arms}
         for _ in range(args.repeats):
             for name, command in arms.items():
@@ -93,6 +95,9 @@ def scaling(args, stream, frames):
                 if name == 'candidate' and int(result.stdout) != frames:
                     raise SystemExit(f'{threads} threads show {int(result.stdout)} frames, one shows {frames}')
         found[str(threads)] = {name: min(t) for name, t in times.items()}
+        for name, command in arms.items():
+            child = subprocess.Popen(list(map(str, command)), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            found[str(threads)][name + ' kB'] = os.wait4(child.pid, 0)[2].ru_maxrss
     return found
 
 

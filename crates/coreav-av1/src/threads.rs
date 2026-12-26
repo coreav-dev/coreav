@@ -227,11 +227,16 @@ impl FrameTask {
         let mut parsed = lock(&worker.records).pop().unwrap_or_default();
         let scratch = &mut worker.scratch;
         parsed.start(seq, hdr)?;
-        for (tile_num, data) in self.tiles.iter() {
-            if order.stopped() {
-                return Err(STOPPED);
+        let tiles: Vec<_> = self.tiles.iter().collect();
+        if tiles.len() > 1 {
+            frame.parse_tiles(hdr, seq, &tiles, &mut parsed)?;
+        } else {
+            for &(tile_num, data) in &tiles {
+                if order.stopped() {
+                    return Err(STOPPED);
+                }
+                frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)?;
             }
-            frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)?;
         }
         self.output.save(frame.saved(hdr, seq)?);
         parsed.order_by_rows();
