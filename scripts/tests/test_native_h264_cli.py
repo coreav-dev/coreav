@@ -711,27 +711,28 @@ class NativeCli(unittest.TestCase):
                 self.assertNotEqual(read(**corrected, **change)[0], original)
 
     def test_a_corrected_shape_excuses_no_other_h264_byte(self):
-        delimiter = b'\0\0\0\1\x09\xf0'
+        delimiter, video_format = b'\0\0\0\1\x09\xf0', b'video_format=2'
 
-        def accepts(planted=b'', index=True, shape='4:3', display=(384, 192, 0), kept=(384, 192, 0)):
-            files = {'now.mkv': (shape, planted), 'base.mkv': ('1:1', b''), 'reshaped.mkv': ('4:3', b'')}
-            copied = []
+        def accepts(picture=b'', parameters=b'', index=True, shape='4:3', display=(384, 192, 0), kept=(384, 192, 0)):
+            files = {'now.mkv': (shape, picture, parameters), 'base.mkv': ('1:1', b'', b''),
+                     'reshaped.mkv': ('4:3', b'', b'')}
 
             def run(argv, **_):
                 argv = [str(part) for part in argv]
                 output = pathlib.Path(argv[-1])
-                name = pathlib.Path(argv[argv.index('-i') + 1]).name if '-i' in argv else output.name
-                if output.suffix == '.h264' and 'copy' in argv:
-                    ratio, extra = files[name]
-                    ratio = '1:1' if 'h264_metadata=sample_aspect_ratio=1/1' in argv else ratio
-                    output.write_bytes(extra + b'\0\0\0\1\x67' + ratio.encode())
-                    copied.append(ratio)
-                    return None
-                if 'stream=sample_aspect_ratio' in argv:
-                    return mock.Mock(stdout=copied[-2].encode() if len(copied) % 2 == 0 else copied[-1].encode())
-                if 'framemd5' in argv:
+                if 'copy' in argv:
+                    ratio, extra, sets = files[pathlib.Path(argv[argv.index('-i') + 1]).name]
+                    filters = argv[argv.index('-bsf:v') + 1].split(',') if '-bsf:v' in argv else ['h264_mp4toannexb']
+                    if 'h264_metadata=sample_aspect_ratio=1/1' in filters:
+                        ratio = '1:1'
+                    # As FFmpeg does, which leaves the sets in the container without this filter.
+                    parameter_sets = ratio.encode() + sets if 'h264_mp4toannexb' in filters else b''
+                    output.write_bytes(parameter_sets + b'\n' + extra + b'picture')
+                elif 'stream=sample_aspect_ratio' in argv:
+                    return mock.Mock(stdout=output.read_bytes()[:3])
+                elif 'framemd5' in argv:
                     return mock.Mock(stdout=b'#header\n0, 0, 0, 1, 6144, picture\n')
-                if '-show_packets' in argv:
+                elif '-show_packets' in argv:
                     return mock.Mock(stdout=cli.json.dumps({'format': {}, 'streams': [], 'packets': []}))
                 return None
 
@@ -748,13 +749,11 @@ class NativeCli(unittest.TestCase):
                                     ['-i', 'in.mp4', '-c:v', 'libx264'])
 
         self.assertTrue(accepts())
-        self.assertFalse(accepts(planted=delimiter))
-        self.assertFalse(accepts(index=False))
-        self.assertFalse(accepts(shape='3:2'))
-        self.assertFalse(accepts(shape='1:1'))
-        self.assertFalse(accepts(display=(192, 96, 0)))
         self.assertTrue(accepts(display=(3, 4, 3), kept=(3, 4, 3)))
-        self.assertFalse(accepts(display=(3, 4, 1), kept=(3, 4, 3)))
+        for change in (dict(picture=delimiter), dict(parameters=video_format), dict(index=False), dict(shape='3:2'),
+                       dict(shape='1:1'), dict(display=(192, 96, 0)), dict(display=(3, 4, 1), kept=(3, 4, 3))):
+            with self.subTest(change=change):
+                self.assertFalse(accepts(**change))
 
     def test_matroska_display_size_and_unit(self):
         def element(kind, body):

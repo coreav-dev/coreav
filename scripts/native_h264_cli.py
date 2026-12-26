@@ -270,7 +270,8 @@ def stated(ffmpeg, ffprobe, root, path):
     copy = [ffmpeg, '-v', 'error', '-y', '-i', path, '-map', '0:v', '-c', 'copy']
     elementary, square = root / 'reshaped.h264', root / 'reshaped-square.h264'
     run([*copy, elementary])
-    run([*copy, '-bsf:v', 'h264_metadata=sample_aspect_ratio=1/1', square])
+    # The first filter keeps the parameter sets, which are outside the packets.
+    run([*copy, '-bsf:v', 'h264_mp4toannexb,h264_metadata=sample_aspect_ratio=1/1', square])
     shape = run([ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
                  'stream=sample_aspect_ratio', '-of', 'csv=p=0', elementary]).stdout.decode().strip()
     rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
