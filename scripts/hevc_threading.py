@@ -380,6 +380,8 @@ def native_receipt(stdout, threads, *, check):
                             and isinstance(admission.get('sps_sha256'), list) and len(admission['sps_sha256']) == 32
                             and all(type(byte) is int and 0 <= byte <= 255 for byte in admission['sps_sha256']),
                             'native_rows_admission_bound')
+    conformance.require(record['max_workers'] <= max((item['ceiling'] for item in admissions),
+                                                     default=record['thread_limit']), 'native_rows_unadmitted_picture')
     conformance.require(record['row_parallel_pictures'] == 0 or any(item['lag'] > 0 for item in admissions),
                         'native_rows_overlap_without_positive_lag')
     conformance.require((check and len(rows) == record['pictures'] + 1

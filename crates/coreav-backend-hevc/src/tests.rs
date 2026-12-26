@@ -828,17 +828,6 @@ fn drive(limits: &Limits, threads: usize, units: &[(Vec<u8>, usize)]) -> Result<
     Ok(frames)
 }
 
-/// The access units of a generated flat grey stream in `tests/data`.
-macro_rules! flat {
-    ($name:literal) => {
-        units(include_bytes!(concat!(
-            "../tests/data/flat-",
-            $name,
-            ".hevc"
-        )))
-    };
-}
-
 /// Splits a stream whose NAL units all have four-byte start codes and whose pictures have one
 /// slice each.
 fn units(stream: &[u8]) -> Vec<Vec<u8>> {
@@ -863,8 +852,12 @@ fn a_spare_picture_leaves_room_for_a_larger_size_after_many_unread_frames() -> R
     if !(2..16).contains(&threads) {
         return Ok(());
     }
-    let [large, tiny, last] = [flat!("1920x1088"), flat!("16x16"), flat!("8192x4352-10bit")]
-        .map(|mut units| units.remove(0));
+    let [large, tiny, last] = [
+        units(include_bytes!("../tests/data/flat-1920x1088.hevc")),
+        units(include_bytes!("../tests/data/flat-16x16.hevc")),
+        units(include_bytes!("../tests/data/flat-8192x4352-10bit.hevc")),
+    ]
+    .map(|mut units| units.remove(0));
     let medium = access_unit(&raster::stream(false)?[..35], false);
     let unread = 3000;
     let mut units = vec![(large.clone(), 1); 6];
@@ -910,13 +903,16 @@ fn a_caller_that_keeps_reading_needs_no_more_memory_after_a_full_window() -> Res
     if std::thread::available_parallelism().map_or(1, usize::from) < threads {
         return Ok(());
     }
-    let reordered = flat!("256x256-reordered");
+    let reordered = units(include_bytes!("../tests/data/flat-256x256-reordered.hevc"));
     assert_eq!(reordered.len(), threads + 1);
-    let units: Vec<_> = [reordered, flat!("2048x1088-10bit")]
-        .concat()
-        .into_iter()
-        .map(|unit| (unit, usize::MAX))
-        .collect();
+    let units: Vec<_> = [
+        reordered,
+        units(include_bytes!("../tests/data/flat-2048x1088-10bit.hevc")),
+    ]
+    .concat()
+    .into_iter()
+    .map(|unit| (unit, usize::MAX))
+    .collect();
     let last_bytes = 2048 * 1088 * 3;
     let mut accepted = 0;
     for max_memory_bytes in (2 * last_bytes..16 * last_bytes).step_by(2 * last_bytes as usize) {

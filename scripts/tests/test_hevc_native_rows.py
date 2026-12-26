@@ -64,6 +64,14 @@ class NativeRows(unittest.TestCase):
         with self.assertRaises(ValueError):
             threading.native_receipt(self.encoded(records), 4, check=True)
 
+    def test_a_spare_picture_needs_an_admission_with_room_for_it(self):
+        records = self.receipt()
+        for admissions in ([], records[-1]['admissions']):
+            changed = copy.deepcopy(records)
+            changed[-1].update(host_threads=4, max_workers=5, row_parallel_pictures=0, admissions=admissions)
+            with self.subTest(admissions=len(admissions)), self.assertRaisesRegex(ValueError, 'unadmitted_picture'):
+                threading.native_receipt(self.encoded(changed), 4, check=True)
+
     def test_counter_types_admission_bytes_and_timed_hashing_fail_closed(self):
         mutations = [lambda row: row.update(requested_threads=8),
                      lambda row: row.update(max_workers=5),
