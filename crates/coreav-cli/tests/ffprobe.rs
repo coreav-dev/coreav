@@ -2659,11 +2659,12 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
         (1, Some("One")),
         (2, None),
         (3, Some("Three")),
-        (4, Some("Four")),
+        (4, None),
         (5, Some("Five")),
-        (6, None),
+        (6, Some("Six")),
         (7, Some("Seven")),
         (8, Some("Eight")),
+        (9, None),
     ]
     .map(atom);
     let tag = |uids: &[u64], tags: &[(&str, &str)]| {
@@ -2680,8 +2681,8 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
     let tags = [
         (&[1, 2, 3][..], &[("MOOD", "m"), ("PART_NUMBER", "9")][..]),
         (
-            &[3, 4, 5, 6],
-            &[("GENRE", "g"), ("Title", "t"), ("DATE", "d")],
+            &[3, 4, 5, 6, 9],
+            &[("GENRE", "g"), ("KEY", "k"), ("Title", "t"), ("DATE", "d")],
         ),
         (&[7, 5], &[("mood", "n")]),
     ];
@@ -2694,12 +2695,13 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
     let wanted = "\
         chapter|id=1|tag:title=One|tag:MOOD=m|tag:track=9\n\
         chapter|id=2|tag:MOOD=m|tag:track=9\n\
-        chapter|id=3|tag:GENRE=g|tag:MOOD=m|tag:track=9|tag:Title=t|tag:DATE=d\n\
-        chapter|id=4|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
-        chapter|id=5|tag:GENRE=g|tag:Title=t|tag:DATE=d|tag:mood=n\n\
-        chapter|id=6|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=3|tag:KEY=k|tag:MOOD=m|tag:track=9|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=4|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n\
+        chapter|id=5|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d|tag:mood=n\n\
+        chapter|id=6|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
         chapter|id=7|tag:title=Seven|tag:mood=n\n\
-        chapter|id=8|tag:title=Eight\n";
+        chapter|id=8|tag:title=Eight\n\
+        chapter|id=9|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n";
     let entries = "chapter=id:chapter_tags";
     let args = ["-v", "error", "-show_entries", entries, "-of", "compact"];
     for (name, tags) in [

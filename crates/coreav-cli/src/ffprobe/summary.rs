@@ -1148,24 +1148,29 @@ mod tests {
     #[test]
     fn metadata_lists_the_tags_that_chapters_share_after_their_own() {
         let pair = |key: &str, text: &str| (key.to_owned(), text.to_owned());
-        let shown = |own: &[(String, String)], shared: &[(String, String)]| {
-            let mut out = String::new();
-            let chapter = Chapter {
-                entries: Vec::new(),
-                tags: own.to_vec(),
-                shared_tags: std::sync::Arc::new(shared.to_vec()),
-            };
-            metadata(&mut out, chapter.all_tags(), 0)
-                .map_err(|failure| failure.to_json())
-                .unwrap();
-            out
-        };
-        let language = [pair("language", "eng")];
-        assert_eq!(shown(&[], &language), "");
-        assert_eq!(
-            shown(&[pair("title", "A")], &[pair("mood", "m")]),
-            "Metadata:\n  title           : A\n  mood            : m\n"
-        );
+        let mut report = report("matroska,webm");
+        for (own, shared) in [
+            (vec![], pair("language", "eng")),
+            (vec![pair("title", "A")], pair("mood", "m")),
+        ] {
+            report.chapters.push(Chapter {
+                entries: vec![
+                    ("start_time", Value::Time(0.0)),
+                    ("end_time", Value::Time(0.1)),
+                ],
+                tags: own,
+                shared_tags: std::sync::Arc::new(vec![shared]),
+            });
+        }
+        let text = render(&report, 0, "chapters.mkv").map_err(|failure| failure.to_json());
+        let text = String::from_utf8(text.unwrap()).unwrap();
+        assert!(text.ends_with(concat!(
+            "    Chapter #0:0: start 0.000000, end 0.100000\n",
+            "    Chapter #0:1: start 0.000000, end 0.100000\n",
+            "      Metadata:\n",
+            "        title           : A\n",
+            "        mood            : m\n",
+        )));
     }
 
     #[test]

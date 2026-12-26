@@ -924,7 +924,6 @@ impl<'s> Meta<'s> {
             budget.large_left.set(large_left);
             return (Arc::clone(&tags.entries), tags.replace_title);
         }
-        let exceeded = budget.exceeded.replace(false);
         let mut dict = self.dict();
         self.add(&mut dict, &self.by_chapter, uid);
         let replace_title = titled && dict.index.contains_key("title");
@@ -937,9 +936,6 @@ impl<'s> Meta<'s> {
             self.add(&mut dict, &self.by_chapter, uid);
         }
         let entries = Arc::new(dict.into_entries());
-        if budget.exceeded.replace(exceeded || budget.exceeded.get()) {
-            return (entries, replace_title);
-        }
         let tags = ChapterTags {
             entries: Arc::clone(&entries),
             replace_title,
@@ -3710,23 +3706,30 @@ mod tests {
 
     #[test]
     fn chapters_share_a_long_tag_that_counts_for_each_of_them() {
-        let report = chapters_of_one_tag(&[("COMMENT", &"x".repeat(900_000)), ("MOOD", "m")]);
-        let keys = |chapter: &Chapter| -> Vec<String> {
-            chapter.all_tags().map(|(key, _)| key.clone()).collect()
-        };
-        assert_eq!(report.chapters.len(), 20);
-        let first = &report.chapters[0];
-        // 16 MiB hold the tag 18 times.
-        for (place, chapter) in report.chapters.iter().enumerate() {
-            let fits = place < 18;
-            let shared = Arc::ptr_eq(&first.shared_tags, &chapter.shared_tags);
-            assert_eq!(shared, fits, "{place}");
-            let wanted: &[&str] = if fits {
-                &["title", "COMMENT", "MOOD"]
-            } else {
-                &["title", "MOOD"]
-            };
-            assert_eq!(keys(chapter), wanted, "{place}");
+        let long = "x".repeat(900_000);
+        for (simple_tags, whole, without) in [
+            (
+                &[("COMMENT", long.as_str()), ("MOOD", "m")][..],
+                &["title", "COMMENT", "MOOD"][..],
+                &["title", "MOOD"][..],
+            ),
+            (
+                &[("COMMENT", &long), ("TITLE", "t")],
+                &["COMMENT", "TITLE"],
+                &["TITLE"],
+            ),
+        ] {
+            let chapters = chapters_of_one_tag(simple_tags).chapters;
+            // 16 MiB hold the long tag 18 times.
+            for (range, wanted) in [(0..18, whole), (18..20, without)] {
+                let first = &chapters[range.start];
+                for chapter in &chapters[range] {
+                    assert!(Arc::ptr_eq(&first.shared_tags, &chapter.shared_tags));
+                    let keys: Vec<_> = chapter.all_tags().map(|(key, _)| key.as_str()).collect();
+                    assert_eq!(keys, wanted);
+                }
+            }
+            assert_eq!(chapters.len(), 20);
         }
     }
 

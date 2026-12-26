@@ -767,6 +767,49 @@ fn multibyte_track_numbers_and_interleaved_tracks_roundtrip() {
 }
 
 #[test]
+fn the_seek_head_points_at_every_element_after_it() {
+    let metadata = Metadata {
+        chapters: vec![Chapter {
+            uid: 1,
+            start_ns: 0,
+            end_ns: 20_000_000,
+            title: None,
+        }],
+        tags: vec![Tag {
+            target: Target::Chapter(0),
+            name: "ARTIST".to_owned(),
+            language: None,
+            value: "a".repeat(300),
+        }],
+        ..Metadata::default()
+    };
+    let (tracks, packets) = ([opus()], [packet(0, 0, true)]);
+    let options = Options::default();
+    let limits = Limits::default();
+    let layout = plan_with_metadata(&tracks, &packets, options, &metadata, &limits).unwrap();
+    let mut data = Vec::new();
+    layout
+        .write(&mut data, |_, out| {
+            out.write_all(&[1, 2, 3]).map_err(|e| Error::Io(e.kind()))
+        })
+        .unwrap();
+    let find = |bytes: &[u8]| data.windows(bytes.len()).position(|w| w == bytes).unwrap();
+    let start = find(&[0x11, 0x4D, 0x9B, 0x74]);
+    for id in [
+        [0x15, 0x49, 0xA9, 0x66],
+        [0x16, 0x54, 0xAE, 0x6B],
+        [0x10, 0x43, 0xA7, 0x70],
+        [0x12, 0x54, 0xC3, 0x67],
+        [0x1C, 0x53, 0xBB, 0x6B],
+    ] {
+        let seek = find(&[&[0x53, 0xAB, 0x84][..], &id, &[0x53, 0xAC, 0x88]].concat()) + 10;
+        let position = u64::from_be_bytes(data[seek..seek + 8].try_into().unwrap());
+        let at = start + usize::try_from(position).unwrap();
+        assert_eq!(data[at..at + 4], id);
+    }
+}
+
+#[test]
 fn chapters_and_flags_are_read_back() {
     let chapter = |uid, start_ns, end_ns, title: Option<&str>| Chapter {
         uid,
