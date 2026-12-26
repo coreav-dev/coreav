@@ -304,10 +304,25 @@ fn frame_times(
             .unwrap_or(0),
         _ => 0,
     };
+    // Without composition offsets, FFmpeg reads the durations of a cut track
+    // from the start of its tables, not from the sample it starts at.
+    let unread = if matroska || video.packets.iter().any(|p| p.dts != Some(p.pts)) {
+        0
+    } else {
+        let first = video.packets.iter().position(|p| p.presented);
+        video
+            .packets
+            .iter()
+            .take(first.unwrap_or(0).saturating_add(1))
+            .rposition(|p| p.keyframe)
+            .unwrap_or(0)
+    };
+    let durations = video.packets.iter().map(|p| p.duration);
     let mut times = FrameTimes::new();
     let mut closed = 0_i128;
     let mut expected = None;
-    for packet in video.packets.iter().filter(|p| p.presented) {
+    let listed = video.packets.iter().skip(unread).zip(durations);
+    for (packet, duration) in listed.filter(|(p, _)| p.presented) {
         let Some(time) = packet.time else {
             return Some(None);
         };
@@ -319,7 +334,7 @@ fn frame_times(
             ticks(time, time_base)?.checked_sub(skipped)?
         };
         let mut start = start.checked_sub(closed)?;
-        let duration = match packet.duration.map(i128::from) {
+        let duration = match duration.map(i128::from) {
             None => one_frame,
             Some(0) => empty,
             Some(duration) => duration,

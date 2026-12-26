@@ -709,6 +709,39 @@ fn cut_files_start_where_the_pinned_ffmpeg_starts() {
     }
 }
 
+/// An edit that starts at a later keyframe leaves samples unread, and FFmpeg
+/// then takes the durations from the start of the sample tables.
+#[test]
+fn a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations() {
+    let Some(f) = fixture("keyframes") else {
+        return;
+    };
+    let input = f.dir.join("keyframes.mp4");
+    let times = "N*40+gt(N,2)*160+gt(N,6)*400+gt(N,9)*80";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.48")
+            .args(["-vf", &format!("settb=1/1000,setpts='{times}'")])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-g", "1"])
+            .args(["-pix_fmt", "yuv420p", "-video_track_timescale", "1000"])
+            .arg(&input),
+    );
+    let whole = std::fs::read(&input).unwrap();
+    // One edit: its media time follows the version, the count and the
+    // segment's duration (ISO/IEC 14496-12 8.6.6).
+    let media_time = whole.windows(4).position(|w| w == b"elst").unwrap() + 16;
+    // The last start is past every frame.
+    for start in [40_u32, 80, 280, 5000] {
+        let mut bytes = whole.clone();
+        bytes[media_time..media_time + 4].copy_from_slice(&start.to_be_bytes());
+        std::fs::write(&input, bytes).unwrap();
+        same_raw_frames(&f, &input, &[], &[]);
+        same_raw_frames(&f, &input, &[], &["-t", "0.5"]);
+    }
+}
+
 /// A `-t` of no whole tick limits nothing when FFmpeg chooses frames, and
 /// after `-i` still ends the output after one frame.
 #[test]
