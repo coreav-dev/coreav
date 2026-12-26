@@ -198,21 +198,25 @@ def native_facts(ffprobe, path):
 
 def unshaped_facts(ffprobe, path):
     """The facts of a file that a corrected pixel shape leaves alone: what
-    ffprobe reports, and an MP4 file's boxes without `pasp` and the video's
-    presentation size (ISO/IEC 14496-12 8.3.2), each without what the coded
-    H.264 samples decide."""
-    facts = container_facts(ffprobe, path)
-    for stream in facts['streams']:
+    ffprobe reports, with the times and bytes of every packet, and an MP4
+    file's boxes. The shape is left out, which `container_shape` gives, and
+    so is what the length of the parameter sets decides."""
+    info = json.loads(run([ffprobe, '-v', 'error', '-show_format', '-show_streams', '-show_packets',
+                           '-show_data_hash', 'sha256', '-of', 'json', path]).stdout)
+    for field in ('filename', 'size', 'bit_rate'):
+        info['format'].pop(field, None)
+    for stream in info['streams']:
         if stream.get('codec_name') == 'h264':
-            for field in ('sample_aspect_ratio', 'display_aspect_ratio'):
+            for field in ('sample_aspect_ratio', 'display_aspect_ratio', 'extradata_size', 'extradata_hash'):
                 stream.pop(field, None)
+    for packet in info['packets']:
+        packet.pop('pos', None)
 
     def unshaped(nodes, video=False):
         kept = []
         for kind, *rest in nodes:
             if kind == b'trak':
-                video = any(child[0] == b'vmhd' for mdia in rest[0] if mdia[0] == b'mdia'
-                            for minf in mdia[1] if minf[0] == b'minf' for child in minf[1])
+                video = is_video(rest[0])
             if kind == b'pasp':
                 continue
             if kind == b'tkhd' and video:
@@ -221,7 +225,38 @@ def unshaped_facts(ffprobe, path):
         return kept
 
     structure = unshaped(mp4_structure(Path(path).read_bytes())) if Path(path).suffix == '.mp4' else None
-    return dict(probe=facts, structure=structure)
+    return dict(probe=info, structure=structure)
+
+
+def is_video(track):
+    return any(child[0] == b'vmhd' for mdia in track if mdia[0] == b'mdia'
+               for minf in mdia[1] if minf[0] == b'minf' for child in minf[1])
+
+
+def container_shape(path):
+    """What the container itself states: an MP4 file's `pasp` ratio and the
+    track's presentation size in 1/65536 pixels (ISO/IEC 14496-12 12.1.4 and
+    8.3.2), a Matroska file's display ratio."""
+    data = Path(path).read_bytes()
+    if Path(path).suffix == '.mkv':
+        return matroska.display(data)
+    if Path(path).suffix != '.mp4':
+        return None
+    moov, = [node[1] for node in mp4_structure(data) if node[0] == b'moov']
+    track, = [node[1] for node in moov if node[0] == b'trak' and is_video(node[1])]
+    header, = [node[1] for node in track if node[0] == b'tkhd']
+    aspect = entry_aspect(data)
+    return dict(pasp=aspect and Fraction(*struct.unpack_from('>II', data, aspect[0])),
+                size=struct.unpack('>II', header[-8:]))
+
+
+def same_container_shape(actual, expected):
+    """Whether two files state the same shape. FFmpeg may round the width of
+    the track up, by 1/65536 pixel."""
+    if not isinstance(actual, dict) or not isinstance(expected, dict):
+        return actual == expected
+    return (actual['pasp'] == expected['pasp'] and actual['size'][1] == expected['size'][1]
+            and abs(actual['size'][0] - expected['size'][0]) <= 1)
 
 
 def rate_argument(command):
@@ -834,27 +869,25 @@ def verify(args):
     reshapes = []
 
     def stated(path):
-        """The video's decoded pictures with their times, and the pixel shapes in its container and H.264 stream."""
+        """The video's decoded pictures with their times, and the pixel shapes in its H.264 stream and container."""
         elementary = root / 'reshaped.h264'
         run([tools.ffmpeg, '-v', 'error', '-y', '-i', path, '-map', '0:v', '-c', 'copy', elementary])
-        shapes = [run([tools.ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
-                       'stream=sample_aspect_ratio', '-of', 'csv=p=0', part]).stdout.decode().strip()
-                  for part in (path, elementary)]
+        shape = run([tools.ffprobe, '-v', 'error', '-select_streams', 'v', '-show_entries',
+                     'stream=sample_aspect_ratio', '-of', 'csv=p=0', elementary]).stdout.decode().strip()
         rows = run([tools.ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
                     '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
-        return [row for row in rows if not row.startswith(b'#')], *shapes
+        return [row for row in rows if not row.startswith(b'#')], shape, container_shape(path)
 
     def reshaped(current, previous, options):
-        """Whether two encodes differ in the stated pixel shape alone, which is
-        now that of the pinned FFmpeg's encode. The Matroska header may mean
-        square pixels where FFmpeg states no shape, if the base does so too."""
+        """Whether two encodes differ in the stated pixel shape alone. The
+        stream states that of the pinned FFmpeg's encode, and the container
+        that or the base's."""
         oracle = root / f'reshaped{current.suffix}'
         run([tools.ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
         now, before, expected = map(stated, (current, previous, oracle))
-        found = now[0] == before[0] and now[1:] != before[1:] and now[2] == expected[2] and (
-            now[1] == expected[1] or (now[1], before[1], expected[1]) == ('1:1', '1:1', 'N/A')
-            and current.suffix == '.mkv') and unshaped_facts(tools.ffprobe, current) == unshaped_facts(
-                tools.ffprobe, previous)
+        found = (now[0] == before[0] and now[1:] != before[1:] and now[1] == expected[1]
+                 and any(same_container_shape(now[2], other[2]) for other in (expected, before))
+                 and unshaped_facts(tools.ffprobe, current) == unshaped_facts(tools.ffprobe, previous))
         if found:
             reshapes.append(current.name)
         return found

@@ -144,6 +144,19 @@ def read(data):
                 dar=Fraction(dw, dh), private=private, parameters=parameters, packets=packets)
 
 
+def display(data):
+    """The ratio of the video's display size (RFC 9559 5.1.4.1.28.12 to 14),
+    or None where the unit is "unknown"."""
+    segment = list(elements(one(list(elements(data)), 0x18538067, 'Segment')))
+    tracks = [list(elements(body)) for kind, body in elements(one(segment, 0x1654ae6b, 'Tracks')) if kind == 0xae]
+    track, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
+    dimensions = list(elements(one(track, 0xe0, 'Video')))
+    if uint(one(dimensions, 0x54b2, 'DisplayUnit', b'\0')) == 4:
+        return None
+    return Fraction(*(uint(one(dimensions, display, label, one(dimensions, pixels, label)))
+                      for display, pixels, label in ((0x54b0, 0xb0, 'width'), (0x54ba, 0xba, 'height'))))
+
+
 def without_tags(data):
     """The elements of a Matroska file without its tags, title and track
     names. A SeekPosition or CueClusterPosition, which they move, becomes the

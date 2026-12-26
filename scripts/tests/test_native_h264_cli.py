@@ -679,26 +679,51 @@ class NativeCli(unittest.TestCase):
             return box(b'trak', box(b'tkhd', header) + box(b'mdia', box(b'hdlr', bytes(8) + kind + bytes(13)) + box(
                 b'minf', box(media, bytes(8)) + box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)))))
 
-        def facts(shape=(1, 1), width=64, matrix=b'matrix', volume=b'volume', sound=True, brand=b'isom', codec=b'code'):
+        def read(shape=(1, 1), size=(64 << 16, 48 << 16), matrix=b'matrix', volume=b'volume', sound=True,
+                 brand=b'isom', codec=b'code', times=(80, 0), content='aa'):
             ratio = '%d:%d' % shape
-            video = track(b'vide', matrix + struct.pack('>II', width << 16, 48 << 16), b'vmhd', box(
+            video = track(b'vide', matrix + struct.pack('>II', *size), b'vmhd', box(
                 b'avc1', bytes(78) + box(b'pasp', struct.pack('>II', *shape))))
             audio = track(b'soun', volume + bytes(8), b'smhd', box(b'mp4a', codec)) if sound else b''
             streams = [{'index': 0, 'codec_name': 'h264', 'width': 64, 'sample_aspect_ratio': ratio,
                         'display_aspect_ratio': ratio}, {'index': 1, 'codec_name': 'aac'}][:2 if sound else 1]
-            report = {'format': {'tags': {'major_brand': brand.decode()}}, 'streams': streams, 'packets': []}
+            packets = [{'stream_index': 0, 'pts': times[0], 'dts': times[1], 'pos': str(shape), 'data_hash': content}]
+            report = {'format': {'tags': {'major_brand': brand.decode()}}, 'streams': streams, 'packets': packets}
             with tempfile.TemporaryDirectory() as directory:
                 path = pathlib.Path(directory) / 'out.mp4'
                 path.write_bytes(box(b'ftyp', brand) + box(b'moov', video + audio))
                 with mock.patch.object(cli, 'run', return_value=mock.Mock(stdout=cli.json.dumps(report))):
-                    return cli.unshaped_facts('ffprobe', path)
+                    return cli.unshaped_facts('ffprobe', path), cli.container_shape(path)
 
-        original = facts()
-        self.assertEqual(facts(shape=(4, 3), width=85), original)
+        original, square = read()
+        corrected = dict(shape=(4, 3), size=((64 << 18) // 3, 48 << 16))
+        facts, shape = read(**corrected)
+        self.assertEqual(facts, original)
+        self.assertFalse(cli.same_container_shape(shape, square))
+        rounded = read(shape=(8, 6), size=((64 << 18) // 3 + 1, 48 << 16))[1]
+        self.assertTrue(cli.same_container_shape(shape, rounded))
+        for wrong in (dict(size=(1 << 16, 1 << 16)), dict(size=(corrected['size'][0], 1 << 16)), dict(shape=(1, 1))):
+            with self.subTest(wrong=wrong):
+                self.assertFalse(cli.same_container_shape(read(**{**corrected, **wrong})[1], shape))
         for change in (dict(sound=False), dict(brand=b'mp42'), dict(matrix=b'turned'), dict(volume=b'silent'),
-                       dict(codec=b'edoc')):
+                       dict(codec=b'edoc'), dict(times=(80, 1)), dict(times=(81, 0)), dict(content='bb')):
             with self.subTest(change=change):
-                self.assertNotEqual(facts(shape=(4, 3), width=85, **change), original)
+                self.assertNotEqual(read(**corrected, **change)[0], original)
+
+    def test_matroska_display_ratio(self):
+        def element(kind, body):
+            return kind + bytes([0x80 | len(body)]) + body
+
+        def shape(*fields):
+            video = element(b'\xb0', b'\x40') + element(b'\xba', b'\x30') + b''.join(fields)
+            track = element(b'\xae', element(b'\x83', b'\x01') + element(b'\xe0', video))
+            return mkv.display(element(b'\x18\x53\x80\x67', element(b'\x16\x54\xae\x6b', track)))
+
+        self.assertEqual(shape(), Fraction(4, 3))
+        self.assertEqual(shape(element(b'\x54\xb0', b'\x60')), 2)
+        self.assertEqual(shape(element(b'\x54\xb0', b'\x10'), element(b'\x54\xba', b'\x09'),
+                               element(b'\x54\xb2', b'\x03')), Fraction(16, 9))
+        self.assertIsNone(shape(element(b'\x54\xb2', b'\x04')))
 
     def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
         def box(kind, body):

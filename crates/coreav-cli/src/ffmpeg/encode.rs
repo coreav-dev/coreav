@@ -936,6 +936,12 @@ pub(super) fn write_inner(
     if attempt.is_some_and(|attempt| attempt.native.is_some()) {
         request.constraints.shape = PixelShape::File;
     }
+    if let PixelShape::Stream(Some((h, v))) = request.constraints.shape {
+        // FFmpeg reads the terms as signed numbers.
+        if h.max(v) > i32::MAX.unsigned_abs() {
+            return Err(Refusal::not_native("an encode of a pixel shape past 31 bits").into());
+        }
+    }
     #[cfg(feature = "native-h264-encoder")]
     let request = Request {
         native_h264: attempt.and_then(|attempt| attempt.native),

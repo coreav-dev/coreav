@@ -417,11 +417,18 @@ same rule (`decode.md`, "The FFmpeg fallback").
   `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
   that only the source's video stream states is kept too. Matroska output
   has no statement for an unknown ratio: its header then means square pixels,
-  where FFmpeg writes the display unit "unknown".
+  where FFmpeg writes the display unit "unknown". The header also states a
+  ratio so close to 1:1 that it moves the width by less than half a pixel,
+  such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
+  in the header and says square there, although its H.264 stream has 712:711.
   With a scale request, the output ratio is the source's (1:1 when not
   stated) times `(in_w × out_h) / (in_h × out_w)`, reduced; it reaches the
   encoder, `pasp` and the track header's stretched width only when it is
-  not 1:1. An identity scale request retains this normalization. The size
+  not 1:1. An identity scale request retains this normalization.
+  `coreav ffmpeg` with an external encoder does as FFmpeg does instead: a
+  stated ratio that becomes 1:1 is written as 1:1, and an unstated ratio
+  stays unstated whatever the scale. It leaves a ratio with a term past 31
+  bits, which FFmpeg reads as a negative number, to FFmpeg. The size
   comes from the first presented frame, and the encoder
   starts with it: a format the encoder does not take, an odd size, or a
   `--scale` that gives none is refused then, before the encoder runs; a

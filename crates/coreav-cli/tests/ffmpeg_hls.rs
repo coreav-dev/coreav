@@ -474,10 +474,43 @@ fn encodes_match_the_pinned_ffmpeg() {
     }
 }
 
-/// The H.264 streams of encodes to files state the `shapes` too, unscaled and
-/// scaled. A scaled picture may differ by rounding.
+/// The ratio in an MP4 file's `pasp` box and the display size in the header
+/// of its only track.
 #[cfg(feature = "native-h264")]
-fn in_files(name: &str, source: &str, dirs: [&Path; 2], shapes: [&str; 2]) {
+fn mp4_shape(file: &Path) -> (Option<(u32, u32)>, [u32; 2]) {
+    let bytes = std::fs::read(file).unwrap();
+    let find = |kind: &[u8]| bytes.windows(4).position(|w| w == kind);
+    let term = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let ratio = find(b"pasp").map(|at| (term(at + 4), term(at + 8)));
+    let size = find(b"tkhd").unwrap() + 80;
+    (ratio, [term(size), term(size + 4)])
+}
+
+/// The files themselves state the shape that FFmpeg's do. FFmpeg may round
+/// the width in the track header up. In Matroska it takes a shape that moves
+/// the width by less than half a pixel for square, and writes an unknown one.
+#[cfg(feature = "native-h264")]
+fn same_in_container(ours: &Path, theirs: &Path, stated: Option<&str>) {
+    if ours.ends_with("o.mp4") {
+        let (ours, theirs) = (mp4_shape(ours), mp4_shape(theirs));
+        assert_eq!(ours.0, theirs.0);
+        assert_eq!(ours.1[1], theirs.1[1]);
+        assert!(ours.1[0].abs_diff(theirs.1[0]) <= 1, "{ours:?} {theirs:?}");
+    } else if ours.ends_with("o.mkv") {
+        let (ours, theirs) = (shape_of(ours), shape_of(theirs));
+        match (theirs.as_str(), stated) {
+            ("1:1", Some(stated)) => assert_eq!(ours, stated),
+            ("N/A", None) => assert_eq!(ours, "1:1"),
+            (_, stated) => assert!(ours == theirs && stated.is_none(), "{ours} {theirs}"),
+        }
+    }
+}
+
+/// Encodes to files, of a size or unscaled, have the given shapes in their
+/// H.264 streams, and FFmpeg's in the files. A scaled picture may differ by
+/// rounding.
+#[cfg(feature = "native-h264")]
+fn in_files(name: &str, source: &str, dirs: [&Path; 2], encodes: [(Option<&str>, &str); 2]) {
     let oracle = || {
         let mut command = Command::new(test_oracle::require().ffmpeg());
         command.args(["-nostdin", "-v", "error"]);
@@ -498,12 +531,22 @@ fn in_files(name: &str, source: &str, dirs: [&Path; 2], shapes: [&str; 2]) {
         if file == "o.flv" && source.ends_with(".mkv") {
             continue;
         }
-        for (options, expected) in [&[][..], &["-vf", "scale=48:64"]].into_iter().zip(shapes) {
-            let ours = stream(coreav(), dirs[0], options, file);
-            let theirs = stream(oracle(), dirs[1], options, file);
+        for (size, expected) in encodes {
+            let filter = size.map(|size| format!("scale={size}"));
+            let options = filter.iter().flat_map(|filter| ["-vf", filter]);
+            let options: Vec<_> = options.collect();
+            let ours = stream(coreav(), dirs[0], &options, file);
+            let theirs = stream(oracle(), dirs[1], &options, file);
             assert_eq!(ours.0, expected, "{name} {file} {options:?}");
             assert_eq!(theirs.0, expected, "{name} {file} {options:?}");
             assert!(!options.is_empty() || ours.1 == theirs.1, "{name} {file}");
+            let stated = match (name, size) {
+                ("long", None) => Some("5000:4999"),
+                ("resized", Some(_)) => Some(expected),
+                _ => None,
+            };
+            let [ours, theirs] = dirs.map(|dir| dir.join(file));
+            same_in_container(&ours, &theirs, stated);
         }
     }
 }
@@ -588,8 +631,22 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             assert_eq!(shape(&theirs), expected, "{name}");
             assert_eq!(shape(&ours), expected, "{name}");
         }
-        in_files(name, &source, [&ours, &theirs], [expected, scaled]);
+        let encodes = [(None, expected), (Some("48:64"), scaled)];
+        in_files(name, &source, [&ours, &theirs], encodes);
     }
+    // The height is rounded to a whole pixel, so the pixels are not quite
+    // square.
+    let picture = ["-f", "lavfi", "-i", "testsrc2=size=320x180:duration=1"];
+    let source = files.make(
+        "resized.mp4",
+        &[&picture[..], &["-c:v", "libx264"]].concat(),
+    );
+    let dirs = ["resized-ours", "resized-theirs"].map(|name| files.0.join(name));
+    for dir in &dirs {
+        std::fs::create_dir(dir).unwrap();
+    }
+    let encodes = [(None, "1:1"), (Some("316:178"), "712:711")];
+    in_files("resized", &source, [&dirs[0], &dirs[1]], encodes);
     // FFmpeg ignores a shape by the size of the output, not of the source.
     for (shape_in, scale, expected) in [
         ([100, 1], "scale=192:64", "50:1"),
