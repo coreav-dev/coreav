@@ -37,14 +37,16 @@ Images and raw video carry no times, so FFmpeg repeats and drops frames to keep 
   2. The rate an H.264 stream states in its own headers, when it is below 0.7 times `r_frame_rate` and `avg_frame_rate` is more than 10% away from `r_frame_rate`.
   3. The `r_frame_rate` that `ffprobe` prints.
 - **Position.** `ahead` is a frame's time in output frames, less the number of the next output frame, and `reach` is `ahead` plus the frame's duration in output frames.
+- **Rounding.** FFmpeg rounds a frame's time in output frames to a multiple of 1/2^k of an output frame, an exact half up. k is 29 less the whole part of the base-2 logarithm of the output rate's numerator, in lowest terms: 1/32,768 at 30000/1001, but 1/64 at an average rate of 8550000/142523. It was measured by moving one frame of a clip until FFmpeg wrote it twice, at 31 average rates with numerators from 2^9 to 2^27. CoreAV leaves out steps finer than 1/65,536, which decide nothing but exact ties.
 - **Drop.** A frame whose `reach` is below -1.1 is not written. It is still the one that a later gap repeats.
 - **Repeat.** A frame whose `reach` is above 1.1 gives `reach` output frames, rounded. When `ahead` is above 1.1, the first `ahead - 0.6` of them, rounded, repeat the frame before it. Any other frame is written once.
 - **End.** The last frame is repeated by the median of how often the last three frames repeated the one before them.
-- **Durations.** A frame without a stated duration lasts one frame at the source's rate, whatever `-r` says. When an MP4 or MOV track without composition offsets starts at a later keyframe, the durations are still read from the first sample on.
+- **Durations.** A frame without a stated duration lasts one frame at the source's rate, whatever `-r` says. That includes every frame of a VP9 track in MP4 or MOV, whose stated durations FFmpeg loses when it splits the packets. When an MP4 or MOV track without composition offsets starts at a later keyframe, the durations are still read from the first sample on.
 - **Start.** An MP4 or MOV file cut between keyframes keeps the frames before the cut, and its edit list hides them. Its times count from the first frame shown whole. In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
   A Matroska file of one H.264 stream has no start time for FFmpeg when it has fewer than eight packets, or, with reordered frames, fewer than the reordering delay plus two; its times count from 0.
 - **Trims.** `-ss` and `-t` choose frames by times rounded to the source's ticks. `-t` counts from the first frame chosen, and it also limits the number of output frames. A `-t` of less than half a tick rounds to 0 and chooses every frame: before `-i` it limits nothing, and after `-i` the number of output frames is the only limit.
-- **Large gaps.** A frame that asks for more than 3,240,000 output frames, 36 hours at 25 frames a second, is skipped. A jump of more than 108,000 seconds between two Matroska frames counts as an error of the clock and is closed. A small file can still give a very large output, as with FFmpeg; `-frames:v` and `-t` limit it.
+- **Damaged times.** In an MP4 or MOV file, once more presentation times than decode times failed to increase, the decode times are used.
+- **Large gaps.** A frame that asks for more than 3,240,000 output frames, 36 hours at 25 frames a second, is skipped. A jump of more than 108,000 seconds between two Matroska frames counts as an error of the clock and is closed. When a damaged composition offset puts a frame of an MP4 or MOV file more than 108,000 seconds from its decode time, FFmpeg loses the times of the whole track and drops most of its frames; CoreAV writes each frame once. A small file can still give a very large output, as with FFmpeg; `-frames:v` and `-t` limit it.
 
 The last frame is kept, decoded until it is first written and then as the bytes written, so a repeat costs neither a second decode nor more memory. `-fps_mode` and `-vsync` are not native for these outputs.
 
@@ -52,6 +54,8 @@ Some differences from FFmpeg remain:
 
 - `r_frame_rate` is a guess when times are uneven. For 5 of 4,500 crafted MP4 tracks it differs from `ffprobe`'s, and a different number of frames can follow.
 - A Matroska track that states no frame duration also has a guessed rate, and the guess differs from FFmpeg's more often. When such a track is unevenly timed, each frame in the time window is written once instead of being repeated or left out.
+- The same holds for a Matroska track that states 5 frames a second or fewer, whose rate FFmpeg guesses all the same, and for a fragmented MP4 or MOV track of fewer than 17 frames.
+- An unevenly timed VP9 track in MP4 or MOV whose rate is its `avg_frame_rate` (the first rule above) is also written once per frame. How long FFmpeg takes such a frame to last changes within the stream.
 - In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
 - In a damaged file the two decoders can recover different frames.
 

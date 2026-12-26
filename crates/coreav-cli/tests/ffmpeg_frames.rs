@@ -672,6 +672,149 @@ fn even_clip(f: &Fixture, name: &str, options: &[&str]) -> PathBuf {
     path
 }
 
+/// `frames` frames at `times`, in ticks of 90 kHz, from a source of `rate`
+/// frames a second, which Matroska states.
+fn timed_clip(
+    f: &Fixture,
+    name: &str,
+    (rate, frames): (&str, u32),
+    times: &str,
+    options: &[&str],
+) -> PathBuf {
+    let path = f.dir.join(name);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=64x48:rate={rate}"))
+            .args(["-frames:v", &frames.to_string(), "-vf"])
+            .arg(format!("settb=1/90000,setpts='{times}'"))
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/90000"])
+            .args(["-threads", "1", "-pix_fmt", "yuv420p"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+const X264: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0"];
+
+/// Matroska states a frame's duration in nanoseconds and its time in
+/// milliseconds: FFmpeg rounds the duration down.
+#[test]
+fn matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg() {
+    let Some(f) = fixture("rounded-duration") else {
+        return;
+    };
+    for (name, rate, ticks) in [
+        ("15.mkv", "15", "6000"),
+        ("23.976.mkv", "24000/1001", "3753.75"),
+    ] {
+        let times = format!("round(N*{ticks})");
+        let input = timed_clip(&f, name, (rate, 40), &times, X264);
+        for start in ["0.1", "0.3", "0.55"] {
+            same_raw_frames(&f, &input, &["-ss", start], &[]);
+            same_raw_frames(&f, &input, &[], &["-ss", start]);
+        }
+        same_raw_frames(&f, &input, &[], &["-t", "1"]);
+    }
+}
+
+/// FFmpeg guesses the rate of a Matroska file that states 5 frames a second
+/// or fewer, and `CoreAV` writes each frame of an uneven one once.
+#[test]
+fn a_slow_stated_matroska_rate_is_not_believed() {
+    let Some(f) = fixture("slow-rate") else {
+        return;
+    };
+    let times = "round((N+mod(N*7,11)*0.05)*18000)";
+    let input = timed_clip(&f, "slow.mkv", ("5", 10), times, X264);
+    let frames = same_raw_frames(&f, &input, &["-ss", "0.52"], &["-t", "0.4"]);
+    assert_eq!(frames, 2);
+}
+
+/// At a rate with a large numerator FFmpeg places frames on a coarse grid,
+/// which decides between one and two output frames near a half.
+#[test]
+fn frames_near_a_half_are_placed_as_by_the_pinned_ffmpeg() {
+    let Some(f) = fixture("placed") else { return };
+    for shift in [200, 280, 320] {
+        let times = format!("round((N+mod(N*N*7919+{shift},1009)/1009*0.95)*1500)");
+        let input = timed_clip(&f, &format!("{shift}.mp4"), ("25", 1000), &times, X264);
+        same_raw_frames(&f, &input, &[], &[]);
+    }
+}
+
+/// In a fragmented file FFmpeg guesses the rate from the first 20 frames.
+#[test]
+fn fragments_repeat_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("fragments") else {
+        return;
+    };
+    let fragments = [X264, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+    let times = "round(N*3753.75+gt(N,11)*63000)";
+    let input = timed_clip(&f, "held.mp4", ("25", 300), times, &fragments);
+    let frames = same_raw_frames(&f, &input, &[], &[]);
+    assert!(frames > 310, "{frames}");
+}
+
+/// The rates that `coreav ffprobe` guesses for uneven times, on which the
+/// number of output frames depends.
+#[test]
+fn guessed_rates_match_the_pinned_ffprobe() {
+    let Some(f) = fixture("guessed-rates") else {
+        return;
+    };
+    let jitter = "round((N+mod(N*7,11)*0.04)*1800)";
+    let burst = "round((floor(N/5)*5+mod(N,5)*0.3)*3003)";
+    let held = "round(N*3753.75+gt(N,11)*63000)";
+    let hevc: &[&str] = &["-c:v", "libx265", "-preset", "ultrafast"];
+    let hevc = [hevc, &["-x265-params", "log-level=none", "-tag:v", "hvc1"]].concat();
+    let fragments = [X264, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+    for (name, times, options) in [
+        ("hevc-jitter.mp4", jitter, &hevc[..]),
+        ("hevc-burst.mov", burst, &hevc),
+        ("h264-jitter.mp4", jitter, X264),
+        ("fragments-held.mp4", held, &fragments),
+        ("fragments-burst.mp4", burst, &fragments),
+    ] {
+        let input = timed_clip(&f, name, ("25", 60), times, options);
+        let rate = |command: &mut Command| {
+            command.args(["-v", "error", "-show_entries", "stream=r_frame_rate"]);
+            checked(command.args(["-of", "csv=p=0"]).arg(&input))
+        };
+        let reference = rate(&mut Command::new(f.oracle.ffprobe()));
+        let native = rate(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .arg("ffprobe")
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&native),
+            String::from_utf8_lossy(&reference),
+            "{name}"
+        );
+    }
+}
+
+/// FFmpeg gives a VP9 frame in MP4 no duration of its own.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("vp9") else { return };
+    let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+    let vp9 = [vp9, &["-cpu-used", "8"]].concat();
+    let held = "N*3600+gt(N,11)*63000";
+    let input = timed_clip(&f, "held.mp4", ("25", 40), held, &vp9);
+    assert!(same_raw_frames(&f, &input, &[], &[]) > 50);
+    same_raw_frames(&f, &input, &[], &["-t", "1"]);
+    same_raw_frames(&f, &input, &["-ss", "0.3"], &["-frames:v", "7"]);
+    // No standard rate fits these times, and how long FFmpeg takes a frame
+    // to last then changes within the stream: each frame is written once.
+    let burst = "round((floor(N/5)*5+mod(N,5)*0.3)*1500)";
+    let input = timed_clip(&f, "burst.mp4", ("25", 40), burst, &vp9);
+    same_raw_frames(&f, &input, &[], &["-frames:v", "7"]);
+}
+
 /// A copy that starts between keyframes keeps the frames before its start,
 /// and its edit list hides them.
 #[test]
@@ -740,6 +883,86 @@ fn a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations() {
         same_raw_frames(&f, &input, &[], &[]);
         same_raw_frames(&f, &input, &[], &["-t", "0.5"]);
     }
+}
+
+/// FFmpeg fills the time to a frame that one damaged composition offset puts
+/// seconds late. An offset of more than 30 hours makes it lose the times of
+/// the whole track, and then no gap may be filled.
+#[test]
+fn a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg() {
+    let Some(f) = fixture("damaged-offset") else {
+        return;
+    };
+    let input = even_clip(
+        &f,
+        "damaged.mp4",
+        &["-an", "-bf", "2", "-movflags", "frag_keyframe"],
+    );
+    let whole = std::fs::read(&input).unwrap();
+    // The composition offset of the first fragment's third sample, after a
+    // data offset, the first sample's flags and two fields a sample
+    // (ISO/IEC 14496-12 8.8.8).
+    let run = whole.windows(4).position(|w| w == b"trun").unwrap() + 4;
+    assert_eq!(whole[run..run + 4], [0, 0, 0x0a, 0x05]);
+    let offset = run + 16 + 2 * 8 + 4;
+    let damaged = |ticks: u32| {
+        let mut bytes = whole.clone();
+        bytes[offset..offset + 4].copy_from_slice(&ticks.to_be_bytes());
+        std::fs::write(&input, bytes).unwrap();
+    };
+    damaged(12_800 * 10);
+    let filled = same_raw_frames(&f, &input, &[], &[]);
+    assert!(filled > 200, "{filled}");
+    damaged(12_800 * 31 * 3600);
+    assert_eq!(same_raw_frames(&f, &input, &[], &[]), 50);
+}
+
+/// A destination that is refused while the last frame repeats fails the
+/// command: FFmpeg must not start it again after images are written.
+#[cfg(unix)]
+#[test]
+fn a_refusal_while_the_last_frame_repeats_starts_no_fallback() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(f) = fixture("refused-tail") else {
+        return;
+    };
+    let input = f.dir.join("tail.mkv");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+            .args(["-vf", "settb=1/1000,setpts='N*40+gt(N,15)*(N-15)*160'"])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-bf", "0"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&input),
+    );
+    let frames = same_raw_frames(&f, &input, &[], &[]);
+    // The last frame starts at 1.4 seconds, as the 36th.
+    assert!(frames > 36, "{frames}");
+    let marker = f.dir.join("fallback-ran");
+    let fallback = f.dir.join("ffmpeg");
+    std::fs::write(
+        &fallback,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(f.dir.join("kept"), b"kept").unwrap();
+    std::os::unix::fs::symlink("kept", f.dir.join(format!("{frames}.png"))).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i"])
+        .arg(&input)
+        .arg(f.dir.join("%d.png"))
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE")
+        .env("COREAV_FALLBACK", &fallback)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(f.dir.join(format!("{}.png", frames - 1)).exists());
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(f.dir.join("kept")).unwrap(), b"kept");
 }
 
 /// A `-t` of no whole tick limits nothing when FFmpeg chooses frames, and

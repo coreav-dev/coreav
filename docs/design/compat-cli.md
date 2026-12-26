@@ -1989,7 +1989,10 @@ stream oracle checks. The other fields include:
   it is under 0.01 frames squared; else the rate every interval is a
   whole number of frames of. Equal intervals give their own rate. The rate
   the stream's own timing states plays no part (taking it where there is
-  one agreed less often on the development set).
+  one agreed less often on the development set), unless no standard rate
+  fits: then it is the rate of an H.264 or H.265 stream's own clock, else
+  of the timescale. In a fragmented movie the estimate takes the first 20
+  packets, or 40 in a time base coarser than 1/2,000 s.
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
 - `start_pts`: with an edit list, the end of its leading empty edits in the

@@ -714,6 +714,12 @@ pub(super) fn probe<S: Source>(
                 entries: vec![("side_data_type", s("Encryption initialization data"))],
             });
         }
+        if track.kind == TrackKind::Video
+            && movie.has_fragments()
+            && head.decode_times.len() < RATE_SKIP_FROM
+        {
+            report.guessed_rates.push(report.streams.len());
+        }
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
@@ -2385,6 +2391,12 @@ const RATE_TIMES: std::ops::Range<usize> = 3..99;
 /// 17 to 21 frames only those after the 4th time.
 const RATE_SKIP_FROM: usize = 17;
 
+/// From how many of a fragmented track's first decode times `ffprobe`
+/// guesses the rate: 20, or 40 in a time base coarser than 1/2,000 s.
+fn fragment_rate_times(timescale: u32) -> usize {
+    if timescale < 2_000 { 40 } else { 20 }
+}
+
 /// Below how many intervals a second the step every interval of the
 /// window is a whole number of is the rate itself: crafted files whose
 /// intervals share a step of 181 ticks of a 90 kHz clock (497 a second)
@@ -2426,11 +2438,22 @@ pub(super) fn video_rates(
             "1/0".to_owned()
         }
     } else {
+        // An H.264 field, or an H.265 picture.
         let tick = info
             .frame_rate
-            .filter(|_| codec_name(movie, track).as_deref() == Some("h264"))
-            .map(|(n, d)| (n, d / 2));
-        real_rate(&head.decode_times, track.timescale, tick).unwrap_or_else(|| "0/0".to_owned())
+            .and_then(|(n, d)| match codec_name(movie, track).as_deref() {
+                Some("h264") => Some((n, d / 2)),
+                Some("hevc") => Some((n, d)),
+                _ => None,
+            });
+        let read = if movie.has_fragments() {
+            let first = fragment_rate_times(track.timescale);
+            head.decode_times.get(..first)
+        } else {
+            None
+        };
+        real_rate(read.unwrap_or(&head.decode_times), track.timescale, tick)
+            .unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
@@ -2442,7 +2465,7 @@ pub(super) fn video_rates(
 /// standard rate near it), else the estimate the
 /// Matroska builder uses too (`mkv::estimate_rate`: the exact rate of
 /// equal intervals, else the standard rate whose grid the times fit). When
-/// no standard rate fits uneven intervals it is the rate of the H.264
+/// no standard rate fits uneven intervals it is the rate of the H.264 or H.265
 /// clock's `tick` (`time_scale` over `num_units_in_tick`), else of the
 /// timescale: crafted files whose intervals share a step of 30 to 180
 /// ticks of a 90 kHz clock report `90000/1` without timing in their

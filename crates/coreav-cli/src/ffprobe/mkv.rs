@@ -1026,7 +1026,8 @@ fn report(
                 duration: duration_us.map(|us| from_micros(us, tb)),
             },
         };
-        if track.kind == TrackKind::Video && !info.rates.declared {
+        let slow = track.default_duration.is_some_and(|ns| ns >= GUESSED_FROM);
+        if track.kind == TrackKind::Video && (slow || !info.rates.declared) {
             report.guessed_rates.push(report.streams.len());
         }
         report
@@ -1581,6 +1582,11 @@ pub(super) fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     }
     times.len().min(cap)
 }
+
+/// From which `DefaultDuration` on, in nanoseconds, FFmpeg guesses the rate
+/// all the same: crafted files that state 5 frames a second or fewer report
+/// another `r_frame_rate`, those that state 5.001 the stated one.
+const GUESSED_FROM: u64 = 200_000_000;
 
 /// What `ffprobe` shows of a video stream's frame rate and the durations
 /// of its packets.

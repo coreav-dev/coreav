@@ -323,8 +323,9 @@ pub struct Report {
     pub chapters: Vec<Chapter>,
     /// The programs.
     pub programs: Vec<Program>,
-    /// The Matroska video streams without a stated frame duration, whose
-    /// `r_frame_rate` is a guess that can differ from `ffprobe`'s.
+    /// The Matroska video streams without a stated frame duration, or with a
+    /// long one, and the fragmented ISO ones of a few frames, whose `r_frame_rate` is a guess
+    /// that can differ from `ffprobe`'s.
     pub guessed_rates: Vec<usize>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,

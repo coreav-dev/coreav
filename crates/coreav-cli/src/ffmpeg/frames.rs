@@ -11,7 +11,7 @@ use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
 use coreav_isobmff::{BufferedSource, FileSource, Rational};
-use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
+use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
 use super::pacing::{Pacer, Window};
@@ -243,17 +243,99 @@ fn start_unknown(report: &Report, video: &VideoStream) -> bool {
     let [stream] = report.streams.as_slice() else {
         return false;
     };
-    let delay = stream.entries.iter().find_map(|(key, value)| match value {
-        Value::Int(delay) if *key == "has_b_frames" => usize::try_from(*delay).ok(),
-        _ => None,
-    });
-    let known_from = match delay.unwrap_or(0) {
+    let known_from = match reordering(stream).unwrap_or(0) {
         0 => 8,
         delay => delay.saturating_add(2),
     };
     video.container == Container::Matroska
         && video.stream.codec == coreav_decode::Codec::H264
         && video.packets.len() < known_from
+}
+
+/// Whether FFmpeg splits the packets into frames, which loses the durations
+/// that a VP9 track in MP4 states. Each frame then lasts one frame at a rate
+/// that FFmpeg guesses.
+fn split_into_frames(video: &VideoStream) -> bool {
+    video.container != Container::Matroska && video.stream.codec == coreav_decode::Codec::Vp9
+}
+
+fn reordering(stream: &Stream) -> Option<usize> {
+    stream.entries.iter().find_map(|(key, value)| match value {
+        Value::Int(delay) if *key == "has_b_frames" => usize::try_from(*delay).ok(),
+        _ => None,
+    })
+}
+
+/// Corrects the timestamps of an MP4 or MOV file's decoded frames as FFmpeg
+/// does: once more of them than of the decode times failed to increase, the
+/// decode times take their place.
+#[derive(Default)]
+struct Believed {
+    /// The decode times by decoded frame: a decoder gives a frame back when
+    /// it reads the packet that many places later as frames are reordered.
+    decode_times: VecDeque<Option<i64>>,
+    last: Option<i64>,
+    last_decode: Option<i64>,
+    wrong: u64,
+    wrong_decode: u64,
+}
+
+impl Believed {
+    fn new(container: Container, packets: &[StreamPacket], delay: usize) -> Self {
+        if container == Container::Matroska {
+            return Self::default();
+        }
+        // FFmpeg moves the decode times back until none is later than its
+        // frame's timestamp.
+        let late = packets.iter().filter_map(|p| p.dts?.checked_sub(p.pts));
+        let shift = late.max().unwrap_or(0).max(0);
+        let presented = packets.iter().enumerate().filter(|(_, p)| p.presented);
+        let decode_times = presented
+            .map(|(index, _)| {
+                let packet = packets.get(index.checked_add(delay)?)?;
+                packet.dts?.checked_sub(shift)
+            })
+            .collect();
+        Self {
+            decode_times,
+            ..Self::default()
+        }
+    }
+
+    /// The timestamp to use for the next decoded frame instead of `pts`.
+    fn take(&mut self, pts: i64) -> i64 {
+        let decode = self.decode_times.pop_front().flatten();
+        if let Some(decode) = decode {
+            let wrong = self.last_decode.is_some_and(|last| decode <= last);
+            self.wrong_decode = self.wrong_decode.saturating_add(u64::from(wrong));
+            self.last_decode = Some(decode);
+        }
+        let wrong = self.last.is_some_and(|last| pts <= last);
+        self.wrong = self.wrong.saturating_add(u64::from(wrong));
+        self.last = Some(pts);
+        decode
+            .filter(|_| self.wrong > self.wrong_decode)
+            .unwrap_or(pts)
+    }
+}
+
+/// The longest time between two timestamps that FFmpeg believes: 30 hours.
+fn longest_jump(time_base: Rational) -> Option<i128> {
+    ticks(Rational::from_int(108_000), time_base)
+}
+
+/// Whether a damaged composition offset puts a frame of an MP4 or MOV file
+/// further from its decode time than FFmpeg believes. FFmpeg then loses the
+/// times of the whole track.
+fn times_lost(video: &VideoStream) -> Option<bool> {
+    let longest = longest_jump(video.time_base)?;
+    Some(
+        video.container != Container::Matroska
+            && video.packets.iter().any(|p| {
+                p.dts
+                    .is_some_and(|dts| i128::from(p.pts.abs_diff(dts)) > longest)
+            }),
+    )
 }
 
 /// The presented frames' times by timestamp, in decode order where several
@@ -289,12 +371,12 @@ fn frame_times(
     // FFmpeg takes a longer jump between two Matroska frames for an error
     // of the clock, and closes it.
     let matroska = matroska && !as_listed;
-    let longest_jump = ticks(Rational::from_int(108_000), time_base)?;
+    let longest_jump = longest_jump(time_base)?;
     let file_start = ticks(file_start, time_base)?;
     // Where an edit starts inside a frame, FFmpeg drops that frame and
     // starts the stream at the next one.
     let skipped = match (start_pts, video.packets.iter()) {
-        (Some(start_pts), packets) if !matroska => packets
+        (Some(start_pts), packets) if !matroska && !as_listed => packets
             .filter(|p| p.presented)
             .filter_map(|p| ticks(p.time?, time_base))
             .filter(|time| *time >= 0)
@@ -317,7 +399,8 @@ fn frame_times(
             .rposition(|p| p.keyframe)
             .unwrap_or(0)
     };
-    let durations = video.packets.iter().map(|p| p.duration);
+    let split = split_into_frames(video);
+    let durations = video.packets.iter().map(|p| p.duration.filter(|_| !split));
     let mut times = FrameTimes::new();
     let mut closed = 0_i128;
     let mut expected = None;
@@ -381,12 +464,17 @@ pub(super) fn write(
     }
     let stated = stated_rate(&video);
     let guessed_rate = report.guessed_rates.contains(&stream);
-    let each_once = guessed_rate && times_rate(&video)?.is_none();
-    let decoded_rate = report
-        .streams
-        .get(stream)
+    let listed = report.streams.get(stream);
+    let decoded_rate = listed
         .filter(|_| !guessed_rate)
         .and_then(|s| s.decoded_rate(stated));
+    // How long FFmpeg takes a split frame to last then changes within the
+    // stream.
+    let unknown_durations =
+        split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate);
+    let each_once = (guessed_rate && times_rate(&video)?.is_none())
+        || unknown_durations
+        || checked(times_lost(&video))?;
     let (source_rate, rate) = validate(command, &video, decoded_rate)?;
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
@@ -415,6 +503,7 @@ pub(super) fn write(
         input_start(report)
     };
     let start_pts = report.streams.get(stream).and_then(Stream::start_pts);
+    let delay = report.streams.get(stream).and_then(reordering).unwrap_or(0);
     let times = checked(frame_times(
         &video,
         start,
@@ -460,6 +549,7 @@ pub(super) fn write(
         pixel_aspect: video.pixel_aspect,
         quarter_turns: video.quarter_turns,
         times,
+        believed: Believed::new(video.container, &video.packets, delay),
         pacer,
         rate,
         count: 0,
@@ -557,6 +647,7 @@ struct Run<'a> {
     pixel_aspect: Option<(u64, u64)>,
     quarter_turns: u8,
     times: FrameTimes,
+    believed: Believed,
     pacer: Pacer,
     rate: Rational,
     count: u64,
@@ -579,7 +670,14 @@ impl Run<'_> {
     }
 
     fn take(&mut self, frame: Frame) -> Result<(), Stop> {
-        match self.take_frame(frame) {
+        let taken = self.take_frame(frame);
+        self.kept_from_ffmpeg(taken)
+    }
+
+    /// `result`, but no refusal once output is written: FFmpeg must not
+    /// start the command again.
+    fn kept_from_ffmpeg(&self, result: Result<(), Stop>) -> Result<(), Stop> {
+        match result {
             Err(Stop::Refused(Refusal::NotNative(reason))) if self.count > 0 => Err(decode_error(
                 coreav_decode::Error::new(coreav_decode::ErrorKind::InvalidData, reason.message),
             )),
@@ -605,9 +703,12 @@ impl Run<'_> {
         } else {
             times.front().copied()
         };
-        let Some(time) = next else {
+        let Some(mut time) = next else {
             return Ok(());
         };
+        let believed = self.believed.take(pts);
+        let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
+        time.start = checked(time.start.checked_add(correction))?;
         let Some(writes) = checked(self.pacer.take(time.start, time.duration))? else {
             return Ok(());
         };
@@ -628,7 +729,8 @@ impl Run<'_> {
             return Ok(());
         }
         let times = checked(self.pacer.finish())?;
-        self.write_last(times)
+        let written = self.write_last(times);
+        self.kept_from_ffmpeg(written)
     }
 
     /// Writes the last frame `times` times. It is converted and encoded
@@ -1097,6 +1199,41 @@ mod tests {
         }
     }
 
+    /// The timestamps believed for frames that a decoder gives back `delay`
+    /// packets late, from each packet's timestamp and decode time.
+    fn believed(packets: &[(i64, i64)], delay: usize) -> Vec<i64> {
+        let packets: Vec<_> = packets
+            .iter()
+            .map(|&(pts, dts)| StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: Some(dts),
+                duration: None,
+                keyframe: false,
+                presented: true,
+            })
+            .collect();
+        let mut believed = Believed::new(Container::Mp4, &packets, delay);
+        let mut shown: Vec<_> = packets.iter().map(|p| p.pts).collect();
+        if delay > 0 {
+            shown.sort_unstable();
+        }
+        shown.into_iter().map(|pts| believed.take(pts)).collect()
+    }
+
+    #[test]
+    fn decode_times_replace_timestamps_that_stop_increasing() {
+        let jump = [(0, 0), (1, 1), (9, 2), (3, 3), (4, 4)];
+        assert_eq!(believed(&jump, 0), [0, 1, 9, 3, 4]);
+        let back = [(5, 0), (6, 1), (2, 2), (8, 3), (9, 4)];
+        assert_eq!(believed(&back, 0), [5, 6, 2, 3, 4]);
+        // Decode times later than their frames count from before 0.
+        let repeated = [(0, 0), (3, 0), (1, 1), (0, 2), (2, 3), (4, 4)];
+        assert_eq!(believed(&repeated, 2), [0, 0, 1, 2, 3, 4]);
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn geometry_changes_are_checked_only_on_selected_frames() {
@@ -1126,6 +1263,7 @@ mod tests {
             pixel_aspect: None,
             quarter_turns: 0,
             times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+            believed: Believed::default(),
             pacer,
             rate,
             count: 3,

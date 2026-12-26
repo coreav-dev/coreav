@@ -8,9 +8,14 @@ use coreav_isobmff::Rational;
 const MAX_REPEATS: i128 = 3_240_000;
 
 /// Steps of [`Pacer`]'s positions per output frame are multiples of this,
-/// so that 1.1 and 0.6 frames, and a microsecond at any rate, are whole
-/// numbers of steps.
-const PARTS: i128 = 10_000_000;
+/// so that 1.1 and 0.6 frames, a microsecond at any rate, and the parts of
+/// [`Pacer::placed`] are whole numbers of steps.
+const PARTS: i128 = 10_000_000 << 9;
+
+/// The finest parts of an output frame, as a power of two, that
+/// [`Pacer::placed`] rounds to. Finer ones change less than the lateness
+/// that [`Pacer::take`] gives a frame, and rounding would break its ties.
+const FINEST: u32 = 16;
 
 /// `-ss` and `-t` on one side of `-i`, in ticks: they choose the frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,6 +78,8 @@ pub(super) struct Pacer {
     /// Positions per tick and per output frame.
     per_tick: i128,
     per_frame: i128,
+    /// The steps of [`Pacer::placed`], unless they are too fine to matter.
+    part: Option<i128>,
     /// The output's `-ss`, to which FFmpeg shifts the times unrounded.
     start: i128,
     /// The first frame starts the output wherever it lies.
@@ -127,6 +134,10 @@ impl Pacer {
             output: Trim::new(output),
             per_tick,
             per_frame,
+            part: match parts(rate.num)? {
+                parts if parts > FINEST => None,
+                parts => Some(per_frame.checked_div(1_i128.checked_shl(parts)?)?),
+            },
             start: steps(start)?,
             starts_anywhere,
             next: 0,
@@ -190,7 +201,7 @@ impl Pacer {
             }));
         }
         let first = !std::mem::replace(&mut self.any, true);
-        let mut position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
+        let mut position = self.placed(time)?;
         // FFmpeg places a frame between two output frames a little late:
         // an exact half counts as more than one half.
         let mut late = position.checked_rem(self.per_frame)? != 0;
@@ -231,6 +242,16 @@ impl Pacer {
         }))
     }
 
+    /// Where a frame lies in the output. FFmpeg rounds it to a part of an
+    /// output frame, [`parts`].
+    fn placed(&self, time: i128) -> Option<i128> {
+        let position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
+        match self.part {
+            Some(part) => round(position, part, true)?.checked_mul(part),
+            None => Some(position),
+        }
+    }
+
     /// How often to write the last frame again at the end of the input.
     pub fn finish(&mut self) -> Option<u64> {
         if !self.any {
@@ -256,6 +277,12 @@ impl Pacer {
         self.next = after;
         u64::try_from(kept).ok()
     }
+}
+
+/// Into how many parts FFmpeg divides an output frame, as a power of two:
+/// 29 less the whole part of the rate's numerator's base-2 logarithm.
+fn parts(rate: i128) -> Option<u32> {
+    Some(29_u32.saturating_sub(rate.checked_ilog2()?))
 }
 
 /// `value / per` rounded to the nearest whole number; an exact half goes up
@@ -319,6 +346,42 @@ mod tests {
         let close: Vec<_> = (0..10).map(|i| (i * 10, 10)).collect();
         let kept: u64 = counts(&close, None, true).iter().sum();
         assert!(kept < 6, "{kept}");
+    }
+
+    /// One frame, 0.2237 frames late and 1.2805 frames long: at a rate whose
+    /// numerator allows only steps of 1/64 it falls just short of a half.
+    #[test]
+    fn a_large_numerator_places_frames_on_a_coarse_grid() {
+        assert_eq!(parts(25), Some(25));
+        assert_eq!(parts(132_400), Some(12));
+        assert_eq!(parts(1_241_250), Some(9));
+        assert_eq!(parts(8_550_000), Some(6));
+        assert_eq!(parts(165_500_000), Some(2));
+        assert_eq!(parts(1 << 40), Some(0));
+        let writes = |rate| {
+            let window = Window::default();
+            let time_base = Rational::new(1, 90_000).unwrap();
+            let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+            pacer.next = 76;
+            pacer.any = true;
+            pacer.take(114_354, 1922).unwrap().unwrap().current
+        };
+        assert_eq!(writes(Rational::new(8_550_000, 142_523).unwrap()), 1);
+        assert_eq!(writes(Rational::new(59_990_318, 1_000_000).unwrap()), 1);
+        assert_eq!(writes(Rational::new(599_903, 10_000).unwrap()), 2);
+    }
+
+    /// A frame that ends exactly 1.1 output frames before the next one is
+    /// still written: 7.9 output frames have no exact binary fraction.
+    #[test]
+    fn a_small_numerator_keeps_exact_times() {
+        let window = Window::default();
+        let time_base = Rational::new(1, 1000).unwrap();
+        let rate = Rational::from_int(25);
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        pacer.next = 10;
+        pacer.any = true;
+        assert_eq!(pacer.take(316, 40).unwrap().unwrap().current, 1);
     }
 
     /// Whatever the times are, the frames written end where the last source
