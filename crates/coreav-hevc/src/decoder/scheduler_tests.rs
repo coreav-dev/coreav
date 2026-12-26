@@ -197,6 +197,7 @@ fn zero_lag_and_retirement_release_optional_record_capacities() -> Result<()> {
     use super::super::rows::{Pending, Plan, Rows};
     for reduce_first in [false, true] {
         let plan = Plan {
+            threads: 4,
             ceiling: 4,
             workers: 4,
             lag: 3,
@@ -2519,6 +2520,56 @@ fn a_spare_picture_is_decoded_beside_one_per_cpu() -> Result<()> {
         assert_eq!(rest.iter().min(), Some(&least), "{progress:?}");
         assert_eq!(rest.iter().max(), Some(&(pictures - 1)), "{progress:?}");
         assert_eq!(output, expected, "spare={spare}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn a_caller_that_asks_for_fewer_threads_gets_no_more() -> Result<()> {
+    let nals = stream_pictures(false, 1, 3, 20)?;
+    let limits = DecodeLimits {
+        threads: 4,
+        max_memory_bytes: 8 << 30,
+        ..DecodeLimits::default()
+    };
+    let (serial, expected, _) = decode_rows(&nals, DecodeLimits::default(), false);
+    serial?;
+    for (spare, changed) in [(false, 2), (true, 2), (true, 9)] {
+        super::super::rows::SPARE_PICTURE.set(Some(spare));
+        let mut decoder = test_decoder(limits);
+        let mut sink = NativeRowsSink {
+            headers: Vec::new(),
+            output: Vec::new(),
+            packet: nals.iter().map(|nal| nal.len() + 4).sum(),
+        };
+        let (mut started, mut progress) = (0, Vec::new());
+        let result = (|| {
+            for nal in &nals {
+                let first = nal[0] >> 1 < 32 && nal[2] & 0x80 != 0;
+                started += u64::from(first);
+                if first && started == changed {
+                    decoder = decoder.with_threads(2);
+                }
+                let picture = started.saturating_sub(1);
+                decoder.read_nal_rows(nal, Some(picture as i64), Some(picture), &mut sink)?;
+                if started >= changed {
+                    let jobs = &decoder.session[0].pictures.frame.scheduler.jobs;
+                    let running = jobs.iter().filter(|job| job.handle.is_some()).count();
+                    progress.push((jobs.len(), running));
+                }
+            }
+            decoder.finish_rows(&mut sink)
+        })();
+        super::super::rows::SPARE_PICTURE.set(None);
+        result?;
+        let case = format!("spare={spare} changed={changed} {progress:?}");
+        assert!(
+            progress.iter().all(|jobs| jobs.0 < 4 && jobs.1 <= 2),
+            "{case}"
+        );
+        assert_eq!(progress.last(), Some(&(0, 0)), "{case}");
+        assert_eq!(sink.output, expected, "{case}");
     }
     Ok(())
 }

@@ -784,15 +784,20 @@ impl Scheduler {
         true
     }
 
-    /// The most pictures that may be decoded at once.
-    fn pictures(&self, threads: usize) -> usize {
+    /// The most pictures that may be decoded at once, and whether one of them is a spare picture.
+    /// A caller that changes `threads` gives up the spare picture of the plan in use.
+    fn pictures(&self, threads: usize) -> (usize, bool) {
         #[cfg(feature = "native-hevc-rows-private")]
-        let threads = self.rows().map_or(threads, |rows| rows.plan.workers);
-        threads
+        if let Some(rows) = self.rows() {
+            let plan = &rows.plan;
+            let spare = plan.threads == threads && plan.workers > threads;
+            return (plan.workers.min(plan.threads) + usize::from(spare), spare);
+        }
+        (threads, false)
     }
 
     pub(super) fn full(&self, threads: usize) -> bool {
-        self.jobs.len() >= self.pictures(threads)
+        self.jobs.len() >= self.pictures(threads).0
     }
 
     /// The last picture to wait for when the window is full; `None` for all of them. Waiting for
@@ -800,7 +805,7 @@ impl Scheduler {
     /// memory for. Only the admission of a spare picture has made sure of that memory.
     pub(super) fn full_fence(&self, threads: usize) -> Option<u64> {
         let oldest = self.jobs.first()?;
-        (self.pictures(threads) > threads).then_some(oldest.index)
+        self.pictures(threads).1.then_some(oldest.index)
     }
 
     pub(super) fn release_tiles(&mut self) {
@@ -1435,7 +1440,9 @@ impl Scheduler {
             origin: identity.origin,
             exclusive: tiles.0 > 1,
         };
-        if limits.threads > 1 && background < limits.threads.max(self.pictures(limits.threads)) {
+        if limits.threads > 1
+            && background < limits.threads + usize::from(self.pictures(limits.threads).1)
+        {
             let owner = Arc::new(Mutex::new(Some(work)));
             let worker = Arc::clone(&owner);
             let spawn = || {

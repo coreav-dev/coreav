@@ -18,6 +18,8 @@ pub(super) struct Pending {
 
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
+    /// The thread count that it was made for, which the caller may change later.
+    pub(super) threads: usize,
     pub(super) ceiling: usize,
     pub(super) workers: usize,
     pub(super) lag: usize,
@@ -230,6 +232,7 @@ impl Admission {
                     .is_some_and(|bytes| bytes <= self.limits.max_memory_bytes)
                 {
                     return Ok(Some(Plan {
+                        threads: self.limits.threads,
                         ceiling,
                         workers,
                         lag,
@@ -250,6 +253,7 @@ impl Admission {
             ])?;
             if reserved <= self.limits.max_memory_bytes {
                 return Ok(Some(Plan {
+                    threads: self.limits.threads,
                     ceiling,
                     workers: 1,
                     lag: 0,
@@ -938,6 +942,7 @@ mod tests {
     fn virtual_receive_offsets_follow_unreturned_old_geometry_debt() -> Result<()> {
         let mut owner = Rows::allocate(
             Plan {
+                threads: 4,
                 ceiling: 4,
                 workers: 4,
                 lag: 3,

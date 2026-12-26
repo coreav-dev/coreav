@@ -200,7 +200,7 @@ Generated tests force a dependent reader to wait before its predecessor's first 
 
 Pictures decoded in rows catch up with their references and wait, which leaves CPUs idle when there are only as many pictures as CPUs. One more picture, on its own thread, uses that time. It is added when all of these hold:
 
-- **The workers cover every available CPU**, and are fewer than sixteen. A caller that asks for fewer threads than there are CPUs gets no more than it asked for.
+- **The workers cover every available CPU**, and are fewer than sixteen. A caller that asks for fewer threads than there are CPUs gets no more than it asked for. A caller that changes the thread count gives up the spare picture until the next plan is made.
 - **The picture has at least 1920x1080 luma samples** and is decoded in rows, without tiles or wavefronts. The benchmark inputs below that size have at most 1.15 million samples and gained nothing; none lies between.
 - **The memory limit admits the whole plan with one more picture and one more held-back output.** Otherwise the plan without them is used, so the spare picture takes no memory that the others need.
 - **The memory limit also admits any later picture size up to level 6.2 (A.4.1, A.4.2) with every held-back output still unreceived**, and with a queue record for each of the most pictures that a stream may have. One more held-back output could otherwise make a later, larger sequence parameter set fail at a limit that works without the spare picture. The records count because the frames that the caller leaves unread can grow in number until then. Sizes beyond level 6.2 have no such guarantee.
