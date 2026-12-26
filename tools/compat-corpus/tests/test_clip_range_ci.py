@@ -60,10 +60,14 @@ class Ranges(unittest.TestCase):
         video, audio = ('0.5', 3), (0, 3)
         right = (('0.5', '0.5'), (0, 1))
         self.assertEqual(self.judge(record(), video, audio, right), (True, []))
-        for written in (((0, '0.5'), (0, 1)), (('0.4', '0.5'), (0, 1)), (('0.5', '0.5'), ('0.1', '0.9')),
-                        (('0.5', '0.5'), (0, '0.5')), (('0.5', '0.5'), (0, 2))):
+        for written, wrong in (
+                (((0, '0.5'), (0, 1)), ['video starts', 'video ends']),
+                ((('0.4', '0.6'), (0, 1)), ['video starts']), ((('0.5', '0.4'), (0, 1)), ['video ends']),
+                ((('0.5', '0.5'), ('0.1', '0.9')), ['audio starts']),
+                ((('0.5', '0.5'), (0, '0.5')), ['audio ends']), ((('0.5', '0.5'), (0, 2)), ['audio ends'])):
             with self.subTest(written=written):
-                self.assertEqual(len(self.judge(record(), video, audio, written)[1]), 1)
+                found = self.judge(record(), video, audio, written)[1]
+                self.assertEqual([' '.join(message.split()[:2]) for message in found], wrong)
         ends = ((0, 1), (0, 2), ((0, 1), (0, 2)))
         self.assertEqual(self.judge(record(end=None), *ends), (True, []))
         self.assertEqual(self.judge(record(end=9), *ends), (True, []))

@@ -21,15 +21,23 @@ AUDIO_EDIT = re.compile(r'audio edit: empty (\d+), media time (\d+), duration \d
 ROUNDED = Fraction(1, 1_000_000)
 
 
-def shown(ffprobe, path, index=None):
-    """When each audio or video stream of a file is shown, by its index."""
+def shown(ffprobe, path):
+    """When each audio or video stream of a file is shown, by its index.
+    ffprobe estimates the duration of fragmented video, which has no count of
+    frames, so that ends with its last picture."""
     import clip_check
+    pictures = clip_check.ffprobe_json(ffprobe, '-select_streams', 'v', '-show_packets', '-show_entries',
+                                       'packet=stream_index,pts,duration,flags', str(path))['packets']
     spans = {}
     for stream in clip_check.ffprobe_json(ffprobe, '-show_streams', str(path))['streams']:
         if stream.get('codec_type') in ('video', 'audio'):
             base = Fraction(stream['time_base'])
             start = int(stream['start_pts']) * base
-            spans[stream['index']] = (stream['codec_type'], start, start + int(stream['duration_ts']) * base, base)
+            end = start + int(stream['duration_ts']) * base
+            if 'nb_frames' not in stream:
+                end = max([(int(p['pts']) + int(p['duration'])) * base for p in pictures
+                           if p['stream_index'] == stream['index'] and 'D' not in p['flags']], default=end)
+            spans[stream['index']] = (stream['codec_type'], start, end, base)
     return spans
 
 
@@ -114,8 +122,7 @@ def problems(record, tools, oracle):
     for kind, start, end, ours, ours_end, tolerance in ranges(record, tools):
         if abs(ours - start) > tolerance:
             result.append(f'{kind} starts at {float(ours):.6f} s, the source {float(start):.6f} s into the range')
-        # The registered oracle compares the frames that the video's edit shows.
-        if kind == 'audio' and abs(ours_end - end) > tolerance:
-            result.append(f'audio ends at {float(ours_end):.6f} s, the source {float(end):.6f} s into the range')
+        if abs(ours_end - end) > tolerance:
+            result.append(f'{kind} ends at {float(ours_end):.6f} s, the source {float(end):.6f} s into the range')
     return result + [message for message in oracle(at_first_stream(record, tools), tools)
                      if not VIDEO_EDIT.fullmatch(message) and not AUDIO_EDIT.fullmatch(message)]

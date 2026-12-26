@@ -84,8 +84,8 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
 /// 0 is `options.start` and the video starts later, with an empty edit. The
 /// audio lasts to `options.end`, or to its own end without one, also where
 /// the video ends earlier. [`ClipSummary::snapped_start`] is the output's
-/// time 0. Where that is refused or exceeds a limit, as for audio with a
-/// break in its decode times after the video, the clip is [`clip_mp4`]'s.
+/// time 0. Where that fails before anything is written, as for damaged audio
+/// after the video, the clip is [`clip_mp4`]'s, with the limits anew.
 pub fn clip_mp4_range<S: Source, W: Write>(
     source: S,
     limits: &Limits,
@@ -104,9 +104,7 @@ pub fn clip_mp4_range<S: Source, W: Write>(
         Kind::Range,
     );
     match range {
-        Err(ExtractError::Source(Error::Unsupported { .. } | Error::LimitExceeded { .. }))
-            if !out.any =>
-        {
+        Err(ExtractError::Source(error)) if !out.any && !matches!(error, Error::Io(_)) => {
             clip_mp4_inner(source, limits, allowlist, options, out.out, Kind::Video)
         }
         range => range,
@@ -235,6 +233,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     };
 
     // Listing 2: the output tables of the kept runs.
+    let planned = budget.used();
     let video_tables = build_tables(
         &movie,
         video,
@@ -290,11 +289,10 @@ fn clip_mp4_inner<S: Source, W: Write>(
     };
     let mut cut = cut;
     if kind == Kind::Range {
-        // The copy reads both runs again, and a limit it exceeds must show
-        // before anything is written.
-        let audio = cut.audio.as_ref().map_or(0, |a| a.plan.last + 1);
-        let copied = budget.used().saturating_add(plan.last + 1 + audio);
-        if copied > limits.max_sample_work {
+        // The copy lists both runs once more, and a limit it exceeds must
+        // show before anything is written.
+        let listed = budget.used().saturating_sub(planned);
+        if budget.used().saturating_add(listed) > limits.max_sample_work {
             return Err(Error::LimitExceeded {
                 limit: coreav_isobmff::LimitKind::SampleWork,
                 offset: 0,
