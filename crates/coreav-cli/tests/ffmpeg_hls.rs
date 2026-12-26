@@ -387,10 +387,15 @@ fn what_would_differ_is_left_to_the_fallback() {
 
 #[cfg(feature = "native-h264")]
 fn shape(dir: &Path) -> String {
+    shape_of(&dir.join("o0.ts"))
+}
+
+#[cfg(feature = "native-h264")]
+fn shape_of(file: &Path) -> String {
     let output = Command::new(test_oracle::require().ffprobe())
         .args(["-v", "error", "-select_streams", "v", "-show_entries"])
         .args(["stream=sample_aspect_ratio", "-of", "csv=p=0"])
-        .arg(dir.join("o0.ts"))
+        .arg(file)
         .output()
         .unwrap();
     let text = String::from_utf8(output.stdout).unwrap();
@@ -469,6 +474,40 @@ fn encodes_match_the_pinned_ffmpeg() {
     }
 }
 
+/// The H.264 streams of encodes to files state the `shapes` too, unscaled and
+/// scaled. A scaled picture may differ by rounding.
+#[cfg(feature = "native-h264")]
+fn in_files(name: &str, source: &str, dirs: [&Path; 2], shapes: [&str; 2]) {
+    let oracle = || {
+        let mut command = Command::new(test_oracle::require().ffmpeg());
+        command.args(["-nostdin", "-v", "error"]);
+        command
+    };
+    let stream = |mut program: Command, dir: &Path, options: &[&str], file: &str| {
+        let encode = program.current_dir(dir).args(["-y", "-i", source]);
+        let encode = encode.args(["-c:v", "libx264", "-threads", "1"]);
+        let output = encode.args(options).arg(file).output().unwrap();
+        assert!(output.status.success(), "{name} {file}: {output:?}");
+        let stream = dir.join("stream.h264");
+        let mut copy = oracle();
+        copy.current_dir(dir).args(["-y", "-i", file, "-c", "copy"]);
+        assert!(copy.arg(&stream).status().unwrap().success());
+        (shape_of(&stream), std::fs::read(stream).unwrap())
+    };
+    for file in ["o.mp4", "o.mkv", "o.flv"] {
+        if file == "o.flv" && source.ends_with(".mkv") {
+            continue;
+        }
+        for (options, expected) in [&[][..], &["-vf", "scale=48:64"]].into_iter().zip(shapes) {
+            let ours = stream(coreav(), dirs[0], options, file);
+            let theirs = stream(oracle(), dirs[1], options, file);
+            assert_eq!(ours.0, expected, "{name} {file} {options:?}");
+            assert_eq!(theirs.0, expected, "{name} {file} {options:?}");
+            assert!(!options.is_empty() || ours.1 == theirs.1, "{name} {file}");
+        }
+    }
+}
+
 /// Only the H.264 stream says how wide a pixel is in HLS. The source says it
 /// in the file, in its own stream, or nowhere.
 #[cfg(feature = "native-h264")]
@@ -521,6 +560,20 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             "4:3",
             "8:3",
         ),
+        // FFmpeg shortens the terms to 4096, and ignores a shape that leaves
+        // no pixel of the height.
+        (
+            "long",
+            patched("long.mp4", "4/3", Some([5000, 4999]), false),
+            "4096:4095",
+            "4095:2047",
+        ),
+        (
+            "extreme",
+            patched("extreme.mp4", "4/3", Some([100_000, 3]), false),
+            "N/A",
+            "N/A",
+        ),
         ("square", matroska("square", "1"), "1:1", "2:1"),
         ("unknown", matroska("unknown", "0"), "N/A", "N/A"),
     ] {
@@ -534,6 +587,20 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
             let [ours, theirs] = files.both(&name, &source, &options);
             assert_eq!(shape(&theirs), expected, "{name}");
             assert_eq!(shape(&ours), expected, "{name}");
+        }
+        in_files(name, &source, [&ours, &theirs], [expected, scaled]);
+    }
+    // FFmpeg ignores a shape by the size of the output, not of the source.
+    for (shape_in, scale, expected) in [
+        ([100, 1], "scale=192:64", "50:1"),
+        ([40, 1], "scale=48:64", "N/A"),
+        ([40, 1], "scale=96:128", "80:1"),
+    ] {
+        let name = format!("wide-{}", expected[..2].replace('/', "-"));
+        let source = patched(&format!("{name}.mp4"), "4/3", Some(shape_in), false);
+        let options = ["-c:v", "libx264", "-threads", "1", "-vf", scale];
+        for dir in files.both(&name, &source, &options) {
+            assert_eq!(shape(&dir), expected, "{name}");
         }
     }
 }

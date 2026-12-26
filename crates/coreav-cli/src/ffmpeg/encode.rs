@@ -304,6 +304,7 @@ pub fn request(
         audio,
         audio_encoder,
         left_out_covers,
+        shape,
         ..
     } = job;
     let Encoding {
@@ -318,7 +319,7 @@ pub fn request(
         size,
         pixel_format,
         passthrough: _,
-        stream_shape,
+        exact_rate,
         audio_bitrate,
         audio_quality,
         opus: _,
@@ -452,7 +453,8 @@ pub fn request(
             .as_deref()
             .map(|text| h264_level(text).ok_or_else(|| refused("-level", text, "an unknown level")))
             .transpose()?,
-        shape: stream_shape.map_or(PixelShape::File, PixelShape::Stream),
+        shape: PixelShape::Stream(*shape),
+        exact_rate: *exact_rate,
     };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,
@@ -1290,6 +1292,7 @@ mod tests {
             audio: vec![1],
             audio_encoder: Some(audio_encoder),
             pcm: None,
+            shape: None,
             reordered: false,
             left_out_covers: Vec::new(),
             flv_tags: None,

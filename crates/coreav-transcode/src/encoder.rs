@@ -233,7 +233,7 @@ pub enum PixelShape {
     /// states square pixels in the stream.
     #[default]
     File,
-    /// In the H.264 stream, which is used without the file: the source's
+    /// In the H.264 stream too, as FFmpeg's libx264 states it: the source's
     /// shape, or none where the source has none.
     Stream(Option<(u32, u32)>),
 }
@@ -247,6 +247,9 @@ pub struct Constraints {
     pub level: Option<u8>,
     /// Where the pixel shape is stated.
     pub shape: PixelShape,
+    /// Whether FFmpeg times the frames by the source's rate
+    /// ([`EncoderSettings::even_rate`]).
+    pub exact_rate: bool,
 }
 
 /// The largest width and height (`docs/design/transcode.md`, "Limits").
@@ -372,6 +375,14 @@ impl EncoderSettings {
         }
     }
 
+    /// The sample aspect ratio that the H.264 stream states.
+    pub(crate) fn stream_aspect(&self) -> Result<Option<(u32, u32)>, Error> {
+        match self.constraints.shape {
+            PixelShape::File => self.sample_aspect.map(sample_aspect).transpose(),
+            PixelShape::Stream(_) => Ok(self.sample_aspect.and_then(shortened)),
+        }
+    }
+
     /// Checks every field: a format of the list above (`Unsupported`
     /// otherwise), a size within [`MAX_SIZE`] that the subsampling divides,
     /// a positive frame rate, a known preset, a CRF of 0 to 51 or a
@@ -448,9 +459,7 @@ impl EncoderSettings {
         {
             return invalid("minimum GOP length outside 1 to a tenth of the maximum");
         }
-        if let Some(sar) = self.sample_aspect {
-            sample_aspect(sar)?;
-        }
+        self.stream_aspect()?;
         Ok(())
     }
 
@@ -489,6 +498,32 @@ fn input_format(format: PixelFormat) -> Result<(Chroma, u8), Error> {
             ),
         )),
     }
+}
+
+/// The largest term of a pixel shape that FFmpeg's libx264 states.
+const MAX_SHAPE_TERM: u64 = 4096;
+
+/// `num`:`den` as the closest ratio with terms of at most
+/// [`MAX_SHAPE_TERM`]. Neither term is 0 in a shape that
+/// [`crate::pipeline`] passes on.
+fn shortened((num, den): (u32, u32)) -> Option<(u32, u32)> {
+    let shared = gcd(num, den).max(1);
+    let (num, den) = (u64::from(num / shared), u64::from(den / shared));
+    let mut best = (num, den);
+    if num > MAX_SHAPE_TERM || den > MAX_SHAPE_TERM {
+        let off = |(n, d): (u64, u64)| u128::from((n * den).abs_diff(num * d));
+        best = (0, 1);
+        for d in 1..=MAX_SHAPE_TERM {
+            let below = (num * d).checked_div(den)?;
+            for n in [below, below + 1].map(|n| n.min(MAX_SHAPE_TERM)) {
+                if off((n, d)) * u128::from(best.1) < off(best) * u128::from(d) {
+                    best = (n, d);
+                }
+            }
+        }
+    }
+    let term = |term: u64| u32::try_from(term).ok().filter(|term| *term > 0);
+    term(best.0).zip(term(best.1))
 }
 
 /// The sample aspect ratio reduced, refused when a term is 0 or does not
@@ -654,8 +689,7 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         // The same range in and out: x264 converts the levels otherwise.
         args.extend([s("--input-range"), s(range), s("--range"), s(range)]);
     }
-    if let Some(sar) = settings.sample_aspect {
-        let (n, d) = sample_aspect(sar)?;
+    if let Some((n, d)) = settings.stream_aspect()? {
         args.extend([s("--sar"), format!("{n}:{d}")]);
     }
     args.extend([s("--preset"), settings.preset.clone()]);
@@ -768,12 +802,11 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         RateControl::Crf(q) => args.extend([s("-crf"), q.to_string()]),
         RateControl::Bitrate(k) => args.extend([s("-b:v"), format!("{k}k")]),
     }
-    if let Some(sar) = settings.sample_aspect {
+    if let Some((n, d)) = settings.stream_aspect()? {
         // Straight to libx264: `-aspect` goes through a display aspect
         // ratio as a double and comes back rounded (4095:4096 at 720x480
         // became 8:9), and the wrapper reduces a frame's ratio to terms of
         // at most 4096.
-        let (n, d) = sample_aspect(sar)?;
         args.extend([s("-x264-params"), format!("sar={n}/{d}")]);
     }
     if let Some(t) = settings.threads {
@@ -2284,6 +2317,20 @@ mod tests {
     }
 
     #[test]
+    fn shapes_are_shortened_to_the_closest_ratio() {
+        for (shape, expected) in [
+            ((10, 11), Some((10, 11))),
+            ((8192, 6144), Some((4, 3))),
+            ((5000, 4999), Some((4096, 4095))),
+            ((17_271, 17_264), Some((2467, 2466))),
+            ((1, 5000), Some((1, 4096))),
+            ((1, 9000), None),
+        ] {
+            assert_eq!(shortened(shape), expected, "{shape:?}");
+        }
+    }
+
+    #[test]
     fn profiles_and_levels_are_passed_as_they_are() {
         let held = |format, profile, level| EncoderSettings {
             format,
@@ -2291,6 +2338,7 @@ mod tests {
                 profile,
                 level,
                 shape: PixelShape::File,
+                exact_rate: false,
             },
             ..settings()
         };

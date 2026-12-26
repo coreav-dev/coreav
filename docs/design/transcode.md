@@ -207,10 +207,17 @@ reading of the programs' help:
   parameter set of the stream. That holds only where the frames come
   without a shape. The Matroska stream they come in otherwise makes FFmpeg take
   square pixels, which overrides the option, so the H.264 stream says 1:1 and
-  only the output file states the ratio. For HLS, where nothing but the stream
-  can state it, the Matroska display unit is "unknown", and the ratio reaches
-  the stream. x264's `--sar` is exact too. A ratio whose
-  reduced terms exceed H.264's 16 bits is refused.
+  only the output file states the ratio. `coreav transcode` keeps that. For
+  `coreav ffmpeg` the Matroska display unit is "unknown", so the stream states
+  the ratio, as FFmpeg's does, and none where the source states none. x264's
+  `--sar` is exact too. `coreav transcode` refuses a ratio whose reduced terms
+  exceed H.264's 16 bits.
+- FFmpeg's libx264 states the closest ratio with terms of at most 4096, and
+  ignores a shape with which the picture, scaled down to square pixels, would
+  have no pixel left in one direction. `coreav ffmpeg` does the same with both
+  external encoder programs, by the size and shape of the output. FFmpeg's
+  binary was measured on 316 ratios, and on 13 shapes in 7 sizes. The native encoder states the exact ratio, and no
+  ratio for square pixels.
 
 FFmpeg's colour options work as input options (on the raw video: the
 frames carry the description to libx264, as a decoder's frames do) and as
@@ -406,6 +413,10 @@ same rule (`decode.md`, "The FFmpeg fallback").
   (`pasp` or Matroska's display size) reaches the encoder, output `pasp`
   and summary, including a declared square ratio reduced to 1:1. An
   unstated or invalid source ratio stays unstated by the pipeline.
+  `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
+  that only the source's video stream states is kept too. Matroska output
+  has no statement for an unknown ratio: its header then means square pixels,
+  where FFmpeg writes the display unit "unknown".
   With a scale request, the output ratio is the source's (1:1 when not
   stated) times `(in_w × out_h) / (in_h × out_w)`, reduced; it reaches the
   encoder, `pasp` and the track header's stretched width only when it is
