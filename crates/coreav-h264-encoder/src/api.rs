@@ -166,8 +166,8 @@ pub enum RateMode {
     /// pictures of [`Gop::AllIntra`]; four to six more, at most 51, for B
     /// pictures; and three less, at least 10, for other I pictures, unless the
     /// picture would then pass a size limit. A repeated flash that is kept as
-    /// a reference picture uses up to five more, and a P picture after it, up
-    /// to the next IDR picture, uses six more when it would pass a size limit.
+    /// a reference picture uses up to five more. After one, a P picture that
+    /// no grouping brings under a size limit uses six more.
     FixedQp(u8),
     /// Use this quality value, from 10 through 51, as the neutral P-picture QP.
     /// Lower values request finer quantization; 10 is not lossless.
@@ -445,9 +445,12 @@ pub struct Encoder {
     /// since the last flash kept. The first P picture from there on releases
     /// the long-term reference picture, if there is one.
     stays: Option<u64>,
-    /// A flash was kept since the last IDR picture, so later groups may start
-    /// at other pictures than they would without it.
+    /// A flash was kept, so later groups may start at other pictures than
+    /// they would without it, also after an IDR picture.
     regrouped: bool,
+    /// P pictures past a size limit may take the quantizer of outer B
+    /// pictures. Set only within [`Encoder::fitting`].
+    coarser: bool,
     /// The most B pictures the next run holds unless its pictures change
     /// little.
     run: usize,
@@ -521,6 +524,7 @@ impl Encoder {
             next_idr_id: 0,
             next_frame_num: 0,
             regrouped: false,
+            coarser: false,
             held: Vec::new(),
             spare_held: Vec::new(),
             anchor: Lowres::default(),
@@ -552,7 +556,7 @@ impl Encoder {
             return Err(Error::Limit);
         }
         let mut current = self.spare_held.pop().unwrap_or_default();
-        let units = self.place(picture, &mut current);
+        let units = self.fitting(|encoder| encoder.place(picture, &mut current));
         if units.is_ok() {
             self.frames += 1;
         }
@@ -560,6 +564,22 @@ impl Encoder {
             self.recycle(current);
         }
         units
+    }
+
+    /// Runs `code`, which changes no sequence state when it fails. After a
+    /// kept flash, a picture past a size limit may be one that would have been
+    /// a B picture without that flash. When no grouping fits, `code` therefore
+    /// runs again with the quantizer of an outer B picture for P pictures that
+    /// are too large.
+    fn fitting<T>(&mut self, mut code: impl FnMut(&mut Self) -> Result<T>) -> Result<T> {
+        let coded = code(self);
+        if !self.regrouped || !matches!(coded, Err(error) if too_large(error)) {
+            return coded;
+        }
+        self.coarser = true;
+        let coded = code(self);
+        self.coarser = false;
+        coded
     }
 
     /// Codes or holds `picture`, the next picture in output order. `current`
@@ -1034,11 +1054,16 @@ impl Encoder {
     /// units in decoding order. Later pictures continue the sequence. A
     /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
+        self.fitting(Self::empty)
+    }
+
+    /// Codes the pictures that wait, as [`Encoder::finish`] does.
+    fn empty(&mut self) -> Result<Vec<AccessUnit>> {
         let end = self.frames;
         if !self.lit.is_empty() {
             return self.attempt(|copy| {
                 let mut units = copy.settle(end)?;
-                extend(&mut units, copy.finish()?)?;
+                extend(&mut units, copy.empty()?)?;
                 Ok(units)
             });
         }
@@ -1291,9 +1316,7 @@ impl Encoder {
     /// pictures predicted from the reference picture before them and from
     /// `anchor`. Sequence state changes only when every picture is coded. A
     /// group past a size limit is coded once more for size, but without `whole`
-    /// only when its caller cannot code shorter groups instead. A P picture
-    /// may then be one that would have been a B picture had no flash been
-    /// kept, so past the limit again it takes the quantizer of an outer one.
+    /// only when its caller cannot code shorter groups instead.
     fn group(
         &mut self,
         anchor: Picture<'_>,
@@ -1318,7 +1341,7 @@ impl Encoder {
         let drops = self.dropped((idr, look.kept.is_some()), index).is_some();
         let offset = look.kept.unwrap_or(0);
         let last = whole || !self.divides(held.len(), Error::Limit);
-        let coarser = self.regrouped && !idr && look.kept.is_none();
+        let coarser = self.coarser && !idr && look.kept.is_none();
         let mut code = |offset, compact| {
             self.code(
                 (anchor, offset, compact),
@@ -1340,7 +1363,7 @@ impl Encoder {
             Ok((units, (bytes, frame_num), (planes, motion), kept)) => {
                 self.bytes = bytes;
                 self.next_frame_num = frame_num;
-                self.regrouped = !idr && (self.regrouped || look.kept.is_some());
+                self.regrouped |= look.kept.is_some();
                 let released = !idr && self.middle;
                 self.middle = middle;
                 if idr {

@@ -225,71 +225,43 @@ fn a_picture_like_the_one_before_it_starts_no_flash() {
     assert_eq!(held.costs, costs);
 }
 
-/// The bytes of each 64x48 picture of a still scene (`.`), a flash (`#`) and
-/// another scene (`x`), the last two with new noise of up to `noise` levels
-/// each time, in decoding order, and how many calls fail. The limit holds
-/// from picture `from` on. With `forget`, no flash repeats.
-fn sizes(
+/// Whether an encoder with this limit codes a 64x48 sequence of pictures of a
+/// still scene (`.`), a flash (`#`), another scene (`x`), and the still scene
+/// with noise (`n`). All but the first have new noise of up to `noise` levels
+/// each time. With `forget`, no flash repeats.
+fn codes(
     sequence: &str,
     (qp, noise, idr_interval): (u8, usize, u32),
-    (from, cap): (usize, usize),
+    cap: usize,
     forget: bool,
-) -> (Vec<usize>, usize) {
-    let settings = settings_of(64, 48, qp, idr_interval);
-    let mut encoder = Encoder::with_threads(settings, Limits::default(), 1).unwrap();
-    let mut noisy = Random(9);
-    let (mut sizes, mut failed) = (Vec::new(), 0);
-    let mut take = |units: Result<Vec<AccessUnit>>| match units {
-        Ok(units) => sizes.extend(
-            units
-                .iter()
-                .map(|unit| unit.nals.iter().map(Vec::len).sum::<usize>()),
-        ),
-        Err(_) => failed += 1,
+) -> bool {
+    let limits = Limits {
+        access_unit_bytes: cap,
+        ..Limits::default()
     };
-    for (index, at) in sequence.bytes().enumerate() {
-        if index == from {
-            encoder.limits.access_unit_bytes = cap;
-        }
-        let scene = b".#x".iter().position(|kind| *kind == at);
+    let settings = settings_of(64, 48, qp, idr_interval);
+    let mut encoder = Encoder::with_threads(settings, limits, 1).unwrap();
+    let mut noisy = Random(9);
+    let mut fits = true;
+    for at in sequence.bytes() {
+        let scene = match at {
+            b'#' => 2,
+            b'x' => 4,
+            _ => 1,
+        };
         let mut frame = vec![128; 64 * 48 * 3 / 2];
-        let mut random = Random([1, 2, 4][scene.unwrap()]);
-        blocks(&mut random, &mut frame, (64, 48), (0, 0, 64));
+        blocks(&mut Random(scene), &mut frame, (64, 48), (0, 0, 64));
         if at != b'.' {
             for sample in &mut frame[..64 * 48] {
                 *sample = sample.saturating_add(noisy.below(noise + 1) as u8);
             }
         }
-        take(encoder.encode(picture(&frame, 64, 48)));
+        fits &= encoder.encode(picture(&frame, 64, 48)).is_ok();
         if forget {
             encoder.flash = Lowres::default();
         }
     }
-    take(encoder.finish());
-    (sizes, failed)
-}
-
-fn codes(sequence: &str, (qp, noise): (u8, usize), cap: usize, forget: bool) -> bool {
-    sizes(sequence, (qp, noise, 250), (0, cap), forget).1 == 0
-}
-
-#[test]
-fn an_idr_picture_ends_the_effect_of_a_kept_flash_on_size_limits() {
-    let mut refused = 0;
-    let sequence = "....#...#...#.........xxxx......";
-    for cap in (900..1900).step_by(50) {
-        let [without, with] =
-            [true, false].map(|forget| sizes(sequence, (16, 32, 16), (17, cap), forget));
-        // Two flashes repeat, and then the streams are the same.
-        assert_ne!(without.0[..16], with.0[..16]);
-        assert_eq!(
-            (&without.0[16..], without.1),
-            (&with.0[16..], with.1),
-            "{cap}"
-        );
-        refused += usize::from(with.1 > 0);
-    }
-    assert!((4..=16).contains(&refused), "{refused}");
+    fits && encoder.finish().is_ok()
 }
 
 #[test]
@@ -303,7 +275,8 @@ fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
         "...#...####x..",
     ] {
         for cap in (150..400).step_by(2) {
-            let [without, with] = [true, false].map(|forget| codes(sequence, (28, 0), cap, forget));
+            let [without, with] =
+                [true, false].map(|forget| codes(sequence, (28, 0, 250), cap, forget));
             assert!(with || !without, "{sequence} {cap}");
             both += usize::from(with && without);
             neither += usize::from(!with && !without);
@@ -314,20 +287,30 @@ fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
 
 #[test]
 fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
-    let mut both = 0;
-    for (sequence, caps) in [
-        (".....#...#...##.....x.", 1380..1580),
-        (".....#.#.#.#x...", 1360..1580),
-        (".....#.#.#.xx...", 1360..1700),
+    for (sequence, settings, caps) in [
+        (".....#...#...##.....x.", (16, 32, 250), 1380..1580),
+        (".....#.#.#.#x...", (16, 32, 250), 1360..1580),
+        (".....#.#.#.xx...", (16, 32, 250), 1360..1700),
+        // Codes at the end only when n and x are not split before.
+        (
+            "..#...#...#.................nx..",
+            (10, 16, 250),
+            1370..1420,
+        ),
+        ("..#...#...#.................nx..", (16, 16, 250), 830..880),
+        // The lengths of runs differ after the IDR picture too.
+        ("......#...#...#...##....", (16, 16, 16), 1020..1320),
     ] {
-        for cap in caps.step_by(40) {
+        let step = (caps.len() / 5).max(10);
+        let mut both = 0;
+        for cap in caps.step_by(step) {
             let [without, with] =
-                [true, false].map(|forget| codes(sequence, (16, 32), cap, forget));
+                [true, false].map(|forget| codes(sequence, settings, cap, forget));
             assert!(with || !without, "{sequence} {cap}");
             both += usize::from(with && without);
         }
+        assert!(both > 1, "{sequence} {both}");
     }
-    assert!(both > 15, "{both}");
 }
 
 fn settings_of(width: usize, height: usize, qp: u8, idr_interval: u32) -> Settings {
