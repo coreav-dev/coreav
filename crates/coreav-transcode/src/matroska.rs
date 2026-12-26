@@ -7,8 +7,8 @@ use std::time::Instant;
 use coreav_isobmff_write::ExtractError;
 use coreav_mkv::DocType;
 use coreav_mkv::write::{
-    CodecId, Media, Metadata, Options, Packet, Tag, Track, duration_tag, plan_with_metadata,
-    source_tags,
+    CodecId, Flags, Media, Metadata, Options, Packet, Tag, Target, Track, duration_tag,
+    plan_with_metadata, source_tags,
 };
 
 use crate::audio::{EncodedAudio, MAX_TAG_BYTES};
@@ -91,7 +91,7 @@ impl EncodedAudio {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("language"));
         let (title, mut tags) = source_tags(
-            None,
+            Target::File,
             file_tags,
             &[
                 "CREATION_TIME",
@@ -102,7 +102,7 @@ impl EncodedAudio {
             ],
         );
         let (name, stream) = source_tags(
-            Some(0),
+            Target::Track(0),
             stream_tags,
             &[
                 "CREATION_TIME",
@@ -113,7 +113,7 @@ impl EncodedAudio {
             ],
         );
         tags.push(Tag {
-            track: Some(0),
+            target: Target::Track(0),
             name: "ENCODER".to_owned(),
             language: None,
             value: self.encoder_tag(),
@@ -138,7 +138,10 @@ impl EncodedAudio {
             seek_pre_roll_ns: 80_000_000,
             language: language.map_or_else(|| "und".to_owned(), |(_, value)| value.clone()),
             name,
-            default,
+            flags: Flags {
+                default,
+                ..Flags::default()
+            },
         }];
         let plan = plan_with_metadata(
             &tracks,
@@ -150,6 +153,7 @@ impl EncodedAudio {
             &Metadata {
                 title,
                 tags,
+                chapters: Vec::new(),
                 duration_ns: Some(end.checked_mul(1_000_000).ok_or_else(overflow)?),
             },
             // The encode has bounded the packets it keeps.

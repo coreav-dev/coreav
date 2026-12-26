@@ -164,6 +164,8 @@
     "lossless_outputs_have_no_silence_before_late_audio"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
+    "a_copy_that_leaves_tags_out_says_so_unless_told_not_to",
+    "a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does",
     "a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does",
     "a_map_selects_by_the_tags_that_a_long_one_leaves",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
@@ -351,6 +353,7 @@
     "a_time_code_counts_frames_in_the_digits_its_rate_needs",
     "a_pipe_lacks_what_ffprobe_would_have_to_go_back_for",
     "a_pipe_that_cat_writes_can_be_read_again_in_part",
+    "a_nero_chapter_stands_where_the_text_track_has_none",
     "each_quicktime_metadata_box_has_its_own_keys",
     "many_values_of_a_long_key_are_joined_once",
     "one_edit_is_listed_between_the_key_frames_shown_around_it",

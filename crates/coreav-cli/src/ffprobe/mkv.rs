@@ -1277,65 +1277,72 @@ fn format(
 }
 
 /// The chapters `ffprobe` lists, found black box: the top-level atoms of
-/// the first edition that have a UID and a start, in order of start (an
-/// atom starting before the last one listed is left out), and that do not
-/// end before they start; titled by their last display. An atom without
-/// `ChapterTimeEnd` ends where the next listed one starts or where the
-/// format ends, whichever comes first, and not before it starts.
+/// every edition that have a UID and start after the one before them, or
+/// anywhere while that one starts at 0, and that do not end before they
+/// start; titled by their last display. An atom takes the place of an earlier
+/// one with its UID. Times are signed 64-bit numbers, the lowest of which is
+/// none. Where the first edition has no such atom, which RFC 9559 does not
+/// allow, there are none, though `ffprobe` lists those of the next ones.
 fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
-    let Some(edition) = segment.editions.first() else {
-        return Vec::new();
-    };
-    let mut listed = Vec::new();
-    let mut last_start = 0u64;
-    for chapter in &edition.chapters {
-        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), chapter.start) else {
+    let signed = |v: u64| i64::from_ne_bytes(v.to_ne_bytes());
+    let time_of = |v: Option<u64>| v.map(signed).filter(|v| *v != i64::MIN);
+    let mut listed: Vec<(u64, i64, Option<i64>, &coreav_mkv::Chapter)> = Vec::new();
+    let mut places = std::collections::HashMap::new();
+    let mut last_start = 0i64;
+    let atoms = segment.editions.iter().enumerate();
+    let atoms = atoms.flat_map(|(edition, e)| e.chapters.iter().map(move |c| (edition, c)));
+    for (edition, chapter) in atoms {
+        if edition > 0 && listed.is_empty() {
+            break;
+        }
+        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), time_of(chapter.start))
+        else {
             continue;
         };
-        if start < last_start || chapter.end.is_some_and(|end| end < start) {
+        if start < 0 || (last_start != 0 && start <= last_start) {
             continue;
         }
         last_start = start;
-        listed.push((uid, start, chapter));
+        let end = time_of(chapter.end);
+        if end.is_some_and(|end| end < start) {
+            continue;
+        }
+        let place = *places.entry(uid).or_insert(listed.len());
+        let one = (uid, start, end, chapter);
+        match listed.get_mut(place) {
+            Some(slot) => *slot = one,
+            None => listed.push(one),
+        }
     }
     // The format's duration in nanoseconds, from its microseconds.
-    let duration = format_duration(segment)
-        .and_then(|us| u64::try_from(us).ok())
-        .and_then(|us| us.checked_mul(1000));
-    let starts: Vec<u64> = listed.iter().map(|(_, start, _)| *start).collect();
-    let mut out = Vec::new();
-    for (i, (uid, start, chapter)) in listed.into_iter().enumerate() {
-        let mut dict = meta.dict();
-        if let Some((title, _)) = chapter.displays.last() {
-            dict.set("title", title);
-        }
-        meta.add(&mut dict, &meta.by_chapter, uid);
-        let end = chapter.end.unwrap_or_else(|| {
-            let next = starts.get(i + 1).copied();
-            let end = match (next, duration) {
-                (Some(n), Some(d)) => n.min(d),
-                (Some(n), None) => n,
-                (None, Some(d)) => d,
-                (None, None) => start,
-            };
-            end.max(start)
-        });
-        let ns = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        // The UID as `ffprobe` prints it: a signed 64-bit number.
-        let id = i64::from_ne_bytes(uid.to_ne_bytes());
-        out.push(Chapter {
-            entries: vec![
-                ("id", Value::Int(id)),
-                ("time_base", s("1/1000000000")),
-                ("start", Value::Int(ns(start))),
-                ("start_time", time(ns(start), 1, 1_000_000_000)),
-                ("end", Value::Int(ns(end))),
-                ("end_time", time(ns(end), 1, 1_000_000_000)),
-            ],
-            tags: dict.into_entries(),
-        });
-    }
-    out
+    let duration = format_duration(segment).and_then(|us| us.checked_mul(1000));
+    let times: Vec<_> = listed
+        .iter()
+        .map(|(_, start, end, _)| (*start, *end))
+        .collect();
+    let ends = super::chapter_ends(&times, duration);
+    listed
+        .into_iter()
+        .zip(ends)
+        .map(|((uid, start, _, chapter), end)| {
+            let mut dict = meta.dict();
+            if let Some((title, _)) = chapter.displays.last() {
+                dict.set("title", title);
+            }
+            meta.add(&mut dict, &meta.by_chapter, uid);
+            Chapter {
+                entries: vec![
+                    ("id", Value::Int(signed(uid))),
+                    ("time_base", s("1/1000000000")),
+                    ("start", Value::Int(start)),
+                    ("start_time", time(start, 1, 1_000_000_000)),
+                    ("end", Value::Int(end)),
+                    ("end_time", time(end, 1, 1_000_000_000)),
+                ],
+                tags: dict.into_entries(),
+            }
+        })
+        .collect()
 }
 
 /// `ffprobe`'s `codec_name`.

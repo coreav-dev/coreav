@@ -319,6 +319,8 @@ pub struct Command {
     pub input: String,
     /// What [`stdin`] input was stored as, to be read in its place.
     pub stored: Option<Stored>,
+    /// Whether `-loglevel` shows warnings.
+    pub warnings: bool,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -1022,8 +1024,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         outputs,
         yes,
         no,
-        ..
+        level,
     } = grouped;
+    let level = crate::ffprobe::args::loglevel(level).ok().flatten();
     let overwrite = match (yes, no) {
         (true, true) => return Err(usage("Error, both -y and -n supplied. Exiting.")),
         (true, false) => Overwrite::Yes,
@@ -1073,6 +1076,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     let mut command = Command {
         input: file_path(input),
         stored: None,
+        warnings: level.is_none_or(|level| level >= 24),
         more_inputs,
         demuxer: None,
         input_seek: None,

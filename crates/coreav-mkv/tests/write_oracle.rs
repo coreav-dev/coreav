@@ -9,7 +9,7 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
-use coreav_mkv::write::{CodecId, Media, Options, Packet, Track, plan};
+use coreav_mkv::write::{CodecId, Flags, Media, Options, Packet, Track, plan};
 use coreav_mkv::{Allowlist, DocType, Error, Limits, SliceSource, probe};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -123,7 +123,10 @@ fn rewrite(source: &[u8], doc_type: DocType) -> Vec<u8> {
                 seek_pre_roll_ns: track.seek_pre_roll,
                 language: track.language.clone(),
                 name: track.name.clone(),
-                default: track.default,
+                flags: Flags {
+                    default: track.default,
+                    ..Flags::default()
+                },
             }
         })
         .collect();

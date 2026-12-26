@@ -328,6 +328,134 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
     }
 }
 
+/// The chapters and the flags of each stream.
+fn chapters_and_flags(ffprobe: &Path, path: &Path) -> (Value, Vec<Value>) {
+    let value: Value = serde_json::from_slice(&run(Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_chapters",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(path)))
+    .unwrap();
+    let streams = value["streams"].as_array().unwrap();
+    let flags = streams.iter().map(|s| s["disposition"].clone()).collect();
+    (value["chapters"].clone(), flags)
+}
+
+#[test]
+fn a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("chapters");
+    let metadata = dir.join("chapters.txt");
+    let chapter = |start: u32, end: u32, tags: &str| {
+        format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n{tags}")
+    };
+    let chapters = [
+        chapter(0, 400, "title=One\nartist=A\n"),
+        chapter(400, 700, ""),
+        chapter(750, 1_000, "title=Drei\ntitle-deu=D\n"),
+    ];
+    std::fs::write(&metadata, format!(";FFMETADATA1\n{}", chapters.concat())).unwrap();
+    for source in ["mp4", "mkv", "mov"] {
+        let input = dir.join(format!("in.{source}"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=d=1", "-i"])
+            .arg(&metadata)
+            .args(["-map", "0", "-map", "1", "-map", "1", "-map", "1"])
+            .args(["-c:v", "libx264", "-c:a", "aac", "-disposition", "0"])
+            .args(["-disposition:a:1", "comment+visual_impaired"])
+            .args(["-disposition:a:2", "forced+hearing_impaired+original"])
+            .arg(&input));
+        for (name, args) in [
+            ("default", &["-c", "copy"][..]),
+            ("all", &["-map", "0:v", "-map", "0:a", "-c", "copy"]),
+            ("swap", &["-map", "0:a:2", "-map", "0:a:1", "-c", "copy"]),
+        ] {
+            let actual = dir.join(format!("{source}-{name}.mkv"));
+            let expected = dir.join(format!("{source}-{name}-expected.mkv"));
+            success(core(&input, &actual, args, &ffmpeg, true));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&input)
+                .args(args)
+                .arg(&expected));
+            let kept = chapters_and_flags(&ffprobe, &actual);
+            let wanted = chapters_and_flags(&ffprobe, &expected);
+            assert_eq!(kept, wanted, "{source} {name}");
+            assert!(kept.0.as_array().unwrap().len() > 1, "{source} {name}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_that_leaves_tags_out_says_so_unless_told_not_to() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("left-out");
+    let text = "x".repeat(9 << 20);
+    let simple = [("COMMENT", &text), ("LYRICS", &text)].map(|(name, value)| {
+        let tag = [mkv::string(0x45A3, name), mkv::string(0x4487, value)];
+        let targets = mkv::el(0x63C0, &[]);
+        let simple = mkv::el(0x67C8, &mkv::cat(&tag));
+        mkv::el(0x7373, &mkv::cat(&[targets, simple]))
+    });
+    // Each is read, and both together are more than one edition holds.
+    let title = "t".repeat(700 << 10);
+    let editions = [1, 2].map(|uid| {
+        let display = mkv::el(0x80, &mkv::string(0x85, &title));
+        let atom = [mkv::uint(0x73C4, uid), mkv::uint(0x91, uid), display];
+        mkv::el(0x45B9, &mkv::el(0xB6, &mkv::cat(&atom)))
+    });
+    let source = |name: &str, metadata: Vec<u8>| {
+        let children = [
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            metadata,
+            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+        ];
+        let path = dir.join(name);
+        std::fs::write(&path, mkv::file("matroska", &children)).unwrap();
+        path
+    };
+    let tags = source("tags.mkv", mkv::el(0x1254_C367, &mkv::cat(&simple)));
+    let chapters = source("chapters.mkv", mkv::el(0x1043_A770, &mkv::cat(&editions)));
+    let fits = source("fits.mkv", mkv::el(0x1043_A770, &editions[0]));
+    for (input, args, lines) in [
+        (&tags, &["-c", "copy"][..], 1),
+        (&tags, &["-v", "warning", "-c", "copy"], 1),
+        (&tags, &["-v", "repeat", "-c", "copy"], 1),
+        (&tags, &["-v", "error", "-c", "copy"], 0),
+        (&tags, &["-v", "repeat+level+fatal", "-c", "copy"], 0),
+        (&tags, &["-loglevel", "16", "-c", "copy"], 0),
+        (&chapters, &["-c", "copy"], 1),
+        (&fits, &["-c", "copy"], 0),
+    ] {
+        let result = core(
+            input,
+            &dir.join("out.mkv"),
+            &[args, &["-y"]].concat(),
+            &ffmpeg,
+            true,
+        );
+        assert!(result.status.success());
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(stderr.lines().count(), lines, "{args:?}: {stderr}");
+        assert_eq!(
+            stderr.contains("warning: some tags"),
+            lines == 1,
+            "{stderr}"
+        );
+    }
+}
+
 /// The long tag makes the source be read again, where the tag named
 /// `LANGUAGE` hides the track's own.
 #[test]

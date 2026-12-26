@@ -47,7 +47,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
-use coreav_isobmff_write::mkv_output::SourceTags;
+use coreav_isobmff_write::mkv_output::{SourceChapter, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
@@ -156,8 +156,10 @@ pub enum Job {
         streams: Vec<usize>,
         /// Matroska source rather than ISO media.
         matroska: bool,
-        /// The source's tags.
-        tags: SourceTags,
+        /// What the source says beside its streams.
+        metadata: SourceMetadata,
+        /// Whether some of its tags are missing there, being too long.
+        incomplete: bool,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -243,6 +245,9 @@ pub struct TranscodeJob {
     /// With `-re`, how long `ffmpeg` takes to read the input.
     pub pace: Option<std::time::Duration>,
 }
+
+/// Printed when a copy lacks tags or chapters of its source.
+const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
 
 /// Why a clip, a segment or a join of audio selected before its video is
 /// refused: its writer writes the video first, where `ffmpeg` keeps the
@@ -821,8 +826,14 @@ fn plan_and_write(
     }
     if let Some(long) = &long_tags {
         for job in std::iter::once(&mut job).chain(&mut corrected) {
-            if let Job::MatroskaOutput { tags, .. } = job {
-                *tags = source_tags(long);
+            if let Job::MatroskaOutput {
+                metadata,
+                incomplete,
+                ..
+            } = job
+            {
+                *metadata = source_metadata(long);
+                *incomplete = long.tags_incomplete;
             }
         }
     }
@@ -927,11 +938,61 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
         && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
 }
 
-fn source_tags(report: &Report) -> SourceTags {
-    SourceTags {
-        file: report.format_tags.clone(),
-        streams: report.streams.iter().map(|s| s.tags.clone()).collect(),
+/// What a copy keeps of the source beside its streams.
+fn source_metadata(report: &Report) -> SourceMetadata {
+    let streams = report.streams.iter().map(|stream| {
+        let set = |name: &str| {
+            let mut flags = stream.disposition.iter();
+            flags.any(|(key, value)| *key == name && matches!(value, Value::Int(1)))
+        };
+        SourceStream {
+            tags: stream.tags.clone(),
+            flags: coreav_mkv::write::Flags {
+                default: set("default"),
+                forced: set("forced"),
+                hearing_impaired: set("hearing_impaired"),
+                visual_impaired: set("visual_impaired"),
+                original: set("original"),
+                commentary: set("comment"),
+            },
+        }
+    });
+    SourceMetadata {
+        tags: report.format_tags.clone(),
+        streams: streams.collect(),
+        chapters: report.chapters.iter().filter_map(source_chapter).collect(),
     }
+}
+
+/// A chapter with its times in nanoseconds, unless it is before the start.
+fn source_chapter(chapter: &crate::ffprobe::Chapter) -> Option<SourceChapter> {
+    let entry = |name: &str| {
+        let mut entries = chapter.entries.iter();
+        entries.find_map(|(key, value)| (*key == name).then_some(value))
+    };
+    let int = |name: &str| match entry(name) {
+        Some(Value::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let Some(Value::Str(base)) = entry("time_base") else {
+        return None;
+    };
+    let ticks = base
+        .strip_prefix("1/")?
+        .parse::<i128>()
+        .ok()
+        .filter(|n| *n > 0)?;
+    let ns = |name: &str| {
+        let time = i128::from(int(name)?) * 1_000_000_000;
+        u64::try_from((time + ticks / 2).div_euclid(ticks)).ok()
+    };
+    let (start_ns, end_ns) = (ns("start")?, ns("end")?);
+    (end_ns >= start_ns).then(|| SourceChapter {
+        id: u64::from_ne_bytes(int("id").unwrap_or_default().to_ne_bytes()),
+        start_ns,
+        end_ns,
+        tags: chapter.tags.clone(),
+    })
 }
 
 fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
@@ -1354,7 +1415,8 @@ pub fn plan(
             ));
         }
         return Ok(Job::MatroskaOutput {
-            tags: source_tags(report),
+            metadata: source_metadata(report),
+            incomplete: report.tags_incomplete,
             streams: selected,
             matroska: container == Container::Matroska,
         });
@@ -3179,7 +3241,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         Job::MatroskaOutput {
             streams,
             matroska,
-            tags,
+            metadata,
+            incomplete,
         } => {
             let source = coreav_isobmff::BufferedSource::new(
                 FileSource::open(input).map_err(WriteFailure::from)?,
@@ -3193,7 +3256,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .matroska()
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
-                    tags: Some(tags.clone()),
+                    metadata: Some(metadata.clone()),
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),
@@ -3203,7 +3266,12 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 },
                 out,
             )
-            .map(|_| serde_json::Value::Null)
+            .map(|summary| {
+                if command.warnings && (*incomplete || summary.left_out > 0) {
+                    let _ = writeln!(std::io::stderr(), "{LEFT_OUT}");
+                }
+                serde_json::Value::Null
+            })
             .map_err(|e| WriteFailure::Rejected(Failure::Matroska(e)))
         }
         Job::Remux {
@@ -3388,6 +3456,29 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    /// The times are those that the pinned FFmpeg writes into Matroska.
+    #[test]
+    fn chapter_times_are_rounded_to_the_nearest_nanosecond() {
+        let times = |base: &str, start: i64, end: i64| {
+            let chapter = crate::ffprobe::Chapter {
+                entries: vec![
+                    ("id", Value::Int(-1)),
+                    ("time_base", Value::Str(base.to_owned())),
+                    ("start", Value::Int(start)),
+                    ("end", Value::Int(end)),
+                ],
+                tags: Vec::new(),
+            };
+            source_chapter(&chapter).map(|c| (c.id, c.start_ns, c.end_ns))
+        };
+        let read = times("1/48000", 500, 2_000);
+        assert_eq!(read, Some((u64::MAX, 10_416_667, 41_666_667)));
+        let read = times("1/7000", 500, 2_000);
+        assert_eq!(read, Some((u64::MAX, 71_428_571, 285_714_286)));
+        assert_eq!(times("1/1000", -1, 5), None);
+        assert_eq!(times("1/1000", 5, 4), None);
+    }
 
     #[test]
     fn only_a_lossy_encode_beside_video_goes_to_ffmpeg_when_the_source_is_damaged() {

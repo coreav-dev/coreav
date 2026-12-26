@@ -1344,9 +1344,8 @@ fn chapter_list(meta: &Metadata) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// The chapters: those of the text tracks of the chapter list
-/// ([`chapter_list`]) when they have any, else those of the Nero chapter
-/// list.
+/// The chapters: those of the Nero chapter list, each replaced by the one of
+/// its number in the text tracks of the chapter list ([`chapter_list`]).
 fn chapters<S: Source>(
     movie: &Movie,
     list: &[u32],
@@ -1371,8 +1370,8 @@ fn chapters<S: Source>(
     // The title bytes limit holds for the merged list too: a track whose
     // chapters would take it over, with what they replace and what they
     // keep, is left out, as a track over the limit on its own is.
-    let mut listed: Vec<Chapter> = Vec::new();
-    let mut title_sizes: Vec<u64> = Vec::new();
+    let mut listed = nero_chapters(movie, meta);
+    let mut title_sizes = vec![0; listed.len()];
     let mut title_bytes = 0u64;
     let read =
         coreav_text::read_chapter_tracks(&mut *source, &ids, limits, &text_limits, |result| {
@@ -1422,30 +1421,26 @@ fn chapters<S: Source>(
     if chapter_read_failed {
         *summary_complete = false;
     }
-    if !listed.is_empty() {
-        return Ok(listed);
-    }
-    let Some(list) = &meta.nero_chapters else {
-        return Ok(Vec::new());
-    };
+    Ok(listed)
+}
+
+fn nero_chapters(movie: &Movie, meta: &Metadata) -> Vec<Chapter> {
     const DEN: i64 = 10_000_000;
+    let list = meta.nero_chapters.as_deref().unwrap_or_default();
     let duration = movie
         .ffprobe_format_duration_micros()
         .and_then(|us| i64::try_from(us).ok())
         .and_then(|us| us.checked_mul(10));
-    let starts: Vec<i64> = list
+    let times: Vec<_> = list
         .iter()
-        .map(|c| i64::try_from(c.start).unwrap_or(i64::MAX))
+        .map(|c| (i64::try_from(c.start).unwrap_or(i64::MAX), None))
         .collect();
-    Ok(list
-        .iter()
-        .enumerate()
-        .map(|(id, c)| {
-            let start = starts.get(id).copied().unwrap_or(0);
-            let end = starts.get(id + 1).copied().or(duration).unwrap_or(start);
-            chapter(id, DEN, start, end, &utf8(&c.title))
-        })
-        .collect())
+    let ends = super::chapter_ends(&times, duration);
+    let times = times.into_iter().zip(ends).enumerate();
+    list.iter()
+        .zip(times)
+        .map(|(c, (id, ((start, _), end)))| chapter(id, DEN, start, end, &utf8(&c.title)))
+        .collect()
 }
 
 fn chapter(id: usize, den: i64, start: i64, end: i64, title: &str) -> Chapter {

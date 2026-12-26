@@ -596,3 +596,47 @@ fn one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start() {
     let found = same("early.mp4", &["-show_packets"], &path, From::Disk);
     assert_eq!(found.matches("[PACKET]").count(), 38);
 }
+
+#[test]
+fn a_nero_chapter_stands_where_the_text_track_has_none() {
+    let fixtures = Fixtures::new("nero");
+    let list = "[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=A\n[CHAPTER]\nTIMEBASE=1/1\nSTART=1\nEND=2\ntitle=B\n";
+    let list = fixtures.write("list.txt", format!(";FFMETADATA1\n{list}").as_bytes());
+    let video = ["-f", "lavfi", "-i", "color=s=64x48:r=25:d=2", "-i"];
+    let named = [list.to_str().unwrap(), "-map_metadata", "1"];
+    let file = fixtures.make("two.mp4", &[&video[..], &named].concat());
+    let at = |kind: &[u8; 4]| file.windows(4).rposition(|w| w == kind).unwrap() - 4;
+    let length = |at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let (moov, udta, chpl) = (at(b"moov"), at(b"udta"), at(b"chpl"));
+    let end = chpl + usize::try_from(length(chpl)).unwrap();
+    let chapters = "-show_chapters";
+    for (name, texts) in [
+        ("three.mp4", &[(0_u64, "a"), (10, "b"), (15, "c")][..]),
+        ("one.mp4", &[(5, "a")]),
+    ] {
+        let mut body = [
+            &[1, 0, 0, 0, 0, 0, 0, 0][..],
+            &[u8::try_from(texts.len()).unwrap()],
+        ]
+        .concat();
+        for (tenths, text) in texts {
+            body.extend((tenths * 1_000_000).to_be_bytes());
+            body.push(u8::try_from(text.len()).unwrap());
+            body.extend(text.as_bytes());
+        }
+        let list = boxed(b"chpl", &body);
+        let mut out = [&file[..chpl], &list, &file[end..]].concat();
+        for parent in [moov, udta] {
+            let length = length(parent) + u32::try_from(list.len()).unwrap() - length(chpl);
+            out[parent..parent + 4].copy_from_slice(&length.to_be_bytes());
+        }
+        let path = fixtures.write(name, &out);
+        let found = same(name, &["-of", "json", chapters], &path, From::Disk);
+        assert_eq!(
+            found.matches("\"id\"").count(),
+            texts.len().max(2),
+            "{found}"
+        );
+        assert!(found.contains("\"title\": \"A\""), "{found}");
+    }
+}

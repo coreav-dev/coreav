@@ -2771,3 +2771,64 @@ fn a_matroska_title_past_the_limit_is_refused() {
         assert_eq!(std::fs::read(&output).unwrap(), b"before");
     }
 }
+
+/// The expected lists are those of the pinned FFmpeg, but for the last: it
+/// lists the second edition there.
+#[test]
+fn matroska_chapters_are_those_that_ffprobe_lists() {
+    use mkv::{cat, el, string, uint};
+    const MS: u64 = 1_000_000;
+    let atom = |uid: u64, start: u64, end: Option<u64>, title: &str| {
+        let display = el(0x80, &string(0x85, title));
+        let end = end.map_or_else(Vec::new, |end| uint(0x92, end));
+        let fields = [uint(0x73C4, uid), uint(0x91, start), end, display];
+        el(0xB6, &cat(&fields))
+    };
+    let edition = |atoms: &[Vec<u8>]| el(0x45B9, &cat(atoms));
+    let files = [
+        (
+            "chapters-editions.webm",
+            vec![
+                edition(&[
+                    atom(1, MS, Some(2 * MS), "a"),
+                    atom(2, MS, Some(3 * MS), "same start"),
+                    atom(3, 5 * MS, Some(4 * MS), "ends before"),
+                    atom(4, 4 * MS, None, "starts before that"),
+                    atom(5, 6 * MS, None, "b"),
+                ]),
+                edition(&[
+                    atom(6, 3 * MS, None, "starts before"),
+                    atom(1, 8 * MS, None, "again"),
+                    atom(7, 10 * MS, None, "c"),
+                ]),
+            ],
+            "1,8000000,10000000,again\n5,6000000,8000000,b\n7,10000000,20000000,c\n",
+        ),
+        (
+            "chapters-zero.webm",
+            vec![edition(&[
+                atom(1, 0, None, "a"),
+                atom(2, 0, None, "b"),
+                atom(3, 2 * MS, Some(1 << 63), "no end"),
+                atom(4, 3 * MS, Some(u64::MAX), "below zero"),
+            ])],
+            "1,0,20000000,a\n2,0,2000000,b\n3,2000000,20000000,no end\n",
+        ),
+        (
+            "chapters-second.webm",
+            vec![
+                edition(&[atom(0, 0, None, "a")]),
+                edition(&[atom(1, 0, None, "b")]),
+            ],
+            "",
+        ),
+    ];
+    let entries = "chapter=id,start,end:chapter_tags=title";
+    let args = ["-v", "error", "-show_entries", entries, "-of", "csv=p=0"];
+    for (name, editions, wanted) in files {
+        let path = webm(name, "Name", &[], el(0x1043_A770, &cat(&editions)));
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stdout.as_str()), (0, wanted), "{name}");
+        }
+    }
+}

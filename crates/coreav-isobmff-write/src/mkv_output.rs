@@ -7,7 +7,9 @@ mod tests;
 
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
-use coreav_mkv::write::{Media, Metadata, Options, Packet, Track, duration_tag, source_tags};
+use coreav_mkv::write::{
+    Chapter, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag, source_tags,
+};
 use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
@@ -27,19 +29,47 @@ pub struct OutputOptions {
     pub doc_type: DocType,
     /// Source stream positions in output order, or all readable tracks.
     pub streams: Option<Vec<usize>>,
-    /// The source's tags to write, or none.
-    pub tags: Option<SourceTags>,
+    /// What to write of the source beside its streams, or nothing.
+    pub metadata: Option<SourceMetadata>,
 }
 
-/// Tags of a source, each a name and its text. An output holds what fits
-/// beside its other metadata in the writer's `max_retained_bytes`: first the
-/// tags of up to 1 MiB, then the longer ones.
+/// Tags, each a name and its text.
+pub type Tags = Vec<(String, String)>;
+
+/// What a source says about itself beside its streams. An output holds the
+/// tags that fit beside its other metadata in the writer's
+/// `max_retained_bytes`: first those of up to 1 MiB, then the longer ones. It
+/// holds the chapters that fit in `max_element_bytes`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SourceTags {
-    /// Those of the file.
-    pub file: Vec<(String, String)>,
-    /// Those of each source stream, by its position.
-    pub streams: Vec<Vec<(String, String)>>,
+pub struct SourceMetadata {
+    /// The tags of the file.
+    pub tags: Tags,
+    /// Each source stream, by its position.
+    pub streams: Vec<SourceStream>,
+    /// The chapters.
+    pub chapters: Vec<SourceChapter>,
+}
+
+/// What a source says about one of its streams.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceStream {
+    /// Its tags.
+    pub tags: Tags,
+    /// What it is for.
+    pub flags: Flags,
+}
+
+/// One chapter of a source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceChapter {
+    /// Its number, of no other chapter.
+    pub id: u64,
+    /// Start in nanoseconds.
+    pub start_ns: u64,
+    /// End in nanoseconds, not before the start.
+    pub end_ns: u64,
+    /// Its tags, the title among them.
+    pub tags: Tags,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -90,6 +120,8 @@ pub struct OutputSummary {
     pub bytes_written: u64,
     /// Written tracks.
     pub tracks: Vec<OutputTrack>,
+    /// Tags and chapters of the source left out for a limit.
+    pub left_out: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -428,9 +460,9 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let (mut headers, prefixes): (Vec<_>, Vec<_>) =
         tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
-    let metadata = options.tags.as_ref().map_or_else(
-        || Ok(Metadata::default()),
-        |tags| describe(tags, &sources, &mut headers, &packets, mkv_limits),
+    let (metadata, left_out) = options.metadata.as_ref().map_or_else(
+        || Ok(Default::default()),
+        |source| describe(source, &sources, &mut headers, &packets, mkv_limits),
     )?;
     let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
@@ -482,30 +514,45 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     Ok(OutputSummary {
         bytes_written,
         tracks: summaries,
+        left_out,
     })
 }
 
-/// The source's tags as the pinned FFmpeg copies them: a stream's title is
-/// its track's name, and each track states its own end. Where that is not
-/// known, a source's `DURATION` stays.
+/// The source's tags, chapters and flags as the pinned FFmpeg copies them, and
+/// how many tags and chapters did not fit. A stream's title is its track's
+/// name, and each track states its own end. Where that is not known, a
+/// source's `DURATION` stays.
 fn describe(
-    tags: &SourceTags,
+    source: &SourceMetadata,
     sources: &[usize],
     headers: &mut [Track],
     packets: &[Packet],
     limits: &coreav_mkv::Limits,
-) -> Result<Metadata, Error> {
+) -> Result<(Metadata, usize), Error> {
+    set_flags(source, sources, headers);
+    let chapters = fitting_chapters(&source.chapters, limits.max_element_bytes);
     let streams = sources
         .iter()
-        .map(|&index| tags.streams.get(index).map_or(&[][..], Vec::as_slice));
-    let sections: Vec<_> = std::iter::once(&tags.file[..]).chain(streams).collect();
+        .map(|&index| source.streams.get(index).map_or(&[][..], |s| &s.tags));
+    let sections: Vec<_> = std::iter::once(&source.tags[..])
+        .chain(streams)
+        .chain(chapters.iter().map(|chapter| &chapter.tags[..]))
+        .collect();
     let used = headers.iter().map(|header| {
         let private = header.private.len();
         let name = header.name.as_ref().map_or(0, String::len);
         (private + name) as u64 + TRACK_CHARGE
     });
-    let left = limits.max_retained_bytes.saturating_sub(used.sum());
-    let mut kept = fitting(&sections, left).into_iter();
+    let used = used.sum::<u64>() + chapters.len() as u64 * CHAPTER_CHARGE;
+    let left = limits.max_retained_bytes.saturating_sub(used);
+    let kept = fitting(&sections, left);
+    let count = |sections: usize, kept: usize| sections.saturating_sub(kept);
+    let left_out_count = count(source.chapters.len(), chapters.len())
+        + count(
+            sections.iter().map(|section| section.len()).sum(),
+            kept.iter().map(Vec::len).sum(),
+        );
+    let mut kept = kept.into_iter();
     let left_out = [
         "CREATION_TIME",
         "ENCODER",
@@ -513,7 +560,7 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let (title, mut out) = source_tags(None, kept.next().unwrap_or_default(), &left_out);
+    let (title, mut out) = source_tags(Target::File, kept.next().unwrap_or_default(), &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
     for packet in packets {
@@ -526,7 +573,7 @@ fn describe(
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    let tracks = sections.iter().skip(1).zip(kept);
+    let tracks = sections.iter().skip(1).zip(kept.by_ref());
     for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
         let mut duration = None;
@@ -549,16 +596,74 @@ fn describe(
             // in the source's tags.
             Some(_) => {}
         }
-        let (name, tags) = source_tags(Some(index), kept, &left_out);
+        let (name, tags) = source_tags(Target::Track(index), kept, &left_out);
         header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
     }
-    Ok(Metadata {
+    // The container has no number 0, and an MP4 source counts from it.
+    let counted = chapters.iter().any(|chapter| chapter.id == 0);
+    let chapters = chapters.iter().zip(kept).enumerate();
+    let chapters = chapters.map(|(index, (chapter, kept))| {
+        let left_out = ["CREATION_TIME", "DURATION", "ENCODING_TOOL", "STEREO_MODE"];
+        let (title, tags) = source_tags(Target::Chapter(index), kept, &left_out);
+        out.extend(tags);
+        Chapter {
+            uid: if counted {
+                index as u64 + 1
+            } else {
+                chapter.id
+            },
+            start_ns: chapter.start_ns,
+            end_ns: chapter.end_ns,
+            title,
+        }
+    });
+    let chapters = chapters.collect();
+    let metadata = Metadata {
         title,
         tags: out,
+        chapters,
         duration_ns: None,
-    })
+    };
+    Ok((metadata, left_out_count))
+}
+
+/// The flags of each track. Of several tracks of a kind, the first is the
+/// default where the source names none, as in the pinned FFmpeg.
+fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) {
+    for (header, &index) in headers.iter_mut().zip(sources) {
+        if let Some(stream) = source.streams.get(index) {
+            header.flags = stream.flags;
+        }
+    }
+    for video in [true, false] {
+        let of_kind = |header: &&mut Track| matches!(header.media, Media::Video { .. }) == video;
+        let mut kind: Vec<_> = headers.iter_mut().filter(of_kind).collect();
+        if kind.len() > 1 && kind.iter().all(|header| !header.flags.default) {
+            if let Some(first) = kind.first_mut() {
+                first.flags.default = true;
+            }
+        }
+    }
+}
+
+/// The first chapters that fit in one edition of `max` bytes, the most that a
+/// reader takes.
+fn fitting_chapters(chapters: &[SourceChapter], max: u64) -> &[SourceChapter] {
+    let mut left = max;
+    let fits = |chapter: &&SourceChapter| {
+        let titles = chapter
+            .tags
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case("title"));
+        let title = titles.map(|(_, title)| title.len() as u64).sum::<u64>();
+        let rest = left.checked_sub(title + ATOM_BYTES);
+        left = rest.unwrap_or_default();
+        rest.is_some()
+    };
+    let count = chapters.iter().take_while(fits).count();
+    chapters.get(..count).unwrap_or_default()
 }
 
 /// What one tag counts besides its text, and a track besides its codec private
@@ -566,6 +671,11 @@ fn describe(
 /// of its limit, and a tag has up to four.
 const TAG_CHARGE: u64 = 4 * 128;
 const TRACK_CHARGE: u64 = 1_024;
+
+/// The most that a chapter takes in its edition besides its title, and what it
+/// counts besides its tags.
+const ATOM_BYTES: u64 = 64;
+const CHAPTER_CHARGE: u64 = 512;
 
 /// The tags of each section that fit in `left` bytes together: those of up to
 /// 1 MiB first, then the longer ones, each in order until one does not fit. A
