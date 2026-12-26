@@ -789,6 +789,9 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
         .collect();
     let ordered = [ordered_sequence((1, 60)), picture_set(0, 0)];
     let restarted = [every(900, 60), every(3600, 20)].concat();
+    // Steps of 41 and 42 milliseconds.
+    let film: Vec<u64> = (0..40).map(|n| n * 1001 / 24 * 90).collect();
+    let film = with_clock(Some((1, 2_000_000)), &film);
     let unnamed = [sequence(0, Some((1, 50))), picture_set(0, 0)];
     let twice: Vec<u64> = every(3003, 6).iter().flat_map(|t| [*t, *t]).collect();
     for (name, bytes, expected) in [
@@ -837,6 +840,7 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
             transport(&ordered, 0, &slower),
             "150/1,30/1,315000",
         ),
+        ("restarted-uneven", film.repeat(2), "24000/1001,0/0,150093"),
         (
             "restarted-no-clock",
             with_clock(None, &restarted),
