@@ -596,6 +596,7 @@ mod tests {
         path.file_name().unwrap().to_str().unwrap().to_owned()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_list_is_away_while_its_files_are_replaced() {
         let dir = scratch("listed");

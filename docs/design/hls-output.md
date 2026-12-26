@@ -13,7 +13,7 @@
 | Copies | What a copy to MPEG-TS takes | What it refuses |
 | Encodes | H.264 with libx264, with at most one mono or stereo AAC stream, encoded or copied | Other codecs, an encode of the audio beside copied video, more channels |
 | Sources | One file with video and audio only, whose video starts with a keyframe | Files that cannot be read here or are damaged, chapters, subtitles, cover pictures, a title, several inputs, seeks and limits, `-re` |
-| Names | Any with a stem | A name with `%`, `#`, `?` or a line break, which the playlist cannot state as it is; `file:` names, which FFmpeg repeats in the lines of the playlist; a name without a period in a folder that has one, such as `dir.test/out`, which FFmpeg cuts at that period and writes `dir0.ts` |
+| Names | Any with a stem | A name with `%`, `#`, `?` or a line break, which the playlist cannot state as it is; `file:` names, which FFmpeg repeats in the lines of the playlist; a name without a period after a folder part that has one, such as `dir.test/out`, `./out` or `dir/./out`, which FFmpeg cuts at that period, writing `dir0.ts` for the first |
 | Numbers | `-hls_list_size` up to 2147483647, as in FFmpeg, and `-start_number` up to 4294967295 | What is above, below 0 or an expression |
 
 `-profile:v` (`baseline`, `main` or `high`) and `-level` hold for every encode with libx264, not only for HLS. They are passed to the encoder program as they are. With a copy they are refused.
@@ -49,7 +49,7 @@ FFmpeg's observed behavior:
 
 **The parameter sets differ.** At a recovery point or another I picture, FFmpeg writes no SPS and PPS, and neither at an IDR picture with a buffering period right after another. A decoder that starts with such a segment gets no picture. Here the first frame of every segment has them, in front of its other units. All other bytes and times are FFmpeg's.
 
-A segment that starts with a picture other than an IDR picture is still not independent. The pictures that come after its first one and are shown before it need the segment before, and after a recovery point of an intra refresh it takes some frames until the picture is whole. RFC 8216, section 3, says that a segment SHOULD contain an IDR picture; keeping that would make one segment of a whole file with open GOPs. The playlist has no `#EXT-X-INDEPENDENT-SEGMENTS`, which would promise more.
+**Segments of open GOPs and of intra-refresh streams do not decode alone, only in sequence.** The pictures that come after the first one of such a segment and are shown before it need the segment before. In an intra-refresh stream, no picture is whole until the refresh that starts at the recovery point has ended, so a decoder that has only a short segment gives no picture at all, as with FFmpeg's segments. RFC 8216, section 3, says that a segment SHOULD contain an IDR picture; keeping that would make one segment of a whole file of this kind. The playlist has no `#EXT-X-INDEPENDENT-SEGMENTS`, which would promise more.
 
 A video that does not start with a keyframe is refused: FFmpeg leaves out what comes before the first one.
 

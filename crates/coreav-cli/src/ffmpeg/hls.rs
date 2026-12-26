@@ -257,12 +257,13 @@ struct Names {
 
 impl Names {
     fn of(playlist: &Path) -> Result<Self, Refusal> {
-        let name = playlist.file_name().and_then(|name| name.to_str());
-        let name = name.ok_or_else(unnameable)?;
+        let path = playlist.to_str().ok_or_else(unnameable)?;
+        // Not `Path::parent`, which leaves out the period of `a/./b`.
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
         let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
         // FFmpeg cuts the whole path at its last period, also one in a folder.
-        let folder = playlist.parent().unwrap_or(Path::new(""));
-        let elsewhere = !name.contains('.') && folder.to_string_lossy().contains('.');
+        let elsewhere = playlist.file_name() != Some(name.as_ref())
+            || !name.contains('.') && folder.contains('.');
         if elsewhere || stem.is_empty() || stem.contains(['%', '#', '?', '\n', '\r']) {
             return Err(unnameable());
         }
@@ -313,5 +314,31 @@ struct Temporary(PathBuf);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_period_elsewhere_in_the_path_is_left_to_ffmpeg() {
+        for path in [
+            "o",
+            "a/o",
+            "o.",
+            "a.b/o.m3u8",
+            ".a/o.m3u8",
+            "a/./o.m3u8",
+            "../o.m3u8",
+        ] {
+            assert!(Names::of(Path::new(path)).is_ok(), "{path}");
+        }
+        for path in [
+            "a.b/o", "a./o", ".a/o", "a/./o", "./o", "../o", "a/../o", "a/.", "a/..", "a/o/",
+            "a/.m3u8",
+        ] {
+            assert!(Names::of(Path::new(path)).is_err(), "{path}");
+        }
     }
 }
