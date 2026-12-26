@@ -95,7 +95,7 @@ class DocsSite(unittest.TestCase):
         for name in ('docs/design/frame-output.md', 'docs-site/commands/ffmpeg.mdx'):
             text = (ROOT / name).read_text()
             with self.subTest(page=name):
-                for fact in ('60-second decoder-session deadline', 'clock-supported', 'slow output'):
+                for fact in ('one-hour decoder-session deadline', 'clock-supported', 'slow output'):
                     self.assertTrue(fact in text, f'{name}: describe the native H.264 session deadline, including time spent writing output')
                 self.assertFalse('per decoder call' in text, f'{name}: the native H.264 deadline is not renewed for each call')
 
