@@ -1454,6 +1454,7 @@ fn chapter(id: usize, den: i64, start: i64, end: i64, title: String) -> Chapter 
             ("end_time", time(end, 1, den)),
         ],
         tags: vec![("title".to_owned(), title)],
+        shared_tags: None,
     }
 }
 

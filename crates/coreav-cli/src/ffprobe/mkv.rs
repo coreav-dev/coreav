@@ -84,6 +84,7 @@ use coreav_isobmff::{Profile, Source};
 use coreav_mkv::{Allowlist, Codec, Encoding, Limits, Segment, SimpleTag, Track, TrackKind};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// `ffprobe`'s format name and long name for every Matroska and WebM file.
 const FORMAT_NAME: &str = "matroska,webm";
@@ -822,6 +823,12 @@ impl<'b> Dict<'b> {
                 self.index.insert(moved.to_ascii_lowercase(), i);
             }
         }
+        self.push(lower, key, value);
+    }
+
+    /// Appends an entry whose key, `lower` in lower case, is new, without a
+    /// charge.
+    fn push(&mut self, lower: String, key: &str, value: &str) {
         self.index.insert(lower, self.entries.len());
         self.entries.push((key.to_owned(), value.to_owned()));
     }
@@ -866,6 +873,14 @@ struct Meta<'s> {
     budget: Budget,
 }
 
+/// The tags of a chapter, and what they count.
+struct ChapterTags {
+    entries: Arc<Vec<(String, String)>>,
+    replace_title: bool,
+    bytes: u64,
+    large_bytes: u64,
+}
+
 impl<'s> Meta<'s> {
     fn new(segment: &'s Segment) -> Self {
         let mut meta = Self {
@@ -894,6 +909,55 @@ impl<'s> Meta<'s> {
 
     fn dict(&self) -> Dict<'_> {
         Dict::new(&self.budget)
+    }
+
+    /// The tags that name the chapter `uid`, where other chapters can have the
+    /// same: none of them names this one alone.
+    fn shareable(&self, uid: u64) -> Option<&[usize]> {
+        let named = self.by_chapter.get(&uid)?;
+        let alone = |i: &usize| self.tags.get(*i).is_none_or(|t| t.chapter_uids.len() == 1);
+        (!named.iter().any(alone)).then_some(named)
+    }
+
+    /// The tags of the chapter `uid`, and whether one of them takes the place
+    /// of its title. `kept` holds them for the chapters with the same tags,
+    /// which share one copy. It is charged for each of them, as each has it in
+    /// an output.
+    fn chapter_tags(
+        &self,
+        kept: &mut Option<ChapterTags>,
+        uid: u64,
+        titled: bool,
+    ) -> (Arc<Vec<(String, String)>>, bool) {
+        let budget = &self.budget;
+        let (left, large_left) = (budget.left.get(), budget.large_left.get());
+        if let Some(tags) = kept
+            && let Some(left) = left.checked_sub(tags.bytes)
+            && let Some(large_left) = large_left.checked_sub(tags.large_bytes)
+        {
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            return (Arc::clone(&tags.entries), tags.replace_title);
+        }
+        let mut dict = self.dict();
+        self.add(&mut dict, &self.by_chapter, uid);
+        let replace_title = titled && dict.index.contains_key("title");
+        if replace_title {
+            // The tag moves the entry before it into the title's place.
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            dict = self.dict();
+            dict.push("title".to_owned(), "title", "");
+            self.add(&mut dict, &self.by_chapter, uid);
+        }
+        let entries = Arc::new(dict.into_entries());
+        *kept = Some(ChapterTags {
+            entries: Arc::clone(&entries),
+            replace_title,
+            bytes: left - budget.left.get(),
+            large_bytes: large_left - budget.large_left.get(),
+        });
+        (entries, replace_title)
     }
 
     /// Adds the simple tags of the tags `map` lists for `uid`.
@@ -1351,6 +1415,14 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
         .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
         .collect();
     let ends = super::chapter_ends(&times, duration);
+    // How many chapters have the same tags, and a title or none, and their tags.
+    let set = |uid, titled| Some((meta.shareable(uid)?, titled));
+    let mut sets = HashMap::new();
+    for (uid, _, _, chapter) in &listed {
+        if let Some(set) = set(*uid, !chapter.displays.is_empty()) {
+            sets.entry(set).or_insert((0, None)).0 += 1;
+        }
+    }
     listed
         .into_iter()
         .zip(ends)
@@ -1359,7 +1431,18 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
             if let Some((title, _)) = chapter.displays.last() {
                 dict.set("title", title);
             }
-            meta.add(&mut dict, &meta.by_chapter, uid);
+            let titled = !dict.entries.is_empty();
+            let same = set(uid, titled).and_then(|set| sets.get_mut(&set));
+            let mut shared_tags = None;
+            if let Some((2.., kept)) = same {
+                let (tags, replace_title) = meta.chapter_tags(kept, uid, titled);
+                shared_tags = Some(tags);
+                if replace_title {
+                    dict = meta.dict();
+                }
+            } else {
+                meta.add(&mut dict, &meta.by_chapter, uid);
+            }
             Chapter {
                 entries: vec![
                     ("id", Value::Int(signed(uid))),
@@ -1370,6 +1453,7 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
                     ("end_time", time(end, 1, 1_000_000_000)),
                 ],
                 tags: dict.into_entries(),
+                shared_tags,
             }
         })
         .collect()
@@ -3587,19 +3671,114 @@ mod tests {
     }
 
     fn summary_report(data: &[u8]) -> Report {
+        report_within(data, Limits::default())
+    }
+
+    fn report_within(data: &[u8], limits: Limits) -> Report {
         let mut source = Reads {
             data,
             read: &Cell::new(0),
         };
-        let Ok(probed) = probe(
-            &mut source,
-            data.len() as u64,
-            "fixture.mkv",
-            Limits::default(),
-        ) else {
+        let Ok(probed) = probe(&mut source, data.len() as u64, "fixture.mkv", limits) else {
             panic!("the summary fixture does not probe");
         };
         probed.report
+    }
+
+    /// The report of 20 titled chapters, with a tag for each `named` of them.
+    /// The last tag also names a chapter that the file does not have.
+    fn tagged_chapters(simple_tags: &[(&str, &str)], named: usize) -> Report {
+        let simple = simple_tags.iter().flat_map(|(name, text)| {
+            let fields = [
+                el(&[0x45, 0xA3], name.as_bytes()),
+                el(&[0x44, 0x87], text.as_bytes()),
+            ];
+            el(&[0x67, 0xC8], &fields.concat())
+        });
+        let simple: Vec<u8> = simple.collect();
+        let mut uids: Vec<Vec<u8>> = (1..=20u8).map(|n| el(&[0x63, 0xC4], &[n])).collect();
+        uids[19].extend(el(&[0x63, 0xC4], &[99]));
+        let tags = uids.chunks(named).flat_map(|uids| {
+            let fields = [el(&[0x63, 0xC0], &uids.concat()), simple.clone()];
+            el(&[0x73, 0x73], &fields.concat())
+        });
+        let tags = el(&[0x12, 0x54, 0xC3, 0x67], &tags.collect::<Vec<u8>>());
+        let atoms: Vec<u8> = (1..=20u8)
+            .flat_map(|n| {
+                let title = el(&[0x80], &el(&[0x85], &[b'a' + n]));
+                let fields = [el(&[0x73, 0xC4], &[n]), el(&[0x91], &[n]), title];
+                el(&[0xB6], &fields.concat())
+            })
+            .collect();
+        let chapters = el(&[0x10, 0x43, 0xA7, 0x70], &el(&[0x45, 0xB9], &atoms));
+        let data = summary_fixture(b"A_PCM/INT/LIT", 2, &[], &[chapters, tags].concat());
+        let limits = Limits {
+            max_large_tag_bytes: super::super::limits::LARGE_TAG_BYTES,
+            ..Limits::default()
+        };
+        report_within(&data, limits)
+    }
+
+    #[test]
+    fn a_tag_that_names_one_chapter_stays_in_it() {
+        for (simple_tags, named, wanted) in [
+            (&[("MOOD", "m")][..], 1, Some(2)),
+            (&[("TITLE", "t")], 1, Some(1)),
+            (&[("MOOD", "m")], 2, None),
+            (&[], 1, Some(1)),
+        ] {
+            for chapter in tagged_chapters(simple_tags, named).chapters {
+                let own = chapter.shared_tags.is_none().then_some(chapter.tags.len());
+                assert_eq!(own, wanted, "{simple_tags:?} {named}");
+            }
+        }
+    }
+
+    #[test]
+    fn tags_that_chapters_share_are_checked_for_keys_that_repeat() {
+        let plain = tagged_chapters(&[("MOOD", "m"), ("PART_NUMBER", "1")], 20);
+        assert!(plain.tags_are_plain());
+        let repeated = tagged_chapters(&[("track", "2"), ("PART_NUMBER", "1")], 20);
+        assert!(!repeated.tags_are_plain());
+    }
+
+    #[test]
+    fn chapters_share_a_long_tag_that_counts_for_each_of_them() {
+        let long = "x".repeat(900_000);
+        let large = "x".repeat(1_500_000);
+        // 16 MiB hold the long tag 18 times. One over 1 MiB fits twice.
+        for (simple_tags, whole, without, fits) in [
+            (
+                &[("COMMENT", long.as_str()), ("MOOD", "m")][..],
+                &["title", "COMMENT", "MOOD"][..],
+                &["title", "MOOD"][..],
+                18,
+            ),
+            (
+                &[("COMMENT", &long), ("TITLE", "t")],
+                &["COMMENT", "TITLE"],
+                &["TITLE"],
+                18,
+            ),
+            (
+                &[("COMMENT", &large), ("MOOD", "m")],
+                &["title", "COMMENT", "MOOD"],
+                &["title", "MOOD"],
+                2,
+            ),
+        ] {
+            let chapters = tagged_chapters(simple_tags, 20).chapters;
+            for (range, wanted) in [(0..fits, whole), (fits..20, without)] {
+                let first = &chapters[range.start];
+                for chapter in &chapters[range] {
+                    let shared = [first, chapter].map(|c| c.shared_tags.as_ref().unwrap());
+                    assert!(Arc::ptr_eq(shared[0], shared[1]));
+                    let keys: Vec<_> = chapter.all_tags().map(|(key, _)| key.as_str()).collect();
+                    assert_eq!(keys, wanted);
+                }
+            }
+            assert_eq!(chapters.len(), 20);
+        }
     }
 
     #[test]

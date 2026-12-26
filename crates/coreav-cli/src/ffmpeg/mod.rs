@@ -986,7 +986,7 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
 }
 
 /// What a copy that starts at `origin` keeps of the source beside its streams. The chapters move out
-/// of the report: one tag can name them all, and its text is then in each.
+/// of the report, which can hold 16 MiB of tags.
 fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
     let streams = report.streams.iter().map(|stream| {
         let set = |name: &str| {
@@ -1051,6 +1051,7 @@ fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<
         start_ns,
         end_ns,
         tags: chapter.tags,
+        shared_tags: chapter.shared_tags,
     })
 }
 
@@ -3597,6 +3598,7 @@ mod tests {
                     ("end", Value::Int(end)),
                 ],
                 tags: Vec::new(),
+                shared_tags: Default::default(),
             };
             source_chapter(chapter, Rational::from_int(0)).map(|c| (c.id, c.start_ns, c.end_ns))
         };
@@ -3656,6 +3658,7 @@ mod tests {
                     ("end", Value::Int(end)),
                 ],
                 tags: Vec::new(),
+                shared_tags: Default::default(),
             };
             let chapter = source_chapter(chapter, origin)?;
             Some((chapter.start_ns / 1_000_000, chapter.end_ns / 1_000_000))
@@ -3779,6 +3782,7 @@ mod tests {
         chapters.chapters.push(crate::ffprobe::Chapter {
             entries: Vec::new(),
             tags: Vec::new(),
+            shared_tags: Default::default(),
         });
         for rejected in [negative, titled, chapters] {
             assert!(matches!(

@@ -69,7 +69,7 @@ pub fn render(report: &Report, input_index: usize, name: &str) -> Result<Vec<u8>
             out.push_str(&format!(
                 "    Chapter #{input_index}:{index}: start {start:.6}, end {end:.6}\n"
             ));
-            metadata(&mut out, &chapter.tags, 6)?;
+            metadata(&mut out, chapter.all_tags(), 6)?;
         }
     }
     let mut members = vec![false; report.streams.len()];
@@ -489,14 +489,21 @@ fn dispositions(out: &mut String, entries: &Entries) -> Result<(), Failure> {
     Ok(())
 }
 
-fn metadata(out: &mut String, tags: &[(String, String)], indent: usize) -> Result<(), Failure> {
-    if let [(key, _)] = tags
+fn metadata<'a>(
+    out: &mut String,
+    tags: impl IntoIterator<Item = &'a (String, String)>,
+    indent: usize,
+) -> Result<(), Failure> {
+    let mut tags = tags.into_iter().peekable();
+    let first = tags.next();
+    if let Some((key, _)) = first
+        && tags.peek().is_none()
         && key.eq_ignore_ascii_case("language")
     {
         return Ok(());
     }
     let mut heading = false;
-    for (key, value) in tags {
+    for (key, value) in first.into_iter().chain(tags) {
         if key == "language" {
             continue;
         }
@@ -1112,6 +1119,7 @@ mod tests {
                 ("end_time", Value::Time(0.1)),
             ],
             tags: vec![("title".to_owned(), "Chapter A".to_owned())],
+            shared_tags: Default::default(),
         });
         let text = String::from_utf8(
             render(&report, 3, "chapters.mkv")
@@ -1135,6 +1143,34 @@ mod tests {
                 "        title           : Chapter A\n",
             )
         );
+    }
+
+    #[test]
+    fn metadata_lists_the_tags_that_chapters_share_after_their_own() {
+        let pair = |key: &str, text: &str| (key.to_owned(), text.to_owned());
+        let mut report = report("matroska,webm");
+        for (own, shared) in [
+            (vec![], pair("language", "eng")),
+            (vec![pair("title", "A")], pair("mood", "m")),
+        ] {
+            report.chapters.push(Chapter {
+                entries: vec![
+                    ("start_time", Value::Time(0.0)),
+                    ("end_time", Value::Time(0.1)),
+                ],
+                tags: own,
+                shared_tags: Some(std::sync::Arc::new(vec![shared])),
+            });
+        }
+        let text = render(&report, 0, "chapters.mkv").map_err(|failure| failure.to_json());
+        let text = String::from_utf8(text.unwrap()).unwrap();
+        assert!(text.ends_with(concat!(
+            "    Chapter #0:0: start 0.000000, end 0.100000\n",
+            "    Chapter #0:1: start 0.000000, end 0.100000\n",
+            "      Metadata:\n",
+            "        title           : A\n",
+            "        mood            : m\n",
+        )));
     }
 
     #[test]

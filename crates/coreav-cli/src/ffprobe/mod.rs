@@ -32,6 +32,7 @@ use coreav_isobmff::Source;
 use model::{Selection, Sid, Value};
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::Arc;
 use writer::{Shown, Writer};
 
 pub use frames::Setup;
@@ -132,8 +133,18 @@ pub(crate) fn source_frame_rates<S: Source>(
 pub struct Chapter {
     /// The entries, in `ffprobe`'s order.
     pub entries: Entries,
-    /// The tags (`title`).
+    /// Its own tags, which come first (`title`).
     pub tags: Vec<(String, String)>,
+    /// The other tags, one copy for all the chapters that have the same.
+    pub shared_tags: Option<Arc<Vec<(String, String)>>>,
+}
+
+impl Chapter {
+    /// All the tags, in `ffprobe`'s order.
+    pub fn all_tags(&self) -> impl Iterator<Item = &(String, String)> {
+        let shared = self.shared_tags.iter().flat_map(|tags| tags.iter());
+        self.tags.iter().chain(shared)
+    }
 }
 
 /// The start of a file, in microseconds: its earliest audio or video start, or
@@ -271,17 +282,20 @@ impl Report {
     /// text with characters that replace invalid bytes. `ffprobe` keeps one
     /// of such keys and places such characters otherwise.
     fn tags_are_plain(&self) -> bool {
-        let streams = self.streams.iter().map(|stream| &stream.tags);
-        let chapters = self.chapters.iter().map(|chapter| &chapter.tags);
-        let sections = std::iter::once(&self.format_tags);
-        sections.chain(streams).chain(chapters).all(|tags| {
+        fn plain<'a>(tags: impl Iterator<Item = &'a (String, String)>) -> bool {
             let mut keys = HashSet::new();
-            tags.iter().all(|(key, value)| {
+            tags.into_iter().all(|(key, value)| {
                 keys.insert(key.to_ascii_lowercase())
                     && !key.contains(char::REPLACEMENT_CHARACTER)
                     && !value.contains(char::REPLACEMENT_CHARACTER)
             })
-        })
+        }
+        plain(self.format_tags.iter())
+            && self.streams.iter().all(|stream| plain(stream.tags.iter()))
+            && self
+                .chapters
+                .iter()
+                .all(|chapter| plain(chapter.all_tags()))
     }
 
     /// The report whose timing decides whether a stream copy is native.
@@ -890,7 +904,7 @@ pub fn emit(
         for chapter in &report.chapters {
             w.header(&mut buf, Sid::Chapter, None);
             entries(&mut w, &mut buf, sel, Sid::Chapter, &chapter.entries);
-            tags(&mut w, &mut buf, sel, Sid::ChapterTags, &chapter.tags);
+            print_tags(&mut w, &mut buf, sel, Sid::ChapterTags, chapter.all_tags());
             w.footer(&mut buf);
         }
         w.footer(&mut buf);
@@ -946,9 +960,20 @@ fn entries(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &
 }
 
 fn tags(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &[(String, String)]) {
+    print_tags(w, buf, sel, sid, list.iter());
+}
+
+fn print_tags<'a>(
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    sel: &Selection,
+    sid: Sid,
+    list: impl Iterator<Item = &'a (String, String)>,
+) {
+    let mut list = list.peekable();
     // No tags at all: no section, as `ffprobe` prints none; tags none of
     // which is selected: an empty one.
-    if !sel.shown(sid) || list.is_empty() {
+    if !sel.shown(sid) || list.peek().is_none() {
         return;
     }
     w.header(buf, sid, None);
