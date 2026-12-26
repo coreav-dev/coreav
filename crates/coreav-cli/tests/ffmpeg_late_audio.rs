@@ -146,6 +146,25 @@ fn a_copy_of_a_range_keeps_the_audio_outside_the_video() {
             assert_eq!(times("mine.mp4"), times("theirs.mp4"), "{range:?}");
         }
     }
+    // A break in the decode times of the audio after the video ends its part
+    // of the clip with the video, which is still copied.
+    let fragments = "empty_moov+default_base_moof";
+    let video = "testsrc2=size=64x48:rate=25:duration=1";
+    let inputs = ["-f", "lavfi", "-i", video, "-i", "clean.mp4"];
+    let codecs = ["-c:v", "libx264", "-bf", "0", "-c:a", "copy"];
+    let split = ["-frag_duration", "500000", "-movflags", fragments];
+    ffmpeg(
+        dir,
+        &[&inputs[..], &codecs, &split, &["broken.mp4"]].concat(),
+    );
+    let mut bytes = std::fs::read(dir.join("broken.mp4")).unwrap();
+    let last = bytes.windows(4).rposition(|kind| kind == b"tfdt").unwrap();
+    bytes[last + 8 + 5] += 1;
+    std::fs::write(dir.join("broken.mp4"), bytes).unwrap();
+    let copy = ["-i", "broken.mp4", "-ss", "0", "-c", "copy", "mine.mp4"];
+    let result = native(dir, &copy);
+    assert!(result.status.success(), "{result:?}");
+    assert!(samples(dir, "mine.mp4") == whole[..at(10)]);
 }
 
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.

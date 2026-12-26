@@ -84,7 +84,8 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
 /// 0 is `options.start` and the video starts later, with an empty edit. The
 /// audio lasts to `options.end`, or to its own end without one, also where
 /// the video ends earlier. [`ClipSummary::snapped_start`] is the output's
-/// time 0.
+/// time 0. Where that is refused or exceeds a limit, as for audio with a
+/// break in its decode times after the video, the clip is [`clip_mp4`]'s.
 pub fn clip_mp4_range<S: Source, W: Write>(
     source: S,
     limits: &Limits,
@@ -92,7 +93,41 @@ pub fn clip_mp4_range<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, Kind::Range)
+    let mut source = source;
+    let mut out = Started { out, any: false };
+    let range = clip_mp4_inner(
+        &mut source,
+        limits,
+        allowlist,
+        options,
+        &mut out,
+        Kind::Range,
+    );
+    match range {
+        Err(ExtractError::Source(Error::Unsupported { .. } | Error::LimitExceeded { .. }))
+            if !out.any =>
+        {
+            clip_mp4_inner(source, limits, allowlist, options, out.out, Kind::Video)
+        }
+        range => range,
+    }
+}
+
+/// An output, and whether anything was written to it.
+struct Started<W> {
+    out: W,
+    any: bool,
+}
+
+impl<W: Write> Write for Started<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.any = true;
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
 }
 
 /// What a clip of video and audio keeps.
