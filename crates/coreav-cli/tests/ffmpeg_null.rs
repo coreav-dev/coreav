@@ -339,14 +339,17 @@ fn a_box_of_another_type_is_left_to_ffmpeg() {
     for source in [&source, &fragmented] {
         let clean = run(native(), &["-i", source, "-f", "null", "-"]);
         assert!(clean.status.success(), "{clean:?}");
-        for found in all_boxes(&std::fs::read(source).unwrap()) {
-            // One that no file has, and one that belongs elsewhere.
-            for kind in [b"xxxx", b"stsc"] {
-                if found.kind == *kind {
+        let all = all_boxes(&std::fs::read(source).unwrap());
+        for found in &all {
+            // A type that no file has, one that belongs elsewhere, and the
+            // one of the next box, which is then there twice.
+            let next = all.iter().find(|next| next.start == found.end);
+            for kind in [*b"xxxx", *b"stsc", next.map_or(*b"xxxx", |next| next.kind)] {
+                if found.kind == kind || matches!(&kind, b"mdat" | b"free") {
                     continue;
                 }
                 let path = files.changed("box.mp4", source, |bytes| {
-                    bytes[found.start + 4..found.body].copy_from_slice(kind);
+                    bytes[found.start + 4..found.body].copy_from_slice(&kind);
                 });
                 let result = run(native(), &["-i", &path, "-f", "null", "-"]);
                 let name = String::from_utf8_lossy(&found.kind);
@@ -371,8 +374,14 @@ fn a_box_with_an_impossible_value_is_left_to_ffmpeg() {
         (b"mvhd", 12, 0, "zero timescale"),
         (b"tkhd", 12, 0, "unknown track"),
         (b"trun", 4, 1, "a table of another length than its count"),
+        (b"stss", 4, 0, "a table of another length than its count"),
     ] {
-        let path = files.changed("value.mp4", &fragmented, |bytes| {
+        let source = if kind == b"stss" {
+            &source
+        } else {
+            &fragmented
+        };
+        let path = files.changed("value.mp4", source, |bytes| {
             let found = all_boxes(bytes);
             let found = found.iter().find(|found| found.kind == *kind).unwrap();
             let at = found.body + at;
@@ -437,6 +446,29 @@ fn damage_that_ffmpeg_finds_is_never_native_success() {
         }
     }
     assert!(refused > 100, "{refused}");
+}
+
+#[test]
+fn damaged_slice_data_is_never_native_success() {
+    let files = Files::new("slice");
+    let source = files.source();
+    let bytes = std::fs::read(&source).unwrap();
+    let length = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = find(&bytes, b"mdat") + 8;
+    while bytes[at + 4] & 0x1f != 5 {
+        at += 4 + length(at);
+    }
+    // Most such damage is an error in any decoder. After the rest of it, the
+    // data of the slice ends at another place than the last macroblock.
+    for at in (at + 40..at + length(at)).step_by(11) {
+        let path = files.changed("slice.mp4", &source, |bytes| bytes[at] ^= 1);
+        let args = ["-xerror", "-i", &path, "-f", "null", "-"];
+        let ours = run(native(), &args);
+        if ours.status.code() != Some(4) {
+            let theirs = run(ffmpeg(), &args);
+            assert!(theirs.status.success(), "byte {at}: {ours:?} {theirs:?}");
+        }
+    }
 }
 
 #[test]

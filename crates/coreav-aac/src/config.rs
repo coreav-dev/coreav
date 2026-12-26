@@ -626,6 +626,8 @@ mod tests {
             (&[0x12, 0x10, 0x56, 0xe5, 0x88], false),
             // An explicit rate of 44.1 kHz.
             (&[0x17, 0x80, 0x56, 0x22, 0x10], false),
+            // A reserved index of the rate.
+            (&[0x16, 0x90], false),
             // Frames of 960, a core coder, an extension.
             (&[0x12, 0x14], false),
             (&[0x12, 0x12], false),

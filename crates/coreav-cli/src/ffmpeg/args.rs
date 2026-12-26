@@ -1054,7 +1054,7 @@ fn null(args: &[String]) -> Option<Command> {
             "-map" if input.is_some() => group.push((arg, Some(rest.next()?))),
             "-f" if input.is_some() && !null => null = rest.next()? == "null",
             output if output == "-" || !output.starts_with('-') => {
-                if rest.next().is_some() || !null || yes && no {
+                if rest.next().is_some() || !null {
                     return None;
                 }
                 return parse_grouped(Grouped {
