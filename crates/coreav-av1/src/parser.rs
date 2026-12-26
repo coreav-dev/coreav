@@ -430,6 +430,11 @@ impl Parser {
         self.threads.as_ref().unwrap().buffers()
     }
 
+    #[cfg(test)]
+    pub(crate) fn shared_buffers(&self) -> Arc<Buffers> {
+        self.threads.as_ref().unwrap().shared_buffers()
+    }
+
     /// Keeps `count` more records of frames like the last one.
     #[cfg(test)]
     pub(crate) fn keep_records(&self, count: usize) {

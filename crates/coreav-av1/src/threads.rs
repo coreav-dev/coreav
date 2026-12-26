@@ -396,6 +396,11 @@ impl Threads {
     }
 
     #[cfg(test)]
+    pub(crate) fn shared_buffers(&self) -> Arc<Buffers> {
+        Arc::clone(&self.buffers)
+    }
+
+    #[cfg(test)]
     pub(crate) fn records_kept(&self) -> usize {
         lock(&self.records).len()
     }
@@ -511,6 +516,7 @@ impl Drop for Threads {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        self.buffers.set_limit(0);
     }
 }
 

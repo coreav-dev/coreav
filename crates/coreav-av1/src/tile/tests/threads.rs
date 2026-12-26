@@ -330,3 +330,28 @@ fn a_parser_dropped_with_frames_in_flight_stops_them() {
         }
     }
 }
+
+/// No budget counts what the threads kept once they are gone.
+#[test]
+fn threads_that_end_keep_no_samples_for_the_frames_still_held() {
+    for stream in streams(19, 12) {
+        for again in [false, true] {
+            let mut parser = within(ROOM).with_threads(4);
+            let mut pictures = Vec::new();
+            for unit in &stream.units {
+                read(&mut parser, unit).unwrap();
+                pictures.extend(parser.picture().cloned());
+            }
+            parser.finish().unwrap();
+            for picture in &pictures {
+                picture.wait().unwrap();
+            }
+            let buffers = Arc::downgrade(&parser.shared_buffers());
+            let parser = again.then(|| parser.with_threads(1));
+            pictures.truncate(1);
+            let kept = buffers.upgrade().map_or(0, |b| b.bytes().0);
+            assert_eq!(kept, 0, "threads set again: {again}");
+            drop(parser);
+        }
+    }
+}
