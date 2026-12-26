@@ -111,6 +111,43 @@ fn an_empty_audio_track_is_refused() {
     }
 }
 
+/// A copy of part of a file keeps the audio that plays before a late video and
+/// after the video ends.
+#[test]
+fn a_copy_of_a_range_keeps_the_audio_outside_the_video() {
+    let fixture = fixture("range");
+    let dir = &fixture.0;
+    let late = [(1500, None), (2500, Some(0.0))];
+    edited(dir, "both.mp4", 0, &late, "late.mp4");
+    let short = [(1000, None), (1000, Some(0.0))];
+    edited(dir, "both.mp4", 0, &short, "short.mp4");
+    let whole = samples(dir, "clean.mp4");
+    let at = |tenths: usize| tenths * RATE / 10 * 2;
+    let times = |file| {
+        let mut program = Command::new(test_oracle::require().ffprobe());
+        let entries = "stream=codec_type,start_time";
+        probe(&mut program, dir, &["-show_entries", entries], file)
+    };
+    for (source, range, from, to) in [
+        ("late.mp4", &["-t", "1"][..], 0, 10),
+        ("late.mp4", &["-to", "0.8"], 0, 8),
+        ("late.mp4", &["-ss", "0.2"], 2, 30),
+        ("late.mp4", &["-ss", "0.2", "-t", "1"], 2, 12),
+        ("short.mp4", &["-t", "2.5"], 0, 25),
+        ("short.mp4", &["-t", "9"], 0, 30),
+    ] {
+        let copy = [&["-i", source][..], range, &["-c", "copy"]].concat();
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{source} {range:?}: {result:?}");
+        let kept = samples(dir, "mine.mp4");
+        assert!(kept == whole[at(from)..at(to)], "{source} {range:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        if range[0] != "-ss" {
+            assert_eq!(times("mine.mp4"), times("theirs.mp4"), "{range:?}");
+        }
+    }
+}
+
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.
 fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;

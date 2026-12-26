@@ -22,7 +22,7 @@ use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, AudioClipSummary, ClipOptions, ClipSummary, ClipTrack,
     ExtractError, JoinAudio, JoinError, JoinOptions, Keep, LeftOutReason, Placement, RemuxOptions,
     SplitAt, SplitOptions, TrackChoice, VideoChoice, clip_audio_mp4, clip_mp4, clip_mp4_input_seek,
-    join_mp4, remux_mp4, sanitize_mp4, split_mp4,
+    clip_mp4_range, join_mp4, remux_mp4, sanitize_mp4, split_mp4,
 };
 use std::path::Path;
 
@@ -708,6 +708,113 @@ fn a_start_before_the_first_sync_sample_uses_it() {
     let (summary, out) = clip(&source, &options(q(0, 1), Some(q(1, 1)))).unwrap();
     assert_eq!(summary.snapped_start, q(1, 2));
     assert_round_trip(&source, &out, &summary);
+}
+
+/// [`clip_mp4_range`], with the time before each track and the time it is
+/// shown, in seconds. Every sample must be the source's at its time.
+#[allow(clippy::type_complexity)]
+fn range(source: &[u8], options: &ClipOptions) -> (ClipSummary, Vec<u8>, Vec<(f64, f64)>) {
+    let mut out = Vec::new();
+    let summary = clip_mp4_range(
+        SliceSource::new(source),
+        &Limits::default(),
+        &Allowlist::default(),
+        options,
+        &mut out,
+    )
+    .unwrap();
+    let read = |data: &[u8]| {
+        let source = SliceSource::new(data);
+        probe(source, &Limits::default(), &Allowlist::default()).unwrap()
+    };
+    let (from, to) = (read(source), read(&out));
+    let kept = std::iter::once(&summary.video).chain(&summary.audio);
+    for (index, track) in kept.enumerate() {
+        let (start, video) = (summary.snapped_start, index == 0);
+        assert_track(source, &from, &out, &to, index, track, start, video);
+    }
+    let scale = f64::from(to.timescale);
+    let spans = to.tracks.iter().map(|track| {
+        let edits = track.edits.iter();
+        let empty = edits.clone().take_while(|e| e.media_time == -1);
+        let empty: u64 = empty.map(|e| e.segment_duration).sum();
+        let all: u64 = edits.map(|e| e.segment_duration).sum();
+        (empty as f64 / scale, (all - empty) as f64 / scale)
+    });
+    let spans = spans.collect();
+    (summary, out, spans)
+}
+
+fn near(spans: &[(f64, f64)], wanted: &[(f64, f64)]) {
+    assert_eq!(spans.len(), wanted.len(), "{spans:?}");
+    for (a, b) in spans.iter().zip(wanted) {
+        let same = (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+        assert!(same, "{spans:?}, {wanted:?}");
+    }
+}
+
+#[test]
+fn a_range_keeps_the_audio_before_a_late_video() {
+    let mut video = ibbp_video(50, 25);
+    video.edits = vec![(500, -1), (2000, 1024)];
+    let source = movie(&[video, aac_audio(120, vec![(2500, 2112)])]);
+    for (start, end, wanted) in [
+        (q(0, 1), Some(q(1, 1)), [(0.5, 0.5), (0.0, 1.0)]),
+        (q(1, 5), Some(q(1, 1)), [(0.3, 0.5), (0.0, 0.8)]),
+        (q(0, 1), None, [(0.5, 2.0), (0.0, 2.5)]),
+        // From a sync sample on, the clip starts with the video.
+        (q(3, 2), None, [(0.0, 1.0), (0.0, 1.0)]),
+    ] {
+        let (summary, _, spans) = range(&source, &options(start, end));
+        assert_eq!(summary.snapped_start, start);
+        near(&spans, &wanted);
+    }
+    let alone = ClipOptions {
+        audio: AudioChoice::None,
+        ..options(q(0, 1), Some(q(1, 1)))
+    };
+    near(&range(&source, &alone).2, &[(0.5, 0.5)]);
+}
+
+#[test]
+fn a_range_keeps_the_audio_after_the_video() {
+    let source = movie(&[ibbp_video(25, 25), aac_audio(100, vec![(2000, 2112)])]);
+    for (end, audio) in [(Some(q(3, 2)), 1.5), (Some(q(9, 1)), 2.0), (None, 2.0)] {
+        let (_, _, spans) = range(&source, &options(q(0, 1), end));
+        near(&spans, &[(0.0, 1.0), (0.0, audio)]);
+    }
+}
+
+#[test]
+fn a_range_starts_late_video_with_several_edits_on_its_clock() {
+    let mut video = ibbp_video(50, 25);
+    video.edits = vec![(500, -1), (400, 1024), (200, -1), (1000, 1024 + 12_800)];
+    let source = movie(&[video, aac_audio(120, vec![(2500, 2112)])]);
+    let (summary, out, spans) = range(&source, &options(q(1, 10), Some(q(8, 5))));
+    assert_eq!(summary.snapped_start, q(1, 10));
+    near(&spans, &[(0.4, 1.1), (0.0, 1.5)]);
+    let limits = Limits::default();
+    let read = probe(SliceSource::new(&out), &limits, &Allowlist::default()).unwrap();
+    assert_eq!(read.tracks[0].edits.len(), 4);
+}
+
+#[test]
+fn a_range_that_the_video_covers_is_the_clip() {
+    let source = movie(&[
+        ibbp_video(50, 25),
+        aac_audio(100, vec![(300, -1), (1700, 2112)]),
+    ]);
+    for (start, end) in [
+        (q(0, 1), Some(q(1, 1))),
+        (q(1, 2), Some(q(3, 2))),
+        (q(6, 5), None),
+    ] {
+        let options = options(start, end);
+        assert_eq!(
+            range(&source, &options).1,
+            clip(&source, &options).unwrap().1
+        );
+    }
 }
 
 #[test]
