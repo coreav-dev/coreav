@@ -30,6 +30,14 @@ FFmpeg as the encoder program is told the rate of the source (`EncoderSettings::
 
 One thing differs from a copy of an MP4 file: in FFmpeg's direct encode, the parameter sets are the first units of every keyframe, before the SEI. The writer puts them there when it is told that the video was encoded for this output.
 
+**How an encode differs from FFmpeg's.** These differences come from the encode, and one to MP4 has them too:
+
+- The audio of an AAC source decodes to slightly other samples than in FFmpeg, and noise that the stream only describes (ISO/IEC 14496-3, perceptual noise substitution) to quite other ones. The AAC encoder then writes other bytes.
+- A scaled picture differs from FFmpeg's `scale` by rounding.
+- In clips of a few frames, the times of B-frames start later than their decode times by the frames that are really reordered. FFmpeg takes the number that the encoder announces, often one more.
+- Where the video would be decoded before the first audio frame, both streams start later or earlier by the same time.
+- A file whose edit list starts after its first frames, before a gap, shows the video where the edit list says (ISO/IEC 14496-12, 8.6.6).
+
 ## Where segments are cut
 
 FFmpeg's observed behavior:
@@ -48,7 +56,7 @@ A video that does not start with a keyframe is refused: FFmpeg leaves out what c
 ## The playlist
 
 - `#EXTINF` is the time from the first video frame of a segment to that of the next, in six decimals.
-- For the last segment it is the sum of its video frames' durations, with the duration of the first frame of the file in place of that of the segment's own first frame. The two differ where frames are not evenly spaced, or where the first frame of a file without an edit list lasts longer. It does not count audio that runs on.
+- For the last segment of a copy it is the sum of its video frames' durations, with the duration of the first frame of the file in place of that of the segment's own first frame. The two differ where frames are not evenly spaced, or where the first frame of a file without an edit list lasts longer. It does not count audio that runs on. After an encode, FFmpeg lets each frame last as long as the frame rate it finds for the source; here the frames keep the durations of the source. That differs in files of a few frames whose rate cannot be read from their times.
 - `#EXT-X-TARGETDURATION` is the longest of the listed durations, rounded to the nearest second, a half to the even one.
 - With `-hls_list_size` (5 by default, 0 for all) only the last segments are listed, and `#EXT-X-MEDIA-SEQUENCE` is the number of the first of them. The files of the others stay.
 - Segments are named after the playlist: `out.m3u8` gives `out0.ts`, `out1.ts` and so on from `-start_number`.
