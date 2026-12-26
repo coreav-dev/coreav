@@ -2331,6 +2331,12 @@ on crafted files and the development set:
   `r_frame_rate` is that of the first 64 pictures, as for other codecs. Of 800
   streams crafted with a step back, that made none worse, where the common step
   of all times made 48 durations worse and 157 right.
+  - Where no picture counts for the average, it is that rate too, if the first
+    clock gives a frame of two ticks a duration, or if those times, sorted, step
+    by that rate's period, give or take a tick; and 0/0 otherwise. Two clips
+    timed in milliseconds and joined keep their average so, where 0/0 was wrong
+    for 202 of 216 such files. `ffprobe` states 0/0 for some others: its rule was
+    not found.
 - Rejected for both rates: the closest common rate to the mean step, which
   gave no rate for uneven times; the clock of the first picture for the whole
   stream, which gave wrong averages and packet durations after a change of

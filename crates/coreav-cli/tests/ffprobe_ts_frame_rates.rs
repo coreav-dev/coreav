@@ -117,13 +117,19 @@ fn summary(program: &OsStr, options: &[&str], path: &Path) -> String {
 
 /// Requires the entries of the pinned `ffprobe`, and that they are `expected`.
 fn same(name: &str, bytes: &[u8], expected: &str) {
+    let (native, reference) = summaries(name, bytes);
+    check(name, &native, &reference, expected);
+}
+
+/// The entries of `coreav ffprobe` and of the pinned one.
+fn summaries(name: &str, bytes: &[u8]) -> (String, String) {
     let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("ts-rate-{name}-{}.ts", std::process::id()));
     std::fs::write(&path, bytes).unwrap();
     let native = summary(env!("CARGO_BIN_EXE_coreav").as_ref(), &["ffprobe"], &path);
     let reference = summary(test_oracle::require().ffprobe().as_ref(), &[], &path);
     std::fs::remove_file(&path).unwrap();
-    check(name, &native, &reference, expected);
+    (native, reference)
 }
 
 /// Requires the average rate and the packet durations of the pinned `ffprobe`,
@@ -778,8 +784,6 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
     for (name, clock, times, expected) in cases {
         same(name, &with_clock(*clock, times), expected);
     }
-    let mut swapped = every(3600, 40);
-    swapped.swap(20, 21);
     let slower: Vec<u64> = (0..100u64)
         .map(|n| n * 3000 + n.saturating_sub(70) * 600)
         .collect();
@@ -802,11 +806,6 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
             "over-0.8",
             with_clock(Some((1, 50)), &[0, 3600, 7200, 10_800, 14_400, 15_226]),
             "287/12,25/1,18989",
-        ),
-        (
-            "out-of-order",
-            with_clock(fast, &swapped),
-            "25/1,0/0,144000",
         ),
         (
             "uneven",
@@ -837,11 +836,6 @@ fn h264_times_rounded_to_a_fast_clock_keep_their_average_as_the_pinned_ffmpeg_ha
             "steps-after-64",
             transport(&ordered, 0, &slower),
             "150/1,30/1,315000",
-        ),
-        (
-            "restarted",
-            with_clock(Some((1, 200_000)), &restarted),
-            "100/1,0/0,69300",
         ),
         (
             "restarted-no-clock",
@@ -1016,6 +1010,89 @@ fn h264_times_that_jump_keep_the_duration_of_the_pinned_ffmpeg() {
         &[first, with_clock(clock, &again)].concat(),
         "30/1,30/1,270700",
     );
+}
+
+#[test]
+fn joined_h264_clips_timed_in_milliseconds_keep_their_average_as_the_pinned_ffmpeg_has_it() {
+    let rounded = |(num, den): (u64, u64), pictures: u64| -> Vec<u64> {
+        (0..pictures)
+            .map(|n| (n * 1000 * den + num / 2) / num * 90)
+            .collect()
+    };
+    let (milliseconds, microseconds) = (Some((1, 2000)), Some((1, 2_000_000)));
+    for (name, clock, rate, pictures, expected) in [
+        (
+            "joined-25",
+            milliseconds,
+            (25, 1),
+            [50, 25],
+            "25/1,25/1,180000",
+        ),
+        (
+            "joined-film",
+            milliseconds,
+            (24_000, 1001),
+            [24, 48],
+            "24000/1001,24000/1001,180153",
+        ),
+        (
+            "joined-ntsc",
+            milliseconds,
+            (30_000, 1001),
+            [90, 30],
+            "30000/1001,30000/1001,270303",
+        ),
+        (
+            "joined-50",
+            milliseconds,
+            (50, 1),
+            [150, 150],
+            "50/1,50/1,270000",
+        ),
+        (
+            "joined-microseconds",
+            microseconds,
+            (25, 1),
+            [50, 25],
+            "25/1,25/1,180000",
+        ),
+    ] {
+        let clip = |pictures| with_clock(clock, &rounded(rate, pictures));
+        same(name, &pictures.map(clip).concat(), expected);
+    }
+}
+
+/// A step back in the times: `ffprobe`'s rule for the average is not known
+/// (docs/design/compat-cli.md).
+#[test]
+fn h264_averages_after_a_step_back_that_differ_from_the_pinned_ffmpeg() {
+    let mut swapped = every(3600, 40);
+    swapped.swap(20, 21);
+    let restarted = [every(900, 60), every(3600, 20)].concat();
+    let clip = with_clock(None, &every(3600, 40));
+    for (name, bytes, native, reference) in [
+        (
+            "out-of-order",
+            with_clock(Some((1, 2000)), &swapped),
+            "25/1,25/1,144000",
+            "25/1,0/0,144000",
+        ),
+        (
+            "restarted",
+            with_clock(Some((1, 200_000)), &restarted),
+            "100/1,100/1,69300",
+            "100/1,0/0,69300",
+        ),
+        (
+            "joined-no-clock",
+            [&*clip, &*clip].concat(),
+            "25/1,0/0,144000",
+            "25/1,25/1,144000",
+        ),
+    ] {
+        let expected = (native.to_owned(), reference.to_owned());
+        assert_eq!(summaries(name, &bytes), expected, "{name}");
+    }
 }
 
 #[test]

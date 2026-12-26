@@ -1162,15 +1162,23 @@ impl Facts {
             ..Facts::default()
         };
         // Where the rules for H.264 are not known to hold: the rate of the
-        // first pictures, as for the other codecs, and no average but that of
-        // the clock.
+        // first pictures, as for the other codecs. It is the average too where
+        // the first clock gives a frame a duration or the times step evenly.
         let first = head.times.get(..HEAD_UNITS).unwrap_or(&head.times);
         (facts.rate, facts.even) = match &head.clock {
             Some(clock) if rates::settled(&head.times) => {
                 let rate = rates::shown(&head.times).unwrap_or_else(|| rates::clock(clock.tick));
                 (Some(rate), rates::keeps(&head.times, rate))
             }
-            _ => (picture_rate(first), false),
+            clock => {
+                let rate = picture_rate(first);
+                let stated = (clock.as_ref().and_then(|_| h264_sps(unit)))
+                    .filter(|sps| sps.vui.timing.is_some());
+                let even = stated.zip(rate).is_some_and(|(sps, rate)| {
+                    Clock::of(sps).duration(2).is_some() || steps_evenly(first, rate)
+                });
+                (rate, even)
+            }
         };
         facts.average = head.span.average();
         facts.reordered = head.order.reorder();
@@ -1377,6 +1385,27 @@ fn picture_rate(times: &[Option<i64>]) -> Option<(u64, u64)> {
         }
     }
     (d <= 1001).then_some((n, d))
+}
+
+/// Whether `times`, in order, step from one to the next by the period of
+/// `num / den` pictures a second, give or take a 90 kHz tick: no picture
+/// missing, and no drift from the rate.
+fn steps_evenly(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
+    let mut known: Vec<i64> = times.iter().flatten().copied().collect();
+    known.sort_unstable();
+    known.dedup();
+    let Some(period) = den
+        .checked_mul(90_000)
+        .and_then(|n| n.checked_div(num))
+        .and_then(|p| i64::try_from(p).ok())
+    else {
+        return false;
+    };
+    known.len() > 1
+        && known.windows(2).all(|w| match *w {
+            [a, b] => (b - a - period).abs() <= 1,
+            _ => false,
+        })
 }
 
 /// A rate of `num / den` per second as `ffprobe` prints one, reduced.
