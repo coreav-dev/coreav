@@ -53,6 +53,12 @@ pub(super) fn run(
                     ..command.encoding.clone()
                 },
                 ..command.clone()
+            })
+            .map_err(|stop| match stop {
+                Stop::Refused(Refusal::Exists(_)) => {
+                    Refusal::not_native("HLS output beside a file with its temporary name").into()
+                }
+                stop => stop,
             })?;
             let streams = Streams {
                 video: 0,

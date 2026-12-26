@@ -91,6 +91,16 @@ impl Timescale {
         rate_ns(num, den)
     }
 
+    /// The same times in ticks of a millisecond at most, where the scale has
+    /// one: FFmpeg takes the inverse of a coarse scale such as 1/25 for the
+    /// frame rate, whatever rate the track names (checked as a black box).
+    pub fn fine(mut self) -> Self {
+        while self.scale_ns > 1_000_000 && self.scale_ns % 10 == 0 {
+            self.scale_ns /= 10;
+        }
+        self
+    }
+
     /// The Segment Ticks of a time `ticks` after the first frame, rounded
     /// to the nearest; `None` when negative or out of range.
     pub fn ticks(&self, ticks: i64) -> Option<u64> {

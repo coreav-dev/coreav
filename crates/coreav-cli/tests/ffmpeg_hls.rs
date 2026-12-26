@@ -194,6 +194,7 @@ fn each_segment_decodes_alone() {
     let files = Files::new("alone");
     let held = "nal-hrd=vbr:vbv-maxrate=500:vbv-bufsize=500:keyint=1";
     let intra = "ref=1:bframes=0:keyint=250:min-keyint=100";
+    let referred = "ref=2:bframes=0:keyint=250:min-keyint=125:scenecut=80";
     let turned = "rate=25,negate=enable='gte(t,2)'";
     let encoded = |name: &str, picture: &str, params: &str| {
         files.encoded(name, picture, &["-an", "-x264-params", params])
@@ -216,6 +217,7 @@ fn each_segment_decodes_alone() {
         ("held", encoded("held.mp4", "rate=25", held), 5),
         ("open", encoded("open.mp4", "rate=25", "open-gop=1"), 5),
         ("intra", encoded("intra.mp4", turned, intra), 2),
+        ("referred", encoded("referred.mp4", turned, referred), 1),
         ("wrong", listing("wrong.mp4", "", &[1, 20, 41, 62]), 5),
         ("empty", listing("empty.mp4", "open-gop=1", &[]), 5),
     ] {
@@ -369,14 +371,17 @@ fn what_would_differ_is_left_to_the_fallback() {
         assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
         assert!(names(&dir).is_empty(), "{options:?}");
     }
-    for options in [["-c", "copy"], ["-c:v", "libx264"]] {
+    for (before, codec) in [
+        (&["-re"][..], ["-c", "copy"]),
+        (&["-re"], ["-c:v", "libx264"]),
+        (&["-f", "matroska"], ["-c", "copy"]),
+    ] {
         let mut command = coreav();
-        command
-            .current_dir(&dir)
-            .args(["-re", "-i", &source, "-an"]);
-        let result = command.args(options).arg("o.m3u8").output().unwrap();
-        assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
-        assert!(names(&dir).is_empty(), "{options:?}");
+        command.current_dir(&dir).args(before);
+        command.args(["-i", &source, "-an"]).args(codec);
+        let result = command.arg("o.m3u8").output().unwrap();
+        assert_eq!(result.status.code(), Some(4), "{before:?}: {result:?}");
+        assert!(names(&dir).is_empty(), "{before:?}");
     }
 }
 
@@ -435,9 +440,12 @@ fn encodes_match_the_pinned_ffmpeg() {
     // The encoder is told the rate, which so few frames do not show.
     let sources = "testsrc2=size=96x64:rate=1:duration=2,setsar=1";
     let slow = ["-f", "lavfi", "-i", sources, "-c:v", "libx264", "-bf", "0"];
-    let slow = files.make("slow.mp4", &slow);
-    let [ours, theirs] = files.both("slow", &slow, &["-threads", "1"]);
-    assert!(segments(&ours) == segments(&theirs));
+    for (name, scale) in [("slow", "16384"), ("coarse", "25")] {
+        let slow = [&slow[..], &["-video_track_timescale", scale]].concat();
+        let slow = files.make(&format!("{name}.mp4"), &slow);
+        let [ours, theirs] = files.both(name, &slow, &["-threads", "1"]);
+        assert!(segments(&ours) == segments(&theirs), "{name}");
+    }
     // The profile holds 8-bit 4:2:0 only.
     let dir = files.0.join("refused");
     std::fs::create_dir(&dir).unwrap();

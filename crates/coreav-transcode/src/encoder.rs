@@ -1128,6 +1128,16 @@ impl<S: Sink> Encoder<S> {
             ) => {
                 let timescale = crate::rawmkv::Timescale::new(*num, *den)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidData, "time base of 0"))?;
+                // A frame of one tick has the rate FFmpeg takes from the scale.
+                let timescale = match settings.even_rate {
+                    Some(rate)
+                        if u128::from(rate.num) * u128::from(*num)
+                            != u128::from(rate.den) * u128::from(*den) =>
+                    {
+                        timescale.fine()
+                    }
+                    _ => timescale,
+                };
                 let fourcc = crate::rawmkv::fourcc(settings.format).ok_or_else(|| {
                     Error::new(ErrorKind::Unsupported, "no Matroska layout for the format")
                 })?;
