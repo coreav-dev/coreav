@@ -509,7 +509,7 @@ pub(super) fn probe<S: Source>(
                 .iter()
                 .any(|config| config.kind.0 == *b"clap")
             && (track.description.codec != Codec::Pcm
-                || meta.pcm_layouts.get(i).copied().flatten().is_some());
+                || matches!(&track.description.fourcc.0, b"ipcm" | b"fpcm"));
         if track.description.codec == Codec::Aac {
             aac_qualified &= matches!(
                 track.description.profile,
@@ -745,7 +745,7 @@ pub(super) fn probe<S: Source>(
         if let Some(Some(layout)) = meta.pcm_layouts.get(i) {
             for (k, v) in &mut stream.entries {
                 if *k == "channel_layout" {
-                    *v = layout.map_or(Value::Unset("unknown"), s);
+                    *v = layout.clone().map_or(Value::Unset("unknown"), s);
                 }
             }
         }

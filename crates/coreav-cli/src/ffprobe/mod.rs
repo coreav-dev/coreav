@@ -15,6 +15,7 @@ mod frames;
 mod iso;
 mod iso_meta;
 mod iso_pipe;
+mod iso_speakers;
 mod limits;
 mod metadata;
 mod mkv;

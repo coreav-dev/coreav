@@ -190,6 +190,14 @@ pub struct EntryBox {
     pub payload: Vec<u8>,
 }
 
+impl EntryBox {
+    /// The boxes the payload holds, up to the first malformed one.
+    #[must_use]
+    pub fn children(&self) -> Vec<EntryBox> {
+        boxes_in(&self.payload)
+    }
+}
+
 /// The fields of a QuickTime timecode sample description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimecodeEntry {
@@ -1076,7 +1084,7 @@ fn sample_entry(stsd: &[u8], handler: Option<FourCc>) -> Option<SampleEntry> {
     if let Some(rest) = fixed.and_then(|f| body.get(f..)) {
         entry.children = boxes_in(rest);
         if let Some(wave) = entry.children.iter().find(|c| c.kind == FourCc(*b"wave")) {
-            entry.wave = boxes_in(&wave.payload);
+            entry.wave = wave.children();
         }
     }
     Some(entry)
