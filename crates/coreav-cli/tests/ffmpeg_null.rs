@@ -166,7 +166,7 @@ fn a_damaged_input_is_left_to_ffmpeg() {
                 let at = find(bytes, b"mdhd");
                 bytes[at + 8] ^= 0x40;
             },
-            TABLES,
+            "an unknown version or flag",
         ),
         (
             "record version",
@@ -210,7 +210,7 @@ fn a_damaged_input_is_left_to_ffmpeg() {
                     .position(|w| w[..2] == [0, 0] && w[4] == 1 && matches!(w[5], 0x9E | 0x9F));
                 bytes[data + at.unwrap() + 4] = 12;
             },
-            "a packet without a picture",
+            "a NAL unit of a rare type",
         ),
     ];
     let fallback = test_oracle::require().ffmpeg();
@@ -278,4 +278,251 @@ fn what_is_not_only_decoding_is_left_to_ffmpeg() {
         assert_eq!(result.status.code(), Some(4), "{args:?}: {result:?}");
     }
     assert!(!Path::new(&output).exists());
+}
+
+/// A box of a file: where it starts and ends, where its body starts, and its
+/// type.
+#[derive(Clone, Copy)]
+struct Found {
+    start: usize,
+    body: usize,
+    end: usize,
+    kind: [u8; 4],
+}
+
+/// The boxes between `start` and `end`, with those inside them.
+fn boxes(bytes: &[u8], mut start: usize, end: usize, found: &mut Vec<Found>) {
+    while start < end {
+        let size = u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+        let this = Found {
+            start,
+            body: start + 8,
+            end: start + size,
+            kind: bytes[start + 4..start + 8].try_into().unwrap(),
+        };
+        found.push(this);
+        let skipped = match &this.kind {
+            b"moov" | b"trak" | b"edts" | b"mdia" | b"minf" | b"dinf" | b"stbl" | b"mvex"
+            | b"moof" | b"traf" => Some(0),
+            b"dref" | b"stsd" => Some(8),
+            b"avc1" => Some(78),
+            b"mp4a" => Some(28),
+            _ => None,
+        };
+        if let Some(skipped) = skipped {
+            boxes(bytes, this.body + skipped, this.end, found);
+        }
+        start = this.end;
+    }
+}
+
+fn all_boxes(bytes: &[u8]) -> Vec<Found> {
+    let mut found = Vec::new();
+    boxes(bytes, 0, bytes.len(), &mut found);
+    found
+}
+
+impl Files {
+    /// `source` in fragments, with an index before them.
+    fn fragmented(&self, source: &str) -> String {
+        let copy = ["-i", source, "-c", "copy", "-movflags"];
+        let flags = ["+frag_keyframe+empty_moov+default_base_moof+global_sidx"];
+        self.make("fragmented.mp4", &[&copy[..], &flags].concat())
+    }
+}
+
+#[test]
+fn a_box_of_another_type_is_left_to_ffmpeg() {
+    let files = Files::new("boxes");
+    let source = files.source();
+    let fragmented = files.fragmented(&source);
+    for source in [&source, &fragmented] {
+        let clean = run(native(), &["-i", source, "-f", "null", "-"]);
+        assert!(clean.status.success(), "{clean:?}");
+        for found in all_boxes(&std::fs::read(source).unwrap()) {
+            // One that no file has, and one that belongs elsewhere.
+            for kind in [b"xxxx", b"stsc"] {
+                if found.kind == *kind {
+                    continue;
+                }
+                let path = files.changed("box.mp4", source, |bytes| {
+                    bytes[found.start + 4..found.body].copy_from_slice(kind);
+                });
+                let result = run(native(), &["-i", &path, "-f", "null", "-"]);
+                let name = String::from_utf8_lossy(&found.kind);
+                assert_eq!(result.status.code(), Some(4), "{name}: {result:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_box_with_an_impossible_value_is_left_to_ffmpeg() {
+    let files = Files::new("values");
+    let source = files.source();
+    let fragmented = files.fragmented(&source);
+    // The box, where in its body, the value, and what the refusal says.
+    for (kind, at, value, message) in [
+        (b"dref", 4, 0, "media data in another place"),
+        (b"tfhd", 4, 7, "a fragment for an unknown track"),
+        (b"trex", 4, 7, "unknown track"),
+        (b"trex", 8, 2, "an unknown sample description"),
+        (b"sidx", 28, 0, "a segment index that cannot be read"),
+        (b"mvhd", 12, 0, "zero timescale"),
+        (b"tkhd", 12, 0, "unknown track"),
+        (b"trun", 4, 1, "a table of another length than its count"),
+    ] {
+        let path = files.changed("value.mp4", &fragmented, |bytes| {
+            let found = all_boxes(bytes);
+            let found = found.iter().find(|found| found.kind == *kind).unwrap();
+            let at = found.body + at;
+            assert!(at + 4 <= found.end);
+            bytes[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+        });
+        let result = run(native(), &["-i", &path, "-f", "null", "-"]);
+        let kind = String::from_utf8_lossy(kind);
+        assert_eq!(result.status.code(), Some(4), "{kind}: {result:?}");
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(said.contains(message), "{kind}: {said}");
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+#[test]
+fn damage_that_ffmpeg_finds_is_never_native_success() {
+    const VALUES: [u32; 8] = [0, 1, 2, 16, 255, 0x7fff_ffff, 0x8000_0000, u32::MAX];
+    let files = Files::new("random");
+    let source = files.source();
+    let sources = [files.fragmented(&source), source];
+    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+    let mut refused = 0;
+    for round in 0..300 {
+        let source = &sources[round % 2];
+        let path = files.changed("random.mp4", source, |bytes| {
+            let found = all_boxes(bytes);
+            let mut found = found[random.below(found.len())];
+            if random.below(2) == 0 {
+                let data = all_boxes(bytes);
+                found = *data.iter().find(|found| found.kind == *b"mdat").unwrap();
+            }
+            let length = found.end - found.body;
+            if found.kind != *b"mdat" && length >= 4 && random.below(2) == 0 {
+                let at = found.body + random.below(length / 4) * 4;
+                let value = VALUES[random.below(VALUES.len())];
+                bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            } else {
+                let at = found.start + 4 + random.below(found.end - found.start - 4);
+                bytes[at] ^= 1 << random.below(8);
+            }
+        });
+        let args = ["-xerror", "-i", &path, "-f", "null", "-"];
+        let ours = run(native(), &args);
+        match ours.status.code() {
+            Some(4) => refused += 1,
+            Some(0) => {
+                let theirs = run(ffmpeg(), &args);
+                assert!(theirs.status.success(), "round {round}: {theirs:?}");
+            }
+            _ => panic!("round {round}: {ours:?}"),
+        }
+    }
+    assert!(refused > 100, "{refused}");
+}
+
+#[test]
+fn options_and_values_end_as_in_ffmpeg() {
+    let files = Files::new("options");
+    let source = files.source();
+    let fallback = test_oracle::require().ffmpeg();
+    let check = |args: &[&str]| {
+        let (alone, ours) = (run(native(), args), run(coreav(fallback), args));
+        let theirs = run(ffmpeg(), args);
+        // A usage error is named before any fallback, as in other commands.
+        if alone.status.code() != Some(2) {
+            assert_eq!(
+                ours.status.code(),
+                theirs.status.code(),
+                "{args:?}: {ours:?}"
+            );
+        }
+        assert_eq!(ours.stdout, theirs.stdout, "{args:?}");
+        if alone.status.success() {
+            assert!(theirs.status.success(), "{args:?}: {theirs:?}");
+            assert!(theirs.stderr.is_empty(), "{args:?}: {theirs:?}");
+        }
+        alone.status.code()
+    };
+    let options: [&[&str]; 21] = [
+        &["-xerror"],
+        &["-y"],
+        &["-n"],
+        &["-hide_banner"],
+        &["-threads", "1"],
+        &["-threads", "64"],
+        &["-threads", "-1"],
+        &["-threads", "x"],
+        &["-threads", "2147483648"],
+        &["-max_muxing_queue_size", "1024"],
+        &["-max_muxing_queue_size", "2147483648"],
+        &["-t", "1"],
+        &["-t", "notatime"],
+        &["-map", "0"],
+        &["-map", "0:9"],
+        &["-map", "1:0"],
+        &["-frames:v", "x"],
+        &["-an"],
+        &["-nostats"],
+        &["-err_detect", "explode"],
+        &["-nosuch"],
+    ];
+    for option in options {
+        for args in [
+            [option, &["-i", &source, "-f", "null", "-"]].concat(),
+            [&["-i", &source], option, &["-f", "null", "-"]].concat(),
+            [&["-i", &source, "-f", "null", "-"], option].concat(),
+        ] {
+            check(&args);
+            // Without `-f null`, `-xerror` is left to FFmpeg, and so is the
+            // rest of its command.
+            assert_ne!(check(&[&["-xerror"], &args[..]].concat()), Some(2));
+        }
+    }
+    // Several outputs, an output that is the input, and `-xerror` with
+    // another output or none.
+    let copy = files.0.join("copy.mkv").to_str().unwrap().to_owned();
+    for (args, alone) in [
+        (
+            &["-i", &source, "-f", "null", "-", "-f", "null", "-"][..],
+            4,
+        ),
+        (
+            &[
+                "-y", "-i", &source, "-f", "null", &source, "-f", "null", "-",
+            ],
+            4,
+        ),
+        (&["-y", "-i", &source, "-f", "null", &source], 0),
+        (
+            &["-xerror", "-y", "-n", "-i", &source, "-f", "null", "-"],
+            4,
+        ),
+        (&["-xerror", "-i", &source], 4),
+        (&["-xerror", "-y", "-i", &source, "-c", "copy", &copy], 4),
+        (
+            &["-xerror", "-y", "-i", &source, "-t", "notatime", &copy],
+            4,
+        ),
+    ] {
+        assert_eq!(check(args), Some(alone), "{args:?}");
+    }
 }

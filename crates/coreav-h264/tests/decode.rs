@@ -1549,34 +1549,3 @@ fn a_chroma_prediction_from_missing_samples_is_warned_about() {
         assert_eq!(found, expected, "intra_chroma_pred_mode {mode}");
     }
 }
-
-#[test]
-fn usability_information_that_cannot_be_read_is_warned_about() {
-    // The parameter set of `monochrome_sps`, whose last bit says that
-    // vui_parameters() follows.
-    let with_vui = |vui: fn(&mut Writer)| {
-        let mut w = Writer::default();
-        w.u(8, 100).u(8, 0).u(8, 40);
-        w.ue(0).ue(0).ue(0).ue(0).flag(false).flag(false);
-        w.ue(0).ue(0).ue(2).ue(1).flag(false).ue(0).ue(0);
-        w.flag(true).flag(true).flag(false).flag(true);
-        vui(&mut w);
-        w.finish()
-    };
-    let empty = with_vui(|w| {
-        w.u(9, 0);
-    });
-    let buffers = with_vui(|w| {
-        w.u(5, 0).flag(true); // nal_hrd_parameters_present_flag
-        w.ue(32); // cpb_cnt_minus1
-    });
-    for (sps, expected) in [
-        (empty, vec![]),
-        (buffers, vec![Warning::UsabilityInformation]),
-    ] {
-        let found = warnings(sps, pps(), 1, |w| {
-            w.ue(3).se(0).u(1, 1);
-        });
-        assert_eq!(found, expected);
-    }
-}

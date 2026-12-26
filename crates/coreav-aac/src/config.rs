@@ -390,6 +390,52 @@ impl Config {
         Self::finish(rate, frame_length, channel_configuration, layout, limits)
     }
 
+    /// Whether `data` is an `AudioSpecificConfig` of AAC LC as encoders
+    /// commonly write it: a rate from the table, frames of 1,024 samples, no
+    /// extension except the one that says there is no SBR, and nothing after
+    /// it.
+    pub fn is_plain(data: &[u8]) -> bool {
+        let mut bits = Bits::new(data);
+        let lc = object_type(&mut bits) == AOT_LC;
+        let rate = (bits.read(4) as usize) < SAMPLE_RATES.len();
+        let configuration = bits.read(4);
+        // frameLengthFlag, dependsOnCoreCoder and extensionFlag.
+        let flags = bits.read(3);
+        if configuration == 0 {
+            let _ = Program::read(&mut bits, 0);
+        }
+        if bits.left() >= 16 {
+            // The extension of object type 5, with sbrPresentFlag 0.
+            if bits.read(11) != 0x2b7 || bits.read(6) != 5 << 1 {
+                return false;
+            }
+        }
+        let left = bits.left();
+        lc && rate && flags == 0 && !bits.overrun() && left < 8 && bits.read(left as u32) == 0
+    }
+
+    /// Whether the `nth` channel element of a frame, the `of_type`th of type
+    /// `id`, may have `tag`. A channel configuration gives the types in their
+    /// order (Table 1.19), and encoders count the tags of each type from 0. A
+    /// program configuration names the tags.
+    pub(crate) fn expects(&self, nth: usize, id: u32, of_type: usize, tag: u32) -> bool {
+        let Some(slots) = configuration_slots(self.channel_configuration) else {
+            let tags = match id {
+                0 => &self.layout.sce_tags,
+                1 => &self.layout.cpe_tags,
+                _ => &self.layout.lfe_tags,
+            };
+            return tags.get(of_type).copied().flatten().map(u32::from) == Some(tag);
+        };
+        let kind = match slots.get(nth) {
+            Some(Slot::Single(_)) => 0,
+            Some(Slot::Pair(..)) => 1,
+            Some(Slot::Lfe(_)) => 3,
+            None => return false,
+        };
+        kind == id && of_type as u32 == tag
+    }
+
     /// The configuration of an AAC LC stream known by its rate and channel
     /// count alone (Matroska's legacy codec IDs without `CodecPrivate`):
     /// channel configurations 1 to 6 for 1 to 6 channels, 7 for 8.
@@ -567,5 +613,31 @@ mod tests {
                 max: 2
             })
         );
+    }
+
+    #[test]
+    fn only_a_common_configuration_is_plain() {
+        for (data, plain) in [
+            // AAC LC, 44.1 kHz, stereo.
+            (&[0x12, 0x10][..], true),
+            // With the extension that says there is no SBR.
+            (&[0x12, 0x10, 0x56, 0xe5, 0x00], true),
+            // With SBR at 88.2 kHz.
+            (&[0x12, 0x10, 0x56, 0xe5, 0x88], false),
+            // An explicit rate of 44.1 kHz.
+            (&[0x17, 0x80, 0x56, 0x22, 0x10], false),
+            // Frames of 960, a core coder, an extension.
+            (&[0x12, 0x14], false),
+            (&[0x12, 0x12], false),
+            (&[0x12, 0x11], false),
+            // AAC Main.
+            (&[0x0a, 0x10], false),
+            // Bits and bytes after the end, and a missing byte.
+            (&[0x12, 0x10, 0x00], false),
+            (&[0x12, 0x10, 0x56, 0xe5, 0x01], false),
+            (&[0x12], false),
+        ] {
+            assert_eq!(Config::is_plain(data), plain, "{data:02x?}");
+        }
     }
 }

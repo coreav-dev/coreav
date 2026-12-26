@@ -471,7 +471,6 @@ const GLOBAL: &[(&str, Arity)] = &[
     ("-v", Arity::Value),
     ("-loglevel", Arity::Value),
     ("-ignore_unknown", Arity::Flag),
-    ("-xerror", Arity::Flag),
 ];
 
 /// The encoder options native only with `-c:a libopus`.
@@ -868,7 +867,7 @@ struct Grouped<'a> {
     outputs: Vec<(&'a str, Group<'a>)>,
     yes: bool,
     no: bool,
-    stop_on_error: bool,
+    null: bool,
     level: &'a str,
 }
 
@@ -884,7 +883,6 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
     let mut inputs: Vec<(&str, Group)> = Vec::new();
     let mut outputs: Vec<(&str, Group)> = Vec::new();
     let (mut yes, mut no) = (false, false);
-    let mut stop_on_error = false;
     let mut level = "info";
     let mut group: Group = Vec::new();
     let mut i = 0;
@@ -952,7 +950,6 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
                     .map_err(|_| usage(format!("Invalid loglevel \"{value}\".")))?;
                 level = value;
             }
-            ("-xerror", _) => stop_on_error = true,
             ("-hide_banner" | "-nostdin" | "-ignore_unknown", _) => {}
             _ => group.push((arg, value)),
         }
@@ -965,13 +962,16 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
         outputs,
         yes,
         no,
-        stop_on_error,
+        null: false,
         level,
     })
 }
 
 /// The validated input probes of a command without output files.
 pub fn summary(args: &[String]) -> Result<Option<Vec<crate::ffprobe::args::Options>>, Refusal> {
+    if null(args).is_some() {
+        return Ok(None);
+    }
     let grouped = grouped(args)?;
     if !grouped.outputs.is_empty() || grouped.inputs.is_empty() {
         return Ok(None);
@@ -1009,14 +1009,84 @@ pub fn summary(args: &[String]) -> Result<Option<Vec<crate::ffprobe::args::Optio
     Ok(Some(out))
 }
 
+/// The most threads that `-f null` takes. FFmpeg fails for very many, and how
+/// many those are depends on the machine.
+const NULL_THREADS: usize = 64;
+
+/// Parses an invocation that only decodes one input to `-f null`, if it has no
+/// option or value but these. Any other is one that [`grouped`] takes or
+/// refuses as it does without `-f null` and `-xerror`.
+fn null(args: &[String]) -> Option<Command> {
+    let (mut yes, mut no, mut null) = (false, false, false);
+    let mut level = "info";
+    let mut input = None;
+    let (mut before, mut after) = (Group::new(), Group::new());
+    let mut rest = args.iter().map(String::as_str);
+    while let Some(arg) = rest.next() {
+        let group = if input.is_none() {
+            &mut before
+        } else {
+            &mut after
+        };
+        match arg {
+            "-hide_banner" | "-nostdin" | "-xerror" => {}
+            "-y" => yes = true,
+            "-n" => no = true,
+            "-v" | "-loglevel" => {
+                level = rest.next()?;
+                crate::ffprobe::args::loglevel(level).ok()?;
+            }
+            "-threads" => {
+                let count = rest.next()?;
+                if threads(count).ok()? > NULL_THREADS || group.iter().any(|(name, _)| *name == arg)
+                {
+                    return None;
+                }
+                group.push((arg, Some(count)));
+            }
+            "-i" if input.is_none() => {
+                let path = rest.next()?;
+                if stdin(path) || !path.starts_with("file:") && !local(path, cfg!(windows)) {
+                    return None;
+                }
+                input = Some(path);
+            }
+            "-map" if input.is_some() => group.push((arg, Some(rest.next()?))),
+            "-f" if input.is_some() && !null => null = rest.next()? == "null",
+            output if output == "-" || !output.starts_with('-') => {
+                if rest.next().is_some() || !null || yes && no {
+                    return None;
+                }
+                return parse_grouped(Grouped {
+                    inputs: vec![(input?, before)],
+                    outputs: vec![(output, after)],
+                    yes,
+                    no,
+                    null,
+                    level,
+                })
+                .ok();
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Parses an invocation that writes an output file.
 pub fn parse(args: &[String]) -> Result<Command, Refusal> {
+    if let Some(command) = null(args) {
+        return Ok(command);
+    }
     parse_grouped(grouped(args)?)
 }
 
 /// Parses an invocation into a command for each of its outputs, which share
 /// its inputs.
 pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
+    if let Some(command) = null(args) {
+        return Ok(vec![command]);
+    }
     let grouped = grouped(args)?;
     if grouped.outputs.len() < 2 {
         return Ok(vec![parse_grouped(grouped)?]);
@@ -1026,7 +1096,7 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
         outputs,
         yes,
         no,
-        stop_on_error,
+        null,
         level,
     } = grouped;
     outputs
@@ -1037,7 +1107,7 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
                 outputs: vec![output],
                 yes,
                 no,
-                stop_on_error,
+                null,
                 level,
             })
             .map_err(|refusal| match refusal {
@@ -1077,7 +1147,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         outputs,
         yes,
         no,
-        stop_on_error,
+        null,
         level,
     } = grouped;
     let level = crate::ffprobe::args::loglevel(level).ok().flatten();
@@ -1169,7 +1239,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         segment_time: Rational::from_int(2),
         experimental: false,
         realtime: false,
-        null: format == Some("null"),
+        null,
         aac_filter: false,
         annexb_filter: false,
         overwrite,
@@ -1548,17 +1618,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         }
     }
     if command.null {
-        if stdin(input) {
-            return Err(Refusal::not_native("an input from a pipe"));
-        }
         return Ok(command);
-    }
-    if stop_on_error {
-        return Err(not_native(
-            "-xerror",
-            None,
-            "it is native only with -f null",
-        ));
     }
     if command.hls.is_none() {
         command.muxer = muxer(format, output)?;

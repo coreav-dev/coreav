@@ -84,9 +84,6 @@ pub enum Warning {
     /// The macroblocks of a slice do not end at its rbsp_stop_one_bit
     /// (clause 7.3.2.11), so some of them were read from the wrong bits.
     SliceEnd,
-    /// The usability information of a sequence parameter set (Annex E) does
-    /// not follow its syntax. It is left out.
-    UsabilityInformation,
 }
 
 /// Warnings a decoder keeps ([`Decoder::warnings`]).
@@ -713,9 +710,6 @@ impl<K: Kernels> Decoder<K> {
                 rbsp(prefix, &mut buffer);
                 buffer.truncate(MAX_SPS_BYTES);
                 let sps = parse_sps(&buffer)?;
-                if sps.bad_vui {
-                    self.warn(Warning::UsabilityInformation);
-                }
                 if let Some(slot) = self.sps.get_mut(sps.id as usize) {
                     *slot = Some(Arc::new(sps));
                 }
@@ -1183,17 +1177,7 @@ impl<K: Kernels> Decoder<K> {
     /// How many pictures the decoded picture buffer holds (clause A.3.1 and
     /// Annex E.2.1), bounded by the caller's limits.
     fn dpb_size(&self, sps: &Sps, mbs: usize) -> usize {
-        // Level 1b is listed as level_idc 9 in Table A-1.
-        let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
-            9
-        } else {
-            sps.level_idc
-        };
-        let max_dpb_mbs = t::MAX_DPB_MBS
-            .iter()
-            .find(|(l, _)| *l == level)
-            .map_or(696_320, |(_, m)| *m as usize);
-        let max_frames = (max_dpb_mbs / mbs).min(16);
+        let max_frames = max_dpb_frames(sps, mbs);
         let mut size = max_frames;
         if let Some(buffering) = sps.vui.max_dec_frame_buffering {
             // max_dec_frame_buffering shall not exceed MaxDpbFrames.
@@ -1708,6 +1692,21 @@ fn need(
         .saturating_add(nal)
         .saturating_add(queues)
         .saturating_add(DECODER_BYTES)
+}
+
+/// MaxDpbFrames for pictures of `mbs` macroblocks (clause A.3.1).
+pub(crate) fn max_dpb_frames(sps: &Sps, mbs: usize) -> usize {
+    // Level 1b is listed as level_idc 9 in Table A-1.
+    let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
+        9
+    } else {
+        sps.level_idc
+    };
+    let max_dpb_mbs = t::MAX_DPB_MBS
+        .iter()
+        .find(|(l, _)| *l == level)
+        .map_or(696_320, |(_, m)| *m as usize);
+    (max_dpb_mbs / mbs).min(16)
 }
 
 /// How long [`Decoder::retire`] waits.

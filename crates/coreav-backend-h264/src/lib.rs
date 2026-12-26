@@ -43,8 +43,8 @@ use coreav_decode::{
     Limits, Packet, StreamConfig, StreamTraits, Support,
 };
 use coreav_frame::{Chroma, ColorInfo, Frame, Picture, PixelFormat, Pixels};
-pub use coreav_h264::OneIdrGeometry;
 use coreav_h264::{Auto, Mode, PlaneRef, Warning};
+pub use coreav_h264::{Error as HeaderError, HeaderCheck, OneIdrGeometry};
 
 /// A caller's geometry policy, invoked before one-IDR picture allocation.
 /// Receives codec-validated geometry and this request's decode limits.
@@ -78,9 +78,8 @@ pub struct NativeOptions {
     /// the same whatever the count.
     pub threads: Option<usize>,
     /// Fail on what the decoder otherwise only warns about
-    /// ([`coreav_h264::Warning`]), on a configuration record of another
-    /// version than 1, and on a NAL unit without a byte, which ISO/IEC
-    /// 14496-15 5.3.3.1.2 and H.264 clause 7.3.1 do not allow.
+    /// ([`coreav_h264::Warning`]). [`HeaderCheck`] finds what it does not
+    /// warn about.
     pub strict: bool,
 }
 
@@ -319,12 +318,6 @@ impl NativeDecoder {
                     "the native H.264 decoder reads an avcC configuration record",
                 ));
             }
-            if options.strict && config.data.first() != Some(&1) {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    "avcC: an unknown configurationVersion",
-                ));
-            }
             let record = parse_avcc(&config.data)?;
             length_size = Some(record.length_size);
             // The record's parameter sets, so that the first packet can
@@ -387,9 +380,6 @@ impl NativeDecoder {
                     Warning::PictureIncomplete(e) => format!("an incomplete picture: {e}"),
                     Warning::MissingMacroblocks => "macroblocks are missing".to_owned(),
                     Warning::SliceEnd => "a slice that does not end with its data".to_owned(),
-                    Warning::UsabilityInformation => {
-                        "usability information that cannot be read".to_owned()
-                    }
                     Warning::IntraPrediction => {
                         "an intra prediction from samples that are not available".to_owned()
                     }
@@ -571,11 +561,9 @@ impl NativeDecoder {
         };
         match self.length_size {
             Some(size) => {
-                let mut units = 0;
                 for unit in coreav_h264::length_prefixed(data, size) {
                     match unit {
                         Ok(unit) => {
-                            units += size + unit.len();
                             let result = self.decoder.decode_nal(unit);
                             note(self, result);
                         }
@@ -586,9 +574,6 @@ impl NativeDecoder {
                             break;
                         }
                     }
-                }
-                if self.strict && units != data.len() {
-                    note(self, Err(coreav_h264::Error::Invalid("an empty NAL unit")));
                 }
             }
             None => {

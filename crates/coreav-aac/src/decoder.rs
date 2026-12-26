@@ -50,12 +50,13 @@ pub struct Frame {
     pub pns_stereo_bands: u32,
     /// Coupling channel elements decoded in this frame.
     pub coupling_channels: usize,
-    /// Whole bytes of the packet after `ID_END` and the byte alignment that
-    /// follows it. They were ignored.
-    pub trailing_bytes: usize,
-    /// A TNS filter had an order above the one AAC LC allows (Table 4.156),
-    /// which was applied instead.
-    pub tns_order_capped: bool,
+    /// The packet holds more than the elements that its configuration
+    /// declares, in their order, with data and fill elements: whole bytes
+    /// after `ID_END`, a coupling channel, a program configuration, fill of
+    /// another kind than padding, or a TNS filter of an order above the one
+    /// AAC LC allows (Table 4.156). It was left out or decoded as far as it
+    /// goes.
+    pub irregular: bool,
 }
 
 /// One coupling target: an element (pair or not, by tag), the channel of
@@ -284,6 +285,7 @@ impl Decoder {
         // Configuration slots filled by this frame, by element type.
         let (mut sce, mut cpe, mut lfe) = (0u64, 0u64, 0u64);
         let mut cce = 0usize;
+        let (mut elements, mut irregular) = (0usize, false);
         let mut noise_bands = 0u32;
         let mut intensity_all_ms_bands = 0u32;
         let mut pns_stereo_bands = 0u32;
@@ -301,6 +303,10 @@ impl Decoder {
                     let Some(&c) = slot else {
                         return Err(Error::Invalid("more elements than the configuration has"));
                     };
+                    let used = if id == ID_SCE { sce } else { lfe };
+                    let of_type = used.count_ones() as usize - 1;
+                    irregular |= !self.config.expects(elements, id, of_type, tag);
+                    elements += 1;
                     let Some(channel) = self.channels.get_mut(c) else {
                         return Err(Error::Invalid("channel"));
                     };
@@ -318,6 +324,9 @@ impl Decoder {
                     let Some(&[l, r]) = slot else {
                         return Err(Error::Invalid("more elements than the configuration has"));
                     };
+                    let of_type = cpe.count_ones() as usize - 1;
+                    irregular |= !self.config.expects(elements, id, of_type, tag);
+                    elements += 1;
                     let common = bits.bit();
                     let mut ms = MsMask::default();
                     let info = if common {
@@ -371,6 +380,7 @@ impl Decoder {
                     tools::tns(&mut element.channel, &bands);
                     noise_bands += element.channel.noise_bands;
                     cce += 1;
+                    irregular = true;
                 }
                 ID_DSE => {
                     bits.skip(4); // element_instance_tag
@@ -384,7 +394,10 @@ impl Decoder {
                     }
                     bits.skip(8 * count);
                 }
-                ID_PCE => skip_program(&mut bits),
+                ID_PCE => {
+                    skip_program(&mut bits);
+                    irregular = true;
+                }
                 ID_FIL => {
                     let mut count = bits.read(4) as usize;
                     if count == 15 {
@@ -396,6 +409,8 @@ impl Decoder {
                         if extension == EXT_SBR_DATA || extension == EXT_SBR_DATA_CRC {
                             return Err(Error::Unsupported("HE-AAC (SBR)"));
                         }
+                        // EXT_FILL and EXT_FILL_DATA (Table 4.105).
+                        irregular |= extension > 1;
                         bits.skip(8 * count);
                     }
                 }
@@ -405,7 +420,7 @@ impl Decoder {
                 return Err(Error::Invalid("truncated frame"));
             }
         }
-        let trailing_bytes = bits.left() / 8;
+        irregular |= bits.left() >= 8;
         let filled = |used: u64, slots: usize| used.count_ones() as usize == slots;
         if !filled(sce, layout.sce.len())
             || !filled(cpe, layout.cpe.len())
@@ -484,12 +499,11 @@ impl Decoder {
                 .sum(),
             pns_stereo_bands,
             coupling_channels: cce,
-            trailing_bytes,
-            tns_order_capped: self
-                .channels
-                .iter()
-                .chain(cces.iter().map(|element| &element.channel))
-                .any(|channel| channel.tns.present && channel.tns.capped),
+            irregular: irregular
+                || self
+                    .channels
+                    .iter()
+                    .any(|channel| channel.tns.present && channel.tns.capped),
         })
     }
 }
