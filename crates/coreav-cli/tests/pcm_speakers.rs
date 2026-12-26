@@ -195,7 +195,7 @@ fn every_core_audio_tag_names_the_oracles_speakers() {
     let mut named = 0;
     for channels in 1..=24 {
         let tagged = |tag: u32| sowt(channels, chan(tag << 16 | u32::from(channels), 0, &[]));
-        let entries: Vec<Entry> = (98..200).map(tagged).collect();
+        let entries: Vec<Entry> = (98..183).chain([190, 191, 220]).map(tagged).collect();
         let file = movie(&format!("tags-{channels}.mov"), b"qt  ", &entries);
         let names = same(&file.0);
         named += names
@@ -206,11 +206,117 @@ fn every_core_audio_tag_names_the_oracles_speakers() {
     assert!(named > 75, "{named}");
 }
 
+/// Core Audio defines more tags and labels than the pinned FFmpeg knows
+/// (docs/known-divergences-ffprobe9.md).
+#[test]
+fn later_core_audio_tags_and_labels_name_apples_speakers() {
+    let tags = [
+        (183, 8, "8 channels (FC+FL+FR+SL+SR+BL+BR+LFE)"),
+        (184, 8, "8 channels (FC+FL+FR+SL+SR+LFE+TFL+TFR)"),
+        (185, 4, "quad"),
+        (186, 5, "5.0"),
+        (187, 6, "5.1"),
+        (188, 7, "6.1"),
+        (189, 8, "7.1"),
+        (
+            192,
+            12,
+            "12 channels (FL+FR+FC+LFE+SL+SR+BL+BR+TFL+TFR+TBL+TBR)",
+        ),
+        (
+            193,
+            16,
+            "16 channels (FL+FR+FC+LFE+SL+SR+BL+BR+WL+WR+TFL+TFR+TSL+TSR+TBL+TBR)",
+        ),
+        (194, 8, "8 channels (FL+FR+FC+LFE+SL+SR+TSL+TSR)"),
+        (195, 10, "5.1.4"),
+        (196, 10, "10 channels (FL+FR+FC+LFE+SL+SR+BL+BR+TSL+TSR)"),
+        (197, 4, "4 channels (FL+FR+BC+FC)"),
+        (198, 6, "6 channels (FL+FR+SL+SR+BC+FC)"),
+        (199, 7, "7 channels (FL+FR+SL+SR+BC+FC+LFE)"),
+        (200, 7, "7 channels (FL+FC+FR+SL+BC+SR+LFE)"),
+        (201, 8, "8 channels (FL+FR+SL+SR+BL+BR+FC+LFE)"),
+        (
+            202,
+            12,
+            "12 channels (FL+FR+BL+BR+SL+SR+FC+LFE+TFL+TFR+TBL+TBR)",
+        ),
+        (
+            203,
+            14,
+            "14 channels (FL+FR+BL+BR+SL+SR+FC+LFE+TFL+TFR+TSL+TSR+TBL+TBR)",
+        ),
+        (205, 8, "5.1.2"),
+        (
+            210,
+            12,
+            "12 channels (FL+FR+FC+LFE+BL+BR+SSL+SSR+TFL+TFR+TBL+TBR)",
+        ),
+        (212, 5, "5 channels (FL+FC+FR+BL+BR)"),
+        (213, 6, "6 channels (FL+FC+FR+BL+BR+LFE)"),
+        (214, 7, "7 channels (FL+FC+FR+SL+SR+BC+LFE)"),
+        (215, 8, "8 channels (FL+FC+FR+SL+SR+BL+BR+LFE)"),
+        (216, 5, "5 channels (FL+FR+BL+BR+FC)"),
+        (217, 6, "6 channels (FL+FR+BL+BR+FC+LFE)"),
+        (218, 7, "7 channels (FL+FR+SL+SR+FC+BC+LFE)"),
+        (219, 8, "8 channels (FL+FR+BL+BR+SL+SR+FC+LFE)"),
+    ];
+    // Channels that no speaker name stands for.
+    let unnamed = [
+        (204, 24),
+        (206, 12),
+        (207, 10),
+        (208, 12),
+        (209, 14),
+        (211, 14),
+    ];
+    let labels = [
+        (49, "TSL"),
+        (51, "TSR"),
+        (52, "TBL"),
+        (53, "TBC"),
+        (54, "TBR"),
+        (55, "SSL"),
+        (56, "SSR"),
+        (57, "BFL"),
+        (58, "BFR"),
+        (59, "BFC"),
+    ];
+    let tagged =
+        |tag: u32, channels: u8| sowt(channels, chan(tag << 16 | u32::from(channels), 0, &[]));
+    let (mut entries, mut native, mut oracle) = (Vec::new(), Vec::new(), Vec::new());
+    for (tag, channels, name) in tags {
+        entries.push(tagged(tag, channels));
+        native.push(format!("{channels},{name}"));
+        oracle.push(format!("{channels},unknown"));
+    }
+    for (tag, channels) in unnamed {
+        entries.push(tagged(tag, channels));
+        native.push(format!("{channels},unknown"));
+        oracle.push(format!("{channels},unknown"));
+    }
+    for (label, name) in labels {
+        entries.push(sowt(2, chan(0, 0, &[label, 2])));
+        native.push(format!("2,2 channels ({name}+FR)"));
+        oracle.push("2,2 channels (UNK+FR)".to_owned());
+    }
+    let file = movie("later.mov", b"qt  ", &entries);
+    let coreav = env!("CARGO_BIN_EXE_coreav").as_ref();
+    assert_eq!(names(coreav, &["ffprobe"], &file.0), native);
+    let reference = test_oracle::require().ffprobe();
+    assert_eq!(names(reference.as_ref(), &[], &file.0), oracle);
+}
+
 #[test]
 fn labels_and_bitmaps_name_the_oracles_speakers() {
-    let labels = (0..64)
-        .chain(200..212)
-        .chain([301, 305, 400, 0x1_0000, 0x1_0003, u32::MAX]);
+    let labels = (0..49).chain([50, 60, 61, 62, 63]).chain(200..212).chain([
+        301,
+        305,
+        400,
+        0x1_0000,
+        0x1_0003,
+        u32::MAX,
+    ]);
     let mut entries: Vec<Entry> = labels
         .map(|label| sowt(2, chan(0, 0, &[label, 2])))
         .collect();
@@ -220,14 +326,20 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
     cut.truncate(cut.len() - 8);
     let size = u32::try_from(cut.len()).unwrap();
     cut[..4].copy_from_slice(&size.to_be_bytes());
+    let (downmix, side) = (chan(103 << 16 | 2, 0, &[]), chan(0, 0, &[5, 6]));
     // Two descriptions stored and another number stated.
     let miscounted = |stated: u8| {
         let mut chan = chan(0, 0, &[1, 2]);
         chan[23] = stated;
         sowt(2, chan)
     };
+    // One description stated and none stored, after a box that is whole.
+    let missing = |tag: u32, bitmap: u32| {
+        let mut chan = chan(tag, bitmap, &[]);
+        chan[23] = 1;
+        sowt(2, [side.clone(), chan].concat())
+    };
     let wave = |inner: &[u8]| sized(b"wave", &[&sized(b"frma", b"sowt")[..], inner].concat());
-    let (downmix, side) = (chan(103 << 16 | 2, 0, &[]), chan(0, 0, &[5, 6]));
     entries.extend([
         sowt(6, chan(1 << 16, 3, &[])),
         sowt(2, chan(1 << 16, 0x3F, &[])),
@@ -241,6 +353,8 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
         sowt(2, cut),
         miscounted(1),
         miscounted(3),
+        missing(1 << 16, 1 | 1 << 4),
+        missing(103 << 16 | 2, 0),
         sowt(2, full(b"chan", &quad[..2], &[])),
         sowt(2, Vec::new()),
         sowt(2, wave(&downmix)),
@@ -249,6 +363,11 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
         sowt(2, [downmix.clone(), chan(121 << 16 | 6, 0, &[])].concat()),
         sowt(2, [wave(&side), downmix.clone()].concat()),
         sowt(2, [downmix.clone(), wave(&side)].concat()),
+        sowt(2, [wave(&downmix), side.clone(), wave(&[])].concat()),
+        sowt(2, [wave(&downmix), wave(&side)].concat()),
+        sowt(2, [wave(&side), wave(&downmix)].concat()),
+        sowt(2, wave(&[side.clone(), downmix.clone()].concat())),
+        sowt(2, wave(&[downmix.clone(), side.clone()].concat())),
     ]);
     for kind in [
         b"twos", b"in24", b"in32", b"fl32", b"fl64", b"raw ", b"ulaw", b"alaw", b"ima4", b"lpcm",
@@ -262,6 +381,16 @@ fn labels_and_bitmaps_name_the_oracles_speakers() {
         }
     }
     same(&movie("labels.mov", b"qt  ", &entries).0);
+}
+
+/// Reading the first box again for each of the others would take minutes here.
+#[test]
+fn many_wave_boxes_are_each_read_once() {
+    let full = sized(b"wave", &sized(b"free", &[]).repeat(60_000));
+    let last = sized(b"wave", &chan(103 << 16 | 2, 0, &[]));
+    let boxes = [full, sized(b"wave", &[]).repeat(60_000), last].concat();
+    let file = movie("waves.mov", b"qt  ", &[sowt(2, boxes)]);
+    assert_eq!(same(&file.0), ["2,downmix"]);
 }
 
 /// An `ipcm` entry whose `chnl` box holds `body`.

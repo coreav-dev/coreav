@@ -374,6 +374,8 @@
     "channel_configurations_and_positions_name_the_oracles_speakers",
     "every_core_audio_tag_names_the_oracles_speakers",
     "labels_and_bitmaps_name_the_oracles_speakers",
+    "later_core_audio_tags_and_labels_name_apples_speakers",
+    "many_wave_boxes_are_each_read_once",
     "pcm_that_ffmpeg_writes_keeps_the_oracles_layout"
   ],
   "crates/coreav-cli/tests/probe_tuning.rs": [

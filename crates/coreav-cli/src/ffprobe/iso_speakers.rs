@@ -29,13 +29,16 @@ pub fn layout(entry: &SampleEntry, channels: u32) -> Option<Option<String>> {
         return None;
     }
     let channels = usize::try_from(channels).ok()?;
-    let boxes = entry.children.iter().flat_map(|child| {
-        let inner = (child.kind == FourCc(*b"wave")).then_some(&entry.wave);
-        inner.into_iter().flatten().chain([child])
+    let stated = entry.children.iter().rev().find_map(|child| {
+        if child.kind == FourCc(*b"wave") {
+            let inner = child.children();
+            return inner
+                .iter()
+                .rev()
+                .find_map(|inner| speakers(inner, channels));
+        }
+        speakers(child, channels)
     });
-    let stated = boxes
-        .filter_map(|child| speakers(child, channels))
-        .next_back();
     Some(stated.and_then(|speakers| names::speaker_layout(&speakers)))
 }
 
@@ -50,18 +53,22 @@ fn speakers(child: &EntryBox, channels: usize) -> Option<Vec<&'static str>> {
 
 /// The speakers of a QuickTime `chan` box (QuickTime File Format, "Audio
 /// channel layout"): a Core Audio layout tag, or, where that says so, a bitmap
-/// or one description for each channel.
+/// or one description for each channel. A box that holds fewer descriptions than
+/// it states counts as none, whatever its tag.
 fn described(payload: &[u8], channels: usize) -> Option<Vec<&'static str>> {
     let word = |at: usize| {
         let bytes = payload.get(at..at.checked_add(4)?)?;
         Some(u32::from_be_bytes(bytes.try_into().ok()?))
     };
-    let (tag, bitmap, descriptions) = (word(4)?, word(8)?, word(12)?);
+    let (tag, bitmap) = (word(4)?, word(8)?);
+    let descriptions = usize::try_from(word(12)?).ok()?;
+    let stored = payload.get(16..)?.chunks_exact(20);
+    if stored.len() < descriptions {
+        return None;
+    }
     match tag {
         0 => {
-            let descriptions = usize::try_from(descriptions).ok()?;
-            let stored = payload.get(16..)?.chunks_exact(20);
-            if descriptions < channels || stored.len() < descriptions {
+            if descriptions < channels {
                 return None;
             }
             let label = |description: &[u8]| {
@@ -132,7 +139,8 @@ fn positioned(payload: &[u8], channels: usize) -> Option<Vec<&'static str>> {
 /// What `ffprobe` calls a speaker it has no name for.
 const UNKNOWN: &str = "UNK";
 
-/// The speaker of a Core Audio channel label.
+/// The speaker of a Core Audio channel label. `ffprobe` knows none from 49 on
+/// (docs/known-divergences-ffprobe9.md).
 fn labelled(label: u32) -> &'static str {
     match label {
         0 => "UNSD",
@@ -141,6 +149,16 @@ fn labelled(label: u32) -> &'static str {
         37 => "LFE2",
         38 => "DL",
         39 => "DR",
+        49 => "TSL",
+        51 => "TSR",
+        52 => "TBL",
+        53 => "TBC",
+        54 => "TBR",
+        55 => "SSL",
+        56 => "SSR",
+        57 => "BFL",
+        58 => "BFR",
+        59 => "BFC",
         _ => usize::try_from(label)
             .ok()
             .and_then(|label| names::SPEAKERS.get(label.checked_sub(1)?).copied())
@@ -178,7 +196,9 @@ fn configured(configuration: u8) -> Option<&'static str> {
 }
 
 /// The speakers of a Core Audio layout tag, without its channel count, in its
-/// order. `ffprobe` names none of the later tags.
+/// order. `ffprobe` names none from 183 on
+/// (docs/known-divergences-ffprobe9.md); those left out here have a channel that
+/// it has no name for.
 fn tagged(tag: u32) -> Option<&'static str> {
     Some(match tag {
         100 => "FC",
@@ -259,6 +279,35 @@ fn tagged(tag: u32) -> Option<&'static str> {
         180 => "FLC+FRC+FL+FR+SL+SR+BL+BR+LFE",
         181 => "FLC+FC+FRC+FL+FR+SL+BC+SR+LFE",
         182 => "FC+FL+FR+SL+SR+LFE+BC",
+        183 => "FC+FL+FR+SL+SR+BL+BR+LFE",
+        184 => "FC+FL+FR+SL+SR+LFE+TFL+TFR",
+        185 => "FL+FR+BL+BR",
+        186 => "FL+FR+FC+BL+BR",
+        187 => "FL+FR+FC+LFE+BL+BR",
+        188 => "FL+FR+FC+LFE+BC+SL+SR",
+        189 => "FL+FR+FC+LFE+BL+BR+SL+SR",
+        192 => "FL+FR+FC+LFE+SL+SR+BL+BR+TFL+TFR+TBL+TBR",
+        193 => "FL+FR+FC+LFE+SL+SR+BL+BR+WL+WR+TFL+TFR+TSL+TSR+TBL+TBR",
+        194 => "FL+FR+FC+LFE+SL+SR+TSL+TSR",
+        195 => "FL+FR+FC+LFE+SL+SR+TFL+TFR+TBL+TBR",
+        196 => "FL+FR+FC+LFE+SL+SR+BL+BR+TSL+TSR",
+        197 => "FL+FR+BC+FC",
+        198 => "FL+FR+SL+SR+BC+FC",
+        199 => "FL+FR+SL+SR+BC+FC+LFE",
+        200 => "FL+FC+FR+SL+BC+SR+LFE",
+        201 => "FL+FR+SL+SR+BL+BR+FC+LFE",
+        202 => "FL+FR+BL+BR+SL+SR+FC+LFE+TFL+TFR+TBL+TBR",
+        203 => "FL+FR+BL+BR+SL+SR+FC+LFE+TFL+TFR+TSL+TSR+TBL+TBR",
+        205 => "FL+FR+FC+LFE+SL+SR+TFL+TFR",
+        210 => "FL+FR+FC+LFE+BL+BR+SSL+SSR+TFL+TFR+TBL+TBR",
+        212 => "FL+FC+FR+BL+BR",
+        213 => "FL+FC+FR+BL+BR+LFE",
+        214 => "FL+FC+FR+SL+SR+BC+LFE",
+        215 => "FL+FC+FR+SL+SR+BL+BR+LFE",
+        216 => "FL+FR+BL+BR+FC",
+        217 => "FL+FR+BL+BR+FC+LFE",
+        218 => "FL+FR+SL+SR+FC+BC+LFE",
+        219 => "FL+FR+BL+BR+SL+SR+FC+LFE",
         _ => return None,
     })
 }

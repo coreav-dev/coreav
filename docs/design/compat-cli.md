@@ -2116,13 +2116,20 @@ stream oracle checks. The other fields include:
   `ChannelConfiguration` of ISO/IEC 23091-3 less the channels it leaves out, or
   a position for each channel, in versions 0 and 1).
   - The last box that states as many speakers as there are channels decides, those
-    of a `wave` box included. `ffprobe` passes over the others, and prints
-    `unknown` where none is left.
+    of every `wave` box included, in the order of the file. `ffprobe` passes over
+    the others, and over a `chan` box that holds fewer descriptions than it states,
+    and prints `unknown` where none is left.
+  - The tags from 183 and the labels from 49 on have the speakers that Core Audio
+    defines, where `ffprobe` knows none
+    ([known divergence](../known-divergences-ffprobe9.md#later-core-audio-layout-tags-and-labels)).
   - Speakers in the order of a WAV mask have the name of that mask. In another
     order they are listed, such as `6 channels (FL+FC+FR+SL+SR+LFE)`.
   - Not passed over by `ffprobe`, and unlike it here: a box that ends in the middle
     of its positions or whose version 1 count of base channels is another than the
     entry's. ADPCM of Microsoft in MOV keeps the default layout of its count.
+  - Read by `ffprobe` and not here: a `chan` box in a `wave` box inside another, in
+    a later sample entry, in `minf`, or with a size of 0 or 64 bits. `ffprobe` also
+    cuts the name of a layout after 127 characters.
 - Audio: AAC's `channel_layout` from the `AudioSpecificConfig`'s
   `channelConfiguration` (6 is `5.1`, 7 is `7.1`), and for 0 from its
   program config element, which `ffprobe` names only as a front pair with
