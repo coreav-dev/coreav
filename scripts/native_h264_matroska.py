@@ -150,16 +150,15 @@ def parts(data):
 
 
 def display(data):
-    """The ratio of the video's display size (RFC 9559 5.1.4.1.28.12 to 14),
-    or None where the unit is "unknown"."""
+    """The video's display width, height and unit (RFC 9559 5.1.4.1.28.12 to
+    14). A size that is not stated is the one in pixels."""
     segment = list(elements(one(list(elements(data)), 0x18538067, 'Segment')))
     tracks = [list(elements(body)) for kind, body in elements(one(segment, 0x1654ae6b, 'Tracks')) if kind == 0xae]
     track, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
     dimensions = list(elements(one(track, 0xe0, 'Video')))
-    if uint(one(dimensions, 0x54b2, 'DisplayUnit', b'\0')) == 4:
-        return None
-    return Fraction(*(uint(one(dimensions, display, label, one(dimensions, pixels, label)))
-                      for display, pixels, label in ((0x54b0, 0xb0, 'width'), (0x54ba, 0xba, 'height'))))
+    width, height = (uint(one(dimensions, display, label, one(dimensions, pixels, label)))
+                     for display, pixels, label in ((0x54b0, 0xb0, 'width'), (0x54ba, 0xba, 'height')))
+    return width, height, uint(one(dimensions, 0x54b2, 'DisplayUnit', b'\0'))
 
 
 def without_tags(data):

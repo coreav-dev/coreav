@@ -240,7 +240,7 @@ def is_video(track):
 def container_shape(path):
     """What the container itself states: an MP4 file's `pasp` ratio and the
     track's presentation size in 1/65536 pixels (ISO/IEC 14496-12 12.1.4 and
-    8.3.2), a Matroska file's display ratio."""
+    8.3.2), a Matroska file's display size and its unit."""
     data = Path(path).read_bytes()
     if Path(path).suffix == '.mkv':
         return matroska.display(data)

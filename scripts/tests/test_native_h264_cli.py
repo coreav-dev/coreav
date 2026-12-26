@@ -713,7 +713,7 @@ class NativeCli(unittest.TestCase):
     def test_a_corrected_shape_excuses_no_other_h264_byte(self):
         delimiter = b'\0\0\0\1\x09\xf0'
 
-        def accepts(planted=b'', index=True, shape='4:3'):
+        def accepts(planted=b'', index=True, shape='4:3', display=(384, 192, 0), kept=(384, 192, 0)):
             files = {'now.mkv': (shape, planted), 'base.mkv': ('1:1', b''), 'reshaped.mkv': ('4:3', b'')}
             copied = []
 
@@ -738,7 +738,9 @@ class NativeCli(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
                 root = pathlib.Path(directory)
                 for name in files:
-                    video = element(0xe0, integer(0xb0, 64) + integer(0xba, 48))
+                    width, height, unit = display if name == 'now.mkv' else kept
+                    video = element(0xe0, integer(0xb0, 64) + integer(0xba, 48) + integer(0x54b0, width)
+                                    + integer(0x54ba, height) + integer(0x54b2, unit))
                     tracks = element(0x1654ae6b, element(0xae, integer(0x83, 1) + video))
                     cues = element(0x1c53bb6b, b'') if index or name != 'now.mkv' else b''
                     (root / name).write_bytes(element(0x18538067, tracks + cues))
@@ -750,8 +752,11 @@ class NativeCli(unittest.TestCase):
         self.assertFalse(accepts(index=False))
         self.assertFalse(accepts(shape='3:2'))
         self.assertFalse(accepts(shape='1:1'))
+        self.assertFalse(accepts(display=(192, 96, 0)))
+        self.assertTrue(accepts(display=(3, 4, 3), kept=(3, 4, 3)))
+        self.assertFalse(accepts(display=(3, 4, 1), kept=(3, 4, 3)))
 
-    def test_matroska_display_ratio(self):
+    def test_matroska_display_size_and_unit(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body
 
@@ -760,11 +765,11 @@ class NativeCli(unittest.TestCase):
             track = element(b'\xae', element(b'\x83', b'\x01') + element(b'\xe0', video))
             return mkv.display(element(b'\x18\x53\x80\x67', element(b'\x16\x54\xae\x6b', track)))
 
-        self.assertEqual(shape(), Fraction(4, 3))
-        self.assertEqual(shape(element(b'\x54\xb0', b'\x60')), 2)
+        self.assertEqual(shape(), (64, 48, 0))
+        self.assertEqual(shape(element(b'\x54\xb0', b'\x60')), (96, 48, 0))
         self.assertEqual(shape(element(b'\x54\xb0', b'\x10'), element(b'\x54\xba', b'\x09'),
-                               element(b'\x54\xb2', b'\x03')), Fraction(16, 9))
-        self.assertIsNone(shape(element(b'\x54\xb2', b'\x04')))
+                               element(b'\x54\xb2', b'\x03')), (16, 9, 3))
+        self.assertEqual(shape(element(b'\x54\xb2', b'\x04')), (64, 48, 4))
 
     def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
         def box(kind, body):
