@@ -741,6 +741,38 @@ fn an_origin_moves_the_packets_by_whole_ticks_of_the_source() {
     }
 }
 
+/// A block states its time in 16 bits from its cluster's, which is not negative.
+#[test]
+fn an_origin_leaves_no_packet_before_the_earliest_block_time() {
+    let children = |early: i16| {
+        let blocks = [(1_500, true), (early, false), (1_580, false)];
+        let blocks = blocks.map(|(at, key)| mkv::simple_block(1, at, key, &[1]));
+        let children = [
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(0, &blocks),
+        ];
+        mkv::file("matroska", &children)
+    };
+    for (early, micros, wanted) in [
+        (-31_740, 0, [1_500, -31_740, 1_580]),
+        (-31_740, 1_000_000, [500, -32_740, 580]),
+        (-31_740, 1_500_000, [0, -32_768, 80]),
+        (-32_768, 1_500_000, [0, -32_768, 80]),
+    ] {
+        let options = OutputOptions {
+            matroska_source: true,
+            origin: Rational::new(micros, 1_000_000).unwrap(),
+            ..options()
+        };
+        let out = copy_with(&children(early), &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let times = packets.map(|p| p.unwrap().pts_ns(&segment).unwrap() / 1_000_000);
+        assert_eq!(times.collect::<Vec<_>>(), wanted, "{early} {micros}");
+    }
+}
+
 #[test]
 fn an_origin_moves_the_end_of_the_edit_with_the_packets() {
     let input = movies::movie(&[movies::aac_audio(6, vec![(100, -1), (40, 1024)])]);

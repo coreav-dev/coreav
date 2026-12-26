@@ -416,9 +416,17 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         }
     }
     let mut queues = Vec::new();
+    let origin = origin_ticks(options.origin, Rational::from_int(1_000_000_000))?;
     for (index, t) in tracks.iter_mut().enumerate() {
         let mut queue = VecDeque::new();
+        // The earliest time that a block of the first cluster can state. A
+        // packet that only the origin moves before it stays there.
+        let earliest = i128::from(i16::MIN) * 1_000_000 - i128::from(t.header.codec_delay_ns);
         for mut packet in t.packets.drain(..) {
+            let pts = i128::from(packet.packet.pts_ns);
+            if !t.replaced && pts < earliest && pts + i128::from(origin) >= earliest - 1_000_000 {
+                packet.packet.pts_ns = i64::try_from(earliest).map_err(|_| overflow())?;
+            }
             packet.packet.track = index;
             queue.push_back(packet);
         }
