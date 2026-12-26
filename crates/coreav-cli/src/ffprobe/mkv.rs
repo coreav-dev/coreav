@@ -2016,17 +2016,45 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 w.saturating_sub(v.crop[2]).saturating_sub(v.crop[3]),
                 h.saturating_sub(v.crop[0]).saturating_sub(v.crop[1]),
             );
-            let (mut dw, mut dh) = v.display_aspect().unwrap_or(shown);
-            // A frame packing two views declares the display size of one.
-            match v.stereo_mode {
-                1 | 11 => dw = dw.saturating_mul(2),
-                2 | 3 => dh = dh.saturating_mul(2),
-                _ => {}
+            // The display size is the shown one by default in pixels alone,
+            // and says nothing in an unknown unit (RFC 9559 5.1.4.1.28.12
+            // to 5.1.4.1.28.14).
+            let or_shown = |size: Option<u64>, shown| match v.display_unit {
+                0 => size.or(Some(shown)),
+                1..=3 => size,
+                _ => None,
+            };
+            let stated = or_shown(v.display_width, shown.0)
+                .zip(or_shown(v.display_height, shown.1))
+                .filter(|(dw, dh)| *dw > 0 && *dh > 0);
+            let signalled = match track.codec {
+                Codec::H264 | Codec::Hevc => params.and_then(|p| p.sar),
+                Codec::Av1 => Some((1, 1)),
+                _ => (info.mpeg2.is_some() || info.mpeg4.is_some()).then_some((1, 1)),
+            };
+            match (stated, signalled) {
+                (Some((mut dw, mut dh)), _) => {
+                    // A frame packing two views declares the display size
+                    // of one.
+                    match v.stereo_mode {
+                        1 | 11 => dw = dw.saturating_mul(2),
+                        2 | 3 => dh = dh.saturating_mul(2),
+                        _ => {}
+                    }
+                    (
+                        ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
+                        ratio(dw, dh),
+                    )
+                }
+                (None, Some((sw, sh))) => {
+                    let (sw, sh) = (u64::from(sw), u64::from(sh));
+                    (
+                        ratio(sw, sh),
+                        ratio(sw.saturating_mul(w), sh.saturating_mul(h)),
+                    )
+                }
+                (None, None) => (None, None),
             }
-            (
-                ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
-                ratio(dw, dh),
-            )
         }
         None => (None, None),
     };
@@ -3805,6 +3833,56 @@ mod tests {
                 *key == "sample_aspect_ratio"
                     && matches!(value, Value::Str(value) if value == "5:4")
             }));
+        }
+    }
+
+    #[test]
+    fn a_display_size_that_states_no_shape_leaves_it_to_the_stream() {
+        const AVC: &[u8] = b"V_MPEG4/ISO/AVC";
+        const HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
+        let whole = (Some(20), Some(16));
+        let none = (None, None);
+        for (codec, display, unit, sar, expected) in [
+            (AVC, none, 0, Some((4, 3)), Some("1:1")),
+            (AVC, none, 3, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, None, None),
+            (AVC, whole, 1, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 2, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (AVC, whole, 5, None, None),
+            (AVC, (Some(0), Some(16)), 0, Some((4, 3)), Some("4:3")),
+            (HEVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (b"V_VP9", none, 4, None, None),
+            (b"V_AV1", none, 4, None, Some("1:1")),
+        ] {
+            let data = summary_fixture(codec, 1, &[], &[]);
+            let mut source = Reads {
+                data: &data,
+                read: &Cell::new(0),
+            };
+            let mut segment =
+                coreav_mkv::probe_with_metadata(&mut source, &Limits::default(), &Allowlist::any())
+                    .unwrap();
+            let video = segment.tracks[0].video.as_mut().unwrap();
+            (video.display_width, video.display_height) = display;
+            video.display_unit = unit;
+            let mut info = Info::new(&segment, &segment.tracks[0], &Early::default(), Some(0));
+            info.params = Some(video::Params {
+                sar,
+                ..video::Params::default()
+            });
+            let mut entries = Entries::new();
+            video_entries(&mut entries, &segment.tracks[0], &info, &mut Vec::new());
+            let shape = entries
+                .iter()
+                .find(|(key, _)| *key == "sample_aspect_ratio")
+                .map(|(_, value)| value);
+            let shown = match shape.unwrap() {
+                Value::Str(shape) => Some(shape.as_str()),
+                _ => None,
+            };
+            assert_eq!(shown, expected, "{display:?} {unit} {sar:?}");
         }
     }
 

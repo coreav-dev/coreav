@@ -22,6 +22,7 @@ pub mod encode;
 mod ffv1;
 #[cfg(feature = "thumbnail")]
 mod frames;
+mod hls;
 #[cfg(feature = "input-capture")]
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
@@ -272,7 +273,9 @@ The common ffmpeg stream-copy command lines (-c copy), over CoreAV's own
 writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   a copy to .mp4 (or -f mp4) from MP4, MOV, Matroska or WebM: a remux
   a copy to .mkv, .mka or .webm (or -f matroska/webm): container output
-  a copy to .ts (or -f mpegts): qualified ISO H.264 video with -an
+  a copy to .ts (or -f mpegts): H.264 video and AAC audio from MP4 or MOV
+  a copy to .m3u8 (or -f hls): the same as HLS segments, with -hls_time,
+    -hls_list_size and -start_number
   a copy of one audio stream to .m4a (or -f ipod): an audio extraction
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
@@ -298,7 +301,7 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   changed-rate stages are restricted to verified Linux x86-64
   one 16-bit or 24-bit FLAC audio stream to .flac: native FLAC encoding
 Builds with a decoder backend also encode the video with -c:v libx264
-into MP4 or Matroska. Matroska defaults to libx264 video; name the audio
+into MP4, Matroska or HLS. Matroska defaults to libx264 video; name the audio
 codec explicitly because its Vorbis default is not implemented.
 They also encode one progressive 8-bit planar YUV video stream with
 -c:v ffv1 into .mkv, without an external encoder. Exclude other streams
@@ -515,9 +518,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g` or FLV encode: FFmpeg reads more
-/// formats and larger pictures, has no time limit, and writes over a file in
-/// a directory that takes no new ones.
+/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, or
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
+/// time limit, and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -565,17 +568,19 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv
-        || failure.is_strict_safe()
-    {
+    let handed = command.realtime
+        || command.encoding.constrains()
+        || command.muxer == Muxer::Flv
+        || command.hls.is_some();
+    if !handed || failure.is_strict_safe() {
         return None;
     }
     Some(if read.is_none() {
-        "-re, -g or FLV output with an input that cannot be read"
+        "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
     } else if failure.is_timeout() {
-        "-re, -g or FLV output of an encode that takes over an hour"
+        "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
-        "-re, -g or FLV output of an encode that fails"
+        "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
 }
 
@@ -661,18 +666,35 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    if let Some(hls) = command.hls {
+        if capture.is_some() || image_capture.is_some() || spooled.is_some() {
+            return Err(Refusal::not_native("HLS output of a captured or stored input").into());
+        }
+        command.to_mut().hls = None;
+        return hls::run(&command, hls, read, |command| {
+            run_command(
+                command,
+                strict_safe,
+                None,
+                None,
+                None,
+                #[cfg(feature = "native-h264-encoder")]
+                attempt,
+            )
+        });
+    }
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
     }
+    // Refused before the list is read: it may come from a pipe, which the
+    // fallback has to read.
+    if command.encoding.constrains() && matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
+        return Err(Refusal::not_native("-g, a profile or a level with a concat list").into());
+    }
     if command.encoding.gop.is_some() {
-        // Refused before the list is read: it may come from a pipe, which
-        // the fallback has to read.
-        if matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
-            return Err(Refusal::not_native("-g with a concat list").into());
-        }
         #[cfg(feature = "native-h264-encoder")]
         let external = native.is_none();
         #[cfg(not(feature = "native-h264-encoder"))]
@@ -3558,13 +3580,17 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_when_they_fail() {
+    fn only_commands_with_these_options_go_to_ffmpeg_when_they_fail() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
             ("-re -i in.mp4 -c:v libx264 out.mp4", true),
             ("-re -i in.mp4 -c:v libx264 out.mkv", true),
             ("-i in.mp4 -c:v libx264 -g 10 out.mp4", true),
+            ("-i in.mp4 out.m3u8", true),
+            ("-i in.mp4 -c copy -f hls out", true),
+            ("-i in.mp4 -c:v libx264 -level 3 out.mp4", true),
+            ("-i in.mp4 -c:v libx264 -profile:v main out.mkv", true),
             ("-i in.mp4 -c:v libx264 out.mp4", false),
         ] {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();

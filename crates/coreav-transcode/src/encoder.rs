@@ -199,6 +199,56 @@ pub const PRESETS: [&str; 10] = [
     "placebo",
 ];
 
+/// An H.264 profile for 8-bit 4:2:0 video.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// Baseline.
+    Baseline,
+    /// Main.
+    Main,
+    /// High.
+    High,
+}
+
+impl Profile {
+    /// Its name for x264 and FFmpeg's libx264.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Main => "main",
+            Self::High => "high",
+        }
+    }
+}
+
+/// The H.264 levels as ten times their number, without 1b.
+pub const LEVELS: [u8; 19] = [
+    10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
+];
+
+/// Where the pixel shape is stated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PixelShape {
+    /// In the file, as the source's container states it. FFmpeg's libx264
+    /// states square pixels in the stream.
+    #[default]
+    File,
+    /// In the H.264 stream, which is used without the file: the source's
+    /// shape, or none where the source has none.
+    Stream(Option<(u32, u32)>),
+}
+
+/// What the H.264 stream is held to; the encoder chooses what is `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Constraints {
+    /// The profile the stream may not go beyond.
+    pub profile: Option<Profile>,
+    /// One of [`LEVELS`].
+    pub level: Option<u8>,
+    /// Where the pixel shape is stated.
+    pub shape: PixelShape,
+}
+
 /// The largest width and height (`docs/design/transcode.md`, "Limits").
 pub const MAX_SIZE: u32 = 16_384;
 
@@ -244,6 +294,11 @@ pub struct EncoderSettings {
     /// one frame, whose time gives it none ([`crate::rawmkv`]); of evenly
     /// spaced frames it can be told the `interval`.
     pub frame_rate: FrameRate,
+    /// The rate that FFmpeg times the frames by with [`Timing::Timestamps`],
+    /// in place of their times. They must then be evenly spaced. Without it,
+    /// FFmpeg finds a rate from the times, a wrong one for some rates and few
+    /// frames.
+    pub even_rate: Option<FrameRate>,
     /// Constant rate or each frame's own time.
     pub timing: Timing,
     /// The colour description for the stream's VUI: H.273 code points and
@@ -254,6 +309,8 @@ pub struct EncoderSettings {
     pub sample_aspect: Option<(u32, u32)>,
     /// One of [`PRESETS`].
     pub preset: String,
+    /// The profile and level.
+    pub constraints: Constraints,
     /// The rate control.
     pub rate: RateControl,
     /// Encoder threads; `None` for the encoder's own choice.
@@ -302,10 +359,12 @@ impl EncoderSettings {
             height,
             format,
             frame_rate,
+            even_rate: None,
             timing: Timing::Constant,
             color: ColorInfo::default(),
             sample_aspect: None,
             preset: "medium".into(),
+            constraints: Constraints::default(),
             rate: RateControl::Crf(23.0),
             threads: None,
             keyint: None,
@@ -319,7 +378,7 @@ impl EncoderSettings {
     /// positive bit rate, threads up to [`MAX_THREADS`], GOP lengths in
     /// the ranges of their fields, and a sample aspect ratio whose reduced terms fit H.264's 16 bits.
     pub fn validate(&self) -> Result<(), Error> {
-        let (chroma, _) = input_format(self.format)?;
+        let (chroma, depth) = input_format(self.format)?;
         let invalid = |what: &str| Err(Error::new(ErrorKind::InvalidData, what));
         if self.width == 0 || self.height == 0 || self.width > MAX_SIZE || self.height > MAX_SIZE {
             return Err(Error::new(
@@ -354,6 +413,19 @@ impl EncoderSettings {
                 ErrorKind::InvalidData,
                 format!("unknown preset {:?}", self.preset),
             ));
+        }
+        if self.constraints.profile.is_some() && (chroma, depth) != (Chroma::Cs420, 8) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "this H.264 profile for other than 8-bit 4:2:0 frames",
+            ));
+        }
+        if self
+            .constraints
+            .level
+            .is_some_and(|level| !LEVELS.contains(&level))
+        {
+            return invalid("unknown H.264 level");
         }
         match self.rate {
             RateControl::Crf(q) if !(0.0..=51.0).contains(&q) => {
@@ -587,6 +659,7 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         args.extend([s("--sar"), format!("{n}:{d}")]);
     }
     args.extend([s("--preset"), settings.preset.clone()]);
+    args.extend(constraints(settings.constraints, ["--profile", "--level"]));
     match settings.rate {
         RateControl::Crf(q) => args.extend([s("--crf"), q.to_string()]),
         RateControl::Bitrate(k) => args.extend([s("--bitrate"), k.to_string()]),
@@ -609,6 +682,17 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
     );
     args.extend([s("--output"), s("-"), s("-")]);
     Ok(args)
+}
+
+fn constraints(constraints: Constraints, [profile, level]: [&str; 2]) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(value) = constraints.profile {
+        args.extend([profile.to_owned(), value.name().to_owned()]);
+    }
+    if let Some(value) = constraints.level {
+        args.extend([level.to_owned(), value.to_string()]);
+    }
+    args
 }
 
 /// FFmpeg's arguments for `settings` (`docs/design/transcode.md`, "The
@@ -643,7 +727,12 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         ]),
         // The frames with their times, in Matroska: the size, format and
         // time base come from the stream (`crate::rawmkv`).
-        Timing::Timestamps { .. } => args.extend([s("-f"), s("matroska")]),
+        Timing::Timestamps { .. } => {
+            args.extend([s("-f"), s("matroska")]);
+            if let Some(rate) = settings.even_rate {
+                args.extend([s("-r"), format!("{}/{}", rate.num, rate.den)]);
+            }
+        }
     }
     // Input options: they describe the raw frames, as a decoder's frames
     // carry their description to libx264.
@@ -671,6 +760,10 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         .map(s),
     );
     args.push(settings.preset.clone());
+    args.extend(constraints(
+        settings.constraints,
+        ["-profile:v", "-level:v"],
+    ));
     match settings.rate {
         RateControl::Crf(q) => args.extend([s("-crf"), q.to_string()]),
         RateControl::Bitrate(k) => args.extend([s("-b:v"), format!("{k}k")]),
@@ -1060,6 +1153,7 @@ impl<S: Sink> Encoder<S> {
                         fourcc,
                         &timescale,
                         frame_ns,
+                        settings.constraints.shape == PixelShape::File,
                     )
                 };
                 let frame_ns = crate::rawmkv::frame_duration_ns(
@@ -2187,6 +2281,36 @@ mod tests {
         let x = x264_args(&s).unwrap();
         assert!(!x.contains(&"--colorprim".to_owned()), "{x:?}");
         assert!(x.contains(&"ICtCp".to_owned()));
+    }
+
+    #[test]
+    fn profiles_and_levels_are_passed_as_they_are() {
+        let held = |format, profile, level| EncoderSettings {
+            format,
+            constraints: Constraints {
+                profile,
+                level,
+                shape: PixelShape::File,
+            },
+            ..settings()
+        };
+        let s = held(PixelFormat::YUV420P, Some(Profile::Baseline), Some(30));
+        let has = |args: Vec<String>, wanted: &str| args.join(" ").contains(wanted);
+        assert!(has(
+            x264_args(&s).unwrap(),
+            " --profile baseline --level 30 "
+        ));
+        assert!(has(
+            ffmpeg_args(&s).unwrap(),
+            " -profile:v baseline -level:v 30 "
+        ));
+        assert!(x264_args(&held(PixelFormat::YUV420P, None, Some(33))).is_err());
+        let deep = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 10,
+        };
+        assert!(x264_args(&held(deep, Some(Profile::High), None)).is_err());
+        assert!(x264_args(&held(deep, None, Some(30))).is_ok());
     }
 
     #[test]

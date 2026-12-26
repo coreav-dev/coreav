@@ -142,13 +142,15 @@ pub fn frame_duration_ns(num: u32, den: u32) -> Option<u64> {
 
 /// The EBML header, the start of a Segment of unknown size, its Info and
 /// its one track: `width` × `height` frames of `fourcc`, each
-/// `frame_ns` long by default when that is given.
+/// `frame_ns` long by default when that is given. Without `square`, FFmpeg
+/// takes the pixel shape from its options.
 pub fn header(
     width: u32,
     height: u32,
     fourcc: [u8; 4],
     timescale: &Timescale,
     frame_ns: Option<u64>,
+    square: bool,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     let mut ebml = Vec::new();
@@ -170,6 +172,9 @@ pub fn header(
     let mut video = Vec::new();
     uint(&mut video, 0xB0, u64::from(width)); // PixelWidth
     uint(&mut video, 0xBA, u64::from(height)); // PixelHeight
+    if !square {
+        uint(&mut video, 0x54B2, 4); // DisplayUnit: unknown
+    }
     element(&mut video, 0x2E_B524, &fourcc); // ColourSpace
     let mut entry = Vec::new();
     uint(&mut entry, 0xD7, 1); // TrackNumber
@@ -298,6 +303,7 @@ mod tests {
             fourcc(PixelFormat::YUV420P).unwrap(),
             &t,
             frame_duration_ns(25, 1),
+            false,
         );
         let frames: Vec<Vec<u8>> = (0..3u8).map(|n| vec![n; 12]).collect();
         for (frame, time) in frames.iter().zip([0i64, 512, 2048]) {

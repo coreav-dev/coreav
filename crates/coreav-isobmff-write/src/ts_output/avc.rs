@@ -14,10 +14,17 @@ pub(super) struct Converter<'a> {
     /// Whether the last picture was an IDR picture.
     after_idr: bool,
     repeats_sets: bool,
+    encoded: bool,
 }
 
 impl<'a> Converter<'a> {
-    pub(super) fn read(record: &'a [u8], repeats_sets: bool) -> Result<Self, ExtractError> {
+    /// `repeats_sets` is as in [`super::Streams`], and `encoded` as in
+    /// [`super::Cutting`].
+    pub(super) fn read(
+        record: &'a [u8],
+        repeats_sets: bool,
+        encoded: bool,
+    ) -> Result<Self, ExtractError> {
         let sets = coreav_isobmff::avc_parameter_sets(record).unwrap_or_default();
         let ([sps, pps], Some(length)) = (sets.as_slice(), record.get(4)) else {
             return Err(unsupported(
@@ -35,10 +42,18 @@ impl<'a> Converter<'a> {
             pps,
             after_idr: false,
             repeats_sets,
+            encoded,
         })
     }
 
-    pub(super) fn convert(&mut self, sample: &[u8], out: &mut Vec<u8>) -> Result<(), ExtractError> {
+    /// Writes `sample` to `out`. One that `starts` a segment always gets the
+    /// parameter sets, which FFmpeg writes only for some.
+    pub(super) fn convert(
+        &mut self,
+        sample: &[u8],
+        starts: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<(), ExtractError> {
         out.clear();
         let (mut buffering, mut idr) = (false, false);
         let (mut delimited, mut own_sets, mut coded) = (false, (0, 0), false);
@@ -64,14 +79,20 @@ impl<'a> Converter<'a> {
         }
         // With a buffering period right after an IDR picture, FFmpeg writes them
         // in front, and only where its filter is asked for.
-        let again = buffering && self.after_idr;
+        let mut leads = self.encoded && idr;
+        let again = buffering && self.after_idr && !leads;
         let mut sets_due = own_sets == (0, 0) && !again;
-        let mut sets_in_front = own_sets == (0, 0) && again && idr && self.repeats_sets;
+        let front = if again {
+            starts || idr && self.repeats_sets
+        } else {
+            starts && !idr && !buffering
+        };
+        let mut sets_in_front = own_sets == (0, 0) && front;
         let mut first = true;
         for nal in self.nals(sample) {
             let nal = nal?;
             let kind = kind(nal);
-            let starts = kind == 5 || kind == 6 && nal.get(1) == Some(&0);
+            let starts = leads || kind == 5 || kind == 6 && nal.get(1) == Some(&0);
             if sets_in_front && kind != 9 {
                 put(out, true, self.sps);
                 put(out, true, self.pps);
@@ -82,7 +103,9 @@ impl<'a> Converter<'a> {
                 put(out, true, self.pps);
                 (sets_due, first) = (false, false);
             }
-            put(out, first || matches!(kind, 7 | 8), nal);
+            let long = first || matches!(kind, 7 | 8) || kind == 5 && leads;
+            leads &= kind != 5;
+            put(out, long, nal);
             first = false;
         }
         self.after_idr = idr;
