@@ -1496,6 +1496,19 @@ copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
 the fixtures). The clip oracle is the bar, at its own rules.
 
+`coreav clip` starts and ends the audio with the video. `coreav ffmpeg` keeps
+all of the range (`clip_mp4_range`), as `ffmpeg` does: where no keyframe is
+presented at or before the start, the clip's time 0 is the start and the
+video comes later, after an empty edit, and the audio lasts to the end of the
+range or its own end where the video ends earlier (black box: `-t 1` on a
+file whose video starts 0.5 s after its audio presents the audio from 0 s and
+the video from 0.5 s). With several video edits the empty edit is rounded to
+a whole tick of the video's timescale. The clip oracle requires a clip to
+start and end with its video, so writer CI judges these clips with
+`tools/compat-corpus/clip_range_ci.py`: each stream must be shown when the
+source shows it within the range, and the clip oracle judges everything but
+the edits' lengths. A range that presents no video is refused.
+
 A clip without video is not snapped: it presents the range exactly, through
 an edit list in the audio's media timescale, from one frame of pre-roll
 before the frame the start falls in, as a clip's audio does, and its time 0
