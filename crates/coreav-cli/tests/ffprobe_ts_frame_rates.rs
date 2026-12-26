@@ -1488,6 +1488,11 @@ fn h264_without_a_clock_averages_the_decoding_times_that_the_pinned_ffmpeg_rebui
             "60/1,60/1,601530",
         ),
         (
+            "grouped-late-end",
+            grouped(1500, 1, 301, true),
+            "60/1,60/1,451500",
+        ),
+        (
             "grouped-late",
             grouped(1500, 1, 331, true),
             "60/1,0/0,499500",
