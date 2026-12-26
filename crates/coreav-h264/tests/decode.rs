@@ -7,7 +7,7 @@
 #![allow(clippy::expect_used, clippy::indexing_slicing)]
 #![forbid(unsafe_code)]
 
-use coreav_h264::{Decoder, Error, LimitKind, Limits, Mode, annex_b};
+use coreav_h264::{Decoder, Error, LimitKind, Limits, Mode, Warning, annex_b};
 
 #[path = "common/streams.rs"]
 mod streams;
@@ -1044,8 +1044,12 @@ fn monochrome_sps(mb_w: u32, mb_h: u32, bit_depth_chroma_minus8: u32) -> Vec<u8>
 /// An IDR slice of a picture whose slices are all I, `data` writing its
 /// slice_data().
 fn idr_i_slice(data: impl FnOnce(&mut Writer)) -> Vec<u8> {
+    idr_i_slice_from(0, data)
+}
+
+fn idr_i_slice_from(first_mb: u32, data: impl FnOnce(&mut Writer)) -> Vec<u8> {
     let mut w = Writer::default();
-    w.ue(0) // first_mb_in_slice
+    w.ue(first_mb) // first_mb_in_slice
         .ue(7) // slice_type: I, and every slice of the picture is I
         .ue(0) // pic_parameter_set_id
         .u(4, 0) // frame_num
@@ -1188,14 +1192,8 @@ impl<'w> Arithmetic<'w> {
     }
 }
 
-#[test]
-fn decodes_a_monochrome_cabac_picture_of_i_pcm_macroblocks() {
-    // As decodes_a_monochrome_picture_of_i_pcm_macroblocks, in CABAC. At
-    // SliceQPY 26, mb_type's first bin uses ctxIdx 3 (no neighbour),
-    // pStateIdx 46 and valMPS 0, then ctxIdx 4 (an I_PCM neighbour on the
-    // left, clause 9.3.3.1.1.3), pStateIdx 6 and valMPS 0 (clause 9.3.1.1,
-    // Table 9-12), so a 1 is the least probable symbol, of range 22 and
-    // 175 (Table 9-44). The second bin is DecodeTerminate's 1.
+/// The parameter set of [`pps`] with CABAC.
+fn pps_with_cabac() -> Vec<u8> {
     let mut pps = Writer::default();
     pps.ue(0) // pic_parameter_set_id
         .ue(0) // seq_parameter_set_id
@@ -1212,6 +1210,17 @@ fn decodes_a_monochrome_cabac_picture_of_i_pcm_macroblocks() {
         .flag(false) // deblocking_filter_control_present_flag
         .flag(false) // constrained_intra_pred_flag
         .flag(false); // redundant_pic_cnt_present_flag
+    pps.finish()
+}
+
+#[test]
+fn decodes_a_monochrome_cabac_picture_of_i_pcm_macroblocks() {
+    // As decodes_a_monochrome_picture_of_i_pcm_macroblocks, in CABAC. At
+    // SliceQPY 26, mb_type's first bin uses ctxIdx 3 (no neighbour),
+    // pStateIdx 46 and valMPS 0, then ctxIdx 4 (an I_PCM neighbour on the
+    // left, clause 9.3.3.1.1.3), pStateIdx 6 and valMPS 0 (clause 9.3.1.1,
+    // Table 9-12), so a 1 is the least probable symbol, of range 22 and
+    // 175 (Table 9-44). The second bin is DecodeTerminate's 1.
     let slice = idr_i_slice(|w| {
         w.align_one(); // cabac_alignment_one_bit
         let mut first = Arithmetic::new(w);
@@ -1227,7 +1236,7 @@ fn decodes_a_monochrome_cabac_picture_of_i_pcm_macroblocks() {
     });
     let mut stream = Vec::new();
     stream.extend(nal(3, 7, monochrome_sps(2, 1, 0)));
-    stream.extend(nal(3, 8, pps.finish()));
+    stream.extend(nal(3, 8, pps_with_cabac()));
     stream.extend(nal(3, 5, slice));
     let picture = decode_one(&stream).expect("the stream decodes");
     assert_eq!((picture.width(), picture.height()), (32, 16));
@@ -1310,4 +1319,264 @@ fn a_monochrome_macroblock_with_coded_chroma_is_refused() {
         matches!(results.last(), Some(Err(Error::Invalid("mb_type")))),
         "{results:?}"
     );
+}
+
+/// The warnings of a stream of one picture of `mb_w` by `mb_h` macroblocks,
+/// `data` writing its slice_data().
+fn warnings(
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+    threads: usize,
+    data: impl FnOnce(&mut Writer),
+) -> Vec<Warning> {
+    let mut decoder = Decoder::new(Limits::default()).with_threads(threads);
+    for (kind, payload) in [(7, sps), (8, pps), (5, idr_i_slice(data))] {
+        feed(&mut decoder, 3, kind, payload).expect("the stream decodes");
+    }
+    decoder.flush().expect("flush");
+    assert_eq!(decoder.take_pictures().len(), 1);
+    decoder.warnings().to_vec()
+}
+
+/// A picture parameter set with CAVLC and transform_8x8_mode_flag.
+fn pps_with_8x8() -> Vec<u8> {
+    let mut w = Writer::default();
+    w.ue(0).ue(0).flag(false).flag(false).ue(0).ue(0).ue(0);
+    w.flag(false).u(2, 0).se(0).se(0).se(0);
+    w.flag(false).flag(false).flag(false);
+    w.flag(true) // transform_8x8_mode_flag
+        .flag(false) // pic_scaling_matrix_present_flag
+        .se(0); // second_chroma_qp_index_offset
+    w.finish()
+}
+
+#[test]
+fn a_picture_without_all_its_macroblocks_is_warned_about() {
+    for threads in [1, 3] {
+        for (coded, expected) in [(2, vec![]), (1, vec![Warning::MissingMacroblocks])] {
+            let found = warnings(monochrome_sps(2, 1, 0), pps(), threads, |w| {
+                for _ in 0..coded {
+                    w.ue(3).se(0).u(1, 1); // I_16x16_2_0_0
+                }
+            });
+            assert_eq!(found, expected, "{coded} macroblocks, {threads} threads");
+        }
+    }
+}
+
+/// Macroblock `addr`, I_NxN without a residual: the first of its 16 or 4
+/// blocks has `mode`, and the others DC.
+fn intra_nxn(w: &mut Writer, blocks: usize, mode: u32, addr: usize) {
+    w.ue(0); // I_NxN
+    if blocks == 4 {
+        w.flag(true); // transform_size_8x8_flag
+    }
+    let side = if blocks == 4 { 2 } else { 4 };
+    let mut modes = [[2u32; 4]; 4];
+    for block in 0..blocks {
+        let (x, y) = if side == 2 {
+            (block % 2, block / 2)
+        } else {
+            (
+                (block & 1) | ((block >> 1) & 2),
+                ((block >> 1) & 1) | ((block >> 2) & 2),
+            )
+        };
+        let wanted = if block == 0 { mode } else { 2 };
+        let left = if x > 0 { modes[y][x - 1] } else { 2 };
+        let top = if y > 0 { modes[y - 1][x] } else { 2 };
+        let predicted = if y == 0 || x == 0 && addr == 0 {
+            2
+        } else {
+            left.min(top)
+        };
+        modes[y][x] = wanted;
+        if wanted == predicted {
+            w.flag(true);
+        } else {
+            let rem = if wanted < predicted {
+                wanted
+            } else {
+                wanted - 1
+            };
+            w.flag(false).u(3, rem);
+        }
+    }
+    w.ue(1); // coded_block_pattern: codeNum 1, 0 for intra in (b)
+}
+
+#[test]
+fn an_intra_prediction_from_missing_samples_is_warned_about() {
+    // Macroblocks 0 and 1 of one row: the first has no neighbour, and the
+    // second only the one on its left.
+    let check =
+        |name: &str, usable: [bool; 2], pps: fn() -> Vec<u8>, mb: &dyn Fn(&mut Writer, usize)| {
+            for (addr, usable) in usable.into_iter().enumerate() {
+                let expected = if usable {
+                    vec![]
+                } else {
+                    vec![Warning::IntraPrediction]
+                };
+                for threads in [1, 3] {
+                    let found = warnings(monochrome_sps(2, 1, 0), pps(), threads, |w| {
+                        for at in 0..2 {
+                            if at == addr {
+                                mb(w, addr);
+                            } else {
+                                w.ue(3).se(0).u(1, 1);
+                            }
+                        }
+                    });
+                    assert_eq!(found, expected, "{name}, macroblock {addr}");
+                }
+            }
+        };
+    for (mode, usable) in [
+        (0, [false, false]),
+        (1, [false, true]),
+        (2, [true, true]),
+        (3, [false, false]),
+    ] {
+        check(&format!("Intra_16x16 {mode}"), usable, pps, &|w, _| {
+            w.ue(1 + mode).se(0).u(1, 1);
+        });
+    }
+    for mode in 0..9 {
+        // The first block's mode; DC is predicted for it. The others take
+        // DC, which their neighbours predict or not.
+        let usable = [mode == 2, matches!(mode, 1 | 2 | 8)];
+        for (blocks, pps) in [(16, pps as fn() -> Vec<u8>), (4, pps_with_8x8)] {
+            check(
+                &format!("{blocks} blocks, {mode}"),
+                usable,
+                pps,
+                &|w, addr| {
+                    intra_nxn(w, blocks, mode, addr);
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn an_intra_prediction_from_a_missing_corner_is_warned_about() {
+    // Of four macroblocks, the first is a slice of its own. The last then has
+    // neighbours on its left and above, but none at its corner.
+    for (blocks, pps) in [(16, pps as fn() -> Vec<u8>), (4, pps_with_8x8)] {
+        for mode in 2..9 {
+            let mut decoder = Decoder::new(Limits::default());
+            let dc = |w: &mut Writer| {
+                w.ue(3).se(0).u(1, 1);
+            };
+            for (kind, payload) in [
+                (7, monochrome_sps(2, 2, 0)),
+                (8, pps()),
+                (5, idr_i_slice_from(0, dc)),
+                (
+                    5,
+                    idr_i_slice_from(1, |w| {
+                        dc(w);
+                        dc(w);
+                        intra_nxn(w, blocks, mode, 3);
+                    }),
+                ),
+            ] {
+                feed(&mut decoder, 3, kind, payload).expect("the stream decodes");
+            }
+            decoder.flush().expect("flush");
+            assert_eq!(decoder.take_pictures().len(), 1);
+            let expected = if matches!(mode, 4..=6) {
+                vec![Warning::IntraPrediction]
+            } else {
+                vec![]
+            };
+            assert_eq!(decoder.warnings(), expected, "{blocks} blocks, {mode}");
+        }
+    }
+}
+
+#[test]
+fn a_slice_that_ends_beside_its_stop_bit_is_warned_about() {
+    let check = |pps: Vec<u8>, slice: Vec<u8>, expected: &[Warning]| {
+        for threads in [1, 3] {
+            let mut decoder = Decoder::new(Limits::default()).with_threads(threads);
+            for (kind, payload) in [
+                (7, monochrome_sps(1, 1, 0)),
+                (8, pps.clone()),
+                (5, slice.clone()),
+            ] {
+                feed(&mut decoder, 3, kind, payload).expect("the stream decodes");
+            }
+            decoder.flush().expect("flush");
+            assert_eq!(decoder.take_pictures().len(), 1);
+            assert_eq!(decoder.warnings(), expected);
+        }
+    };
+    // The coeff_token of the only block is a 1. Without it, the stop bit is
+    // read for it.
+    let whole = idr_i_slice(|w| {
+        w.ue(3).se(0).u(1, 1);
+    });
+    let cut = idr_i_slice(|w| {
+        w.ue(3).se(0);
+    });
+    check(pps(), whole, &[]);
+    check(pps(), cut, &[Warning::SliceEnd]);
+    let mut slice = idr_i_slice(|w| {
+        w.align_one();
+        let mut first = Arithmetic::new(w);
+        first.lps(22);
+        first.terminate(true);
+        w.u(1, 1).align_zero().bytes(&pcm_samples(0)[..256]);
+        Arithmetic::new(w).terminate(true);
+    });
+    check(pps_with_cabac(), slice.clone(), &[]);
+    slice.push(0x80);
+    check(pps_with_cabac(), slice, &[Warning::SliceEnd]);
+}
+
+#[test]
+fn a_chroma_prediction_from_missing_samples_is_warned_about() {
+    for (mode, usable) in [(0, true), (1, false), (2, false), (3, false)] {
+        let found = warnings(sps(1, 1, None), pps(), 1, |w| {
+            w.ue(3).ue(mode).se(0).u(1, 1);
+        });
+        let expected = if usable {
+            vec![]
+        } else {
+            vec![Warning::IntraPrediction]
+        };
+        assert_eq!(found, expected, "intra_chroma_pred_mode {mode}");
+    }
+}
+
+#[test]
+fn usability_information_that_cannot_be_read_is_warned_about() {
+    // The parameter set of `monochrome_sps`, whose last bit says that
+    // vui_parameters() follows.
+    let with_vui = |vui: fn(&mut Writer)| {
+        let mut w = Writer::default();
+        w.u(8, 100).u(8, 0).u(8, 40);
+        w.ue(0).ue(0).ue(0).ue(0).flag(false).flag(false);
+        w.ue(0).ue(0).ue(2).ue(1).flag(false).ue(0).ue(0);
+        w.flag(true).flag(true).flag(false).flag(true);
+        vui(&mut w);
+        w.finish()
+    };
+    let empty = with_vui(|w| {
+        w.u(9, 0);
+    });
+    let buffers = with_vui(|w| {
+        w.u(5, 0).flag(true); // nal_hrd_parameters_present_flag
+        w.ue(32); // cpb_cnt_minus1
+    });
+    for (sps, expected) in [
+        (empty, vec![]),
+        (buffers, vec![Warning::UsabilityInformation]),
+    ] {
+        let found = warnings(sps, pps(), 1, |w| {
+            w.ue(3).se(0).u(1, 1);
+        });
+        assert_eq!(found, expected);
+    }
 }

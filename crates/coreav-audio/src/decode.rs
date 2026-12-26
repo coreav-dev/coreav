@@ -153,6 +153,9 @@ pub struct Options {
     /// length, and FLAC has no padding (FLAC in ISOBMFF section 3.3.4).
     /// Default `false`: the packet's every sample.
     pub trim_last_packet: bool,
+    /// Takes an AAC packet with whole bytes after its last element for a
+    /// damaged one. Default `false`: they are ignored.
+    pub strict: bool,
 }
 
 impl Default for Options {
@@ -166,6 +169,7 @@ impl Default for Options {
             unscaled_mix: false,
             skip_leading_silence: false,
             trim_last_packet: false,
+            strict: false,
         }
     }
 }

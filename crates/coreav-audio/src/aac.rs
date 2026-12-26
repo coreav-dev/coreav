@@ -10,6 +10,8 @@ pub(crate) struct AacDecoder {
     decoder: coreav_aac::Decoder,
     /// The last packet was not decoded: it overlaps with one passed over.
     lacks_history: bool,
+    /// [`crate::Options::strict`].
+    strict: bool,
 }
 
 /// The configuration of a track, as its container gives it.
@@ -33,6 +35,7 @@ impl AacDecoder {
         source: Source<'_>,
         first: Option<&[u8]>,
         limits: &Limits,
+        strict: bool,
     ) -> Result<Self, Error> {
         let aac_limits = coreav_aac::Limits {
             max_channels: usize::try_from(limits.max_channels).unwrap_or(usize::MAX),
@@ -59,6 +62,7 @@ impl AacDecoder {
         let decoder = Self {
             decoder: coreav_aac::Decoder::new(&config),
             lacks_history: false,
+            strict,
         };
         // Implicit SBR signalling: the first packet's fill elements. The
         // trial decode is on a copy, so the stream starts from a reset
@@ -119,6 +123,12 @@ impl AacDecoder {
         let decoded = self.decoder.decode(data, out);
         self.lacks_history = matches!(decoded, Err(coreav_aac::Error::PassedOver));
         let decoded = decoded.map_err(convert)?;
+        if self.strict && decoded.trailing_bytes > 0 {
+            return Err(Error::Invalid("bytes after the last AAC element"));
+        }
+        if self.strict && decoded.tns_order_capped {
+            return Err(Error::Invalid("a TNS filter of too high an order"));
+        }
         Ok(decoded.samples as u64)
     }
 }

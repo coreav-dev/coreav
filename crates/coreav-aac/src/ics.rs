@@ -159,6 +159,8 @@ pub(crate) struct Tns {
     pub(crate) present: bool,
     pub(crate) filters: [[TnsFilter; 3]; 8],
     pub(crate) count: [u8; 8],
+    /// A coded order was above TNS_MAX_ORDER.
+    pub(crate) capped: bool,
 }
 
 impl Tns {
@@ -213,6 +215,7 @@ impl Tns {
             (2, 6, 5, TNS_MAX_ORDER_LONG)
         };
         self.present = true;
+        self.capped = false;
         for w in 0..windows {
             let count = bits.read(filt_bits) as usize;
             if let Some(slot) = self.count.get_mut(w) {
@@ -225,6 +228,7 @@ impl Tns {
             for f in 0..count {
                 let length = bits.read(length_bits) as usize;
                 let order = bits.read(order_bits) as usize;
+                self.capped |= order > max_order;
                 let mut filter = TnsFilter {
                     length,
                     order: order.min(max_order),

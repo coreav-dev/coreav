@@ -6,7 +6,7 @@
 use coreav_kernels_h264::{BlockMut, ChromaIntraMut, IntraAvail, IntraMut, Kernels};
 
 use crate::error::Result;
-use crate::mb::{MbKind, SliceDecoder, raster};
+use crate::mb::{MbKind, SliceDecoder, blk_xy, raster};
 use crate::params::{LevelScale, Pps};
 use crate::tables as t;
 
@@ -277,9 +277,58 @@ impl<'a, K: Kernels> SliceDecoder<'a, K> {
         }
     }
 
+    /// Whether the intra macroblock predicts from samples that are not
+    /// available, given whether those of macroblocks A, B and D are
+    /// (clauses 8.3.1.2, 8.3.2.2, 8.3.3 and 8.3.4). Missing top right
+    /// samples have a substitute.
+    #[cold]
+    fn predicts_from_unavailable(&self, a: bool, b: bool, d: bool) -> bool {
+        // Of a block in column x and row y of the macroblock's blocks.
+        let block = |mode: u8, x: usize, y: usize| {
+            let (left, top) = (x > 0 || a, y > 0 || b);
+            let corner = match (x, y) {
+                (0, 0) => d,
+                (0, _) => a,
+                (_, 0) => b,
+                _ => true,
+            };
+            match mode {
+                0 | 3 | 7 => !top,
+                1 | 8 => !left,
+                2 => false,
+                _ => !(left && top && corner),
+            }
+        };
+        let modes = self.mb.modes.iter().enumerate();
+        let luma = match self.mb.kind {
+            MbKind::I4x4 => modes.take(16).any(|(blk, &mode)| {
+                let (x, y) = blk_xy(blk);
+                block(mode, x, y)
+            }),
+            MbKind::I8x8 => modes.take(4).any(|(b8, &mode)| block(mode, b8 % 2, b8 / 2)),
+            MbKind::I16x16 => match self.mb.i16_mode {
+                0 => !b,
+                1 => !a,
+                2 => false,
+                _ => !(a && b && d),
+            },
+            _ => return false,
+        };
+        luma || match self.mb.chroma_mode {
+            0 => false,
+            1 => !a,
+            2 => !b,
+            _ => !(a && b && d),
+        }
+    }
+
     /// Intra prediction and residual of the current macroblock
     /// (clauses 8.3 and 8.5).
     pub(crate) fn reconstruct_intra(&mut self) -> Result<()> {
+        let [a, b, _, d] = self.intra_neighbours();
+        if !(a && b && d) {
+            self.bad_intra |= self.predicts_from_unavailable(a, b, d);
+        }
         let stride = self.stride;
         let qp = self.qp;
         match self.mb.kind {

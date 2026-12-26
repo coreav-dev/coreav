@@ -900,7 +900,7 @@ impl<'scope> Stream<'scope> {
                 } else {
                     aac::Source::Config(config)
                 };
-                let decoder = AacDecoder::new(source, first, limits)?;
+                let decoder = AacDecoder::new(source, first, limits, options.strict)?;
                 let format = StreamFormat {
                     codec,
                     sample_rate: decoder.config().sample_rate(),
