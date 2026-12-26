@@ -784,10 +784,19 @@ impl Scheduler {
         true
     }
 
-    pub(super) fn full(&self, threads: usize) -> bool {
+    pub(super) fn oldest(&self) -> Option<u64> {
+        self.jobs.first().map(|job| job.index)
+    }
+
+    /// The most pictures that may be decoded at once.
+    fn pictures(&self, threads: usize) -> usize {
         #[cfg(feature = "native-hevc-rows-private")]
         let threads = self.rows().map_or(threads, |rows| rows.plan.workers);
-        self.jobs.len() >= threads
+        threads
+    }
+
+    pub(super) fn full(&self, threads: usize) -> bool {
+        self.jobs.len() >= self.pictures(threads)
     }
 
     pub(super) fn release_tiles(&mut self) {
@@ -1258,7 +1267,7 @@ impl Scheduler {
     ) -> Result<()> {
         if self.full(limits.threads) {
             crate::thread_diagnostic!(barrier WindowFull);
-            self.drain(summary, remaining, None)?;
+            self.drain(summary, remaining, self.oldest())?;
         }
         #[cfg(feature = "native-hevc-rows-private")]
         let tiles = self
@@ -1269,9 +1278,10 @@ impl Scheduler {
                 plan.lag != 0 && plan.workers > 1 && limits.threads > 1 && info.tiles && !info.wpp
             })
             .map_or(Ok((1, 0)), |plan| {
-                (plan.workers - 1)
+                let workers = plan.workers.min(limits.threads);
+                (workers - 1)
                     .checked_mul(plan.job_bytes)
-                    .map(|grant| (plan.workers, grant))
+                    .map(|grant| (workers, grant))
                     .ok_or(Error::Limit("reconstruction_memory"))
             })?;
         #[cfg(not(feature = "native-hevc-rows-private"))]
@@ -1421,7 +1431,7 @@ impl Scheduler {
             origin: identity.origin,
             exclusive: tiles.0 > 1,
         };
-        if limits.threads > 1 && background < limits.threads {
+        if limits.threads > 1 && background < limits.threads.max(self.pictures(limits.threads)) {
             let owner = Arc::new(Mutex::new(Some(work)));
             let worker = Arc::clone(&owner);
             let spawn = || {

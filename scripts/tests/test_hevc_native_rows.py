@@ -47,6 +47,23 @@ class NativeRows(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 threading.native_receipt(self.encoded(changed), 4, check=True)
 
+    def test_a_spare_picture_needs_workers_on_every_cpu(self):
+        for host, accepted in ((4, True), (8, False)):
+            records = self.receipt()
+            records[-1].update(host_threads=host, max_workers=5)
+            records[-1]['admissions'][0].update(ceiling=5, workers=5, lag=4)
+            with self.subTest(host=host):
+                if accepted:
+                    threading.native_receipt(self.encoded(records), 4, check=True)
+                else:
+                    with self.assertRaises(ValueError):
+                        threading.native_receipt(self.encoded(records), 4, check=True)
+        records = self.receipt()
+        records[-1].update(host_threads=4)
+        records[-1]['admissions'][0].update(ceiling=6)
+        with self.assertRaises(ValueError):
+            threading.native_receipt(self.encoded(records), 4, check=True)
+
     def test_counter_types_admission_bytes_and_timed_hashing_fail_closed(self):
         mutations = [lambda row: row.update(requested_threads=8),
                      lambda row: row.update(max_workers=5),

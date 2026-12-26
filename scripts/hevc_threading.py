@@ -39,6 +39,12 @@ DIAGNOSTIC_KEYS = frozenset(('barrier_' + name) for name in (
 ))
 
 
+def picture_limit(record):
+    """One picture more than workers may be decoded at once when the workers cover every CPU."""
+    limit = record['thread_limit']
+    return limit + 1 if record['host_threads'] <= limit < 16 and limit > 1 else limit
+
+
 def diagnostic_record(data):
     if not isinstance(data, dict):
         raise ValueError('diagnostic_record_missing')
@@ -333,7 +339,7 @@ def native_receipt(stdout, threads, *, check):
                         'native_rows_counts')
     conformance.require(record['requested_threads'] == threads and record['host_threads'] > 0
                         and record['thread_limit'] == min(threads or 16, record['host_threads'], 16)
-                        and 1 <= record['max_workers'] <= record['thread_limit']
+                        and 1 <= record['max_workers'] <= picture_limit(record)
                         and 0 < record['pictures'] <= record['decoded_pictures'] and record['bins'] > 0
                         and 0 <= record['frame_parallel_pictures'] <= record['parallel_pictures']
                         <= record['decoded_pictures'] and record['frame_parallel_pictures'] != 1
@@ -365,7 +371,8 @@ def native_receipt(stdout, threads, *, check):
         conformance.require(isinstance(admission, dict)
                             and all(type(admission.get(key)) is int and admission[key] >= 0 for key in
                                     ('ceiling', 'workers', 'lag', 'frame_bytes', 'reserved_bytes', 'limit_bytes', 'sps_id'))
-                            and 1 <= admission['workers'] <= admission['ceiling'] == record['thread_limit']
+                            and 1 <= admission['workers'] <= admission['ceiling']
+                            and record['thread_limit'] <= admission['ceiling'] <= picture_limit(record)
                             and admission['lag'] < admission['workers'] and admission['frame_bytes'] > 0
                             and admission['limit_bytes'] == record['max_memory_bytes']
                             and admission['reserved_bytes'] + admission['lag'] * admission['frame_bytes']

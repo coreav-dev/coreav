@@ -57,7 +57,8 @@ impl Delivery for RowsOutput<'_> {
 /// Independent admission, live-memory and entropy-work limits for a complete stream.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeLimits {
-    /// Requested reconstruction workers, bounded to one through sixteen and available CPUs.
+    /// Requested reconstruction workers, bounded to one through sixteen and available CPUs. When
+    /// they cover every CPU, one more large picture may be decoded at once.
     pub threads: usize,
     /// Header admission, including the stream-wide coded-picture limit.
     pub headers: Limits,
@@ -1211,10 +1212,11 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 .full(self.pictures.limits.threads)
             {
                 crate::thread_diagnostic!(barrier WindowFull);
+                let oldest = self.pictures.frame.scheduler.oldest();
                 self.pictures.frame.scheduler.drain(
                     &mut self.pictures.summary,
                     &mut self.pictures.stream_remaining,
-                    None,
+                    oldest,
                 )?;
                 dpb.unshare();
             }

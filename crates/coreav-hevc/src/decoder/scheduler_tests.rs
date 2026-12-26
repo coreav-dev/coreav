@@ -2461,3 +2461,125 @@ fn published_rows_follow_a_change_of_bit_depth() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "native-hevc-rows-private")]
+type Crowded = (Option<(usize, usize)>, Vec<usize>, Vec<Output>);
+
+/// Decodes `nals` with four threads. Returns the plan in use, and how many pictures were in
+/// progress beside the one being read, for each NAL unit.
+#[cfg(feature = "native-hevc-rows-private")]
+fn crowded(nals: &[Vec<u8>], max_memory_bytes: usize, spare: bool) -> Result<Crowded> {
+    super::super::rows::SPARE_PICTURE.set(Some(spare));
+    let mut decoder = test_decoder(DecodeLimits {
+        threads: 4,
+        max_memory_bytes,
+        ..DecodeLimits::default()
+    });
+    let mut sink = NativeRowsSink {
+        headers: Vec::new(),
+        output: Vec::new(),
+        packet: nals.iter().map(|nal| nal.len() + 4).sum(),
+    };
+    let (mut plan, mut progress) = (None, Vec::new());
+    let result = (|| {
+        let mut started = 0;
+        for nal in nals {
+            started += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+            let picture = started.saturating_sub(1);
+            decoder.read_nal_rows(nal, Some(picture as i64), Some(picture), &mut sink)?;
+            if let Some(session) = decoder.session.first() {
+                let scheduler = &session.pictures.frame.scheduler;
+                plan = scheduler
+                    .rows()
+                    .map(|rows| (rows.plan.workers, rows.plan.lag));
+                assert!(scheduler.jobs.iter().all(|job| job.handle.is_some()));
+                progress.push(scheduler.jobs.len());
+            }
+        }
+        decoder.finish_rows(&mut sink)
+    })();
+    super::super::rows::SPARE_PICTURE.set(None);
+    result.map(|_| (plan, progress, sink.output))
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn a_spare_picture_is_decoded_beside_one_per_cpu() -> Result<()> {
+    let nals = stream_pictures(false, 1, 3, 12)?;
+    let (serial, expected, _) = decode_rows(&nals, DecodeLimits::default(), false);
+    serial?;
+    assert_eq!(expected.len(), 13);
+    for (spare, pictures) in [(true, 5), (false, 4)] {
+        let (plan, progress, output) = crowded(&nals, 8 << 30, spare)?;
+        assert_eq!(plan, Some((pictures, pictures - 1)), "spare={spare}");
+        let full = progress.iter().position(|&jobs| jobs == pictures - 1);
+        let rest = &progress[full.ok_or(Error::Internal("pictures_in_progress"))?..];
+        assert!(rest.len() > pictures, "spare={spare} {progress:?}");
+        assert!(
+            rest.iter().all(|&jobs| jobs == pictures - 1),
+            "spare={spare} {progress:?}"
+        );
+        assert_eq!(output, expected, "spare={spare}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn a_spare_picture_takes_no_memory_that_the_others_need() -> Result<()> {
+    let nals = stream_pictures(true, 1, 3, 6)?;
+    let plan = |limit, spare| crowded(&nals, limit, spare).map(|(plan, ..)| plan);
+    let least = |accepted: &dyn Fn(usize) -> bool| {
+        let (mut low, mut high) = (0, 8 << 30);
+        assert!(accepted(high));
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if accepted(middle) {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
+    };
+    let any = least(&|limit| plan(limit, false).is_ok());
+    let four = least(&|limit| plan(limit, false) == Ok(Some((4, 3))));
+    let five = least(&|limit| plan(limit, true) == Ok(Some((5, 4))));
+    assert!(any < four && four < five);
+    let largest = 8192 * 4352 * 3;
+    assert!(five > 6 * largest + 4 * largest);
+    assert!(plan(any - 1, true).is_err());
+    let step = ((five - any) / 97).max(1);
+    for limit in (any..five).step_by(step).chain([four - 1, four, five - 1]) {
+        assert_eq!(plan(limit, true)?, plan(limit, false)?, "limit={limit}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
+fn tiled_pictures_use_no_more_threads_after_a_spare_picture() -> Result<()> {
+    let tiles = raster::Tiles {
+        rows: 8,
+        across: true,
+        dependent: false,
+    };
+    let parts = [None, Some(tiles)]
+        .map(|tiles| raster::stream_tiles(false, 8, 4, tiles))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let nals = joined(&parts);
+    let limits = |threads| DecodeLimits {
+        threads,
+        max_memory_bytes: 8 << 30,
+        ..DecodeLimits::default()
+    };
+    let (serial, expected, _) = decode_rows(&nals, limits(1), false);
+    serial?;
+    super::super::rows::SPARE_PICTURE.set(Some(true));
+    let (summary, output, _) = decode_rows(&nals, limits(4), true);
+    super::super::rows::SPARE_PICTURE.set(None);
+    assert_eq!(output, expected);
+    assert_eq!(summary?.max_workers, 4);
+    Ok(())
+}

@@ -76,6 +76,9 @@ Combination validates every predictor against the internal range first, as befor
 - **Copying whole-sample blocks row by row without the column kernels.** It gained nothing on top of the byte filters (0.989 with it and 0.988 without it, in two pooled runs).
 - **Fewer prefetches.** On top of the byte filters, leaving out the output prefetch took 1.009 of the time and leaving out both took 1.009, and input d04 became 8 to 11% slower. Prefetching the chroma references before the luma filter took about 3.5% longer.
 - **Inlining the small functions of the block walk** (`rejected/hevc-inline-control`). Nineteen functions were always inlined, the same ones that a profile-guided build inlines. With one thread, three code layouts took 1.002, 1.002 and 0.998 of the time of the code before it (1.0005 pooled, 95% interval 0.997 to 1.004), and the full comparison took 0.996 (0.991 to 1.002). With default threads it took 0.991 (0.986 to 0.997). Input d12 became 2.3% slower with one thread.
+- **Publishing rows sooner.** A row of tree blocks is published once the row below it is reconstructed. All but about its last eight lines could be published before that. Row timings recorded on the benchmark inputs were replayed with that change: the four slowest inputs took 1.002 of the time, and 1.001 with no waiting for reference rows at all. The number of pictures in progress sets the limit, not the waiting.
+- **Two more pictures than CPUs.** On the four slowest inputs with four CPUs, six pictures took 0.935 of the time and five took 0.936, with 30% and 22% more peak memory.
+- **Waiting only for the oldest picture when the window is full, with no more pictures than CPUs.** It took 0.998 of the time on the four slowest inputs and 0.991 on all 23. It is part of [the spare picture](hevc-frame-threading.md#a-spare-picture).
 
 ## Where the remaining time goes
 

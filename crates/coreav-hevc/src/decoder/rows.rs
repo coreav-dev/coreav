@@ -38,10 +38,15 @@ pub(super) struct Rows {
     pub(super) reconciled: u64,
 }
 
-pub(super) struct Admission<'a> {
+#[derive(Clone, Copy)]
+pub(super) struct Admission {
     pub(super) info: PictureInfo,
-    pub(super) sps: &'a Sps,
+    pub(super) ctus: usize,
+    /// The most pictures that the stream keeps for reference or output.
+    pub(super) dpb: usize,
     pub(super) limits: DecodeLimits,
+    /// The most pictures that may be decoded at once.
+    pub(super) pictures: usize,
     pub(super) fixed: usize,
     pub(super) sink: SinkCost,
     pub(super) allow_zero: bool,
@@ -65,7 +70,67 @@ fn frame_bytes(info: PictureInfo) -> Result<usize> {
         .ok_or(Error::Limit("reconstruction_memory"))
 }
 
-impl Admission<'_> {
+#[cfg(test)]
+thread_local! {
+    /// Replaces the answer of [`spare_picture`], which depends on the host.
+    pub(super) static SPARE_PICTURE: core::cell::Cell<Option<bool>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// The luma samples from which a picture is worth decoding beside one picture per CPU.
+const SPARE_PICTURE_SAMPLES: usize = 1920 * 1080;
+
+/// Whether one more picture than `threads` may be decoded at once. Pictures that wait for rows of
+/// their references leave CPUs idle, which another picture can use. A caller that asks for fewer
+/// threads than there are CPUs gets no more than it asked for.
+fn spare_picture(info: PictureInfo, threads: usize, cpus: usize) -> bool {
+    !info.tiles
+        && !info.wpp
+        && (cpus..16).contains(&threads)
+        && info.width as usize * info.height as usize >= SPARE_PICTURE_SAMPLES
+}
+
+fn dpb_capacity(sps: &Sps) -> Result<usize> {
+    sps.max_dpb
+        .get(sps.sub_layers as usize)
+        .filter(|n| **n != 0)
+        .map(|n| *n as usize)
+        .ok_or(Error::Internal("row_dpb_capacity"))
+}
+
+impl Admission {
+    /// Whether the stream could go on with any picture size up to level 6.2 (A.4.1) while the
+    /// caller has yet to take every frame that this plan holds back. Smaller pictures may be kept
+    /// in larger numbers, but not in more memory (A.4.2).
+    fn leaves_room_for_any_level(&self) -> Result<bool> {
+        let info = PictureInfo {
+            width: 8192,
+            height: 4352,
+            visible_width: 8192,
+            visible_height: 4352,
+            bit_depth: 10,
+            ctb_log2: 4,
+            ..self.info
+        };
+        let held = (self.pictures - 1)
+            .checked_mul(frame_bytes(info)?)
+            .ok_or(Error::Limit("reconstruction_memory"))?;
+        let largest = Self {
+            info,
+            ctus: (info.width / 16 * (info.height / 16)) as usize,
+            dpb: 6,
+            sink: SinkCost {
+                queued_frames: self.sink.queued_frames.max(self.pictures - 1),
+                debt_peak_bytes: held,
+                ..self.sink
+            },
+            allow_zero: true,
+            positive: false,
+            ..*self
+        };
+        Ok(largest.choose(None)?.is_some())
+    }
+
     fn output_records(&self) -> Result<usize> {
         let pending = usize::try_from(self.sink.max_pending_bytes)
             .map_err(|_| Error::Limit("reconstruction_memory"))?;
@@ -84,15 +149,8 @@ impl Admission<'_> {
             .checked_mul(self.info.height as usize)
             .ok_or_else(overflow)?;
         let frame_bytes = frame_bytes(self.info)?;
-        let capacity = continuation_capacity(self.info, self.sps.ctu_count as usize)?;
-        let dpb = self
-            .sps
-            .max_dpb
-            .get(self.sps.sub_layers as usize)
-            .copied()
-            .filter(|n| *n != 0)
-            .ok_or(Error::Internal("row_dpb_capacity"))? as usize;
-        let ctus = self.sps.ctu_count as usize;
+        let capacity = continuation_capacity(self.info, self.ctus)?;
+        let (ctus, dpb) = (self.ctus, self.dpb);
         let nal = self
             .limits
             .headers
@@ -109,7 +167,7 @@ impl Admission<'_> {
                 .ok_or_else(overflow)?,
         ])?;
         let pending_bytes = usize::try_from(self.sink.max_pending_bytes).map_err(|_| overflow())?;
-        let ceiling = self.limits.threads.clamp(1, 16);
+        let ceiling = self.pictures;
         let count = self.output_records()?;
         let queue = self
             .sink
@@ -566,8 +624,10 @@ impl<F: super::Delivery> super::Observer<'_, F> {
                 .cost(0, frame_bytes)?;
             let initial = Admission {
                 info: input.picture,
-                sps: input.sps,
+                ctus: input.sps.ctu_count as usize,
+                dpb: dpb_capacity(input.sps)?,
                 limits: self.pictures.limits,
+                pictures: self.pictures.limits.threads.clamp(1, 16),
                 fixed: self.fixed,
                 sink,
                 allow_zero: false,
@@ -625,15 +685,34 @@ impl<F: super::Delivery> super::Observer<'_, F> {
         if !qualified && debt == 0 {
             return Ok(());
         }
-        let admission = Admission {
+        let mut admission = Admission {
             info: input.picture,
-            sps: input.sps,
+            ctus: input.sps.ctu_count as usize,
+            dpb: dpb_capacity(input.sps)?,
             limits: self.pictures.limits,
+            pictures: self.pictures.limits.threads.clamp(1, 16),
             fixed: self.fixed,
             sink,
             allow_zero: debt != 0,
             positive: qualified,
         };
+        let cpus = std::thread::available_parallelism().map_or(usize::MAX, usize::from);
+        let spare = spare_picture(input.picture, admission.pictures, cpus);
+        #[cfg(test)]
+        let spare = SPARE_PICTURE.get().unwrap_or(spare);
+        if spare {
+            let more = Admission {
+                pictures: admission.pictures + 1,
+                ..admission
+            };
+            if more
+                .choose(None)
+                .is_ok_and(|plan| plan.is_some_and(|plan| plan.lag + 1 == more.pictures))
+                && more.leaves_room_for_any_level().unwrap_or(false)
+            {
+                admission = more;
+            }
+        }
         let mut pending = Vec::new();
         let mut plan = None;
         let mut owner = None;
@@ -643,7 +722,7 @@ impl<F: super::Delivery> super::Observer<'_, F> {
         let mut peak = 0;
         let reservation = (|| {
             pending
-                .try_reserve_exact(self.pictures.limits.threads.clamp(1, 16))
+                .try_reserve_exact(admission.pictures)
                 .map_err(|_| Error::Limit("picture_allocation"))?;
             let pending_bytes = pending
                 .capacity()
@@ -653,7 +732,7 @@ impl<F: super::Delivery> super::Observer<'_, F> {
                 .pictures
                 .frame
                 .scheduler
-                .reserve_row_jobs(self.pictures.limits.threads.clamp(1, 16))?;
+                .reserve_row_jobs(admission.pictures)?;
             let codec_bytes = self
                 .codec_bytes(dpb, input.scratch_bytes)?
                 .checked_add(pending_bytes)
@@ -743,6 +822,116 @@ impl<F: super::Delivery> super::Observer<'_, F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spare_picture_needs_large_untiled_pictures_and_every_cpu() {
+        let info = PictureInfo {
+            width: 1920,
+            height: 1080,
+            visible_width: 1920,
+            visible_height: 1080,
+            bit_depth: 8,
+            profile_idc: 1,
+            ctb_log2: 6,
+            tiles: false,
+            wpp: false,
+            conformance_window: [0; 4],
+            vui: Default::default(),
+        };
+        for threads in 2..=15 {
+            assert!(spare_picture(info, threads, threads));
+            assert!(!spare_picture(info, threads, threads + 1));
+        }
+        assert!(!spare_picture(info, 16, 16));
+        for other in [
+            PictureInfo {
+                height: 1072,
+                ..info
+            },
+            PictureInfo {
+                tiles: true,
+                ..info
+            },
+            PictureInfo { wpp: true, ..info },
+        ] {
+            assert!(!spare_picture(other, 4, 4));
+        }
+    }
+
+    #[test]
+    fn a_spare_picture_leaves_room_for_every_later_picture_size() -> Result<()> {
+        let largest = 8192 * 4352;
+        let admission = |width: u32, height: u32, dpb, max_memory_bytes, held| Admission {
+            info: PictureInfo {
+                width,
+                height,
+                visible_width: width,
+                visible_height: height,
+                bit_depth: 10,
+                profile_idc: 2,
+                ctb_log2: 4,
+                tiles: false,
+                wpp: false,
+                conformance_window: [0; 4],
+                vui: Default::default(),
+            },
+            ctus: (width.div_ceil(16) * height.div_ceil(16)) as usize,
+            dpb,
+            limits: DecodeLimits {
+                threads: 4,
+                max_memory_bytes,
+                ..DecodeLimits::default()
+            },
+            pictures: 5,
+            fixed: 0,
+            sink: SinkCost {
+                max_packet_bytes: 1 << 20,
+                max_nals: 4096,
+                max_pending_bytes: 1 << 30,
+                queue_capacity: 0,
+                queued_frames: held,
+                record_bytes: 512,
+                plane_records_bytes: 256,
+                owner_bytes: 4096,
+                debt_peak_bytes: held * largest * 3,
+            },
+            allow_zero: held != 0,
+            positive: false,
+        };
+        let fits = |limit| admission(1920, 1088, 6, limit, 0).leaves_room_for_any_level();
+        let (mut low, mut high) = (0, 8 << 30);
+        assert!(fits(high)?);
+        while low + 1 < high {
+            let middle = low + (high - low) / 2;
+            if fits(middle)? {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        for (width, height) in [
+            (8, 8),
+            (64, 64),
+            (1920, 1088),
+            (4096, 2176),
+            (8192, 2176),
+            (6144, 4352),
+            (8192, 4320),
+            (8192, 4352),
+            (16888, 2104),
+            (2104, 16888),
+        ] {
+            let dpb = match (width * height) as usize {
+                area if area <= largest / 4 => 16,
+                area if area <= largest / 2 => 12,
+                area if area <= largest / 4 * 3 => 8,
+                _ => 6,
+            };
+            let plan = admission(width, height, dpb, high, 4).choose(None)?;
+            assert!(plan.is_some(), "{width}x{height}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn virtual_receive_offsets_follow_unreturned_old_geometry_debt() -> Result<()> {

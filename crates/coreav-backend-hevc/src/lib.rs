@@ -35,7 +35,8 @@ pub struct NativeHevc {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NativeOptions {
     /// Reconstruction workers; `None` selects available host parallelism.
-    /// Counts are bounded to one through sixteen and reduced to fit memory.
+    /// Counts are bounded to one through sixteen and reduced to fit memory. When the workers cover
+    /// every CPU, one more large picture may be decoded at once and held back from the caller.
     pub threads: Option<usize>,
     /// Whether to compare each picture with the hash its SEI carries, and fail on a mismatch.
     /// Off by default, as in FFmpeg.
