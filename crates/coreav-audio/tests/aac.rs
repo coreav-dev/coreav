@@ -431,6 +431,72 @@ fn decodes_noise_bands_and_conceals_damaged_packets() {
     assert!(loud > x.len() / 4, "{loud} of {}", x.len());
 }
 
+#[test]
+fn bytes_after_the_last_element_are_damage_only_in_a_strict_decode() {
+    let mut frames: Vec<_> = stream(8, 2, 1);
+    let decode = |frames: &[Vec<u8>], strict: bool| {
+        let options = Options {
+            strict,
+            ..Options::default()
+        };
+        let limits = Limits {
+            max_decode_errors: 0,
+            ..Limits::default()
+        };
+        let file = aac_file(2, frames);
+        let mut sink = Keep::default();
+        let summary = decode(SliceSource::new(&file), &options, &limits, &mut sink);
+        summary.map(|summary| (summary.warnings, sink.bytes))
+    };
+    let clean = decode(&frames, false).unwrap();
+    assert_eq!(decode(&frames, true).unwrap(), clean);
+    // A silent frame: the noise of the others follows from their bytes.
+    frames[3].push(0);
+    assert_eq!(decode(&frames, false).unwrap(), clean);
+    assert!(decode(&frames, true).is_err());
+}
+
+#[test]
+fn a_tns_order_above_the_maximum_is_damage_only_in_a_strict_decode() {
+    for (order, sound) in [(12, true), (13, false)] {
+        let mut bits = Bits::default();
+        bits.put(0, 3); // ID_SCE
+        bits.put(0, 4);
+        bits.put(100, 8); // global_gain
+        bits.put(0, 11); // ics_info() of a long window without bands
+        bits.put(0, 1); // pulse_data_present
+        bits.put(1, 1); // tns_data_present
+        bits.put(1, 2); // n_filt
+        bits.put(0, 1); // coef_res: 3 bits
+        bits.put(4, 6); // length
+        bits.put(order, 5);
+        bits.put(0, 2); // direction, coef_compress
+        for _ in 0..order {
+            bits.put(1, 3);
+        }
+        bits.put(0, 1); // gain_control_data_present
+        bits.put(7, 3); // ID_END
+        let file = aac_file(1, &[bits.bytes]);
+        for strict in [false, true] {
+            let options = Options {
+                strict,
+                ..Options::default()
+            };
+            let limits = Limits {
+                max_decode_errors: 0,
+                ..Limits::default()
+            };
+            let decoded = decode(
+                SliceSource::new(&file),
+                &options,
+                &limits,
+                &mut Keep::default(),
+            );
+            assert_eq!(decoded.is_ok(), sound || !strict, "order {order}, {strict}");
+        }
+    }
+}
+
 /// Noise bands depend on the packet's position as well as its bytes: the
 /// same packet frame after frame decodes to different noise, not to a
 /// periodic signal.

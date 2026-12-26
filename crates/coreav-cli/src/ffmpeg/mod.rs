@@ -27,6 +27,7 @@ mod hls;
 mod image_capture;
 #[cfg(feature = "native-h264-encoder")]
 pub mod native_h264;
+mod null;
 mod pcm;
 mod raw_audio;
 mod several;
@@ -283,6 +284,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   a copy to .m3u8 (or -f hls): the same as HLS segments, with -hls_time,
     -hls_list_size and -start_number
   a copy of one audio stream to .m4a (or -f ipod): an audio extraction
+  -f null, also with -xerror: a check that H.264 and AAC in MP4 or MOV
+    decode without a fault; anything else is left to ffmpeg
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time
@@ -672,6 +675,12 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    if command.null {
+        if capture.is_some() || image_capture.is_some() || spooled.is_some() {
+            return Err(Refusal::not_native("-f null with a captured or stored input").into());
+        }
+        return null::run(&command);
+    }
     if let Some(hls) = command.hls {
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("HLS output of a captured or stored input").into());

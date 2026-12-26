@@ -633,6 +633,12 @@ pub(crate) struct SliceDecoder<'a, K: Kernels> {
     /// without reading the reference. A byte, so that the decoder's other
     /// fields keep their places (`docs/design/h264.md`, "Bundle 6").
     pub(crate) band_shift: u8,
+    /// Whether an intra macroblock predicted from samples that are not
+    /// available to it ([`crate::Warning::IntraPrediction`]).
+    pub(crate) bad_intra: bool,
+    /// Whether the last macroblock ended elsewhere than at the
+    /// rbsp_stop_one_bit ([`crate::Warning::SliceEnd`]).
+    pub(crate) bad_end: bool,
 }
 
 /// The lines macroblocks write and read are asked for a cache line ahead
@@ -1198,6 +1204,7 @@ impl<K: Kernels> SliceDecoder<'_, K> {
             let end = c.terminate();
             c.check()?;
             if end == 1 {
+                self.bad_end = !c.ended_with_data();
                 return Ok(());
             }
             addr += 1;
@@ -1252,6 +1259,7 @@ impl<K: Kernels> SliceDecoder<'_, K> {
                     self.decode_skip_run(tier, &mut addr, run, total)?;
                     more = s.w.pos() < stop;
                     if !more {
+                        self.bad_end = s.w.pos() != stop;
                         return Ok(());
                     }
                 }
@@ -1268,6 +1276,7 @@ impl<K: Kernels> SliceDecoder<'_, K> {
             more = s.w.pos() < stop;
             addr += 1;
         }
+        self.bad_end = s.w.pos() != stop;
         Ok(())
     }
 

@@ -256,6 +256,11 @@
     "several_inputs_leave_a_pipe_to_the_fallback",
     "several_inputs_refuse_what_would_differ"
   ],
+  "crates/coreav-cli/tests/ffmpeg_null.rs": [
+    "a_clean_input_is_decoded_natively",
+    "a_damaged_input_is_left_to_ffmpeg",
+    "what_is_not_only_decoding_is_left_to_ffmpeg"
+  ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz",
     "a_closed_reader_of_ogg_output_ends_it_quietly",
