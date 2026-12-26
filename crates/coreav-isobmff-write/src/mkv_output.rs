@@ -13,6 +13,7 @@ use coreav_mkv::write::{
 use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
+use std::sync::Arc;
 
 /// The description of a replacement's sample entry: its codec, media
 /// properties and decoder configuration.
@@ -72,8 +73,10 @@ pub struct SourceChapter {
     pub start_ns: u64,
     /// End in nanoseconds, not before the start.
     pub end_ns: u64,
-    /// Its tags, the title among them.
+    /// Its own tags, which come first.
     pub tags: Tags,
+    /// Its other tags, which can be one copy for many chapters.
+    pub shared_tags: Arc<Tags>,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -675,7 +678,7 @@ fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) 
 /// The tags of one part of the output.
 #[derive(Clone, Copy)]
 struct Section<'a> {
-    tags: &'a [(String, String)],
+    tags: [&'a [(String, String)]; 2],
     /// Whether the title among them is written, and whether the others are.
     title: bool,
     others: bool,
@@ -684,7 +687,7 @@ struct Section<'a> {
 impl<'a> Section<'a> {
     fn whole(tags: &'a [(String, String)]) -> Self {
         Self {
-            tags,
+            tags: [tags, &[]],
             title: true,
             others: true,
         }
@@ -698,7 +701,7 @@ impl<'a> Section<'a> {
                 self.others
             }
         };
-        self.tags.iter().filter(written)
+        self.tags.into_iter().flatten().filter(written)
     }
 }
 
@@ -719,13 +722,14 @@ fn fitting_chapters(
     let mut left = max.saturating_sub(count as u64 * ATOM_BYTES);
     let mut left_out = 0;
     let sections = chapters.iter().take(count).map(|chapter| {
-        let titles = chapter.tags.iter().filter(|(key, _)| is_title(key));
+        let tags = [&chapter.tags[..], &chapter.shared_tags];
+        let titles = tags.into_iter().flatten().filter(|(key, _)| is_title(key));
         let bytes = titles.map(|(_, title)| title.len() as u64).sum();
         let rest = left.checked_sub(bytes);
         left = rest.unwrap_or(0);
         left_out += usize::from(rest.is_none());
         Section {
-            tags: &chapter.tags,
+            tags,
             title: rest.is_some(),
             others: doc_type == DocType::Matroska,
         }

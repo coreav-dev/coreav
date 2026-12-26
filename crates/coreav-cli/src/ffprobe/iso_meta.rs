@@ -60,6 +60,7 @@ use coreav_isobmff::metadata::{
 use coreav_isobmff::{Error, FourCc, Limits, Movie, Source};
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 /// What `ffprobe` prints of a file's metadata.
 #[derive(Clone, Debug, Default)]
@@ -1454,6 +1455,7 @@ fn chapter(id: usize, den: i64, start: i64, end: i64, title: String) -> Chapter 
             ("end_time", time(end, 1, den)),
         ],
         tags: vec![("title".to_owned(), title)],
+        shared_tags: Arc::default(),
     }
 }
 

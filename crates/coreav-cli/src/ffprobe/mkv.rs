@@ -84,6 +84,7 @@ use coreav_isobmff::{Profile, Source};
 use coreav_mkv::{Allowlist, Codec, Encoding, Limits, Segment, SimpleTag, Track, TrackKind};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// `ffprobe`'s format name and long name for every Matroska and WebM file.
 const FORMAT_NAME: &str = "matroska,webm";
@@ -813,7 +814,13 @@ impl<'b> Dict<'b> {
                 self.index.insert(moved.to_ascii_lowercase(), i);
             }
         }
-        self.index.insert(lower, self.entries.len());
+        self.push(key, value);
+    }
+
+    /// Appends an entry whose key is new, without a charge.
+    fn push(&mut self, key: &str, value: &str) {
+        let index = self.entries.len();
+        self.index.insert(key.to_ascii_lowercase(), index);
         self.entries.push((key.to_owned(), value.to_owned()));
     }
 
@@ -857,6 +864,14 @@ struct Meta<'s> {
     budget: Budget,
 }
 
+/// The tags of a chapter, and what they count.
+struct ChapterTags {
+    entries: Arc<Vec<(String, String)>>,
+    replace_title: bool,
+    bytes: u64,
+    large_bytes: u64,
+}
+
 impl<'s> Meta<'s> {
     fn new(segment: &'s Segment) -> Self {
         let mut meta = Self {
@@ -885,6 +900,54 @@ impl<'s> Meta<'s> {
 
     fn dict(&self) -> Dict<'_> {
         Dict::new(&self.budget)
+    }
+
+    /// The tags of the chapter `uid`, and whether one of them takes the place
+    /// of its title. The chapters that the same tags name share one copy, which
+    /// is charged for each of them, as each has it in an output.
+    fn chapter_tags(
+        &'s self,
+        kept: &mut HashMap<(&'s [usize], bool), ChapterTags>,
+        uid: u64,
+        titled: bool,
+    ) -> (Arc<Vec<(String, String)>>, bool) {
+        let Some(named) = self.by_chapter.get(&uid) else {
+            return (Arc::default(), false);
+        };
+        let budget = &self.budget;
+        let (left, large_left) = (budget.left.get(), budget.large_left.get());
+        if let Some(tags) = kept.get(&(named.as_slice(), titled))
+            && let Some(left) = left.checked_sub(tags.bytes)
+            && let Some(large_left) = large_left.checked_sub(tags.large_bytes)
+        {
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            return (Arc::clone(&tags.entries), tags.replace_title);
+        }
+        let exceeded = budget.exceeded.replace(false);
+        let mut dict = self.dict();
+        self.add(&mut dict, &self.by_chapter, uid);
+        let replace_title = titled && dict.index.contains_key("title");
+        if replace_title {
+            // The tag moves the entry before it into the title's place.
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            dict = self.dict();
+            dict.push("title", "");
+            self.add(&mut dict, &self.by_chapter, uid);
+        }
+        let entries = Arc::new(dict.into_entries());
+        if budget.exceeded.replace(exceeded || budget.exceeded.get()) {
+            return (entries, replace_title);
+        }
+        let tags = ChapterTags {
+            entries: Arc::clone(&entries),
+            replace_title,
+            bytes: left - budget.left.get(),
+            large_bytes: large_left - budget.large_left.get(),
+        };
+        kept.insert((named, titled), tags);
+        (entries, replace_title)
     }
 
     /// Adds the simple tags of the tags `map` lists for `uid`.
@@ -1342,6 +1405,7 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
         .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
         .collect();
     let ends = super::chapter_ends(&times, duration);
+    let mut kept = HashMap::new();
     listed
         .into_iter()
         .zip(ends)
@@ -1350,7 +1414,11 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
             if let Some((title, _)) = chapter.displays.last() {
                 dict.set("title", title);
             }
-            meta.add(&mut dict, &meta.by_chapter, uid);
+            let mut tags = dict.into_entries();
+            let (shared_tags, replace_title) = meta.chapter_tags(&mut kept, uid, !tags.is_empty());
+            if replace_title {
+                tags.clear();
+            }
             Chapter {
                 entries: vec![
                     ("id", Value::Int(signed(uid))),
@@ -1360,7 +1428,8 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
                     ("end", Value::Int(end)),
                     ("end_time", time(end, 1, 1_000_000_000)),
                 ],
-                tags: dict.into_entries(),
+                tags,
+                shared_tags,
             }
         })
         .collect()

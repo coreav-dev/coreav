@@ -1049,6 +1049,7 @@ fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<
         start_ns,
         end_ns,
         tags: chapter.tags,
+        shared_tags: chapter.shared_tags,
     })
 }
 
@@ -3580,6 +3581,7 @@ mod tests {
                     ("end", Value::Int(end)),
                 ],
                 tags: Vec::new(),
+                shared_tags: Default::default(),
             };
             source_chapter(chapter, Rational::from_int(0)).map(|c| (c.id, c.start_ns, c.end_ns))
         };
@@ -3639,6 +3641,7 @@ mod tests {
                     ("end", Value::Int(end)),
                 ],
                 tags: Vec::new(),
+                shared_tags: Default::default(),
             };
             let chapter = source_chapter(chapter, origin)?;
             Some((chapter.start_ns / 1_000_000, chapter.end_ns / 1_000_000))
@@ -3762,6 +3765,7 @@ mod tests {
         chapters.chapters.push(crate::ffprobe::Chapter {
             entries: Vec::new(),
             tags: Vec::new(),
+            shared_tags: Default::default(),
         });
         for rejected in [negative, titled, chapters] {
             assert!(matches!(

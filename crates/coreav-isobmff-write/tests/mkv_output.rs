@@ -910,6 +910,7 @@ fn a_copy_keeps_the_chapters_that_a_reader_takes() {
         start_ns: id * 1_000,
         end_ns: id * 1_000 + 500,
         tags: owned(tags),
+        ..SourceChapter::default()
     };
     let chapters = |first: u64| {
         vec![
@@ -975,6 +976,7 @@ fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
         start_ns: id * 1_000,
         end_ns: id * 1_000 + 500,
         tags: owned(&[("Title", "One"), ("title-fra", "Un"), ("artist", &text)]),
+        ..SourceChapter::default()
     };
     let metadata = SourceMetadata {
         tags: owned(&[("album", "A")]),
