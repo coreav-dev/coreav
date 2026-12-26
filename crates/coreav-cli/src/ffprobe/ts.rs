@@ -1274,12 +1274,15 @@ impl Facts {
 /// of step: streams that state a decoding time after the presentation time of
 /// their B-pictures repeat one at each key frame (four captures of the corpus).
 /// Fewer than four show nothing (clips of four pictures that hold two back).
+/// Where none is rebuilt although two pictures or more are held back, and some
+/// come out of step, a stream of over five seconds is not known to keep
+/// (VideoToolbox with B-pictures: `docs/design/compat-cli.md`).
 fn rebuilt_keep(st: &coreav_mpegts::Stream, facts: &Facts, head: &Head, rate: (u64, u64)) -> bool {
     if has_b_frames(st, facts).is_none() {
         return false;
     }
     let Some(reorder) = rebuilt_depth(st, facts, head) else {
-        return true;
+        return !(head.past.0 && rates::crowded(&head.times, rate));
     };
     let mut decode = DecodeTimes::default();
     let rebuilt: Vec<Option<i64>> = (head.presented.iter().zip(&head.times))

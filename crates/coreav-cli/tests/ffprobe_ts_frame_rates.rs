@@ -1396,6 +1396,30 @@ fn joined_h264_clips_timed_in_milliseconds_keep_their_average_as_the_pinned_ffmp
     }
 }
 
+/// Pictures without a clock, `step` ticks apart, in groups of four that hold two
+/// back, timed in multiples of `unit` ticks. As from VideoToolbox where `late`:
+/// of each group two state no decoding time, one of them a tick after the
+/// picture before it.
+fn grouped(step: u64, unit: u64, pictures: u64, late: bool) -> Vec<u8> {
+    let sets = [reordered_sequence(2), picture_set(0, 0)].concat();
+    stamped((0..pictures).map(|n| {
+        let headers = if n == 0 { &sets[..] } else { &[] };
+        let start = n.saturating_sub(1) / 4 * 4 * step;
+        let (shown, decoded) = match (n, (n + 3) % 4) {
+            (0, _) if late => (step, 0),
+            (0, _) => (2 * step, 0),
+            (_, 0) if late => (start + 5 * step, start + step),
+            (_, 1) if late => (start + 3 * step, start + 2 * step),
+            (_, 2) if late => (start + 2 * step + 1, start + 2 * step + 1),
+            (_, 3) if late => (start + 4 * step, start + 4 * step),
+            (_, place) => (start + [6, 4, 3, 5][place as usize] * step, n * step),
+        };
+        let [shown, decoded] = [shown, decoded].map(|time| time / unit * unit);
+        let decoded = Some(decoded).filter(|time| *time != shown);
+        ([headers, &picture(0)].concat(), Some((shown, decoded)))
+    }))
+}
+
 /// A step back in the times: `ffprobe`'s rule for the average is not known
 /// (docs/design/compat-cli.md).
 #[test]
@@ -1451,6 +1475,26 @@ fn h264_without_a_clock_averages_the_decoding_times_that_the_pinned_ffmpeg_rebui
     ] {
         same(name, &bytes, expected);
     }
+    for (name, bytes, expected) in [
+        ("grouped", grouped(1500, 1, 400, false), "60/1,60/1,601500"),
+        (
+            "grouped-late-short",
+            grouped(1500, 1, 279, true),
+            "60/1,60/1,421500",
+        ),
+        (
+            "grouped-ms",
+            grouped(1500, 90, 400, false),
+            "60/1,60/1,601530",
+        ),
+        (
+            "grouped-late",
+            grouped(1500, 1, 331, true),
+            "60/1,0/0,499500",
+        ),
+    ] {
+        same(name, &bytes, expected);
+    }
 }
 
 #[test]
@@ -1477,6 +1521,12 @@ fn h264_averages_after_a_step_back_that_differ_from_the_pinned_ffmpeg() {
             [&*clip, &*clip].concat(),
             "25/1,0/0,144000",
             "25/1,25/1,144000",
+        ),
+        (
+            "grouped-late-rate",
+            grouped(1800, 1, 280, true),
+            "50/1,0/0,505800",
+            "50/1,50/1,505800",
         ),
     ] {
         let expected = (native.to_owned(), reference.to_owned());

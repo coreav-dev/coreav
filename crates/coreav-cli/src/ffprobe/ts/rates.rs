@@ -164,6 +164,16 @@ pub(super) fn keeps(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
     shown.abs_diff(steps * u128::from(TIMESCALE) * den) <= steps * num
 }
 
+/// Whether a time comes less than half a picture of `rate` after the one before.
+pub(super) fn crowded(times: &[Option<i64>], (num, den): (u64, u64)) -> bool {
+    let known: Vec<i64> = times.iter().flatten().copied().collect();
+    known.windows(2).any(|pair| {
+        let gap = pair.last().zip(pair.first()).map_or(0, |(b, a)| b - a);
+        gap > 0
+            && 2 * u128::from(gap.unsigned_abs()) * u128::from(num) < u128::from(TIMESCALE * den)
+    })
+}
+
 /// `r_frame_rate`: the common step of the times, or else the standard rate
 /// that they stray least from. `None` where they show neither, or fewer than
 /// three pictures have a time.
