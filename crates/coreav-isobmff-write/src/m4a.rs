@@ -13,8 +13,8 @@ use crate::scan::Path;
 use crate::tables::Tables;
 use crate::{ExtractError, HeaderMetadata, Summary, TrackChoice};
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Profile,
-    Source, Track, TrackKind, probe,
+    Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Parsed,
+    Profile, Rational, Source, Track, TrackKind, parse_box_header, probe,
 };
 use std::io::Write;
 
@@ -70,6 +70,54 @@ pub fn extract_audio<S: Source, W: Write>(
     allowlist: &Allowlist,
     choice: TrackChoice,
     metadata: HeaderMetadata,
+    out: W,
+) -> Result<Summary, ExtractError> {
+    extract(
+        source,
+        limits,
+        allowlist,
+        choice,
+        metadata,
+        |_, _| Ok(()),
+        out,
+    )
+}
+
+/// [`extract_audio`] with the time `origin` of the source, in seconds, at 0 in
+/// the output: the track's leading empty edits are that much shorter, to the
+/// nearest tick of the movie timescale, and a track that starts before `origin`
+/// starts at 0. A Nero chapter list moves by the same time. An origin before 0
+/// is refused.
+pub fn extract_audio_from<S: Source, W: Write>(
+    source: S,
+    limits: &Limits,
+    allowlist: &Allowlist,
+    choice: TrackChoice,
+    metadata: HeaderMetadata,
+    origin: Rational,
+    out: W,
+) -> Result<Summary, ExtractError> {
+    let start = |header: &mut Header, described: &mut Described<'_>| {
+        header.start_at(origin)?;
+        for user_data in described.movie.iter_mut().filter(|b| b.kind.0 == *b"udta") {
+            let start = Rational::new(origin.num.saturating_mul(10_000_000), origin.den);
+            let start = start.and_then(|ticks| u64::try_from(ticks.round()).ok());
+            move_chapters(&mut user_data.payload, start.unwrap_or(0));
+        }
+        Ok(())
+    };
+    extract(source, limits, allowlist, choice, metadata, start, out)
+}
+
+/// [`extract_audio`] with `adjust` applied to the output's header before it is
+/// written.
+fn extract<S: Source, W: Write>(
+    source: S,
+    limits: &Limits,
+    allowlist: &Allowlist,
+    choice: TrackChoice,
+    metadata: HeaderMetadata,
+    adjust: impl FnOnce(&mut Header, &mut Described<'_>) -> Result<(), Error>,
     mut out: W,
 ) -> Result<Summary, ExtractError> {
     let mut source = source;
@@ -142,7 +190,7 @@ pub fn extract_audio<S: Source, W: Write>(
     } else {
         None
     };
-    let header = Header::new(
+    let mut header = Header::new(
         &movie,
         track,
         &tables,
@@ -151,7 +199,7 @@ pub fn extract_audio<S: Source, W: Write>(
         scale,
         metadata,
     )?;
-    let described = match metadata {
+    let mut described = match metadata {
         HeaderMetadata::Copy => described(
             &movie,
             track,
@@ -161,6 +209,7 @@ pub fn extract_audio<S: Source, W: Write>(
         )?,
         HeaderMetadata::Clear | HeaderMetadata::MediaTime => Described::default(),
     };
+    adjust(&mut header, &mut described)?;
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]),
@@ -461,6 +510,68 @@ fn described<'m, S: Source>(
     })
 }
 
+/// Moves the Nero chapter list (`chpl`) of a user data box `origin` ticks of
+/// 100 ns earlier. A chapter that ends before `origin` is left out, and one
+/// that starts before it starts at 0.
+fn move_chapters(user_data: &mut Vec<u8>, origin: u64) {
+    let mut at = 0usize;
+    while let Some(rest) = user_data.get(at..) {
+        let header = parse_box_header(rest, 0, rest.len() as u64);
+        let Ok(Parsed::Done(header)) = header else {
+            return;
+        };
+        let end = usize::try_from(header.size)
+            .ok()
+            .and_then(|n| at.checked_add(n));
+        let Some(end) = end else {
+            return;
+        };
+        if origin > 0 && header.kind.0 == *b"chpl" {
+            let moved = user_data
+                .get(at + usize::from(header.header_len)..end)
+                .and_then(|list| moved_chapters(list, origin))
+                .and_then(|list| Some((u32::try_from(list.len() + 8).ok()?, list)));
+            if let Some((size, list)) = moved {
+                let size = size.to_be_bytes().into_iter();
+                user_data.splice(at..end, size.chain(*b"chpl").chain(list));
+            }
+            return;
+        }
+        at = end;
+    }
+}
+
+/// The payload of a `chpl` box moved as [`move_chapters`] says, or `None` for
+/// one that is cut short.
+fn moved_chapters(payload: &[u8], origin: u64) -> Option<Vec<u8>> {
+    let head = if *payload.first()? == 1 { 8 } else { 4 };
+    let (head, rest) = payload.split_at_checked(head)?;
+    let (count, mut rest) = rest.split_first()?;
+    let mut chapters = Vec::new();
+    for _ in 0..*count {
+        let (start, after) = rest.split_first_chunk::<8>()?;
+        let title = after.get(..usize::from(*after.first()?) + 1)?;
+        chapters.push((u64::from_be_bytes(*start), title));
+        rest = after.get(title.len()..)?;
+    }
+    let starts: Vec<u64> = chapters.iter().map(|(start, _)| *start).collect();
+    // Of those that start together, all but the last end with the file.
+    let mut place = 0;
+    chapters.retain(|(start, _)| {
+        place += 1;
+        let again = starts.iter().skip(place).any(|other| other == start);
+        again || !starts.iter().any(|next| start < next && *next < origin)
+    });
+    let mut out = head.to_vec();
+    out.push(u8::try_from(chapters.len()).ok()?);
+    for (start, title) in chapters {
+        out.extend(start.saturating_sub(origin).to_be_bytes());
+        out.extend(title);
+    }
+    out.extend(rest);
+    Some(out)
+}
+
 /// Header values of the output movie.
 struct Header {
     movie_timescale: u32,
@@ -516,6 +627,30 @@ impl Header {
             extra: copied(&described.track),
             stbl_extra: Vec::new(),
         }
+    }
+
+    /// Shortens the leading empty edits by `origin` seconds, as far as they
+    /// last.
+    fn start_at(&mut self, origin: Rational) -> Result<(), Error> {
+        if origin.num == 0 {
+            return Ok(());
+        }
+        let mut early = Some(origin.num)
+            .filter(|num| *num > 0)
+            .and_then(|num| num.checked_mul(i128::from(self.movie_timescale)))
+            .and_then(|num| Rational::new(num, origin.den))
+            .and_then(|ticks| u64::try_from(ticks.round()).ok())
+            .ok_or(unsupported("an origin that is not a time from 0 on"))?;
+        let leading = self.edits.iter_mut();
+        for edit in leading.take_while(|edit| edit.media_time == -1) {
+            let cut = early.min(edit.duration);
+            edit.duration -= cut;
+            early -= cut;
+            self.movie_duration -= cut;
+        }
+        self.edits
+            .retain(|edit| edit.media_time != -1 || edit.duration > 0);
+        Ok(())
     }
 
     /// The output keeps the source's movie timescale, so the edit's

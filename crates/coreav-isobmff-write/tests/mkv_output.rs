@@ -11,7 +11,7 @@ mod common;
 #[path = "../../coreav-mkv/tests/common/mod.rs"]
 mod mkv;
 mod movies;
-use coreav_isobmff::{Limits, SliceSource};
+use coreav_isobmff::{Limits, Rational, SliceSource};
 use coreav_isobmff_write::mkv_output::{
     OutputOptions, SourceChapter, SourceMetadata, SourceStream, Tags, copied_audio, write_output,
 };
@@ -27,13 +27,17 @@ fn options() -> OutputOptions<'static> {
         doc_type: DocType::Matroska,
         streams: None,
         metadata: None,
+        origin: Rational::from_int(0),
     }
 }
 fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {
+    copy_with(input, &options())
+}
+fn copy_with(input: &[u8], options: &OutputOptions<'_>) -> Result<Vec<u8>, coreav_mkv::Error> {
     let mut out = Vec::new();
     write_output(
         SliceSource::new(input),
-        &options(),
+        options,
         &Limits::default(),
         &coreav_mkv::Limits::default(),
         Replacements::<SliceSource<'_>> {
@@ -98,6 +102,7 @@ fn copied_into(
         doc_type,
         streams: Some(streams.to_vec()),
         metadata: Some(&metadata),
+        ..options()
     };
     let mut out = Vec::new();
     let summary = write_output(
@@ -359,9 +364,14 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         presentation_time: 0,
     }];
     let mut output = Vec::new();
+    // The origin does not move a replaced stream.
+    let options = OutputOptions {
+        origin: Rational::from_int(1),
+        ..options()
+    };
     write_output(
         SliceSource::new(&input),
-        &options(),
+        &options,
         &Limits::default(),
         &coreav_mkv::Limits::default(),
         Replacements {
@@ -387,6 +397,7 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].pts, Some(0));
     assert_eq!(output[packets[0].offset as usize], 7);
 }
 
@@ -692,6 +703,101 @@ fn video_tracks(extra: &[Vec<u8>]) -> Vec<u8> {
         mkv::cluster(0, &blocks),
     ];
     mkv::file("matroska", &children)
+}
+
+#[test]
+fn an_origin_moves_the_packets_by_whole_ticks_of_the_source() {
+    for (scale, micros, first) in [
+        (1, 0, 1_500),
+        (1, 1_500_000, 0),
+        (1, 1_479_400, 21),
+        (1, 1_479_600, 20),
+        (1, 2_000_000, -500),
+        (10, 1_474_000, 30),
+        (10, 1_476_000, 20),
+    ] {
+        let info = mkv::el(mkv::INFO, &mkv::uint(0x2A_D7B1, scale * 1_000_000));
+        let blocks = [(0, true), (40 / scale as i16, false)];
+        let blocks = blocks.map(|(at, key)| mkv::simple_block(1, at, key, &[1]));
+        let children = [
+            info,
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(1_500 / scale, &blocks),
+        ];
+        let options = OutputOptions {
+            matroska_source: true,
+            origin: Rational::new(micros, 1_000_000).unwrap(),
+            ..options()
+        };
+        let out = copy_with(&mkv::file("matroska", &children), &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let times = packets.map(|p| p.unwrap().pts_ns(&segment).unwrap() / 1_000_000);
+        assert_eq!(
+            times.collect::<Vec<_>>(),
+            [first, first + 40],
+            "{scale} {micros}"
+        );
+    }
+}
+
+/// A block states its time in 16 bits from its cluster's, which is not negative.
+#[test]
+fn an_origin_leaves_no_packet_before_the_earliest_block_time() {
+    let children = |early: i16| {
+        let blocks = [(1_500, true), (early, false), (1_580, false)];
+        let blocks = blocks.map(|(at, key)| mkv::simple_block(1, at, key, &[1]));
+        let children = [
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP9", 16, 16, &[])),
+            mkv::cluster(0, &blocks),
+        ];
+        mkv::file("matroska", &children)
+    };
+    for (early, micros, wanted) in [
+        (-31_740, 0, [1_500, -31_740, 1_580]),
+        (-31_740, 1_000_000, [500, -32_740, 580]),
+        (-31_740, 1_500_000, [0, -32_768, 80]),
+        (-32_768, 1_500_000, [0, -32_768, 80]),
+    ] {
+        let options = OutputOptions {
+            matroska_source: true,
+            origin: Rational::new(micros, 1_000_000).unwrap(),
+            ..options()
+        };
+        let out = copy_with(&children(early), &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let times = packets.map(|p| p.unwrap().pts_ns(&segment).unwrap() / 1_000_000);
+        assert_eq!(times.collect::<Vec<_>>(), wanted, "{early} {micros}");
+    }
+}
+
+#[test]
+fn an_origin_moves_the_end_of_the_edit_with_the_packets() {
+    let input = movies::movie(&[movies::aac_audio(6, vec![(100, -1), (40, 1024)])]);
+    let packets = |origin: Rational| {
+        let options = OutputOptions {
+            origin,
+            ..options()
+        };
+        let out = copy_with(&input, &options).unwrap();
+        let segment = probe(&out);
+        let packets = segment.packets(SliceSource::new(&out), &coreav_mkv::Limits::default());
+        let packets = packets.map(|p| {
+            let p = p.unwrap();
+            (
+                p.pts_ns(&segment).unwrap(),
+                p.block_duration,
+                p.discard_padding,
+            )
+        });
+        packets.collect::<Vec<_>>()
+    };
+    let mut wanted = packets(Rational::from_int(0));
+    assert_eq!(wanted.len(), 3);
+    wanted.iter_mut().for_each(|p| p.0 -= 100_000_000);
+    assert_eq!(packets(Rational::new(1, 10).unwrap()), wanted);
 }
 
 #[test]

@@ -299,7 +299,11 @@ doubles, RFC 9559 5.1.4.1.29.2). The frames of a block with end padding
 wait for its last frame without their payloads, each read when its frame
 is listed. An audio stream with a codec delay
 starts at its first block's own timestamp, the first sample played,
-while its packets keep the presentation times the delay moves earlier.
+while its packets keep the presentation times the delay moves earlier. One
+whose first block is before 0 starts at that packet's presentation time
+instead, as in FFmpeg. The file starts where its first audio or video stream
+does; a subtitle sets the start only where it is less than one second
+earlier, as in ISO media, and not before 0.
 
 ## The 0.1.0 command set
 

@@ -718,7 +718,6 @@ pub(super) fn probe<S: Source>(
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
-    report.chapters = meta.chapters;
     for (i, stream) in report.streams.iter_mut().enumerate() {
         if let Some(tags) = meta.stream_tags.get(i) {
             stream.tags.clone_from(tags);
@@ -760,9 +759,6 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
-    report.long_tags_differ = meta
-        .long_tags_plain
-        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
         .streams
         .iter()
@@ -790,6 +786,10 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    report.chapters = super::iso_meta::with_ends(output_timing, meta.chapters);
+    report.long_tags_differ = meta
+        .long_tags_plain
+        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
@@ -2663,12 +2663,7 @@ fn output_span(
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
-    let first = match (av_start, other_start) {
-        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
-            Some(av.min(other))
-        }
-        (av, other) => av.or(other),
-    };
+    let first = super::format_start(av_start, other_start);
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))

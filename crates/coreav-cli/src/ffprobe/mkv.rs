@@ -1003,11 +1003,18 @@ fn report(
             start_pts(e, info)
         })
         .collect();
-    let format_start = starts
-        .iter()
-        .flatten()
-        .filter_map(|t| to_micros(*t, tb))
-        .min();
+    let earliest = |media: bool| {
+        let tracks = segment.tracks.iter().zip(&starts);
+        tracks
+            .filter(|(track, _)| matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media)
+            .filter_map(|(_, start)| to_micros((*start)?, tb))
+            .min()
+    };
+    // `ffprobe` replaces the time of a subtitle packet before 0, which then
+    // seldom sets the start of the file.
+    let media = earliest(true);
+    let other = earliest(false).filter(|start| *start >= 0 || media.is_none());
+    let format_start = super::format_start(media, other);
     let duration_us = format_duration(segment);
     // Every track is kept (`Allowlist::any`), so none is dropped.
     for ((track, info), start) in segment.tracks.iter().zip(infos).zip(&starts) {
@@ -1083,7 +1090,7 @@ fn report(
             "AAC decoder extensions are not explicitly ruled out by the configuration",
         );
     }
-    if format_start.is_some_and(|start| start < 0) {
+    if starts.iter().flatten().any(|start| *start < 0) {
         report.summary = super::SummaryEvidence::Unsupported(
             "negative Matroska diagnostic timing has not been qualified",
         );
@@ -1163,11 +1170,16 @@ fn to_micros(ticks: i64, (num, den): (i64, i64)) -> Option<i64> {
 /// packets, as many as its decoder may reorder. An audio stream whose
 /// `CodecDelay` its decoder discards starts with the first sample played:
 /// at its first block's own timestamp, which the presentation time is
-/// that delay before (RFC 9559 5.1.4.1.25).
+/// that delay before (RFC 9559 5.1.4.1.25). `ffprobe` leaves the delay out
+/// only from 0 on: a stream whose first block is before 0 starts at the
+/// presentation time.
 fn start_pts(early: &Early, info: &Info) -> Option<i64> {
     if info.skip > 0 {
         let (first, _, _) = early.packets.first()?;
-        return first.pts.map(|_| first.block_timestamp);
+        return first.pts.map(|pts| match first.block_timestamp {
+            block if block < 0 => pts,
+            block => block,
+        });
     }
     let n = info.delay.map_or(1, |d| d as usize + 1);
     early
@@ -1327,7 +1339,7 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
     let duration = format_duration(segment).and_then(|us| us.checked_mul(1000));
     let times: Vec<_> = listed
         .iter()
-        .map(|(_, start, end, _)| (*start, *end))
+        .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
         .collect();
     let ends = super::chapter_ends(&times, duration);
     listed

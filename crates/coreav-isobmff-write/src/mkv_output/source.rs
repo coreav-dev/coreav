@@ -1,6 +1,7 @@
 use super::{
     Data, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
-    Stored, Track, cadence, charge_next, config, iso, ns, ns_u, overflow, unsupported,
+    Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks, overflow,
+    unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
@@ -166,6 +167,13 @@ pub(super) fn isobmff<S: Source>(
                 config::set_delay(&mut header, trim, t.timescale)?;
             }
         }
+        let origin = match replacement {
+            None => origin_ticks(options.origin, Rational::from_int(i128::from(t.timescale)))?,
+            Some(_) => 0,
+        };
+        let shift = shift
+            .checked_add(Rational::from_int(-i128::from(origin)))
+            .ok_or_else(overflow)?;
         let offset = t
             .presentation_offset(movie.timescale)
             .and_then(|v| v.checked_add(shift))
@@ -177,6 +185,9 @@ pub(super) fn isobmff<S: Source>(
                     end.checked_sub(
                         ns_u(trim.saturating_sub(media as u64), u64::from(t.timescale))? as i64,
                     )
+                    .and_then(|end| {
+                        end.checked_sub(ns(i128::from(origin), u64::from(t.timescale)).ok()?)
+                    })
                     .ok_or_else(overflow)
                 })
             })
@@ -433,6 +444,11 @@ pub(super) fn matroska<S: Source>(
             replaced: replacement.is_some(),
         });
     }
+    let scale = segment.timestamp_scale.max(1);
+    let ticks = Rational::new(1_000_000_000, scale).ok_or_else(overflow)?;
+    let origin_ns = origin_ticks(options.origin, ticks)?
+        .checked_mul(i64::try_from(scale).map_err(|_| overflow())?)
+        .ok_or_else(overflow)?;
     for packet in segment.packets(&mut *source, limits) {
         let p = packet?;
         let original = segment.tracks.get(p.track).ok_or_else(overflow)?;
@@ -450,7 +466,9 @@ pub(super) fn matroska<S: Source>(
                 p.pts_ns(&segment)
                     .ok_or_else(|| unsupported("an unknown Matroska packet timestamp"))?,
             )
-            .map_err(|_| overflow())?;
+            .ok()
+            .and_then(|pts| pts.checked_sub(origin_ns))
+            .ok_or_else(overflow)?;
             let padding = p.discard_padding.filter(|v| {
                 if *v > 0 {
                     p.lace + 1 == p.frames_in_block

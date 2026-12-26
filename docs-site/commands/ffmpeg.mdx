@@ -138,6 +138,8 @@ A copy also keeps the source's chapters, with their titles and tags, and each st
 
 A copy holds up to 16 MiB of tags, at most about 32,000 of them, and 1 MiB of chapters. Past that, chapters keep their times but not their titles. When something is left out or a title is shortened for a limit, a warning on standard error says so; `-v error` hides it.
 
+A copy subtracts the start of the file from its streams and chapters, as FFmpeg does, so a file that starts late starts at 0. The start of the file is that of its first audio or video stream. If the earliest of its other streams, such as subtitles and timecode, starts less than one second before that, the file starts there. In Matroska a subtitle before 0 does not count, and copies of the video of such a file into MP4 are not native. Copies into MP4, M4A and MPEG-TS do the same; FFmpeg and CoreAV both start MPEG-TS a little after 0. A copy of video from Matroska into MP4 keeps its times where only a subtitle starts at 0. In an M4A copy the last chapter lasts until the end of the file, and chapters stored only as a QuickTime chapter track are left out. [`coreav remux`](/commands/remux) and [`coreav extract-audio`](/commands/extract-audio) keep the file's own times.
+
 Attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags, chapters or dispositions.
 
 ### Large source tags

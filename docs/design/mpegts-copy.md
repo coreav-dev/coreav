@@ -19,7 +19,7 @@
 
 FFmpeg's observed behavior, reproduced because every packet read back depends on it:
 
-- The start of the file is the earliest start of its streams, copied or not, in whole microseconds. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
+- The start of the file is the earliest start of its audio and video, copied or not, in whole microseconds. Another stream sets it where it starts less than one second before them. It is rounded to ticks of each track and subtracted there, and an empty edit is rounded to ticks of its track too. Only then is a time rounded to the 90 kHz clock.
 - The output starts at 126,000 ticks (1.4 s), where the earliest decode time stands if it is before the start of the file, and else the start of the file.
 - An edit list hides frames; it does not remove them. Hidden video is written, and hidden audio from one second before the edit's start. Of an audio that ends before that, the last frame is written.
 - An edit that starts between two frames is left to FFmpeg, which moves the video to its start but not the audio.
