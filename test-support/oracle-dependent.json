@@ -351,6 +351,7 @@
     "a_time_code_counts_frames_in_the_digits_its_rate_needs",
     "a_pipe_lacks_what_ffprobe_would_have_to_go_back_for",
     "a_pipe_that_cat_writes_can_be_read_again_in_part",
+    "each_quicktime_metadata_box_has_its_own_keys",
     "many_values_of_a_long_key_are_joined_once",
     "one_edit_is_listed_between_the_key_frames_shown_around_it",
     "one_edit_is_not_listed_from_a_key_frame_decoded_after_its_start"
