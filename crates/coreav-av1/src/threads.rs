@@ -450,17 +450,21 @@ impl Threads {
                 .saturating_sub(self.order.unfinished(self.next) as usize)
         };
         lock(&self.records).truncate(records);
-        // The budget has room for a copy of each frame that may be in flight
-        // beside its own samples: that of its rows while it is, or samples
-        // that nothing reads.
-        let copies = if self.depth == 1 {
-            0
-        } else {
-            self.depth as u64
-        };
-        self.buffers
-            .set_limit(copies.saturating_mul(self.samples.min(largest)));
+        self.buffers.set_limit(self.kept_at_most(largest, room));
         Ok(())
+    }
+
+    /// The most bytes that the runs in use and samples nothing reads may have
+    /// with `room` bytes for all the frames in flight, of which the largest
+    /// needs `largest`: what those frames leave of it, and the copy of its
+    /// rows that the budget counts for each.
+    fn kept_at_most(&self, largest: u64, room: u64) -> u64 {
+        if self.depth == 1 {
+            return 0;
+        }
+        let depth = self.depth as u64;
+        let left = room.saturating_sub(depth.saturating_mul(largest));
+        left.saturating_add(depth.saturating_mul(self.samples.min(largest)))
     }
 
     /// Decodes `task`, which [`Threads::admit`] admitted. Its result goes to
@@ -567,11 +571,18 @@ mod tests {
     }
 
     #[test]
-    fn samples_are_kept_up_to_a_copy_of_each_frame_that_may_be_in_flight() {
+    fn samples_are_kept_in_what_the_frames_that_may_be_in_flight_leave() {
         let mut threads = Threads::start(4).unwrap();
         threads.samples = 30;
         // The bytes of the next frame or grain copy, the room, and the limit.
-        for (bytes, room, limit) in [(50, 100, 60), (30, 90, 90), (20, 90, 80), (50, 99, 0)] {
+        for (bytes, room, limit) in [
+            (50, 100, 60),
+            (50, 149, 109),
+            (30, 90, 90),
+            (20, 90, 90),
+            (50, 1000, 920),
+            (50, 99, 0),
+        ] {
             threads.make_room(bytes, room).unwrap();
             assert_eq!(threads.buffers().limit(), limit, "{bytes} {room}");
         }

@@ -11,7 +11,6 @@ use crate::error::{Error, LimitKind};
 use crate::limits::Limits;
 use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
-use crate::recon::Samples;
 use crate::stored::Stored;
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
@@ -192,13 +191,11 @@ fn samples_nothing_reads_are_kept_for_later_frames_within_the_budget() {
                 break;
             }
             let depth = parser.frames_in_flight() as u64;
-            let (header, _) = parser.last_frame().unwrap();
             parser.finish().unwrap();
-            let frame = Samples::bytes_for(parser.sequence_header().unwrap(), &header);
             let (kept, used) = parser.buffers().bytes();
             assert_eq!(used, 0);
-            let limit = if depth == 1 { 0 } else { depth * frame };
-            assert!(kept <= limit, "{kept} {depth} {frame}");
+            let limit = if depth == 1 { 0 } else { n << 18 };
+            assert!(kept <= limit, "{kept} {depth} {limit}");
             lowered += usize::from((2..4).contains(&depth) && kept > 0);
         }
     }
