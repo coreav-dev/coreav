@@ -529,12 +529,6 @@ fn run_command(
         attempt,
     ) {
         Err(Stop::Failed(failure)) => failure,
-        // Other commands keep the exit code of a usage error.
-        Err(Stop::Refused(Refusal::Exists(message)))
-            if !encodes_video(&command, read.as_deref()) =>
-        {
-            return Err(Refusal::Usage(message).into());
-        }
         result => return result,
     };
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
@@ -2948,15 +2942,24 @@ fn not_native_reason(failure: &WriteFailure) -> Option<&'static str> {
     }
 }
 
+/// What `-n` ends with when `path` exists. FFmpeg looks for a file of the
+/// output's own name, never for the images or segments a pattern names, and
+/// replaces those: keeping them is an error of its own.
+fn kept(command: &Command, path: &Path) -> Refusal {
+    let message = format!("File '{}' already exists. Exiting.", path.display());
+    if path == Path::new(&command.output) {
+        Refusal::Exists(message)
+    } else {
+        Refusal::Usage(message)
+    }
+}
+
 /// Whether an existing output may be replaced, as `-y` and `-n` say.
 fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
     let exists = std::fs::symlink_metadata(path).is_ok();
     match command.overwrite {
         Overwrite::Yes => Ok(true),
-        Overwrite::No if exists => Err(Refusal::Exists(format!(
-            "File '{}' already exists. Exiting.",
-            path.display()
-        ))),
+        Overwrite::No if exists => Err(kept(command, path)),
         Overwrite::Ask if exists => Err(Refusal::not_native(
             "asking whether to overwrite an existing output (pass -y or -n)",
         )),
@@ -3004,25 +3007,29 @@ fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
 }
 
 /// Refuses an output that is an input of `command`, or a file that its
-/// concat list names (`listed`).
+/// concat list names (`listed`). With `-n` it is an output that exists.
 fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(), Refusal> {
+    let refused = |message| match command.overwrite {
+        Overwrite::No => kept(command, path),
+        Overwrite::Yes | Overwrite::Ask => Refusal::Usage(message),
+    };
     if let Some(message) = command
         .input_file()
         .and_then(|input| output::input_alias(input, path))
     {
-        return Err(Refusal::Usage(message));
+        return Err(refused(message));
     }
     if command
         .more_inputs
         .iter()
         .any(|input| output::same_file(Path::new(input), path))
     {
-        return Err(Refusal::Usage(
+        return Err(refused(
             "The output is also an input file; write to another path".to_owned(),
         ));
     }
     if listed.iter().any(|input| output::same_file(input, path)) {
-        return Err(Refusal::Usage(format!(
+        return Err(refused(format!(
             "{} is an input file; write the output to another path",
             path.display()
         )));

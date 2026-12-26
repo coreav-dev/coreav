@@ -878,7 +878,7 @@ fn refusals_and_damage_never_replace_an_existing_output() {
     std::fs::write(&wav, b"original").unwrap();
     for (args, code) in [
         (vec![], 4),
-        (vec!["-n"], 2),
+        (vec!["-n"], 0),
         (vec!["-y", "-map", "0:a", "-map", "0:a"], 4),
         (vec!["-y", "-c:a", "copy"], 4),
         (vec!["-y", "-c:a", "pcm_s16le", "-c:a", "aac"], 4),

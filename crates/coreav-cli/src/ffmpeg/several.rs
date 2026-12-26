@@ -20,7 +20,12 @@ pub(super) fn run(
 ) -> Result<serde_json::Value, Stop> {
     for command in &commands {
         let listed = inputs(command)?;
-        also_an_input(command, Path::new(&command.output), &listed)?;
+        also_an_input(command, Path::new(&command.output), &listed).map_err(
+            |refusal| match refusal {
+                Refusal::Exists(_) => refused(refusal.into()),
+                refusal => refusal.into(),
+            },
+        )?;
     }
     for (index, command) in commands.iter().enumerate() {
         admit(command, commands.get(..index).unwrap_or_default())?;

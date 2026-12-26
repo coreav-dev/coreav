@@ -146,15 +146,31 @@ fn other_gop_lengths_refuse_without_touching_the_destination() {
     assert_eq!(result.status.code(), Some(4), "{result:?}");
 }
 
-/// `-n` keeps an existing output and ends as FFmpeg does.
+/// `-n` keeps an existing output, the input itself included, and ends as
+/// FFmpeg does. FFmpeg replaces numbered images even so; CoreAV keeps them.
 #[test]
 fn an_existing_output_kept_by_n_ends_as_ffmpeg_does() {
     let fixture = Fixture::new("gop-kept");
     let dir = &fixture.0;
     source(dir, "ten.mp4", "10");
-    std::fs::write(dir.join("kept.mp4"), "kept").unwrap();
-    for gop in [&["-g", "10"][..], &[]] {
-        let options = [&["-n", "-c:v", "libx264", "-an"], gop, &["kept.mp4"]].concat();
+    let commands: &[&[&str]] = &[
+        &["-c:v", "libx264", "-an", "-g", "10", "kept.mp4"],
+        &["-c:v", "libx264", "-an", "kept.mp4"],
+        &["-c:v", "copy", "-c:a", "aac", "kept.mp4"],
+        &["-c", "copy", "kept.mp4"],
+        &["kept.wav"],
+        &["-frames:v", "1", "kept.png"],
+        &["-c:v", "libx264", "-an", "-g", "10", "ten.mp4"],
+        &["-c", "copy", "ten.mp4"],
+    ];
+    for name in ["kept.mp4", "kept.wav", "kept.png", "kept1.png"] {
+        std::fs::write(dir.join(name), "kept").unwrap();
+    }
+    let source = std::fs::read(dir.join("ten.mp4")).unwrap();
+    for options in commands {
+        let options = [&["-n"], *options].concat();
+        let output = options.last().unwrap();
+        let before = std::fs::read(dir.join(output)).unwrap();
         let mut reference = Command::new(test_oracle::require().ffmpeg());
         let mut coreav = Command::new(env!("CARGO_BIN_EXE_coreav"));
         coreav
@@ -167,11 +183,15 @@ fn an_existing_output_kept_by_n_ends_as_ffmpeg_does() {
                 .args(&options)
                 .current_dir(dir);
             let result = bounded::output(command, None, LIMIT).unwrap();
-            assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
+            assert_eq!(std::fs::read(dir.join(output)).unwrap(), before);
             result.status.code()
         });
-        assert_eq!(codes, [Some(0); 2], "{gop:?}");
+        assert_eq!(codes, [Some(0); 2], "{options:?}");
     }
+    assert_eq!(std::fs::read(dir.join("ten.mp4")).unwrap(), source);
+    let numbered = native(dir, &["-n"], "ten.mp4", &["-frames:v", "1"], "kept%d.png");
+    assert_eq!(numbered.status.code(), Some(2), "{numbered:?}");
+    assert_eq!(std::fs::read(dir.join("kept1.png")).unwrap(), b"kept");
 }
 
 /// An encode with `-g`, with `-re` or to FLV that fails after its input is

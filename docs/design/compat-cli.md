@@ -1563,6 +1563,11 @@ output that exists without `-y` or `-n`), and a join's come at its end,
 with the join written to a temporary file that is then removed. A file CoreAV
 rejects exits 1, a malformed command 2, an unreadable input 3.
 
+With `-n`, an output that exists is kept and the command exits 0, as
+FFmpeg's does, also when it is the input itself. FFmpeg looks only for a
+file of the output's own name, so it replaces the images or segments that a
+pattern names. CoreAV keeps those too, and exits 2.
+
 **Help.** `-h`, `-?`, `-help` and `--help` with nothing after them, read
 as an option once every argument before them is in the vocabulary, print
 `coreav ffmpeg`'s own usage text on standard output and exit 0, as

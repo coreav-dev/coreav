@@ -197,7 +197,7 @@ fn framing_and_output_identity_fail_without_publishing_a_temporary_file() {
     std::fs::write(&input, [0u8; 4]).unwrap();
     assert_eq!(
         run(&input, &output, &before, &["-n"]).status.code(),
-        Some(2)
+        Some(0)
     );
     assert_eq!(
         run(&input, &input, &before, &["-y", "-f", "wav"])
