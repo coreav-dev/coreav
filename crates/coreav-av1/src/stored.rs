@@ -529,6 +529,7 @@ mod tests {
         // Nor do four rows take the memory of 56.
         let short = [short, run(&wide, 2..6, &buffers)];
         assert_eq!(buffers.bytes(), (0, bytes(8)));
+        assert_eq!(short[1].samples.allocated(), bytes(4));
         assert_eq!(first(&short[1], 0, 64), [2, 3, 4, 5]);
         assert_eq!(first(&short[1], 1, 32), [1, 2]);
         drop(short);
@@ -538,18 +539,21 @@ mod tests {
         drop(other);
         let (kept, used) = buffers.bytes();
         assert!(kept < bytes(8) && used == 0, "{kept} {used}");
+        buffers.set_limit(0);
+        buffers.set_limit(1 << 20);
         // The memory of a run of the same size is found under another's.
-        let mut both = [run(&wide, 0..8, &buffers), run(&wide, 0..4, &buffers)];
-        let at = |run: &Run| match &*run.samples {
-            Samples::Eight(planes) => planes.row(0, 0, 1).unwrap().as_ptr(),
-            Samples::High(_) => panic!("8-bit rows"),
-        };
-        let eight = at(&both[0]);
-        both.reverse();
+        let both = [run(&wide, 0..4, &buffers), run(&wide, 0..8, &buffers)];
         drop(both);
         let four = run(&wide, 4..8, &buffers);
-        assert_eq!(at(&run(&wide, 8..16, &buffers)), eight);
+        assert_eq!(buffers.bytes(), (bytes(8), bytes(4)));
         assert_eq!(first(&four, 0, 64), [4, 5, 6, 7]);
+        // Six rows of 4:2:2 take as many bytes as eight of 4:2:0.
+        let tall = Planes::<u8>::new([(64, 64), (32, 64), (32, 64)]).unwrap();
+        let six = tall.run(0..6, [0..6, 0..6, 0..6], &buffers).unwrap();
+        assert_eq!(buffers.bytes(), (0, bytes(12)));
+        for (plane, width) in [(0, 64), (1, 32), (2, 32)] {
+            assert_eq!(first(&six, plane, width), [0; 6]);
+        }
     }
 
     #[test]
