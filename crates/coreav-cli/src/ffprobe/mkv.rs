@@ -3673,6 +3673,63 @@ mod tests {
         probed.report
     }
 
+    /// The report of 20 titled chapters that one tag names.
+    fn chapters_of_one_tag(simple_tags: &[(&str, &str)]) -> Report {
+        let simple = simple_tags.iter().flat_map(|(name, text)| {
+            let fields = [
+                el(&[0x45, 0xA3], name.as_bytes()),
+                el(&[0x44, 0x87], text.as_bytes()),
+            ];
+            el(&[0x67, 0xC8], &fields.concat())
+        });
+        let uids: Vec<u8> = (1..=20u8).flat_map(|n| el(&[0x63, 0xC4], &[n])).collect();
+        let fields = [el(&[0x63, 0xC0], &uids), simple.collect()];
+        let tags = el(
+            &[0x12, 0x54, 0xC3, 0x67],
+            &el(&[0x73, 0x73], &fields.concat()),
+        );
+        let atoms: Vec<u8> = (1..=20u8)
+            .flat_map(|n| {
+                let title = el(&[0x80], &el(&[0x85], &[b'a' + n]));
+                let fields = [el(&[0x73, 0xC4], &[n]), el(&[0x91], &[n]), title];
+                el(&[0xB6], &fields.concat())
+            })
+            .collect();
+        let chapters = el(&[0x10, 0x43, 0xA7, 0x70], &el(&[0x45, 0xB9], &atoms));
+        let data = summary_fixture(b"A_PCM/INT/LIT", 2, &[], &[chapters, tags].concat());
+        summary_report(&data)
+    }
+
+    #[test]
+    fn tags_that_chapters_share_are_checked_for_keys_that_repeat() {
+        let plain = chapters_of_one_tag(&[("MOOD", "m"), ("PART_NUMBER", "1")]);
+        assert!(plain.tags_are_plain());
+        let repeated = chapters_of_one_tag(&[("track", "2"), ("PART_NUMBER", "1")]);
+        assert!(!repeated.tags_are_plain());
+    }
+
+    #[test]
+    fn chapters_share_a_long_tag_that_counts_for_each_of_them() {
+        let report = chapters_of_one_tag(&[("COMMENT", &"x".repeat(900_000)), ("MOOD", "m")]);
+        let keys = |chapter: &Chapter| -> Vec<String> {
+            chapter.all_tags().map(|(key, _)| key.clone()).collect()
+        };
+        assert_eq!(report.chapters.len(), 20);
+        let first = &report.chapters[0];
+        // 16 MiB hold the tag 18 times.
+        for (place, chapter) in report.chapters.iter().enumerate() {
+            let fits = place < 18;
+            let shared = Arc::ptr_eq(&first.shared_tags, &chapter.shared_tags);
+            assert_eq!(shared, fits, "{place}");
+            let wanted: &[&str] = if fits {
+                &["title", "COMMENT", "MOOD"]
+            } else {
+                &["title", "MOOD"]
+            };
+            assert_eq!(keys(chapter), wanted, "{place}");
+        }
+    }
+
     #[test]
     fn summary_distinguishes_early_scan_caps_from_end_of_input() {
         let track = |number, kind, codec: &[u8]| {

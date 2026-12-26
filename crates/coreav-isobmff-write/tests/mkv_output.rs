@@ -968,6 +968,42 @@ fn a_copy_keeps_the_chapters_that_a_reader_takes() {
 }
 
 #[test]
+fn a_copy_writes_the_tags_that_chapters_share_as_their_own() {
+    let input = video_tracks(&[Vec::new()]);
+    let title = "t".repeat(400_000);
+    let all = owned(&[("artist", "A"), ("TITLE", &title), ("mood", "m")]);
+    for doc_type in [DocType::Matroska, DocType::Webm] {
+        let [own, half, shared] = [3, 1, 0].map(|own| {
+            let (tags, shared) = all.split_at(own);
+            let shared = std::sync::Arc::new(shared.to_vec());
+            let chapter = |id: u64| SourceChapter {
+                id,
+                start_ns: id * 1_000,
+                end_ns: id * 1_000 + 500,
+                tags: tags.to_vec(),
+                shared_tags: std::sync::Arc::clone(&shared),
+            };
+            let metadata = SourceMetadata {
+                chapters: (1..=4).map(chapter).collect(),
+                ..SourceMetadata::default()
+            };
+            let (segment, left_out) = copied_into(doc_type, &input, true, &[0], metadata);
+            let chapters = segment.editions[0].chapters.iter();
+            let titles: Vec<_> = chapters.map(|c| c.displays.len()).collect();
+            let tags = tag_texts(&segment).into_iter();
+            let tags: Vec<_> = tags
+                .map(|(key, text)| (key.to_owned(), text.to_owned()))
+                .collect();
+            (left_out, titles, tags)
+        });
+        assert_eq!((own.0, &own.1[..]), (2, &[1, 1, 0, 0][..]));
+        assert_eq!(own.2.len(), if doc_type == DocType::Webm { 0 } else { 8 });
+        assert_eq!(half, own);
+        assert_eq!(shared, own);
+    }
+}
+
+#[test]
 fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
     let input = video_tracks(&[Vec::new()]);
     let text = "t".repeat(1_000_000);

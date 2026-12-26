@@ -1146,6 +1146,29 @@ mod tests {
     }
 
     #[test]
+    fn metadata_lists_the_tags_that_chapters_share_after_their_own() {
+        let pair = |key: &str, text: &str| (key.to_owned(), text.to_owned());
+        let shown = |own: &[(String, String)], shared: &[(String, String)]| {
+            let mut out = String::new();
+            let chapter = Chapter {
+                entries: Vec::new(),
+                tags: own.to_vec(),
+                shared_tags: std::sync::Arc::new(shared.to_vec()),
+            };
+            metadata(&mut out, chapter.all_tags(), 0)
+                .map_err(|failure| failure.to_json())
+                .unwrap();
+            out
+        };
+        let language = [pair("language", "eng")];
+        assert_eq!(shown(&[], &language), "");
+        assert_eq!(
+            shown(&[pair("title", "A")], &[pair("mood", "m")]),
+            "Metadata:\n  title           : A\n  mood            : m\n"
+        );
+    }
+
+    #[test]
     fn duration_rounds_integer_microseconds_and_keeps_negative_starts() {
         let mut report = report("flac");
         report.summary = SummaryEvidence::Complete {

@@ -2642,6 +2642,77 @@ fn a_long_matroska_tag_that_is_not_utf8_is_printed() {
     }
 }
 
+/// A tag that names several chapters counts for each of them (RFC 9559
+/// 5.1.8.1.1.5), as a tag for each does. The expected list is that of the
+/// pinned FFmpeg for the latter; of several chapters it takes the last.
+#[test]
+fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
+    use mkv::{cat, el, string, uint};
+    let atom = |(uid, title): (u64, Option<&str>)| {
+        let display = title.map_or_else(Vec::new, |title| el(0x80, &string(0x85, title)));
+        el(
+            0xB6,
+            &cat(&[uint(0x73C4, uid), uint(0x91, uid * 1_000_000), display]),
+        )
+    };
+    let atoms = [
+        (1, Some("One")),
+        (2, None),
+        (3, Some("Three")),
+        (4, Some("Four")),
+        (5, Some("Five")),
+        (6, None),
+        (7, Some("Seven")),
+        (8, Some("Eight")),
+    ]
+    .map(atom);
+    let tag = |uids: &[u64], tags: &[(&str, &str)]| {
+        let uids: Vec<_> = uids.iter().map(|uid| uint(0x63C4, *uid)).collect();
+        let simple = tags.iter().map(|(name, text)| {
+            let fields = cat(&[string(0x45A3, name), string(0x4487, text)]);
+            el(0x67C8, &fields)
+        });
+        el(
+            0x7373,
+            &[el(0x63C0, &cat(&uids)), simple.flatten().collect()].concat(),
+        )
+    };
+    let tags = [
+        (&[1, 2, 3][..], &[("MOOD", "m"), ("PART_NUMBER", "9")][..]),
+        (
+            &[3, 4, 5, 6],
+            &[("GENRE", "g"), ("Title", "t"), ("DATE", "d")],
+        ),
+        (&[7, 5], &[("mood", "n")]),
+    ];
+    let together = tags.map(|(uids, tags)| tag(uids, tags)).concat();
+    let apart = tags.map(|(uids, tags)| {
+        let each: Vec<_> = uids.iter().map(|uid| tag(&[*uid], tags)).collect();
+        each.concat()
+    });
+    let chapters = el(0x1043_A770, &el(0x45B9, &cat(&atoms)));
+    let wanted = "\
+        chapter|id=1|tag:title=One|tag:MOOD=m|tag:track=9\n\
+        chapter|id=2|tag:MOOD=m|tag:track=9\n\
+        chapter|id=3|tag:GENRE=g|tag:MOOD=m|tag:track=9|tag:Title=t|tag:DATE=d\n\
+        chapter|id=4|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=5|tag:GENRE=g|tag:Title=t|tag:DATE=d|tag:mood=n\n\
+        chapter|id=6|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=7|tag:title=Seven|tag:mood=n\n\
+        chapter|id=8|tag:title=Eight\n";
+    let entries = "chapter=id:chapter_tags";
+    let args = ["-v", "error", "-show_entries", entries, "-of", "compact"];
+    for (name, tags) in [
+        ("tags-apart.webm", apart.concat()),
+        ("tags-together.webm", together),
+    ] {
+        let path = webm(name, "Name", &tags, chapters.clone());
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stdout.as_str()), (0, wanted), "{name}");
+        }
+    }
+}
+
 /// Reading the names of such a tag again for each chapter would take minutes.
 #[test]
 fn a_long_tag_that_many_chapters_share_is_read_once() {
