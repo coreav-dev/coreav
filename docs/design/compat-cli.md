@@ -1507,7 +1507,10 @@ a whole tick of the video's timescale. The clip oracle requires a clip to
 start and end with its video, so writer CI judges these clips with
 `tools/compat-corpus/clip_range_ci.py`: each stream must be shown when the
 source shows it within the range, and the clip oracle judges everything but
-the edits' lengths. A range that presents no video is refused.
+the edits' lengths. A range that presents no video is refused. Where the
+rest of the range cannot be written, such as audio with a break in its decode
+times after the video, the audio starts and ends with the video, so such a
+command does not go to `ffmpeg`.
 
 A clip without video is not snapped: it presents the range exactly, through
 an edit list in the audio's media timescale, from one frame of pre-roll

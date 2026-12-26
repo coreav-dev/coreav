@@ -796,6 +796,39 @@ fn a_range_starts_late_video_with_several_edits_on_its_clock() {
     let limits = Limits::default();
     let read = probe(SliceSource::new(&out), &limits, &Allowlist::default()).unwrap();
     assert_eq!(read.tracks[0].edits.len(), 4);
+    // No movie timescale holds this start together with the edits.
+    let (_, _, spans) = range(&source, &options(q(1, 1_000_003), Some(q(8, 5))));
+    near(&spans, &[(0.5, 1.1), (0.0, 1.6)]);
+}
+
+#[test]
+fn a_range_past_a_limit_is_the_clip() {
+    let source = movie(&[ibbp_video(25, 25), aac_audio(3000, vec![(60_000, 2112)])]);
+    let options = options(q(0, 1), None);
+    let whole = range(&source, &options).1;
+    let short = clip(&source, &options).unwrap().1;
+    let mut seen = [0; 3];
+    for max_sample_work in (0..12_000).step_by(50) {
+        let limits = Limits {
+            max_sample_work,
+            ..Limits::default()
+        };
+        let input = || SliceSource::new(&source);
+        let all = Allowlist::default();
+        let (mut out, mut video) = (Vec::new(), Vec::new());
+        let range = clip_mp4_range(input(), &limits, &all, &options, &mut out);
+        let clip = clip_mp4(input(), &limits, &all, &options, &mut video);
+        assert_eq!(range.is_ok(), clip.is_ok(), "{max_sample_work}: {range:?}");
+        let kind = match range {
+            Ok(_) if out == whole => 0,
+            Ok(_) => 1,
+            Err(_) => 2,
+        };
+        assert!(kind != 1 || out == short, "{max_sample_work}");
+        assert!(kind != 2 || out.is_empty(), "{max_sample_work}");
+        seen[kind] += 1;
+    }
+    assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
 }
 
 #[test]
