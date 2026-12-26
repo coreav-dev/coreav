@@ -144,6 +144,11 @@ def read(data):
                 dar=Fraction(dw, dh), private=private, parameters=parameters, packets=packets)
 
 
+def parts(data):
+    """The identifiers of the Segment's elements in order (RFC 9559 5.1)."""
+    return [kind for kind, _ in elements(one(list(elements(data)), 0x18538067, 'Segment'))]
+
+
 def display(data):
     """The ratio of the video's display size (RFC 9559 5.1.4.1.28.12 to 14),
     or None where the unit is "unknown"."""

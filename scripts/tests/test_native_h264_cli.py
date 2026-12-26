@@ -710,6 +710,47 @@ class NativeCli(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertNotEqual(read(**corrected, **change)[0], original)
 
+    def test_a_corrected_shape_excuses_no_other_h264_byte(self):
+        delimiter = b'\0\0\0\1\x09\xf0'
+
+        def accepts(planted=b'', index=True, shape='4:3'):
+            files = {'now.mkv': (shape, planted), 'base.mkv': ('1:1', b''), 'reshaped.mkv': ('4:3', b'')}
+            copied = []
+
+            def run(argv, **_):
+                argv = [str(part) for part in argv]
+                output = pathlib.Path(argv[-1])
+                name = pathlib.Path(argv[argv.index('-i') + 1]).name if '-i' in argv else output.name
+                if output.suffix == '.h264' and 'copy' in argv:
+                    ratio, extra = files[name]
+                    ratio = '1:1' if 'h264_metadata=sample_aspect_ratio=1/1' in argv else ratio
+                    output.write_bytes(extra + b'\0\0\0\1\x67' + ratio.encode())
+                    copied.append(ratio)
+                    return None
+                if 'stream=sample_aspect_ratio' in argv:
+                    return mock.Mock(stdout=copied[-2].encode() if len(copied) % 2 == 0 else copied[-1].encode())
+                if 'framemd5' in argv:
+                    return mock.Mock(stdout=b'#header\n0, 0, 0, 1, 6144, picture\n')
+                if '-show_packets' in argv:
+                    return mock.Mock(stdout=cli.json.dumps({'format': {}, 'streams': [], 'packets': []}))
+                return None
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
+                root = pathlib.Path(directory)
+                for name in files:
+                    video = element(0xe0, integer(0xb0, 64) + integer(0xba, 48))
+                    tracks = element(0x1654ae6b, element(0xae, integer(0x83, 1) + video))
+                    cues = element(0x1c53bb6b, b'') if index or name != 'now.mkv' else b''
+                    (root / name).write_bytes(element(0x18538067, tracks + cues))
+                return cli.reshaped('ffmpeg', 'ffprobe', root, root / 'now.mkv', root / 'base.mkv',
+                                    ['-i', 'in.mp4', '-c:v', 'libx264'])
+
+        self.assertTrue(accepts())
+        self.assertFalse(accepts(planted=delimiter))
+        self.assertFalse(accepts(index=False))
+        self.assertFalse(accepts(shape='3:2'))
+        self.assertFalse(accepts(shape='1:1'))
+
     def test_matroska_display_ratio(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body

@@ -709,7 +709,14 @@ fn params(track: &Track, early: &Early) -> (Option<video::Params>, Option<usize>
             } else {
                 video::annexb_nals(p)
             };
-            let mut params = video::first_hevc_sps(nals);
+            let mut params = video::first_hevc_sps(nals.iter().copied());
+            if let Some(params) = params.as_mut() {
+                params.sar = nals
+                    .iter()
+                    .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
+                    .find_map(|nal| super::video::hevc_sps(nal, false))
+                    .and_then(|sps| sps.sar.ratio());
+            }
             if let (Some(params), Some(&chroma), Some(&depth)) =
                 (params.as_mut(), p.get(16), p.get(17))
             {

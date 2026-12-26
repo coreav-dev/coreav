@@ -662,6 +662,43 @@ fn a_stream_states_the_pixel_shape_that_ffmpeg_finds() {
     }
 }
 
+/// Only the HEVC stream states the shape. The encodes need the HEVC decoder,
+/// which is not in the default build.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_hevc_stream_states_the_pixel_shape() {
+    let files = Files::new("hevc-shapes");
+    let picture = ["-f", "lavfi", "-i", "testsrc2=size=128x96:duration=0.6"];
+    let codec = ["-vf", "setsar=0", "-pix_fmt", "yuv420p", "-c:v", "libx265"];
+    for (index, expected, scaled) in [
+        ("1", "1:1", "16:9"),
+        ("7", "20:11", "320:99"),
+        ("0", "N/A", "N/A"),
+    ] {
+        for container in ["mkv", "mp4"] {
+            let name = format!("{container}-{index}");
+            let params = format!("log-level=none:sar={index}");
+            let options = [&picture[..], &codec, &["-x265-params", &params]].concat();
+            let source = files.make(&format!("{name}.{container}"), &options);
+            assert_eq!(shape_of(Path::new(&source)), expected, "{name}");
+            let mut probe = Command::new(env!("CARGO_BIN_EXE_coreav"));
+            probe.args(["ffprobe", "-v", "error", "-show_entries"]);
+            probe.args(["stream=sample_aspect_ratio", "-of", "csv=p=0", &source]);
+            let output = probe.env("COREAV_FALLBACK", "none").output().unwrap();
+            assert!(output.status.success(), "{name}: {output:?}");
+            assert_eq!(output.stdout, format!("{expected}\n").as_bytes(), "{name}");
+            if cfg!(feature = "native-hevc") {
+                let dirs = ["ours", "theirs"].map(|side| files.0.join(format!("{name}-{side}")));
+                for dir in &dirs {
+                    std::fs::create_dir(dir).unwrap();
+                }
+                let encodes = [(None, expected), (Some("48:64"), scaled)];
+                in_files(&name, &source, [&dirs[0], &dirs[1]], encodes);
+            }
+        }
+    }
+}
+
 /// The shell keeps its process ID, which the temporary name has, for `coreav`.
 #[cfg(feature = "native-h264")]
 #[test]
