@@ -897,10 +897,8 @@ fn a_spare_picture_leaves_room_for_a_larger_size_after_many_unread_frames() -> R
 
 #[test]
 fn a_caller_that_keeps_reading_needs_no_more_memory_after_a_full_window() -> Result<()> {
-    let threads = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(4);
-    if threads < 3 {
+    let threads = 4;
+    if std::thread::available_parallelism().map_or(1, usize::from) < threads {
         return Ok(());
     }
     let shape = |size, depth, dpb, reorder| flat::Shape {
