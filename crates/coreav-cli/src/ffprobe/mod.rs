@@ -136,13 +136,14 @@ pub struct Chapter {
     /// Its own tags, which come first (`title`).
     pub tags: Vec<(String, String)>,
     /// The other tags, one copy for all the chapters that have the same.
-    pub shared_tags: Arc<Vec<(String, String)>>,
+    pub shared_tags: Option<Arc<Vec<(String, String)>>>,
 }
 
 impl Chapter {
     /// All the tags, in `ffprobe`'s order.
     pub fn all_tags(&self) -> impl Iterator<Item = &(String, String)> {
-        self.tags.iter().chain(self.shared_tags.iter())
+        let shared = self.shared_tags.iter().flat_map(|tags| tags.iter());
+        self.tags.iter().chain(shared)
     }
 }
 

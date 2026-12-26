@@ -510,6 +510,7 @@ version = "0.0.1"
 name = "coreav-mkv"
 version = "0.0.1"
 dependencies = [
+ "coreav-counting-alloc",
  "coreav-isobmff",
  "miniz_oxide",
 ]

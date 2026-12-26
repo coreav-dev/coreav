@@ -984,7 +984,7 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
 }
 
 /// What a copy that starts at `origin` keeps of the source beside its streams. The chapters move out
-/// of the report: one tag can name them all, and its text is then in each.
+/// of the report, which can hold 16 MiB of tags.
 fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
     let streams = report.streams.iter().map(|stream| {
         let set = |name: &str| {

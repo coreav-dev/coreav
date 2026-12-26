@@ -76,7 +76,7 @@ pub struct SourceChapter {
     /// Its own tags, which come first.
     pub tags: Tags,
     /// Its other tags, which can be one copy for many chapters.
-    pub shared_tags: Arc<Tags>,
+    pub shared_tags: Option<Arc<Tags>>,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -722,7 +722,8 @@ fn fitting_chapters(
     let mut left = max.saturating_sub(count as u64 * ATOM_BYTES);
     let mut left_out = 0;
     let sections = chapters.iter().take(count).map(|chapter| {
-        let tags = [&chapter.tags[..], &chapter.shared_tags];
+        let shared = chapter.shared_tags.as_deref();
+        let tags = [&chapter.tags[..], shared.map_or(&[], Vec::as_slice)];
         let titles = tags.into_iter().flatten().filter(|(key, _)| is_title(key));
         let bytes = titles.map(|(_, title)| title.len() as u64).sum();
         let rest = left.checked_sub(bytes);

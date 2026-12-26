@@ -1159,7 +1159,7 @@ mod tests {
                     ("end_time", Value::Time(0.1)),
                 ],
                 tags: own,
-                shared_tags: std::sync::Arc::new(vec![shared]),
+                shared_tags: Some(std::sync::Arc::new(vec![shared])),
             });
         }
         let text = render(&report, 0, "chapters.mkv").map_err(|failure| failure.to_json());

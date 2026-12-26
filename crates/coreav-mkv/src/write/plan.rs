@@ -531,13 +531,17 @@ fn chapters(
 
 fn tags(metadata: &Metadata, doc_type: DocType, max_element_bytes: u64) -> Result<Vec<u8>, Error> {
     let mut targets: BTreeMap<Target, Vec<&Tag>> = BTreeMap::new();
+    // Enough for the elements, so that the buffer does not grow by doubling.
+    let mut bytes = 0;
     for tag in &metadata.tags {
         if doc_type == DocType::Webm && matches!(tag.target, Target::Chapter(_)) {
             continue;
         }
+        let texts = [&tag.name, &tag.value].map(String::len);
+        bytes += texts[0] + texts[1] + 64;
         targets.entry(tag.target).or_default().push(tag);
     }
-    let mut data = Vec::new();
+    let mut data = Vec::with_capacity(bytes);
     for (target, simple) in targets {
         let uid = match target {
             Target::File => Vec::new(),

@@ -2226,6 +2226,11 @@ fn tagged_webm_after(first: &[u8], name: &str, title: &str, tags: &[(&str, &str)
 /// A WebM file of one Opus track with the file title `title`, the `Tag`
 /// elements `tags` and the element `extra`.
 fn webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>) -> String {
+    delayed_webm(name, title, tags, extra, &[])
+}
+
+/// [`webm`] with `delay` among its track's elements.
+fn delayed_webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>, delay: &[u8]) -> String {
     use mkv::{TRACKS, audio_track, cat, cluster, el, float, simple_block, string, uint};
     let info = el(
         0x1549_A966,
@@ -2236,6 +2241,7 @@ fn webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>) -> String {
         ]),
     );
     let head = el(0x63A2, b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+    let head = [&head, delay].concat();
     let data = mkv::file(
         "webm",
         &[
@@ -2665,6 +2671,7 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
         (7, Some("Seven")),
         (8, Some("Eight")),
         (9, None),
+        (10, Some("Ten")),
     ]
     .map(atom);
     let tag = |uids: &[u64], tags: &[(&str, &str)]| {
@@ -2681,7 +2688,7 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
     let tags = [
         (&[1, 2, 3][..], &[("MOOD", "m"), ("PART_NUMBER", "9")][..]),
         (
-            &[3, 4, 5, 6, 9],
+            &[3, 4, 5, 6, 9, 10],
             &[("GENRE", "g"), ("KEY", "k"), ("Title", "t"), ("DATE", "d")],
         ),
         (&[7, 5], &[("mood", "n")]),
@@ -2701,18 +2708,33 @@ fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
         chapter|id=6|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
         chapter|id=7|tag:title=Seven|tag:mood=n\n\
         chapter|id=8|tag:title=Eight\n\
-        chapter|id=9|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n";
+        chapter|id=9|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n\
+        chapter|id=10|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d\n";
     let entries = "chapter=id:chapter_tags";
     let args = ["-v", "error", "-show_entries", entries, "-of", "compact"];
-    for (name, tags) in [
+    let copies = [
         ("tags-apart.webm", apart.concat()),
         ("tags-together.webm", together),
-    ] {
-        let path = webm(name, "Name", &tags, chapters.clone());
+    ]
+    .map(|(name, tags)| {
+        // CodecDelay and SeekPreRoll, which a copy needs.
+        let delay = cat(&[uint(0x56AA, 6_500_000), uint(0x56BB, 80_000_000)]);
+        let path = delayed_webm(name, "Name", &tags, chapters.clone(), &delay);
         for run in ffprobe_both(&args, &path) {
             assert_eq!((run.code, run.stdout.as_str()), (0, wanted), "{name}");
         }
-    }
+        let copy = format!("{path}.mkv");
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-y", "-i", &path, "-c", "copy", &copy])
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{name}: {result:?}");
+        std::fs::read(copy).unwrap()
+    });
+    assert!(copies[0] == copies[1]);
+    let moods = copies[0].windows(4).filter(|name| *name == b"MOOD");
+    assert_eq!(moods.count(), 5);
 }
 
 /// Reading the names of such a tag again for each chapter would take minutes.

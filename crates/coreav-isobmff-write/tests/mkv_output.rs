@@ -981,7 +981,7 @@ fn a_copy_writes_the_tags_that_chapters_share_as_their_own() {
                 start_ns: id * 1_000,
                 end_ns: id * 1_000 + 500,
                 tags: tags.to_vec(),
-                shared_tags: std::sync::Arc::clone(&shared),
+                shared_tags: Some(std::sync::Arc::clone(&shared)),
             };
             let metadata = SourceMetadata {
                 chapters: (1..=4).map(chapter).collect(),

@@ -6,6 +6,7 @@
     clippy::panic
 )]
 
+use coreav_counting_alloc::{CountingAllocator, measure, report};
 use coreav_mkv::write::{
     Chapter, CodecId, Flags, Media, Metadata, Options, Packet, Tag, Target, Track, duration_tag,
     plan, plan_with_metadata, source_tags,
@@ -13,6 +14,9 @@ use coreav_mkv::write::{
 use coreav_mkv::{
     Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe, probe_with_metadata,
 };
+
+#[global_allocator]
+static ALLOC: CountingAllocator = CountingAllocator;
 
 fn video(codec: CodecId) -> Track {
     Track {
@@ -807,6 +811,42 @@ fn the_seek_head_points_at_every_element_after_it() {
         let at = start + usize::try_from(position).unwrap();
         assert_eq!(data[at..at + 4], id);
     }
+}
+
+/// A second copy of the finished tags would take twice their size.
+#[test]
+fn a_plan_holds_its_tags_once() {
+    let chapters = 0..64u32;
+    let value = "a".repeat(64 << 10);
+    let total = chapters.len() * value.len();
+    let metadata = Metadata {
+        chapters: chapters
+            .clone()
+            .map(|n| Chapter {
+                uid: u64::from(n) + 1,
+                start_ns: u64::from(n),
+                end_ns: u64::from(n) + 1,
+                title: None,
+            })
+            .collect(),
+        tags: chapters
+            .map(|n| Tag {
+                target: Target::Chapter(n as usize),
+                name: "ARTIST".to_owned(),
+                language: None,
+                value: value.clone(),
+            })
+            .collect(),
+        ..Metadata::default()
+    };
+    let (tracks, packets) = ([opus()], [packet(0, 0, true)]);
+    let (options, limits) = (Options::default(), Limits::default());
+    let (layout, counters) =
+        measure(|| plan_with_metadata(&tracks, &packets, options, &metadata, &limits).unwrap());
+    report("a_plan_holds_its_tags_once", &counters);
+    assert!(layout.bytes() > total as u64);
+    let peak = usize::try_from(counters.peak_bytes).unwrap();
+    assert!(peak < total * 3 / 2, "{peak} bytes for {total} of tags");
 }
 
 #[test]
