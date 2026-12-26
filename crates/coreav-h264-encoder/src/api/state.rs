@@ -235,33 +235,100 @@ fn codes(
     cap: usize,
     forget: bool,
 ) -> bool {
+    let mut noisy = Random(9);
+    let frames: Vec<_> = sequence
+        .bytes()
+        .map(|at| {
+            let scene = match at {
+                b'#' => 2,
+                b'x' => 4,
+                _ => 1,
+            };
+            let mut frame = vec![128; 64 * 48 * 3 / 2];
+            blocks(&mut Random(scene), &mut frame, (64, 48), (0, 0, 64));
+            if at != b'.' {
+                for sample in &mut frame[..64 * 48] {
+                    *sample = sample.saturating_add(noisy.below(noise + 1) as u8);
+                }
+            }
+            frame
+        })
+        .collect();
+    fits(&frames, settings_of(64, 48, qp, idr_interval), cap, forget)
+}
+
+/// Whether an encoder with this limit codes `frames`. With `forget`, no flash
+/// repeats.
+fn fits(frames: &[Vec<u8>], settings: Settings, cap: usize, forget: bool) -> bool {
+    let forget = |encoder: &mut Encoder| {
+        if forget {
+            encoder.flash = Lowres::default();
+        }
+    };
+    coded(frames, settings, cap, forget).is_ok()
+}
+
+/// The NAL units of `frames` with this limit, with `change` made to the
+/// encoder after every picture.
+fn coded(
+    frames: &[Vec<u8>],
+    settings: Settings,
+    cap: usize,
+    change: impl Fn(&mut Encoder),
+) -> Result<Vec<Vec<u8>>> {
     let limits = Limits {
         access_unit_bytes: cap,
         ..Limits::default()
     };
-    let settings = settings_of(64, 48, qp, idr_interval);
-    let mut encoder = Encoder::with_threads(settings, limits, 1).unwrap();
-    let mut noisy = Random(9);
-    let mut fits = true;
-    for at in sequence.bytes() {
-        let scene = match at {
-            b'#' => 2,
-            b'x' => 4,
-            _ => 1,
-        };
-        let mut frame = vec![128; 64 * 48 * 3 / 2];
-        blocks(&mut Random(scene), &mut frame, (64, 48), (0, 0, 64));
-        if at != b'.' {
-            for sample in &mut frame[..64 * 48] {
-                *sample = sample.saturating_add(noisy.below(noise + 1) as u8);
-            }
-        }
-        fits &= encoder.encode(picture(&frame, 64, 48)).is_ok();
-        if forget {
-            encoder.flash = Lowres::default();
-        }
+    let mut encoder = Encoder::with_threads(settings, limits, 1)?;
+    let mut units = Vec::new();
+    for frame in frames {
+        units.extend(encoder.encode(picture(frame, settings.width, settings.height))?);
+        change(&mut encoder);
     }
-    fits && encoder.finish().is_ok()
+    units.extend(encoder.finish()?);
+    Ok(units.into_iter().flat_map(|unit| unit.nals).collect())
+}
+
+/// Pictures of a still scene (`.`), a flash (`#`) and two other scenes (`X`,
+/// `Y`), of 4x4 blocks at different levels. All but the first have new noise
+/// of up to `noise` levels each time, `%` and `x` a little less than `#` and
+/// `X`. `n` is the still scene with noise, and in `,` a corner of it changes.
+fn noisy(sequence: &str, (width, height): (usize, usize), noise: usize, seed: u64) -> Vec<Vec<u8>> {
+    let mut random = Random(seed);
+    let mut texture = || -> Vec<u8> {
+        (0..width * height / 16)
+            .map(|_| random.below(41) as u8)
+            .collect()
+    };
+    let scenes = [texture(), texture(), texture(), texture()];
+    let mut frames = Vec::new();
+    for at in sequence.bytes() {
+        let (scene, level, noise) = match at {
+            b'#' => (1, 130, noise),
+            b'%' => (1, 130, noise - noise / 16),
+            b'X' => (2, 170, noise),
+            b'x' => (2, 170, noise - noise / 16),
+            b'Y' => (3, 100, noise),
+            b'n' => (0, 60, noise),
+            _ => (0, 60, 0),
+        };
+        let mut frame = vec![128; width * height * 3 / 2];
+        let corner = random.below(41) as u8;
+        for (p, sample) in frame[..width * height].iter_mut().enumerate() {
+            let (x, y) = (p % width / 4, p / width / 4);
+            let changed = at == b',' && x < width / 16 && y < height / 16;
+            let block = scenes[scene][y * width / 4 + x];
+            let block = if changed {
+                (block + corner) % 41
+            } else {
+                block
+            };
+            *sample = level + block + random.below(noise + 1) as u8 - (noise / 2) as u8;
+        }
+        frames.push(frame);
+    }
+    frames
 }
 
 #[test]
@@ -313,6 +380,149 @@ fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
         }
         assert!(both > 1, "{sequence} {both}");
     }
+}
+
+#[test]
+fn an_outer_b_picture_that_a_kept_flash_moves_within_its_group_is_not_refused() {
+    let (qp10, qp12, crf10) = (
+        RateMode::FixedQp(10),
+        RateMode::FixedQp(12),
+        RateMode::Crf(10),
+    );
+    // Each at the smallest size where it needs coarser B pictures.
+    for (sequence, idr_interval, rate_mode, seed, size, noise, cap) in [
+        (".#.#...#...x.##...Y..", 250, qp12, 1097, (16, 16), 20, 130),
+        (".#.#...#...x.##...Y..", 250, qp12, 2097, (16, 16), 14, 107),
+        (
+            "..#....%................Xn.",
+            250,
+            qp10,
+            2436,
+            (16, 16),
+            6,
+            79,
+        ),
+        (
+            "..#....%................Xn.",
+            250,
+            qp10,
+            3436,
+            (16, 16),
+            24,
+            146,
+        ),
+        (
+            "..%......#.....%.....nnX..",
+            32,
+            crf10,
+            2651,
+            (32, 32),
+            20,
+            473,
+        ),
+        (
+            "..%......#.....%.....nnX..",
+            32,
+            crf10,
+            3651,
+            (16, 16),
+            20,
+            134,
+        ),
+        (
+            ".#...#......,,,,,,,,,,,,,,x..",
+            250,
+            qp10,
+            3721,
+            (64, 48),
+            6,
+            742,
+        ),
+        (
+            ".#...#......,,,,,,,,,,,,,,x..",
+            250,
+            qp10,
+            4721,
+            (32, 16),
+            12,
+            209,
+        ),
+        ("....#......%........X..", 32, qp10, 4289, (16, 16), 20, 143),
+        ("....#......%........X..", 32, qp10, 5289, (16, 16), 9, 98),
+        (
+            "..#....##........#...xn.....Y..",
+            250,
+            qp10,
+            7685,
+            (16, 16),
+            15,
+            124,
+        ),
+        (
+            "..#....##........#...xn.....Y..",
+            250,
+            qp10,
+            8685,
+            (16, 16),
+            9,
+            97,
+        ),
+        (
+            ".....#....#....#...............xX..",
+            250,
+            qp10,
+            7960,
+            (16, 16),
+            24,
+            148,
+        ),
+        (
+            ".....#....#....#...............xX..",
+            250,
+            qp10,
+            8960,
+            (16, 16),
+            17,
+            131,
+        ),
+    ] {
+        let frames = noisy(sequence, size, noise, seed);
+        let settings = Settings {
+            rate_mode,
+            ..settings_of(size.0, size.1, 10, idr_interval)
+        };
+        assert_eq!(
+            [true, false].map(|forget| fits(&frames, settings, cap, forget)),
+            [true; 2],
+            "{sequence} {seed}"
+        );
+    }
+    // Only a coarser middle picture of three fits here.
+    let frames = noisy("..%......#.....%.....nnX..", (16, 16), 6, 2);
+    assert!(fits(&frames, settings_of(16, 16, 10, 32), 69, false));
+}
+
+#[test]
+fn a_stream_that_fits_without_coarser_pictures_has_none() {
+    // Pictures n and x fit as B pictures of one group, but not when the group
+    // is divided.
+    let sequence = "..#...#...#.................nX..";
+    let mut same = 0;
+    for (noise, seed) in [6, 9, 12, 16, 20, 24]
+        .into_iter()
+        .flat_map(|noise| (1..5).map(move |seed| (noise, seed)))
+    {
+        let frames = noisy(sequence, (32, 32), noise, seed);
+        let settings = settings_of(32, 32, 10, 250);
+        for cap in (200..700).step_by(10) {
+            let never = coded(&frames, settings, cap, |encoder| encoder.regrouped = false);
+            if let Ok(never) = never {
+                assert!(coded(&frames, settings, cap, |_| ()) == Ok(never), "{cap}");
+                same += 1;
+            }
+        }
+    }
+    assert!(same > 100, "{same}");
 }
 
 fn settings_of(width: usize, height: usize, qp: u8, idr_interval: u32) -> Settings {
