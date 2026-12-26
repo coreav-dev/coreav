@@ -609,7 +609,8 @@ impl<F: super::Delivery> super::Observer<'_, F> {
         let Some(identity) = self.activation else {
             return Ok(());
         };
-        if self.emit.row_sink().is_none() || self.pictures.limits.threads == 1 {
+        let planned = self.pictures.frame.scheduler.rows().is_some();
+        if self.emit.row_sink().is_none() || self.pictures.limits.threads == 1 && !planned {
             return Ok(());
         }
         if self
