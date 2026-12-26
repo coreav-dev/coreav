@@ -803,12 +803,14 @@ fn a_range_starts_late_video_with_several_edits_on_its_clock() {
 
 #[test]
 fn a_range_past_a_limit_is_the_clip() {
-    let source = movie(&[ibbp_video(25, 25), aac_audio(3000, vec![(60_000, 2112)])]);
+    let mut video = ibbp_video(25, 25);
+    video.edits = vec![(200, 1024), (100, -1), (400, 1024 + 5120)];
+    let source = movie(&[video, aac_audio(3000, vec![(60_000, 2112)])]);
     let options = options(q(0, 1), None);
     let whole = range(&source, &options).1;
     let short = clip(&source, &options).unwrap().1;
     let mut seen = [0; 3];
-    for max_sample_work in (0..12_000).step_by(50) {
+    for max_sample_work in (6_000..9_500).step_by(7) {
         let limits = Limits {
             max_sample_work,
             ..Limits::default()
@@ -829,6 +831,27 @@ fn a_range_past_a_limit_is_the_clip() {
         seen[kind] += 1;
     }
     assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+}
+
+#[test]
+fn a_range_with_damaged_audio_after_the_video_is_the_clip() {
+    let mut source = movie(&[ibbp_video(25, 25), aac_audio(100, vec![(2000, 2112)])]);
+    let options = options(q(0, 1), None);
+    let short = clip(&source, &options).unwrap().1;
+    let sizes = source.windows(4).rposition(|kind| kind == b"stsz").unwrap() + 16;
+    for size in [1u32 << 20, 0x7000_0000] {
+        source[sizes + 4 * 80..][..4].copy_from_slice(&size.to_be_bytes());
+        let mut out = Vec::new();
+        clip_mp4_range(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &options,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, short);
+    }
 }
 
 #[test]
