@@ -2815,6 +2815,16 @@ fn matroska_chapters_are_those_that_ffprobe_lists() {
             "1,0,20000000,a\n2,0,2000000,b\n3,2000000,20000000,no end\n",
         ),
         (
+            "chapters-zero-numbers.webm",
+            vec![edition(&[
+                atom(6, 0, None, "a"),
+                atom(1 << 63, 0, None, "below zero"),
+                atom(2, 0, Some(3 * MS), "b"),
+                atom(7, 2 * MS, None, "c"),
+            ])],
+            "6,0,2000000,a\n-9223372036854775808,0,20000000,below zero\n2,0,3000000,b\n7,2000000,20000000,c\n",
+        ),
+        (
             "chapters-second.webm",
             vec![
                 edition(&[atom(0, 0, None, "a")]),

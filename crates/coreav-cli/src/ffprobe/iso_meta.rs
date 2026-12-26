@@ -1426,7 +1426,8 @@ fn with_ends(movie: &Movie, listed: Vec<Listed>) -> Vec<Chapter> {
         .and_then(|us| us.checked_mul(10));
     let times: Vec<_> = listed
         .iter()
-        .map(|c| (rescaled(c.start, c.den), c.end))
+        .zip(0..)
+        .map(|(c, id)| (rescaled(c.start, c.den), id, c.end))
         .collect();
     let ends = super::chapter_ends(&times, duration);
     let chapters = listed.into_iter().zip(ends).enumerate();

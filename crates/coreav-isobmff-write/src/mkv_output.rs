@@ -31,6 +31,9 @@ pub struct OutputOptions<'a> {
     pub streams: Option<Vec<usize>>,
     /// What to write of the source beside its streams, or nothing.
     pub metadata: Option<&'a SourceMetadata>,
+    /// The time in seconds of the source that becomes 0 in the output. It
+    /// moves the copied packets, not the replaced streams or the chapters.
+    pub origin: Rational,
 }
 
 /// Tags, each a name and its text.
@@ -835,6 +838,17 @@ fn milliseconds(value: i64) -> Result<i64, Error> {
     let rounded = (magnitude + 500_000) / 1_000_000 * 1_000_000;
     i64::try_from(if value < 0 { -rounded } else { rounded }).map_err(|_| overflow())
 }
+/// `time` seconds in ticks of `1 / rate` seconds, to the nearest.
+fn origin_ticks(time: Rational, rate: Rational) -> Result<i64, Error> {
+    let ticks = time.num.checked_mul(rate.num).and_then(|num| {
+        let den = time.den.checked_mul(rate.den)?;
+        Rational::new(num, den)
+    });
+    ticks
+        .and_then(|ticks| i64::try_from(ticks.round()).ok())
+        .ok_or_else(overflow)
+}
+
 fn output_pts(value: i64, delay: u64) -> Result<i64, Error> {
     let delay = i64::try_from(delay).map_err(|_| overflow())?;
     milliseconds(value)?

@@ -1073,6 +1073,7 @@ fn execute<S: Source, W: Write>(
             doc_type,
             streams,
             metadata: None,
+            origin: Rational::from_int(0),
         };
         let summary = match native_cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(

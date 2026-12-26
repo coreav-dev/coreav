@@ -1003,11 +1003,14 @@ fn report(
             start_pts(e, info)
         })
         .collect();
-    let format_start = starts
-        .iter()
-        .flatten()
-        .filter_map(|t| to_micros(*t, tb))
-        .min();
+    let earliest = |media: bool| {
+        let tracks = segment.tracks.iter().zip(&starts);
+        tracks
+            .filter(|(track, _)| matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media)
+            .filter_map(|(_, start)| to_micros((*start)?, tb))
+            .min()
+    };
+    let format_start = super::format_start(earliest(true), earliest(false));
     let duration_us = format_duration(segment);
     // Every track is kept (`Allowlist::any`), so none is dropped.
     for ((track, info), start) in segment.tracks.iter().zip(infos).zip(&starts) {
@@ -1327,7 +1330,7 @@ fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
     let duration = format_duration(segment).and_then(|us| us.checked_mul(1000));
     let times: Vec<_> = listed
         .iter()
-        .map(|(_, start, end, _)| (*start, *end))
+        .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
         .collect();
     let ends = super::chapter_ends(&times, duration);
     listed

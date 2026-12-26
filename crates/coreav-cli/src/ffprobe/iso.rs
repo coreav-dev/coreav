@@ -2661,12 +2661,7 @@ fn output_span(
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
-    let first = match (av_start, other_start) {
-        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
-            Some(av.min(other))
-        }
-        (av, other) => av.or(other),
-    };
+    let first = super::format_start(av_start, other_start);
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))

@@ -412,6 +412,165 @@ fn a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does() {
     }
 }
 
+/// The start of a file and the times of its streams' packets, in milliseconds.
+fn times(probe: &mut Command, path: &Path) -> (i64, Vec<Vec<i64>>) {
+    let entries = "format=start_time:packet=stream_index,pts_time:stream=index";
+    let read = probe.args(["-v", "error", "-show_entries", entries, "-of", "json"]);
+    let value: Value = serde_json::from_slice(&run(read.arg(path))).unwrap();
+    let ms = |value: &Value| {
+        let seconds: f64 = value.as_str().unwrap().parse().unwrap();
+        (seconds * 1_000.0).round() as i64
+    };
+    let mut streams = vec![Vec::new(); value["streams"].as_array().unwrap().len()];
+    for packet in value["packets"].as_array().unwrap() {
+        let stream = packet["stream_index"].as_u64().unwrap() as usize;
+        streams[stream].push(ms(&packet["pts_time"]));
+    }
+    (ms(&value["format"]["start_time"]), streams)
+}
+
+#[test]
+fn a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("late");
+    let coreav = || Command::new(env!("CARGO_BIN_EXE_coreav"));
+    let metadata = dir.join("chapters.txt");
+    let chapters = [(0, 1_000), (1_000, 1_700), (1_700, 2_000), (2_000, 9_000)];
+    let chapters = chapters.map(|(start, end)| {
+        format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={start}\n")
+    });
+    std::fs::write(&metadata, format!(";FFMETADATA1\n{}", chapters.concat())).unwrap();
+    let subtitle = |start: &str| {
+        let path = dir.join(format!("{start}.srt"));
+        let text = format!("1\n00:00:0{start} --> 00:00:03,000\nhi\n");
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let (zero, near) = (subtitle("0,000"), subtitle("0,900"));
+    for (name, video, audio, text) in [
+        ("both", "1.5", "1.5", None),
+        ("audio-late", "1.5", "2", None),
+        ("video-late", "2", "1.5", None),
+        ("one-at-zero", "0", "1.5", None),
+        ("subtitle-first", "1.5", "1.5", Some(&zero)),
+        ("subtitle-near", "1.5", "1.5", Some(&near)),
+    ] {
+        for (extension, codecs, outputs) in [
+            ("mkv", ["libx264", "aac", "srt"], &["mkv", "mka"][..]),
+            (
+                "mp4",
+                ["libx264", "aac", "mov_text"],
+                &["mkv", "mka", "m4a", "ts"],
+            ),
+            (
+                "webm",
+                ["libvpx-vp9", "libopus", "webvtt"],
+                &["mkv", "webm"],
+            ),
+        ] {
+            let input = dir.join(format!("{name}.{extension}"));
+            let mut make = Command::new(&ffmpeg);
+            make.args(["-v", "error", "-itsoffset", video, "-f", "lavfi"])
+                .args(["-i", "color=s=32x32:r=25:d=1", "-itsoffset", audio])
+                .args(["-f", "lavfi", "-i", "sine=d=1", "-i"])
+                .arg(&metadata);
+            if let Some(text) = text {
+                make.arg("-i").arg(text).args(["-map", "3"]);
+            }
+            make.args(["-map", "0", "-map", "1", "-map_chapters", "2"])
+                .args(["-c:v", codecs[0], "-c:a", codecs[1], "-c:s", codecs[2]]);
+            run(make.arg(&input));
+            let start = times(&mut Command::new(&ffprobe), &input).0;
+            let read = times(coreav().arg("ffprobe"), &input).0;
+            assert_eq!(read, start, "{input:?}");
+            for output in outputs {
+                let args = match *output {
+                    "mka" | "m4a" => &["-map", "0:a", "-c", "copy"][..],
+                    _ => &["-map", "0:v", "-map", "0:a", "-c", "copy"],
+                };
+                let case = format!("{name}-{extension}");
+                let actual = dir.join(format!("{case}.{output}"));
+                let expected = dir.join(format!("{case}-expected.{output}"));
+                success(core(&input, &actual, args, &ffmpeg, true));
+                run(Command::new(&ffmpeg)
+                    .args(["-v", "error", "-i"])
+                    .arg(&input)
+                    .args(args)
+                    .arg(&expected));
+                let kept = times(&mut Command::new(&ffprobe), &actual).1;
+                let wanted = times(&mut Command::new(&ffprobe), &expected).1;
+                // FFmpeg adds a chapter track to M4A, and CoreAV only a list.
+                let streams = if *output == "m4a" { 1 } else { wanted.len() };
+                assert_eq!(kept.len(), streams, "{actual:?}");
+                for (kept, wanted) in kept.iter().zip(&wanted) {
+                    assert_eq!(kept.len(), wanted.len(), "{actual:?}");
+                    let same = |(a, b): (&i64, &i64)| (a - b).abs() <= 1;
+                    let same = kept.iter().zip(wanted).all(same);
+                    assert!(same, "{actual:?}: {kept:?}, {wanted:?}");
+                }
+                let chapters = |path| chapters_and_flags(&ffprobe, path).0;
+                let (kept, wanted) = (chapters(&actual), chapters(&expected));
+                if *output == "m4a" {
+                    let starts = |chapters: &Value| -> Vec<Value> {
+                        let chapters = chapters.as_array().unwrap().iter();
+                        let start = |c: &Value| c["start_time"].clone();
+                        chapters
+                            .map(|c| Value::from(vec![start(c), c["tags"].clone()]))
+                            .collect()
+                    };
+                    assert_eq!(starts(&kept), starts(&wanted), "{actual:?}");
+                } else {
+                    assert_eq!(kept, wanted, "{actual:?}");
+                }
+            }
+            let native: &[_] = match extension {
+                "mp4" => &[("remux", "mp4"), ("extract-audio", "m4a")],
+                _ => &[("remux", "mp4")],
+            };
+            for (command, output) in native {
+                let output = dir.join(format!("{name}-{extension}-{command}.{output}"));
+                if text.is_some() || extension == "webm" {
+                    continue;
+                }
+                run(coreav().arg(command).args([&input, &output]));
+                let kept = times(&mut Command::new(&ffprobe), &output).0;
+                let own = match *command {
+                    "remux" => start,
+                    _ => times(&mut Command::new(&ffprobe), &input).1[1][0],
+                };
+                assert!((kept - own).abs() <= 25, "{output:?}: {kept}, {own}");
+            }
+        }
+    }
+}
+
+/// The subtitle does not set the start of the file, so FFmpeg's copy starts
+/// at 0. A Matroska file whose earliest stream starts at 0 is still copied
+/// into MP4, with its own times.
+#[test]
+fn a_late_video_after_an_early_subtitle_is_copied_into_mp4() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("early-subtitle");
+    let (text, input) = (dir.join("in.srt"), dir.join("in.mkv"));
+    std::fs::write(&text, "1\n00:00:00,000 --> 00:00:03,000\nhi\n").unwrap();
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-itsoffset", "1.5", "-f", "lavfi"])
+        .args(["-i", "color=s=32x32:r=25:d=1", "-i"])
+        .arg(&text)
+        .args(["-map", "0", "-map", "1", "-c:v", "libx264"])
+        .arg(&input));
+    let output = dir.join("out.mp4");
+    let args = ["-an", "-sn", "-c", "copy"];
+    success(core(&input, &output, &args, &ffmpeg, true));
+    let own = times(&mut Command::new(&ffprobe), &input).1[0][0];
+    let kept = times(&mut Command::new(&ffprobe), &output).0;
+    assert!(own >= 1_500 && kept == own, "{kept}, {own}");
+}
+
 #[test]
 fn a_copy_that_leaves_tags_out_says_so_unless_told_not_to() {
     let Some((ffmpeg, _)) = tools() else {

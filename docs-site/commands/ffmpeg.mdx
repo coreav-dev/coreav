@@ -136,6 +136,8 @@ A copy also keeps the source's chapters, with their titles and tags, and each st
 
 A copy holds up to 16 MiB of tags, at most about 32,000 of them, and 1 MiB of chapters. Past that, chapters keep their times but not their titles. When something is left out or a title is shortened for a limit, a warning on standard error says so; `-v error` hides it.
 
+A copy of a file that starts late starts at 0, as in FFmpeg: the start of its first audio or video stream becomes 0, and the streams and chapters keep their distance. The same holds for copies into MP4, M4A and MPEG-TS. [`coreav remux`](/commands/remux) and [`coreav extract-audio`](/commands/extract-audio) keep the file's own times.
+
 Attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags, chapters or dispositions.
 
 ### Large source tags

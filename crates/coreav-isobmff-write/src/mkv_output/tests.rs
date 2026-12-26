@@ -110,6 +110,7 @@ fn options() -> OutputOptions<'static> {
         doc_type: DocType::Matroska,
         streams: None,
         metadata: None,
+        origin: Rational::from_int(0),
     }
 }
 

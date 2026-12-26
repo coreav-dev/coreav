@@ -161,6 +161,8 @@ pub enum Job {
         metadata: SourceMetadata,
         /// Whether some of its tags are missing there, being too long.
         incomplete: bool,
+        /// Source time that becomes 0 in the output.
+        origin: Rational,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -182,6 +184,8 @@ pub enum Job {
         stream: usize,
         /// The header metadata: none with `-map_metadata -1`.
         metadata: HeaderMetadata,
+        /// Source time that becomes 0 in the output.
+        origin: Rational,
     },
     /// A keyframe-aligned clip.
     Clip(ClipOptions),
@@ -907,13 +911,14 @@ fn plan_and_write(
         Job::MatroskaOutput {
             metadata,
             incomplete,
+            origin,
             ..
         },
         Some(source),
     ) = (&mut job, source)
     {
         *incomplete = source.tags_incomplete || source.chapters_incomplete;
-        *metadata = source_metadata(source);
+        *metadata = source_metadata(source, *origin);
     }
     write(&command, &job, corrected.as_ref())
 }
@@ -949,9 +954,9 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
         && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
 }
 
-/// What a copy keeps of the source beside its streams. The chapters move out
+/// What a copy that starts at `origin` keeps of the source beside its streams. The chapters move out
 /// of the report: one tag can name them all, and its text is then in each.
-fn source_metadata(report: &mut Report) -> SourceMetadata {
+fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
     let streams = report.streams.iter().map(|stream| {
         let set = |name: &str| {
             let mut flags = stream.disposition.iter();
@@ -978,13 +983,14 @@ fn source_metadata(report: &mut Report) -> SourceMetadata {
         tags: report.format_tags.clone(),
         chapters: std::mem::take(&mut report.chapters)
             .into_iter()
-            .filter_map(source_chapter)
+            .filter_map(|chapter| source_chapter(chapter, origin))
             .collect(),
     }
 }
 
-/// A chapter with its times in nanoseconds, unless it is before the start.
-fn source_chapter(chapter: crate::ffprobe::Chapter) -> Option<SourceChapter> {
+/// A chapter with its times in nanoseconds from `origin` on, unless it ends
+/// before that. One that starts before it starts there, as `ffmpeg` has it.
+fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<SourceChapter> {
     let entry = |name: &str| {
         let mut entries = chapter.entries.iter();
         entries.find_map(|(key, value)| (*key == name).then_some(value))
@@ -1001,12 +1007,15 @@ fn source_chapter(chapter: crate::ffprobe::Chapter) -> Option<SourceChapter> {
         .parse::<i128>()
         .ok()
         .filter(|n| *n > 0)?;
-    let ns = |name: &str| {
-        let time = i128::from(int(name)?) * 1_000_000_000;
-        u64::try_from((time + ticks / 2).div_euclid(ticks)).ok()
+    let origin = Rational::new(origin.num.checked_mul(ticks)?, origin.den)?.round();
+    let ns = |time: i128| {
+        let time = time.checked_mul(1_000_000_000)?.checked_add(ticks / 2)?;
+        u64::try_from(time.div_euclid(ticks)).ok()
     };
-    let (start_ns, end_ns) = (ns("start")?, ns("end")?);
-    (end_ns >= start_ns).then(|| SourceChapter {
+    let (start, end) = (i128::from(int("start")?), i128::from(int("end")?));
+    let start_ns = ns(start.checked_sub(origin)?.max(0))?;
+    let end_ns = ns(end.checked_sub(origin)?)?;
+    (start >= 0 && end >= start).then(|| SourceChapter {
         id: u64::from_ne_bytes(int("id").unwrap_or_default().to_ne_bytes()),
         start_ns,
         end_ns,
@@ -1436,6 +1445,7 @@ pub fn plan(
         return Ok(Job::MatroskaOutput {
             metadata: SourceMetadata::default(),
             incomplete: false,
+            origin: copy_origin(report),
             streams: selected,
             matroska: container == Container::Matroska,
         });
@@ -1538,6 +1548,9 @@ pub fn plan(
         }
         return Ok(Job::ExtractAudio {
             stream: *stream,
+            origin: Some(copy_origin(report))
+                .filter(|origin| origin.num > 0)
+                .unwrap_or(Rational::from_int(0)),
             metadata: match command.map_metadata {
                 MapMetadata::Default => HeaderMetadata::Copy,
                 MapMetadata::Strip => HeaderMetadata::Clear,
@@ -1568,12 +1581,11 @@ pub fn plan(
             "cover pictures alone (ffmpeg writes an MP4 file without a track, which ISO/IEC 14496-12 8.3.1 does not allow)",
         ));
     }
-    let start = input_start(report);
-    let origin = if start == Rational::from_int(0) {
+    let origin = if starts_at_zero(report) {
         None
     } else {
         let origin = copy_origin(report);
-        if start.num < 0
+        if input_start(report).num < 0
             || origin.num < 0
             || container != Container::Isobmff
             || !pictures.is_empty()
@@ -1964,9 +1976,7 @@ fn transcode_job(
             ));
         }
     };
-    if (command.input_seek.is_some() || command.seek.is_some())
-        && input_start(report) != Rational::from_int(0)
-    {
+    if (command.input_seek.is_some() || command.seek.is_some()) && !starts_at_zero(report) {
         return Err(Refusal::not_native(
             "seeking while encoding in an input that does not start at time 0",
         ));
@@ -2306,6 +2316,20 @@ fn input_start(report: &Report) -> Rational {
     micros(report, "start_time")
         .and_then(|us| Rational::new(us, 1_000_000))
         .unwrap_or(Rational::from_int(0))
+}
+
+/// Whether the input starts at time 0, or is a Matroska file whose earliest
+/// stream does. A subtitle that starts a second or more before the audio and
+/// video does not set the start of such a file, and the times of its streams
+/// are then kept.
+fn starts_at_zero(report: &Report) -> bool {
+    let streams = report.streams.iter();
+    input_start(report).num == 0
+        || format_name(report) == Some("matroska,webm")
+            && streams
+                .filter_map(|stream| entry_micros(&stream.entries, "start_time"))
+                .min()
+                == Some(0)
 }
 
 /// How long after the file's start a stream starts, both as `ffprobe`
@@ -3269,6 +3293,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             matroska,
             metadata,
             incomplete,
+            origin,
         } => {
             let source = coreav_isobmff::BufferedSource::new(
                 FileSource::open(input).map_err(WriteFailure::from)?,
@@ -3283,6 +3308,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
                     metadata: Some(metadata),
+                    origin: *origin,
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),
@@ -3345,11 +3371,16 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             .map_err(WriteFailure::from)
             .map(|summary| crate::remux::matroska_document(&summary))
         }
-        Job::ExtractAudio { stream, metadata } => crate::extract::run(
+        Job::ExtractAudio {
+            stream,
+            metadata,
+            origin,
+        } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
             &allowlist,
             *metadata,
+            *origin,
             out,
         )
         .map(|summary| crate::extract::document(&summary)),
@@ -3499,7 +3530,7 @@ mod tests {
                 }],
                 ..Report::default()
             };
-            let source = source_metadata(&mut report);
+            let source = source_metadata(&mut report, Rational::from_int(0));
             assert_eq!(source.streams[0].flags.original, original, "{names:?}");
         }
     }
@@ -3517,7 +3548,7 @@ mod tests {
                 ],
                 tags: Vec::new(),
             };
-            source_chapter(chapter).map(|c| (c.id, c.start_ns, c.end_ns))
+            source_chapter(chapter, Rational::from_int(0)).map(|c| (c.id, c.start_ns, c.end_ns))
         };
         let read = times("1/48000", 500, 2_000);
         assert_eq!(read, Some((u64::MAX, 10_416_667, 41_666_667)));
@@ -3525,6 +3556,29 @@ mod tests {
         assert_eq!(read, Some((u64::MAX, 71_428_571, 285_714_286)));
         assert_eq!(times("1/1000", -1, 5), None);
         assert_eq!(times("1/1000", 5, 4), None);
+    }
+
+    /// As the pinned FFmpeg has them in the copy of a file that starts late.
+    #[test]
+    fn chapters_of_a_late_file_count_from_its_start() {
+        let origin = Rational::new(1_500_400, 1_000_000).unwrap();
+        let moved = |start: i64, end: i64| {
+            let chapter = crate::ffprobe::Chapter {
+                entries: vec![
+                    ("id", Value::Int(1)),
+                    ("time_base", Value::Str("1/1000".to_owned())),
+                    ("start", Value::Int(start)),
+                    ("end", Value::Int(end)),
+                ],
+                tags: Vec::new(),
+            };
+            let chapter = source_chapter(chapter, origin)?;
+            Some((chapter.start_ns / 1_000_000, chapter.end_ns / 1_000_000))
+        };
+        assert_eq!(moved(0, 1_499), None);
+        assert_eq!(moved(0, 1_500), Some((0, 0)));
+        assert_eq!(moved(1_000, 2_000), Some((0, 500)));
+        assert_eq!(moved(2_000, 9_000), Some((500, 7_500)));
     }
 
     #[test]
