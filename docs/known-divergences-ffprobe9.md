@@ -25,11 +25,11 @@ Three FLAC channels in MP4 whose `dfLa` box states the mask `0xb` are front left
 
 ## Keys of a second QuickTime metadata box
 
-Apple's QuickTime File Format numbers each metadata item by its key in the [metadata item keys atom](https://developer.apple.com/documentation/quicktime-file-format/metadata_item_keys_atom), which lists the keys of the metadata atom that holds it. The [metadata atom](https://developer.apple.com/documentation/quicktime-file-format/metadata_atom) requires one, so each `meta` box has its own numbers.
+Apple's QuickTime File Format numbers each metadata item by its key in the [metadata item keys atom](https://developer.apple.com/documentation/quicktime-file-format/metadata_item_keys_atom), which lists the keys of the metadata atom that holds it. So each `meta` box has its own numbers. A movie, track or media box may hold [only one metadata atom](https://developer.apple.com/documentation/quicktime-file-format/metadata_atoms_and_types).
 
-A movie box can hold two such boxes. Where the first has the key `a` with the value `One`, and the second the key `b` with the value `Two`, `coreav ffprobe` prints `a=One` and `b=Two`. The pinned FFmpeg 9.0.2 reads the second box with the keys of the first and prints `a=One;Two`: the second value under a key that it doesn't have. Where the second box has the keys `b` and `a` and a value `One` for `a` alone, CoreAV prints `a=One;One`, as both programs join the values of a repeated key. FFmpeg finds no second key in the first box and prints `a=One`.
+A movie box with two breaks that rule. CoreAV recovers by reading each box with its own numbered key table. Where the first box has the key `a` with the value `One`, and the second the key `b` with the value `Two`, `coreav ffprobe` prints `a=One` and `b=Two`. The pinned FFmpeg 9.0.2 reads the second box with the key table of the first and prints `a=One;Two`: the second value under a key that its box doesn't have. Where the second box has the keys `b` and `a` and a value `One` for `a` alone, CoreAV prints `a=One;One`, as both programs join the values of a repeated key. FFmpeg finds no second key in the first box and prints `a=One`.
 
-`each_quicktime_metadata_box_has_its_own_keys` in [`ffprobe_iso_tags.rs`](../crates/coreav-cli/tests/ffprobe_iso_tags.rs) binds both answers. With one metadata box, or two with the same keys, they are equal.
+`each_quicktime_metadata_box_has_its_own_keys` in [`ffprobe_iso_tags.rs`](../crates/coreav-cli/tests/ffprobe_iso_tags.rs) binds both answers. With one metadata box, or two with the same numbered key table, they are equal.
 
 ## AV1 codec-string colour and chroma
 

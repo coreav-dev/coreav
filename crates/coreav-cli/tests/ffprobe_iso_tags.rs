@@ -334,8 +334,8 @@ fn tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them()
     }
 }
 
-/// Copying the key for each value would take minutes here.
-/// The pinned FFmpeg reads the second box with the keys of the first
+/// Two boxes in one place break Apple's rule. The pinned FFmpeg reads the
+/// second with the numbered keys of the first
 /// (docs/known-divergences-ffprobe9.md).
 #[test]
 fn each_quicktime_metadata_box_has_its_own_keys() {
@@ -379,6 +379,7 @@ fn each_quicktime_metadata_box_has_its_own_keys() {
     }
 }
 
+/// Copying the key for each value would take minutes here.
 #[test]
 fn many_values_of_a_long_key_are_joined_once() {
     let fixtures = Fixtures::new("long-key");
