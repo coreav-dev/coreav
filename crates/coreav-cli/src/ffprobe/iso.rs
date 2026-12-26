@@ -489,6 +489,7 @@ pub(super) fn probe<S: Source>(
                 .is_some_and(|start| i64::try_from(start).is_ok())
     });
     let mut copy_starts = Vec::new();
+    let mut shown_starts = Vec::new();
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -560,6 +561,11 @@ pub(super) fn probe<S: Source>(
             head.start = start;
         }
         copy_starts.push(if simple { head.start } else { from_packets });
+        // `ffmpeg` leaves out a frame of the movie box that an edit list
+        // starts inside, but a file starts with such a frame of a fragment.
+        let cut_open =
+            track.kind == TrackKind::Video && movie.has_fragments() && track.sample_count == 0;
+        shown_starts.push(from_packets.filter(|start| cut_open && *start < 0));
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
         let undecoded = undecoded(movie, track);
@@ -784,9 +790,12 @@ pub(super) fn probe<S: Source>(
         .collect();
     let (start, duration) = span(&spans);
     let mut decoded = spans.clone();
-    for (track, (.., start, _)) in movie.tracks.iter().zip(&mut decoded) {
+    let starts = movie.tracks.iter().zip(shown_starts);
+    for ((track, shown), (.., start, _)) in starts.zip(&mut decoded) {
         if start_lost(movie, track, &mut *source, limits) {
             *start = None;
+        } else if shown.is_some() {
+            *start = shown;
         }
     }
     report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);

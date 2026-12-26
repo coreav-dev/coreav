@@ -43,6 +43,7 @@ Images and raw video carry no times, so FFmpeg repeats and drops frames to keep 
 - **End.** The last frame is repeated by the median of how often the last three frames repeated the one before them.
 - **Durations.** A frame without a stated duration lasts one frame at the source's rate, whatever `-r` says. That includes every frame of a VP9 track in MP4 or MOV, whose stated durations FFmpeg loses when it splits the packets. When an MP4 or MOV track without composition offsets starts at a later keyframe, the durations are still read from the first sample on.
 - **Start.** An MP4 or MOV file cut between keyframes keeps the frames before the cut, and its edit list hides them. Its times count from the first frame shown whole. In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
+  When every frame of a file is in fragments, FFmpeg also shows a frame that the edit list starts inside, and the file starts with it, before 0. ISO/IEC 14496-12 8.6.6 shows the rest of that frame too. FFmpeg writes such files when it copies a cut between two frames with `-movflags delay_moov` or `-f dash`. `coreav ffprobe` still prints a start time of 0.
   A Matroska file of one H.264 stream has no start time for FFmpeg when it has fewer than eight packets, or, with reordered frames, fewer than the reordering delay plus two; its times count from 0.
   An H.264 or H.265 track cut into Matroska can begin with pictures that reference others before the cut: in H.264, those shown before the first keyframe, and in H.265 the RASL pictures (ITU-T H.265 7.4.2.2). They can't be decoded, and the file starts at the first picture that can. `coreav ffprobe` still counts them in its start time.
   FFmpeg counts the `CodecDelay` of an Opus track in Matroska at the input rate the track states, not at 48 kHz: the usual 312 samples are 39 ms at 8 kHz. The file then starts later, by 32 ms in that case, and `coreav ffprobe` doesn't follow this either.
@@ -60,6 +61,7 @@ Some differences from FFmpeg remain:
 - The same holds for a Matroska track that states 5 frames a second or fewer, whose rate FFmpeg guesses all the same. It holds for even times too, so a late first frame isn't repeated from time 0. And it holds for a fragmented MP4 or MOV track of fewer than 17 frames.
 - An unevenly timed VP9 track in MP4 or MOV whose rate is its `avg_frame_rate` (the first rule above) is also written once per frame. How long FFmpeg takes such a frame to last changes within the stream.
 - In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
+- When every frame of a file is in fragments, FFmpeg also shows the frames that lie wholly before the start of the edit list, for example the 5 frames before a copy that was cut 5 frames after a keyframe. The edit list leaves them out (ISO/IEC 14496-12 8.6.6), as FFmpeg does itself in a file without fragments, and CoreAV doesn't write them.
 - In a damaged file the two decoders can recover different frames.
 
 ## Local correctness comparison

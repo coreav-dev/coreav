@@ -358,6 +358,16 @@ fn times_lost(video: &VideoStream) -> Option<bool> {
     )
 }
 
+/// How long before 0 a file starts whose edit list starts inside a frame, in
+/// ticks: the frames' times count from the edit, and FFmpeg's from the start
+/// of the file.
+fn started_before_zero(video: &VideoStream, file_start: i128) -> i128 {
+    match video.presentation {
+        Some(_) => file_start.min(0).saturating_neg(),
+        None => 0,
+    }
+}
+
 /// The presented frames' times by timestamp, in decode order where several
 /// have the same; the inner `None` when one has no known time, the outer
 /// when a number is out of range. `start_pts` is what `ffprobe` prints for
@@ -393,10 +403,11 @@ fn frame_times(
     let matroska = matroska && !as_listed;
     let longest_jump = longest_jump(time_base)?;
     let file_start = ticks(file_start, time_base)?;
+    let early = started_before_zero(video, file_start);
     // Where an edit starts inside a frame, FFmpeg drops that frame and
     // starts the stream at the next one.
     let skipped = match (start_pts, video.packets.iter()) {
-        (Some(start_pts), packets) if !matroska && !as_listed => packets
+        (Some(start_pts), packets) if !matroska && !as_listed && early == 0 => packets
             .filter(|p| p.presented)
             .filter_map(|p| ticks(p.time?, time_base))
             .filter(|time| *time >= 0)
@@ -434,7 +445,9 @@ fn frame_times(
         let start = if matroska {
             i128::from(packet.pts).checked_sub(file_start)?
         } else {
-            ticks(time, time_base)?.checked_sub(skipped)?
+            ticks(time, time_base)?
+                .checked_sub(skipped)?
+                .checked_add(early)?
         };
         let mut start = start.checked_sub(closed)?;
         let duration = match duration.map(i128::from) {
