@@ -420,6 +420,8 @@ pub struct Command {
     pub experimental: bool,
     /// `-re`: the input is read at its own pace.
     pub realtime: bool,
+    /// `-f null`: the streams are decoded, and nothing is written.
+    pub null: bool,
     /// `-y`, `-n`.
     pub overwrite: Overwrite,
     /// What a run does about the output.
@@ -469,6 +471,7 @@ const GLOBAL: &[(&str, Arity)] = &[
     ("-v", Arity::Value),
     ("-loglevel", Arity::Value),
     ("-ignore_unknown", Arity::Flag),
+    ("-xerror", Arity::Flag),
 ];
 
 /// The encoder options native only with `-c:a libopus`.
@@ -865,6 +868,7 @@ struct Grouped<'a> {
     outputs: Vec<(&'a str, Group<'a>)>,
     yes: bool,
     no: bool,
+    stop_on_error: bool,
     level: &'a str,
 }
 
@@ -880,6 +884,7 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
     let mut inputs: Vec<(&str, Group)> = Vec::new();
     let mut outputs: Vec<(&str, Group)> = Vec::new();
     let (mut yes, mut no) = (false, false);
+    let mut stop_on_error = false;
     let mut level = "info";
     let mut group: Group = Vec::new();
     let mut i = 0;
@@ -947,6 +952,7 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
                     .map_err(|_| usage(format!("Invalid loglevel \"{value}\".")))?;
                 level = value;
             }
+            ("-xerror", _) => stop_on_error = true,
             ("-hide_banner" | "-nostdin" | "-ignore_unknown", _) => {}
             _ => group.push((arg, value)),
         }
@@ -959,6 +965,7 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
         outputs,
         yes,
         no,
+        stop_on_error,
         level,
     })
 }
@@ -1019,6 +1026,7 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
         outputs,
         yes,
         no,
+        stop_on_error,
         level,
     } = grouped;
     outputs
@@ -1029,6 +1037,7 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
                 outputs: vec![output],
                 yes,
                 no,
+                stop_on_error,
                 level,
             })
             .map_err(|refusal| match refusal {
@@ -1068,6 +1077,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         outputs,
         yes,
         no,
+        stop_on_error,
         level,
     } = grouped;
     let level = crate::ffprobe::args::loglevel(level).ok().flatten();
@@ -1159,6 +1169,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         segment_time: Rational::from_int(2),
         experimental: false,
         realtime: false,
+        null: format == Some("null"),
         aac_filter: false,
         annexb_filter: false,
         overwrite,
@@ -1535,6 +1546,19 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 ));
             }
         }
+    }
+    if command.null {
+        if stdin(input) {
+            return Err(Refusal::not_native("an input from a pipe"));
+        }
+        return Ok(command);
+    }
+    if stop_on_error {
+        return Err(not_native(
+            "-xerror",
+            None,
+            "it is native only with -f null",
+        ));
     }
     if command.hls.is_none() {
         command.muxer = muxer(format, output)?;

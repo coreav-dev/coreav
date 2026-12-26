@@ -54,6 +54,8 @@ pub(crate) struct Sps {
     /// bottom.
     pub(crate) crop: [u32; 4],
     pub(crate) vui: Vui,
+    /// Its vui_parameters() could not be read, and `vui` has the defaults.
+    pub(crate) bad_vui: bool,
 }
 
 impl Sps {
@@ -286,6 +288,7 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         direct_8x8_inference: false,
         crop: [0; 4],
         vui: Vui::default(),
+        bad_vui: false,
     };
     if has_chroma_format(profile_idc) {
         sps.chroma_format_idc = r.ue_max(3, "chroma_format_idc")?;
@@ -350,7 +353,10 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     }
     if r.flag()? {
         // Malformed VUI retains the inferred colour and buffering defaults.
-        sps.vui = parse_vui(&mut r).unwrap_or_default();
+        match parse_vui(&mut r) {
+            Ok(vui) => sps.vui = vui,
+            Err(_) => sps.bad_vui = true,
+        }
     }
     Ok(sps)
 }

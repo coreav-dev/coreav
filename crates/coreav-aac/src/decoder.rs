@@ -50,6 +50,12 @@ pub struct Frame {
     pub pns_stereo_bands: u32,
     /// Coupling channel elements decoded in this frame.
     pub coupling_channels: usize,
+    /// Whole bytes of the packet after `ID_END` and the byte alignment that
+    /// follows it. They were ignored.
+    pub trailing_bytes: usize,
+    /// A TNS filter had an order above the one AAC LC allows (Table 4.156),
+    /// which was applied instead.
+    pub tns_order_capped: bool,
 }
 
 /// One coupling target: an element (pair or not, by tag), the channel of
@@ -399,6 +405,7 @@ impl Decoder {
                 return Err(Error::Invalid("truncated frame"));
             }
         }
+        let trailing_bytes = bits.left() / 8;
         let filled = |used: u64, slots: usize| used.count_ones() as usize == slots;
         if !filled(sce, layout.sce.len())
             || !filled(cpe, layout.cpe.len())
@@ -477,6 +484,12 @@ impl Decoder {
                 .sum(),
             pns_stereo_bands,
             coupling_channels: cce,
+            trailing_bytes,
+            tns_order_capped: self
+                .channels
+                .iter()
+                .chain(cces.iter().map(|element| &element.channel))
+                .any(|channel| channel.tns.present && channel.tns.capped),
         })
     }
 }

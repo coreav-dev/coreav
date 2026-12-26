@@ -872,6 +872,7 @@ fn encode_after<S: Source>(
                 unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
                 skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
                 trim_last_packet: true,
+                strict: false,
             };
             // A range is asked of the decoder, which `LateStart` cannot do.
             if range.is_none() {

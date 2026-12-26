@@ -10,7 +10,7 @@
 //! in range and lets the compiler drop the bounds check.
 #![forbid(unsafe_code)]
 
-use crate::bits::BitReader;
+use crate::bits::{BitReader, stop_bit};
 use crate::error::{Error, Result};
 use crate::recon::CoeffScale;
 use crate::residual::MAX_COEFFS;
@@ -461,11 +461,24 @@ impl<'a> Cabac<'a> {
         Ok(())
     }
 
+    /// The bits of the data that the engine consumed.
+    fn consumed(&self) -> usize {
+        let loaded = self.data.len() - self.src.rest.len() + self.src.past_end as usize;
+        loaded * 8 - self.engine.bits as usize
+    }
+
+    /// Whether the last bit that the engine consumed is in the last byte of
+    /// the data. After an end_of_slice_flag of 1 it is the
+    /// rbsp_stop_one_bit (clause 9.3.1.2), but x264 does not write zeros
+    /// after that, so the last bit that is set may be a later one.
+    pub(crate) fn ended_with_data(&self) -> bool {
+        stop_bit(self.data).is_some_and(|stop| self.consumed().div_ceil(8) == stop / 8 + 1)
+    }
+
     /// A bit reader positioned after the last bit the engine consumed, for
     /// the samples of an I_PCM macroblock (clause 9.3.1).
     pub(crate) fn pcm_reader(&self) -> BitReader<'a> {
-        let loaded = self.data.len() - self.src.rest.len() + self.src.past_end as usize;
-        let consumed = loaded * 8 - self.engine.bits as usize;
+        let consumed = self.consumed();
         let mut r = BitReader::new(self.data);
         // The position is inside the data: the engine has read that far.
         let _ = r.skip(consumed.min(self.data.len() * 8));

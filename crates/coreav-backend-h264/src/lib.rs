@@ -44,7 +44,7 @@ use coreav_decode::{
 };
 use coreav_frame::{Chroma, ColorInfo, Frame, Picture, PixelFormat, Pixels};
 pub use coreav_h264::OneIdrGeometry;
-use coreav_h264::{Auto, Mode, PlaneRef};
+use coreav_h264::{Auto, Mode, PlaneRef, Warning};
 
 /// A caller's geometry policy, invoked before one-IDR picture allocation.
 /// Receives codec-validated geometry and this request's decode limits.
@@ -77,6 +77,11 @@ pub struct NativeOptions {
     /// one where threads cannot be started (WebAssembly). The frames are
     /// the same whatever the count.
     pub threads: Option<usize>,
+    /// Fail on what the decoder otherwise only warns about
+    /// ([`coreav_h264::Warning`]), on a configuration record of another
+    /// version than 1, and on a NAL unit without a byte, which ISO/IEC
+    /// 14496-15 5.3.3.1.2 and H.264 clause 7.3.1 do not allow.
+    pub strict: bool,
 }
 
 /// The native H.264 backend.
@@ -110,6 +115,7 @@ impl NativeH264 {
             options: NativeOptions {
                 keyframes_only: false,
                 threads: Some(1),
+                strict: false,
             },
             one_idr: true,
             one_idr_admission: None,
@@ -254,6 +260,7 @@ struct Mark {
 struct NativeDecoder {
     pool: Arc<Pool>,
     decoder: coreav_h264::Decoder<Auto>,
+    strict: bool,
     one_idr: bool,
     one_idr_failed: bool,
     one_idr_admission: Option<OneIdrAdmission>,
@@ -312,6 +319,12 @@ impl NativeDecoder {
                     "the native H.264 decoder reads an avcC configuration record",
                 ));
             }
+            if options.strict && config.data.first() != Some(&1) {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    "avcC: an unknown configurationVersion",
+                ));
+            }
             let record = parse_avcc(&config.data)?;
             length_size = Some(record.length_size);
             // The record's parameter sets, so that the first packet can
@@ -342,6 +355,7 @@ impl NativeDecoder {
             pool: Arc::default(),
             threads: decoder.threads(),
             decoder,
+            strict: options.strict,
             one_idr,
             one_idr_failed: false,
             one_idr_admission,
@@ -361,6 +375,28 @@ impl NativeDecoder {
             pending_bytes: 0,
             eof: false,
         })
+    }
+
+    /// Fails on a warning of a strict decode.
+    fn check_warnings(&self) -> Result<(), Error> {
+        match self.decoder.warnings().first() {
+            Some(warning) if self.strict => Err(Error::new(
+                ErrorKind::InvalidData,
+                match warning {
+                    Warning::FrameNumGap => "reference pictures are missing".to_owned(),
+                    Warning::PictureIncomplete(e) => format!("an incomplete picture: {e}"),
+                    Warning::MissingMacroblocks => "macroblocks are missing".to_owned(),
+                    Warning::SliceEnd => "a slice that does not end with its data".to_owned(),
+                    Warning::UsabilityInformation => {
+                        "usability information that cannot be read".to_owned()
+                    }
+                    Warning::IntraPrediction => {
+                        "an intra prediction from samples that are not available".to_owned()
+                    }
+                },
+            )),
+            _ => Ok(()),
+        }
     }
 
     /// Fails once the deadline has passed.
@@ -535,9 +571,11 @@ impl NativeDecoder {
         };
         match self.length_size {
             Some(size) => {
+                let mut units = 0;
                 for unit in coreav_h264::length_prefixed(data, size) {
                     match unit {
                         Ok(unit) => {
+                            units += size + unit.len();
                             let result = self.decoder.decode_nal(unit);
                             note(self, result);
                         }
@@ -548,6 +586,9 @@ impl NativeDecoder {
                             break;
                         }
                     }
+                }
+                if self.strict && units != data.len() {
+                    note(self, Err(coreav_h264::Error::Invalid("an empty NAL unit")));
                 }
             }
             None => {
@@ -594,7 +635,8 @@ impl Decoder for NativeDecoder {
                 pts: packet.pts,
                 discard: packet.discard,
             });
-            self.decode_access_unit(packet.data)
+            self.decode_access_unit(packet.data)?;
+            self.check_warnings()
         })();
         if self.one_idr && result.is_err() {
             self.one_idr_failed = true;
@@ -622,7 +664,7 @@ impl Decoder for NativeDecoder {
                 .flush()
                 .map_err(|e| Error::new(kind_of(&e), e.to_string()));
             let collected = self.collect();
-            let result = flushed.and(collected);
+            let result = flushed.and(collected).and_then(|()| self.check_warnings());
             if self.one_idr && result.is_err() {
                 self.one_idr_failed = true;
                 self.ready.clear();
