@@ -596,7 +596,6 @@ mod tests {
         path.file_name().unwrap().to_str().unwrap().to_owned()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_list_is_away_while_its_files_are_replaced() {
         let dir = scratch("listed");
@@ -623,12 +622,19 @@ mod tests {
         let stopped = place_listed(&outputs);
         assert!(matches!(stopped, Err(PlaceError::Undone(_))), "{stopped:?}");
         drop(outputs);
-        assert_eq!(read(), (3, old));
+        assert_eq!(read(), (3, old.clone()));
 
         let outputs = held();
-        place_listed(&outputs).unwrap();
+        let placed = place_listed(&outputs);
         drop(outputs);
-        assert_eq!(read(), (3, ["new"; 3].map(String::from)));
+        // Elsewhere existing files cannot trade places.
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(placed.is_ok(), "{placed:?}");
+            assert_eq!(read(), (3, ["new"; 3].map(String::from)));
+        } else {
+            assert!(matches!(placed, Err(PlaceError::Undone(_))), "{placed:?}");
+            assert_eq!(read(), (3, old));
+        }
     }
 
     #[test]
