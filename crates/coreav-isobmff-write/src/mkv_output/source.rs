@@ -1,11 +1,11 @@
 use super::{
-    Data, Error, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
+    Data, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
     Stored, Track, cadence, charge_next, config, iso, ns, ns_u, overflow, unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
 pub(super) struct IsoOptions<'a> {
-    pub output: &'a OutputOptions,
+    pub output: &'a OutputOptions<'a>,
     pub preserve_opus_edit: bool,
 }
 
@@ -287,7 +287,7 @@ pub(super) fn isobmff<S: Source>(
 
 pub(super) fn matroska<S: Source>(
     source: &mut S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
     total: &mut usize,
@@ -416,12 +416,12 @@ pub(super) fn matroska<S: Source>(
                 seek_pre_roll_ns: t.seek_pre_roll,
                 language: String::new(),
                 name: None,
-                default: t.default,
+                flags: Flags::default(),
             }
         };
         header.language = t.language_iso639.clone().unwrap_or_else(|| "und".into());
         header.name = t.name.clone();
-        header.default = t.default;
+        header.flags.default = t.default;
         tracks.push(InputTrack {
             index,
             header,

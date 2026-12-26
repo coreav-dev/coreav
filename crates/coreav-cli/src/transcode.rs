@@ -806,6 +806,7 @@ mod tests {
             },
             audio: None,
             remux: Remuxed::OutputMatroska(OutputSummary {
+                left_out: 0,
                 bytes_written: 1,
                 tracks: vec![
                     OutputTrack {

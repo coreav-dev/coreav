@@ -81,6 +81,8 @@ pub struct IsoMeta {
     pub extradata_sizes: Vec<Option<usize>>,
     /// The chapters `ffprobe` lists (`-show_chapters`).
     pub chapters: Vec<Chapter>,
+    /// A chapter of a text track is not in `chapters` for a limit.
+    pub chapters_incomplete: bool,
     /// Per track: what a protected sample entry wraps.
     pub protected: Vec<Option<Protected>>,
     /// Per track: a timecode entry's `timescale` and `frameDuration`, the
@@ -309,6 +311,14 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             matches!(&item.value, ItemValue::ListItem { data, .. }
                 if data.iter().any(|data| data.value.len() as u64 + 8 > limits.max_box_bytes))
         });
+    let (listed, chapters_incomplete) = chapters(
+        movie,
+        &chapter_list,
+        &meta,
+        &mut *source,
+        limits,
+        &mut summary_complete,
+    )?;
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
         tags_complete: meta.complete_but_covers
@@ -320,14 +330,8 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
         format_tags: format.entries,
-        chapters: chapters(
-            movie,
-            &chapter_list,
-            &meta,
-            &mut *source,
-            limits,
-            &mut summary_complete,
-        )?,
+        chapters: listed,
+        chapters_incomplete,
         summary_complete,
         chapter_pictures,
         protection_headers: meta.protection_headers > 0,
@@ -1297,9 +1301,9 @@ fn chapter_list(meta: &Metadata) -> Vec<u32> {
         .unwrap_or_default()
 }
 
-/// The chapters: those of the text tracks of the chapter list
-/// ([`chapter_list`]) when they have any, else those of the Nero chapter
-/// list.
+/// The chapters: those of the Nero chapter list, each replaced by the one of
+/// its number in the text tracks of the chapter list ([`chapter_list`]), and
+/// whether one of those is left out for a limit.
 fn chapters<S: Source>(
     movie: &Movie,
     list: &[u32],
@@ -1307,7 +1311,7 @@ fn chapters<S: Source>(
     source: &mut S,
     limits: &Limits,
     summary_complete: &mut bool,
-) -> Result<Vec<Chapter>, Failure> {
+) -> Result<(Vec<Chapter>, bool), Failure> {
     let text_limits = coreav_text::TextLimits::default();
     // Every referenced text track in turn, each chapter replacing the one
     // of the same number before it (found black box: of `chap` 2, 1 with
@@ -1321,36 +1325,60 @@ fn chapters<S: Source>(
         }
     }
     ids.reverse();
-    // The title bytes limit holds for the merged list too: a track whose
-    // chapters would take it over, with what they replace and what they
-    // keep, is left out, as a track over the limit on its own is.
-    let mut listed: Vec<Chapter> = Vec::new();
-    let mut title_sizes: Vec<u64> = Vec::new();
+    // The title bytes limit holds for the merged list too. The chapters of a
+    // track up to a limit replace those before them, and the rest of the list
+    // stays. Where there is no list yet, a track over a limit is left out.
+    let mut listed: Vec<Listed> = meta
+        .nero_chapters
+        .iter()
+        .flatten()
+        .map(|c| Listed {
+            den: NERO_DEN,
+            start: i64::try_from(c.start).unwrap_or(i64::MAX),
+            end: None,
+            title: utf8(&c.title),
+        })
+        .collect();
     let mut title_bytes = 0u64;
+    let mut incomplete = false;
     let read =
         coreav_text::read_chapter_tracks(&mut *source, &ids, limits, &text_limits, |result| {
             match result {
-                Ok(list) => {
-                    let replaced: u64 = title_sizes.iter().take(list.chapters.len()).sum();
-                    let added: u64 = list.chapters.iter().map(|c| c.title.len() as u64).sum();
-                    let merged = title_bytes.saturating_sub(replaced).saturating_add(added);
-                    if merged > text_limits.max_title_bytes {
+                Ok((list, exceeded)) => {
+                    if exceeded.is_some() {
                         *summary_complete = false;
-                        return ControlFlow::Continue(());
+                        incomplete = true;
+                        if listed.is_empty() {
+                            return ControlFlow::Continue(());
+                        }
                     }
-                    title_bytes = merged;
                     let den = i64::from(list.timescale.max(1));
+                    let size = |chapter: &Listed| match chapter.end {
+                        Some(_) => chapter.title.len() as u64,
+                        None => 0,
+                    };
+                    let kept: u64 = listed.iter().skip(list.chapters.len()).map(size).sum();
+                    let added: u64 = list.chapters.iter().map(|c| c.title.len() as u64).sum();
+                    let all_fit = kept.saturating_add(added) <= text_limits.max_title_bytes;
                     for (n, c) in list.chapters.iter().enumerate() {
+                        let replaced = listed.get(n).map_or(0, size);
                         let start = crate::time::rounded(c.start).unwrap_or(0);
-                        let end = crate::time::rounded(c.end).unwrap_or(start);
-                        let one = chapter(n, den, start, end, &c.title);
-                        let size = c.title.len() as u64;
-                        match (listed.get_mut(n), title_sizes.get_mut(n)) {
-                            (Some(slot), Some(slot_size)) => (*slot, *slot_size) = (one, size),
-                            _ => {
-                                listed.push(one);
-                                title_sizes.push(size);
-                            }
+                        let one = Listed {
+                            den,
+                            start,
+                            end: Some(crate::time::rounded(c.end).unwrap_or(start)),
+                            title: c.title.clone(),
+                        };
+                        let merged = (title_bytes - replaced).saturating_add(size(&one));
+                        if !all_fit && merged > text_limits.max_title_bytes {
+                            *summary_complete = false;
+                            incomplete = true;
+                            break;
+                        }
+                        title_bytes = merged;
+                        match listed.get_mut(n) {
+                            Some(slot) => *slot = one,
+                            None => listed.push(one),
                         }
                     }
                     ControlFlow::Continue(())
@@ -1375,33 +1403,46 @@ fn chapters<S: Source>(
     if chapter_read_failed {
         *summary_complete = false;
     }
-    if !listed.is_empty() {
-        return Ok(listed);
-    }
-    let Some(list) = &meta.nero_chapters else {
-        return Ok(Vec::new());
-    };
-    const DEN: i64 = 10_000_000;
+    Ok((with_ends(movie, listed), incomplete))
+}
+
+/// Ticks of a Nero chapter list in a second.
+const NERO_DEN: i64 = 10_000_000;
+
+/// A chapter in ticks of `1 / den` seconds. A Nero list states no ends.
+struct Listed {
+    den: i64,
+    start: i64,
+    end: Option<i64>,
+    title: String,
+}
+
+/// These chapters, those without an end up to the next start in time, whichever
+/// list that is from.
+fn with_ends(movie: &Movie, listed: Vec<Listed>) -> Vec<Chapter> {
     let duration = movie
         .ffprobe_format_duration_micros()
         .and_then(|us| i64::try_from(us).ok())
         .and_then(|us| us.checked_mul(10));
-    let starts: Vec<i64> = list
+    let times: Vec<_> = listed
         .iter()
-        .map(|c| i64::try_from(c.start).unwrap_or(i64::MAX))
+        .map(|c| (rescaled(c.start, c.den), c.end))
         .collect();
-    Ok(list
-        .iter()
-        .enumerate()
-        .map(|(id, c)| {
-            let start = starts.get(id).copied().unwrap_or(0);
-            let end = starts.get(id + 1).copied().or(duration).unwrap_or(start);
-            chapter(id, DEN, start, end, &utf8(&c.title))
-        })
-        .collect())
+    let ends = super::chapter_ends(&times, duration);
+    let chapters = listed.into_iter().zip(ends).enumerate();
+    chapters
+        .map(|(id, (c, end))| chapter(id, c.den, c.start, end, c.title))
+        .collect()
 }
 
-fn chapter(id: usize, den: i64, start: i64, end: i64, title: &str) -> Chapter {
+/// Ticks of `1 / den` seconds in those of a Nero list, to the nearest.
+fn rescaled(ticks: i64, den: i64) -> i64 {
+    let ticks = i128::from(ticks) * i128::from(NERO_DEN) * 2 + i128::from(den);
+    let ticks = ticks.div_euclid(2 * i128::from(den));
+    i64::try_from(ticks).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
+}
+
+fn chapter(id: usize, den: i64, start: i64, end: i64, title: String) -> Chapter {
     Chapter {
         entries: vec![
             ("id", Value::Int(i64::try_from(id).unwrap_or(i64::MAX))),
@@ -1411,7 +1452,7 @@ fn chapter(id: usize, den: i64, start: i64, end: i64, title: &str) -> Chapter {
             ("end", Value::Int(end)),
             ("end_time", time(end, 1, den)),
         ],
-        tags: vec![("title".to_owned(), title.to_owned())],
+        tags: vec![("title".to_owned(), title)],
     }
 }
 

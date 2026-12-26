@@ -130,7 +130,13 @@ Source dispositions other than the default one, tag names that end in a language
 
 ### Tags in WebM and Matroska copies
 
-`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. Creation times are left out, as FFmpeg leaves them out. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play. Chapters, attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags.
+`-c copy` into `.mkv`, `.mka` or `.webm` keeps the source's tags as FFmpeg does: the title, artist, comment and other tags of the file, and each stream's name, language and tags. Creation times are left out, as FFmpeg leaves them out. The file's writer is CoreAV instead of FFmpeg, and the `DURATION` tag of a track can be shorter where FFmpeg counts time that the track does not play.
+
+A copy also keeps the source's chapters, with their titles and tags, and each stream's default, forced, hearing impaired, visual impaired, original, dub and comment dispositions. Matroska has no flag for the others. WebM has fewer elements, so a `.webm` copy keeps the chapters with their titles and the default and forced dispositions, but not the chapters' other tags or the other dispositions, as in FFmpeg. The chapters are those that [`coreav ffprobe`](/commands/ffprobe) lists. When the first edition of a Matroska file has no valid chapter, that is none, although FFmpeg lists those of the next edition. When the output has several video or several audio streams and none of that type is a default, the first one becomes the default, as in FFmpeg.
+
+A copy holds up to 16 MiB of tags, at most about 32,000 of them, and 1 MiB of chapters. Past that, chapters keep their times but not their titles. When something is left out or a title is shortened for a limit, a warning on standard error says so; `-v error` hides it.
+
+Attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags, chapters or dispositions.
 
 ### Large source tags
 

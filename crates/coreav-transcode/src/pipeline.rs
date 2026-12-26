@@ -1072,7 +1072,7 @@ fn execute<S: Source, W: Write>(
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
             streams,
-            tags: None,
+            metadata: None,
         };
         let summary = match native_cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(

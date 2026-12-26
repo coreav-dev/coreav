@@ -136,6 +136,33 @@ pub struct Chapter {
     pub tags: Vec<(String, String)>,
 }
 
+/// The end of each chapter of these starts and ends: where a chapter states
+/// none, the start of the next one in time or the end of the file, whichever
+/// comes first, and not before it starts. One that starts with the next one
+/// ends with the file. Found black box.
+fn chapter_ends(times: &[(i64, Option<i64>)], duration: Option<i64>) -> Vec<i64> {
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times.get(i).map(|(start, _)| *start));
+    let mut ends: Vec<i64> = times
+        .iter()
+        .map(|(start, end)| end.unwrap_or(*start))
+        .collect();
+    for (place, &i) in order.iter().enumerate() {
+        let (Some(&(start, None)), Some(slot)) = (times.get(i), ends.get_mut(i)) else {
+            continue;
+        };
+        let next = order.get(place + 1).and_then(|&next| times.get(next));
+        let next = next.map(|(next, _)| *next).filter(|next| *next > start);
+        *slot = next
+            .into_iter()
+            .chain(duration)
+            .min()
+            .unwrap_or(start)
+            .max(start);
+    }
+    ends
+}
+
 /// One program, with the indexes of its streams.
 #[derive(Clone, Debug)]
 pub struct Program {
@@ -279,6 +306,9 @@ pub struct Report {
     /// The file has metadata these tags leave out, such as a tag over the
     /// reader's limits.
     pub tags_incomplete: bool,
+    /// The file has chapters that `chapters` leaves out for a limit, or lists
+    /// with the shorter title of its Nero list.
+    pub chapters_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the

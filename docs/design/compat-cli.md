@@ -1118,8 +1118,12 @@ native CLI's 256 MiB.
 An ISO chapter read that hits a source I/O error or a caller's parser
 limit fails the probe, including the WebAssembly operation, rather than
 returning partial chapters or substituting the Nero list. A malformed or
-unsupported chapter track, or one over the text reader's own title and
-sample limits, is still left out.
+unsupported chapter track is still left out. Of a track over the text
+reader's own chapter, title and sample limits, the chapters before the
+limit replace those of the Nero list or of an earlier track, and the rest
+of that list stays, with its titles of up to 255 bytes. Where there is no
+such list, the track is left out, as commands that refuse chapters run
+without it.
 
 An ISO decode-time shift scan retains source I/O and parser limit errors
 for the packet listing to return before its first packet. It never uses

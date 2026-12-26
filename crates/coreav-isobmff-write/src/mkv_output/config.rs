@@ -1,5 +1,5 @@
 use super::{Error, Media, Track, ns_u, overflow, unsupported};
-use coreav_mkv::write::CodecId;
+use coreav_mkv::write::{CodecId, Flags};
 
 pub(super) fn iso_codec(codec: coreav_isobmff::Codec) -> Result<CodecId, Error> {
     use coreav_isobmff::Codec;
@@ -109,7 +109,7 @@ pub(super) fn description(
         },
         language: "und".into(),
         name: None,
-        default: true,
+        flags: Flags::default(),
     })
 }
 
