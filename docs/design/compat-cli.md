@@ -2347,10 +2347,13 @@ on crafted files and the development set:
 - Those rules are not known to hold where a time is before the last one, where one
   comes half a second or more later than the least gap and there is no common
   step, and for three times whose two gaps differ by more than a tick. There the
-  `r_frame_rate` is that of the first 64 pictures, as for other codecs, where a
-  second field without a time counts one tick after its first. Of 800
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs. There a
+  second field without a time counts one tick after its first, and a picture
+  that states its delays when the one before it ends. Of 800
   streams crafted with a step back, that made none worse, where the common step
-  of all times made 48 durations worse and 157 right.
+  of all times made 48 durations worse and 157 right. Rejected: the times that
+  the delays give, which can step back or be a tick off after a lost message
+  (109 of 4,000 crafted streams worse, where this has 11).
   - Where no picture counts for the average, it is that rate too, if the first
     clock gives a frame of two ticks a duration, or if those times, sorted, step
     by that rate's period, give or take a tick; and 0/0 otherwise. Two clips

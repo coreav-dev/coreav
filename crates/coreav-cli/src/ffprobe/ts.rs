@@ -497,10 +497,13 @@ struct Head {
     /// shows the rate of its pictures, not a quarter of it (a capture of
     /// the corpus, and streams crafted with three pictures to a PES packet).
     times: Vec<Option<i64>>,
-    /// The first [`HEAD_UNITS`] of them, where a second field without a time
-    /// comes a tick after its first field. The rate is theirs where the rules
-    /// for H.264 are not known to hold.
+    /// The stated times of the first [`HEAD_UNITS`] of them. For H.264 a second
+    /// field without a time comes a tick after its first field, and a picture
+    /// that states its delays when the one before it ends. The rate is theirs
+    /// where the rules for H.264 are not known to hold.
     first: Vec<Option<i64>>,
+    /// How long the last H.264 picture is shown.
+    lasted: Option<i64>,
     /// For H.264: the presentation times of the pictures of `times`.
     presented: Vec<Option<i64>>,
     /// For MPEG-1 and MPEG-2 video: the times of the pictures no PES
@@ -940,7 +943,8 @@ fn head<S: Source>(
                 times = h.mpeg.next(&packet, times, h.mpeg_ticks);
             }
             let mut lasts = None;
-            let (mut shown, mut half) = (None, None);
+            let stated = times.1.or(times.0);
+            let (mut shown, mut step) = (None, None);
             if let Some(clock) = &mut h.clock {
                 let picture = clock.picture(&packet.data);
                 let timing = picture.map(|p| p.timing).unwrap_or_default();
@@ -953,7 +957,12 @@ fn head<S: Source>(
                 let field = picture.and_then(|p| p.field);
                 let second = matches!((field, h.pairing), (Some(b), Some(f)) if b != f);
                 h.pairing = if second { None } else { field };
-                half = clock.delay(1).filter(|_| second);
+                step = if second {
+                    clock.delay(1)
+                } else {
+                    h.lasted.filter(|_| timing.delays.is_some())
+                };
+                h.lasted = lasts;
                 if !second {
                     h.order.note(packet.pts, packet.dts, packet.pes_offset);
                 }
@@ -1032,8 +1041,14 @@ fn head<S: Source>(
                     h.presented.push(times.0);
                 }
                 if h.first.len() < HEAD_UNITS {
-                    let after = h.first.last().copied().flatten().zip(half);
-                    h.first.push(time.or(after.map(|(time, half)| time + half)));
+                    let after = h.first.last().copied().flatten().zip(step);
+                    let after = after.map(|(time, step)| time + step);
+                    let own = if st.codec == Codec::H264 {
+                        stated
+                    } else {
+                        time
+                    };
+                    h.first.push(own.or(after));
                 }
             }
             if analysed {

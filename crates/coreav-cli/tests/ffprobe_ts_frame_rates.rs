@@ -1209,6 +1209,11 @@ fn h264_pictures_without_a_time_take_their_stated_delays_as_the_pinned_ffmpeg_ha
         ..FIELDS
     };
     let periods = Buffered { period: 4, ..six };
+    // Delays that start again without the message for a buffering period.
+    let fast = Buffered {
+        clock: (1001, 120_000),
+        ..six
+    };
     let reordered = Buffered {
         reorder: true,
         ..FIELDS
@@ -1280,6 +1285,21 @@ fn h264_pictures_without_a_time_take_their_stated_delays_as_the_pinned_ffmpeg_ha
             "delays-frames-unstated",
             buffered(frames, |_| None),
             "10000/1001,30000/1001,180180 0/0 -/- -/- 9009/9009 -/- -/-",
+        ),
+        (
+            "delays-period-lost",
+            buffered(fast, |tick| Some((tick % 20, 0))),
+            "120/1,60000/1001,41290 0/0 751/751 1502/1502 2252/2252 3003/3003 3754/3754",
+        ),
+        (
+            "delays-messages-lost",
+            buffered(fast, |tick| (tick % 7 != 6).then_some((tick % 20, 0))),
+            "120/1,60000/1001,41290 0/0 751/751 1502/1502 2252/2252 3003/3003 3754/3754",
+        ),
+        (
+            "delays-adaptive-period-lost",
+            buffered(adaptive, |tick| Some((tick % 20, 0))),
+            "24000/1001,24000/1001,217716 0/0 3754/3754 7508/7508 11261/11261 15015/15015 18769/18769",
         ),
     ] {
         same_times(name, &bytes, expected);
