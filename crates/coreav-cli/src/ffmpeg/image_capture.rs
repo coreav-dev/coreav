@@ -210,16 +210,14 @@ impl Recorder {
     }
 
     pub(super) fn output(&mut self, path: &Path) -> Result<(), Stop> {
-        // A repeated frame has a record of its own for every output.
         if let Some(repeated) = self.frames.last().filter(|f| f.get("output").is_some()) {
-            if self.frames.len() >= MAX_FRAMES {
-                return Err(invalid("image capture requires bounded RGB24 frames"));
-            }
-            let mut repeated = repeated.clone();
-            if let Some(object) = repeated.as_object_mut() {
-                object.insert("ordinal".to_owned(), json!(self.frames.len()));
-            }
-            self.frames.push(repeated);
+            return Err(Stop::Failed(WriteFailure::Rejected(Failure::Unsupported(
+                format!(
+                    "image capture cannot record a repeated frame: the frame at pts {} is written again as {}",
+                    repeated.get("pts").unwrap_or(&Value::Null),
+                    path.display()
+                ),
+            ))));
         }
         let frame = self
             .frames
@@ -400,6 +398,39 @@ mod tests {
             .ok()
             .unwrap();
         assert!(recorder.finish().is_err());
+        drop(session);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn a_repeated_frame_ends_the_capture_with_its_name_and_no_receipt() {
+        let scratch = Scratch::new();
+        let session = scratch.session();
+        let directory = session.directory.clone();
+        let mut recorder = Recorder::new(&directory);
+        recorder
+            .picture(
+                &padded_picture(),
+                7,
+                Rational::new(7, 25).unwrap(),
+                "yuv420p".into(),
+                &ColorInfo::default(),
+            )
+            .ok()
+            .unwrap();
+        let output = |name: &str| {
+            let path = scratch.0.join(name);
+            fs::write(&path, b"encoded image").unwrap();
+            path
+        };
+        recorder.output(&output("1.png")).ok().unwrap();
+        let Err(Stop::Failed(failure)) = recorder.output(&output("2.png")) else {
+            panic!("a repeated frame was recorded")
+        };
+        let message = failure.to_json().to_string();
+        assert!(message.contains("repeated frame"), "{message}");
+        assert!(message.contains("pts 7"), "{message}");
+        assert!(message.contains("2.png"), "{message}");
         drop(session);
         assert!(!directory.exists());
     }

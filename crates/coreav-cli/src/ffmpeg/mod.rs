@@ -3449,6 +3449,7 @@ mod tests {
     #[test]
     fn input_seek_preflight_refuses_unpreserved_context() {
         let report = Report {
+            guessed_rates: Vec::new(),
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3559,6 +3560,7 @@ mod tests {
     #[test]
     fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
+            guessed_rates: Vec::new(),
             streams: vec![Stream {
                 kind: StreamKind::Video,
                 attached_pic: false,
@@ -3656,6 +3658,7 @@ mod tests {
     fn pcm_mp4_rate_and_channel_exception_uses_effective_output_codecs() {
         use crate::ffprobe::model::Unit;
         let report = Report {
+            guessed_rates: Vec::new(),
             streams: vec![Stream {
                 kind: StreamKind::Audio,
                 attached_pic: false,
@@ -3751,6 +3754,7 @@ mod tests {
             side_data: Vec::new(),
         };
         let report = Report {
+            guessed_rates: Vec::new(),
             tags_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,
@@ -3810,6 +3814,7 @@ mod tests {
     fn implicit_aac_takes_verified_opus_without_changing_explicit_choices() {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
+            guessed_rates: Vec::new(),
             tags_incomplete: false,
             long_tags_differ: false,
             iso_names_supported: None,

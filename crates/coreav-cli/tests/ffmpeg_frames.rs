@@ -623,30 +623,174 @@ fn unevenly_timed_frames_repeat_and_drop_as_the_pinned_ffmpeg_does() {
     let mut other_counts = 0;
     for input in uneven_clips(&f) {
         for (before, after) in options {
-            let run = |command: &mut Command| {
-                command.args(*before).arg("-i").arg(&input).args(*after);
-                checked(command.args(["-f", "rawvideo", "-"]))
-            };
-            let reference = run(Command::new(f.oracle.ffmpeg()).args(["-v", "error"]));
-            let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
-                .args(["--strict-safe", "ffmpeg"])
-                .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
-            let frame = 64 * 48 * 3 / 2;
-            assert_eq!(
-                native.len() / frame,
-                reference.len() / frame,
-                "frames of {} with {before:?} {after:?}",
-                input.display()
-            );
-            assert!(
-                native == reference,
-                "{} with {before:?} {after:?}",
-                input.display()
-            );
-            other_counts += usize::from(reference.len() / frame != 20);
+            other_counts += usize::from(same_raw_frames(&f, &input, before, after) != 20);
         }
     }
     assert!(other_counts > 7, "{other_counts}");
+}
+
+/// The number of frames of `input` as raw video, after comparing their bytes
+/// with the pinned FFmpeg's.
+fn same_raw_frames(f: &Fixture, input: &Path, before: &[&str], after: &[&str]) -> usize {
+    let run = |command: &mut Command| {
+        command.args(before).arg("-i").arg(input).args(after);
+        checked(command.args(["-f", "rawvideo", "-"]))
+    };
+    let reference = run(Command::new(f.oracle.ffmpeg()).args(["-v", "error"]));
+    let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["--strict-safe", "ffmpeg"])
+        .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
+    let frame = 64 * 48 * 3 / 2;
+    assert_eq!(
+        native.len() / frame,
+        reference.len() / frame,
+        "frames of {} with {before:?} {after:?}",
+        input.display()
+    );
+    assert!(
+        native == reference,
+        "{} with {before:?} {after:?}",
+        input.display()
+    );
+    reference.len() / frame
+}
+
+/// Two seconds at 25 frames a second, with a keyframe every ten frames.
+fn even_clip(f: &Fixture, name: &str, options: &[&str]) -> PathBuf {
+    let path = f.dir.join(name);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=duration=2:sample_rate=8000")
+            .args(["-c:v", "libx264", "-threads", "1", "-g", "10"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+/// A copy that starts between keyframes keeps the frames before its start,
+/// and its edit list hides them.
+#[test]
+fn cut_files_start_where_the_pinned_ffmpeg_starts() {
+    let Some(f) = fixture("cut") else { return };
+    let options: &[(&[&str], &[&str])] = &[
+        (&[], &[]),
+        (&[], &["-t", "0.5"]),
+        (&[], &["-frames:v", "1"]),
+        (&["-ss", "0.3"], &[]),
+        (&[], &["-ss", "0.3", "-t", "0.5"]),
+    ];
+    for (reordered, frames) in [("b", "2"), ("p", "0")] {
+        let source = even_clip(&f, &format!("{reordered}.mp4"), &["-bf", frames]);
+        for (tracks, audio) in [("av", &[][..]), ("v", &["-an"])] {
+            for start in ["0.5", "0.613", "1.03"] {
+                for extension in ["mp4", "mov"] {
+                    let cut = f
+                        .dir
+                        .join(format!("{reordered}-{tracks}-{start}.{extension}"));
+                    checked(
+                        Command::new(f.oracle.ffmpeg())
+                            .args(["-v", "error", "-y", "-ss", start, "-i"])
+                            .arg(&source)
+                            .args(audio)
+                            .args(["-c", "copy"])
+                            .arg(&cut),
+                    );
+                    for (before, after) in options {
+                        same_raw_frames(&f, &cut, before, after);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A `-t` of no whole tick limits nothing when FFmpeg chooses frames, and
+/// after `-i` still ends the output after one frame.
+#[test]
+fn very_short_windows_choose_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("short-windows") else {
+        return;
+    };
+    for name in ["even.mp4", "even.mkv"] {
+        let input = even_clip(&f, name, &["-an"]);
+        for limit in ["0.0001", "0.0004", "0.001", "0.02", "0.04"] {
+            let count = same_raw_frames(&f, &input, &[], &["-t", limit]);
+            assert_eq!(count, 1, "{name} -t {limit}");
+            same_raw_frames(&f, &input, &["-t", limit], &[]);
+            same_raw_frames(&f, &input, &["-ss", limit], &[]);
+            same_raw_frames(&f, &input, &[], &["-ss", limit]);
+            same_raw_frames(&f, &input, &["-ss", "0.5"], &["-t", limit]);
+            let y4m = |command: &mut Command, output: &str| {
+                let output = f.dir.join(output);
+                command.arg("-i").arg(&input).args(["-t", limit]);
+                checked(command.arg(&output));
+                f.decode(output.to_str().unwrap(), "yuv420p")
+            };
+            let reference = y4m(
+                Command::new(f.oracle.ffmpeg()).args(["-v", "error", "-y"]),
+                "reference.y4m",
+            );
+            let native = y4m(
+                Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["--strict-safe", "ffmpeg", "-y"])
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+                "native.y4m",
+            );
+            assert_eq!(native.len(), 64 * 48 * 3 / 2, "{name} -t {limit}");
+            assert!(native == reference, "{name} -t {limit}");
+        }
+    }
+}
+
+/// An H.264 stream that states one frame a second, but whose frames are
+/// closer together before a long gap: the gap is filled at the stated rate.
+#[test]
+fn a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("stated-rate") else {
+        return;
+    };
+    let input = f.dir.join("stated.mp4");
+    let times = "N*40+mod(N*7,11)*5+eq(N,19)*600000";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+            .args(["-vf", &format!("settb=1/1000,setpts='{times}'")])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-bf", "0"])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(["-bsf:v", "h264_metadata=tick_rate=2"])
+            .arg(&input),
+    );
+    let count = same_raw_frames(&f, &input, &[], &[]);
+    assert!((600..1300).contains(&count), "{count}");
+}
+
+/// Matroska need not state how long a frame lasts. `-r` on evenly timed
+/// frames keeps FFmpeg's choice of them.
+#[test]
+fn matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("no-duration") else {
+        return;
+    };
+    let input = even_clip(&f, "even.mkv", &["-an"]);
+    let mut bytes = std::fs::read(&input).unwrap();
+    // DefaultDuration, four bytes long, becomes a Void element.
+    let at = bytes
+        .windows(4)
+        .position(|w| w == [0x23, 0xE3, 0x83, 0x84])
+        .unwrap();
+    bytes[at..at + 2].copy_from_slice(&[0xEC, 0x86]);
+    std::fs::write(&input, bytes).unwrap();
+    for rate in ["1", "5", "10", "12.5"] {
+        same_raw_frames(&f, &input, &[], &["-r", rate]);
+    }
+    assert_eq!(same_raw_frames(&f, &input, &[], &[]), 50);
 }
 
 #[test]

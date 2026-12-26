@@ -101,22 +101,35 @@ impl Stream {
     }
 
     /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
-    /// output rate: `r_frame_rate`, but `avg_frame_rate` when that is below 70
-    /// and the other above 210, as for times that share no common step.
-    pub fn decoded_rate(&self) -> Option<(u64, u64)> {
-        let real = self.r_frame_rate();
-        let average = self.rate("avg_frame_rate");
-        let compare = |rate: (u64, u64), to: u64| {
-            u128::from(rate.0).cmp(&u128::from(rate.1).saturating_mul(u128::from(to)))
+    /// output rate (`docs/design/frame-output.md`, "Constant output rate").
+    /// `stated` is the rate an H.264 stream's own clock gives.
+    pub fn decoded_rate(&self, stated: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let real = self.r_frame_rate()?;
+        let Some(average) = self.rate("avg_frame_rate") else {
+            return Some(real);
         };
-        match (real, average) {
-            (Some(real), Some(average))
-                if compare(real, 210).is_gt() && compare(average, 70).is_lt() =>
-            {
-                Some(average)
-            }
-            (real, average) => real.or(average),
+        let less = |a: (u64, u64), a_times: u64, b: (u64, u64), b_times: u64| {
+            let product = |x: u64, y: u64, times: u64| {
+                (u128::from(x) * u128::from(y)).saturating_mul(u128::from(times))
+            };
+            product(a.0, b.1, a_times) < product(b.0, a.1, b_times)
+        };
+        if less((210, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
+            return Some(average);
         }
+        let uneven = less(average, 10, real, 9) || less(real, 11, average, 10);
+        stated
+            .filter(|stated| uneven && less(*stated, 10, real, 7))
+            .or(Some(real))
+    }
+
+    /// `start_pts`, when known.
+    #[cfg(feature = "thumbnail")]
+    pub fn start_pts(&self) -> Option<i64> {
+        self.entries.iter().find_map(|(key, value)| match value {
+            Value::Int(pts) if *key == "start_pts" => Some(*pts),
+            _ => None,
+        })
     }
 
     fn rate(&self, key: &str) -> Option<(u64, u64)> {
@@ -310,6 +323,9 @@ pub struct Report {
     pub chapters: Vec<Chapter>,
     /// The programs.
     pub programs: Vec<Program>,
+    /// The Matroska video streams without a stated frame duration, whose
+    /// `r_frame_rate` is a guess that can differ from `ffprobe`'s.
+    pub guessed_rates: Vec<usize>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item

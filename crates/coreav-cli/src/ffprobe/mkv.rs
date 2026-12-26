@@ -1026,6 +1026,9 @@ fn report(
                 duration: duration_us.map(|us| from_micros(us, tb)),
             },
         };
+        if track.kind == TrackKind::Video && !info.rates.declared {
+            report.guessed_rates.push(report.streams.len());
+        }
         report
             .streams
             .push(stream(&meta, track, info, index, timing, tb));
@@ -1468,7 +1471,19 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// first to its nearest frame; the lower rate on a tie), when that variance
 /// is under 0.01;
 /// else the base rate of the intervals.
-pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Estimate> {
+pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
+    estimate_rate_on(times, tb, 0.75, &[0.0])
+}
+
+/// [`estimate_rate`] among the standard rates whose frames cover at least
+/// `cover` of the intervals, on the best of the grids `shifts` of a frame
+/// from the first time.
+pub(super) fn estimate_rate_on(
+    times: &[i64],
+    (num, den): (i64, i64),
+    cover: f64,
+    shifts: &[f64],
+) -> Option<Estimate> {
     let first = *times.first()?;
     let last = *times.last()?;
     let deltas: Vec<i64> = times
@@ -1499,18 +1514,20 @@ pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Est
     for (n, d) in standard_rates() {
         #[allow(clippy::cast_precision_loss)]
         let fps = n as f64 / d as f64;
-        if fps * span < 0.75 * count {
+        if fps * span < cover * count {
             continue;
         }
         #[allow(clippy::cast_precision_loss)]
         let frames = |ticks: i64| ticks as f64 * tick * fps;
-        let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
-            let x = frames(t.saturating_sub(first));
-            let e = x - x.round();
-            (s + e, q + e * e)
+        let error = shifts.iter().fold(f64::INFINITY, |best, shift| {
+            let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
+                let x = frames(t.saturating_sub(first)) + shift;
+                let e = x - x.round();
+                (s + e, q + e * e)
+            });
+            let mean = sum / count;
+            best.min(squares / count - mean * mean)
         });
-        let mean = sum / count;
-        let error = squares / count - mean * mean;
         // A tie (the exact grids of a rate and of its multiples) keeps the
         // lower rate.
         if best.is_none_or(|(_, e)| error < e - 1e-9) {
@@ -1538,7 +1555,7 @@ pub(super) fn estimate_fraction(e: Estimate) -> (u64, u64) {
 /// the time base is half a millisecond or finer; else 41, or from the
 /// 32nd on, the first whose time, less two frames of the rate estimated
 /// up to it, is 5 seconds or more past the first.
-fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
+pub(super) fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     let fine = tb.1 >= tb.0.saturating_mul(2000);
     let cap = if fine { 21 } else { RATE_PACKETS };
     if fine || times.len() < 32 {

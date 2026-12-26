@@ -32,19 +32,28 @@ Frame limits and the exclusive end of a time window stop decoding once reached. 
 
 Images and raw video carry no times, so FFmpeg repeats and drops frames to keep the output at a constant rate, and so does CoreAV. The rules below were found by running the pinned FFmpeg on crafted clips.
 
-- **Rate.** It is `-r`, else the `r_frame_rate` that `ffprobe` prints. A video whose `avg_frame_rate` is below 70 and whose `r_frame_rate` is above 210 takes the average, because its times share no useful step.
+- **Rate.** It is `-r`, else the source's rate, the first of these that applies:
+  1. `avg_frame_rate`, when it is below 70 and `r_frame_rate` is above 210: the times share no useful step.
+  2. The rate an H.264 stream states in its own headers, when it is below 0.7 times `r_frame_rate` and `avg_frame_rate` is more than 10% away from `r_frame_rate`.
+  3. The `r_frame_rate` that `ffprobe` prints.
 - **Position.** `ahead` is a frame's time in output frames, less the number of the next output frame, and `reach` is `ahead` plus the frame's duration in output frames.
 - **Drop.** A frame whose `reach` is below -1.1 is not written. It is still the one that a later gap repeats.
 - **Repeat.** A frame whose `reach` is above 1.1 gives `reach` output frames, rounded. When `ahead` is above 1.1, the first `ahead - 0.6` of them, rounded, repeat the frame before it. Any other frame is written once.
 - **End.** The last frame is repeated by the median of how often the last three frames repeated the one before them.
-- **Start.** In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
+- **Durations.** A frame without a stated duration lasts one frame at the source's rate, whatever `-r` says.
+- **Start.** An MP4 or MOV file cut between keyframes keeps the frames before the cut, and its edit list hides them. Its times count from the first frame shown whole. In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
   A Matroska file of one H.264 stream has no start time for FFmpeg when it has fewer than eight packets, or, with reordered frames, fewer than the reordering delay plus two; its times count from 0.
-- **Trims.** `-ss` and `-t` choose frames by times rounded to the source's ticks. `-t` counts from the first frame chosen, and it also limits the number of output frames.
+- **Trims.** `-ss` and `-t` choose frames by times rounded to the source's ticks. `-t` counts from the first frame chosen, and it also limits the number of output frames. A `-t` of less than half a tick rounds to 0 and chooses every frame: before `-i` it limits nothing, and after `-i` the number of output frames is the only limit.
 - **Large gaps.** A frame that asks for more than 3,240,000 output frames, 36 hours at 25 frames a second, is skipped. A jump of more than 108,000 seconds between two Matroska frames counts as an error of the clock and is closed. A small file can still give a very large output, as with FFmpeg; `-frames:v` and `-t` limit it.
 
 The last frame is kept, decoded until it is first written and then as the bytes written, so a repeat costs neither a second decode nor more memory. `-fps_mode` and `-vsync` are not native for these outputs.
 
-One difference from FFmpeg remains: for about one in 170 crafted MP4 tracks of at most 25 unevenly timed frames, `ffprobe` guesses another `r_frame_rate` than CoreAV, and a different number of frames can follow from it.
+Some differences from FFmpeg remain:
+
+- `r_frame_rate` is a guess when times are uneven. For 5 of 4,500 crafted MP4 tracks it differs from `ffprobe`'s, and a different number of frames can follow.
+- A Matroska track that states no frame duration also has a guessed rate, and the guess differs from FFmpeg's more often. When such a track is unevenly timed, each frame in the time window is written once instead of being repeated or left out.
+- In a cut MP4 or MOV file whose frames are all keyframes, FFmpeg gives each frame the duration of another one. CoreAV uses its own, which matters only for unevenly timed video.
+- In a damaged file the two decoders can recover different frames.
 
 ## Local correctness comparison
 

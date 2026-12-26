@@ -43,8 +43,8 @@ impl Trim {
     }
 
     fn take(&mut self, time: i128) -> Option<Trimmed> {
-        let start = self.window.start;
-        if start.is_some_and(|start| time < start) {
+        // Before 0 lies what an edit list cuts off.
+        if time < self.window.start.unwrap_or(0) {
             return Some(Trimmed::Before);
         }
         let first = *self.first.get_or_insert(time);
@@ -79,10 +79,12 @@ pub(super) struct Pacer {
     starts_anywhere: bool,
     /// The number of the next output frame.
     next: i128,
-    /// The output frame numbers at or past the output's `-t`.
+    /// The output's `-t`, and the output frame numbers at or past it.
+    limit: Option<i128>,
     end: Option<i128>,
     any: bool,
     done: bool,
+    each_once: bool,
     /// [`Writes::previous`] of the last three frames.
     repeated: [u64; 3],
 }
@@ -112,8 +114,12 @@ impl Pacer {
                 .checked_mul(rate.num)?
                 .checked_mul(PARTS / 1_000_000)
         };
-        let end = match duration {
-            Some(micros) => Some(ceil_div(steps(micros)?, per_frame)?),
+        let limit = match duration {
+            Some(micros) => Some(steps(micros)?),
+            None => None,
+        };
+        let end = match limit {
+            Some(limit) => Some(ceil_div(limit, per_frame)?),
             None => None,
         };
         Some(Self {
@@ -124,11 +130,22 @@ impl Pacer {
             start: steps(start)?,
             starts_anywhere,
             next: 0,
+            limit,
             end,
             any: false,
             done: false,
+            each_once: false,
             repeated: [0; 3],
         })
+    }
+
+    /// Writes every frame in the time windows once, for a source whose rate
+    /// is not known. The windows then count from their own starts.
+    pub fn write_each_once(&mut self) {
+        self.each_once = true;
+        for trim in [&mut self.input, &mut self.output] {
+            trim.first = Some(trim.window.start.unwrap_or(0));
+        }
     }
 
     /// Whether no later frame changes the output.
@@ -161,6 +178,17 @@ impl Pacer {
                 return Some(None);
             }
         };
+        if self.each_once {
+            let position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
+            if self.limit.is_some_and(|limit| position >= limit) {
+                self.done = true;
+                return Some(None);
+            }
+            return Some(Some(Writes {
+                previous: 0,
+                current: 1,
+            }));
+        }
         let first = !std::mem::replace(&mut self.any, true);
         let mut position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
         // FFmpeg places a frame between two output frames a little late:
@@ -291,6 +319,41 @@ mod tests {
         let close: Vec<_> = (0..10).map(|i| (i * 10, 10)).collect();
         let kept: u64 = counts(&close, None, true).iter().sum();
         assert!(kept < 6, "{kept}");
+    }
+
+    /// Whatever the times are, the frames written end where the last source
+    /// frame does, and the end repeats at most one of the last three gaps.
+    #[test]
+    fn frames_never_run_past_the_time_shown() {
+        let mut state = 1_u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            i128::from((state >> 33) % n)
+        };
+        for case in 0..2_000 {
+            let mut time = below(500);
+            let mut end = 0;
+            let mut gaps = Vec::new();
+            let mut frames = Vec::new();
+            for _ in 0..=below(12) {
+                let duration = below(200);
+                frames.push((time, duration));
+                end = end.max(time + duration);
+                let gap = if below(4) == 0 {
+                    below(100_000)
+                } else {
+                    below(90)
+                };
+                gaps.push(gap);
+                time += gap;
+            }
+            let total: u64 = counts(&frames, None, case % 2 == 0).iter().sum();
+            let longest = gaps.iter().rev().skip(1).take(3).max().copied();
+            let most = (end + longest.unwrap_or(0)) / 40 + 5;
+            assert!(i128::from(total) <= most, "{total} > {most}: {frames:?}");
+        }
     }
 
     #[test]

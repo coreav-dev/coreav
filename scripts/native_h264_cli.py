@@ -709,7 +709,13 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
                     constant = output.with_suffix('.constant.yuv')
                     run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', output, '-an',
                          '-pix_fmt', 'yuv420p', '-f', 'rawvideo', constant])
-                    same(own.read_bytes(), constant.read_bytes(), 'complete native Matroska decoder reconstruction')
+                    same(own.read_bytes(), constant.read_bytes(), 'native Matroska decode at the constant rate')
+                    lossless = output.with_suffix('.own.mkv')
+                    run([args.candidate, 'ffmpeg', '-i', output, '-an', '-c:v', 'ffv1',
+                         '-fps_mode', 'passthrough', lossless], env=native_only)
+                    every = run([tools.ffmpeg, '-v', 'error', '-xerror', '-i', lossless, '-pix_fmt', 'yuv420p',
+                                 '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'])
+                    same(every.stdout, decoded[0], 'complete native Matroska decoder reconstruction')
                     audio = [probe(container, 'a:0', True) for container in (peer, output)]
                     same([p['data_hash'] for p in audio[0]['packets']],
                          [p['data_hash'] for p in audio[1]['packets']], 'copied audio complete packet bytes')

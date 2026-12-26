@@ -2471,7 +2471,18 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
     {
         return rate(u64::from(timescale), step);
     }
-    match super::mkv::estimate_rate(window, (1, i64::from(timescale.max(1))))? {
+    let tb = (1, i64::from(timescale.max(1)));
+    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5]);
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let guess = match estimate(all)? {
+        super::mkv::Estimate::Base(_, _, false) => estimate(
+            times
+                .get(..super::mkv::rate_window(times, tb))
+                .unwrap_or(times),
+        )?,
+        guess => guess,
+    };
+    match guess {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
             let ticks = (u64::from(timescale), 1);
