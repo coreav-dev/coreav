@@ -13,6 +13,7 @@ mod test_oracle;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 struct Fixture {
     dir: PathBuf,
@@ -562,4 +563,112 @@ fn y4m_refuses_autorotation_that_would_misstate_chroma_siting() {
         f.decode("unturned.y4m", "yuv420p"),
         f.decode("input.mp4", "yuv420p")
     );
+}
+
+/// The seconds a decoder's packets may take that give no picture. Each run of
+/// 64 of them once cost five seconds.
+const NO_PICTURE: Duration = Duration::from_secs(15);
+
+#[test]
+fn packets_before_the_first_keyframe_cost_no_wait() {
+    let Some(f) = fixture("cut-wait") else { return };
+    let whole = f.dir.join("whole.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=30:duration=20")
+            .args(["-c:v", "libx264", "-threads", "1", "-preset", "veryfast"])
+            .args(["-g", "100000", "-keyint_min", "100000"])
+            .args(["-sc_threshold", "0", "-pix_fmt", "yuv420p"])
+            .arg(&whole),
+    );
+    let cut = f.dir.join("input.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "15", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy"])
+            .arg(&cut),
+    );
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&cut)
+            .args(["-f", "rawvideo", "-"]),
+    );
+    let started = Instant::now();
+    let ours = f.success(&["-f", "rawvideo"], "-");
+    let took = started.elapsed();
+    assert!(ours == reference, "{} {}", ours.len(), reference.len());
+    assert!(took < NO_PICTURE, "{took:?}");
+}
+
+#[cfg(any(feature = "native-vp9", feature = "libvpx"))]
+#[test]
+fn hidden_frames_cost_no_wait() {
+    let Some(f) = fixture("hidden-wait") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=64x64:rate=30:duration=20")
+            .args(["-c:v", "libvpx-vp9", "-g", "1", "-lag-in-frames", "0"])
+            .args(["-auto-alt-ref", "0", "-deadline", "realtime"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&f.input),
+    );
+    // Clears `show_frame` in the header of every keyframe but the first.
+    let mut file = std::fs::read(&f.input).unwrap();
+    let headers: Vec<usize> = file
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[0] & 0xfe == 0x82 && w[1..] == [0x49, 0x83, 0x42])
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(headers.len(), 600);
+    for at in &headers[1..] {
+        file[*at] &= !2;
+    }
+    std::fs::write(&f.input, file).unwrap();
+    let options = ["-frames:v", "2", "-f", "rawvideo"];
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(options)
+            .arg("-"),
+    );
+    let started = Instant::now();
+    let ours = f.success(&options, "-");
+    let took = started.elapsed();
+    assert!(ours == reference, "{} {}", ours.len(), reference.len());
+    assert!(took < NO_PICTURE, "{took:?}");
+}
+
+/// 88 pictures of 8192x4096 are more than 4 GiB, the limit for one thumbnail.
+#[test]
+fn a_video_past_the_limit_of_a_thumbnail_decodes_whole() {
+    let Some(f) = fixture("past-4-gib") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=8192x4096:rate=25")
+            .args(["-frames:v", "88", "-c:v", "libx264"])
+            .args(["-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&f.input),
+    );
+    let options = ["-ss", "3.48", "-f", "rawvideo"];
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(options)
+            .arg("-"),
+    );
+    let ours = f.success(&options, "-");
+    assert_eq!(ours.len(), 8192 * 4096 * 3 / 2);
+    assert!(ours == reference);
 }

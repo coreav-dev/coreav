@@ -356,6 +356,49 @@ fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), Err
         .map_err(|e| Error::new(ErrorKind::Backend, format!("cannot start a thread: {e}")))
 }
 
+/// What a worker is told before its first packet, its own limits included.
+fn opening(
+    options: &WorkerOptions,
+    backend: WorkerBackend,
+    stream: &StreamConfig,
+    limits: &Limits,
+    transfer: Transfer,
+) -> Open {
+    let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let cpu_seconds = limits
+        .timeout
+        .as_secs()
+        .saturating_add(1)
+        .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
+        .saturating_add(10);
+    // The decoder's memory budget, within the worker options' cap: the
+    // worker's address-space limit, and what its backend fits itself to.
+    let memory_budget = options
+        .address_space
+        .map_or(limits.max_memory_bytes, |cap| {
+            cap.min(limits.max_memory_bytes)
+        });
+    Open {
+        backend,
+        stream: stream.clone(),
+        limits: Limits {
+            max_memory_bytes: memory_budget,
+            ..limits.clone()
+        },
+        transfer,
+        sandbox: SandboxLimits {
+            address_space: Some(memory_budget),
+            cpu_seconds: Some(cpu_seconds),
+            open_files: options.open_files,
+        },
+        ffmpeg: options
+            .ffmpeg
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        threads: options.threads,
+    }
+}
+
 /// Bytes of the worker's standard error kept for error reports.
 const KEPT_STDERR: usize = 2048;
 
@@ -389,39 +432,7 @@ impl SandboxedDecoder {
             },
             None => Transfer::Pipe,
         };
-        let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let cpu_seconds = limits
-            .timeout
-            .as_secs()
-            .saturating_add(1)
-            .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
-            .saturating_add(10);
-        // The decoder's memory budget, within the worker options' cap: the
-        // worker's address-space limit, and what its backend fits itself to.
-        let memory_budget = options
-            .address_space
-            .map_or(limits.max_memory_bytes, |cap| {
-                cap.min(limits.max_memory_bytes)
-            });
-        let open = Open {
-            backend,
-            stream: stream.clone(),
-            limits: Limits {
-                max_memory_bytes: memory_budget,
-                ..limits.clone()
-            },
-            transfer,
-            sandbox: SandboxLimits {
-                address_space: Some(memory_budget),
-                cpu_seconds: Some(cpu_seconds),
-                open_files: options.open_files,
-            },
-            ffmpeg: options
-                .ffmpeg
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            threads: options.threads,
-        };
+        let open = opening(options, backend, stream, limits, transfer);
         let mut command = Command::new(&options.command.program);
         command
             .args(&options.command.args)
@@ -1090,5 +1101,35 @@ fn read_worker(
         if events.send(event).is_err() || stop {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_longer_deadline_raises_only_the_processor_limit() {
+        let options = WorkerOptions::new(WorkerCommand {
+            program: "coreav".into(),
+            args: Vec::new(),
+        });
+        let stream = StreamConfig::new(coreav_decode::Codec::Vp9);
+        let backend = WorkerBackend::Libvpx;
+        let minute = Limits::default();
+        let hour = Limits {
+            timeout: Duration::from_secs(3600),
+            max_decoded_bytes: u64::MAX,
+            ..minute.clone()
+        };
+        let short = opening(&options, backend, &stream, &minute, Transfer::Pipe);
+        let mut long = opening(&options, backend, &stream, &hour, Transfer::Pipe);
+        assert_eq!(short.sandbox.open_files, Some(256));
+        assert_eq!(short.sandbox.address_space, Some(minute.max_memory_bytes));
+        assert!(long.sandbox.cpu_seconds > short.sandbox.cpu_seconds);
+        long.sandbox.cpu_seconds = short.sandbox.cpu_seconds;
+        long.limits.timeout = minute.timeout;
+        long.limits.max_decoded_bytes = minute.max_decoded_bytes;
+        assert_eq!(long, short);
     }
 }
