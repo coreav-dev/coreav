@@ -13,7 +13,7 @@
 mod common;
 
 use coreav_frame::{Chroma, ColorInfo, PixelFormat};
-use coreav_transcode::encoder::{EncoderSettings, FrameRate, min_keyint};
+use coreav_transcode::encoder::{EncoderSettings, FrameRate, MAX_KEYINT, min_keyint};
 
 use common::*;
 
@@ -261,7 +261,12 @@ fn a_frame_that_differs_from_the_settings_is_refused() {
 
 /// x264's settings string's `keyint_min` in an encoded stream.
 fn keyint_min(stream: &[u8]) -> u32 {
-    let key = b" keyint_min=";
+    setting(stream, " keyint_min=")
+}
+
+/// The number after `key` in an encoded stream's x264 settings string.
+fn setting(stream: &[u8], key: &str) -> u32 {
+    let key = key.as_bytes();
     let start = stream
         .windows(key.len())
         .position(|w| w == key)
@@ -293,7 +298,7 @@ fn the_minimum_gop_length_is_the_one_x264_chooses() {
             let stream = encode(&program, &own, None, &frames).unwrap();
             assert_eq!(
                 keyint_min(&stream),
-                min_keyint(rate),
+                min_keyint(rate, None),
                 "{program:?} {rate:?}"
             );
             let given = EncoderSettings {
@@ -302,6 +307,47 @@ fn the_minimum_gop_length_is_the_one_x264_chooses() {
             };
             let stream = encode(&program, &given, None, &frames).unwrap();
             assert_eq!(keyint_min(&stream), 7, "{program:?} {rate:?}");
+        }
+    }
+}
+
+/// Beside a given maximum GOP length too, `min_keyint` is what x264 chooses
+/// itself, and the encoder keeps the maximum. x264 writes the largest as
+/// `infinite`.
+#[test]
+fn a_maximum_gop_length_reaches_x264_with_the_minimum_it_would_choose() {
+    let format = PixelFormat::YUV420P;
+    let frames: Vec<_> = (0..4).map(|n| moving(64, 64, format, n)).collect();
+    let rates = [(3, 2), (24_000, 1001), (25, 1), (60, 1)];
+    let lengths = [1, 2, 10, 19, 20, 48, 100, 300, 100_000, MAX_KEYINT];
+    for program in programs() {
+        for (num, den) in rates {
+            for length in lengths {
+                let rate = FrameRate { num, den };
+                let own = EncoderSettings {
+                    frame_rate: rate,
+                    keyint: Some(length),
+                    ..settings(64, 64, format)
+                };
+                let given = EncoderSettings {
+                    min_keyint: Some(min_keyint(rate, Some(length))),
+                    ..own.clone()
+                };
+                let own = encode(&program, &own, None, &frames).unwrap();
+                let given = encode(&program, &given, None, &frames).unwrap();
+                assert_eq!(own, given, "{program:?} {rate:?} {length}");
+                assert_eq!(
+                    keyint_min(&own),
+                    min_keyint(rate, Some(length)),
+                    "{program:?} {rate:?} {length}"
+                );
+                if length == MAX_KEYINT {
+                    let infinite = b" keyint=infinite ";
+                    assert!(own.windows(infinite.len()).any(|w| w == infinite));
+                } else {
+                    assert_eq!(setting(&own, " keyint="), length, "{program:?} {rate:?}");
+                }
+            }
         }
     }
 }

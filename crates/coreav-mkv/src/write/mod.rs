@@ -8,10 +8,13 @@
 
 mod codec;
 mod ebml;
+mod language;
 mod plan;
+mod tags;
 
 pub use codec::CodecId;
 pub use plan::{Plan, plan, plan_with_metadata};
+pub use tags::{duration_tag, source_tags};
 
 use crate::{DocType, Limits};
 
@@ -118,13 +121,15 @@ pub struct Metadata {
     pub duration_ns: Option<u64>,
 }
 
-/// One UTF-8 tag, written without a language.
+/// One UTF-8 tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
     /// Zero-based position in the track slice, or the whole file.
     pub track: Option<usize>,
     /// TagName, by convention in upper case.
     pub name: String,
+    /// TagLanguage, an ISO 639-2 code; none is written for `None`.
+    pub language: Option<String>,
     /// TagString.
     pub value: String,
 }

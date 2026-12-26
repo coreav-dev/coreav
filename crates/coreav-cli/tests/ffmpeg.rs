@@ -407,9 +407,9 @@ fn a_stream_copy_runs_and_prints_nothing() {
     assert!(r.stdout.is_empty());
     assert!(r.stderr.is_empty(), "{}", r.stderr);
     assert!(std::fs::metadata(&output).unwrap().len() > 0);
-    // The output exists: ffmpeg would ask, -n refuses, -y replaces.
+    // The output exists: ffmpeg would ask, -n keeps it, -y replaces.
     assert_eq!(ffmpeg(&["-i", &input, "-c", "copy", o]).code, 4);
-    assert_eq!(ffmpeg(&["-n", "-i", &input, "-c", "copy", o]).code, 2);
+    assert_eq!(ffmpeg(&["-n", "-i", &input, "-c", "copy", o]).code, 0);
     assert_eq!(ffmpeg(&["-y", "-i", &input, "-c", "copy", o]).code, 0);
 }
 
@@ -2447,7 +2447,7 @@ fn the_0_1_0_commands_on_the_fixtures() {
                         );
                         ("not taken", json!(text))
                     }
-                    Err(Stop::Refused(Refusal::Help)) => panic!("{label}: read as a help query"),
+                    Err(Stop::Refused(other)) => panic!("{label}: {other:?}"),
                     Err(Stop::Failed(failure)) => {
                         assert!(!failure.is_io(), "{label}: {}", failure.to_json());
                         ("rejected", failure.to_json())
@@ -2582,7 +2582,7 @@ fn the_0_1_0_commands_on_listed_pairs() {
                     || text == "Output file does not contain any stream";
                 (if taken { "not taken" } else { "usage" }, json!(text))
             }
-            Err(Stop::Refused(Refusal::Help)) => panic!("{args:?}: read as a help query"),
+            Err(Stop::Refused(other)) => panic!("{args:?}: {other:?}"),
             Err(Stop::Failed(failure)) => (
                 if failure.is_io() { "io" } else { "rejected" },
                 failure.to_json(),

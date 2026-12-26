@@ -255,24 +255,37 @@ pub struct EncoderSettings {
     pub rate: RateControl,
     /// Encoder threads; `None` for the encoder's own choice.
     pub threads: Option<u32>,
-    /// x264's minimum GOP length (`--min-keyint`, `-keyint_min`), 1 to
-    /// [`MAX_MIN_KEYINT`]; `None` for x264's own, which follows the rate
+    /// x264's maximum GOP length (`--keyint`, `-g`), 1 to [`MAX_KEYINT`];
+    /// `None` for x264's own, [`DEFAULT_KEYINT`].
+    pub keyint: Option<u32>,
+    /// x264's minimum GOP length (`--min-keyint`, `-keyint_min`), 1 to a
+    /// tenth of the maximum; `None` for x264's own, which follows the rate
     /// it is told ([`min_keyint`]).
     pub min_keyint: Option<u32>,
 }
 
-/// The longest minimum GOP length x264 chooses itself: a tenth of its
-/// maximum (`--keyint`, 250, which CoreAV does not change).
-pub const MAX_MIN_KEYINT: u32 = 25;
+/// The maximum GOP length x264 and FFmpeg's libx264 choose.
+pub const DEFAULT_KEYINT: u32 = 250;
 
-/// The minimum GOP length x264 chooses for frames at `rate`: a second of
-/// frames, rounded down, from 1 to [`MAX_MIN_KEYINT`] (checked as a black
-/// box: 1 at 1.5 frames a second, 9 at 9.99, 23 at 24000/1001, 25 from 25
-/// up). Given explicitly, it keeps the choice FFmpeg's libx264 makes at the
+/// The longest maximum GOP length FFmpeg's `-g` takes, `i32::MAX`.
+pub const MAX_KEYINT: u32 = 2_147_483_647;
+
+/// The longest minimum GOP length x264 chooses itself beside a maximum of
+/// `keyint`: a tenth of it, rounded down, and at least 1.
+fn longest_min_keyint(keyint: Option<u32>) -> u32 {
+    (keyint.unwrap_or(DEFAULT_KEYINT) / 10).max(1)
+}
+
+/// The minimum GOP length x264 chooses for frames at `rate` beside a
+/// maximum of `keyint`, or of [`DEFAULT_KEYINT`]: a second of frames,
+/// rounded down, from 1 to a tenth of the maximum (checked as a black box:
+/// 1 at 1.5 frames a second, 9 at 9.99, 23 at 24000/1001, 25 from 25 up;
+/// at 60 frames a second 1 beside a maximum of 19, 4 beside 48 and 30
+/// beside 300). Given explicitly, it keeps the choice FFmpeg's libx264 makes at the
 /// source's rate where x264 is told no rate: with `--tcfile-in` x264
 /// takes 25 frames a second whatever the times, and refuses `--fps`.
-pub fn min_keyint(rate: FrameRate) -> u32 {
-    (rate.num / rate.den.max(1)).clamp(1, MAX_MIN_KEYINT)
+pub fn min_keyint(rate: FrameRate, keyint: Option<u32>) -> u32 {
+    (rate.num / rate.den.max(1)).clamp(1, longest_min_keyint(keyint))
 }
 
 impl EncoderSettings {
@@ -292,6 +305,7 @@ impl EncoderSettings {
             preset: "medium".into(),
             rate: RateControl::Crf(23.0),
             threads: None,
+            keyint: None,
             min_keyint: None,
         }
     }
@@ -299,8 +313,8 @@ impl EncoderSettings {
     /// Checks every field: a format of the list above (`Unsupported`
     /// otherwise), a size within [`MAX_SIZE`] that the subsampling divides,
     /// a positive frame rate, a known preset, a CRF of 0 to 51 or a
-    /// positive bit rate, threads up to [`MAX_THREADS`], and a sample
-    /// aspect ratio whose reduced terms fit H.264's 16 bits.
+    /// positive bit rate, threads up to [`MAX_THREADS`], GOP lengths in
+    /// the ranges of their fields, and a sample aspect ratio whose reduced terms fit H.264's 16 bits.
     pub fn validate(&self) -> Result<(), Error> {
         let (chroma, _) = input_format(self.format)?;
         let invalid = |what: &str| Err(Error::new(ErrorKind::InvalidData, what));
@@ -350,11 +364,14 @@ impl EncoderSettings {
         if self.threads.is_some_and(|t| t == 0 || t > MAX_THREADS) {
             return invalid("encoder threads outside 1 to 128");
         }
+        if self.keyint.is_some_and(|k| k == 0 || k > MAX_KEYINT) {
+            return invalid("maximum GOP length outside 1 to 2147483647");
+        }
         if self
             .min_keyint
-            .is_some_and(|k| k == 0 || k > MAX_MIN_KEYINT)
+            .is_some_and(|k| k == 0 || k > longest_min_keyint(self.keyint))
         {
-            return invalid("minimum GOP length outside 1 to 25");
+            return invalid("minimum GOP length outside 1 to a tenth of the maximum");
         }
         if let Some(sar) = self.sample_aspect {
             sample_aspect(sar)?;
@@ -574,6 +591,9 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
     if let Some(t) = settings.threads {
         args.extend([s("--threads"), t.to_string()]);
     }
+    if let Some(k) = settings.keyint {
+        args.extend([s("--keyint"), k.to_string()]);
+    }
     if let Some(k) = settings.min_keyint {
         args.extend([s("--min-keyint"), k.to_string()]);
     }
@@ -662,6 +682,9 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
     }
     if let Some(t) = settings.threads {
         args.extend([s("-threads"), t.to_string()]);
+    }
+    if let Some(k) = settings.keyint {
+        args.extend([s("-g"), k.to_string()]);
     }
     if let Some(k) = settings.min_keyint {
         args.extend([s("-keyint_min"), k.to_string()]);
@@ -2341,6 +2364,7 @@ mod tests {
             preset: "veryfast".into(),
             rate: RateControl::Bitrate(1000),
             threads: Some(4),
+            keyint: Some(50),
             min_keyint: Some(5),
             ..settings()
         };
@@ -2351,8 +2375,8 @@ mod tests {
                  --output-depth 10 --input-res 1920x1080 --fps 30000/1001 \
                  --colorprim bt2020 --transfer smpte2084 --colormatrix bt2020nc \
                  --input-range pc --range pc --sar 10:11 --preset veryfast \
-                 --bitrate 1000 --threads 4 --min-keyint 5 --log-level error --no-progress \
-                 --muxer raw --output - -"
+                 --bitrate 1000 --threads 4 --keyint 50 --min-keyint 5 --log-level error \
+                 --no-progress --muxer raw --output - -"
             )
         );
     }
@@ -2383,7 +2407,8 @@ mod tests {
             sample_aspect: Some((4095, 4096)),
             rate: RateControl::Crf(18.5),
             threads: Some(2),
-            min_keyint: Some(23),
+            keyint: Some(300),
+            min_keyint: Some(30),
             ..settings()
         };
         assert_eq!(
@@ -2394,7 +2419,7 @@ mod tests {
                  -color_trc gamma22 -colorspace ictcp \
                  -color_range tv -i pipe:0 -map 0:v:0 -fps_mode passthrough -c:v libx264 \
                  -preset medium -crf 18.5 -x264-params sar=4095/4096 -threads 2 \
-                 -keyint_min 23 -f h264 pipe:1"
+                 -g 300 -keyint_min 30 -f h264 pipe:1"
             )
         );
         // Primaries 22 are signalled by neither program.
@@ -2551,6 +2576,27 @@ mod tests {
             },
             EncoderSettings {
                 threads: Some(0),
+                ..settings()
+            },
+            EncoderSettings {
+                keyint: Some(0),
+                ..settings()
+            },
+            EncoderSettings {
+                keyint: Some(MAX_KEYINT + 1),
+                ..settings()
+            },
+            EncoderSettings {
+                min_keyint: Some(0),
+                ..settings()
+            },
+            EncoderSettings {
+                min_keyint: Some(26),
+                ..settings()
+            },
+            EncoderSettings {
+                keyint: Some(49),
+                min_keyint: Some(5),
                 ..settings()
             },
             EncoderSettings {

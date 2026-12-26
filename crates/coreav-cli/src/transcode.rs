@@ -93,6 +93,8 @@ pub struct Request {
     pub bitrate: Option<u32>,
     /// `--preset`.
     pub preset: String,
+    /// The encoder's maximum GOP length; only `coreav ffmpeg` asks.
+    pub keyint: Option<u32>,
     /// `--scale`, read by [`parse_scale`].
     pub scale: Option<Scale>,
     /// The literal crop selected by the `ffmpeg` adapter.
@@ -219,6 +221,7 @@ pub fn make<S: Source>(
             (None, None) => RateControl::Crf(23.0),
         },
         preset: request.preset.clone(),
+        keyint: request.keyint,
         scale: request.scale,
         crop: request.crop,
         pixel_format: request.pixel_format,

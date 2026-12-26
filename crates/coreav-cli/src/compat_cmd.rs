@@ -98,6 +98,10 @@ fn run_ffmpeg_with(
             message("ffmpeg", &text);
             return ExitCode::from(EXIT_USAGE);
         }
+        Err(Refusal::Exists(text)) => {
+            message("ffmpeg", &text);
+            return ExitCode::SUCCESS;
+        }
         Err(Refusal::Help) => return print_usage(ffmpeg::USAGE),
     }
     let mut spool = None;
@@ -170,6 +174,10 @@ fn finish_ffmpeg(
         Err(Stop::Refused(Refusal::Usage(text))) => {
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
+        }
+        Err(Stop::Refused(Refusal::Exists(text))) => {
+            message("ffmpeg", &text);
+            ExitCode::SUCCESS
         }
         Err(Stop::Refused(Refusal::Help)) => print_usage(ffmpeg::USAGE),
         Err(Stop::Failed(failure)) => {

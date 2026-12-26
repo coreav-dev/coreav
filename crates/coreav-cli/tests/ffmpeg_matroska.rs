@@ -255,6 +255,117 @@ fn copy_to_matroska_and_webm_matches_the_oracle() {
     }
 }
 
+/// The tags of the file and of each stream, without those that name the
+/// program or, where CoreAV counts an AAC delay once, the track's end.
+fn tags(ffprobe: &Path, path: &Path) -> Vec<std::collections::BTreeMap<String, Value>> {
+    let value: Value = serde_json::from_slice(&run(Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries"])
+        .args(["format_tags:stream=codec_type:stream_tags", "-of", "json"])
+        .arg(path)))
+    .unwrap();
+    let streams = value["streams"].as_array().unwrap();
+    std::iter::once(&value["format"])
+        .chain(streams)
+        .map(|section| {
+            let tags = section["tags"].as_object().into_iter().flatten();
+            tags.filter(|(key, _)| !["encoder", "ENCODER", "DURATION"].contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("tags");
+    let lyrics = "l".repeat(3 << 19);
+    let metadata = dir.join("tags.txt");
+    std::fs::write(
+        &metadata,
+        format!(";FFMETADATA1\ntitle=Name\nartist=A\ncomment-deu=C\ntoken-xyz=X\ntrack=3/7\nlyrics={lyrics}\n"),
+    )
+    .unwrap();
+    for source in ["mp4", "mkv", "mov"] {
+        let input = dir.join(format!("in.{source}"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=d=1", "-i"])
+            .arg(&metadata)
+            .args(["-map", "0", "-map", "1", "-map", "1", "-map_metadata", "2"])
+            .args(["-c:v", "libx264", "-c:a", "aac"])
+            .args(["-metadata:s:v", "title=Picture"])
+            .args(["-metadata:s:a:0", "title=First"])
+            .args(["-metadata:s:a:0", "language=kor"])
+            .args(["-metadata:s:a:1", "language=fre"])
+            .args(["-metadata", "creation_time=2026-01-02T03:04:05Z"])
+            .args(["-metadata:s:a:0", "creation_time=2026-01-02T03:04:05Z"])
+            .arg("-y")
+            .arg(&input));
+        for (name, args) in [
+            ("default", &["-c", "copy"][..]),
+            ("audio", &["-vn", "-c", "copy"]),
+            ("all", &["-map", "0", "-c", "copy"]),
+            ("swap", &["-map", "0:a:1", "-map", "0:v", "-c", "copy"]),
+        ] {
+            let actual = dir.join(format!("{source}-{name}.mkv"));
+            let expected = dir.join(format!("{source}-{name}-expected.mkv"));
+            success(core(&input, &actual, args, &ffmpeg, true));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&input)
+                .args(args)
+                .arg(&expected));
+            let kept = tags(&ffprobe, &actual);
+            assert_eq!(kept, tags(&ffprobe, &expected), "{source} {name}");
+            assert_eq!(kept[0]["title"], "Name", "{source} {name}");
+            // FFmpeg writes no lyrics into MOV.
+            let long = kept[0].get("LYRICS").is_some_and(|text| *text == lyrics);
+            assert_eq!(long, source != "mov", "{source} {name}");
+        }
+    }
+}
+
+/// The long tag makes the source be read again, where the tag named
+/// `LANGUAGE` hides the track's own.
+#[test]
+fn a_map_selects_by_the_tags_that_a_long_one_leaves() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("map-language");
+    let head = b"OpusHead\x01\x01\x38\x01\x80\xbb\0\0\0\0\0";
+    let track = [
+        mkv::el(0x63A2, head),
+        mkv::uint(0x56AA, 6_500_000),
+        mkv::uint(0x56BB, 80_000_000),
+        mkv::string(0x22_B59C, "kor"),
+    ];
+    let long = "x".repeat(3 << 19);
+    let simple = [("LANGUAGE", "eng"), ("COMMENT", &long)].map(|(name, value)| {
+        let tag = [mkv::string(0x45A3, name), mkv::string(0x4487, value)];
+        mkv::el(0x67C8, &mkv::cat(&tag))
+    });
+    let targets = mkv::el(0x63C0, &mkv::uint(0x63C5, 1_000));
+    let tag = mkv::cat(&[targets, mkv::cat(&simple)]);
+    let input = dir.join("in.webm");
+    let entry = mkv::audio_track(1, "A_OPUS", 48_000.0, 1, &mkv::cat(&track));
+    let children = [
+        mkv::info(None),
+        mkv::el(mkv::TRACKS, &entry),
+        mkv::el(0x1254_C367, &mkv::el(0x7373, &tag)),
+        mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[0xFC, 1, 2])]),
+    ];
+    std::fs::write(&input, mkv::file("webm", &children)).unwrap();
+    let output = dir.join("out.webm");
+    let args = ["-map", "0:m:language:kor", "-c", "copy"];
+    success(core(&input, &output, &args, &ffmpeg, true));
+    let kept = tags(&ffprobe, &output);
+    assert_eq!(kept[1]["COMMENT"], long.as_str());
+}
+
 #[test]
 fn aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet() {
     let Some((ffmpeg, ffprobe)) = tools() else {

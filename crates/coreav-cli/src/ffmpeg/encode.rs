@@ -13,7 +13,7 @@ use coreav_thumbnail::ThumbnailOptions;
 use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
-use coreav_transcode::encoder::{MAX_BITRATE, MAX_THREADS, PRESETS};
+use coreav_transcode::encoder::{MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS};
 use coreav_transcode::mp3;
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
@@ -266,6 +266,17 @@ pub fn encoder(job: &TranscodeJob, strict_safe: StrictSafe) -> Result<Encoder, R
     strict_safe.encoder("auto", None).map_err(refused_strict)
 }
 
+/// The maximum GOP length FFmpeg gives libx264 for `-g`: the decimal number
+/// `text`, and 1 for 0. FFmpeg's other spellings (`1e2`, `10k`) and its
+/// negative values, which mean the default, are not taken.
+pub(super) fn keyint(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let length = text.parse::<u32>().ok()?.max(1);
+    (length <= MAX_KEYINT).then_some(length)
+}
+
 /// The request for the pipeline from the command's encoder options, its
 /// `encoder` and the audio streams it copies, or the one it encodes with
 /// libopus or aac (`audio_encoder`).
@@ -285,6 +296,7 @@ pub fn request(
         crf,
         bitrate,
         preset,
+        gop,
         threads,
         filter,
         size,
@@ -395,6 +407,16 @@ pub fn request(
             ));
         }
     };
+    let keyint = match gop {
+        None => None,
+        Some(text) => Some(keyint(text).ok_or_else(|| {
+            refused(
+                "-g",
+                text,
+                "the GOP length must be a whole number from 0 to 2147483647",
+            )
+        })?),
+    };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,
         Some(text) => match text.parse::<u32>() {
@@ -475,6 +497,7 @@ pub fn request(
         crf,
         bitrate,
         preset,
+        keyint,
         scale,
         crop,
         no_audio: audio.is_empty(),

@@ -366,7 +366,7 @@ fn images_and_raw_output_never_replace_the_input() {
     f.success(&["-frames:v", "1"], "out.png");
     assert_eq!(
         f.coreav(&["-n", "-frames:v", "1"], "out.png").status.code(),
-        Some(2)
+        Some(0)
     );
     assert_eq!(
         f.coreav(&["-frames:v", "1"], "out.png").status.code(),

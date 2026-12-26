@@ -1517,6 +1517,51 @@ mod tests {
     }
 
     #[test]
+    fn only_a_value_of_the_kind_its_key_has_is_plain() {
+        for (kind, type_indicator, value, plain) in [
+            (b"\xa9nam", 1, &b"text"[..], true),
+            (b"\xa9nam", 2, b"text", false),
+            (b"rtng", 21, b"\x01", true),
+            (b"rtng", 21, b"", false),
+            (b"gnre", 0, b"\0\x01", true),
+            (b"gnre", 0, b"\0", false),
+            (b"tvsn", 21, b"\0\0\0\x01", true),
+            (b"tvsn", 21, b"\0\0\x01", false),
+            (b"trkn", 0, b"\0\0\0\x01\0\x02", true),
+            (b"trkn", 0, b"\0\0\0\x01\0", false),
+        ] {
+            let value = list_item(kind, type_indicator, value);
+            let item = Item { track: None, value };
+            assert_eq!(is_plain(&item), plain, "{item:?}");
+        }
+        let text = |adjacent| ItemData {
+            type_indicator: 1,
+            locale: 0,
+            value: b"text".to_vec(),
+            offset: 0,
+            adjacent,
+        };
+        let name = ListKey::Atom(FourCc(*b"\xa9nam"));
+        let free = |mean: bool, name: bool| ListKey::Free {
+            mean: mean.then(|| b"com.apple.iTunes".to_vec()),
+            name: name.then(|| b"MOOD".to_vec()),
+        };
+        for (key, data, plain) in [
+            (name.clone(), text(true), true),
+            (name, text(false), false),
+            (free(true, true), text(false), true),
+            (free(false, true), text(false), false),
+            (free(true, false), text(false), false),
+        ] {
+            let list = ListPlace::Meta { handler: None };
+            let data = vec![data];
+            let value = ItemValue::ListItem { list, key, data };
+            let item = Item { track: None, value };
+            assert_eq!(is_plain(&item), plain, "{item:?}");
+        }
+    }
+
+    #[test]
     fn vendor_metadata_follows_the_file_type_mode() {
         for (brands, expected) in [
             (Vec::new(), true),

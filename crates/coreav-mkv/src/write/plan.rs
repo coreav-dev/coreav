@@ -92,7 +92,10 @@ pub fn plan_with_metadata<'a>(
             ));
         }
     }
-    let texts = metadata.tags.iter().flat_map(|t| [&t.name, &t.value]);
+    let texts = metadata
+        .tags
+        .iter()
+        .flat_map(|t| [&t.name, &t.value].into_iter().chain(&t.language));
     for text in metadata.title.iter().chain(texts) {
         retained = add(retained, add(text.len() as u64, 64)?)?;
         if retained > limits.max_retained_bytes {
@@ -452,6 +455,9 @@ fn tags(tracks: usize, metadata: &Metadata, max_element_bytes: u64) -> Result<Ve
         let mut simple = Vec::new();
         for tag in metadata.tags.iter().filter(|t| t.track == target) {
             let mut fields = element(ids::TAG_NAME, tag.name.as_bytes())?;
+            if let Some(language) = &tag.language {
+                fields.extend(element(ids::TAG_LANGUAGE, language.as_bytes())?);
+            }
             fields.extend(element(ids::TAG_STRING, tag.value.as_bytes())?);
             simple.extend(element(ids::SIMPLE_TAG, &fields)?);
         }

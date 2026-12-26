@@ -234,6 +234,61 @@ fn store_row<P: Pixel>(s: &mut [P], v: __m256i) {
     }
 }
 
+/// The first `N` elements of rows `stride` apart.
+struct Rows<'a, T, const N: usize> {
+    rest: &'a [T],
+    stride: usize,
+}
+
+impl<'a, T, const N: usize> Rows<'a, T, N> {
+    /// The rows from element `first` of `data` on.
+    #[inline]
+    fn new(data: &'a [T], first: usize, stride: usize) -> Self {
+        let rest = data.get(first..).unwrap_or_default();
+        Rows { rest, stride }
+    }
+}
+
+impl<'a, T, const N: usize> Iterator for Rows<'a, T, N> {
+    type Item = &'a [T; N];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [T; N]> {
+        let row = self.rest.first_chunk()?;
+        let (_, rest) = self
+            .rest
+            .split_at_checked(self.stride.min(self.rest.len()))?;
+        self.rest = rest;
+        Some(row)
+    }
+}
+
+/// As [`Rows`], to write.
+struct RowsMut<'a, T, const N: usize> {
+    rest: &'a mut [T],
+    stride: usize,
+}
+
+impl<'a, T, const N: usize> RowsMut<'a, T, N> {
+    #[inline]
+    fn new(data: &'a mut [T], first: usize, stride: usize) -> Self {
+        let rest = data.get_mut(first..).unwrap_or_default();
+        RowsMut { rest, stride }
+    }
+}
+
+impl<'a, T, const N: usize> Iterator for RowsMut<'a, T, N> {
+    type Item = &'a mut [T; N];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut [T; N]> {
+        let rest = core::mem::take(&mut self.rest);
+        let (row, rest) = rest.split_at_mut_checked(self.stride.min(rest.len()))?;
+        self.rest = rest;
+        row.first_chunk_mut()
+    }
+}
+
 /// `Clip1( v )` with `max` the largest sample.
 #[inline]
 #[target_feature(enable = "avx2")]

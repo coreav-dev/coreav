@@ -47,6 +47,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
+use coreav_isobmff_write::mkv_output::SourceTags;
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
@@ -63,6 +64,9 @@ pub enum Refusal {
     NotNative(NotNative),
     /// Malformed, as `ffmpeg` would also fail it: exit 2.
     Usage(String),
+    /// `-n` with an output that exists, where `ffmpeg` writes nothing and
+    /// ends with exit 0.
+    Exists(String),
     /// `-h`, `-?`, `-help` or `--help` with nothing after it: the usage
     /// text, exit 0. With a topic after it (`-h long`), the query is
     /// FFmpeg's, so it is [`Refusal::NotNative`].
@@ -152,6 +156,8 @@ pub enum Job {
         streams: Vec<usize>,
         /// Matroska source rather than ISO media.
         matroska: bool,
+        /// The source's tags.
+        tags: SourceTags,
     },
     /// The whole input, these streams (`coreav_isobmff::Track::stream_index`), as MP4.
     Remux {
@@ -504,9 +510,9 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is a `-re` or FLV encode of an input that can't be read: FFmpeg
-/// reads more formats, and the frames of an image sequence. So is one that
-/// reaches the time limit of an encode, which FFmpeg does not have.
+/// here. So is any failure of a `-re`, `-g` or FLV encode: FFmpeg reads more
+/// formats and larger pictures, has no time limit, and writes over a file in
+/// a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -551,24 +557,30 @@ fn left_to_ffmpeg(
     read: Option<&[Report]>,
     failure: &WriteFailure,
 ) -> Option<&'static str> {
-    let encodes = || {
-        read.map_or_else(
-            || would_encode_with_video(command),
-            |reports| encodes_with_video(command, reports),
-        )
-    };
-    if failure.is_damage() && encodes() {
+    if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
-    if !command.realtime && command.muxer != Muxer::Flv {
+    if !command.realtime && command.encoding.gop.is_none() && command.muxer != Muxer::Flv
+        || failure.is_strict_safe()
+    {
         return None;
     }
-    if read.is_none() {
-        return Some("-re or FLV output with an input that cannot be read");
-    }
-    failure
-        .is_timeout()
-        .then_some("-re or FLV output of an encode that takes over an hour")
+    Some(if read.is_none() {
+        "-re, -g or FLV output with an input that cannot be read"
+    } else if failure.is_timeout() {
+        "-re, -g or FLV output of an encode that takes over an hour"
+    } else {
+        "-re, -g or FLV output of an encode that fails"
+    })
+}
+
+/// [`encodes_with_video`] for the inputs `read`, or for inputs that could not
+/// be.
+fn encodes_video(command: &Command, read: Option<&[Report]>) -> bool {
+    read.map_or_else(
+        || would_encode_with_video(command),
+        |reports| encodes_with_video(command, reports),
+    )
 }
 
 /// Whether `command` writes video to MP4 or Matroska and encodes it with loss,
@@ -649,6 +661,20 @@ fn plan_and_write(
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
+    }
+    if command.encoding.gop.is_some() {
+        // Refused before the list is read: it may come from a pipe, which
+        // the fallback has to read.
+        if matches!(command.demuxer, Some(Demuxer::Concat { .. })) {
+            return Err(Refusal::not_native("-g with a concat list").into());
+        }
+        #[cfg(feature = "native-h264-encoder")]
+        let external = native.is_none();
+        #[cfg(not(feature = "native-h264-encoder"))]
+        let external = true;
+        if external && command.encoding.passthrough {
+            return Err(Refusal::not_native("-g with -fps_mode passthrough").into());
+        }
     }
     if let Some(input) = spooled {
         command.to_mut().stored = Some(args::Stored::new(input).map_err(WriteFailure::from)?);
@@ -735,12 +761,19 @@ fn plan_and_write(
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
+    // The tags of a copy. A long tag can hide the one that a map selects by.
+    let mut long_tags = None;
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let large = crate::ffprobe::probe_limited(&mut file, size, &name, force, &large_tags());
-        if let Ok(large) = large
-            && encodes_audio_alone(&command, &large.report)
-        {
-            probed = Ok(large.report);
+        if let Ok(large) = large.map(|large| large.report) {
+            if probed
+                .as_ref()
+                .is_ok_and(|report| copies_to_matroska(&command, report))
+            {
+                long_tags = Some(large);
+            } else if encodes_audio_alone(&command, &large) {
+                probed = Ok(large);
+            }
         }
     }
     let report = probed.map_err(probe_failure)?;
@@ -780,7 +813,7 @@ fn plan_and_write(
     let Some(report) = reports.first() else {
         return Err(Refusal::not_native("a command without an input").into());
     };
-    let (mut job, corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
+    let (mut job, mut corrected) = plan_admitted(std::slice::from_ref(report), |reports| {
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
@@ -796,6 +829,13 @@ fn plan_and_write(
         job.pace = Some(time.ok_or_else(|| {
             Refusal::not_native("-re with a stream whose packets state no decode time")
         })?);
+    }
+    if let Some(long) = &long_tags {
+        for job in std::iter::once(&mut job).chain(&mut corrected) {
+            if let Job::MatroskaOutput { tags, .. } = job {
+                *tags = source_tags(long);
+            }
+        }
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() && !matches!(job, Job::Transcode(_)) {
@@ -878,15 +918,34 @@ fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool
         Ok(report) => {
             report.tags_incomplete
                 && command.map_metadata == args::MapMetadata::Default
-                && encodes_audio_alone(command, report)
+                && (encodes_audio_alone(command, report) || copies_to_matroska(command, report))
         }
         Err(failure) => element_too_large(failure),
     }
 }
 
-/// Whether the output is encoded audio and nothing else. Other outputs plan
+/// Whether the output is encoded audio and nothing else. Other encodes plan
 /// without the large tags, as tags they cannot keep would refuse the command.
 fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
+    every_codec(command, report, |codec| {
+        matches!(codec, Some(Codec::Audio(_)))
+    })
+}
+
+/// Whether the output is a copy whose writer keeps every tag.
+fn copies_to_matroska(command: &Command, report: &Report) -> bool {
+    command.muxer.matroska().is_some()
+        && every_codec(command, report, |codec| matches!(codec, Some(Codec::Copy)))
+}
+
+fn source_tags(report: &Report) -> SourceTags {
+    SourceTags {
+        file: report.format_tags.clone(),
+        streams: report.streams.iter().map(|s| s.tags.clone()).collect(),
+    }
+}
+
+fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
     let Ok(selected) = select(command, &report.streams) else {
         return false;
     };
@@ -894,9 +953,7 @@ fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
         .iter()
         .filter_map(|&index| Some((index, report.streams.get(index)?)))
         .collect();
-    codecs(command, &output)
-        .iter()
-        .all(|codec| matches!(codec, Some(Codec::Audio(_))))
+    codecs(command, &output).iter().all(is)
 }
 
 fn probe_failure(failure: Failure) -> Stop {
@@ -1308,6 +1365,7 @@ pub fn plan(
             ));
         }
         return Ok(Job::MatroskaOutput {
+            tags: source_tags(report),
             streams: selected,
             matroska: container == Container::Matroska,
         });
@@ -2930,15 +2988,24 @@ fn not_native_reason(failure: &WriteFailure) -> Option<&'static str> {
     }
 }
 
+/// What `-n` ends with when `path` exists. FFmpeg looks for a file of the
+/// output's own name, never for the images or segments a pattern names, and
+/// replaces those: keeping them is an error of its own.
+fn kept(command: &Command, path: &Path) -> Refusal {
+    let message = format!("File '{}' already exists. Exiting.", path.display());
+    if path == Path::new(&command.output) {
+        Refusal::Exists(message)
+    } else {
+        Refusal::Usage(message)
+    }
+}
+
 /// Whether an existing output may be replaced, as `-y` and `-n` say.
 fn may_replace(command: &Command, path: &Path) -> Result<bool, Refusal> {
     let exists = std::fs::symlink_metadata(path).is_ok();
     match command.overwrite {
         Overwrite::Yes => Ok(true),
-        Overwrite::No if exists => Err(Refusal::Usage(format!(
-            "File '{}' already exists. Exiting.",
-            path.display()
-        ))),
+        Overwrite::No if exists => Err(kept(command, path)),
         Overwrite::Ask if exists => Err(Refusal::not_native(
             "asking whether to overwrite an existing output (pass -y or -n)",
         )),
@@ -2986,25 +3053,29 @@ fn may_write(command: &Command, path: &Path) -> Result<bool, Refusal> {
 }
 
 /// Refuses an output that is an input of `command`, or a file that its
-/// concat list names (`listed`).
+/// concat list names (`listed`). With `-n` it is an output that exists.
 fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(), Refusal> {
+    let refused = |message| match command.overwrite {
+        Overwrite::No => kept(command, path),
+        Overwrite::Yes | Overwrite::Ask => Refusal::Usage(message),
+    };
     if let Some(message) = command
         .input_file()
         .and_then(|input| output::input_alias(input, path))
     {
-        return Err(Refusal::Usage(message));
+        return Err(refused(message));
     }
     if command
         .more_inputs
         .iter()
         .any(|input| output::same_file(Path::new(input), path))
     {
-        return Err(Refusal::Usage(
+        return Err(refused(
             "The output is also an input file; write to another path".to_owned(),
         ));
     }
     if listed.iter().any(|input| output::same_file(input, path)) {
-        return Err(Refusal::Usage(format!(
+        return Err(refused(format!(
             "{} is an input file; write the output to another path",
             path.display()
         )));
@@ -3116,7 +3187,11 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 written => written,
             }
         }
-        Job::MatroskaOutput { streams, matroska } => {
+        Job::MatroskaOutput {
+            streams,
+            matroska,
+            tags,
+        } => {
             let source = coreav_isobmff::BufferedSource::new(
                 FileSource::open(input).map_err(WriteFailure::from)?,
             );
@@ -3129,6 +3204,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .matroska()
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
+                    tags: Some(tags.clone()),
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),
@@ -3355,21 +3431,22 @@ mod tests {
     }
 
     #[test]
-    fn only_flv_and_realtime_encodes_go_to_ffmpeg_at_the_time_limit() {
+    fn only_flv_realtime_and_gop_encodes_go_to_ffmpeg_when_they_fail() {
         use coreav_decode::{Error, ErrorKind};
         for (line, expected) in [
             ("-i in.mp4 -c:v libx264 out.flv", true),
             ("-re -i in.mp4 -c:v libx264 out.mp4", true),
             ("-re -i in.mp4 -c:v libx264 out.mkv", true),
+            ("-i in.mp4 -c:v libx264 -g 10 out.mp4", true),
             ("-i in.mp4 -c:v libx264 out.mp4", false),
         ] {
             let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
             let command = args::parse(&words).ok().unwrap();
             for wrap in [Failure::VideoDecode, Failure::Encode] {
-                for (kind, late) in [(ErrorKind::Timeout, true), (ErrorKind::Io, false)] {
+                for kind in [ErrorKind::Timeout, ErrorKind::Io, ErrorKind::Limit] {
                     let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
                     let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
-                    assert_eq!(reason.is_some(), expected && late, "{line} {kind:?}");
+                    assert_eq!(reason.is_some(), expected, "{line} {kind:?}");
                 }
             }
         }
