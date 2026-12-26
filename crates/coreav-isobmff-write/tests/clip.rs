@@ -24,6 +24,8 @@ use coreav_isobmff_write::{
     SplitAt, SplitOptions, TrackChoice, VideoChoice, clip_audio_mp4, clip_mp4, clip_mp4_input_seek,
     clip_mp4_range, join_mp4, remux_mp4, sanitize_mp4, split_mp4,
 };
+use std::cell::Cell;
+use std::io::Write;
 use std::path::Path;
 
 use movies::{
@@ -760,7 +762,8 @@ fn a_range_keeps_the_audio_before_a_late_video() {
     let source = movie(&[video, aac_audio(120, vec![(2500, 2112)])]);
     for (start, end, wanted) in [
         (q(0, 1), Some(q(1, 1)), [(0.5, 0.5), (0.0, 1.0)]),
-        (q(1, 5), Some(q(1, 1)), [(0.3, 0.5), (0.0, 0.8)]),
+        // The first packet that starts at 0.2 s or later starts at 0.212 s.
+        (q(1, 5), Some(q(1, 1)), [(0.3, 0.5), (0.012, 0.788)]),
         (q(0, 1), None, [(0.5, 2.0), (0.0, 2.5)]),
         // From a sync sample on, the clip starts with the video.
         (q(3, 2), None, [(0.0, 1.0), (0.0, 1.0)]),
@@ -774,6 +777,52 @@ fn a_range_keeps_the_audio_before_a_late_video() {
         ..options(q(0, 1), Some(q(1, 1)))
     };
     near(&range(&source, &alone).2, &[(0.5, 0.5)]);
+}
+
+#[test]
+fn a_range_from_the_start_of_the_audio_keeps_its_priming() {
+    let video = || TrackSpec {
+        edits: vec![(500, -1), (2000, 1024)],
+        ..ibbp_video(50, 25)
+    };
+    let audio = |timescale, empty| TrackSpec {
+        timescale,
+        ..aac_audio(120, vec![(empty, -1), (2000, 2112)])
+    };
+    let source = movie(&[video(), audio(48_000, 300)]);
+    // 0.477 s is no whole sample, and `ffmpeg` prints it as 0.477007 s.
+    let between = movie(&[video(), audio(44_100, 477)]);
+    // Starts before the audio, at its start, at its start rounded up to a
+    // whole microsecond, and later.
+    for (source, start, first, audio) in [
+        (&source, q(1, 10), 1, 0.2),
+        (&source, q(3, 10), 1, 0.0),
+        (&source, q(3_000_009, 10_000_000), 1, 0.0),
+        (&source, q(3_000_011, 10_000_000), 3, 0.02),
+        (&between, q(477_007, 1_000_000), 1, 0.0),
+    ] {
+        let mut out = Vec::new();
+        let summary = clip_mp4_range(
+            SliceSource::new(source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &options(start, Some(q(1, 1))),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(summary.audio.unwrap().first_sample, first, "{start:?}");
+        let read = probe(
+            SliceSource::new(&out),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        let edits = read.tracks[1].edits.iter();
+        let empty = edits.take_while(|edit| edit.media_time == -1);
+        let empty: u64 = empty.map(|edit| edit.segment_duration).sum();
+        let shown = empty as f64 / f64::from(read.timescale);
+        assert!((shown - audio).abs() < 1e-4, "{start:?}: {shown}");
+    }
 }
 
 #[test]
@@ -792,7 +841,10 @@ fn a_range_starts_late_video_with_several_edits_on_its_clock() {
     let source = movie(&[video, aac_audio(120, vec![(2500, 2112)])]);
     let (summary, out, spans) = range(&source, &options(q(1, 10), Some(q(8, 5))));
     assert_eq!(summary.snapped_start, q(1, 10));
-    near(&spans, &[(0.4, 1.1), (0.0, 1.5)]);
+    near(
+        &spans,
+        &[(0.4, 1.1), (256.0 / 48_000.0, 1.5 - 256.0 / 48_000.0)],
+    );
     let limits = Limits::default();
     let read = probe(SliceSource::new(&out), &limits, &Allowlist::default()).unwrap();
     assert_eq!(read.tracks[0].edits.len(), 4);
@@ -851,6 +903,83 @@ fn a_range_with_damaged_audio_after_the_video_is_the_clip() {
         )
         .unwrap();
         assert_eq!(out, short);
+    }
+}
+
+/// A source that goes wrong once, at the first read after `armed` is set: it
+/// fails, or returns other bytes where `changes`.
+struct WrongOnce<'a> {
+    data: SliceSource<'a>,
+    armed: &'a Cell<bool>,
+    changes: bool,
+}
+
+impl Source for WrongOnce<'_> {
+    fn len(&mut self) -> Result<u64, Error> {
+        self.data.len()
+    }
+
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        let wrong = self.armed.replace(false);
+        if wrong && !self.changes {
+            return Err(Error::Truncated { offset });
+        }
+        self.data.read_exact_at(offset, bytes)?;
+        if wrong {
+            bytes.fill(0x7f);
+        }
+        Ok(())
+    }
+}
+
+/// An output that sets `armed` when it is first written to.
+struct Arms<'a> {
+    out: Vec<u8>,
+    armed: &'a Cell<bool>,
+}
+
+impl Write for Arms<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.out.is_empty() {
+            self.armed.set(true);
+        }
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_range_reports_a_failed_read_and_never_starts_again_after_writing() {
+    let source = movie(&[ibbp_video(25, 25), aac_audio(100, vec![(2000, 2112)])]);
+    // The boxes of a fragmented file are read again while it is copied.
+    let fragmented = fragmented_video("IPPIPP");
+    for (source, before_writing, changes) in [
+        (&source, true, false),
+        (&source, false, false),
+        (&fragmented, false, true),
+    ] {
+        let armed = Cell::new(before_writing);
+        let mut out = Arms {
+            out: Vec::new(),
+            armed: &armed,
+        };
+        let result = clip_mp4_range(
+            WrongOnce {
+                data: SliceSource::new(source),
+                armed: &armed,
+                changes,
+            },
+            &Limits::default(),
+            &Allowlist::default(),
+            &options(q(0, 1), None),
+            &mut out,
+        );
+        assert!(matches!(result, Err(ExtractError::Source(_))), "{result:?}");
+        let headers = out.out.windows(4).filter(|kind| kind == b"ftyp").count();
+        assert_eq!(headers, usize::from(!before_writing));
     }
 }
 

@@ -33,14 +33,15 @@ def record(requested=0, snapped=0, end=1, **changes):
 class Ranges(unittest.TestCase):
     def patched(self, video, audio, written):
         shown = {0: ('video', *map(Fraction, video), TICK), 1: ('audio', *map(Fraction, audio), TICK)}
-        edits = [None if edit is None else (*map(Fraction, edit), TICK) for edit in written]
+        edits = [None if edit is None else tuple(map(Fraction, edit)) for edit in written]
         return (mock.patch.object(checker, 'shown', return_value=shown),
                 mock.patch.object(checker, 'edits', return_value=edits),
+                mock.patch.object(checker, 'against_ffmpeg', return_value=[]),
                 mock.patch.object(copy_check, 'input_seek_operation', return_value=None))
 
     def judge(self, row, video, audio, written, oracle=()):
-        a, b, c = self.patched(video, audio, written)
-        with a, b, c:
+        a, b, c, d = self.patched(video, audio, written)
+        with a, b, c, d:
             tools = {'ffprobe': 'ffprobe'}
             applied = checker.applies(row, tools)
             return applied, checker.problems(row, tools, lambda *_: list(oracle)) if applied else None
@@ -64,7 +65,8 @@ class Ranges(unittest.TestCase):
                 (((0, '0.5'), (0, 1)), ['video starts', 'video ends']),
                 ((('0.4', '0.6'), (0, 1)), ['video starts']), ((('0.5', '0.4'), (0, 1)), ['video ends']),
                 ((('0.5', '0.5'), ('0.1', '0.9')), ['audio starts']),
-                ((('0.5', '0.5'), (0, '0.5')), ['audio ends']), ((('0.5', '0.5'), (0, 2)), ['audio ends'])):
+                ((('0.5', '0.5'), (0, '0.5')), ['audio ends']), ((('0.5', '0.5'), (0, 2)), ['audio ends']),
+                ((('0.5', '0.5'), (0, 1 - TICK)), ['audio ends'])):
             with self.subTest(written=written):
                 found = self.judge(record(), video, audio, written)[1]
                 self.assertEqual([' '.join(message.split()[:2]) for message in found], wrong)
@@ -105,6 +107,14 @@ class GeneratedRecords(unittest.TestCase):
                 self.assertEqual(flac_concat_ci.current_oracle(row, self.tools), [])
                 self.assertTrue(copy_check.oracle(row, self.tools))
 
+    def test_a_clip_with_other_packets_than_ffmpegs_fails(self):
+        self.assertEqual(checker.against_ffmpeg(self.late, self.tools), [])
+        for option, value in ((3, '50ms'), (3, '150ms'), (5, '500ms')):
+            with self.subTest(option=self.late['args'][option - 1], value=value):
+                other = {**self.late, 'args': [value if i == option else a for i, a in enumerate(self.late['args'])]}
+                found = checker.against_ffmpeg(other, self.tools)
+                self.assertTrue(any(message.startswith('audio: ') for message in found), found)
+
     def test_a_clip_with_other_edits_or_bytes_fails(self):
         import clip_check
         for row in (self.late, self.long):
@@ -113,11 +123,13 @@ class GeneratedRecords(unittest.TestCase):
             faults = [('sample', sample, bytes([original[sample] ^ 1]))]
             for track in range(2):
                 clock, _, entries = clip_check.full_edit_list(row['output'], track)
+                tick = clock // clip_check.headers(row['output'])['traks'][track]['mdhd'][0]
+                self.assertGreater(tick, 0)
                 stored = [struct.pack('>Iii', *entry) for entry in entries]
                 self.assertEqual(original.count(b''.join(stored)), 1)
                 at = original.index(b''.join(stored))
                 for i, (length, media, rate) in enumerate(entries):
-                    moved = struct.pack('>Iii', length - clock // 50, media, rate)
+                    moved = struct.pack('>Iii', length - tick, media, rate)
                     faults.append((f'length of edit {i} of track {track}', at + 12 * i, moved))
             with tempfile.TemporaryDirectory() as temporary:
                 for name, at, value in faults:
