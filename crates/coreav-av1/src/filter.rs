@@ -1218,8 +1218,42 @@ mod tests {
         (buffered + units * size_of::<LrUnit>()) as u64 + rows.upscaled.map_or(0, |u| u.bytes())
     }
 
+    /// `lvl`, `limit`, `blimit` and `thresh` as 7.14.4 and 7.14.5 write them,
+    /// for the block at a position. `i` counts the planes and passes.
+    fn strength_by_the_spec(
+        f: &Frame<'_>,
+        tile: &TileBlocks,
+        at: (usize, usize),
+        i: usize,
+    ) -> [i32; 4] {
+        let (hdr, mi) = (f.hdr, tile.mi(at.0, at.1));
+        // Neither an intra mode, GLOBALMV nor GLOBAL_GLOBALMV.
+        let mode_type = usize::from(mi.y_mode >= 14 && mi.y_mode != 16 && mi.y_mode != 24);
+        let delta_lf = tile.delta_lf(at.0, at.1)[if hdr.delta_lf_multi { i } else { 0 }];
+        let lf = &hdr.loop_filter;
+        let mut lvl = (i32::from(delta_lf) + i32::from(lf.level[i])).clamp(0, 63);
+        let (seg, segment) = (&hdr.segmentation, usize::from(mi.segment_id));
+        if seg.enabled && seg.feature_enabled[segment][1 + i] {
+            lvl = (lvl + i32::from(seg.feature_data[segment][1 + i])).clamp(0, 63);
+        }
+        if lf.delta_enabled {
+            let scale = if lvl >= 32 { 2 } else { 1 };
+            lvl += scale * i32::from(lf.ref_deltas[mi.ref_frame[0] as usize]);
+            if mi.ref_frame[0] > 0 {
+                lvl += scale * i32::from(lf.mode_deltas[mode_type]);
+            }
+            lvl = lvl.clamp(0, 63);
+        }
+        let limit = match i32::from(lf.sharpness) {
+            0 => lvl.max(1),
+            sharp @ 1..=4 => (lvl / 2).clamp(1, 9 - sharp),
+            sharp => (lvl / 4).clamp(1, 9 - sharp),
+        };
+        [lvl, limit, 2 * (lvl + 2) + limit, lvl / 16]
+    }
+
     /// Every segment, reference frame and mode of every plane and pass, found
-    /// anew and found again, against the process of 7.14.4 for each block.
+    /// anew and found again, against the specification for each block.
     #[test]
     fn known_strengths_are_those_of_each_block() {
         let mut below = xorshift();
@@ -1227,6 +1261,7 @@ mod tests {
         for (k, frame) in frames(29, 48).into_iter().enumerate() {
             let (seq, mut hdr) = (frame.seq, frame.hdr);
             hdr.delta_lf_present = k % 6 == 5;
+            hdr.delta_lf_multi = k % 12 == 5;
             let lf = &mut hdr.loop_filter;
             lf.level = std::array::from_fn(|_| below(64) as u8);
             lf.sharpness = (k % 8) as u8;
@@ -1241,13 +1276,14 @@ mod tests {
                     seg.feature_data[segment][feature] = below(127) as i16 - 63;
                 }
             }
+            let blocks = FrameBlocks::new(&hdr, (0, 0)).unwrap();
+            let f = Frame::new(&seq, &hdr, &blocks).unwrap();
             let passes = [Pass::Vertical, Pass::Horizontal];
             for (plane, pass) in (0..3).flat_map(|plane| passes.map(|pass| (plane, pass))) {
                 let mut known = Strengths([None; 128]);
                 for _ in 0..2 {
-                    for of in (0..8 * 8 * 25).collect::<Vec<_>>().chunks(16) {
-                        let mut blocks = FrameBlocks::new(&hdr, (0, 0)).unwrap();
-                        let tile = blocks.tile_mut(0).unwrap();
+                    for of in (0..8 * 8 * 26).collect::<Vec<_>>().chunks(256) {
+                        let mut tile = TileBlocks::new(0..16, 0..16, (0, 0)).unwrap();
                         for (i, &n) in of.iter().enumerate() {
                             let mi = ModeInfo {
                                 segment_id: (n % 8) as u8,
@@ -1255,19 +1291,23 @@ mod tests {
                                 y_mode: (n / 64) as u8,
                                 ..ModeInfo::default()
                             };
-                            let at = (i / 4, i % 4);
+                            let at = (i / 16, i % 16);
                             tile.set(at.0, at.1, 1, 1, mi).unwrap();
                             if hdr.delta_lf_present {
-                                let delta = [below(9) as i8 - 4; 4];
+                                let delta = std::array::from_fn(|_| below(127) as i8 - 63);
                                 tile.fill_delta_lf(at.0, at.1, 1, 1, delta);
                             }
                         }
-                        let f = Frame::new(&seq, &hdr, &blocks).unwrap();
-                        let tile = blocks.tile_of(0, 0).unwrap();
-                        for at in (0..of.len()).map(|i| (i / 4, i % 4)) {
-                            let one = f.strength(tile, at, plane, pass);
-                            assert_eq!(f.known_strength(tile, at, plane, pass, &mut known), one);
-                            levels.insert(one.0);
+                        for at in (0..of.len()).map(|i| (i / 16, i % 16)) {
+                            let i = if plane == 0 {
+                                usize::from(pass == Pass::Horizontal)
+                            } else {
+                                plane + 1
+                            };
+                            let (lvl, s) = f.known_strength(&tile, at, plane, pass, &mut known);
+                            let found = [lvl, s.limit.into(), s.blimit.into(), s.thresh.into()];
+                            assert_eq!(found, strength_by_the_spec(&f, &tile, at, i));
+                            levels.insert(lvl);
                         }
                     }
                 }
