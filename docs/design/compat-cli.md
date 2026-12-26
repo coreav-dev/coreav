@@ -2352,13 +2352,13 @@ on crafted files and the development set:
     1,000 more of 3 to 12 pictures, 965 agree. Rejected: the stated times alone,
     which gave 246 of the 2,700 a rate that `ffprobe` does not state.
   - It is 0/0 too for a stream that holds back two pictures or more, states a
-    decoding time for some, has two less than half a picture apart, and lasts over
-    five seconds. VideoToolbox makes such streams with B-pictures, and there
-    `ffprobe` states the rate or 0/0 by the picture that ends its reading. Of 252
-    such clips, 0/0 is right for 123. Rejected: a reading that ends with the
-    picture after the first whose decoding time, rebuilt over one picture, is five
-    seconds after the third's. It is wrong for 7 of the clips timed in
-    milliseconds, one of them a clip for which 0/0 is right.
+    decoding time for some, has two less than half a picture apart, and goes on
+    after the first picture five seconds in. VideoToolbox makes such streams with
+    B-pictures, and there `ffprobe` states the rate or 0/0 by the picture that ends
+    its reading. Of 252 such clips, 0/0 is right for 123. Rejected: a reading that
+    ends with the picture after the first whose decoding time, rebuilt over one
+    picture, is five seconds after the third's. It is wrong for 7 of the clips
+    timed in milliseconds, one of them a clip for which 0/0 is right.
 - The packets of a picture whose clock gives 1,000 frames a second or more have
   no duration.
 - An H.264 picture that the file gives no time, such as the second field of a
@@ -2370,6 +2370,9 @@ on crafted files and the development set:
   without an HRD, fields in either order, frames and MBAFF: all times agree.)
   Rejected: a second field one tick after its first, which gave times that
   `ffprobe` does not have.
+- Known limit: in a file of several programs, an H.264 stream of field pictures
+  can last one or two fields longer than `ffprobe` states. This is so in 115 of
+  300 crafted files, and in none of 139 recordings.
 - The `r_frame_rate` of H.264 is the common step of the times in those five
   seconds or bytes, those from delays included, when there are at least 17 and
   fewer than 500 of the steps fit in a second. Otherwise it is the standard rate
