@@ -209,6 +209,12 @@ pub(super) fn write(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, strict_safe);
+    #[cfg(feature = "transcode")]
+    raise_limits(
+        &mut options.decode_limits,
+        video.packets.len(),
+        video.stream.width.zip(video.stream.height),
+    );
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
@@ -683,6 +689,16 @@ enum Sink {
     Stdout(BufWriter<Box<dyn Write>>),
 }
 
+#[cfg(feature = "transcode")]
+fn raise_limits(limits: &mut coreav_decode::Limits, packets: usize, size: Option<(u32, u32)>) {
+    limits.timeout = super::ENCODE_LIMIT;
+    limits.max_decoded_bytes = coreav_transcode::pipeline::decoded_bytes_cap(
+        limits,
+        packets,
+        size.filter(|&(w, h)| w > 0 && h > 0),
+    );
+}
+
 struct PacketQueue {
     sizes: VecDeque<usize>,
     bytes: u64,
@@ -784,6 +800,21 @@ impl Drop for Continuous {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn a_long_video_decodes_under_the_limits_of_an_encode() {
+        let one_thumbnail = coreav_decode::Limits::default();
+        let mut limits = one_thumbnail.clone();
+        raise_limits(&mut limits, 1800, Some((1920, 1080)));
+        assert_eq!(limits.timeout, super::super::ENCODE_LIMIT);
+        assert!(limits.timeout > one_thumbnail.timeout);
+        let minute = 1800 * 1920 * 1080 * 3 / 2;
+        assert!(one_thumbnail.max_decoded_bytes < minute);
+        assert!(limits.max_decoded_bytes >= minute);
+        assert_eq!(limits.max_frame_bytes, one_thumbnail.max_frame_bytes);
+        assert_eq!(limits.max_pending_bytes, one_thumbnail.max_pending_bytes);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]
