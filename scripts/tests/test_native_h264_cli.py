@@ -671,6 +671,35 @@ class NativeCli(unittest.TestCase):
                         {'stream_index': 0, 'flags': '___'}, {'stream_index': 0, 'flags': '___'}],
             'presentation': {0: [0, 512, 1024]}})
 
+    def test_a_corrected_shape_excuses_no_other_difference(self):
+        def box(kind, body):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def track(kind, header, media, entry):
+            return box(b'trak', box(b'tkhd', header) + box(b'mdia', box(b'hdlr', bytes(8) + kind + bytes(13)) + box(
+                b'minf', box(media, bytes(8)) + box(b'stbl', box(b'stsd', bytes(4) + struct.pack('>I', 1) + entry)))))
+
+        def facts(shape=(1, 1), width=64, matrix=b'matrix', volume=b'volume', sound=True, brand=b'isom', codec=b'code'):
+            ratio = '%d:%d' % shape
+            video = track(b'vide', matrix + struct.pack('>II', width << 16, 48 << 16), b'vmhd', box(
+                b'avc1', bytes(78) + box(b'pasp', struct.pack('>II', *shape))))
+            audio = track(b'soun', volume + bytes(8), b'smhd', box(b'mp4a', codec)) if sound else b''
+            streams = [{'index': 0, 'codec_name': 'h264', 'width': 64, 'sample_aspect_ratio': ratio,
+                        'display_aspect_ratio': ratio}, {'index': 1, 'codec_name': 'aac'}][:2 if sound else 1]
+            report = {'format': {'tags': {'major_brand': brand.decode()}}, 'streams': streams, 'packets': []}
+            with tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / 'out.mp4'
+                path.write_bytes(box(b'ftyp', brand) + box(b'moov', video + audio))
+                with mock.patch.object(cli, 'run', return_value=mock.Mock(stdout=cli.json.dumps(report))):
+                    return cli.unshaped_facts('ffprobe', path)
+
+        original = facts()
+        self.assertEqual(facts(shape=(4, 3), width=85), original)
+        for change in (dict(sound=False), dict(brand=b'mp42'), dict(matrix=b'turned'), dict(volume=b'silent'),
+                       dict(codec=b'edoc')):
+            with self.subTest(change=change):
+                self.assertNotEqual(facts(shape=(4, 3), width=85, **change), original)
+
     def test_mp4_structure_ignores_only_what_the_coded_samples_decide(self):
         def box(kind, body):
             return struct.pack('>I', 8 + len(body)) + kind + body

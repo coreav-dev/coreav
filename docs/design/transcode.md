@@ -216,8 +216,9 @@ reading of the programs' help:
   ignores a shape with which the picture, scaled down to square pixels, would
   have no pixel left in one direction. `coreav ffmpeg` does the same with both
   external encoder programs, by the size and shape of the output. FFmpeg's
-  binary was measured on 316 ratios, and on 13 shapes in 7 sizes. The native encoder states the exact ratio, and no
-  ratio for square pixels.
+  binary was measured on 316 ratios, and on 13 shapes in 7 sizes. The native
+  encoder keeps the exact ratio that the file states, as `coreav transcode`
+  does, and states no ratio for square pixels.
 
 FFmpeg's colour options work as input options (on the raw video: the
 frames carry the description to libx264, as a decoder's frames do) and as

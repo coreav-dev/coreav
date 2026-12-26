@@ -34,11 +34,10 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
-def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None, reshaped=None):
+def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
     """Runs one native command with the candidate and the base binary and
     compares the MP4 files: whole bytes, or, when the encoder's own output
-    changed, `facts` of each file that exclude the coded H.264 samples.
-    `reshaped` says whether only the pixel shape was corrected."""
+    changed, `facts` of each file that exclude the coded H.264 samples."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -46,9 +45,7 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups, fact
             run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
-    if output.read_bytes() != previous.read_bytes() and reshaped and reshaped(output, previous, command[:-1]):
-        pass
-    elif facts is None:
+    if facts is None:
         same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
     else:
         same(facts(output), facts(previous), f'actual-base/{group}/{label}/MP4 container facts')
@@ -197,6 +194,34 @@ def native_facts(ffprobe, path):
     """The MP4 structure and what ffprobe reports of a native file, both
     without what the coded H.264 samples decide."""
     return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
+
+
+def unshaped_facts(ffprobe, path):
+    """The facts of a file that a corrected pixel shape leaves alone: what
+    ffprobe reports, and an MP4 file's boxes without `pasp` and the video's
+    presentation size (ISO/IEC 14496-12 8.3.2), each without what the coded
+    H.264 samples decide."""
+    facts = container_facts(ffprobe, path)
+    for stream in facts['streams']:
+        if stream.get('codec_name') == 'h264':
+            for field in ('sample_aspect_ratio', 'display_aspect_ratio'):
+                stream.pop(field, None)
+
+    def unshaped(nodes, video=False):
+        kept = []
+        for kind, *rest in nodes:
+            if kind == b'trak':
+                video = any(child[0] == b'vmhd' for mdia in rest[0] if mdia[0] == b'mdia'
+                            for minf in mdia[1] if minf[0] == b'minf' for child in minf[1])
+            if kind == b'pasp':
+                continue
+            if kind == b'tkhd' and video:
+                rest = [rest[0][:-8]]
+            kept.append((kind, *(unshaped(part, video) if isinstance(part, list) else part for part in rest)))
+        return kept
+
+    structure = unshaped(mp4_structure(Path(path).read_bytes())) if Path(path).suffix == '.mp4' else None
+    return dict(probe=facts, structure=structure)
 
 
 def rate_argument(command):
@@ -821,22 +846,22 @@ def verify(args):
 
     def reshaped(current, previous, options):
         """Whether two encodes differ in the stated pixel shape alone, which is
-        now that of the pinned FFmpeg's encode. A statement that the base
-        makes too may be of square pixels where FFmpeg states no shape, as in
-        the Matroska header, or the reverse, as in the native encoder's stream."""
+        now that of the pinned FFmpeg's encode. The Matroska header may mean
+        square pixels where FFmpeg states no shape, if the base does so too."""
         oracle = root / f'reshaped{current.suffix}'
         run([tools.ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
         now, before, expected = map(stated, (current, previous, oracle))
-        found = now[0] == before[0] and now[1:] != before[1:] and all(
-            shape == wanted or (shape == old and {shape, wanted} == {'N/A', '1:1'})
-            for shape, old, wanted in zip(now[1:], before[1:], expected[1:]))
+        found = now[0] == before[0] and now[1:] != before[1:] and now[2] == expected[2] and (
+            now[1] == expected[1] or (now[1], before[1], expected[1]) == ('1:1', '1:1', 'N/A')
+            and current.suffix == '.mkv') and unshaped_facts(tools.ffprobe, current) == unshaped_facts(
+                tools.ffprobe, previous)
         if found:
             reshapes.append(current.name)
         return found
 
     def native(command, group, label):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
-                    group=group, label=label, groups=baseline_groups, facts=facts, reshaped=reshaped)
+                    group=group, label=label, groups=baseline_groups, facts=facts)
         if encoder_changed:
             same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
 

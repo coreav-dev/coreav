@@ -933,6 +933,10 @@ pub(super) fn write_inner(
         opus.options = opus_options(command, source)?;
     }
     #[cfg(feature = "native-h264-encoder")]
+    if attempt.is_some_and(|attempt| attempt.native.is_some()) {
+        request.constraints.shape = PixelShape::File;
+    }
+    #[cfg(feature = "native-h264-encoder")]
     let request = Request {
         native_h264: attempt.and_then(|attempt| attempt.native),
         deadline: attempt.map(|attempt| attempt.deadline),
