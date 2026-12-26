@@ -22,8 +22,10 @@
 //! frame's time it finds none and takes the inverse of the time base
 //! (12,800 frames a second at 1/12,800), and libx264 then encoded the frame
 //! 7 dB below `ffmpeg -c:v libx264` on the source. A stream of more frames
-//! names no rate: FFmpeg times the frames by a rate it is told, which
-//! changed the encode of frames at irregular times (both checked as a black
+//! names the rate when the frames are evenly spaced and their times are
+//! rounded: FFmpeg took such times at 7.3 frames a second for 175/12. Other
+//! streams name none: FFmpeg times the frames by a rate it is told, which
+//! changed the encode of frames at irregular times (all checked as a black
 //! box).
 
 use coreav_frame::{Chroma, PixelFormat};
@@ -61,6 +63,21 @@ impl Timescale {
         }
         .unwrap_or(1);
         Some(Self { scale_ns, num, den })
+    }
+
+    /// How long `ticks` last in nanoseconds, rounded to the nearest, when
+    /// the frames' times are rounded too; `None` when they are exact.
+    pub fn interval_ns(&self, ticks: u64) -> Option<u64> {
+        let scale = u128::from(self.scale_ns).checked_mul(u128::from(self.den))?;
+        if scale == u128::from(self.num) * 1_000_000_000 {
+            return None;
+        }
+        let ns = u128::from(ticks) * u128::from(self.num);
+        let ns = ns.checked_mul(1_000_000_000)?;
+        let den = u128::from(self.den);
+        u64::try_from(ns.checked_add(den / 2)? / den)
+            .ok()
+            .filter(|ns| *ns > 0)
     }
 
     /// The Segment Ticks of a time `ticks` after the first frame, rounded

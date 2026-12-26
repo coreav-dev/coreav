@@ -222,6 +222,8 @@ pub enum Timing {
         num: u64,
         /// Seconds per tick, denominator.
         den: u64,
+        /// The ticks from each frame to the next when they are all equal.
+        interval: Option<u64>,
         /// The x264 timecode file ([`write_timecodes`]); unused by FFmpeg.
         timecodes: Option<PathBuf>,
     },
@@ -905,9 +907,9 @@ pub struct Encoder<S: Sink> {
 #[derive(Debug)]
 struct Blocks {
     timescale: crate::rawmkv::Timescale,
-    /// The stream's header for more than one frame, and for one frame
-    /// (naming the frame rate, which FFmpeg cannot find from one frame's
-    /// time: [`crate::rawmkv`]), until one goes out before the first frame.
+    /// The stream's header for more than one frame, and for one frame, whose
+    /// time gives FFmpeg no frame rate ([`crate::rawmkv`]), until one goes
+    /// out before the first frame.
     headers: Option<(Vec<u8>, Vec<u8>)>,
     /// The first frame, held until a second one or the end of the input
     /// says which header goes before it.
@@ -1030,7 +1032,12 @@ impl<S: Sink> Encoder<S> {
         // Checked before the encoder starts: an error after it would leave
         // the process to no keeper.
         let blocks = match (program, &settings.timing) {
-            (EncoderProgram::Ffmpeg(_), Timing::Timestamps { num, den, .. }) => {
+            (
+                EncoderProgram::Ffmpeg(_),
+                Timing::Timestamps {
+                    num, den, interval, ..
+                },
+            ) => {
                 let timescale = crate::rawmkv::Timescale::new(*num, *den)
                     .ok_or_else(|| Error::new(ErrorKind::InvalidData, "time base of 0"))?;
                 let fourcc = crate::rawmkv::fourcc(settings.format).ok_or_else(|| {
@@ -1058,7 +1065,10 @@ impl<S: Sink> Encoder<S> {
                     settings.frame_rate.num,
                     settings.frame_rate.den,
                 );
-                let headers = (header(None), header(frame_ns));
+                let headers = (
+                    header(interval.and_then(|ticks| timescale.interval_ns(ticks))),
+                    header(frame_ns),
+                );
                 Some(Blocks {
                     timescale,
                     headers: Some(headers),
@@ -2184,6 +2194,7 @@ mod tests {
             timing: Timing::Timestamps {
                 num: 1,
                 den: 12_800,
+                interval: None,
                 timecodes: Some(PathBuf::from("/tmp/x/.out.mp4.coreav-1.timecodes")),
             },
             ..settings()
@@ -2211,6 +2222,7 @@ mod tests {
             timing: Timing::Timestamps {
                 num: 1,
                 den: 12_800,
+                interval: None,
                 timecodes: None,
             },
             ..settings()
@@ -2221,6 +2233,7 @@ mod tests {
             timing: Timing::Timestamps {
                 num: 0,
                 den: 12_800,
+                interval: None,
                 timecodes: None,
             },
             ..settings()
