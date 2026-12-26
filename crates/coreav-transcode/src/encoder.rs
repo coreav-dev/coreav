@@ -241,7 +241,8 @@ pub struct EncoderSettings {
     pub format: PixelFormat,
     /// The constant rate the encoder is told with [`Timing::Constant`];
     /// with [`Timing::Timestamps`], the rate FFmpeg is told when it gets
-    /// one frame, whose time gives it none ([`crate::rawmkv`]).
+    /// one frame, whose time gives it none ([`crate::rawmkv`]); of evenly
+    /// spaced frames it can be told the `interval`.
     pub frame_rate: FrameRate,
     /// Constant rate or each frame's own time.
     pub timing: Timing,
