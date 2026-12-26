@@ -5099,8 +5099,19 @@ mod tests {
         let uneven: Vec<i64> = (0..60).map(|i| 90 * (15 + (i * 7) % 46)).collect();
         assert_eq!(rate(&uneven, None).as_deref(), Some("90000/1"));
         assert_eq!(rate(&uneven, Some((50, 1))).as_deref(), Some("50/1"));
+        assert_eq!(rate(&uneven, Some((90_001, 1))).as_deref(), Some("90000/1"));
         // Equal intervals are their own rate.
         assert_eq!(rate(&[150; 40], Some((50, 1))).as_deref(), Some("600/1"));
+        // Slow steps are the rate of a long track; a short one has the
+        // standard rate near it.
+        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None);
+        assert_eq!(rate(&[640, 3840]).as_deref(), Some("25/3"));
+        assert_eq!(rate(&[1216, 1520]).as_deref(), Some("21/2"));
+        let mut gap = vec![656; 15];
+        gap[4] = 6560;
+        assert_eq!(rate(&gap).as_deref(), Some("293/12"));
+        gap.extend([656; 9]);
+        assert_eq!(rate(&gap).as_deref(), Some("1000/41"));
     }
 
     /// The rotations the pinned `ffprobe` printed for these matrices.

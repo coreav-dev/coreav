@@ -480,11 +480,18 @@ fn seeking_counts_leading_empty_edits_on_the_input_timeline() {
         std::fs::read(f.dir.join("after-seek.yuv")).unwrap(),
         expected
     );
+    // The first frame, 2 seconds in, also fills the time before it.
     f.success(&["-t", "1"], "before-video.yuv");
-    assert!(
-        std::fs::read(f.dir.join("before-video.yuv"))
-            .unwrap()
-            .is_empty()
+    let expected = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(["-t", "1", "-f", "rawvideo", "-"]),
+    );
+    assert_eq!(expected.len(), 5 * 64 * 48 * 3 / 2);
+    assert_eq!(
+        std::fs::read(f.dir.join("before-video.yuv")).unwrap(),
+        expected
     );
 }
 
@@ -562,4 +569,130 @@ fn y4m_refuses_autorotation_that_would_misstate_chroma_siting() {
         f.decode("unturned.y4m", "yuv420p"),
         f.decode("input.mp4", "yuv420p")
     );
+}
+
+/// Clips whose frames are shown for unequal times, by name.
+fn uneven_clips(f: &Fixture) -> Vec<PathBuf> {
+    let held = "if(lt(N,4),N*40,if(lt(N,8),N*40+1000,N*40+1180))";
+    let jitter = "N*40+gt(mod(N,3),0)*13";
+    let crowded = "N*8+gt(N,9)*300";
+    let late = &["-f", "lavfi", "-i", "sine=duration=2:sample_rate=8000"][..];
+    let clips = [
+        ("held.mp4", held, &[][..]),
+        ("held.mkv", held, &[]),
+        ("jitter.mp4", jitter, &[]),
+        ("jitter.mkv", jitter, &[]),
+        ("crowded.mp4", crowded, &[]),
+        ("late.mp4", "N*40+330", late),
+        ("late.mkv", "N*40+330", late),
+    ];
+    clips
+        .into_iter()
+        .map(|(name, times, audio)| {
+            let path = f.dir.join(name);
+            let filter = format!("settb=1/1000,setpts='{times}'");
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+                    .args(audio)
+                    .args(["-vf", &filter, "-fps_mode", "passthrough"])
+                    .args(["-enc_time_base", "1/1000", "-c:v", "libx264"])
+                    .args(["-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                    .arg(&path),
+            );
+            path
+        })
+        .collect()
+}
+
+/// FFmpeg repeats and drops frames of unevenly timed video, so that images
+/// and raw video, which carry no times, keep a constant rate.
+#[test]
+fn unevenly_timed_frames_repeat_and_drop_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("uneven") else { return };
+    let options: &[(&[&str], &[&str])] = &[
+        (&[], &[]),
+        (&["-ss", "0.1"], &[]),
+        (&["-ss", "0.5", "-t", "0.7"], &[]),
+        (&[], &["-ss", "0.1"]),
+        (&[], &["-ss", "0.45", "-t", "0.9"]),
+        (&["-t", "1"], &["-frames:v", "7"]),
+        (&[], &["-to", "0.3"]),
+    ];
+    let mut other_counts = 0;
+    for input in uneven_clips(&f) {
+        for (before, after) in options {
+            let run = |command: &mut Command| {
+                command.args(*before).arg("-i").arg(&input).args(*after);
+                checked(command.args(["-f", "rawvideo", "-"]))
+            };
+            let reference = run(Command::new(f.oracle.ffmpeg()).args(["-v", "error"]));
+            let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["--strict-safe", "ffmpeg"])
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
+            let frame = 64 * 48 * 3 / 2;
+            assert_eq!(
+                native.len() / frame,
+                reference.len() / frame,
+                "frames of {} with {before:?} {after:?}",
+                input.display()
+            );
+            assert!(
+                native == reference,
+                "{} with {before:?} {after:?}",
+                input.display()
+            );
+            other_counts += usize::from(reference.len() / frame != 20);
+        }
+    }
+    assert!(other_counts > 7, "{other_counts}");
+}
+
+#[test]
+fn images_repeat_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(mut f) = fixture("held-images") else {
+        return;
+    };
+    f.input = uneven_clips(&f).swap_remove(0);
+    let count = |pattern: &str| {
+        (1..)
+            .take_while(|n| f.dir.join(pattern.replace("%d", &n.to_string())).exists())
+            .count()
+    };
+    for encoder in ["png", "bmp"] {
+        let reference = format!("reference%d.{encoder}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .arg(f.dir.join(&reference)),
+        );
+        let native = format!("native%d.{encoder}");
+        f.success(&[], &native);
+        assert!(count(&reference) > 40);
+        assert_eq!(count(&native), count(&reference), "{encoder}");
+        let image = |n: &str| std::fs::read(f.dir.join(native.replace("%d", n))).unwrap();
+        assert_eq!(image("5"), image("6"));
+    }
+}
+
+/// Constant video that starts after its audio: the first frame fills the
+/// time before it.
+#[test]
+fn y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does() {
+    let Some(mut f) = fixture("late-y4m") else {
+        return;
+    };
+    f.input = uneven_clips(&f).swap_remove(5);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .arg(f.dir.join("reference.y4m")),
+    );
+    f.success(&[], "native.y4m");
+    let samples = f.decode("native.y4m", "yuv420p");
+    assert_eq!(samples.len(), 28 * 64 * 48 * 3 / 2);
+    assert!(samples == f.decode("reference.y4m", "yuv420p"));
 }

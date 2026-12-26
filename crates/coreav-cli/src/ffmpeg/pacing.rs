@@ -243,3 +243,62 @@ fn ceil_div(value: i128, per: i128) -> Option<i128> {
     let whole = value.div_euclid(per);
     whole.checked_add(i128::from(value.rem_euclid(per) != 0))
 }
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// How often the pacer writes each frame of a 25 fps output, from times
+    /// and durations in milliseconds.
+    fn counts(frames: &[(i128, i128)], duration: Option<i128>, starts_anywhere: bool) -> Vec<u64> {
+        let time_base = Rational::new(1, 1000).unwrap();
+        let window = Window::default();
+        let span = (0, duration);
+        let rate = Rational::from_int(25);
+        let mut pacer = Pacer::new(time_base, rate, window, window, span, starts_anywhere).unwrap();
+        let mut counts = Vec::new();
+        for &(time, duration) in frames {
+            let writes = pacer.take(time, duration).unwrap().unwrap_or_default();
+            if let Some(last) = counts.last_mut() {
+                *last += writes.previous;
+                counts.push(writes.current);
+            } else {
+                counts.push(writes.previous + writes.current);
+            }
+        }
+        *counts.last_mut().unwrap() += pacer.finish().unwrap();
+        counts
+    }
+
+    #[test]
+    fn a_gap_is_filled_with_the_frame_before_it() {
+        let gap = [(0, 40), (40, 40), (280, 40), (320, 40)];
+        assert_eq!(counts(&gap, None, true), [1, 5, 2, 1]);
+        assert_eq!(counts(&gap, Some(200_000), true), [1, 4, 0, 0]);
+    }
+
+    #[test]
+    fn a_late_first_frame_fills_the_time_before_it_beside_another_stream() {
+        let late = [(400, 40), (440, 40)];
+        assert_eq!(counts(&late, None, true), [1, 1]);
+        assert_eq!(counts(&late, None, false), [11, 1]);
+    }
+
+    #[test]
+    fn frames_closer_than_the_output_rate_are_dropped() {
+        let close: Vec<_> = (0..10).map(|i| (i * 10, 10)).collect();
+        let kept: u64 = counts(&close, None, true).iter().sum();
+        assert!(kept < 6, "{kept}");
+    }
+
+    #[test]
+    fn a_frame_that_asks_for_too_many_repeats_is_skipped() {
+        let frames = |gap| [(0, 40), (gap, 40)];
+        let limit = 40 * MAX_REPEATS;
+        let total: u64 = counts(&frames(limit), None, true).iter().sum();
+        assert_eq!(i128::from(total), MAX_REPEATS + 1);
+        assert_eq!(counts(&frames(limit + 40), None, true), [1, 0]);
+    }
+}

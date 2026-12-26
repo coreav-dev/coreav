@@ -130,14 +130,17 @@
     "image_names_limits_seeking_and_update_are_codec_independent",
     "image_output_inherits_h264_container_colour_without_vui_signalling",
     "images_and_raw_output_never_replace_the_input",
+    "images_repeat_held_frames_as_the_pinned_ffmpeg_does",
     "raw_file_pipe_and_y4m_keep_every_decoded_sample",
     "raw_stdout_keeps_the_closed_pipe_exit_status",
     "raw_stdout_reports_a_final_flush_failure",
     "seeking_counts_leading_empty_edits_on_the_input_timeline",
     "the_oracle_recovers_every_sample_of_the_image_encoders",
     "unavailable_decoders_refuse_before_output_and_allow_normal_fallback",
+    "unevenly_timed_frames_repeat_and_drop_as_the_pinned_ffmpeg_does",
     "unsupported_conversion_and_duplication_create_no_output",
-    "y4m_refuses_autorotation_that_would_misstate_chroma_siting"
+    "y4m_refuses_autorotation_that_would_misstate_chroma_siting",
+    "y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_gop.rs": [
     "a_concat_list_from_a_pipe_reaches_the_fallback_unread",

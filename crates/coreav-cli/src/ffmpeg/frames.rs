@@ -224,6 +224,26 @@ struct FrameTime {
     shown: Rational,
 }
 
+/// Whether FFmpeg finds no start time in the file and so counts times from
+/// 0: a Matroska file of one H.264 stream with fewer than eight packets, or,
+/// when frames are reordered, too few to fill the decoder's delay.
+fn start_unknown(report: &Report, video: &VideoStream) -> bool {
+    let [stream] = report.streams.as_slice() else {
+        return false;
+    };
+    let delay = stream.entries.iter().find_map(|(key, value)| match value {
+        Value::Int(delay) if *key == "has_b_frames" => usize::try_from(*delay).ok(),
+        _ => None,
+    });
+    let known_from = match delay.unwrap_or(0) {
+        0 => 8,
+        delay => delay.saturating_add(2),
+    };
+    video.container == Container::Matroska
+        && video.stream.codec == coreav_decode::Codec::H264
+        && video.packets.len() < known_from
+}
+
 /// The presented frames' times by timestamp; the inner `None` when one has
 /// no known time, the outer when a number is out of range.
 fn frame_times(
@@ -323,7 +343,12 @@ pub(super) fn write(
             "frame-rate selection with a delayed video start",
         ));
     }
-    let times = checked(frame_times(&video, input_start(report), rate))?
+    let start = if start_unknown(report, &video) {
+        Rational::from_int(0)
+    } else {
+        input_start(report)
+    };
+    let times = checked(frame_times(&video, start, rate))?
         .ok_or_else(|| unsupported("a video without known presentation times"))?;
     let (input, output) = checked(windows(command, video.time_base))?;
     let span = checked(output_span(command))?;
@@ -968,22 +993,22 @@ mod tests {
             )
             .unwrap();
             let mut actual = Vec::new();
-            Encoded::Raw(&picture)
-                .write(|chunk| {
-                    assert!(picture.planes().iter().any(|plane| {
-                        let start = plane.data().as_ptr() as usize;
-                        let address = chunk.as_ptr() as usize;
-                        address >= start && address + chunk.len() <= start + plane.data().len()
-                    }));
-                    actual.extend_from_slice(chunk);
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
+            let raw = Encoded::Raw(picture.clone());
+            let Encoded::Raw(picture) = &raw else {
+                unreachable!()
+            };
+            raw.write(|chunk| {
+                assert!(picture.planes().iter().any(|plane| {
+                    let start = plane.data().as_ptr() as usize;
+                    let address = chunk.as_ptr() as usize;
+                    address >= start && address + chunk.len() <= start + plane.data().len()
+                }));
+                actual.extend_from_slice(chunk);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
             assert_eq!(actual, (1..=12).collect::<Vec<_>>());
-            assert_eq!(
-                Encoded::Raw(&picture).write(|_| Err("closed pipe")),
-                Err("closed pipe")
-            );
+            assert_eq!(raw.write(|_| Err("closed pipe")), Err("closed pipe"));
         }
     }
 
@@ -999,19 +1024,28 @@ mod tests {
         .unwrap();
         let original_shape = (2, 2, PixelFormat::Rgb24);
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::H264);
+        let time_base = Rational::new(1, 5).unwrap();
+        let (rate, window) = (command.frames.rate.unwrap(), Window::default());
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        assert_eq!(pacer.take(0, 15).unwrap().unwrap().current, 3);
+        let time = |start| FrameTime {
+            start,
+            duration: 1,
+            #[cfg(feature = "input-capture")]
+            shown: Rational::from_int(0),
+        };
         let mut run = Run {
             command: &command,
             stream: &stream,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             quarter_turns: 0,
-            times: BTreeMap::from([(0, Rational::from_int(1)), (1, Rational::from_int(2))]),
-            start: Rational::from_int(0),
-            end: None,
-            rate: command.frames.rate,
-            source_duration: Rational::new(1, 5),
+            times: BTreeMap::from([(0, time(5)), (1, time(10))]),
+            pacer,
+            rate,
             count: 3,
-            last_time: None,
+            last: None,
+            header: None,
             shape: Some(original_shape),
             input_shape: Some(original_shape),
             continuous: None,

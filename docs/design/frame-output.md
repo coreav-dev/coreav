@@ -18,7 +18,7 @@ The thumbnail crate owns the image encoders. The existing PNG writer remains the
 
 BMP follows Microsoft's [BITMAPINFOHEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader): one plane, 24 bits per pixel, BI_RGB, positive height for bottom-up rows and DWORD row alignment. PNG retains the existing ISO/IEC 15948 writer, with channel-aware filter distances, big-endian 16-bit samples and an optional `pHYs` aspect ratio.
 
-Raw output accepts only the decoded pixel format. There is no new colour conversion or resampler. Images reuse CoreAV's existing RGB conversion. Output rates may drop frames, but may not require duplicated frames. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
+Raw output accepts only the decoded pixel format. There is no new colour conversion or resampler. Images reuse CoreAV's existing RGB conversion. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
 
 The packet reader supplies presentation seconds relative to the input start, including leading empty edits. Frame selection never treats a media timestamp as a presentation timestamp. This retains one optional rational per packet that the thumbnail planner already computed. Stream-copy commands add an output-family/default-codec check; their instruction-count guard and tolerance are unchanged.
 
@@ -26,7 +26,25 @@ The output loop drains ready frames before sending more packets. Pacing starts a
 
 Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. Image conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
 
-Output-rate selection is limited to a video starting at the input's time zero, with constant presentation spacing. Each frame is judged at its end time in output-rate ticks; it is dropped when that end is more than 1.1 ticks behind the next output tick. This reproduces the pinned oracle's observed frame choices at lower rates without adding duplicate frames. Higher rates and delayed video starts are refused.
+`-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
+
+## Constant output rate
+
+Images and raw video carry no times, so FFmpeg repeats and drops frames to keep the output at a constant rate, and so does CoreAV. The rules below were found by running the pinned FFmpeg on crafted clips.
+
+- **Rate.** It is `-r`, else the `r_frame_rate` that `ffprobe` prints. A video whose `avg_frame_rate` is below 70 and whose `r_frame_rate` is above 210 takes the average, because its times share no useful step.
+- **Position.** `ahead` is a frame's time in output frames, less the number of the next output frame, and `reach` is `ahead` plus the frame's duration in output frames.
+- **Drop.** A frame whose `reach` is below -1.1 is not written. It is still the one that a later gap repeats.
+- **Repeat.** A frame whose `reach` is above 1.1 gives `reach` output frames, rounded. When `ahead` is above 1.1, the first `ahead - 0.6` of them, rounded, repeat the frame before it. Any other frame is written once.
+- **End.** The last frame is repeated by the median of how often the last three frames repeated the one before them.
+- **Start.** In a file with one stream, the first frame starts the output wherever it lies. Beside another stream, a late first frame is repeated from time 0.
+  A Matroska file of one H.264 stream has no start time for FFmpeg when it has fewer than eight packets, or, with reordered frames, fewer than the reordering delay plus two; its times count from 0.
+- **Trims.** `-ss` and `-t` choose frames by times rounded to the source's ticks. `-t` counts from the first frame chosen, and it also limits the number of output frames.
+- **Large gaps.** A frame that asks for more than 3,240,000 output frames, 36 hours at 25 frames a second, is skipped. A jump of more than 108,000 seconds between two Matroska frames counts as an error of the clock and is closed. A small file can still give a very large output, as with FFmpeg; `-frames:v` and `-t` limit it.
+
+The last frame is kept, decoded until it is first written and then as the bytes written, so a repeat costs neither a second decode nor more memory. `-fps_mode` and `-vsync` are not native for these outputs.
+
+One difference from FFmpeg remains: for about one in 170 crafted MP4 tracks of at most 25 unevenly timed frames, `ffprobe` guesses another `r_frame_rate` than CoreAV, and a different number of frames can follow from it.
 
 ## Local correctness comparison
 
