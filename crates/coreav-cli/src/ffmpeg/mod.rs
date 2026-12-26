@@ -2325,18 +2325,22 @@ fn input_start(report: &Report) -> Rational {
         .unwrap_or(Rational::from_int(0))
 }
 
-/// Whether the input starts at time 0. For a Matroska file that is where its
-/// earliest stream starts, which its start time leaves out if it is a subtitle
-/// before 0, or a second or more before the audio and video. The times of the
-/// streams are kept in the second case. In the first, `ffmpeg` can start the
-/// file at a time that its packets do not state.
+/// Whether the input starts at time 0, or is a Matroska file whose earliest
+/// stream does. A subtitle a second or more before the audio and video does not
+/// set the start of such a file, and the times of its streams are then kept.
+/// Neither does one before 0, but `ffmpeg` can start that file at a time that
+/// its packets do not state.
 fn starts_at_zero(report: &Report) -> bool {
+    let zero = input_start(report).num == 0;
+    if format_name(report) != Some("matroska,webm") {
+        return zero;
+    }
     let streams = report.streams.iter();
-    let first = streams
-        .filter_map(|stream| entry_micros(&stream.entries, "start_time"))
-        .min()
-        .filter(|_| format_name(report) == Some("matroska,webm"));
-    first.map_or(input_start(report).num == 0, |first| first == 0)
+    let starts = streams.filter_map(|stream| entry_micros(&stream.entries, "start_time"));
+    match starts.min() {
+        Some(first) => first == 0 || zero && first > 0,
+        None => zero,
+    }
 }
 
 /// How long after the file's start a stream starts, both as `ffprobe`
@@ -3563,6 +3567,40 @@ mod tests {
         assert_eq!(read, Some((u64::MAX, 71_428_571, 285_714_286)));
         assert_eq!(times("1/1000", -1, 5), None);
         assert_eq!(times("1/1000", 5, 4), None);
+    }
+
+    /// The start of a stream and of its file can round to different
+    /// microseconds where the Matroska clock is finer than that.
+    #[test]
+    fn a_matroska_file_starts_at_zero_unless_a_stream_starts_before() {
+        let starts = |name: &str, file: f64, streams: &[f64]| {
+            let stream = |start: &f64| Stream {
+                entries: vec![("start_time", Value::Time(*start))],
+                ..assumed(StreamKind::Video)
+            };
+            starts_at_zero(&Report {
+                format: vec![
+                    ("format_name", Value::Str(name.to_owned())),
+                    ("start_time", Value::Time(file)),
+                ],
+                streams: streams.iter().map(stream).collect(),
+                ..Report::default()
+            })
+        };
+        let matroska = "matroska,webm";
+        for (file, streams, expected) in [
+            (0.0, &[0.0, 0.021][..], true),
+            (0.0, &[0.000_001], true),
+            (0.0, &[], true),
+            (1.5, &[0.0, 1.5], true),
+            (1.5, &[1.5, 1.521], false),
+            (0.0, &[-0.5, 0.0], false),
+            (1.5, &[-0.5, 1.5], false),
+            (-0.021, &[-0.021, 0.0], false),
+        ] {
+            assert_eq!(starts(matroska, file, streams), expected, "{streams:?}");
+        }
+        assert!(!starts("mov,mp4,m4a,3gp,3g2,mj2", 1.5, &[0.0, 1.5]));
     }
 
     /// As the pinned FFmpeg has them in the copy of a file that starts late.
