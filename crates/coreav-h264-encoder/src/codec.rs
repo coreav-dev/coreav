@@ -18,6 +18,8 @@ pub(crate) use frame::Reference;
 #[path = "cabac.rs"]
 mod cabac;
 use cabac::{Bins, Syntax};
+#[path = "eight.rs"]
+mod eight;
 #[path = "frame.rs"]
 mod frame;
 #[path = "inter.rs"]
@@ -163,6 +165,21 @@ impl Tile {
         }
         Ok(())
     }
+    /// Adds an 8x8 block of residual `samples` at `(x, y)`.
+    fn add8(&mut self, x: usize, y: usize, samples: &[i32; 64]) -> Result<()> {
+        for (j, row) in samples.chunks_exact(8).enumerate() {
+            let at = Self::at(x, y + j);
+            let block = self
+                .0
+                .get_mut(at..)
+                .and_then(<[u8]>::first_chunk_mut::<8>)
+                .ok_or(Error::Internal)?;
+            for (sample, &r) in block.iter_mut().zip(row) {
+                *sample = (i32::from(*sample) + r).clamp(0, 255) as u8;
+            }
+        }
+        Ok(())
+    }
     fn code(&mut self, source: &Self, x: usize, y: usize, quant: &t::Quant) -> Result<[i32; 16]> {
         let levels = quant.levels(&self.forward(source, x, y)?, false);
         self.reconstruct(x, y, &levels, quant, None)?;
@@ -198,6 +215,9 @@ struct Neighbour {
 
 #[derive(Clone)]
 struct Luma {
+    /// Coded with the 8x8 transform: `levels` holds the levels of each 8x8
+    /// block as [`eight::gather`] reads them.
+    eight: bool,
     mode: Option<u8>,
     modes: [u8; 16],
     levels: [[i32; 16]; 16],
@@ -481,6 +501,8 @@ struct MbContext<'a> {
     b_slice: bool,
     /// The number of active entries in each reference picture list.
     active: [u8; 2],
+    /// The picture parameter sets allow the 8x8 transform.
+    eight: bool,
 }
 
 impl<'a> MbContext<'a> {
@@ -567,6 +589,7 @@ fn macroblock(
         p_slice,
         b_slice,
         active,
+        eight,
     } = context;
     let mut state = Neighbour::default();
     if let Some(inter) = prediction {
@@ -591,6 +614,9 @@ fn macroblock(
             }))?;
     }
     if intra4 {
+        if eight {
+            w.flag(false)?;
+        }
         let mut modes = [2; 16];
         for k in 0..16 {
             let (x, y) = xy(k);
@@ -610,6 +636,9 @@ fn macroblock(
             .position(|&p| p == pattern)
             .ok_or(Error::Internal)?;
         w.ue(code as u32)?;
+        if eight && cbpy != 0 && prediction.is_some_and(inter::Inter::sizes_transform) {
+            w.flag(luma.eight)?;
+        }
     }
     state.modes = if intra4 { Some(luma.modes) } else { None };
     if intra16 || cbpy != 0 || cbpc != 0 {
@@ -663,12 +692,14 @@ fn macroblock(
     Ok(state)
 }
 
-/// The most CAVLC bits of an intra macroblock's mb_type, sixteen intra 4x4
-/// prediction modes and intra_chroma_pred_mode.
-const INTRA_HEADER_BOUND: usize = 9 + 16 * 4 + 5;
+/// The most CAVLC bits of an intra macroblock's mb_type,
+/// transform_size_8x8_flag, sixteen intra 4x4 prediction modes and
+/// intra_chroma_pred_mode.
+const INTRA_HEADER_BOUND: usize = 9 + 1 + 16 * 4 + 5;
 
-/// The most CAVLC bits of coded_block_pattern and mb_qp_delta.
-const PATTERN_BOUND: usize = 11 + 1;
+/// The most CAVLC bits of coded_block_pattern, transform_size_8x8_flag and
+/// mb_qp_delta.
+const PATTERN_BOUND: usize = 11 + 1 + 1;
 
 /// The most CAVLC bits of a residual block without coefficients: its
 /// coeff_token (clause 9.2.1).
@@ -930,6 +961,7 @@ fn enabled(_: Shortcut) -> bool {
 impl Luma {
     fn empty() -> Self {
         Self {
+            eight: false,
             mode: None,
             modes: [2; 16],
             levels: [[0; 16]; 16],
@@ -946,6 +978,7 @@ impl Luma {
         mode: u8,
         qp: u8,
     ) -> Result<()> {
+        self.eight = false;
         self.mode = Some(mode);
         self.modes = [2; 16];
         self.tile.clone_from(base);
@@ -979,6 +1012,7 @@ impl Luma {
         (top, left, contexts): (Option<&Neighbour>, Option<&Neighbour>, &cabac::Contexts),
         trials: Trials,
     ) -> Result<u64> {
+        self.eight = false;
         self.mode = None;
         self.modes = [2; 16];
         self.dc = [0; 16];
@@ -1575,6 +1609,7 @@ struct Workspace {
     motions: inter::Motions,
     prediction: levels::Prediction,
     scratch: Tile,
+    eight: eight::Eight,
     contexts: Option<cabac::Contexts>,
     /// The initial context states of the last slice QP and table, that
     /// each row starts from.
@@ -1588,6 +1623,7 @@ impl Default for Workspace {
             motions: inter::Motions::new(),
             prediction: levels::Prediction::empty(),
             scratch: Tile::empty(),
+            eight: eight::Eight::new(),
             contexts: None,
             initial: None,
         }
@@ -2910,6 +2946,7 @@ mod tests {
                 qp: 28,
                 compact: false,
                 brightness: Default::default(),
+                eight: false,
             };
             let expected = picture(
                 &encoder,

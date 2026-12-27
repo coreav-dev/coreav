@@ -8,6 +8,8 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
+    /// Codes with the 4x4 transform alone, in the Main profile.
+    pub(crate) static MAIN_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
     pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

@@ -1136,6 +1136,17 @@ impl Encoder {
         }
     }
 
+    /// Whether macroblocks choose their transform size, which takes the High
+    /// profile: only inter macroblocks do, so a sequence of IDR pictures
+    /// keeps the Main profile.
+    pub(crate) fn sizes_transform(&self) -> bool {
+        #[cfg(test)]
+        if crate::tests::MAIN_PROFILE.get() {
+            return false;
+        }
+        self.interval() > 1
+    }
+
     fn b_pictures(&self) -> usize {
         #[cfg(test)]
         return crate::tests::B_PICTURES.get();
@@ -1511,6 +1522,7 @@ impl Encoder {
             )?,
             compact,
             brightness,
+            eight: self.sizes_transform(),
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1593,6 +1605,7 @@ impl Encoder {
                         )?,
                         compact,
                         brightness,
+                        eight: self.sizes_transform(),
                     })
                 };
             let input = self.view(centre)?;
@@ -1726,6 +1739,7 @@ impl Encoder {
                         )?,
                         compact,
                         brightness,
+                        eight: self.sizes_transform(),
                     },
                     refs,
                     distances: [1; REFERENCES],
@@ -1818,7 +1832,7 @@ impl Encoder {
             nals.push(sps.nal(0x67)?);
             for set in [true, false] {
                 let mut pps = Bits::new(self.limits.access_unit_bytes);
-                syntax::pps(&mut pps, set)?;
+                syntax::pps(&mut pps, set, self.sizes_transform())?;
                 nals.push(pps.nal(0x68)?);
             }
         }
