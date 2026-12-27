@@ -1258,10 +1258,10 @@ packets decode to, and a smaller step means lost packets (RFC 7845 section
 whose time has passed are left out. FFmpeg lets the position jump over a gap
 instead, which states packets that are not there.
 
-Files joined by FFmpeg show the difference. The AAC priming of each file but
-the first overlaps the end of the one before it. FFmpeg's Ogg file plays it, and
-each part starts 21 to 29 ms later against its video than the one before. Here
-the priming is what is left out, and every part starts with its video.
+In files joined by FFmpeg, the AAC priming of each file but the first overlaps
+the end of the one before it. FFmpeg's Ogg file keeps the priming, with
+positions that grow by less than its packets hold. Here only the priming is left
+out, so that every part starts with its video.
 
 Silence counts toward `max_output_samples`, as decoded samples do. A gap that
 would pass the limit is closed. When the encode with silence fails on a limit
