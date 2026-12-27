@@ -69,7 +69,7 @@ impl Decision<'_> {
 
     /// A [`t8::Quant::gain`] in the units of [`Decision::cost`].
     fn priced(&self, gain: i64) -> Result<i128> {
-        Ok(i128::from(gain) * i128::from(self.cost(1, 0)?) >> t8::GAIN_SHIFT)
+        Ok((i128::from(gain) * i128::from(self.cost(1, 0)?)) >> t8::GAIN_SHIFT)
     }
 
     /// Codes the luma of the inter macroblock `candidate`, predicted from

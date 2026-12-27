@@ -131,7 +131,7 @@ impl Quant {
             return Err(Error::Internal);
         };
         let dividend = u64::from(c.unsigned_abs()) * UNIT + divisor * offset / of;
-        let magnitude = u128::from(dividend) * u128::from(reciprocal) >> RECIPROCAL;
+        let magnitude = (u128::from(dividend) * u128::from(reciprocal)) >> RECIPROCAL;
         Ok(magnitude as i32 * c.signum())
     }
 
@@ -247,10 +247,13 @@ pub(crate) fn forward(
     at: usize,
     stride: usize,
 ) -> Result<Forward> {
+    crate::kernels::forward8(source, predicted, at, stride).map(Forward)
+}
+
+pub(crate) fn forward_scalar(source: &[u8], predicted: &[u8], stride: usize) -> Result<[i32; 64]> {
     let mut rows = [[0; 8]; 8];
     for (y, row) in rows.iter_mut().enumerate() {
-        let start = at + y * stride;
-        let samples = |plane: &[u8]| plane.get(start..)?.first_chunk::<8>().copied();
+        let samples = |plane: &[u8]| plane.get(y * stride..)?.first_chunk::<8>().copied();
         let (Some(s), Some(p)) = (samples(source), samples(predicted)) else {
             return Err(Error::Internal);
         };
@@ -263,7 +266,7 @@ pub(crate) fn forward(
     for (out, row) in out.chunks_exact_mut(8).zip(rows) {
         out.copy_from_slice(&row);
     }
-    Ok(Forward(out))
+    Ok(out)
 }
 
 /// One pass of the inverse transform of clause 8.5.13 over eight columns,
@@ -365,9 +368,9 @@ mod tests {
     fn pairs() -> Vec<([u8; 64], [u8; 64])> {
         let mut seed = 0x9e37_79b9_7f4a_7c15;
         let mut pairs = vec![([0; 64], [255; 64]), ([255; 64], [0; 64])];
-        for u in 0..8 {
-            for v in 0..8 {
-                let sign = |p: usize| MATRIX[v][p / 8] * MATRIX[u][p % 8] > 0;
+        for across in MATRIX {
+            for down in MATRIX {
+                let sign = |p: usize| down[p / 8] * across[p % 8] > 0;
                 pairs.push((
                     std::array::from_fn(|p| u8::from(sign(p)) * 255),
                     std::array::from_fn(|p| u8::from(!sign(p)) * 255),
