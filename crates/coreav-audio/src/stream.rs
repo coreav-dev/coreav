@@ -705,7 +705,13 @@ impl Output {
             return self.play(packet, bytes, sink);
         }
         self.held_frames = self.held_frames.saturating_add(frames);
-        self.held.push_back((packet, bytes.map(<[u8]>::to_vec)));
+        // `bytes` can be a reused buffer that is longer than the packet.
+        let frame = usize::from(self.output.channels).saturating_mul(self.output.format.bytes());
+        let length = usize::try_from(frames)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(frame);
+        let bytes = bytes.map(|bytes| bytes.get(..length).unwrap_or(bytes).to_vec());
+        self.held.push_back((packet, bytes));
         self.settle(false, sink)
     }
 
