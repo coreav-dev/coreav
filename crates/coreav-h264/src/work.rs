@@ -482,6 +482,10 @@ impl<K> Drop for Workers<K> {
     }
 }
 
+/// How long a worker of a test keeps a finished picture to itself.
+#[cfg(test)]
+pub(crate) static HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A worker's loop: pictures, one at a time, until its channel closes.
 fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: &Shared) {
     let _stopped = Stopped(shared);
@@ -522,6 +526,10 @@ fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: 
                         error.get_or_insert((u32::MAX, e));
                     }
                 }
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_millis(
+                    HOLD_MS.load(Ordering::Relaxed),
+                ));
                 if outbox
                     .send(Done {
                         error: error.take(),

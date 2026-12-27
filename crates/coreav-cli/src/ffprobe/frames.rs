@@ -1046,6 +1046,8 @@ impl FrameDecoder for H264 {
         out: &mut VecDeque<Decoded>,
     ) -> Result<(), Stopped> {
         if self.fields {
+            // A packet before this one may have failed.
+            self.settle(out)?;
             return Err(FIELDS.to_owned().into());
         }
         let mark = self.next;

@@ -1211,38 +1211,86 @@ fn a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations() {
     }
 }
 
-/// A damaged packet leaves the frames before it as they are, on every run: the
-/// first picture takes long to decode, so the damage is read before it is done.
+/// The time, size and place in the file of a packet.
+struct Placed {
+    pts: usize,
+    size: usize,
+    place: usize,
+}
+
+/// Twelve frames of 1280x720 with `reorder` B-frames in a row, and their
+/// packets. The first picture takes long to decode, so what follows it is read
+/// before it is done.
+fn large_clip(f: &Fixture, reorder: &str) -> (PathBuf, Vec<Placed>) {
+    let input = f.dir.join(format!("large{reorder}.mp4"));
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "12"])
+            .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .args(["-bf", reorder, "-b_strategy", "0"])
+            .args(["-x264-params", "b-pyramid=none:scenecut=0"])
+            .arg(&input),
+    );
+    let packets = checked(
+        Command::new(f.oracle.ffprobe())
+            .args(["-v", "error", "-show_entries", "packet=pts,size,pos"])
+            .args(["-of", "csv=p=0"])
+            .arg(&input),
+    );
+    let packets = (String::from_utf8(packets).unwrap().lines())
+        .map(|line| {
+            let mut fields = line.split(',').map(|field| field.parse().unwrap());
+            let [pts, size, place] = [(); 3].map(|()| fields.next().unwrap());
+            Placed { pts, size, place }
+        })
+        .collect();
+    (input, packets)
+}
+
+/// The first `frames` frames of `input` as raw video, as `program` writes them.
+fn first_frames(program: &mut Command, input: &Path, frames: usize) -> Output {
+    program.arg("-i").arg(input);
+    program.args(["-frames:v", &frames.to_string(), "-f", "rawvideo", "-"]);
+    program.output().unwrap()
+}
+
+impl Fixture {
+    fn native(&self, tool: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command.args(["--strict-safe", tool]);
+        command.env("COREAV_FALLBACK", self.dir.join("must-not-run"));
+        command
+    }
+
+    fn pinned(&self) -> Command {
+        let mut command = Command::new(self.oracle.ffmpeg());
+        command.args(["-v", "error"]);
+        command
+    }
+
+    /// Why `-show_frames` of `input` is left to FFmpeg.
+    fn listing_refusal(&self, input: &Path) -> String {
+        let listed = (self.native("ffprobe").arg("-show_frames").arg(input))
+            .output()
+            .unwrap();
+        let message = String::from_utf8(listed.stderr).unwrap();
+        assert_eq!(listed.status.code(), Some(4), "{message}");
+        message
+    }
+}
+
+/// A damaged packet leaves the frames before it as they are, on every run.
 #[test]
 fn frames_before_a_damaged_packet_are_written_on_every_run() {
     let Some(f) = fixture("damaged-packet") else {
         return;
     };
     for reorder in ["0", "2"] {
-        let input = f.dir.join(format!("damaged{reorder}.mp4"));
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-                .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "12"])
-                .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
-                .args(["-bf", reorder, "-b_strategy", "0"])
-                .arg(&input),
-        );
-        let packets = checked(
-            Command::new(f.oracle.ffprobe())
-                .args(["-v", "error", "-show_entries", "packet=pts,size,pos"])
-                .args(["-of", "csv=p=0"])
-                .arg(&input),
-        );
-        let packets: Vec<[usize; 3]> = (String::from_utf8(packets).unwrap().lines())
-            .map(|line| {
-                let mut fields = line.split(',').map(|field| field.parse().unwrap());
-                [(); 3].map(|()| fields.next().unwrap())
-            })
-            .collect();
+        let (input, packets) = large_clip(&f, reorder);
         let whole = std::fs::read(&input).unwrap();
         for (at, header) in [(1, false), (1, true), (3, false), (3, true)] {
-            let [_, _, place] = packets[at];
+            let place = packets[at].place;
             let mut bytes = whole.clone();
             if header {
                 bytes[place + 5..place + 8].fill(0);
@@ -1250,41 +1298,105 @@ fn frames_before_a_damaged_packet_are_written_on_every_run() {
                 bytes[place] = 0x7f;
             }
             std::fs::write(&input, bytes).unwrap();
-            let after = packets[at..].iter().map(|[pts, ..]| *pts).min().unwrap();
-            let before = (packets[..at].iter())
-                .filter(|[pts, ..]| *pts < after)
-                .count();
+            let after = packets[at..].iter().map(|p| p.pts).min().unwrap();
+            let before = packets[..at].iter().filter(|p| p.pts < after).count();
             let case = format!("-bf {reorder}, packet {at}, header {header}");
-            let limited = |command: &mut Command, frames: usize| {
-                let command = command.arg("-i").arg(&input);
-                let command = command.args(["-frames:v", &frames.to_string()]);
-                command.args(["-f", "rawvideo", "-"]).output().unwrap()
-            };
-            let reference = checked_output(limited(
-                Command::new(f.oracle.ffmpeg()).args(["-v", "error"]),
-                before,
-            ));
+            let reference = checked_output(first_frames(&mut f.pinned(), &input, before));
             assert_eq!(reference.len(), before * 1280 * 720 * 3 / 2, "{case}");
-            let coreav = |tool: &str| {
-                let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
-                command.args(["--strict-safe", tool]);
-                command.env("COREAV_FALLBACK", f.dir.join("must-not-run"));
-                command
-            };
             for _ in 0..4 {
-                let native = limited(&mut coreav("ffmpeg"), before);
+                let native = first_frames(&mut f.native("ffmpeg"), &input, before);
                 assert!(checked_output(native) == reference, "{case}");
-                let more = limited(&mut coreav("ffmpeg"), before + 1);
+                let more = first_frames(&mut f.native("ffmpeg"), &input, before + 1);
                 assert_eq!(more.status.code(), Some(1), "{case}");
-                let listed = (coreav("ffprobe").arg("-show_frames").arg(&input))
-                    .output()
-                    .unwrap();
-                let message = String::from_utf8(listed.stderr).unwrap();
-                assert_eq!(listed.status.code(), Some(4), "{case}: {message}");
+                let message = f.listing_refusal(&input);
                 let named = format!("stopped at packet {}:", at + 1);
                 assert!(message.contains(&named), "{case}: {message}");
             }
         }
+    }
+}
+
+/// A packet before the damaged one may give no frame, and no error either. The
+/// frame that then stands in for it is written only if it is before the damage.
+#[test]
+fn no_frame_after_a_damaged_packet_stands_in_for_a_missing_one() {
+    let Some(f) = fixture("missing-picture") else {
+        return;
+    };
+    let (input, packets) = large_clip(&f, "3");
+    let order: Vec<usize> = packets[..9].iter().map(|p| p.pts / 512).collect();
+    assert_eq!(order, [0, 4, 1, 2, 3, 8, 5, 6, 7]);
+    let whole = std::fs::read(&input).unwrap();
+    // Frame 1 or 2 is missing before damage to frame 3, and 5 before 7. The
+    // first `kept` frames are certain, and from `lost` on none may be written.
+    for (missing, damaged, kept, lost) in [(2, 4, 3, 4), (3, 4, 2, 3), (6, 8, 5, 8)] {
+        let mut bytes = whole.clone();
+        // Filler data gives no picture and no error (H.264 7.4.1).
+        let kind = &mut bytes[packets[missing].place + 4];
+        *kind = *kind & 0xe0 | 12;
+        bytes[packets[damaged].place] = 0x7f;
+        std::fs::write(&input, bytes).unwrap();
+        for frames in 1..=8 {
+            let native = first_frames(&mut f.native("ffmpeg"), &input, frames);
+            let case = format!("packet {missing}, {frames} frames: {:?}", native.status);
+            if frames <= kept || (native.status.success() && frames < lost) {
+                let reference = checked_output(first_frames(&mut f.pinned(), &input, frames));
+                assert!(checked_output(native) == reference, "{case}");
+            } else {
+                assert_eq!(native.status.code(), Some(1), "{case}");
+            }
+        }
+    }
+}
+
+/// A stream that may code fields is not listed, but a damaged packet before the
+/// parameter set that says so is what stops the listing, on every run.
+#[test]
+fn a_damaged_packet_is_named_before_a_later_refusal_of_fields() {
+    let Some(f) = fixture("damaged-then-fields") else {
+        return;
+    };
+    let fields = f.dir.join("fields.h264");
+    checked(
+        (f.pinned().args(["-y", "-f", "lavfi", "-i"]))
+            .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "1"])
+            .args(["-c:v", "libx264", "-x264-params", "interlaced=1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&fields),
+    );
+    let fields = std::fs::read(&fields).unwrap();
+    let units = fields.windows(3).enumerate();
+    let starts: Vec<usize> =
+        (units.filter(|(_, w)| *w == [0, 0, 1]).map(|(at, _)| at + 3)).collect();
+    let set = starts.iter().position(|at| fields[*at] & 31 == 7).unwrap();
+    let set = &fields[starts[set]..starts[set + 1] - 3];
+
+    let (input, packets) = large_clip(&f, "0");
+    let mut bytes = std::fs::read(&input).unwrap();
+    // Splits a packet after `size` bytes: the rest is filler data.
+    let filler = |bytes: &mut [u8], packet: &Placed, size: usize| {
+        let rest = u32::try_from(packet.size - size - 4).unwrap();
+        let at = packet.place + size;
+        bytes[at..at + 4].copy_from_slice(&rest.to_be_bytes());
+        bytes[at + 4] = 12;
+    };
+    // The second packet's slice ends early, which a decoding thread finds.
+    let (at, size) = (packets[1].place, packets[1].size / 2);
+    let length = u32::try_from(size - 4).unwrap().to_be_bytes();
+    bytes[at..at + 4].copy_from_slice(&length);
+    filler(&mut bytes, &packets[1], size);
+    std::fs::write(&input, &bytes).unwrap();
+    assert!(f.listing_refusal(&input).contains("stopped at packet 2:"));
+    // The third holds only the parameter set.
+    let at = packets[2].place;
+    let length = u32::try_from(set.len()).unwrap().to_be_bytes();
+    bytes[at..at + 4].copy_from_slice(&length);
+    bytes[at + 4..at + 4 + set.len()].copy_from_slice(set);
+    filler(&mut bytes, &packets[2], 4 + set.len());
+    std::fs::write(&input, &bytes).unwrap();
+    for _ in 0..8 {
+        let message = f.listing_refusal(&input);
+        assert!(message.contains("stopped at packet 2:"), "{message}");
     }
 }
 

@@ -1938,6 +1938,69 @@ mod tests {
     use crate::picture::NO_MOTION;
     use crate::test_streams::*;
 
+    type Decoded = (Vec<(u64, i32)>, Vec<(u64, Error)>);
+
+    /// What a caller that carries on after errors gets: the place in output
+    /// order of each picture and each error, with their marks.
+    fn decoded(units: &[Vec<u8>], threads: usize) -> Decoded {
+        let mut decoder = Decoder::new(Limits::default()).with_threads(threads);
+        let (mut pictures, mut errors) = (Vec::new(), Vec::new());
+        let mut note = |decoder: &mut Decoder, result: Result<()>| {
+            let failed = result.is_err();
+            errors.extend(result.err().map(|e| (decoder.error_mark(), e)));
+            let released = decoder.take_released().into_iter();
+            pictures.extend(released.map(|(picture, mark)| (mark, picture.poc())));
+            failed
+        };
+        for (mark, unit) in (0..).zip(units) {
+            decoder.set_mark(mark);
+            for nal in annex_b(unit) {
+                let result = decoder.decode_nal(nal);
+                note(&mut decoder, result);
+            }
+            let result = decoder.end_access_unit();
+            note(&mut decoder, result);
+        }
+        loop {
+            let result = decoder.settle();
+            if !note(&mut decoder, result) {
+                return (pictures, errors);
+            }
+        }
+    }
+
+    #[test]
+    fn slow_workers_change_neither_the_pictures_nor_the_errors() {
+        // Pictures 3 and 6 fail on a worker, 4 and 8 on the caller's thread,
+        // which reaches them while every worker still has its picture.
+        let (mb_w, mb_h) = (2, 2);
+        let macroblocks = (mb_w * mb_h) as usize;
+        let mut units = vec![nal(3, 7, sps_with_max_refs(mb_w, mb_h, 1))];
+        units[0].extend(nal(3, 8, pps()));
+        units[0].extend(nal(3, 5, idr_pcm_slice(macroblocks, pcm_samples)));
+        for n in 1..40u32 {
+            let slice = match n {
+                3 | 6 => {
+                    let mut slice = non_idr_pcm_slice_ref(n % 16, 2 * n % 64, macroblocks, true);
+                    slice.truncate(400);
+                    slice
+                }
+                4 | 8 => vec![0; 4],
+                _ => skipped_p_slice_ref(n % 16, 2 * n % 64, macroblocks, true),
+            };
+            units.push(nal(2, 1, slice));
+        }
+        let want = decoded(&units, 1);
+        let marks: Vec<u64> = want.1.iter().map(|(mark, _)| *mark).collect();
+        assert_eq!(marks, [3, 4, 6, 8]);
+        assert!(want.0.len() > 10, "{} pictures", want.0.len());
+        crate::work::HOLD_MS.store(3, std::sync::atomic::Ordering::Relaxed);
+        for threads in [2, 3, 8] {
+            assert_eq!(decoded(&units, threads), want, "{threads} threads");
+        }
+        crate::work::HOLD_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[test]
     fn the_memory_budget_counts_the_slack_rows_of_a_picture_of_one_band() {
         // 1920x1080, coded as 120 by 68 macroblocks. Each frame more that

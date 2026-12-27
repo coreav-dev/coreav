@@ -79,7 +79,8 @@ pub struct NativeOptions {
     pub threads: Option<usize>,
     /// Fail on what the decoder otherwise only warns about
     /// ([`coreav_h264::Warning`]). [`HeaderCheck`] finds what it does not
-    /// warn about.
+    /// warn about. For a caller that stops at the first error: every later
+    /// packet, and [`Decoder::settle`], fails with the same warning again.
     pub strict: bool,
 }
 

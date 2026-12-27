@@ -70,11 +70,39 @@ fn decode_error(error: coreav_decode::Error) -> Stop {
     Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(error)))
 }
 
-/// A decode error, with the number of the packet it belongs to: 0 where the
-/// decoder does not say, so that no frame is taken to come before it.
-fn damage(error: coreav_decode::Error) -> (usize, Stop) {
+/// A decoder that fails on anything wrong with the stream, such as a missing
+/// reference picture. `None` in a build whose decoders don't tell which packet
+/// is damaged.
+fn strict_decoder(
+    stream: &coreav_decode::StreamConfig,
+    options: &ThumbnailOptions,
+    deadline: Instant,
+) -> Option<Box<dyn coreav_decode::Decoder>> {
+    #[cfg(feature = "native-h264")]
+    {
+        use coreav_backend_h264::{NativeH264, NativeOptions};
+        let backend = NativeH264::with_options(NativeOptions {
+            strict: true,
+            ..NativeOptions::default()
+        });
+        let limits = coreav_decode::Limits {
+            timeout: deadline.saturating_duration_since(Instant::now()),
+            ..options.decode_limits
+        };
+        let opened = coreav_decode::open(stream, &options.policy, &limits, &[&backend]);
+        opened.ok().map(|opened| opened.decoder)
+    }
+    #[cfg(not(feature = "native-h264"))]
+    {
+        let _ = (stream, options, deadline);
+        None
+    }
+}
+
+/// A decode error, with the packet it belongs to where the decoder tells.
+fn damage(error: coreav_decode::Error) -> (Option<usize>, Stop) {
     let packet = error.packet.and_then(|n| usize::try_from(n).ok());
-    (packet.unwrap_or(0), decode_error(error))
+    (packet, decode_error(error))
 }
 
 fn checked<T>(value: Option<T>) -> Result<T, Stop> {
@@ -598,6 +626,7 @@ pub(super) fn write(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, strict_safe);
+    let deadline = Instant::now() + options.decode_limits.timeout;
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
@@ -623,7 +652,7 @@ pub(super) fn write(
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
-    // What ended the decode, and the packet it is from.
+    // What ended the decode, and the packet that is damaged.
     let mut stopped = None;
     let mut unread = None;
     let mut pending = PacketQueue {
@@ -657,7 +686,7 @@ pub(super) fn write(
         let data = match read {
             Ok(data) => data,
             Err(error) => {
-                unread = Some((index, image_error(error)));
+                unread = Some(image_error(error));
                 break;
             }
         };
@@ -686,37 +715,32 @@ pub(super) fn write(
         match decoder.settled_frame() {
             Ok(Some(frame)) => run.take(frame)?,
             Ok(None) => {
-                stopped = unread.take();
+                stopped = unread.take().map(|stop| (None, stop));
                 break;
             }
             Err(error) => stopped = Some(damage(error)),
         }
     }
     if let Some((packet, stop)) = stopped {
-        if run.only_needs_before(packet, &video) {
-            let reopened = coreav_decode::open(
-                &video.stream,
-                &options.policy,
-                &options.decode_limits,
-                &backends.list(),
-            );
-            decoder = reopened.map_err(decode_error)?.decoder;
-            run.take_before(packet, &video, &mut source, &options, decoder.as_mut())?;
+        drop(decoder);
+        if let Some(packet) = packet {
+            run.take_before(packet, &video, &mut source, &options, deadline)?;
         }
         if !run.complete() {
             return Err(stop);
         }
-    }
-    if !run.complete() {
-        decoder.send_eof().map_err(decode_error)?;
-        while let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
-            run.take(frame)?;
-            if run.complete() {
-                break;
+    } else {
+        if !run.complete() {
+            decoder.send_eof().map_err(decode_error)?;
+            while let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
+                run.take(frame)?;
+                if run.complete() {
+                    break;
+                }
             }
         }
+        drop(decoder);
     }
-    drop(decoder);
     run.finish()?;
     if command.muxer != Muxer::Image2 {
         if command.muxer == Muxer::Yuv4mpeg && run.choice.count == 0 {
@@ -909,8 +933,8 @@ impl Choice {
         }))
     }
 
-    /// The frames that are placed after the first `taken`, which have been,
-    /// if every packet that is presented gives its frame.
+    /// The frames that are placed after the first `taken`, if every packet that
+    /// is presented gives its frame.
     fn placed(mut self, video: &VideoStream, taken: usize) -> Result<Option<Placed>, Stop> {
         let mut shown: Vec<i64> = (video.packets.iter())
             .filter(|p| p.presented)
@@ -973,55 +997,79 @@ impl Run<'_> {
         self.choice.complete()
     }
 
-    /// Whether every frame still to be written is shown before packet
-    /// `damaged` and all after it, so that none depends on the damage.
-    fn only_needs_before(&self, damaged: usize, video: &VideoStream) -> bool {
-        let placed = self.choice.clone().placed(video, self.taken);
-        let Ok(Some(Placed { last, .. })) = placed else {
-            return false;
-        };
-        let mut after = video.packets.iter().skip(damaged);
-        damaged > 0 && !after.any(|p| p.presented && p.pts <= last)
-    }
-
     /// Takes the frames that the decoder held back for their order when
-    /// packet `damaged` ended the decode: `decoder`, a new one, decodes the
-    /// packets before it as a stream of their own.
+    /// packet `damaged` ended the decode, if every frame still to be written
+    /// is shown before that packet and all after it. A new decoder decodes the
+    /// packets before it as a stream of their own, until `deadline`.
+    ///
+    /// Each of these packets has to give its frame, or a frame would stand in
+    /// for a missing one. This ends at the first that doesn't, or that has
+    /// another fault, and the run is then left incomplete.
     fn take_before<S: Source>(
         &mut self,
         damaged: usize,
         video: &VideoStream,
         source: &mut S,
         options: &ThumbnailOptions,
-        decoder: &mut dyn coreav_decode::Decoder,
+        deadline: Instant,
     ) -> Result<(), Stop> {
+        let (before, after) = video.packets.split_at(damaged.min(video.packets.len()));
+        let times = |packets: &[StreamPacket]| {
+            let presented = packets.iter().filter(|p| p.presented);
+            let mut times: Vec<i64> = presented.map(|p| p.pts).collect();
+            times.sort_unstable();
+            times
+        };
+        let end = times(after).first().copied();
+        let undamaged = |pts: i64| end.is_none_or(|end| pts < end);
+        let placed = self.choice.clone().placed(video, self.taken);
+        if !matches!(placed, Ok(Some(Placed { last, .. })) if undamaged(last)) {
+            return Ok(());
+        }
+        let Some(mut decoder) = strict_decoder(&video.stream, options, deadline) else {
+            return Ok(());
+        };
         let mut again = self.taken;
-        let mut packets = video.packets.iter().enumerate().take(damaged);
+        let mut packets = before.iter().enumerate();
+        let mut expected = times(before).into_iter().filter(|pts| undamaged(*pts));
         let mut ended = false;
         while !self.complete() {
-            if let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
-                if again > 0 {
-                    again -= 1;
-                } else {
-                    self.take(frame)?;
+            let sent = match decoder.receive_frame() {
+                Ok(Some(frame)) => {
+                    if frame.pts.is_none() || frame.pts != expected.next() {
+                        break;
+                    }
+                    if again > 0 {
+                        again -= 1;
+                    } else {
+                        self.take(frame)?;
+                    }
+                    continue;
                 }
-            } else if let Some((index, packet)) = packets.next() {
-                let data = video
-                    .read_packet(source, index, options.decode_limits.max_packet_bytes)
-                    .map_err(image_error)?;
-                let packet = Packet {
-                    data: &data,
-                    pts: Some(packet.pts),
-                    dts: packet.dts,
-                    keyframe: packet.keyframe,
-                    discard: !packet.presented,
-                };
-                decoder.send_packet(&packet).map_err(decode_error)?;
-            } else if ended {
+                Ok(None) if ended => break,
+                Ok(None) => match packets.next() {
+                    Some((index, packet)) => {
+                        let limit = options.decode_limits.max_packet_bytes;
+                        let Ok(data) = video.read_packet(source, index, limit) else {
+                            break;
+                        };
+                        decoder.send_packet(&Packet {
+                            data: &data,
+                            pts: Some(packet.pts),
+                            dts: packet.dts,
+                            keyframe: packet.keyframe,
+                            discard: !packet.presented,
+                        })
+                    }
+                    None => {
+                        ended = true;
+                        decoder.send_eof()
+                    }
+                },
+                Err(error) => Err(error),
+            };
+            if sent.is_err() {
                 break;
-            } else {
-                decoder.send_eof().map_err(decode_error)?;
-                ended = true;
             }
         }
         Ok(())
