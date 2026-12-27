@@ -8,7 +8,6 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
-    /// Codes with the 4x4 transform alone, in the Main profile.
     pub(crate) static MAIN_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
     pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -22,6 +21,12 @@ std::thread_local! {
 /// the P picture path.
 pub(crate) fn p_only() {
     B_PICTURES.set(0);
+}
+
+/// Codes with the 4x4 transform alone, in the Main profile, for tests that
+/// need streams of a known size or syntax.
+pub(crate) fn main_profile() {
+    MAIN_PROFILE.set(true);
 }
 
 fn settings(width: usize, height: usize, qp: u8) -> Settings {
@@ -164,8 +169,12 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
                 assert_eq!(au.nals.len(), if frame % 32 == 0 { 4 } else { 1 });
                 if frame % 32 == 0 {
                     let mut r = nal_reader(&au.nals[0]);
-                    assert_eq!(r.u(24), 0x4d4033);
-                    for expected in [0, 0, 2, 1] {
+                    assert_eq!(r.u(24), 0x640033);
+                    for expected in [0, 1, 0, 0] {
+                        assert_eq!(r.ue(), expected);
+                    }
+                    assert_eq!(r.u(2), 0);
+                    for expected in [0, 2, 1] {
                         assert_eq!(r.ue(), expected);
                     }
                     assert_eq!(r.bit(), 0);
@@ -1215,6 +1224,7 @@ fn idr_shortlist_falls_back_to_every_candidate_when_none_is_admitted() {
 #[test]
 fn p_intra_fallback_keeps_every_candidate() {
     p_only();
+    main_profile();
     let mut s = settings(16, 16, 16);
     s.gop = Gop::Fixed { idr_interval: 32 };
     let mut encoder = Encoder::new(s, Limits::default()).unwrap();
@@ -2932,6 +2942,7 @@ fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_
 
 #[test]
 fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded_whole() {
+    main_profile();
     use Step::{Cut, Flash, Same};
     let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
     let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();

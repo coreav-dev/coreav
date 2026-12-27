@@ -5103,6 +5103,7 @@ mod tests {
 
     #[test]
     fn explicit_syntax_fixtures_decode_every_partition_and_subpartition() {
+        crate::tests::main_profile();
         let export = std::env::var_os("H264_P_FIXTURE_DIR").map(std::path::PathBuf::from);
         if let Some(dir) = &export {
             std::fs::create_dir_all(dir).unwrap();

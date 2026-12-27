@@ -3022,6 +3022,7 @@ mod tests {
                         p_slice,
                         b_slice: false,
                         active: [1, 0],
+                        eight: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -3115,6 +3116,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -3162,6 +3164,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -3220,6 +3223,7 @@ mod tests {
                         p_slice: true,
                         b_slice,
                         active: [1, u8::from(b_slice)],
+                        eight: false,
                     },
                     contexts: &cabac::Contexts::new(28, 1).unwrap(),
                     qp: 28,
@@ -3270,6 +3274,7 @@ mod tests {
 
     #[test]
     fn a_shift_counts_where_reference_pictures_keep_changing_the_same_way() {
+        crate::tests::main_profile();
         use Brightness::{Different, Same, Shifted};
         type Case<'a> = (u32, &'a [&'a [usize]], &'a [(u32, Brightness)]);
         let (width, height) = (96, 64);
@@ -3460,6 +3465,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
@@ -3522,6 +3528,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
