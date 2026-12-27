@@ -241,6 +241,8 @@ fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
     let chapters = &["-i", "chapter.txt"][..];
     let written = "frag_keyframe+empty_moov";
     let delayed = "frag_keyframe+delay_moov";
+    // The movie box holds the only group of pictures, so no fragment follows.
+    let single = "frag_keyframe";
     // The text, whether audio comes too, the pictures of a fragment, those of
     // a second, the video's timescale, the flags and the start of the file.
     for (text, sound, pictures, rate, timescale, flags, starts) in [
@@ -249,6 +251,7 @@ fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
         (subtitle, false, "40", "60", "1500", written, "0.000000"),
         (subtitle, false, "41", "60", "1500", written, "0.033333"),
         (chapters, false, "25", "30", "15360", written, "0.066667"),
+        (chapters, false, "60", "30", "15360", single, "0.066667"),
         (subtitle, false, "25", "30", "15360", delayed, "0.000000"),
         (subtitle, true, "25", "30", "15360", delayed, "0.000000"),
         (chapters, true, "25", "30", "15360", delayed, "0.300000"),
@@ -301,6 +304,45 @@ fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
             listing(&mut theirs(), entries, "theirs.mp4"),
             "{case}"
         );
+    }
+}
+
+/// A file written for fragments, but so short that the movie box holds all of
+/// it, is cut like one with fragments.
+#[test]
+fn a_cut_of_a_short_file_without_a_fragment_starts_with_the_video() {
+    let fixture = fixture("single");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:03,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let chapter = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3000\ntitle=a\n";
+    std::fs::write(dir.join("chapter.txt"), chapter).unwrap();
+    let video = ["-f", "lavfi", "-i", "testsrc2=s=96x64:r=30:d=3", "-i"];
+    let codecs = ["-c:v", "libx264", "-bf", "2", "-c:s", "mov_text"];
+    let chapters = ["chapter.txt", "-map", "0", "-map_chapters", "1"];
+    let subtitle = ["text.srt", "-map", "0", "-map", "1"];
+    for (input, source) in [
+        (&chapters[..], "chapters.mp4"),
+        (&chapters, "chapters.mov"),
+        (&subtitle, "subtitle.mp4"),
+        (&subtitle, "subtitle.mov"),
+    ] {
+        let output = ["-movflags", "frag_keyframe", source];
+        ffmpeg(dir, &[&video[..], input, &codecs, &output].concat());
+        let bytes = std::fs::read(dir.join(source)).unwrap();
+        assert!(!bytes.windows(4).any(|kind| kind == b"moof"), "{source}");
+        let cut = ["-i", source, "-t", "1", "-c", "copy", "-sn"];
+        let result = native(dir, &[&cut[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{source}: {result:?}");
+        ffmpeg(dir, &[&cut[..], &["theirs.mp4"]].concat());
+        let video = ["mine.mp4", "theirs.mp4"].map(|file| {
+            let entries = "stream=start_time,nb_read_packets";
+            let args = ["-select_streams", "v", "-count_packets", "-show_entries"];
+            let program = &mut Command::new(test_oracle::require().ffprobe());
+            probe(program, dir, &[&args[..], &[entries]].concat(), file)
+        });
+        assert_eq!(video[0], video[1], "{source}");
+        assert!(video[0].starts_with("0.000000,"), "{source}: {}", video[0]);
     }
 }
 

@@ -2753,16 +2753,16 @@ fn extradata_size(track: &Track) -> Option<usize> {
     }
 }
 
-/// The text and data tracks of a movie with fragments that start before its
-/// audio and video, but whose packets `ffprobe` has not read when it states the
-/// streams: it reads until every audio and video track had a packet, and a
-/// video track without samples in the movie box 21 of them (41 in a time base
-/// coarser than 1/2,000 s), but no further once it has 5,000,000 bytes of
-/// packets. Chapters are never read as packets. Such a track takes the times of
-/// the format. Its start does not count for them, and its length does where it
-/// is less than one second longer. Found with files by `ffmpeg` in which the
-/// text is stored before and after each of these bounds. None where the
-/// fragments cannot be read.
+/// The text and data tracks of a movie with an `mvex` box, also one without any
+/// fragment, that start before its audio and video, but whose packets `ffprobe`
+/// has not read when it states the streams: it reads until every audio and
+/// video track had a packet, and a video track without samples in the movie box
+/// 21 of them (41 in a time base coarser than 1/2,000 s), but no further once
+/// it has 5,000,000 bytes of packets. Chapters are never read as packets. Such
+/// a track takes the times of the format. Its start does not count for them,
+/// and its length does where it is less than one second longer. Found with
+/// files by `ffmpeg` in which the text is stored before and after each of these
+/// bounds. None where the fragments cannot be read.
 fn unread_text<S: Source>(
     movie: &Movie,
     spans: &[(StreamKind, i64, Option<i64>, Option<i64>)],
@@ -2770,7 +2770,7 @@ fn unread_text<S: Source>(
     source: &mut S,
     limits: &Limits,
 ) -> Vec<usize> {
-    let Some(first) = span(spans).0.filter(|_| movie.has_fragments()) else {
+    let Some(first) = span(spans).0.filter(|_| movie.fragmented) else {
         return Vec::new();
     };
     let media = |track: &Track| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
