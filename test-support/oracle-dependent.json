@@ -411,8 +411,10 @@
   "crates/coreav-cli/tests/ffprobe_format_span.rs": [
     "a_printed_start_before_zero_does_not_change_copy_planning",
     "an_index_past_the_samples_does_not_lengthen_a_fragmented_cut",
+    "an_index_that_ends_early_does_not_shorten_a_fragmented_cut",
     "format_output_counts_all_cover_picture_streams",
     "fragmented_cuts_print_the_pinned_start_and_duration",
+    "negative_composition_offsets_keep_the_start_of_the_edit_list",
     "output_span_does_not_change_copy_planning_or_trimmed_bytes"
   ],
   "crates/coreav-cli/tests/ffprobe_iso_tags.rs": [

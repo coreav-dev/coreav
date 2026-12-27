@@ -57,7 +57,7 @@ start keeps the times it has without this rule.
 
 - A video track starts with its first packet, before 0 where the edit list starts inside that frame, also when a later packet is shown earlier. So does audio other than AAC, whose decoder drops what comes before 0.
 - A video or audio track lasts as long as its samples, plus the decode time of its first fragment. The edit list shortens nothing.
-- With segment indexes (`sidx`), it lasts to the end of the last index that describes it, or to the end of the fragments after that index that `ffprobe` reads before it states the streams, where that is later. It reads a fragment until it has a packet of every audio track and 21 of the video, or 41 in a time base coarser than 1/2,000 s.
+- With segment indexes (`sidx`), it lasts to the end of the last index that describes it, or to the end of the fragments after that index that `ffprobe` reads before it states the streams, where that is later. It reads a fragment until it has a packet of every audio track and 21 of the video, or 41 in a time base coarser than 1/2,000 s. When no last index reaches the last fragment, or a track has none, it reads every fragment, and the samples count.
 
 A track with samples in the movie box too starts where its edit list says, and lasts as long as all its samples.
 
@@ -66,7 +66,6 @@ These rules were found on 460 files with edit lists changed by hand, about 4,200
 - The index of a video with reordered frames can end past every sample, and `ffprobe` then prints that end. CoreAV prints the length of the samples ([KD-FF9-FIXTURE-SIDX-DURATION](../known-divergences-ffprobe9.md#kd-ff9-fixture-sidx-duration)).
 - `ffprobe` moves the presentation times of a fragmented track with negative composition offsets, such as `-movflags cmaf` writes, later by the largest of them. ISO/IEC 14496-12 8.6.1.3 adds the offset to the decode time and nothing else, so CoreAV doesn't.
 - PCM, subtitle and data tracks keep the start their edit list gives.
-- When the last index doesn't reach the last fragment, or a track has none, the durations stay as the edit list gives them.
 - With `-show_packets` or `-show_frames`, `ffprobe` has read every fragment before it prints the streams, and a file with an index can last longer than without them. CoreAV prints the same duration either way.
 
 `printed_spans` applies this to what `coreav ffprobe` prints. Copies and encodes are planned with the times the edit list gives, so no command changes its output or moves to FFmpeg because of it.

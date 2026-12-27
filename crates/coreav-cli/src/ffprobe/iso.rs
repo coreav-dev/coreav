@@ -3010,9 +3010,7 @@ fn printed_spans<S: Source>(
     if !movie.segment_indexes.is_empty() {
         let indexed = indexed_durations(movie, source, limits)?;
         for (whole, indexed) in durations.iter_mut().zip(indexed) {
-            *whole = whole
-                .zip(indexed)
-                .map(|(whole, indexed)| whole.min(indexed));
+            *whole = whole.map(|whole| indexed.map_or(whole, |end| whole.min(end)));
         }
     }
     let tracks = movie.tracks.iter().zip(first).zip(durations);

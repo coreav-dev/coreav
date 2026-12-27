@@ -413,6 +413,47 @@ fn fragmented_cuts_print_the_pinned_start_and_duration() {
     assert!(early > 20, "{early} cuts start before 0");
 }
 
+/// Turns the segment indexes of `file` but the first two into free space.
+fn without_later_indexes(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    let mut at = 0;
+    let mut indexes = 0;
+    while let Some(size) = bytes.get(at..at + 4) {
+        let size = u32::from_be_bytes(size.try_into().unwrap()) as usize;
+        if &bytes[at + 4..at + 8] == b"sidx" {
+            indexes += 1;
+            if indexes > 2 {
+                bytes[at + 4..at + 8].copy_from_slice(b"free");
+            }
+        }
+        at += size;
+    }
+    assert!(indexes > 4);
+    std::fs::write(file, bytes).unwrap();
+}
+
+#[test]
+fn an_index_that_ends_early_does_not_shorten_a_fragmented_cut() {
+    let dir = FixtureDir::new("early");
+    let video = ["-g", "12", "-bf", "0", "-x264-params", "scenecut=0"];
+    long_clip(&dir.0, "straight.mp4", &video, "aac");
+    let cut = fragmented_cut(&dir.0, "straight.mp4", ["0.017", "2", "dash+delay_moov"]);
+    let entries = "stream=start_pts,duration_ts:format=start_time,duration";
+    let durations = || {
+        let pinned = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        let printed = run(&cut, "csv=p=0", entries);
+        assert_eq!(printed.stdout, pinned.stdout);
+        printed.stdout
+    };
+    let indexed = durations();
+    without_later_indexes(&cut);
+    assert_ne!(durations(), indexed);
+}
+
 /// `ffprobe` ends these past every sample (`KD-FF9-FIXTURE-SIDX-DURATION`).
 #[test]
 fn an_index_past_the_samples_does_not_lengthen_a_fragmented_cut() {
@@ -437,6 +478,26 @@ fn an_index_past_the_samples_does_not_lengthen_a_fragmented_cut() {
     let printed = String::from_utf8(printed.stdout).unwrap();
     let video: u64 = printed.lines().next().unwrap().parse().unwrap();
     assert_eq!(video, movie.tracks[0].sample_duration);
+}
+
+/// `ffprobe` moves the presentation times of this file (ISO/IEC 14496-12
+/// 8.6.1.3 doesn't), so that its first packet is not before 0 there.
+#[test]
+fn negative_composition_offsets_keep_the_start_of_the_edit_list() {
+    let dir = FixtureDir::new("offsets");
+    let video = [
+        "-g",
+        "12",
+        "-bf",
+        "2",
+        "-x264-params",
+        "scenecut=0:b-adapt=0",
+    ];
+    long_clip(&dir.0, "reordered.mp4", &video, "aac");
+    let flags = "frag_keyframe+delay_moov+negative_cts_offsets";
+    let cut = fragmented_cut(&dir.0, "reordered.mp4", ["0.017", "2", flags]);
+    let printed = run(&cut, "csv=p=0", "stream=start_pts");
+    assert_eq!(printed.stdout, b"0\n0\n");
 }
 
 #[test]
