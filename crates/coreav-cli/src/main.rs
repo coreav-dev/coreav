@@ -1236,6 +1236,7 @@ fn run_transcode(
         #[cfg(feature = "input-capture")]
         input_capture: None,
         pixel_format: None,
+        frame_size: None,
         one_size: false,
         encoder,
         x264: args.x264.clone(),

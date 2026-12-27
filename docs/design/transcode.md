@@ -1623,8 +1623,12 @@ requires explicit codecs. MP4 crop, CRF, preset, pixel-format and passthrough
 options also apply to default libx264 selection. Output `-s` is admitted
 only when it repeats the selected source dimensions and is then a no-op,
 preserving the source aspect ratio. Where the container and an H.264 or
-H.265 stream state different sizes, either one counts, and the output keeps
-the size of the decoded picture. Implicit `-vf scale`,
+H.265 stream state different sizes, the output keeps the size of the decoded
+picture. The container's size counts as the source's, or for H.264 in Matroska
+the stream's. The other one that `coreav ffprobe` reports counts only if the
+first frame decodes to it: the H.264 decoder also cuts the picture to a
+container size that is less than 16 pixels smaller. Otherwise the command
+reaches fallback before anything is encoded. Implicit `-vf scale`,
 `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach fallback:
 the existing scaler and bitrate encoder path do not produce frame-identical
 output to the pinned FFmpeg. Explicit libx264 commands keep their previous

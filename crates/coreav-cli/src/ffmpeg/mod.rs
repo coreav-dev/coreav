@@ -248,6 +248,8 @@ pub struct TranscodeJob {
     pub pcm: Option<raw_audio::Plan>,
     /// The pixel shape of the source, if it states one.
     pub shape: Option<(u32, u32)>,
+    /// The size of an `-s` that is taken only if the frames decode to it.
+    pub frame_size: Option<(u32, u32)>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -1917,23 +1919,29 @@ fn transcode_job(
             "encoding a stream other than video with libx264",
         ));
     }
+    let mut frame_size = None;
     if command.muxer == Muxer::Mp4
         && !command
             .codecs
             .iter()
             .any(|(_, codec)| *codec == Codec::Libx264)
         && let Some(size) = command.encoding.size.as_deref()
-        && !size.split_once('x').is_some_and(|(width, height)| {
-            let size = width.parse::<u32>().ok().zip(height.parse::<u32>().ok());
-            size.is_some_and(|size| sizes(report, *video).any(|stated| stated == size))
-        })
     {
-        return Err(Refusal::NotNative(NotNative::option(
-            "-s",
-            Some(size),
-            "'-s' with the default MP4 video encoder requires unchanged source dimensions"
-                .to_owned(),
-        )));
+        let asked = size
+            .split_once('x')
+            .and_then(|(width, height)| width.parse().ok().zip(height.parse().ok()));
+        match sizes(report, *video).position(|stated| Some(stated) == asked) {
+            Some(0) => {}
+            Some(_) => frame_size = asked,
+            None => {
+                return Err(Refusal::NotNative(NotNative::option(
+                    "-s",
+                    Some(size),
+                    "'-s' with the default MP4 video encoder requires unchanged source dimensions"
+                        .to_owned(),
+                )));
+            }
+        }
     }
     if !matches!(command.muxer, Muxer::Mp4 | Muxer::Flv) && command.muxer.matroska().is_none() {
         return Err(Refusal::not_native(
@@ -2089,6 +2097,7 @@ fn transcode_job(
             .iter()
             .find(|(i, _)| i == video)
             .and_then(|(_, stream)| shape(stream)),
+        frame_size,
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
@@ -2104,12 +2113,13 @@ fn picture(video: &Stream) -> Option<(u32, u32)> {
     side("width").zip(side("height"))
 }
 
-/// The sizes that a stream's picture has by its container and by itself. An
-/// `-s` that repeats one of them changes nothing.
+/// The sizes that the file states for a stream's picture, the reported one
+/// last. The decoded picture can have another size than the reported one, so
+/// an `-s` that repeats only that one is checked against the frames.
 fn sizes(report: &Report, index: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
     let other = report.other_sizes.iter().filter(move |(i, _)| *i == index);
     let shown = report.streams.get(index).and_then(picture);
-    shown.into_iter().chain(other.map(|(_, size)| *size))
+    other.map(|(_, size)| *size).chain(shown)
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.

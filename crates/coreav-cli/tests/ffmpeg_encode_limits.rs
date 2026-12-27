@@ -326,8 +326,9 @@ fn unlimited_encodes_keep_their_decode_times() {
     assert!(result.status.success(), "{result:?}");
 }
 
-/// `-s` changes nothing where it repeats the size of the container or of the
-/// stream. The Matroska stream leaves out its cropping, as some encoders do.
+/// `-s` is taken where it repeats the size of the container, or the stream's
+/// if the output has it. The Matroska stream leaves out its cropping, as some
+/// encoders do.
 #[test]
 fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
     let fixture = Fixture::new("encode-repeated-size");
@@ -365,9 +366,16 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
     let entry = bytes.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
     bytes[entry + 30..entry + 32].copy_from_slice(&144u16.to_be_bytes());
     std::fs::write(dir.join("short.mp4"), bytes).unwrap();
-    for (size, code) in [("192x144", 0), ("190x144", 4)] {
-        let options = ["-s", size, "-f", "rawvideo"];
-        let result = native(dir, &[], "short.mp4", &options, "out.yuv");
-        assert_eq!(result.status.code(), Some(code), "raw {size}: {result:?}");
+    // The decoder cuts the picture to it, so the stream's own size is not the
+    // output's.
+    for output in ["out.yuv", "out.mp4", "out.m3u8"] {
+        for (size, code) in [("192x144", 0), ("192x152", 4), ("190x144", 4)] {
+            let result = native(dir, &[], "short.mp4", &["-s", size], output);
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{output} {size}: {result:?}"
+            );
+        }
     }
 }
