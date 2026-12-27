@@ -106,4 +106,4 @@ A packet is decoded as a whole, by the rules above.
 
 ## Known difference
 
-FFmpeg prints a message for some inputs and still ends with 0. In some of these, nothing is wrong that is checked here, and the native command prints nothing: a reference list that is longer than the frames that are there, direct prediction from a picture that is no longer kept, and times that the null muxer finds out of order. The exit code is the same.
+FFmpeg prints a message for some inputs and still ends with 0. In some of these, nothing is wrong that is checked here, and the native command prints nothing: a reference list that is longer than the frames that are there, direct prediction from a picture that is no longer kept, times that the null muxer finds out of order, chunks of a QuickTime file that changed durations in `stts` leave unaligned (`error unaligned chunk`), an edit list that starts late in a file with open groups of pictures or extreme order counts (`mmco: unref short failure`), and marking operations that no known encoder writes (`illegal short term buffer state detected`). The exit code is the same.
