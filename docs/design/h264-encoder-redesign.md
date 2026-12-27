@@ -888,22 +888,26 @@ Three of the 1,056 clips lose more than 10% at an interval of 250 and none at 32
 
 Every access unit carried a packed copy of its reconstructed picture, which only tests and the reference driver read. `Encoder::without_reconstruction` leaves it empty. The default keeps it, and `coreav`'s native path leaves it out. The encoder still reconstructs every picture for prediction, so the stream is the same.
 
-The reference driver also wrote the reconstruction of all sixty pictures to a file inside each timed call and copied it once more inside its own encoding time. x264 does neither, so the figures against x264 above are too high. Timed and profiled calls now leave the reconstruction out, and the native encoding time covers reading the input picture by picture and writing the stream; the whole call is what the two encoders are compared by. The quality calls still compare every reconstruction with the pinned FFmpeg's decode.
+The reference driver also wrote the reconstruction of all sixty pictures to a file inside each timed call and copied it once more inside its own encoding time. x264 does neither, so the figures against x264 above are too high. Timed and profiled calls now leave the reconstruction out, and the native encoding time covers reading the input picture by picture and writing the stream; so the summary compares whole calls only and no longer has an encode-only column. The builds still differ in how they read and write, in the bytes they write, in how they choose their default thread count, and in rate control: the native arms use a fixed QP and x264 its CRF. The weekly codec status takes its ratio against x264 from the same summary; its history entries from here on carry `timed`, and the entries without it used the old driver. The quality calls still compare every reconstruction with the pinned FFmpeg's decode.
 
-One run timed main and this change with the old and the new driver beside x264 medium, twelve calls per arm and cell in shuffled order, on two hosts per interval. Whole-call time, geometric mean over the ten cells; the last column is this change against main where neither side's caller reads the reconstruction, with its 95% interval over repeated calls:
+One run timed the reference drivers of main and this change, the old and the new one, beside x264 medium, twelve calls per arm and cell in shuffled order, on two hosts per interval. Times are divided by those of x264 medium, whole calls unless the column says otherwise, as the arithmetic mean of the ten per-cell ratios; the last column is this change against main with the new driver on both sides, with its 95% interval over repeated calls. It times the library through the driver, raw pictures in and an Annex B stream out:
 
-| IDR interval | Host | Threads | Main against x264, old driver | Main against x264, new driver | This change against x264, new driver | This change against main |
-|---:|---|---|---:|---:|---:|---|
-| 250 | EPYC 9V74 | 1 | 1.277 | 1.149 | 1.112 | 0.968 (0.960 to 0.975) |
-| 250 | EPYC 9V74 | default | 1.388 | 1.197 | 1.129 | 0.943 (0.939 to 0.947) |
-| 250 | Xeon 8573C | 1 | 1.337 | 1.217 | 1.181 | 0.971 (0.967 to 0.974) |
-| 250 | Xeon 8573C | default | 1.491 | 1.311 | 1.256 | 0.958 (0.955 to 0.960) |
-| 32 | EPYC 7763 | 1 | 1.417 | 1.282 | 1.252 | 0.977 (0.975 to 0.979) |
-| 32 | EPYC 7763 | default | 1.568 | 1.350 | 1.296 | 0.960 (0.957 to 0.963) |
-| 32 | Xeon 8573C | 1 | 1.423 | 1.294 | 1.270 | 0.982 (0.978 to 0.985) |
-| 32 | Xeon 8573C | default | 1.589 | 1.399 | 1.354 | 0.968 (0.964 to 0.971) |
+| IDR interval | Host | Threads | Main, old driver | Main, new driver | This change, new driver | This change, x264 limited to AVX2 | This change, encode only | This change against main |
+|---:|---|---|---:|---:|---:|---:|---:|---|
+| 250 | EPYC 9V74 | 1 | 1.296 | 1.180 | 1.149 | 1.188 | 1.165 | 0.968 (0.961 to 0.980) |
+| 250 | EPYC 9V74 | default | 1.397 | 1.214 | 1.151 | 1.145 | 1.199 | 0.944 (0.941 to 0.948) |
+| 250 | Xeon 8573C | 1 | 1.358 | 1.249 | 1.217 | 1.200 | 1.229 | 0.971 (0.968 to 0.973) |
+| 250 | Xeon 8573C | default | 1.502 | 1.332 | 1.282 | 1.250 | 1.323 | 0.959 (0.956 to 0.961) |
+| 32 | EPYC 7763 | 1 | 1.430 | 1.306 | 1.278 | 1.277 | 1.293 | 0.977 (0.976 to 0.979) |
+| 32 | EPYC 7763 | default | 1.577 | 1.368 | 1.317 | 1.316 | 1.364 | 0.960 (0.957 to 0.964) |
+| 32 | Xeon 8573C | 1 | 1.438 | 1.317 | 1.296 | 1.266 | 1.308 | 0.982 (0.979 to 0.984) |
+| 32 | Xeon 8573C | default | 1.600 | 1.418 | 1.375 | 1.339 | 1.417 | 0.968 (0.965 to 0.972) |
+
+"Encode only" divides the native driver's own interval, which includes reading the input and writing the stream, by the encoding time that x264 reports. It is worse for the native encoder than the whole call, by 0.012 to 0.048: x264 spends 4 to 10 ms of a call outside its reported time and the native driver 2 to 4 ms, which counts in clips of only sixty pictures.
 
 The copy costs the same for every picture of a size, so inputs that encode quickly gain most: 3 to 11% on B and 0.4 to 2% on E.
+
+Whole `coreav ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files.
 
 ## Comparison basis
 
