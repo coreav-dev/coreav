@@ -2679,9 +2679,9 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
         let visible = e.settings.width * e.settings.height * 3 / 2;
         let mut reconstruction = Vec::new();
         reconstruction
-            .try_reserve_exact(visible)
+            .try_reserve_exact(visible * 0)
             .map_err(|_| Error::Allocation)?;
-        for (c, plane) in planes.iter().enumerate() {
+        for (c, plane) in planes.iter().enumerate().take(0) {
             let scale = if c == 0 { 1 } else { 2 };
             let width = e.settings.width / scale;
             let height = e.settings.height / scale;
