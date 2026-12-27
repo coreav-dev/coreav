@@ -637,6 +637,8 @@ pub(crate) struct Output {
     filled: u64,
     /// Samples per channel left out for overlaps.
     left_out: u64,
+    /// Whether a second of sound came in a burst, at nearly one time.
+    burst: bool,
     /// Samples per channel of the gaps too long to keep.
     closed: u64,
     /// The samples per channel of the output the sink wants.
@@ -744,6 +746,8 @@ impl Output {
                 let mut behind = off;
                 let mut at = self.decoded;
                 let mut returns = false;
+                // Whether the times grow by less than half of the sound.
+                let mut burst = false;
                 for (packet, _) in &self.held {
                     if packet.time.is_some() {
                         let next = self.off(packet, at).unwrap_or(0);
@@ -752,6 +756,8 @@ impl Output {
                             break;
                         }
                         behind = behind.max(next);
+                        let half = i64::try_from((at - self.decoded) / 2).unwrap_or(i64::MAX);
+                        burst = off.saturating_sub(next) > half;
                     }
                     at = at.saturating_add(packet.frames);
                 }
@@ -760,6 +766,7 @@ impl Output {
                 if !returns && !lasts && !last {
                     return Ok(());
                 }
+                self.burst |= burst && lasts && !returns;
                 if !returns && off > 0 {
                     self.fill(off.unsigned_abs(), sink)?;
                 } else if !returns && !lasts {
@@ -1269,6 +1276,7 @@ impl<'scope> Stream<'scope> {
                 unsettled: 0,
                 filled: 0,
                 left_out: 0,
+                burst: false,
                 closed: 0,
                 wanted: 0..u64::MAX,
                 packets: 0,
@@ -1600,7 +1608,7 @@ impl<'scope> Stream<'scope> {
             output: out.output,
             packets: out.packets,
             samples: out.sent,
-            mostly_left_out: late > on_time,
+            uneven_times: out.burst || late > on_time,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,

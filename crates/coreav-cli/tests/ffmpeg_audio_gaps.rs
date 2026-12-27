@@ -337,10 +337,16 @@ fn ogg_joins_packets_that_arrive_in_bursts() {
     ffmpeg(dir, &[&sound[..], &mp3].concat());
     // A frame of 384 bytes has the time at which its last piece of 1,400 comes.
     let pieces = "ceil((N+1)*384/1400)*1400/16000/TB";
+    // A live HLS stream starts with three segments of a second at once.
+    let live = "max(0\\,floor(N/47)-2)*1.045/TB";
     for (source, times, output) in [
         ("aac.mp4", "floor(N/8)*8*1024", "8.mkv"),
         ("aac.mp4", "floor(N/3)*3*1024", "3.mkv"),
         ("aac.mp4", "floor(N/2)*2*1024", "2.mkv"),
+        ("aac.mp4", "floor(N/60)*60*1024", "60.mkv"),
+        ("aac.mp4", "floor(N/80)*80*1024", "80.mkv"),
+        ("aac.mp4", "floor(N/90)*90*1024", "90.mkv"),
+        ("aac.mp4", live, "live.mkv"),
         ("mp3.mkv", pieces, "pieces.mkv"),
         ("mp3.mkv", pieces, "pieces.mp4"),
     ] {
@@ -365,6 +371,39 @@ fn ogg_joins_packets_that_arrive_in_bursts() {
         let heard = &samples[2400..6 * 48_000 - 480];
         let silent = heard.chunks(480).filter(|c| c.iter().all(|s| *s < 200));
         assert_eq!(silent.count(), 0, "{output}");
+    }
+}
+
+/// The packets between an overlap and a gap keep their pace, so they are not a
+/// burst: both are corrected.
+#[test]
+fn ogg_corrects_an_overlap_that_a_gap_makes_up_for() {
+    let fixture = fixture("apart");
+    let dir = &fixture.0;
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=16", "-c:a"];
+    ffmpeg(dir, &[&sound[..], &["aac", "aac.mp4"]].concat());
+    for last in [200, 600] {
+        // 0.3 seconds.
+        let filter = format!("setts=ts=N*1024-if(between(N\\,50\\,{last})\\,14400\\,0)");
+        let copy = ["-i", "aac.mp4", "-c", "copy", "-bsf:a", &filter];
+        let clean = ["-map_metadata", "-1", "-bitexact", "apart.mkv"];
+        ffmpeg(dir, &[&copy[..], &clean].concat());
+        let encode = ["ffmpeg", "-y", "-i", "apart.mkv", "-c:a", "libopus"];
+        coreav(dir, &[&encode[..], &["out.ogg"]].concat());
+        let samples = ffmpeg(dir, &["-i", "out.ogg", "-f", "s16le", "-"]);
+        assert!((samples.len() / 2).abs_diff(16 * 48_000) <= 2048, "{last}");
+        let samples: Vec<_> = samples
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .collect();
+        let chunks = samples[2400..15 * 48_000].chunks(480).enumerate();
+        let silent = chunks.filter(|(_, c)| c.iter().all(|s| *s < 200));
+        let silent: Vec<_> = silent.map(|(n, _)| 2400 + n * 480).collect();
+        assert!((26..=30).contains(&silent.len()), "{last}: {silent:?}");
+        // It ends where the packet after the gap starts.
+        let end = (last + 1) * 1024;
+        let near = |at: &usize| (end - 14_400 - 2048..end + 1024).contains(at);
+        assert!(silent.iter().all(near), "{last}: {silent:?}");
     }
 }
 

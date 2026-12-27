@@ -1281,6 +1281,16 @@ second of a file is joined, and a gap there is filled. What is held back is
 decoded sound of at most one second and one packet: 384 kB for 48 kHz stereo in
 32-bit samples. Packets on their place are not held back.
 
+Where the times of that second grow by less than half of its length, it came in
+one burst: a longer read, the first segments of a live HLS stream, for which no
+later gap makes up, or what a stall held up. Times that hardly grow do not say
+when their sound plays. The file is then encoded again with all packets joined,
+real gaps and overlaps in it included. Nothing more is held back for this, but
+the encode takes up to twice as long. A burst that is shorter than about half a
+second and is not made up for is still cut, as an overlap that lasts. Packets
+between an overlap and a gap keep their pace, so both are corrected, however
+close they are.
+
 Silence counts toward `max_output_samples`, as decoded samples do. A gap that
 would pass the limit is closed. When the encode with silence fails on a limit
 that the encode without it keeps, when it has no samples, or when more of the
