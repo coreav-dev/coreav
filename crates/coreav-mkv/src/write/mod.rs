@@ -67,8 +67,40 @@ pub struct Track {
     pub language: String,
     /// Optional UTF-8 track name.
     pub name: Option<String>,
+    /// What the track is for.
+    pub flags: Flags,
+}
+
+/// The flags of a track (RFC 9559 5.1.4.1.5 to 5.1.4.1.11). WebM has only the
+/// first two, and the others are not written there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Flags {
     /// Whether this track is selected by default.
     pub default: bool,
+    /// Shown even where the viewer did not ask for it.
+    pub forced: bool,
+    /// For viewers who hear badly.
+    pub hearing_impaired: bool,
+    /// For viewers who see badly.
+    pub visual_impaired: bool,
+    /// Whether it is in the content's original language, where that is known.
+    pub original: Option<bool>,
+    /// Commentary.
+    pub commentary: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            original: None,
+            commentary: false,
+        }
+    }
 }
 
 /// One packet, in the caller's storage order. Payloads are not retained.
@@ -114,18 +146,45 @@ impl Default for Options {
 pub struct Metadata {
     /// Segment title.
     pub title: Option<String>,
-    /// Tags of the whole file and of single tracks.
+    /// Tags of the whole file, of single tracks and of single chapters.
     pub tags: Vec<Tag>,
+    /// The chapters, all in one edition.
+    pub chapters: Vec<Chapter>,
     /// Segment Duration in nanoseconds, when it is not the greatest
     /// presentation end of the packets.
     pub duration_ns: Option<u64>,
 }
 
+/// One chapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    /// ChapterUID, not 0 and of no other chapter.
+    pub uid: u64,
+    /// Start in nanoseconds.
+    pub start_ns: u64,
+    /// End in nanoseconds, not before the start.
+    pub end_ns: u64,
+    /// UTF-8 title, in no stated language.
+    pub title: Option<String>,
+}
+
+/// What a tag is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    /// The whole file.
+    File,
+    /// The track at this position in the track slice.
+    Track(usize),
+    /// The chapter at this position in [`Metadata::chapters`]. WebM has no
+    /// such tags, and they are not written there.
+    Chapter(usize),
+}
+
 /// One UTF-8 tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
-    /// Zero-based position in the track slice, or the whole file.
-    pub track: Option<usize>,
+    /// What it is about.
+    pub target: Target,
     /// TagName, by convention in upper case.
     pub name: String,
     /// TagLanguage, an ISO 639-2 code; none is written for `None`.

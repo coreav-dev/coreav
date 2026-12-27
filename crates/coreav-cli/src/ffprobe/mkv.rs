@@ -84,6 +84,7 @@ use coreav_isobmff::{Profile, Source};
 use coreav_mkv::{Allowlist, Codec, Encoding, Limits, Segment, SimpleTag, Track, TrackKind};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// `ffprobe`'s format name and long name for every Matroska and WebM file.
 const FORMAT_NAME: &str = "matroska,webm";
@@ -701,26 +702,35 @@ fn params(track: &Track, early: &Early) -> (Option<video::Params>, Option<usize>
             }
         }
         Codec::Hevc => {
-            let Some(p) = private else {
-                return (None, None);
-            };
-            let nals = if p.first() == Some(&1) {
-                video::hvcc_nals(p)
-            } else {
-                video::annexb_nals(p)
-            };
-            let mut params = video::first_hevc_sps(nals);
-            if let (Some(params), Some(&chroma), Some(&depth)) =
-                (params.as_mut(), p.get(16), p.get(17))
-            {
-                params.chroma_format = u32::from(chroma & 3);
-                params.bit_depth = u32::from(depth & 7) + 8;
-            }
+            let params = private.and_then(|p| {
+                let info = hevc_info(p)?;
+                Some(video::Params {
+                    chroma_format: u32::from(p.get(16)? & 3),
+                    bit_depth: u32::from(p.get(17)? & 7) + 8,
+                    // At most 16 frames wait (H.265 A.4.2).
+                    reorder: info.has_b_frames.filter(|n| *n <= 16),
+                    sar: info.sar.ratio(),
+                    ..video::Params::default()
+                })
+            });
             (params, None)
         }
         Codec::Av1 => (private.and_then(video::av1c), None),
         _ => (None, None),
     }
+}
+
+/// What the first readable H.265 sequence parameter set of a CodecPrivate
+/// says.
+fn hevc_info(private: &[u8]) -> Option<super::video::VideoInfo> {
+    let nals = if private.first() == Some(&1) {
+        video::hvcc_nals(private)
+    } else {
+        video::annexb_nals(private)
+    };
+    nals.into_iter()
+        .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
+        .find_map(|nal| super::video::hevc_sps(nal, false))
 }
 
 fn int(v: impl TryInto<i64>) -> Value {
@@ -813,6 +823,12 @@ impl<'b> Dict<'b> {
                 self.index.insert(moved.to_ascii_lowercase(), i);
             }
         }
+        self.push(lower, key, value);
+    }
+
+    /// Appends an entry whose key, `lower` in lower case, is new, without a
+    /// charge.
+    fn push(&mut self, lower: String, key: &str, value: &str) {
         self.index.insert(lower, self.entries.len());
         self.entries.push((key.to_owned(), value.to_owned()));
     }
@@ -857,6 +873,14 @@ struct Meta<'s> {
     budget: Budget,
 }
 
+/// The tags of a chapter, and what they count.
+struct ChapterTags {
+    entries: Arc<Vec<(String, String)>>,
+    replace_title: bool,
+    bytes: u64,
+    large_bytes: u64,
+}
+
 impl<'s> Meta<'s> {
     fn new(segment: &'s Segment) -> Self {
         let mut meta = Self {
@@ -885,6 +909,55 @@ impl<'s> Meta<'s> {
 
     fn dict(&self) -> Dict<'_> {
         Dict::new(&self.budget)
+    }
+
+    /// The tags that name the chapter `uid`, where other chapters can have the
+    /// same: none of them names this one alone.
+    fn shareable(&self, uid: u64) -> Option<&[usize]> {
+        let named = self.by_chapter.get(&uid)?;
+        let alone = |i: &usize| self.tags.get(*i).is_none_or(|t| t.chapter_uids.len() == 1);
+        (!named.iter().any(alone)).then_some(named)
+    }
+
+    /// The tags of the chapter `uid`, and whether one of them takes the place
+    /// of its title. `kept` holds them for the chapters with the same tags,
+    /// which share one copy. It is charged for each of them, as each has it in
+    /// an output.
+    fn chapter_tags(
+        &self,
+        kept: &mut Option<ChapterTags>,
+        uid: u64,
+        titled: bool,
+    ) -> (Arc<Vec<(String, String)>>, bool) {
+        let budget = &self.budget;
+        let (left, large_left) = (budget.left.get(), budget.large_left.get());
+        if let Some(tags) = kept
+            && let Some(left) = left.checked_sub(tags.bytes)
+            && let Some(large_left) = large_left.checked_sub(tags.large_bytes)
+        {
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            return (Arc::clone(&tags.entries), tags.replace_title);
+        }
+        let mut dict = self.dict();
+        self.add(&mut dict, &self.by_chapter, uid);
+        let replace_title = titled && dict.index.contains_key("title");
+        if replace_title {
+            // The tag moves the entry before it into the title's place.
+            budget.left.set(left);
+            budget.large_left.set(large_left);
+            dict = self.dict();
+            dict.push("title".to_owned(), "title", "");
+            self.add(&mut dict, &self.by_chapter, uid);
+        }
+        let entries = Arc::new(dict.into_entries());
+        *kept = Some(ChapterTags {
+            entries: Arc::clone(&entries),
+            replace_title,
+            bytes: left - budget.left.get(),
+            large_bytes: large_left - budget.large_left.get(),
+        });
+        (entries, replace_title)
     }
 
     /// Adds the simple tags of the tags `map` lists for `uid`.
@@ -990,24 +1063,37 @@ fn report(
         })
         .max()
         .filter(|_| !undecoded);
-    let starts: Vec<Option<i64>> = segment
-        .tracks
-        .iter()
-        .zip(infos)
-        .zip(early)
-        .map(|((_, info), e)| {
-            let first = e.packets.first()?;
-            if window.is_some_and(|w| first.2 > w) {
-                return None;
-            }
-            start_pts(e, info)
-        })
-        .collect();
-    let format_start = starts
-        .iter()
-        .flatten()
-        .filter_map(|t| to_micros(*t, tb))
-        .min();
+    let starts_from = |decoded: bool| -> Vec<Option<i64>> {
+        let tracks = segment.tracks.iter().zip(infos).zip(early);
+        tracks
+            .map(|((track, info), e)| {
+                let first = e.packets.first()?;
+                if window.is_some_and(|w| first.2 > w) {
+                    return None;
+                }
+                start_pts(e, info, decoded.then_some((track, tb)))
+            })
+            .collect()
+    };
+    let earliest = |starts: &[Option<i64>]| {
+        let of = |media: bool| {
+            let tracks = segment.tracks.iter().zip(starts);
+            tracks
+                .filter(|(track, _)| {
+                    matches!(track.kind, TrackKind::Video | TrackKind::Audio) == media
+                })
+                .filter_map(|(_, start)| to_micros((*start)?, tb))
+                .min()
+        };
+        // `ffprobe` replaces the time of a subtitle packet before 0, which
+        // then seldom sets the start of the file.
+        let media = of(true);
+        let other = of(false).filter(|start| *start >= 0 || media.is_none());
+        super::format_start(media, other)
+    };
+    let starts = starts_from(false);
+    let format_start = earliest(&starts);
+    report.decoded_start = earliest(&starts_from(true)).filter(|us| Some(*us) != format_start);
     let duration_us = format_duration(segment);
     // Every track is kept (`Allowlist::any`), so none is dropped.
     for ((track, info), start) in segment.tracks.iter().zip(infos).zip(&starts) {
@@ -1026,6 +1112,10 @@ fn report(
                 duration: duration_us.map(|us| from_micros(us, tb)),
             },
         };
+        let slow = track.default_duration.is_some_and(|ns| ns >= GUESSED_FROM);
+        if track.kind == TrackKind::Video && (slow || !info.rates.declared) {
+            report.guessed_rates.push(report.streams.len());
+        }
         report
             .streams
             .push(stream(&meta, track, info, index, timing, tb));
@@ -1083,7 +1173,7 @@ fn report(
             "AAC decoder extensions are not explicitly ruled out by the configuration",
         );
     }
-    if format_start.is_some_and(|start| start < 0) {
+    if starts.iter().flatten().any(|start| *start < 0) {
         report.summary = super::SummaryEvidence::Unsupported(
             "negative Matroska diagnostic timing has not been qualified",
         );
@@ -1163,17 +1253,43 @@ fn to_micros(ticks: i64, (num, den): (i64, i64)) -> Option<i64> {
 /// packets, as many as its decoder may reorder. An audio stream whose
 /// `CodecDelay` its decoder discards starts with the first sample played:
 /// at its first block's own timestamp, which the presentation time is
-/// that delay before (RFC 9559 5.1.4.1.25).
-fn start_pts(early: &Early, info: &Info) -> Option<i64> {
+/// that delay before (RFC 9559 5.1.4.1.25). `ffprobe` leaves the delay out
+/// only from 0 on: a stream whose first block is before 0 starts at the
+/// presentation time. With `decoded`, the track and its time base, it is the
+/// start `ffmpeg` counts from: pictures that can't be decoded after a cut
+/// don't count, and Opus has its `CodecDelay` counted at the input rate that
+/// the track states.
+fn start_pts(early: &Early, info: &Info, decoded: Option<(&Track, (i64, i64))>) -> Option<i64> {
     if info.skip > 0 {
         let (first, _, _) = early.packets.first()?;
-        return first.pts.map(|_| first.block_timestamp);
+        let stated = decoded
+            .filter(|(track, _)| track.codec == Codec::Opus)
+            .and_then(|(track, tb)| Some((track.audio?.sample_rate()?, tb)));
+        let pts = first.pts?;
+        let block = match stated {
+            Some((rate, tb)) => pts.checked_add(rounded_ticks(info.skip, rate, tb)?)?,
+            None => first.block_timestamp,
+        };
+        return Some(if block < 0 { pts } else { block });
     }
     let n = info.delay.map_or(1, |d| d as usize + 1);
+    let first = early.packets.first().filter(|(p, _, _)| p.keyframe);
+    let first = first.and_then(|(p, _, _)| p.pts);
+    let skipped = |pts: Option<i64>, head: &[u8]| {
+        decoded.is_some_and(|(track, _)| match track.codec {
+            Codec::H264 => pts < first,
+            Codec::Hevc => track
+                .codec_private
+                .as_deref()
+                .is_some_and(|hvcc| super::video::hevc_skipped_leading(hvcc, head)),
+            _ => false,
+        })
+    };
     early
         .packets
         .iter()
         .take(n)
+        .filter(|(p, head, _)| !skipped(p.pts, head))
         .filter_map(|(p, _, _)| p.pts)
         .min()
 }
@@ -1277,65 +1393,101 @@ fn format(
 }
 
 /// The chapters `ffprobe` lists, found black box: the top-level atoms of
-/// the first edition that have a UID and a start, in order of start (an
-/// atom starting before the last one listed is left out), and that do not
-/// end before they start; titled by their last display. An atom without
-/// `ChapterTimeEnd` ends where the next listed one starts or where the
-/// format ends, whichever comes first, and not before it starts.
+/// every edition that have a UID and start after the one before them, or
+/// anywhere while that one starts at 0, and that do not end before they
+/// start; titled by their last display. An atom takes the place of an earlier
+/// one with its UID. Times are signed 64-bit numbers, the lowest of which is
+/// none. `ffprobe` also lists some that start below 0. Where the first edition
+/// has no such atom even with unsigned times, which RFC 9559 does not allow,
+/// there are none, though `ffprobe` lists those of the next ones.
 fn chapters(segment: &Segment, meta: &Meta<'_>) -> Vec<Chapter> {
-    let Some(edition) = segment.editions.first() else {
-        return Vec::new();
-    };
-    let mut listed = Vec::new();
-    let mut last_start = 0u64;
-    for chapter in &edition.chapters {
-        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), chapter.start) else {
+    let signed = |v: u64| i64::from_ne_bytes(v.to_ne_bytes());
+    let time_of = |v: Option<u64>| v.map(signed).filter(|v| *v != i64::MIN);
+    let mut listed: Vec<(u64, i64, Option<i64>, &coreav_mkv::Chapter)> = Vec::new();
+    let mut places = std::collections::HashMap::new();
+    let mut last_start = 0i64;
+    // Whether the first edition's chapters are none only as signed times.
+    let signed_out = segment.editions.first().is_some_and(|first| {
+        first.chapters.iter().any(|c| {
+            c.uid.is_some_and(|uid| uid != 0)
+                && c.start
+                    .is_some_and(|start| c.end.is_none_or(|end| start <= end))
+        })
+    });
+    let atoms = segment.editions.iter().enumerate();
+    let atoms = atoms.flat_map(|(edition, e)| e.chapters.iter().map(move |c| (edition, c)));
+    for (edition, chapter) in atoms {
+        if edition > 0 && listed.is_empty() && !signed_out {
+            break;
+        }
+        let (Some(uid), Some(start)) = (chapter.uid.filter(|u| *u != 0), time_of(chapter.start))
+        else {
             continue;
         };
-        if start < last_start || chapter.end.is_some_and(|end| end < start) {
+        if start < 0 || (last_start != 0 && start <= last_start) {
             continue;
         }
         last_start = start;
-        listed.push((uid, start, chapter));
+        let end = time_of(chapter.end);
+        if end.is_some_and(|end| end < start) {
+            continue;
+        }
+        let place = *places.entry(uid).or_insert(listed.len());
+        let one = (uid, start, end, chapter);
+        match listed.get_mut(place) {
+            Some(slot) => *slot = one,
+            None => listed.push(one),
+        }
     }
     // The format's duration in nanoseconds, from its microseconds.
-    let duration = format_duration(segment)
-        .and_then(|us| u64::try_from(us).ok())
-        .and_then(|us| us.checked_mul(1000));
-    let starts: Vec<u64> = listed.iter().map(|(_, start, _)| *start).collect();
-    let mut out = Vec::new();
-    for (i, (uid, start, chapter)) in listed.into_iter().enumerate() {
-        let mut dict = meta.dict();
-        if let Some((title, _)) = chapter.displays.last() {
-            dict.set("title", title);
+    let duration = format_duration(segment).and_then(|us| us.checked_mul(1000));
+    let times: Vec<_> = listed
+        .iter()
+        .map(|(uid, start, end, _)| (*start, signed(*uid), *end))
+        .collect();
+    let ends = super::chapter_ends(&times, duration);
+    // How many chapters have the same tags, and a title or none, and their tags.
+    let set = |uid, titled| Some((meta.shareable(uid)?, titled));
+    let mut sets = HashMap::new();
+    for (uid, _, _, chapter) in &listed {
+        if let Some(set) = set(*uid, !chapter.displays.is_empty()) {
+            sets.entry(set).or_insert((0, None)).0 += 1;
         }
-        meta.add(&mut dict, &meta.by_chapter, uid);
-        let end = chapter.end.unwrap_or_else(|| {
-            let next = starts.get(i + 1).copied();
-            let end = match (next, duration) {
-                (Some(n), Some(d)) => n.min(d),
-                (Some(n), None) => n,
-                (None, Some(d)) => d,
-                (None, None) => start,
-            };
-            end.max(start)
-        });
-        let ns = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
-        // The UID as `ffprobe` prints it: a signed 64-bit number.
-        let id = i64::from_ne_bytes(uid.to_ne_bytes());
-        out.push(Chapter {
-            entries: vec![
-                ("id", Value::Int(id)),
-                ("time_base", s("1/1000000000")),
-                ("start", Value::Int(ns(start))),
-                ("start_time", time(ns(start), 1, 1_000_000_000)),
-                ("end", Value::Int(ns(end))),
-                ("end_time", time(ns(end), 1, 1_000_000_000)),
-            ],
-            tags: dict.into_entries(),
-        });
     }
-    out
+    listed
+        .into_iter()
+        .zip(ends)
+        .map(|((uid, start, _, chapter), end)| {
+            let mut dict = meta.dict();
+            if let Some((title, _)) = chapter.displays.last() {
+                dict.set("title", title);
+            }
+            let titled = !dict.entries.is_empty();
+            let same = set(uid, titled).and_then(|set| sets.get_mut(&set));
+            let mut shared_tags = None;
+            if let Some((2.., kept)) = same {
+                let (tags, replace_title) = meta.chapter_tags(kept, uid, titled);
+                shared_tags = Some(tags);
+                if replace_title {
+                    dict = meta.dict();
+                }
+            } else {
+                meta.add(&mut dict, &meta.by_chapter, uid);
+            }
+            Chapter {
+                entries: vec![
+                    ("id", Value::Int(signed(uid))),
+                    ("time_base", s("1/1000000000")),
+                    ("start", Value::Int(start)),
+                    ("start_time", time(start, 1, 1_000_000_000)),
+                    ("end", Value::Int(end)),
+                    ("end_time", time(end, 1, 1_000_000_000)),
+                ],
+                tags: dict.into_entries(),
+                shared_tags,
+            }
+        })
+        .collect()
 }
 
 /// `ffprobe`'s `codec_name`.
@@ -1386,7 +1538,7 @@ fn frame_rate(default_duration: u64) -> Option<String> {
 
 /// The fraction closest to `num / den` whose terms are at most `max`:
 /// continued fraction convergents, then the best semiconvergent.
-fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
+pub(super) fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
     if den == 0 {
         return None;
     }
@@ -1422,12 +1574,8 @@ fn best_rational(num: u128, den: u128, max: u128) -> Option<(u128, u128)> {
             let (ps, qs) = (k * p1 + p0, k * q1 + q0);
             if qs > 0 && k > 0 && 2 * k >= a {
                 // Closer of the semiconvergent and the last convergent.
-                let err = |p: u128, q: u128| -> u128 {
-                    let x = p * den;
-                    let y = num * q;
-                    (x.abs_diff(y)) * 1_000_000 / (q * den).max(1)
-                };
-                if err(ps, qs) < err(p1, q1) {
+                let err = |p: u128, q: u128| (p * den).abs_diff(num * q);
+                if err(ps, qs) * q1 < err(p1, q1) * qs {
                     return Some((ps, qs));
                 }
             }
@@ -1468,7 +1616,19 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// first to its nearest frame; the lower rate on a tie), when that variance
 /// is under 0.01;
 /// else the base rate of the intervals.
-pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Estimate> {
+pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
+    estimate_rate_on(times, tb, 0.75, &[0.0])
+}
+
+/// [`estimate_rate`] among the standard rates whose frames cover at least
+/// `cover` of the intervals, on the best of the grids `shifts` of a frame
+/// from the first time.
+pub(super) fn estimate_rate_on(
+    times: &[i64],
+    (num, den): (i64, i64),
+    cover: f64,
+    shifts: &[f64],
+) -> Option<Estimate> {
     let first = *times.first()?;
     let last = *times.last()?;
     let deltas: Vec<i64> = times
@@ -1499,18 +1659,20 @@ pub(super) fn estimate_rate(times: &[i64], (num, den): (i64, i64)) -> Option<Est
     for (n, d) in standard_rates() {
         #[allow(clippy::cast_precision_loss)]
         let fps = n as f64 / d as f64;
-        if fps * span < 0.75 * count {
+        if fps * span < cover * count {
             continue;
         }
         #[allow(clippy::cast_precision_loss)]
         let frames = |ticks: i64| ticks as f64 * tick * fps;
-        let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
-            let x = frames(t.saturating_sub(first));
-            let e = x - x.round();
-            (s + e, q + e * e)
+        let error = shifts.iter().fold(f64::INFINITY, |best, shift| {
+            let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
+                let x = frames(t.saturating_sub(first)) + shift;
+                let e = x - x.round();
+                (s + e, q + e * e)
+            });
+            let mean = sum / count;
+            best.min(squares / count - mean * mean)
         });
-        let mean = sum / count;
-        let error = squares / count - mean * mean;
         // A tie (the exact grids of a rate and of its multiples) keeps the
         // lower rate.
         if best.is_none_or(|(_, e)| error < e - 1e-9) {
@@ -1538,7 +1700,7 @@ pub(super) fn estimate_fraction(e: Estimate) -> (u64, u64) {
 /// the time base is half a millisecond or finer; else 41, or from the
 /// 32nd on, the first whose time, less two frames of the rate estimated
 /// up to it, is 5 seconds or more past the first.
-fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
+pub(super) fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     let fine = tb.1 >= tb.0.saturating_mul(2000);
     let cap = if fine { 21 } else { RATE_PACKETS };
     if fine || times.len() < 32 {
@@ -1564,6 +1726,11 @@ fn rate_window(times: &[i64], tb: (i64, i64)) -> usize {
     }
     times.len().min(cap)
 }
+
+/// From which `DefaultDuration` on, in nanoseconds, FFmpeg guesses the rate
+/// all the same: crafted files that state 5 frames a second or fewer report
+/// another `r_frame_rate`, those that state 5.001 the stated one.
+const GUESSED_FROM: u64 = 200_000_000;
 
 /// What `ffprobe` shows of a video stream's frame rate and the durations
 /// of its packets.
@@ -2004,17 +2171,45 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 w.saturating_sub(v.crop[2]).saturating_sub(v.crop[3]),
                 h.saturating_sub(v.crop[0]).saturating_sub(v.crop[1]),
             );
-            let (mut dw, mut dh) = v.display_aspect().unwrap_or(shown);
-            // A frame packing two views declares the display size of one.
-            match v.stereo_mode {
-                1 | 11 => dw = dw.saturating_mul(2),
-                2 | 3 => dh = dh.saturating_mul(2),
-                _ => {}
+            // The display size is the shown one by default in pixels alone,
+            // and says nothing in an unknown unit (RFC 9559 5.1.4.1.28.12
+            // to 5.1.4.1.28.14).
+            let or_shown = |size: Option<u64>, shown| match v.display_unit {
+                0 => size.or(Some(shown)),
+                1..=3 => size,
+                _ => None,
+            };
+            let stated = or_shown(v.display_width, shown.0)
+                .zip(or_shown(v.display_height, shown.1))
+                .filter(|(dw, dh)| *dw > 0 && *dh > 0);
+            let signalled = match track.codec {
+                Codec::H264 | Codec::Hevc => params.and_then(|p| p.sar),
+                Codec::Av1 => Some((1, 1)),
+                _ => (info.mpeg2.is_some() || info.mpeg4.is_some()).then_some((1, 1)),
+            };
+            match (stated, signalled) {
+                (Some((mut dw, mut dh)), _) => {
+                    // A frame packing two views declares the display size
+                    // of one.
+                    match v.stereo_mode {
+                        1 | 11 => dw = dw.saturating_mul(2),
+                        2 | 3 => dh = dh.saturating_mul(2),
+                        _ => {}
+                    }
+                    (
+                        ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
+                        ratio(dw, dh),
+                    )
+                }
+                (None, Some((sw, sh))) => {
+                    let (sw, sh) = (u64::from(sw), u64::from(sh));
+                    (
+                        ratio(sw, sh),
+                        ratio(sw.saturating_mul(w), sh.saturating_mul(h)),
+                    )
+                }
+                (None, None) => (None, None),
             }
-            (
-                ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
-                ratio(dw, dh),
-            )
         }
         None => (None, None),
     };
@@ -2545,18 +2740,7 @@ fn chroma_location(track: &Track, info: &Info) -> Option<&'static str> {
             }
         }
         // 4:2:0 only: the VUI's location of the first SPS, else left.
-        Codec::Hevc => {
-            let p = track.codec_private.as_deref()?;
-            let nals = if p.first() == Some(&1) {
-                video::hvcc_nals(p)
-            } else {
-                video::annexb_nals(p)
-            };
-            nals.into_iter()
-                .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
-                .find_map(|nal| super::video::hevc_sps(nal, false))
-                .and_then(|sps| sps.chroma_location)
-        }
+        Codec::Hevc => hevc_info(track.codec_private.as_deref()?)?.chroma_location,
         // MPEG-1 sites chroma in the middle, MPEG-2 to the left.
         Codec::Mpeg2Video | Codec::Mpeg1Video => {
             info.mpeg2.filter(|m| m.chroma_format == 1).map(|m| {
@@ -2730,8 +2914,9 @@ fn extradata_size(track: &Track, info: &Info) -> Option<usize> {
 fn disposition(track: &Track) -> Entries {
     [
         ("default", track.default),
-        ("dub", false),
-        ("original", track.original),
+        // Black box: a track that is not in the original language.
+        ("dub", track.original == Some(false)),
+        ("original", track.original == Some(true)),
         ("comment", track.commentary),
         ("lyrics", false),
         ("karaoke", false),
@@ -3536,19 +3721,114 @@ mod tests {
     }
 
     fn summary_report(data: &[u8]) -> Report {
+        report_within(data, Limits::default())
+    }
+
+    fn report_within(data: &[u8], limits: Limits) -> Report {
         let mut source = Reads {
             data,
             read: &Cell::new(0),
         };
-        let Ok(probed) = probe(
-            &mut source,
-            data.len() as u64,
-            "fixture.mkv",
-            Limits::default(),
-        ) else {
+        let Ok(probed) = probe(&mut source, data.len() as u64, "fixture.mkv", limits) else {
             panic!("the summary fixture does not probe");
         };
         probed.report
+    }
+
+    /// The report of 20 titled chapters, with a tag for each `named` of them.
+    /// The last tag also names a chapter that the file does not have.
+    fn tagged_chapters(simple_tags: &[(&str, &str)], named: usize) -> Report {
+        let simple = simple_tags.iter().flat_map(|(name, text)| {
+            let fields = [
+                el(&[0x45, 0xA3], name.as_bytes()),
+                el(&[0x44, 0x87], text.as_bytes()),
+            ];
+            el(&[0x67, 0xC8], &fields.concat())
+        });
+        let simple: Vec<u8> = simple.collect();
+        let mut uids: Vec<Vec<u8>> = (1..=20u8).map(|n| el(&[0x63, 0xC4], &[n])).collect();
+        uids[19].extend(el(&[0x63, 0xC4], &[99]));
+        let tags = uids.chunks(named).flat_map(|uids| {
+            let fields = [el(&[0x63, 0xC0], &uids.concat()), simple.clone()];
+            el(&[0x73, 0x73], &fields.concat())
+        });
+        let tags = el(&[0x12, 0x54, 0xC3, 0x67], &tags.collect::<Vec<u8>>());
+        let atoms: Vec<u8> = (1..=20u8)
+            .flat_map(|n| {
+                let title = el(&[0x80], &el(&[0x85], &[b'a' + n]));
+                let fields = [el(&[0x73, 0xC4], &[n]), el(&[0x91], &[n]), title];
+                el(&[0xB6], &fields.concat())
+            })
+            .collect();
+        let chapters = el(&[0x10, 0x43, 0xA7, 0x70], &el(&[0x45, 0xB9], &atoms));
+        let data = summary_fixture(b"A_PCM/INT/LIT", 2, &[], &[chapters, tags].concat());
+        let limits = Limits {
+            max_large_tag_bytes: super::super::limits::LARGE_TAG_BYTES,
+            ..Limits::default()
+        };
+        report_within(&data, limits)
+    }
+
+    #[test]
+    fn a_tag_that_names_one_chapter_stays_in_it() {
+        for (simple_tags, named, wanted) in [
+            (&[("MOOD", "m")][..], 1, Some(2)),
+            (&[("TITLE", "t")], 1, Some(1)),
+            (&[("MOOD", "m")], 2, None),
+            (&[], 1, Some(1)),
+        ] {
+            for chapter in tagged_chapters(simple_tags, named).chapters {
+                let own = chapter.shared_tags.is_none().then_some(chapter.tags.len());
+                assert_eq!(own, wanted, "{simple_tags:?} {named}");
+            }
+        }
+    }
+
+    #[test]
+    fn tags_that_chapters_share_are_checked_for_keys_that_repeat() {
+        let plain = tagged_chapters(&[("MOOD", "m"), ("PART_NUMBER", "1")], 20);
+        assert!(plain.tags_are_plain());
+        let repeated = tagged_chapters(&[("track", "2"), ("PART_NUMBER", "1")], 20);
+        assert!(!repeated.tags_are_plain());
+    }
+
+    #[test]
+    fn chapters_share_a_long_tag_that_counts_for_each_of_them() {
+        let long = "x".repeat(900_000);
+        let large = "x".repeat(1_500_000);
+        // 16 MiB hold the long tag 18 times. One over 1 MiB fits twice.
+        for (simple_tags, whole, without, fits) in [
+            (
+                &[("COMMENT", long.as_str()), ("MOOD", "m")][..],
+                &["title", "COMMENT", "MOOD"][..],
+                &["title", "MOOD"][..],
+                18,
+            ),
+            (
+                &[("COMMENT", &long), ("TITLE", "t")],
+                &["COMMENT", "TITLE"],
+                &["TITLE"],
+                18,
+            ),
+            (
+                &[("COMMENT", &large), ("MOOD", "m")],
+                &["title", "COMMENT", "MOOD"],
+                &["title", "MOOD"],
+                2,
+            ),
+        ] {
+            let chapters = tagged_chapters(simple_tags, 20).chapters;
+            for (range, wanted) in [(0..fits, whole), (fits..20, without)] {
+                let first = &chapters[range.start];
+                for chapter in &chapters[range] {
+                    let shared = [first, chapter].map(|c| c.shared_tags.as_ref().unwrap());
+                    assert!(Arc::ptr_eq(shared[0], shared[1]));
+                    let keys: Vec<_> = chapter.all_tags().map(|(key, _)| key.as_str()).collect();
+                    assert_eq!(keys, wanted);
+                }
+            }
+            assert_eq!(chapters.len(), 20);
+        }
     }
 
     #[test]
@@ -3796,6 +4076,56 @@ mod tests {
     }
 
     #[test]
+    fn a_display_size_that_states_no_shape_leaves_it_to_the_stream() {
+        const AVC: &[u8] = b"V_MPEG4/ISO/AVC";
+        const HEVC: &[u8] = b"V_MPEGH/ISO/HEVC";
+        let whole = (Some(20), Some(16));
+        let none = (None, None);
+        for (codec, display, unit, sar, expected) in [
+            (AVC, none, 0, Some((4, 3)), Some("1:1")),
+            (AVC, none, 3, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, Some((4, 3)), Some("4:3")),
+            (AVC, none, 4, None, None),
+            (AVC, whole, 1, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 2, Some((4, 3)), Some("5:4")),
+            (AVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (AVC, whole, 5, None, None),
+            (AVC, (Some(0), Some(16)), 0, Some((4, 3)), Some("4:3")),
+            (HEVC, whole, 4, Some((4, 3)), Some("4:3")),
+            (b"V_VP9", none, 4, None, None),
+            (b"V_AV1", none, 4, None, Some("1:1")),
+        ] {
+            let data = summary_fixture(codec, 1, &[], &[]);
+            let mut source = Reads {
+                data: &data,
+                read: &Cell::new(0),
+            };
+            let mut segment =
+                coreav_mkv::probe_with_metadata(&mut source, &Limits::default(), &Allowlist::any())
+                    .unwrap();
+            let video = segment.tracks[0].video.as_mut().unwrap();
+            (video.display_width, video.display_height) = display;
+            video.display_unit = unit;
+            let mut info = Info::new(&segment, &segment.tracks[0], &Early::default(), Some(0));
+            info.params = Some(video::Params {
+                sar,
+                ..video::Params::default()
+            });
+            let mut entries = Entries::new();
+            video_entries(&mut entries, &segment.tracks[0], &info, &mut Vec::new());
+            let shape = entries
+                .iter()
+                .find(|(key, _)| *key == "sample_aspect_ratio")
+                .map(|(_, value)| value);
+            let shown = match shape.unwrap() {
+                Value::Str(shape) => Some(shape.as_str()),
+                _ => None,
+            };
+            assert_eq!(shown, expected, "{display:?} {unit} {sar:?}");
+        }
+    }
+
+    #[test]
     fn a_padded_lace_holds_its_frames_without_their_payloads() {
         // One block of 256 PCM frames of 4,096 bytes with end padding: the
         // frames wait for the last one, but a frame's payload is read only
@@ -3898,6 +4228,8 @@ mod tests {
             (33_000_000, "1000/33"),
             (33_426_183, "359/12"),
             (1_000_000, "1000/1"),
+            (8_262_871, "25899/214"),
+            (202_877_756, "25089/5090"),
         ] {
             assert_eq!(frame_rate(dd).as_deref(), Some(rate), "{dd}");
         }

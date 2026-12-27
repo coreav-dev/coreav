@@ -807,6 +807,129 @@ fn later_geometry_can_reduce_future_lag_to_zero_and_retire_old_debt() -> Result<
     Ok(())
 }
 
+/// Sends each unit and then receives until nothing comes, at most the given number of times.
+/// Returns how many frames came out in all, or the first error.
+fn drive(limits: &Limits, threads: usize, units: &[(Vec<u8>, usize)]) -> Result<usize> {
+    let mut decoder = native_with_limits_for_test(limits, threads)?;
+    let mut frames = 0;
+    for (index, (unit, receives)) in units.iter().enumerate() {
+        decoder.send_packet(&packet(unit, Some(index as i64), false))?;
+        for _ in 0..*receives {
+            if decoder.receive_frame()?.is_none() {
+                break;
+            }
+            frames += 1;
+        }
+    }
+    decoder.send_eof()?;
+    while decoder.receive_frame()?.is_some() {
+        frames += 1;
+    }
+    Ok(frames)
+}
+
+/// Splits a stream whose NAL units all have four-byte start codes and whose pictures have one
+/// slice each.
+fn units(stream: &[u8]) -> Vec<Vec<u8>> {
+    let starts = stream.windows(4).enumerate();
+    let mut starts: Vec<usize> = starts
+        .filter_map(|(at, code)| (code == [0, 0, 0, 1]).then_some(at))
+        .collect();
+    starts.push(stream.len());
+    let mut units = vec![Vec::new()];
+    for nal in starts.windows(2).map(|ends| &stream[ends[0]..ends[1]]) {
+        if units.last().is_some_and(|unit: &Vec<u8>| !unit.is_empty()) && nal[4] >> 1 < 2 {
+            units.push(Vec::new());
+        }
+        units.last_mut().expect("a unit").extend_from_slice(nal);
+    }
+    units
+}
+
+#[test]
+fn a_spare_picture_leaves_room_for_a_larger_size_after_many_unread_frames() -> Result<()> {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    if !(2..16).contains(&threads) {
+        return Ok(());
+    }
+    let [large, tiny, last] = [
+        units(include_bytes!("../tests/data/flat-1920x1088.hevc")),
+        units(include_bytes!("../tests/data/flat-16x16.hevc")),
+        units(include_bytes!("../tests/data/flat-8192x4352-10bit.hevc")),
+    ]
+    .map(|mut units| units.remove(0));
+    let medium = access_unit(&raster::stream(false)?[..35], false);
+    let unread = 3000;
+    let mut units = vec![(large.clone(), 1); 6];
+    units.extend(vec![(large.clone(), 0); 2]);
+    units.extend(vec![(tiny, 0); unread]);
+    units.push((last, 0));
+    let limits = |max_memory_bytes| Limits {
+        max_packet_bytes: units.iter().map(|unit| unit.0.len()).max().unwrap_or(0) as u64,
+        max_pending_bytes: 8192 * 4352 * 3 + 1920 * 1088 * 12 + 16 * 16 * 3 / 2 * unread as u64,
+        max_memory_bytes,
+        ..Limits::default()
+    };
+    let held = |unit: &[u8], threads, memory| -> Result<usize> {
+        let mut decoder = native_with_limits_for_test(&limits(memory), threads)?;
+        for index in 0..20 {
+            decoder.send_packet(&packet(unit, Some(index as i64), false))?;
+            if decoder.receive_frame()?.is_some() {
+                return Ok(index);
+            }
+        }
+        Err("no frame".into())
+    };
+    assert!(held(&large, threads - 1, 8 << 30)? < threads);
+    assert_eq!(held(&medium, threads, 8 << 30)?, threads);
+    let spare = |memory| -> Result<bool> { Ok(held(&large, threads, memory)? == threads + 1) };
+    let (mut low, mut high) = (512 << 20, 8 << 30);
+    assert!(!spare(low)? && spare(high)?);
+    while high - low > 1 << 16 {
+        let middle = low + (high - low) / 2;
+        if spare(middle)? {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    assert_eq!(drive(&limits(high), threads, &units)?, units.len());
+    Ok(())
+}
+
+#[test]
+fn a_caller_that_keeps_reading_needs_no_more_memory_after_a_full_window() -> Result<()> {
+    let threads = 4;
+    if std::thread::available_parallelism().map_or(1, usize::from) < threads {
+        return Ok(());
+    }
+    let reordered = units(include_bytes!("../tests/data/flat-256x256-reordered.hevc"));
+    assert_eq!(reordered.len(), threads + 1);
+    let units: Vec<_> = [
+        reordered,
+        units(include_bytes!("../tests/data/flat-2048x1088-10bit.hevc")),
+    ]
+    .concat()
+    .into_iter()
+    .map(|unit| (unit, usize::MAX))
+    .collect();
+    let last_bytes = 2048 * 1088 * 3;
+    let mut accepted = 0;
+    for max_memory_bytes in (2 * last_bytes..16 * last_bytes).step_by(2 * last_bytes as usize) {
+        let limits = Limits {
+            max_packet_bytes: 1 << 16,
+            max_pending_bytes: last_bytes + 5 * 256 * 256 * 3 / 2,
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let [one, many] = [1, threads].map(|threads| drive(&limits, threads, &units).ok());
+        assert_eq!(many, one, "{max_memory_bytes}");
+        accepted += usize::from(one == Some(units.len()));
+    }
+    assert!((1..7).contains(&accepted), "{accepted}");
+    Ok(())
+}
+
 #[test]
 fn later_envelope_refusal_keeps_old_outputs_and_never_emits_the_refused_picture() -> Result<()> {
     if std::thread::available_parallelism().map_or(1, usize::from) < 2 {

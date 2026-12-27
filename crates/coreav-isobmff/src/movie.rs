@@ -556,6 +556,11 @@ impl Track {
     }
 }
 
+/// `seconds` in whole microseconds, rounded to the nearest.
+fn micros(seconds: Rational) -> Option<i128> {
+    Rational::new(seconds.num.checked_mul(1_000_000)?, seconds.den).map(Rational::round)
+}
+
 fn is_av(kind: TrackKind) -> bool {
     matches!(kind, TrackKind::Video | TrackKind::Audio)
 }
@@ -890,14 +895,21 @@ impl Movie {
     }
 
     /// The format start as `ffprobe` reports it, in whole microseconds: the
-    /// start of the span of [`Movie::ffprobe_format_duration_micros`].
+    /// earliest start of an audio or video stream, or of the other streams
+    /// where that is less than one second earlier.
     pub fn ffprobe_format_start_micros(&self) -> Option<i128> {
-        self.ffprobe_format_bounds_micros().map(|(first, _)| first)
+        let spans = self.presentation_spans();
+        let earliest = |av: bool| {
+            let starts = spans.iter().filter(|span| is_av(span.kind) == av);
+            starts.filter_map(|span| micros(span.start)).min()
+        };
+        match (earliest(true), earliest(false)) {
+            (Some(av), Some(other)) if other > av.saturating_sub(1_000_000) => Some(av.min(other)),
+            (av, other) => av.or(other),
+        }
     }
 
     fn ffprobe_format_bounds_micros(&self) -> Option<(i128, i128)> {
-        let us =
-            |r: Rational| Rational::new(r.num.checked_mul(1_000_000)?, r.den).map(Rational::round);
         let mut bounds = Vec::new();
         for span in self.presentation_spans() {
             let scale = u64::from(span.timescale.max(1));
@@ -909,7 +921,8 @@ impl Movie {
                 .and_then(|negated| span.end.checked_add(negated))
                 .and_then(|d| Rational::new(d.num.checked_mul(i128::from(scale))?, d.den))
                 .and_then(|ticks| Rational::new(ticks.round(), scale));
-            let (Some(start), Some(duration)) = (us(span.start), duration.and_then(us)) else {
+            let (Some(start), Some(duration)) = (micros(span.start), duration.and_then(micros))
+            else {
                 continue;
             };
             bounds.push((start, start.saturating_add(duration), is_av(span.kind)));
@@ -949,7 +962,20 @@ impl Movie {
     /// fragmented track is [`DurationSource::Unknown`] and needed. Fragment
     /// count, box size and work are bounded by `limits`; a truncated or
     /// malformed fragment is an error. Calling it again gives the same result.
-    pub fn scan_fragments<S: Source>(&mut self, source: S, limits: &Limits) -> Result<(), Error> {
+    pub fn scan_fragments<S: Source>(
+        &mut self,
+        mut source: S,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        self.scan_every_fragment(&mut source, limits)
+    }
+
+    /// [`Movie::scan_fragments`], compiled once for every kind of source.
+    fn scan_every_fragment(
+        &mut self,
+        mut source: &mut dyn Source,
+        limits: &Limits,
+    ) -> Result<(), Error> {
         let planning = self.planning.as_ref();
         if let Some(planning) = planning {
             planning.charge(0).map_err(|_| crate::planning::limit(0))?;
@@ -957,7 +983,6 @@ impl Movie {
         let Some(mut at) = self.first_fragment else {
             return Ok(());
         };
-        let mut source = source;
         let mut work = Work::new(limits);
         let mut totals = crate::planning::filled(planning, (0u64, 0u64), self.tracks.len(), 0)?;
         let mut first_offsets: Vec<Option<i64>> =

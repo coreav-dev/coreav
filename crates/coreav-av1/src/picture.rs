@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::Result;
 use crate::recon::Samples;
-use crate::stored::Stored;
+use crate::stored::{Final, Stored};
 use crate::threads::Order;
 
 /// The samples of a decoded frame: its planes cropped to the frame's size.
@@ -14,7 +14,7 @@ pub struct Picture {
     /// With threads, the number of the first frame after those this one is
     /// given out after.
     decoded: Option<(Arc<Order>, u64)>,
-    samples: OnceLock<Arc<Samples>>,
+    samples: OnceLock<Arc<Final>>,
     sizes: [(usize, usize); 3],
     num_planes: usize,
     bit_depth: u8,
@@ -59,7 +59,7 @@ impl Picture {
     }
 
     #[cfg(test)]
-    pub(crate) fn samples(&self) -> Arc<Samples> {
+    pub(crate) fn samples(&self) -> Arc<Final> {
         self.stored.samples().unwrap_or_else(|e| panic!("{e}"))
     }
 
@@ -118,7 +118,7 @@ impl Picture {
             return None;
         }
         self.wait().ok()?;
-        Some(match &**self.samples.get()? {
+        Some(match &***self.samples.get()? {
             Samples::Eight(p) => Row::Eight(p.row(plane, y, width)?),
             Samples::High(p) => Row::High(p.row(plane, y, width)?),
         })

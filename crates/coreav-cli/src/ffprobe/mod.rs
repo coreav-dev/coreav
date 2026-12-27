@@ -15,6 +15,7 @@ mod frames;
 mod iso;
 mod iso_meta;
 mod iso_pipe;
+mod iso_speakers;
 mod limits;
 mod metadata;
 mod mkv;
@@ -31,6 +32,7 @@ use coreav_isobmff::Source;
 use model::{Selection, Sid, Value};
 use std::collections::HashSet;
 use std::io::Write;
+use std::sync::Arc;
 use writer::{Shown, Writer};
 
 pub use frames::Setup;
@@ -97,9 +99,45 @@ pub struct Stream {
 impl Stream {
     /// `r_frame_rate` as numerator and denominator, when both are nonzero.
     pub fn r_frame_rate(&self) -> Option<(u64, u64)> {
+        self.rate("r_frame_rate")
+    }
+
+    /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
+    /// output rate (`docs/design/frame-output.md`, "Constant output rate").
+    /// `stated` is the rate an H.264 stream's own clock gives.
+    pub fn decoded_rate(&self, stated: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let real = self.r_frame_rate()?;
+        let Some(average) = self.rate("avg_frame_rate") else {
+            return Some(real);
+        };
+        let less = |a: (u64, u64), a_times: u64, b: (u64, u64), b_times: u64| {
+            let product = |x: u64, y: u64, times: u64| {
+                (u128::from(x) * u128::from(y)).saturating_mul(u128::from(times))
+            };
+            product(a.0, b.1, a_times) < product(b.0, a.1, b_times)
+        };
+        if less((210, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
+            return Some(average);
+        }
+        let uneven = less(average, 10, real, 9) || less(real, 11, average, 10);
+        stated
+            .filter(|stated| uneven && less(*stated, 10, real, 7))
+            .or(Some(real))
+    }
+
+    /// `start_pts`, when known.
+    #[cfg(feature = "thumbnail")]
+    pub fn start_pts(&self) -> Option<i64> {
+        self.entries.iter().find_map(|(key, value)| match value {
+            Value::Int(pts) if *key == "start_pts" => Some(*pts),
+            _ => None,
+        })
+    }
+
+    fn rate(&self, key: &str) -> Option<(u64, u64)> {
         self.entries
             .iter()
-            .find(|(k, _)| *k == "r_frame_rate")
+            .find(|(k, _)| *k == key)
             .and_then(|(_, v)| match v {
                 Value::Str(text) => parse_rate(text),
                 _ => None,
@@ -131,8 +169,57 @@ pub(crate) fn source_frame_rates<S: Source>(
 pub struct Chapter {
     /// The entries, in `ffprobe`'s order.
     pub entries: Entries,
-    /// The tags (`title`).
+    /// Its own tags, which come first (`title`).
     pub tags: Vec<(String, String)>,
+    /// The other tags, one copy for all the chapters that have the same.
+    pub shared_tags: Option<Arc<Vec<(String, String)>>>,
+}
+
+impl Chapter {
+    /// All the tags, in `ffprobe`'s order.
+    pub fn all_tags(&self) -> impl Iterator<Item = &(String, String)> {
+        let shared = self.shared_tags.iter().flat_map(|tags| tags.iter());
+        self.tags.iter().chain(shared)
+    }
+}
+
+/// The start of a file, in microseconds: its earliest audio or video start, or
+/// that of its other streams where it is less than one second earlier.
+fn format_start(media: Option<i64>, other: Option<i64>) -> Option<i64> {
+    match (media, other) {
+        (Some(media), Some(other)) if i128::from(other) > i128::from(media) - 1_000_000 => {
+            Some(media.min(other))
+        }
+        (media, other) => media.or(other),
+    }
+}
+
+/// The end of each chapter of these starts, numbers and ends: where a chapter
+/// states none, the start of the next one in time or the end of the file,
+/// whichever comes first, and not before it starts. Of those that start
+/// together, the one with the highest number comes last, and the others end
+/// with the file. Found black box.
+fn chapter_ends(times: &[(i64, i64, Option<i64>)], file: Option<i64>) -> Vec<i64> {
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times.get(i).map(|(start, id, _)| (*start, *id)));
+    let mut ends: Vec<i64> = times
+        .iter()
+        .map(|(start, _, end)| end.unwrap_or(*start))
+        .collect();
+    for (place, &i) in order.iter().enumerate() {
+        let (Some(&(start, _, None)), Some(slot)) = (times.get(i), ends.get_mut(i)) else {
+            continue;
+        };
+        let next = order.get(place + 1).and_then(|&next| times.get(next));
+        let next = next.map(|(next, _, _)| *next).filter(|next| *next > start);
+        *slot = next
+            .into_iter()
+            .chain(file)
+            .min()
+            .unwrap_or(start)
+            .max(start);
+    }
+    ends
 }
 
 /// One program, with the indexes of its streams.
@@ -231,17 +318,20 @@ impl Report {
     /// text with characters that replace invalid bytes. `ffprobe` keeps one
     /// of such keys and places such characters otherwise.
     fn tags_are_plain(&self) -> bool {
-        let streams = self.streams.iter().map(|stream| &stream.tags);
-        let chapters = self.chapters.iter().map(|chapter| &chapter.tags);
-        let sections = std::iter::once(&self.format_tags);
-        sections.chain(streams).chain(chapters).all(|tags| {
+        fn plain<'a>(tags: impl Iterator<Item = &'a (String, String)>) -> bool {
             let mut keys = HashSet::new();
-            tags.iter().all(|(key, value)| {
+            tags.into_iter().all(|(key, value)| {
                 keys.insert(key.to_ascii_lowercase())
                     && !key.contains(char::REPLACEMENT_CHARACTER)
                     && !value.contains(char::REPLACEMENT_CHARACTER)
             })
-        })
+        }
+        plain(self.format_tags.iter())
+            && self.streams.iter().all(|stream| plain(stream.tags.iter()))
+            && self
+                .chapters
+                .iter()
+                .all(|chapter| plain(chapter.all_tags()))
     }
 
     /// The report whose timing decides whether a stream copy is native.
@@ -278,6 +368,9 @@ pub struct Report {
     /// The file has metadata these tags leave out, such as a tag over the
     /// reader's limits.
     pub tags_incomplete: bool,
+    /// The file has chapters that `chapters` leaves out for a limit, or lists
+    /// with the shorter title of its Nero list.
+    pub chapters_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the
@@ -287,6 +380,15 @@ pub struct Report {
     pub chapters: Vec<Chapter>,
     /// The programs.
     pub programs: Vec<Program>,
+    /// The Matroska video streams without a stated frame duration, or with a
+    /// long one, and the fragmented ISO ones of a few frames, whose `r_frame_rate` is a guess
+    /// that can differ from `ffprobe`'s.
+    pub guessed_rates: Vec<usize>,
+    /// Where the file starts in microseconds for `ffmpeg`, when that isn't
+    /// the start time above: after a cut of H.264 or H.265 in Matroska,
+    /// beside Opus in Matroska whose track states another rate than 48 kHz,
+    /// and beside AC-3 in MP4 whose second packet comes late.
+    pub decoded_start: Option<i64>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item
@@ -847,7 +949,7 @@ pub fn emit(
         for chapter in &report.chapters {
             w.header(&mut buf, Sid::Chapter, None);
             entries(&mut w, &mut buf, sel, Sid::Chapter, &chapter.entries);
-            tags(&mut w, &mut buf, sel, Sid::ChapterTags, &chapter.tags);
+            print_tags(&mut w, &mut buf, sel, Sid::ChapterTags, chapter.all_tags());
             w.footer(&mut buf);
         }
         w.footer(&mut buf);
@@ -903,9 +1005,20 @@ fn entries(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &
 }
 
 fn tags(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &[(String, String)]) {
+    print_tags(w, buf, sel, sid, list.iter());
+}
+
+fn print_tags<'a>(
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    sel: &Selection,
+    sid: Sid,
+    list: impl Iterator<Item = &'a (String, String)>,
+) {
+    let mut list = list.peekable();
     // No tags at all: no section, as `ffprobe` prints none; tags none of
     // which is selected: an empty one.
-    if !sel.shown(sid) || list.is_empty() {
+    if !sel.shown(sid) || list.peek().is_none() {
         return;
     }
     w.header(buf, sid, None);

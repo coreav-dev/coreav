@@ -7,8 +7,8 @@ requires a pixel-aspect box when render dimensions differ from the
 sequence's maximum dimensions. A missing box does not mean an unknown
 ratio for a configured square-pixel stream.
 
-The existing precedence remains: the sample entry's `pasp`, the codec's
-ratio, then the track's presentation geometry and matrix. The AV1 1:1
+The precedence is that of all ISO files: the sample entry's `pasp`, the
+track's presentation geometry and matrix, then the codec's ratio. The AV1 1:1
 fallback comes last; display aspect uses the existing bounded reduction
 of width times horizontal spacing over height times vertical spacing.
 An AV1 tag without readable sequence dimensions gets no new default.

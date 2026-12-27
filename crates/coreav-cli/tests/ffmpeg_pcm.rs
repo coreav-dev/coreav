@@ -42,6 +42,21 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
+/// Writes the stand-in program `text`. A child process writes it, so this
+/// process never holds it open for writing: a child that another test forks
+/// would inherit that descriptor until its exec, and running the program
+/// meanwhile fails with ETXTBSY.
+#[cfg(unix)]
+fn script(path: &Path, text: &str) {
+    let status = Command::new("/bin/sh")
+        .args(["-c", "printf %s \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[test]
 fn aac_raw_output_refuses_with_exact_pinned_fallback() {
     let ffmpeg = test_oracle::require().ffmpeg().to_path_buf();
@@ -168,17 +183,14 @@ fn aac_raw_output_refuses_with_exact_pinned_fallback() {
 #[test]
 fn input_thread_expressions_reach_fallback_without_consuming_stdin() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let dir = scratch("pcm-thread-expression-fallback");
     let fallback = dir.join("ffmpeg");
     let record = dir.join("args");
-    std::fs::write(
+    script(
         &fallback,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGUMENT_RECORD\"\ncat\nexit 7\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let args = [
         "-threads", "2*2", "-f", "s16le", "-ar", "44100", "-ac", "1", "-i", "pipe:", "-f", "s16le",
         "pipe:",
@@ -490,7 +502,6 @@ fn tiny_pcm_stdout_reports_a_closed_reader_during_final_flush() {
 #[test]
 fn encoded_stdin_fallback_replaces_the_process_without_leaving_its_spool() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let dir = scratch("pcm-stdin-exec");
     let (input, _) = fixture(&dir, false);
@@ -499,12 +510,10 @@ fn encoded_stdin_fallback_replaces_the_process_without_leaving_its_spool() {
     let record = dir.join("pid");
     let temporary = dir.join("temporary");
     std::fs::create_dir(&temporary).unwrap();
-    std::fs::write(
+    script(
         &fallback,
         "#!/bin/sh\nprintf '%s' \"$$\" > \"$PID_RECORD\"\ncat\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args(["ffmpeg", "-i", "pipe:", "-ac", "1", "-f", "f32le", "pipe:"])
         .env("COREAV_FALLBACK", &fallback)
@@ -578,7 +587,6 @@ fn replayed_fallback_keeps_full_windows_exit_codes_and_cleans_its_spool() {
 #[test]
 fn consumed_encoded_stdin_reaches_fallback_with_original_arguments() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let dir = scratch("pcm-stdin-fallback");
     let (input, samples) = fixture(&dir, false);
@@ -587,12 +595,10 @@ fn consumed_encoded_stdin_reaches_fallback_with_original_arguments() {
     let record = dir.join("args");
     let temporary = dir.join("temporary");
     std::fs::create_dir(&temporary).unwrap();
-    std::fs::write(
+    script(
         &fallback,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$ARGUMENT_RECORD\"\ncat\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let args = [
         "-i", "pipe:", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:",
     ];
@@ -625,17 +631,14 @@ fn consumed_encoded_stdin_reaches_fallback_with_original_arguments() {
 #[test]
 fn a_partial_raw_frame_after_output_never_invokes_fallback() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
     let dir = scratch("pcm-no-late-fallback");
     let fallback = dir.join("ffmpeg");
     let record = dir.join("invoked");
-    std::fs::write(
+    script(
         &fallback,
         "#!/bin/sh\nprintf invoked > \"$FALLBACK_RECORD\"\nprintf invalid-fallback-output\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     let before = ["ffmpeg", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i"];
     let after = ["-f", "s16le", "pipe:"];
     let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
@@ -988,10 +991,8 @@ fn opus_pcm_keeps_refusal_and_the_existing_ffmpeg_fallback() {
         assert_eq!(std::fs::read(&output).unwrap(), b"original");
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let fallback = dir.join("ffmpeg");
-            std::fs::write(&fallback, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 7\n").unwrap();
-            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script(&fallback, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 7\n");
             let ran = Command::new(env!("CARGO_BIN_EXE_coreav"))
                 .env_clear()
                 .env("PATH", "/nonexistent")

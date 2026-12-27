@@ -1,15 +1,15 @@
 //! Source tags under the names the pinned FFmpeg gives them in Matroska.
 
-use super::{Tag, language};
+use super::{Tag, Target, language};
 
-/// The title among `tags`, the tags of the file or of the track at `track`,
-/// and the others but those named in `left_out`.
+/// The title among `tags`, all those of `target`, and the others but those
+/// named in `left_out`.
 ///
 /// A name that ends in `-` and the code of a language is one in that
 /// language, as `ffprobe` prints it, and keeps the rest of its name. Text
 /// ends at a NUL.
 pub fn source_tags<'a>(
-    track: Option<usize>,
+    target: Target,
     tags: impl IntoIterator<Item = &'a (String, String)>,
     left_out: &[&str],
 ) -> (Option<String>, Vec<Tag>) {
@@ -34,7 +34,7 @@ pub fn source_tags<'a>(
             _ => name,
         };
         out.push(Tag {
-            track,
+            target,
             name,
             language,
             value: text(value),
@@ -47,7 +47,7 @@ pub fn source_tags<'a>(
 pub fn duration_tag(track: usize, end: u64) -> Tag {
     let (minutes, milliseconds) = (end / 60_000, end % 60_000);
     Tag {
-        track: Some(track),
+        target: Target::Track(track),
         name: "DURATION".to_owned(),
         language: None,
         value: format!(

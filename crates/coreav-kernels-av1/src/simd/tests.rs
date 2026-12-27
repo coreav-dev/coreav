@@ -145,7 +145,9 @@ fn inter_edges<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
             };
             let inside = 9;
             let along_x = around(last_x, w).map(|x| (x, inside));
-            let along_y = around(last_y, h).flat_map(|y| [(inside, y), (3, y), (-2, y)]);
+            // The last column whose filter stays inside the picture.
+            let end = (last_x - w - 3) as i64;
+            let along_y = around(last_y, h).flat_map(|y| [(inside, y), (3, y), (-2, y), (end, y)]);
             for (x, y) in along_x.chain(along_y) {
                 let block = InterBlock {
                     x: x * 1024 + 7 * 64,

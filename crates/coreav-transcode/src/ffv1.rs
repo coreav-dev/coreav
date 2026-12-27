@@ -389,7 +389,7 @@ impl Run<'_> {
                 seek_pre_roll_ns: 0,
                 language: "und".to_owned(),
                 name: None,
-                default: true,
+                flags: coreav_mkv::write::Flags::default(),
             });
             self.encoder = Some(encoder);
             self.shape = Some(shape);

@@ -2,7 +2,7 @@
 
 use coreav_ffv1::{Encoder, Limits, Settings};
 use coreav_frame::{Chroma, Picture, PixelFormat, Plane};
-use coreav_mkv::write::{CodecId, Media, Options, Packet, Track, plan};
+use coreav_mkv::write::{CodecId, Flags, Media, Options, Packet, Track, plan};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::fs::{self, File};
@@ -294,7 +294,7 @@ fn generate(
         seek_pre_roll_ns: 0,
         language: "und".to_owned(),
         name: None,
-        default: true,
+        flags: Flags::default(),
     };
     let tracks = [track];
     let layout = plan(

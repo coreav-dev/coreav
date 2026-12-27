@@ -12,10 +12,12 @@
 mod common;
 
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, Error, Limits, Movie, Packet, SliceSource, Source, Track,
-    probe,
+    Allowlist, Budget, Codec, EditList, Error, Limits, Movie, Packet, Rational, SliceSource,
+    Source, Track, probe,
 };
-use coreav_isobmff_write::{ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio};
+use coreav_isobmff_write::{
+    ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
+};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -480,6 +482,142 @@ fn extract(data: &[u8], choice: TrackChoice) -> Result<(Summary, Vec<u8>), Extra
         &mut out,
     )?;
     Ok((summary, out))
+}
+
+/// The edit list of the extraction with this source time at 0.
+fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, ExtractError> {
+    let mut out = Vec::new();
+    extract_audio_from(
+        SliceSource::new(source),
+        &Limits::default(),
+        &Allowlist::default(),
+        TrackChoice::FirstAudio,
+        HeaderMetadata::Copy,
+        origin,
+        &mut out,
+    )?;
+    let movie = probe(
+        SliceSource::new(&out),
+        &Limits::default(),
+        &Allowlist::default(),
+    );
+    let movie = movie.unwrap();
+    let edits = movie.tracks[0].edits.iter();
+    let lasts: u64 = edits.clone().map(|e| e.segment_duration).sum();
+    assert_eq!(movie.mvhd_duration, lasts);
+    Ok(edits.map(|e| (e.segment_duration, e.media_time)).collect())
+}
+
+#[test]
+fn an_origin_shortens_the_leading_empty_edits() {
+    let seconds = |num, den| Rational::new(num, den).unwrap();
+    let one = aac_movie(4, 20, Some((1_500, 1_024, 60)), false);
+    let several = [
+        (1_500, -1, 0),
+        (20, 1_024, 1 << 16),
+        (30, -1, 0),
+        (40, 2_048, 1 << 16),
+    ];
+    let two = aac_movie_with_edits(4, 20, &several);
+    for (origin, start) in [
+        (seconds(0, 1), 1_500),
+        (seconds(1_479_000, 1_000_000), 21),
+        (seconds(3, 2), 0),
+        (seconds(9, 1), 0),
+        (seconds(1_499_600, 1_000_000), 0),
+        (seconds(1_499_400, 1_000_000), 1),
+    ] {
+        let first = (start > 0).then_some((start, -1));
+        let after = |rest: &[(u64, i64)]| first.into_iter().chain(rest.to_vec()).collect();
+        let wanted: Vec<_> = after(&[(60, 1_024)]);
+        assert_eq!(edits_from(&one, origin).unwrap(), wanted, "{origin:?}");
+        let wanted: Vec<_> = after(&[(20, 1_024), (30, -1), (40, 2_048)]);
+        assert_eq!(edits_from(&two, origin).unwrap(), wanted, "{origin:?}");
+    }
+    let three = [(1_000, -1, 0), (500, -1, 0), (60, 1_024, 1 << 16)];
+    let three = aac_movie_with_edits(4, 20, &three);
+    for (origin, starts) in [
+        (seconds(2, 5), &[(600, -1), (500, -1)][..]),
+        (seconds(6, 5), &[(300, -1)]),
+        (seconds(3, 2), &[]),
+    ] {
+        let wanted = [starts, &[(60, 1_024)]].concat();
+        assert_eq!(edits_from(&three, origin).unwrap(), wanted, "{origin:?}");
+    }
+    for origin in [seconds(-1, 1), seconds(-1, 1_000_000)] {
+        assert!(edits_from(&one, origin).is_err());
+    }
+}
+
+#[test]
+fn an_origin_moves_the_nero_chapters() {
+    let list = |version: u8, chapters: &[(u64, &str)]| {
+        let mut payload = vec![version, 0, 0, 0];
+        payload.extend(vec![0; if version == 1 { 4 } else { 0 }]);
+        payload.push(chapters.len() as u8);
+        for (start, title) in chapters {
+            payload.extend((start * 10_000).to_be_bytes());
+            payload.push(title.len() as u8);
+            payload.extend(title.as_bytes());
+        }
+        bx(b"chpl", &payload)
+    };
+    let source = aac_movie(4, 20, Some((1_500, 1_024, 60)), false);
+    let chapters = [(0, "gone"), (700, "ends"), (1_500, "at"), (2_000, "in")];
+    let late = [(0, "ends"), (0, "at"), (500, "in")];
+    let extracted = |chapters: Vec<u8>, origin: Rational| {
+        let other = bx(b"abcd", b"kept");
+        let udta = bx(b"udta", &cat(&[other.clone(), chapters, other]));
+        let mut out = Vec::new();
+        extract_audio_from(
+            SliceSource::new(&with_moov_children(&source, &udta)),
+            &Limits::default(),
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            origin,
+            &mut out,
+        )
+        .unwrap();
+        out
+    };
+    let holds = |out: &[u8], chapters: &[u8]| {
+        let other = bx(b"abcd", b"kept");
+        let udta = bx(b"udta", &cat(&[other.clone(), chapters.to_vec(), other]));
+        out.windows(udta.len()).any(|bytes| bytes == udta)
+    };
+    let (zero, start) = (Rational::from_int(0), Rational::new(3, 2).unwrap());
+    for version in [0, 1] {
+        let stored = list(version, &chapters);
+        assert!(holds(&extracted(stored.clone(), zero), &stored));
+        let moved = extracted(stored.clone(), start);
+        assert!(holds(&moved, &list(version, &late)), "{version}");
+        // Of two that start together, the first ends with the file.
+        let tied = list(version, &[(0, "file"), (0, "gone"), (1_000, "in")]);
+        let moved = extracted(tied, start);
+        assert!(holds(&moved, &list(version, &[(0, "file"), (0, "in")])));
+        // A size of 64 bits, here and in the box before.
+        let wide = |kind: &[u8], payload: &[u8]| {
+            let size = (payload.len() as u64 + 16).to_be_bytes();
+            cat(&[
+                1u32.to_be_bytes().to_vec(),
+                kind.to_vec(),
+                size.to_vec(),
+                payload.to_vec(),
+            ])
+        };
+        let before = wide(b"abcd", b"wide");
+        let boxes = cat(&[before.clone(), wide(b"chpl", &stored[8..])]);
+        let moved = extracted(boxes, start);
+        assert!(holds(&moved, &cat(&[before, list(version, &late)])));
+        // Bytes after the last chapter stay.
+        let longer = |list: Vec<u8>| bx(b"chpl", &cat(&[list[8..].to_vec(), b"tail".to_vec()]));
+        let moved = extracted(longer(stored.clone()), start);
+        assert!(holds(&moved, &longer(list(version, &late))));
+        // A list cut short stays as it is.
+        let cut = bx(b"chpl", &stored[8..stored.len() - 3]);
+        assert!(holds(&extracted(cut.clone(), start), &cut));
+    }
 }
 
 fn packets(movie: &Movie, track: &Track, data: &[u8]) -> Vec<Packet> {

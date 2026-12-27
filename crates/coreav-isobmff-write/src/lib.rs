@@ -59,7 +59,7 @@ pub mod ts_output;
 
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek};
 pub use join::join_mp4;
-pub use m4a::extract_audio;
+pub use m4a::{extract_audio, extract_audio_from};
 pub use matroska::{
     DroppedAdditions, MAX_LISTED_ADDITIONS, MatroskaDroppedTrack, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, MatroskaRemuxTrack, check_matroska_aac_copy,

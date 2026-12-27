@@ -6,6 +6,7 @@
 //! dequantization (7.12.3), around the kernels of `coreav-kernels-av1`.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use coreav_kernels_av1::{
     BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType,
@@ -21,7 +22,7 @@ use crate::palette::color_map_size;
 use crate::parsed::{Level, ParsedTransform, Superblock};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
-use crate::stored::View;
+use crate::stored::{Buffers, Run, View};
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, H_PRED, IDTX, II_DC_PRED, II_H_PRED,
     II_SMOOTH_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET,
@@ -134,14 +135,14 @@ impl<P: Pixel> Planes<P> {
         )
     }
 
-    /// A copy of the rows `rows` of each plane, the first of them row 0, or
-    /// `Error::Limit(LimitKind::Memory)` when it cannot be allocated.
-    pub(crate) fn copy_rows(&self, rows: [Range<usize>; 3]) -> Result<Self> {
-        let mut copy = Planes {
-            data: Default::default(),
-            stride: self.stride,
-            rows: [0; 3],
-        };
+    /// Makes `copy` one of the rows `rows` of each plane, the first of them
+    /// row 0, or gives `Error::Limit(LimitKind::Memory)` when it cannot be
+    /// allocated. The memory of planes as wide is used again.
+    fn copy_rows(&self, rows: [Range<usize>; 3], copy: &mut Self) -> Result<()> {
+        if copy.stride != self.stride {
+            *copy = Planes::empty();
+            copy.stride = self.stride;
+        }
         for (plane, ((data, height), rows)) in copy
             .data
             .iter_mut()
@@ -149,6 +150,7 @@ impl<P: Pixel> Planes<P> {
             .zip(rows)
             .enumerate()
         {
+            data.clear();
             if at(&self.rows, plane) == 0 {
                 continue;
             }
@@ -158,7 +160,19 @@ impl<P: Pixel> Planes<P> {
                 .map_err(|_| Error::Limit(LimitKind::Memory))?;
             data.extend_from_slice(from);
         }
-        Ok(copy)
+        Ok(())
+    }
+
+    /// The bytes of the rows `rows` of each plane.
+    fn rows_bytes(&self, rows: &[Range<usize>; 3]) -> u64 {
+        let samples: usize = self.stride.iter().zip(rows).map(|(s, r)| s * r.len()).sum();
+        samples as u64 * size_of::<P>() as u64
+    }
+
+    /// The bytes allocated for samples.
+    fn allocated(&self) -> u64 {
+        let samples: usize = self.data.iter().map(Vec::capacity).sum();
+        samples as u64 * size_of::<P>() as u64
     }
 
     /// Row `y` of `plane` to write.
@@ -252,6 +266,72 @@ impl<P: Pixel> Planes<P> {
     }
 }
 
+/// The type of the samples of [`Samples`]' planes.
+pub(crate) trait Held: Pixel {
+    fn planes(samples: Samples) -> Option<Planes<Self>>;
+    fn samples_of(planes: Planes<Self>) -> Samples;
+}
+
+impl Held for u8 {
+    fn planes(samples: Samples) -> Option<Planes<u8>> {
+        match samples {
+            Samples::Eight(planes) => Some(planes),
+            Samples::High(_) => None,
+        }
+    }
+
+    fn samples_of(planes: Planes<u8>) -> Samples {
+        Samples::Eight(planes)
+    }
+}
+
+impl Held for u16 {
+    fn planes(samples: Samples) -> Option<Planes<u16>> {
+        match samples {
+            Samples::High(planes) => Some(planes),
+            Samples::Eight(_) => None,
+        }
+    }
+
+    fn samples_of(planes: Planes<u16>) -> Samples {
+        Samples::High(planes)
+    }
+}
+
+impl<P: Held> Planes<P> {
+    /// A copy of the luma rows `rows`, which are the rows `planes` of each
+    /// plane.
+    pub(crate) fn run(
+        &self,
+        rows: Range<usize>,
+        planes: [Range<usize>; 3],
+        buffers: &Arc<Buffers>,
+    ) -> Result<Run> {
+        let mut samples = buffers.take_run(self.rows_bytes(&planes));
+        samples.fill(|idle| {
+            let mut copy = P::planes(idle).unwrap_or_else(Planes::empty);
+            self.copy_rows(planes, &mut copy)?;
+            Ok(P::samples_of(copy))
+        })?;
+        Ok(Run { rows, samples })
+    }
+
+    /// Planes of `sizes` whose samples are 0, in the memory of `idle` when
+    /// its planes have them.
+    pub(crate) fn zeroed(idle: Samples, sizes: [(usize, usize); 3]) -> Result<Samples> {
+        let same = P::planes(idle).filter(|planes| planes.sizes() == sizes);
+        Ok(P::samples_of(match same {
+            Some(mut planes) => {
+                for plane in &mut planes.data {
+                    plane.fill(P::default());
+                }
+                planes
+            }
+            None => Planes::new(sizes)?,
+        }))
+    }
+}
+
 /// The most samples a kernel loads past the columns a prediction reads.
 const LOADED_PAST: usize = 24;
 
@@ -292,6 +372,19 @@ impl Samples {
         match self {
             Samples::Eight(planes) => planes.sizes(),
             Samples::High(planes) => planes.sizes(),
+        }
+    }
+
+    /// No plane.
+    pub(crate) fn none() -> Samples {
+        Samples::Eight(Planes::empty())
+    }
+
+    /// The bytes allocated for samples.
+    pub(crate) fn allocated(&self) -> u64 {
+        match self {
+            Samples::Eight(planes) => planes.allocated(),
+            Samples::High(planes) => planes.allocated(),
         }
     }
 
@@ -360,7 +453,15 @@ impl Samples {
         (w * h + chroma) * if c.bit_depth == 8 { 1 } else { 2 }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
+        Samples::none().renew(seq, hdr)
+    }
+
+    /// The samples of a frame of `hdr`'s size in `seq`'s format, all 0, in
+    /// the memory of `self` where that is of the same size and format, or
+    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+    pub(crate) fn renew(self, seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
         let align = |mi: u32| {
             (mi as usize)
                 .checked_mul(MI_SIZE)
@@ -378,11 +479,11 @@ impl Samples {
             (0, 0)
         };
         let sizes = [(w, h), chroma, chroma];
-        Ok(if c.bit_depth == 8 {
-            Samples::Eight(Planes::new(sizes)?)
+        if c.bit_depth == 8 {
+            Planes::<u8>::zeroed(self, sizes)
         } else {
-            Samples::High(Planes::new(sizes)?)
-        })
+            Planes::<u16>::zeroed(self, sizes)
+        }
     }
 }
 

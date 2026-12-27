@@ -5,6 +5,7 @@
 //! `coreav-kernels-av1`.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use coreav_kernels_av1::{
     BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, Plane, PlaneMut, RestorationBlock,
@@ -15,8 +16,9 @@ use coreav_kernels_av1::{
 use crate::blocks::{FrameBlocks, LrUnit, TileBlocks};
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType};
-use crate::recon::{Planes, Samples};
+use crate::recon::{Held, Planes, Samples};
 use crate::sequence::SequenceHeader;
+use crate::stored::{Buffers, Run};
 use crate::tables::{
     CDEF_UV_DIR, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MI_SIZE, NEARESTMV,
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_ALT_LF_Y_V,
@@ -1040,14 +1042,15 @@ impl<'a> RowFilter<'a> {
     }
 
     /// A copy of the final luma rows `rows` and the chroma rows beside them.
-    pub(crate) fn copy_rows(&self, samples: &Samples, rows: Range<usize>) -> Result<Samples> {
+    pub(crate) fn run(
+        &self,
+        samples: &Samples,
+        rows: Range<usize>,
+        buffers: &Arc<Buffers>,
+    ) -> Result<Run> {
         match (self, samples) {
-            (RowFilter::Eight(f), Samples::Eight(planes)) => {
-                Ok(Samples::Eight(f.copy_rows(planes, rows)?))
-            }
-            (RowFilter::High(f), Samples::High(planes)) => {
-                Ok(Samples::High(f.copy_rows(planes, rows)?))
-            }
+            (RowFilter::Eight(f), Samples::Eight(planes)) => f.run(planes, rows, buffers),
+            (RowFilter::High(f), Samples::High(planes)) => f.run(planes, rows, buffers),
             _ => Err(FILTER_ERROR),
         }
     }
@@ -1122,12 +1125,16 @@ impl<'a, P: Pixel> Behind<'a, P> {
         Ok(self.rows.cdef * MI_SIZE)
     }
 
-    fn copy_rows(&self, curr: &Planes<P>, rows: Range<usize>) -> Result<Planes<P>> {
+    fn run(&self, curr: &Planes<P>, rows: Range<usize>, buffers: &Arc<Buffers>) -> Result<Run>
+    where
+        P: Held,
+    {
         let frame = self.rows.upscaled.as_ref().unwrap_or(curr);
-        frame.copy_rows(std::array::from_fn(|plane| {
+        let planes = std::array::from_fn(|plane| {
             let sub_y = self.rows.f.subsampling(plane).1;
             rows.start >> sub_y..rows.end >> sub_y
-        }))
+        });
+        frame.run(rows, planes, buffers)
     }
 
     fn finish(mut self, mut curr: Planes<P>) -> Result<Planes<P>> {

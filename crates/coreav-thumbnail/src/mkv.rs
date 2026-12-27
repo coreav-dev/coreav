@@ -439,10 +439,10 @@ fn read<S: Source>(
             keyframe: p.keyframe,
         });
         // In Segment Ticks: `BlockDuration` as stored, else `DefaultDuration`
-        // (nanoseconds) in ticks, rounded.
+        // (nanoseconds) in whole ticks, rounded down as FFmpeg does.
         durations.push(p.block_duration.or_else(|| {
             let scale = segment.timestamp_scale.max(1);
-            default_duration.map(|d| d.saturating_add(scale / 2) / scale)
+            default_duration.map(|d| d / scale)
         }));
         if p.keyframe
             && later_key.is_none()

@@ -479,6 +479,7 @@ pub(super) fn probe<S: Source>(
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
+    report.chapters_incomplete = meta.chapters_incomplete;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
@@ -509,7 +510,7 @@ pub(super) fn probe<S: Source>(
                 .iter()
                 .any(|config| config.kind.0 == *b"clap")
             && (track.description.codec != Codec::Pcm
-                || meta.pcm_layouts.get(i).copied().flatten().is_some());
+                || matches!(&track.description.fourcc.0, b"ipcm" | b"fpcm"));
         if track.description.codec == Codec::Aac {
             aac_qualified &= matches!(
                 track.description.profile,
@@ -714,10 +715,15 @@ pub(super) fn probe<S: Source>(
                 entries: vec![("side_data_type", s("Encryption initialization data"))],
             });
         }
+        if track.kind == TrackKind::Video
+            && movie.has_fragments()
+            && head.decode_times.len() < RATE_SKIP_FROM
+        {
+            report.guessed_rates.push(report.streams.len());
+        }
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
-    report.chapters = meta.chapters;
     for (i, stream) in report.streams.iter_mut().enumerate() {
         if let Some(tags) = meta.stream_tags.get(i) {
             stream.tags.clone_from(tags);
@@ -745,7 +751,7 @@ pub(super) fn probe<S: Source>(
         if let Some(Some(layout)) = meta.pcm_layouts.get(i) {
             for (k, v) in &mut stream.entries {
                 if *k == "channel_layout" {
-                    *v = layout.map_or(Value::Unset("unknown"), s);
+                    *v = layout.clone().map_or(Value::Unset("unknown"), s);
                 }
             }
         }
@@ -759,9 +765,6 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
-    report.long_tags_differ = meta
-        .long_tags_plain
-        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
         .streams
         .iter()
@@ -780,6 +783,13 @@ pub(super) fn probe<S: Source>(
         })
         .collect();
     let (start, duration) = span(&spans);
+    let mut decoded = spans.clone();
+    for (track, (.., start, _)) in movie.tracks.iter().zip(&mut decoded) {
+        if start_lost(movie, track, &mut *source, limits) {
+            *start = None;
+        }
+    }
+    report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);
     report.format = format(
         movie,
         &probed,
@@ -789,6 +799,10 @@ pub(super) fn probe<S: Source>(
     );
     let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    report.chapters = super::iso_meta::with_ends(output_timing, meta.chapters);
+    report.long_tags_differ = meta
+        .long_tags_plain
+        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
@@ -1202,6 +1216,56 @@ pub(super) struct Head {
     /// The decode times of the first packets, in ticks.
     decode_times: Vec<i64>,
     first_duration: Option<u32>,
+}
+
+/// Whether `ffmpeg` counts a track's start from the file's: it knows where
+/// AC-3 and E-AC-3 start only from the second packet, and stops looking once
+/// it has read five seconds of video. It reads packets by decode time, but
+/// takes those stored earlier in the file first, up to one second ahead.
+fn start_lost<S: Source>(movie: &Movie, track: &Track, source: &mut S, limits: &Limits) -> bool {
+    if !matches!(track.description.codec, Codec::Ac3 | Codec::Eac3) {
+        return false;
+    }
+    let mut budget = Budget::new(limits);
+    let second = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(mut packets) => match packets.nth(1) {
+            Some(Ok(packet)) => Some((packet.dts, packet.offset)),
+            Some(Err(_)) => return false,
+            None => None,
+        },
+        Err(_) => return false,
+    };
+    let ticks = |seconds: i64, track: &Track| seconds.checked_mul(track.timescale.into());
+    // Before four seconds it is read in time wherever it is stored.
+    if second.is_some_and(|(dts, _)| ticks(4, track).is_none_or(|early| dts < early)) {
+        return false;
+    }
+    movie
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .any(|video| {
+            let Some(enough) = ticks(5, video) else {
+                return false;
+            };
+            let mut budget = Budget::new(limits);
+            let Ok(packets) = movie.packets(video.index, &mut *source, limits, &mut budget) else {
+                return false;
+            };
+            let read_before = |dts: i64, offset: u64| {
+                let Some((second, stored)) = second else {
+                    return true;
+                };
+                let behind = i128::from(dts) * i128::from(track.timescale);
+                let ahead = i128::from(second) + i128::from(track.timescale);
+                offset < stored && behind <= ahead * i128::from(video.timescale)
+            };
+            let mut first = None;
+            packets
+                .map_while(Result::ok)
+                .find(|p| p.dts.saturating_sub(*first.get_or_insert(p.dts)) >= enough)
+                .is_some_and(|p| read_before(p.dts, p.offset))
+        })
 }
 
 pub(super) fn head<S: Source>(
@@ -1808,9 +1872,11 @@ pub(super) fn stream(
         e.push(("closed_captions", Value::Int(0)));
         e.push(("film_grain", Value::Int(0)));
         e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
-        // The container's ratio (`pasp`), else the one the stream signals.
+        // The container's ratio (`pasp`, else the track header's size), else
+        // the one the stream signals.
         let header = header_aspect(track.presentation_size, &matrix, w, h);
-        let aspect = d.pixel_aspect.or(info.sar.ratio()).or(header).or_else(|| {
+        let stated = d.pixel_aspect.filter(|(h, v)| *h > 0 && *v > 0);
+        let aspect = stated.or(header).or(info.sar.ratio()).or_else(|| {
             (d.codec == Codec::Av1 && d.parameter_set_size.is_some()).then_some((1, 1))
         });
         let (sar, dar) = match (aspect, w, h) {
@@ -2385,6 +2451,12 @@ const RATE_TIMES: std::ops::Range<usize> = 3..99;
 /// 17 to 21 frames only those after the 4th time.
 const RATE_SKIP_FROM: usize = 17;
 
+/// From how many of a fragmented track's first decode times `ffprobe`
+/// guesses the rate: 20, or 40 in a time base coarser than 1/2,000 s.
+fn fragment_rate_times(timescale: u32) -> usize {
+    if timescale < 2_000 { 40 } else { 20 }
+}
+
 /// Below how many intervals a second the step every interval of the
 /// window is a whole number of is the rate itself: crafted files whose
 /// intervals share a step of 181 ticks of a 90 kHz clock (497 a second)
@@ -2426,27 +2498,41 @@ pub(super) fn video_rates(
             "1/0".to_owned()
         }
     } else {
+        // An H.264 field, or an H.265 picture.
         let tick = info
             .frame_rate
-            .filter(|_| codec_name(movie, track).as_deref() == Some("h264"))
-            .map(|(n, d)| (n, d / 2));
-        real_rate(&head.decode_times, track.timescale, tick).unwrap_or_else(|| "0/0".to_owned())
+            .and_then(|(n, d)| match codec_name(movie, track).as_deref() {
+                Some("h264") => Some((n, d / 2)),
+                Some("hevc") => Some((n, d)),
+                _ => None,
+            });
+        let read = if movie.has_fragments() {
+            let first = fragment_rate_times(track.timescale);
+            head.decode_times.get(..first)
+        } else {
+            None
+        };
+        real_rate(read.unwrap_or(&head.decode_times), track.timescale, tick)
+            .unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
 
 /// `r_frame_rate`, `ffprobe`'s guess at the base frame rate, from the
 /// decode times of [`RATE_TIMES`]: the rate of the step every interval
-/// is a whole number of when that is a slow one ([`STEP_RATES`]), else
-/// the estimate the
+/// is a whole number of when that is a slow one ([`STEP_RATES`]) and the
+/// track has [`RATE_SKIP_FROM`] frames (shorter crafted tracks report a
+/// standard rate near it), else the estimate the
 /// Matroska builder uses too (`mkv::estimate_rate`: the exact rate of
 /// equal intervals, else the standard rate whose grid the times fit). When
-/// no standard rate fits uneven intervals it is the rate of the H.264
+/// no standard rate fits uneven intervals it is the rate of the H.264 or H.265
 /// clock's `tick` (`time_scale` over `num_units_in_tick`), else of the
 /// timescale: crafted files whose intervals share a step of 30 to 180
 /// ticks of a 90 kHz clock report `90000/1` without timing in their
 /// sequence parameter sets, and with it, whatever the step, the rate of
-/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000).
+/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000),
+/// unless that is above the timescale (1 in 12,801 on a 12,800 Hz clock
+/// reports `12800/1`).
 fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
@@ -2462,13 +2548,30 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
             _ => None,
         })
         .fold(0, compat::gcd);
-    if step > 0 && u64::from(timescale) < STEP_RATES.saturating_mul(step) {
+    if times.len() >= RATE_SKIP_FROM
+        && step > 0
+        && u64::from(timescale) < STEP_RATES.saturating_mul(step)
+    {
         return rate(u64::from(timescale), step);
     }
-    match super::mkv::estimate_rate(window, (1, i64::from(timescale.max(1))))? {
+    let tb = (1, i64::from(timescale.max(1)));
+    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5]);
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let guess = match estimate(all)? {
+        super::mkv::Estimate::Base(_, _, false) => estimate(
+            times
+                .get(..super::mkv::rate_window(times, tb))
+                .unwrap_or(times),
+        )?,
+        guess => guess,
+    };
+    match guess {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
-            let (n, d) = tick.unwrap_or((u64::from(timescale), 1));
+            let ticks = (u64::from(timescale), 1);
+            let (n, d) = tick
+                .filter(|(n, d)| *n <= ticks.0.saturating_mul(*d))
+                .unwrap_or(ticks);
             rate(n, d)
         }
     }
@@ -2537,7 +2640,7 @@ fn compose(track: &[i32; 9], movie: &[i32; 9]) -> [i32; 9] {
 /// that only scales, over the picture's size: none when they are the
 /// same size. Found black box on entries without `pasp`: a 640×240
 /// header over a 320×240 picture is 2:1, a 400×300 one 1:1, a matrix
-/// that doubles the width 2:1.
+/// that doubles the width 2:1, and only whole pixels of the size count.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
@@ -2548,9 +2651,9 @@ fn header_aspect(
         return None;
     };
     let (w, h) = (u128::from(w?), u128::from(h?));
-    let dw = u128::from(size.0) * u128::from(sx.unsigned_abs());
-    let dh = u128::from(size.1) * u128::from(sy.unsigned_abs());
-    if dw == 0 || dh == 0 || (dw == w << 32 && dh == h << 32) {
+    let dw = u128::from(size.0 >> 16) * u128::from(sx.unsigned_abs());
+    let dh = u128::from(size.1 >> 16) * u128::from(sy.unsigned_abs());
+    if dw == 0 || dh == 0 || (dw == w << 16 && dh == h << 16) {
         return None;
     }
     let (n, m) = (dw * h, dh * w);
@@ -2660,12 +2763,7 @@ fn output_span(
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
-    let first = match (av_start, other_start) {
-        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
-            Some(av.min(other))
-        }
-        (av, other) => av.or(other),
-    };
+    let first = super::format_start(av_start, other_start);
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))
@@ -5090,8 +5188,19 @@ mod tests {
         let uneven: Vec<i64> = (0..60).map(|i| 90 * (15 + (i * 7) % 46)).collect();
         assert_eq!(rate(&uneven, None).as_deref(), Some("90000/1"));
         assert_eq!(rate(&uneven, Some((50, 1))).as_deref(), Some("50/1"));
+        assert_eq!(rate(&uneven, Some((90_001, 1))).as_deref(), Some("90000/1"));
         // Equal intervals are their own rate.
         assert_eq!(rate(&[150; 40], Some((50, 1))).as_deref(), Some("600/1"));
+        // Slow steps are the rate of a long track; a short one has the
+        // standard rate near it.
+        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None);
+        assert_eq!(rate(&[640, 3840]).as_deref(), Some("25/3"));
+        assert_eq!(rate(&[1216, 1520]).as_deref(), Some("21/2"));
+        let mut gap = vec![656; 15];
+        gap[4] = 6560;
+        assert_eq!(rate(&gap).as_deref(), Some("293/12"));
+        gap.extend([656; 9]);
+        assert_eq!(rate(&gap).as_deref(), Some("1000/41"));
     }
 
     /// The rotations the pinned `ffprobe` printed for these matrices.

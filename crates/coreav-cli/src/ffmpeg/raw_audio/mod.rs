@@ -262,10 +262,7 @@ fn admit(
             || input_rate != 48_000
             || output_rate != 48_000
             || !report.chapters.is_empty()
-            || stream
-                .disposition
-                .iter()
-                .any(|(key, value)| *key != "default" && !matches!(value, Value::Int(0)))
+            || super::has_disposition(report, stream)
             || command.map_metadata == MapMetadata::Default
                 && super::audio::has_unpreserved_metadata(report, stream))
     {

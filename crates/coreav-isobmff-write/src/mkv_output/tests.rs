@@ -66,7 +66,7 @@ impl Fixture {
         &self,
         cadence: Option<VideoCadence>,
         stream: usize,
-        options: &OutputOptions,
+        options: &OutputOptions<'_>,
         out: &mut Vec<u8>,
     ) -> Result<OutputSummary, Error> {
         let replacements = Replacements {
@@ -104,12 +104,13 @@ impl Fixture {
     }
 }
 
-fn options() -> OutputOptions {
+fn options() -> OutputOptions<'static> {
     OutputOptions {
         matroska_source: true,
         doc_type: DocType::Matroska,
         streams: None,
-        tags: None,
+        metadata: None,
+        origin: Rational::from_int(0),
     }
 }
 

@@ -113,6 +113,14 @@ fn av1_aspect_ratios_keep_container_precedence_and_unknown_configurations() {
             Some(("3:2", "2:1")),
         ),
         (
+            "unusable",
+            CONFIG,
+            Some((0, 1)),
+            (64, 24),
+            false,
+            Some(("2:1", "8:3")),
+        ),
+        (
             "rotated",
             CONFIG,
             None,

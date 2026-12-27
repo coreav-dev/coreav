@@ -664,6 +664,26 @@ class RunIdentity(unittest.TestCase):
         self.assertTrue(all(row['run_identity_sha256'] == image.digest(manifest) for row in records))
         self.assertEqual(json.loads(self.opts.summary.read_text())['v2']['of'], 3)
 
+    def test_a_failed_capture_is_recorded_alone_and_the_other_commands_still_run(self):
+        self.acquisition_options()
+        entries = [(index, {'class': 'media', 'container': 'image', 'args': ['-i', 'INPUT', 'OUTPUT'],
+                            'output': 'out.png'}) for index in range(3)]
+        def judge(opts, index, entry, base):
+            image.require(index != 1, 'harness_failed')
+            return {**image.eb.header(index, entry), **image.registration(), 'run_identity_sha256': opts.run_identity,
+                    'counted': True, 'miss': None, 'detail': {}}
+        with mock.patch.object(image, 'validate_host'), \
+                mock.patch.object(image, 'validate_source_commit', return_value='a' * 40), \
+                mock.patch.object(image.eb, 'oracle_programs', return_value={'ffmpeg': {'verified': True}}), \
+                mock.patch.object(image.eb, 'commands', return_value=entries), \
+                mock.patch.object(image, 'judge', side_effect=judge), \
+                mock.patch.object(image.eb, 'brief', return_value=0):
+            self.assertEqual(image.cmd_run(self.opts), 0)
+        records = [json.loads(row) for row in self.opts.records.read_text().splitlines()]
+        self.assertEqual([row['counted'] for row in records], [True, False, True])
+        self.assertEqual([row.get('fault') for row in records], [None, 'Invalid:harness_failed', None])
+        self.assertEqual(json.loads(self.opts.summary.read_text())['void']['faults'], [1])
+
     def test_missing_supplemental_input_refuses_before_acquisition(self):
         self.acquisition_options()
         for name in image.eb.v2_fixture_inputs.FILES:

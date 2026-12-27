@@ -1,6 +1,5 @@
 use super::args::{AudioEncoder, Command, Encoding, MapMetadata, Muxer};
 use super::{Job, Refusal};
-use crate::ffprobe::model::Value;
 use crate::ffprobe::{Report, Stream, StreamKind};
 
 pub(super) fn plan(
@@ -74,12 +73,7 @@ pub(super) fn plan(
         ));
     }
     // Ogg has no place for a disposition, and takes every tag.
-    if command.muxer != Muxer::Mp3
-        && !command.muxer.ogg()
-        && stream
-            .disposition
-            .iter()
-            .any(|(key, value)| *key != "default" && !matches!(value, Value::Int(0)))
+    if command.muxer != Muxer::Mp3 && !command.muxer.ogg() && super::has_disposition(report, stream)
     {
         return Err(Refusal::not_native(
             "source dispositions on an audio-only encode",
