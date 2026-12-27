@@ -5300,6 +5300,60 @@ mod tests {
     #[cfg(feature = "transcode")]
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn the_start_of_an_h265_cut_passes_on_a_read_error() {
+        use crate::test_isobmff::fragments::{Fragmented, Track};
+
+        struct Failing {
+            inner: Fragmented,
+            at: Option<u64>,
+        }
+
+        impl Source for Failing {
+            fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+                self.inner.len()
+            }
+
+            fn read_exact_at(
+                &mut self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> Result<(), coreav_isobmff::Error> {
+                if Some(offset) == self.at {
+                    return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
+                }
+                self.inner.read_exact_at(offset, buf)
+            }
+        }
+
+        let limits = Limits::default();
+        let mut source = Failing {
+            inner: Fragmented::new(&[Track::H264], 1),
+            at: None,
+        };
+        let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+        let track = movie.tracks.first_mut().unwrap();
+        track.description.codec = Codec::Hevc;
+        track.description.codec_config.as_mut().unwrap().data =
+            super::super::video::hevc_test_record();
+        let track = movie.tracks.first().unwrap();
+        let mut budget = Budget::new(&limits);
+        let second = movie
+            .packets(track.index, &mut source, &limits, &mut budget)
+            .unwrap()
+            .nth(1)
+            .unwrap()
+            .unwrap();
+        assert!(shown_start(&movie, track, Some(-1), &mut source, &limits).is_ok());
+        source.at = Some(second.offset);
+        assert!(matches!(
+            shown_start(&movie, track, Some(-1), &mut source, &limits),
+            Err(coreav_isobmff::Error::Io(_))
+        ));
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn rate_probe_propagates_a_source_error_in_its_header_window() {
         use crate::test_isobmff::fragments::{Fragmented, Track};
 

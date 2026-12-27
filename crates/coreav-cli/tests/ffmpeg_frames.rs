@@ -610,6 +610,47 @@ fn packets_before_the_first_keyframe_cost_no_wait() {
     assert!(took < NO_PICTURE, "{took:?}");
 }
 
+/// Past 4 GiB of decoded pictures a file can't use the limits of a long video
+/// by packing several frames into each packet.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn several_frames_in_each_packet_end_at_the_first_limit() {
+    let Some(f) = fixture("packed-frames") else {
+        return;
+    };
+    let ivf = f.dir.join("packed.ivf");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=8192x4096:rate=25")
+            .args(["-frames:v", "1", "-c:v", "libvpx-vp9"])
+            .args(["-deadline", "realtime", "-cpu-used", "8"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&ivf),
+    );
+    // After the keyframe, 99 packets that each show it twice more.
+    let mut file = std::fs::read(&ivf).unwrap();
+    let twice = [0x88, 0x88, 0xc1, 1, 1, 0xc1];
+    file[24..28].copy_from_slice(&100u32.to_le_bytes());
+    for time in 1..100u64 {
+        file.extend(6u32.to_le_bytes());
+        file.extend(time.to_le_bytes());
+        file.extend(twice);
+    }
+    std::fs::write(&ivf, file).unwrap();
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&ivf)
+            .args(["-c", "copy"])
+            .arg(&f.input),
+    );
+    let output = f.coreav(&["-ss", "100", "-f", "rawvideo"], "-");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("exceed the packets"), "{message}");
+}
+
 #[cfg(any(feature = "native-vp9", feature = "libvpx"))]
 #[test]
 fn hidden_frames_cost_no_wait() {
