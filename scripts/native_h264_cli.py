@@ -322,13 +322,16 @@ def cavlc_slices(stream):
 
 
 def output_positions(units):
-    """The output position of each picture of a Main-profile Annex B
+    """The output position of each picture of a native Annex B
     stream, in decoding order, from its picture order count (clause 8.2.1):
     pictures before an IDR picture come before it, and pictures between two
     IDR pictures are output in order of their counts."""
     sps = next(n for n in units if n[0] & 31 == 7)
     r = syntax.rbsp(sps)
-    r.u(24), r.ue()
+    profile = r.u(24) >> 16
+    r.ue()
+    if profile == 100:
+        same((r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)), (1, 0, 0, 0, 0), '8-bit 4:2:0 without scaling matrices')
     frame_num_bits = r.ue() + 4
     poc_type = r.ue()
     lsb_bits = r.ue() + 4 if poc_type == 0 else 0
@@ -663,8 +666,10 @@ def media_clock(data, timescale, delta):
 
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
-    same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(5)], [0, 0, 0, syntax.POC_LSB_BITS - 4, syntax.reference_frames(2)], 'native SPS fixed fields with output order')
+    same(r.u(24), 0x640033, 'native SPS profile constraints and level')
+    same(r.ue(), 0, 'seq_parameter_set_id')
+    same((r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)), (1, 0, 0, 0, 0), '8-bit 4:2:0 without scaling matrices')
+    same([r.ue() for _ in range(4)], [0, 0, syntax.POC_LSB_BITS - 4, syntax.reference_frames(2)], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -970,7 +975,7 @@ def verify(args):
                                    '-show_packets', '-of', 'json', output]).stdout)
             stream, = info['streams']
             same((stream['profile'], stream['width'], stream['height'], stream['pix_fmt']),
-                 ('Main', 18, 34, 'yuv420p'), 'native output properties')
+                 ('High', 18, 34, 'yuv420p'), 'native output properties')
             same(stream['r_frame_rate'], '30/1', 'native output rate')
             same(len(info['packets']), 4, 'stored picture count')
             times = sorted(Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets'])

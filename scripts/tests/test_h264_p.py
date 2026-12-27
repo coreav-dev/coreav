@@ -39,8 +39,9 @@ def nal(header, bits):
     return b'\0\0\0\1' + bytes([header]) + escaped
 
 
-def parameters(width=16, height=16, idr=True, reorder=False, **changes):
-    fields = dict(profile=77, constraints=0x40, level=51, framebits=0, poc=2,
+def parameters(width=16, height=16, idr=True, reorder=False, eight=True, **changes):
+    """Parameter sets of the High profile, or of the Main profile without `eight`."""
+    fields = dict(profile=100 if eight else 77, constraints=0 if eight else 0x40, level=51, framebits=0, poc=2,
                   refs=1, full=0, colour=1, cabac=(1, 0), constrained=1,
                   crop_right=((width + 15) // 16 * 16 - width) // 2,
                   crop_bottom=((height + 15) // 16 * 16 - height) // 2)
@@ -49,10 +50,11 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     sps = u(f['profile'], 8) + u(f['constraints'], 8) + u(f['level'], 8)
     depth = int(reorder)
     refs = p.reference_frames(depth)
+    sps += ue(0) + (ue(1) + ue(0) * 2 + '00' if eight else '')
     if reorder:
-        sps += ue(0) + ue(f['framebits']) + ue(0) + ue(p.POC_LSB_BITS - 4) + ue(refs) + '0'
+        sps += ue(f['framebits']) + ue(0) + ue(p.POC_LSB_BITS - 4) + ue(refs) + '0'
     else:
-        sps += ue(0) + ue(f['framebits']) + ue(f['poc']) + ue(f['refs']) + '0'
+        sps += ue(f['framebits']) + ue(f['poc']) + ue(f['refs']) + '0'
     sps += ue((width + 15) // 16 - 1) + ue((height + 15) // 16 - 1) + '11'
     sps += '1' + ue(0) + ue(f['crop_right']) + ue(0) + ue(f['crop_bottom'])
     sps += '1001' + u(5, 3) + u(f['full'], 1) + '1' + u(f['colour'], 8) * 3
@@ -63,17 +65,22 @@ def parameters(width=16, height=16, idr=True, reorder=False, **changes):
     sets = b''
     for pps_id in (0, 1):
         pps = ue(pps_id) + ue(0) + u(f['cabac'][pps_id], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
-        sets += nal(0x68, pps + '1' + u(f['constrained'], 1) + '0')
+        sets += nal(0x68, pps + '1' + u(f['constrained'], 1) + '0' + ('10' + se(0) if eight else ''))
     return nal(0x67, sps) + sets
+
+
+def size_flag(cbp, eight):
+    """transform_size_8x8_flag after the coded_block_pattern code `cbp`."""
+    return '' if eight is None or not p.INTER_CBP[cbp] % 16 else str(int(eight))
 
 
 def intra(inter=False, i4=False):
     if i4:
-        return ue(5 if inter else 0) + '1' * 16 + ue(0) + ue(3)
+        return ue(5 if inter else 0) + '0' + '1' * 16 + ue(0) + ue(3)
     return ue(8 if inter else 3) + ue(0) + se(0) + '1'
 
 
-def inter(mbtype=0, subtypes=(0, 0, 0, 0), mvd=0, cbp=0, delta=0, residual='', refs=(), active=1):
+def inter(mbtype=0, subtypes=(0, 0, 0, 0), mvd=0, cbp=0, delta=0, residual='', refs=(), active=1, eight=False):
     bits = ue(mbtype)
     if mbtype in (3, 4):
         bits += ''.join(ue(s) for s in subtypes)
@@ -82,6 +89,8 @@ def inter(mbtype=0, subtypes=(0, 0, 0, 0), mvd=0, cbp=0, delta=0, residual='', r
         count = (1, 2, 2)[mbtype]
     bits += ''.join(('0' if index else '1') if active == 2 else ue(index) for index in refs)
     bits += (se(mvd) + se(0)) * count + ue(cbp)
+    if mbtype not in (3, 4) or not any(subtypes):
+        bits += size_flag(cbp, eight)
     return bits + (se(delta) + residual if cbp else '')
 
 
@@ -127,7 +136,7 @@ def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=F
     return nal((0x41 if reference else 0x01) if b else 0x65 if idr else 0x61, bits + body)
 
 
-def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reorder=False):
+def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reorder=False, eight=None):
     """I and P pictures; with `reorder`, each P picture's list 0 holds every
     reference picture before it up to the encoder's limit."""
     result, held = bytearray(), 0
@@ -136,7 +145,7 @@ def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reo
         depth = p.reorders(interval, p.B_PICTURES) if reorder else 0
         held = 0 if idr else held
         body = ''.join(items) if idr else payload(items)
-        result.extend(parameters(width, height, idr, depth)
+        result.extend(parameters(width, height, idr, depth, interval > 1 if eight is None else eight)
                       + slice_nal(frame, body, interval, qp, enabled, reorder, active=max(1, min(p.REFERENCES, held))))
         held = min(held + 1, p.reference_frames(depth) if depth else 1)
     return bytes(result)
@@ -174,9 +183,9 @@ def p_slice_with_active(frame, active):
     return slice_nal(frame, payload([inter(0, refs=(0,), active=active)]), reorder=True, active=active)
 
 
-def b_inter(mbtype, mvd=0, cbp=0):
+def b_inter(mbtype, mvd=0, cbp=0, eight=False):
     lists = sum(len(used) for used in p.cabac.B_TYPES[mbtype - 1][2]) if mbtype else 0
-    return ue(mbtype) + (se(mvd) + se(0)) * lists + ue(cbp) + (se(0) if cbp else '')
+    return ue(mbtype) + (se(mvd) + se(0)) * lists + ue(cbp) + size_flag(cbp, eight) + (se(0) if cbp else '')
 
 
 def write_forced(directory):
@@ -191,7 +200,7 @@ def write_forced(directory):
                 rows.append(f'{layout}\t{qp}\t{enabled}')
                 stem = directory / f'forced-{qp}-{enabled}-{layout}'
                 stem.with_suffix('.h264').write_bytes(stream([[intra()], [bits]], qp=qp, enabled=bool(enabled), interval=32,
-                                                             reorder=True))
+                                                             reorder=True, eight=False))
                 stem.with_suffix('.yuv').write_bytes(bytes([128]) * 768)
     (directory / 'manifest.tsv').write_text('\n'.join(rows) + '\n')
 
@@ -327,7 +336,7 @@ class Syntax(unittest.TestCase):
                 self.assertEqual(result[1]['mvcnt'], [count])
                 self.assertEqual(result[1]['modes'][mode], 1)
                 self.assertGreater(result[1]['macroblock_bits'][0], 0)
-        i4_explicit = ue(5) + ('0' + u(2, 3)) * 16 + ue(0) + ue(3)
+        i4_explicit = ue(5) + '0' + ('0' + u(2, 3)) * 16 + ue(0) + ue(3)
         self.inspect([[intra()], [i4_explicit]])
 
     def test_reference_indices_follow_the_held_reference_pictures(self):
@@ -433,14 +442,18 @@ class Syntax(unittest.TestCase):
         repeated = base + parameters() + slice_nal(1, payload([inter()]))
         with self.assertRaisesRegex(ValueError, 'NAL headers'):
             p.inspect(repeated, 16, 16, 28, 2)
-        all_intra = parameters() + slice_nal(0, intra(), interval=1)
-        changed = all_intra + parameters(full=1) + slice_nal(1, intra(), interval=1)
+        main = parameters(eight=False)
+        all_intra = main + slice_nal(0, intra(), interval=1)
+        changed = all_intra + parameters(full=1, eight=False) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical sequence parameter bytes'):
             p.inspect(changed, 16, 16, 28, 2, interval=1)
-        changed = all_intra + parameters(constrained=0) + slice_nal(1, intra(), interval=1)
+        changed = all_intra + parameters(constrained=0, eight=False) + slice_nal(1, intra(), interval=1)
         with self.assertRaisesRegex(ValueError, 'identical picture parameter bytes'):
             p.inspect(changed, 16, 16, 28, 2, interval=1)
-        p.inspect(all_intra + parameters() + slice_nal(1, intra(), interval=1), 16, 16, 28, 2, interval=1)
+        p.inspect(all_intra + main + slice_nal(1, intra(), interval=1), 16, 16, 28, 2, interval=1)
+        for data, interval in ((parameters() + slice_nal(0, intra(), interval=1), 1), (main + slice_nal(0, intra()), 20)):
+            with self.assertRaisesRegex(ValueError, 'profile constraints level'):
+                p.inspect(data, 16, 16, 28, 1, interval=interval)
         unknown = base + slice_nal(1, payload([inter()]), pps=2)
         with self.assertRaisesRegex(ValueError, 'unknown picture parameter set'):
             p.inspect(unknown, 16, 16, 28, 2)
@@ -535,7 +548,7 @@ class Residuals(unittest.TestCase):
         p.inspect(stream([[intra()], [contextual]]), 16, 16, 28, 2)
         dense_first = '0000000000001000' + '000' + '1' + '10' * 12
         dense_next = '111111' + '000' + '1' + '10' * 12
-        dense = ue(0) + '1' * 16 + ue(0) + ue(2) + se(0) + dense_first + dense_next * 15
+        dense = ue(0) + '0' + '1' * 16 + ue(0) + ue(2) + se(0) + dense_first + dense_next * 15
         adjacent_dc = ue(3) + ue(0) + se(0) + '000011'
         pictures = [[dense, adjacent_dc], [None, intra(True)]]
         parsed = p.inspect(stream(pictures, width=32), 32, 16, 28, 2)
@@ -547,6 +560,20 @@ class Residuals(unittest.TestCase):
             grid.grids[component][1] = 5
             self.assertEqual(grid.context(component, 1, 1), 4)
             self.assertEqual(grid.context(component, 0, 2), 2)
+
+    def test_transform_size_is_read_where_no_partition_is_smaller_than_8x8(self):
+        luma = '01' + '0' + '1' + '1' * 3
+        for bits, count in ((inter(cbp=2, residual=luma, eight=True), 1), (inter(cbp=2, residual=luma), 0),
+                            (inter(3, cbp=2, residual=luma, eight=True), 1), (inter(cbp=1, residual='1' + '0' + '1' + '01'), 0),
+                            (inter(3, (0, 1, 0, 0), cbp=2, residual=luma, eight=True), 0), (inter(), 0)):
+            with self.subTest(bits=bits):
+                self.assertEqual(p.inspect(stream([[intra()], [bits]]), 16, 16, 28, 2)[1]['transform_8x8'], count)
+        missing = inter(cbp=2, residual=luma, eight=None)
+        with self.assertRaises(ValueError):
+            p.inspect(stream([[intra()], [missing]]), 16, 16, 28, 2)
+        intra8 = ue(5) + '1' + '1' * 16 + ue(0) + ue(3)
+        with self.assertRaisesRegex(ValueError, 'transform_size_8x8_flag of an I_4x4 macroblock'):
+            p.inspect(stream([[intra()], [intra8]]), 16, 16, 28, 2)
 
     def test_macroblock_layer_bit_ceiling_excludes_skip_run(self):
         picture = p.Picture(16, 16, self.tables, 0)
@@ -560,7 +587,7 @@ class Residuals(unittest.TestCase):
         large_levels = ('0' * 15 + '1' + '1' * 12) * 16
         dense = '0000000000000100' + large_levels + ('111100' + large_levels) * 7
         oversized = inter(cbp=7, residual=dense)
-        self.assertEqual(len(oversized), 3653)
+        self.assertEqual(len(oversized), 3654)
         with self.assertRaisesRegex(ValueError, 'macroblock_layer bits'):
             p.inspect(stream([[intra()], [oversized]]), 16, 16, 28, 2)
 
@@ -655,7 +682,7 @@ class Compare(unittest.TestCase):
                     elif executable == 'ffprobe':
                         info = dict(width=16, height=16, pix_fmt='yuv420p', color_range='tv',
                                     color_space='bt709', color_transfer='bt709', color_primaries='bt709',
-                                    chroma_location='left', profile='Main', level=51, nb_read_frames='2')
+                                    chroma_location='left', profile='High', level=51, nb_read_frames='2')
                         for trigger, key, value in (('format', 'pix_fmt', 'rgb24'), ('range', 'color_range', 'pc'),
                                                     ('width', 'width', 18), ('metadata', 'color_space', 'bt470bg'),
                                                     ('count', 'nb_read_frames', '1')):
@@ -715,7 +742,7 @@ class Forced(unittest.TestCase):
         for entry in inventory['entries']:
             path = self.directory / entry['h264']['name']
             syntax = p.inspect(path.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32,
-                               b_pictures=p.B_PICTURES)
+                               b_pictures=p.B_PICTURES, eight=False)
             p.forced_layout(syntax, entry['layout'])
         data = path.read_bytes()
         path.write_bytes(data[:-1] + bytes([data[-1] ^ 0xff]))
@@ -758,7 +785,7 @@ class Forced(unittest.TestCase):
         path.write_bytes(original)
         for layout, bits in ((0, inter(1)), (7, inter(3, (3, 2, 1, 0)))):
             path = self.directory / f'forced-10-0-{layout}.h264'
-            path.write_bytes(stream([[intra()], [bits]], qp=10, interval=32, reorder=True))
+            path.write_bytes(stream([[intra()], [bits]], qp=10, interval=32, reorder=True, eight=False))
             entry = next(e for e in p.forced_inventory(self.directory)['entries']
                          if (e['layout'], e['qp'], e['deblocking']) == (layout, 10, 0))
             with patch.object(p.g1, 'capture') as capture, self.assertRaisesRegex(ValueError, 'emitted partition layout'):
@@ -807,7 +834,7 @@ class Forced(unittest.TestCase):
                         self.assertTrue(result['conforming'])
                         self.assertEqual(result['modes']['P_L0_16x16'], 1)
                         oracles.assert_called_once_with(p.g1.test_oracle.Oracle(self.root / 'ffmpeg', self.root / 'ffprobe'), self.root / 'ldecod',
-                                                       stream_path, stream_path.with_suffix('.yuv'), output, 16, 16, 2)
+                                                       stream_path, stream_path.with_suffix('.yuv'), output, 16, 16, 2, 'Main')
                     else:
                         with self.assertRaises((ValueError, subprocess.SubprocessError)):
                             p.compare_forced(*args)
