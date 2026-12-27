@@ -194,6 +194,10 @@ pub(super) struct Prediction {
 }
 
 impl Prediction {
+    pub(super) fn predicted(&self) -> &Tile {
+        &self.luma
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             luma: Tile::empty(),
@@ -1020,7 +1024,8 @@ impl Decision<'_> {
     }
 
     /// Refines the levels of `candidate` with rates that add up over its
-    /// blocks: the static rates of this decision's context states.
+    /// blocks: the static rates of this decision's context states. Luma
+    /// levels of the 8x8 transform stay as [`Decision::eight`] chose them.
     pub(super) fn refine_levels(
         &self,
         candidate: &mut Candidate,
@@ -1086,7 +1091,7 @@ impl Decision<'_> {
                 )?;
             }
         }
-        if AC_COORDINATES != 0 {
+        if AC_COORDINATES != 0 && !candidate.luma.eight {
             let quant = prediction.quant(self.qp, false)?;
             for (k, forward) in forwards.iter().enumerate() {
                 let separate_dc = prediction.mode == LumaPrediction::Sixteen;
@@ -1274,6 +1279,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -1313,6 +1319,7 @@ mod tests {
                             p_slice: true,
                             b_slice: false,
                             active: [1, 0],
+                            eight: false,
                         };
                         let mut written = Bits::new(usize::MAX);
                         let written_state = macroblock(
@@ -1382,6 +1389,7 @@ mod tests {
                     p_slice: false,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,

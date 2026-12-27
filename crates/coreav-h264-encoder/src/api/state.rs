@@ -354,31 +354,34 @@ fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
 
 #[test]
 fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
-    for (sequence, settings, caps) in [
-        (".....#...#...##.....x.", (16, 32, 250), 1380..1580),
-        (".....#.#.#.#x...", (16, 32, 250), 1360..1580),
-        (".....#.#.#.xx...", (16, 32, 250), 1360..1700),
-        // Codes at the end only when n and x are not split before.
-        (
-            "..#...#...#.................nx..",
-            (10, 16, 250),
-            1370..1420,
-        ),
-        ("..#...#...#.................nx..", (16, 16, 250), 830..880),
-        // The last call codes x.
-        (".....#.#.#.#x", (16, 16, 250), 1340..1370),
-        // The lengths of runs differ after the IDR picture too.
-        ("......#...#...#...##....", (16, 16, 16), 1020..1320),
-    ] {
-        let step = (caps.len() / 5).max(10);
-        let mut both = 0;
-        for cap in caps.step_by(step) {
-            let [without, with] =
-                [true, false].map(|forget| codes(sequence, settings, cap, forget));
-            assert!(with || !without, "{sequence} {cap}");
-            both += usize::from(with && without);
+    for (main, late) in [(true, 1370..1420), (false, 1480..1530)] {
+        crate::tests::MAIN_PROFILE.set(main);
+        for (sequence, settings, caps) in [
+            (".....#...#...##.....x.", (16, 32, 250), 1380..1580),
+            (".....#.#.#.#x...", (16, 32, 250), 1360..1580),
+            (".....#.#.#.xx...", (16, 32, 250), 1360..1700),
+            // Codes at the end only when n and x are not split before.
+            (
+                "..#...#...#.................nx..",
+                (10, 16, 250),
+                late.clone(),
+            ),
+            ("..#...#...#.................nx..", (16, 16, 250), 830..880),
+            // The last call codes x.
+            (".....#.#.#.#x", (16, 16, 250), 1340..1370),
+            // The lengths of runs differ after the IDR picture too.
+            ("......#...#...#...##....", (16, 16, 16), 1020..1320),
+        ] {
+            let step = (caps.len() / 5).max(10);
+            let mut both = 0;
+            for cap in caps.step_by(step) {
+                let [without, with] =
+                    [true, false].map(|forget| codes(sequence, settings, cap, forget));
+                assert!(with || !without, "{sequence} {cap}");
+                both += usize::from(with && without);
+            }
+            assert!(both > 1, "{sequence} {both}");
         }
-        assert!(both > 1, "{sequence} {both}");
     }
 }
 
@@ -498,8 +501,8 @@ fn an_outer_b_picture_that_a_kept_flash_moves_within_its_group_is_not_refused() 
         );
     }
     // Only a coarser middle picture of three fits here.
-    let frames = noisy("..%......#.....%.....nnX..", (16, 16), 6, 2);
-    assert!(fits(&frames, settings_of(16, 16, 10, 32), 69, false));
+    let frames = noisy("..%......#.....%.....nnX..", (16, 16), 6, 9);
+    assert!(fits(&frames, settings_of(16, 16, 10, 32), 76, false));
 }
 
 #[test]
@@ -523,6 +526,101 @@ fn a_stream_that_fits_without_coarser_pictures_has_none() {
         }
     }
     assert!(same > 100, "{same}");
+}
+
+#[test]
+fn choosing_the_transform_size_refuses_no_picture_that_fits_without_it() {
+    let bytes = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+    let (mut intra, mut inter) = (0, 0);
+    for seed in 1..=60 {
+        let sequence = ["nn", "n..n", ".nnnn", "..XnX", ".#..n#nn"][seed as usize % 5];
+        let (qp, interval) = (
+            [10, 14, 20][seed as usize % 3],
+            [2, 5, 250][seed as usize % 4 % 3],
+        );
+        let size = [(32, 32), (64, 48)][seed as usize % 2];
+        let frames = noisy(sequence, size, 8 + seed as usize % 25, seed);
+        let mut settings = settings_of(size.0, size.1, qp, interval);
+        if seed % 7 == 0 {
+            settings.rate_mode = RateMode::Crf(qp);
+        }
+        let units = |cap: usize, threads: usize| -> Result<Vec<AccessUnit>> {
+            let limits = Limits {
+                access_unit_bytes: cap,
+                ..Limits::default()
+            };
+            let mut encoder = Encoder::with_threads(settings, limits, threads)?;
+            let mut units = Vec::new();
+            for frame in &frames {
+                units.extend(encoder.encode(picture(frame, size.0, size.1))?);
+            }
+            units.extend(encoder.finish()?);
+            assert_eq!(encoder.limits.access_unit_bytes, cap);
+            Ok(units)
+        };
+        let largest = |units: &[AccessUnit]| units.iter().map(bytes).max().unwrap();
+        crate::tests::MAIN_PROFILE.set(true);
+        let without = units(1_000_000, 1).unwrap();
+        let cap = largest(&without);
+        // Below its size, the pictures are coded again for size. The larger
+        // parameter sets matter too much where the pictures are tiny.
+        let smaller = units(cap - 1, 1)
+            .ok()
+            .map(|units| largest(&units))
+            .filter(|cap| *cap > 300);
+        crate::tests::MAIN_PROFILE.set(false);
+        let with = units(1_000_000, 1).unwrap();
+        let sets = |units: &[AccessUnit]| units[0].nals[..units[0].nals.len() - 1].concat().len();
+        assert!(sets(&with) < sets(&without) + TRANSFORM_SET_BYTES);
+        match with.iter().find(|unit| bytes(unit) > cap) {
+            Some(unit) if unit.nals.len() > 1 => intra += 1,
+            Some(_) => inter += 1,
+            None => {}
+        }
+        for cap in [Some(cap), smaller].into_iter().flatten() {
+            let mut fitting =
+                units(cap, 1).unwrap_or_else(|error| panic!("{seed}, {cap}: {error:?}"));
+            assert!(largest(&fitting) <= cap, "{seed}");
+            for (unit, other) in fitting.iter().zip(units(cap, 3).unwrap()) {
+                assert!(unit.nals == other.nals, "{seed}");
+            }
+            let nals: Vec<_> = fitting.iter().flat_map(|unit| unit.nals.clone()).collect();
+            fitting.sort_by_key(|unit| unit.presentation);
+            let shown: Vec<_> = fitting
+                .into_iter()
+                .map(|unit| unit.reconstruction)
+                .collect();
+            assert!(decoded_pictures(&nals) == shown, "{seed}");
+        }
+    }
+    assert!(intra > 5 && inter > 5, "{intra} {inter}");
+}
+
+#[test]
+fn choosing_the_transform_size_refuses_no_macroblock_that_fits_without_it() {
+    // A macroblock of the first picture takes 3200 bits without the flag of
+    // the transform size.
+    for seed in [588, 14_668, 36_362, 45_348] {
+        let mut random = Random(seed * 7919 + 1);
+        assert_eq!(random.below(3), 2);
+        let (qp, spread) = (10 + random.below(3) as u8, 100 + random.below(40));
+        let base = random.below(256 - spread);
+        let frames: Vec<Vec<u8>> = (0..2)
+            .map(|_| {
+                (0..32 * 32 * 3 / 2)
+                    .map(|_| (base + random.below(spread)) as u8)
+                    .collect()
+            })
+            .collect();
+        let [without, with] = [true, false].map(|main| {
+            crate::tests::MAIN_PROFILE.set(main);
+            let nals = coded(&frames, settings_of(32, 32, qp, 250), 1_000_000, |_| ());
+            decoded_pictures(&nals.unwrap())
+        });
+        assert_eq!(with.len(), 2, "{seed}");
+        // It is coded as without the transform, not coarser or for size.
+        assert!(with[0] == without[0], "{seed}");
+    }
 }
 
 fn settings_of(width: usize, height: usize, qp: u8, idr_interval: u32) -> Settings {

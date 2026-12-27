@@ -17,6 +17,7 @@ scalar = ["coreav-h264-encoder/scalar"]
 libfuzzer-sys = "0.4"
 coreav-h264-encoder = { path = "..", features = ["full"] }
 coreav-kernels-h264 = { path = "../../coreav-kernels-h264" }
+coreav-tables-h264 = { path = "../../coreav-tables-h264" }
 
 [[bin]]
 name = "sad"

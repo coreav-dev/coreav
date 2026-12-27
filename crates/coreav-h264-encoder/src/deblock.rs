@@ -45,6 +45,13 @@ pub(crate) fn nonzero(counts: &[u8; 16]) -> u16 {
         .fold(0, |mask, (i, &count)| mask | (u16::from(count != 0) << i))
 }
 
+/// `nonzero` with every block of an 8x8 block set that has one set.
+pub(crate) fn widened(nonzero: u16) -> u16 {
+    let any = nonzero | nonzero >> 1 | nonzero >> 4 | nonzero >> 5;
+    let any = any & 0x0505;
+    any | any << 1 | any << 4 | any << 5
+}
+
 fn far(p: &Mv, q: &Mv) -> u16 {
     let apart = |d: i32| d.wrapping_add(3) as u32 > 6;
     u16::from(apart(q.x.wrapping_sub(p.x)) | apart(q.y.wrapping_sub(p.y)))

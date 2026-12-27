@@ -11,6 +11,8 @@ mod kernels;
 mod simd;
 #[path = "../../src/transform.rs"]
 mod transform;
+#[path = "../../src/transform8.rs"]
+mod transform8;
 
 fuzz_target!(|data: &[u8]| {
     let len = usize::from(data.first().copied().unwrap_or(0) % 20);
@@ -42,7 +44,27 @@ fuzz_target!(|data: &[u8]| {
     four(data.get(3..).unwrap_or_default());
     averaged(data.get(3..).unwrap_or_default());
     quarter(data);
+    forward8(data);
 });
+
+fn forward8(data: &[u8]) {
+    let byte = |i| data.get(i).copied().unwrap_or(0);
+    let stride = 8 + usize::from(byte(0) % 40);
+    let at = usize::from(byte(1) % 32);
+    let short = usize::from(byte(2) % 4);
+    let plane = |k: usize| -> Vec<u8> {
+        let len = at + 7 * stride + 8 - usize::from(short == k);
+        (0..len).map(|i| byte(3 + k * 67 + i)).collect()
+    };
+    let (a, b) = (plane(0), plane(1));
+    let scalar = transform8::forward_scalar(&a[at..], &b[at..], stride);
+    assert_eq!(scalar.is_ok(), short > 1);
+    assert_eq!(kernels::forward8(&a, &b, at, stride), scalar);
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = simd::Avx2::detect() {
+        assert_eq!(simd.forward8(&a[at..], &b[at..], stride), scalar.ok());
+    }
+}
 
 fn quarter(data: &[u8]) {
     let byte = |i| data.get(i).copied().unwrap_or(0);

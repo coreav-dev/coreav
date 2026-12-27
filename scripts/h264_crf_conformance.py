@@ -70,7 +70,8 @@ def main():
                 syntax = p.inspect(stream.read_bytes(), width, height, crf, frames, deblocking, interval,
                                    picture_qps=qps, b_picture_qps=b_qps, b_pictures=p.B_PICTURES)
                 p.g1.same_planes(recon, own, len(raw))
-                p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames)
+                p.decode_oracles(tools, args.jm.resolve(), stream, recon, case, width, height, frames,
+                                 'High' if interval > 1 else 'Main')
                 (case / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
                 selected = {picture['frame']: picture['qp'] for picture in syntax}
                 rows.append(dict(width=width, height=height, crf=crf, frames=frames,

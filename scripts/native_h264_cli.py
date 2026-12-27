@@ -92,8 +92,9 @@ def avc_configuration(record):
     5.3.3.1) that do not depend on the coded samples, after checking the
     rest against its own parameter sets: configurationVersion 1, the
     reserved bits, profile, compatibility and level equal to bytes 1 to 3 of
-    every SPS, NAL-unit types 7 and 8, and nothing after the PPS list for
-    the profiles that carry no extension."""
+    every SPS, NAL-unit types 7 and 8, and after the PPS list nothing for
+    the profiles that carry no extension, or otherwise the chroma format and
+    bit depths of its SPS and no SPS extension."""
     def fail(reason):
         raise ValueError(f'avcC: {reason}')
 
@@ -120,9 +121,9 @@ def avc_configuration(record):
             at += 2 + size
     if not any(n[0] & 31 == 7 for n in sets) or not any(n[0] & 31 == 8 for n in sets):
         fail('missing SPS or PPS')
-    if record[1] in (66, 77, 88) and at != len(record):
+    if bytes(record[at:]) != matroska.avc_extension(next(n for n in sets if n[0] & 31 == 7)):
         fail('bytes after the PPS list')
-    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0])) + bytes(record[at:])
+    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0]))
 
 
 def edit_without_media_time(body):
@@ -310,25 +311,28 @@ def coded_pictures(units):
 
 
 def cavlc_slices(stream):
-    """The slices of an Annex B stream that refer to the CAVLC picture
-    parameter set, 1."""
+    """The slices of an Annex B stream that refer to a CAVLC picture
+    parameter set, 1 or 3."""
     count = 0
     for unit in annexb_units(stream):
         if unit[0] & 31 in (1, 5):
             r = syntax.rbsp(syntax.cabac.strip_zero_words(unit)[0])
             r.ue(), r.ue()
-            count += r.ue() == 1
+            count += r.ue() in (1, 3)
     return count
 
 
 def output_positions(units):
-    """The output position of each picture of a Main-profile Annex B
+    """The output position of each picture of a native Annex B
     stream, in decoding order, from its picture order count (clause 8.2.1):
     pictures before an IDR picture come before it, and pictures between two
     IDR pictures are output in order of their counts."""
     sps = next(n for n in units if n[0] & 31 == 7)
     r = syntax.rbsp(sps)
-    r.u(24), r.ue()
+    profile = r.u(24) >> 16
+    r.ue()
+    if profile == 100:
+        same((r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)), (1, 0, 0, 0, 0), '8-bit 4:2:0 without scaling matrices')
     frame_num_bits = r.ue() + 4
     poc_type = r.ue()
     lsb_bits = r.ue() + 4 if poc_type == 0 else 0
@@ -663,8 +667,10 @@ def media_clock(data, timescale, delta):
 
 def sps_metadata(nal):
     r = syntax.rbsp(nal)
-    same(r.u(24), 0x4d4033, 'native SPS profile constraints and level')
-    same([r.ue() for _ in range(5)], [0, 0, 0, syntax.POC_LSB_BITS - 4, syntax.reference_frames(2)], 'native SPS fixed fields with output order')
+    same(r.u(24), 0x640033, 'native SPS profile constraints and level')
+    same(r.ue(), 0, 'seq_parameter_set_id')
+    same((r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)), (1, 0, 0, 0, 0), '8-bit 4:2:0 without scaling matrices')
+    same([r.ue() for _ in range(4)], [0, 0, syntax.POC_LSB_BITS - 4, syntax.reference_frames(2)], 'native SPS fixed fields with output order')
     same(r.u(1), 0, 'frame number gaps')
     r.ue()
     r.ue()
@@ -970,7 +976,7 @@ def verify(args):
                                    '-show_packets', '-of', 'json', output]).stdout)
             stream, = info['streams']
             same((stream['profile'], stream['width'], stream['height'], stream['pix_fmt']),
-                 ('Main', 18, 34, 'yuv420p'), 'native output properties')
+                 ('High', 18, 34, 'yuv420p'), 'native output properties')
             same(stream['r_frame_rate'], '30/1', 'native output rate')
             same(len(info['packets']), 4, 'stored picture count')
             times = sorted(Fraction(p['pts']) * Fraction(stream['time_base']) for p in info['packets'])
