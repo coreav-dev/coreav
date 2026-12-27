@@ -1562,6 +1562,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         skip_leading_silence: false,
         trim_last_packet: false,
         strict: false,
+        gaps: coreav_audio::Gaps::Join,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

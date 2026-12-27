@@ -8,8 +8,8 @@ use crate::aac::{self, AacDecoder};
 use crate::conversion::Plan;
 use crate::convert::{default_mask, interleave};
 use crate::decode::{
-    Codec, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary, Timeline,
-    part, scale,
+    Codec, Gaps, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary,
+    Timeline, jump_in, part, scale,
 };
 use crate::flac::{FlacDecoder, StreamInfo};
 use crate::mp3::{self, Mp3Decoder};
@@ -352,6 +352,17 @@ pub(crate) struct Trim {
     pub(crate) end: u64,
     /// The duration the packet ends at when it decodes to more.
     pub(crate) declared: Option<Duration>,
+    /// When the container says the packet starts.
+    pub(crate) time: Option<Time>,
+}
+
+/// A packet's start.
+#[derive(Clone, Copy)]
+pub(crate) struct Time {
+    /// Samples from the first packet's start.
+    pub(crate) at: u64,
+    /// The samples a tick of the container's clock lasts, rounded up.
+    pub(crate) tick: u64,
 }
 
 /// A packet's duration in an MP4 track.
@@ -560,6 +571,16 @@ pub(crate) enum Piece {
     Media { from: u64, to: u64 },
 }
 
+/// What [`Output::emit`] writes.
+#[derive(Clone, Copy)]
+enum Samples<'a> {
+    /// These, interleaved.
+    Decoded(&'a [u8]),
+    Silence,
+    /// Nothing: they only take time.
+    Missing,
+}
+
 /// The accounting of a request: what was decoded and written, the
 /// trimming, the limits and the warnings.
 pub(crate) struct Output {
@@ -573,10 +594,20 @@ pub(crate) struct Output {
     media_start: Option<u64>,
     /// The spans of silence the empty edits wrote.
     silence: Vec<SilenceSpan>,
-    /// Samples per channel decoded so far, before trimming.
+    /// Where the next packet starts in the media, in samples per channel from
+    /// the first one: those decoded so far, before trimming, and the jumps.
     decoded: u64,
     /// Samples per channel of the output so far, wanted by the sink or not.
     written: u64,
+    /// When the next sample is presented: `written` and the jumps.
+    at: u64,
+    /// Samples per channel the sink got.
+    sent: u64,
+    gaps: Gaps,
+    /// Whether samples were left out and the output is still behind.
+    late: bool,
+    /// Samples per channel of the gaps too long to keep.
+    closed: u64,
     /// The samples per channel of the output the sink wants.
     wanted: Range<u64>,
     packets: u64,
@@ -626,7 +657,11 @@ impl Output {
         let frames = trim.declared.map_or(frames, |declared| {
             declared.keeps(self.decoded, frames, rate)
         });
-        let start = trim.start.min(frames);
+        let late = match trim.time {
+            Some(time) => self.follow(time, sink)?,
+            None => 0,
+        };
+        let start = trim.start.saturating_add(late).min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
             let frame =
@@ -636,16 +671,67 @@ impl Output {
                 .saturating_mul(frame);
             bytes.get(offset..).unwrap_or_default()
         });
-        self.emit(kept, bytes, sink)
+        self.emit(kept, bytes.map_or(Samples::Silence, Samples::Decoded), sink)
     }
 
-    /// Writes what the timeline keeps of a packet's `frames` samples per
-    /// channel: `bytes` holds them interleaved, or `None` writes silence.
+    /// Goes to the time a packet starts at ([`Gaps`]), and returns how many
+    /// of its first samples to leave out. A gap that would take the output
+    /// past `max_output_samples` is closed.
+    fn follow(&mut self, time: Time, sink: &mut dyn Sink) -> Result<u64, Error> {
+        let to = time.at.saturating_sub(self.closed);
+        let off = to.abs_diff(self.decoded);
+        let kept = match self.gaps {
+            Gaps::Join => return Ok(0),
+            Gaps::Fill if !self.late => time
+                .tick
+                .max(u64::from(self.format.sample_rate) * 20 / 1000),
+            Gaps::Report | Gaps::Fill => time.tick,
+        };
+        self.late = false;
+        if off <= kept {
+            return Ok(0);
+        }
+        if to > self.decoded {
+            let end = self.at.saturating_add(off);
+            let samples = end.saturating_mul(u64::from(self.output.channels));
+            if samples > self.limits.max_output_samples {
+                self.closed = self.closed.saturating_add(off);
+                return Ok(0);
+            }
+            let gap = match self.gaps {
+                Gaps::Fill => Samples::Silence,
+                Gaps::Join | Gaps::Report => Samples::Missing,
+            };
+            self.emit(off, gap, sink)?;
+        } else if self.gaps == Gaps::Fill {
+            self.late = true;
+            return Ok(off);
+        } else {
+            if let Some(Piece::Media { from, .. }) = self.plan.front() {
+                let back = self.decoded.saturating_sub(to.max(*from)).min(self.at);
+                self.jump(-i64::try_from(back).unwrap_or(i64::MAX), sink)?;
+            }
+            self.decoded = to;
+        }
+        Ok(0)
+    }
+
+    /// Moves the time of the next sample.
+    fn jump(&mut self, samples: i64, sink: &mut dyn Sink) -> Result<(), Error> {
+        let wanted = jump_in(self.at, samples, &self.wanted);
+        self.at = self.at.saturating_add_signed(samples);
+        if wanted != 0 {
+            sink.jump(wanted)?;
+        }
+        Ok(())
+    }
+
+    /// Writes what the timeline keeps of `frames` samples per channel.
     /// Silence of the empty edits it reaches is written before or after.
     fn emit(
         &mut self,
         frames: u64,
-        bytes: Option<&[u8]>,
+        samples: Samples<'_>,
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
         let start = self.decoded;
@@ -660,10 +746,18 @@ impl Output {
                 Piece::Media { from, to } => {
                     let (first, last) = (start.max(from), end.min(to));
                     if first < last {
-                        if self.media_start.is_none() {
-                            self.media_start = Some(self.written);
+                        let count = last - first;
+                        let bytes = match samples {
+                            Samples::Decoded(bytes) => Some(Some(bytes)),
+                            Samples::Silence => Some(None),
+                            Samples::Missing => None,
+                        };
+                        if let Some(bytes) = bytes {
+                            self.media_start.get_or_insert(self.written);
+                            self.write(bytes, first - start, count, sink)?;
+                        } else {
+                            self.jump(i64::try_from(count).unwrap_or(i64::MAX), sink)?;
                         }
-                        self.write(bytes, first - start, last - first, sink)?;
                     }
                     if end < to {
                         break;
@@ -718,9 +812,12 @@ impl Output {
         if total > self.limits.max_output_samples {
             return Err(Error::LimitExceeded(LimitKind::OutputSamples));
         }
-        let (passed, count) = part(self.written, count, &self.wanted);
+        let (passed, wanted) = part(self.at, count, &self.wanted);
         let offset = offset.saturating_add(passed);
         self.written = written;
+        self.at = self.at.saturating_add(count);
+        self.sent = self.sent.saturating_add(wanted);
+        let count = wanted;
         if count == 0 {
             return Ok(());
         }
@@ -1000,6 +1097,11 @@ impl<'scope> Stream<'scope> {
                 silence: Vec::new(),
                 decoded: 0,
                 written: 0,
+                at: 0,
+                sent: 0,
+                gaps: options.gaps,
+                late: false,
+                closed: 0,
                 wanted: 0..u64::MAX,
                 packets: 0,
                 last_frames: 0,
@@ -1066,7 +1168,8 @@ impl<'scope> Stream<'scope> {
         }
         let frame = self.worker.packet_frames().unwrap_or(0);
         self.out.packets += count;
-        self.out.emit(count.saturating_mul(frame), None, sink)
+        self.out
+            .emit(count.saturating_mul(frame), Samples::Silence, sink)
     }
 
     /// Whether the last packet was left out because it needs a packet passed
@@ -1143,6 +1246,11 @@ impl<'scope> Stream<'scope> {
             return Err(Error::Unsupported("audio padding on reframed packets"));
         }
         let result = if passes {
+            // Frames cut before it leave the packet's time unknown.
+            let trim = Trim {
+                time: trim.time.filter(|_| !self.reframed),
+                ..trim
+            };
             // After frames were cut, `decode_mp4` no longer stops by
             // timestamps: a whole packet past `end` is dropped here.
             if self.end.is_some_and(|end| self.position >= end) {
@@ -1315,7 +1423,7 @@ impl<'scope> Stream<'scope> {
             stream: out.format,
             output: out.output,
             packets: out.packets,
-            samples: part(0, out.written, &out.wanted).1,
+            samples: out.sent,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,
