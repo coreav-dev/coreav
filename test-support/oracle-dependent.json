@@ -420,8 +420,16 @@
     "cover_pictures_list_the_fields_the_pinned_ffmpeg_lists"
   ],
   "crates/coreav-cli/tests/ffprobe_format_span.rs": [
+    "a_printed_start_before_zero_does_not_change_copy_planning",
+    "an_index_past_the_samples_does_not_lengthen_a_fragmented_cut",
+    "an_index_that_ends_early_does_not_shorten_a_fragmented_cut",
+    "an_unreadable_index_stops_neither_ffprobe_nor_a_copy",
+    "cuts_with_sound_as_pcm_or_a_time_code_keep_the_pinned_duration",
     "format_output_counts_all_cover_picture_streams",
-    "output_span_does_not_change_copy_planning_or_trimmed_bytes"
+    "fragmented_cuts_print_the_pinned_start_and_duration",
+    "negative_composition_offsets_keep_the_start_of_the_edit_list",
+    "output_span_does_not_change_copy_planning_or_trimmed_bytes",
+    "tracks_in_separate_fragments_print_the_pinned_duration"
   ],
   "crates/coreav-cli/tests/ffprobe_iso_tags.rs": [
     "tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them",

@@ -20,8 +20,9 @@ mod text_movie;
 #[path = "../../coreav-mpegts/tests/common/mod.rs"]
 mod ts;
 
+use common::fragments::{Fragmented, Track};
 use coreav_cli::{ffprobe, native};
-use coreav_isobmff::{BufferedSource, SliceSource};
+use coreav_isobmff::{BufferedSource, SliceSource, Source};
 use coreav_wasm::ops::{self, Failure, Operation, edge_limits};
 use serde_json::Value;
 
@@ -29,6 +30,24 @@ const COMMAND: [&str; 5] = ["-of", "json", "-show_format", "-show_streams", "inp
 
 fn movie() -> Vec<u8> {
     common::av_movie_with(common::aac_entry(), false)
+}
+
+/// A fragmented movie whose edit list starts 256 ticks into its first frame.
+fn fragmented_cut() -> Vec<u8> {
+    let mut source = Fragmented::new(&[Track::H264], 3);
+    let mut bytes = vec![0; usize::try_from(source.len().unwrap()).unwrap()];
+    source.read_exact_at(0, &mut bytes).unwrap();
+    let edit = common::u32s(&[1, 0, 256, 0x0001_0000]);
+    let edit = common::bx(b"edts", &common::full(b"elst", 0, 0, &edit));
+    let find = |kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap() - 4;
+    let (moov, trak) = (find(b"moov"), find(b"trak"));
+    for at in [moov, trak] {
+        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let size = size + u32::try_from(edit.len()).unwrap();
+        bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    bytes.splice(trak + 8..trak + 8, edit);
+    bytes
 }
 
 fn transport_stream() -> Vec<u8> {
@@ -97,6 +116,16 @@ fn ffprobe_prints_what_the_command_prints() {
         assert_eq!(value["format"]["filename"], name.as_str(), "{kind}");
         assert!(!value["streams"].as_array().unwrap().is_empty(), "{kind}");
     }
+}
+
+#[test]
+fn ffprobe_prints_the_start_of_a_fragmented_cut() {
+    let bytes = fragmented_cut();
+    let got = document("ffprobe", &bytes, "").ok().unwrap();
+    assert_eq!(got, command_stdout(&bytes, "-"));
+    let value: Value = got.parse().unwrap();
+    assert_eq!(value["streams"][0]["start_pts"], -256);
+    assert_eq!(value["format"]["start_time"], "-0.020000");
 }
 
 #[test]

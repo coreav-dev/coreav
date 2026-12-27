@@ -744,3 +744,85 @@ fn a_small_cache_is_routed_before_the_walk() {
         r.route
     );
 }
+
+#[test]
+fn segment_indexes_after_the_first_fragment_are_read_on_request() {
+    let layout = Layout {
+        fragments: 3,
+        sidx: None,
+        ..Layout::default()
+    };
+    let limits = Limits::default();
+    let mut data = head();
+    let mut fragments = Vec::new();
+    for i in 0..layout.fragments {
+        let media = fragment(&layout, i);
+        data.extend(sidx(0, 1, 0, &[(media.len() as u32, 100 + i)]));
+        fragments.push(data.len() as u64);
+        data.extend(media);
+    }
+    let movie = probe(SliceSource::new(&data), &limits, &Allowlist::default()).unwrap();
+    assert_eq!(movie.segment_indexes.len(), 1);
+    let found = movie
+        .read_segment_indexes(SliceSource::new(&data), &limits)
+        .unwrap();
+    assert_eq!(found.fragments, fragments);
+    let (at, last) = found.last[0].as_ref().unwrap();
+    assert!(fragments[1] < *at && *at < fragments[2]);
+    assert_eq!(last.references[0].duration, 102);
+    assert_eq!(found.last[1], None);
+
+    let few = Limits {
+        max_fragments: 2,
+        ..limits
+    };
+    let refused = movie.read_segment_indexes(SliceSource::new(&data), &few);
+    assert!(matches!(
+        refused,
+        Err(Error::LimitExceeded {
+            limit: LimitKind::Fragments,
+            offset,
+        }) if offset == fragments[2]
+    ));
+    for (limits, exceeded) in [
+        (
+            Limits {
+                max_sample_work: 8,
+                ..limits
+            },
+            LimitKind::SampleWork,
+        ),
+        (
+            Limits {
+                max_retained_bytes: 23,
+                ..limits
+            },
+            LimitKind::RetainedBytes,
+        ),
+    ] {
+        let refused = movie.read_segment_indexes(SliceSource::new(&data), &limits);
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { limit, .. }) if limit == exceeded),
+            "{refused:?}"
+        );
+    }
+    let enough = Limits {
+        max_retained_bytes: 24,
+        ..limits
+    };
+    assert!(
+        movie
+            .read_segment_indexes(SliceSource::new(&data), &enough)
+            .is_ok()
+    );
+
+    let first = build(&Layout {
+        sidx: Some(1),
+        ..layout
+    });
+    let movie = probe(SliceSource::new(&first), &limits, &Allowlist::default()).unwrap();
+    let found = movie
+        .read_segment_indexes(SliceSource::new(&first), &limits)
+        .unwrap();
+    assert!(found.last.iter().all(|last| matches!(last, Some((0, _)))));
+}
