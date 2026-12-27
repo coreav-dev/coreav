@@ -5,7 +5,7 @@
 #![no_main]
 
 use core::ops::Range;
-use coreav_audio::{Error, Limits, Options, OutputFormat, SampleFormat, Sink, decode};
+use coreav_audio::{Error, Gaps, Limits, Options, OutputFormat, SampleFormat, Sink, decode};
 use coreav_isobmff::SliceSource;
 use libfuzzer_sys::fuzz_target;
 
@@ -54,6 +54,11 @@ fuzz_target!(|data: &[u8]| {
         skip_leading_silence: data.get(2).copied().unwrap_or(0) % 2 == 1,
         trim_last_packet: data.get(2).copied().unwrap_or(0) % 4 > 1,
         strict: data.get(2).copied().unwrap_or(0) % 8 > 3,
+        gaps: match data.last().copied().unwrap_or(0) / 4 % 3 {
+            0 => Gaps::Join,
+            1 => Gaps::Report,
+            _ => Gaps::Fill,
+        },
     };
     // The third byte picks a part of the output, or all of it.
     let part = u64::from(data.get(2).copied().unwrap_or(0));
