@@ -23,20 +23,22 @@ def limited(parts='p8x8,i4x4', *more, dct=False, tree=False, wp='0'):
             *([] if tree else ['--no-mbtree']), '--qp', '{q}', '--pbratio', '1.78', *more]
 
 
+B8 = 'p8x8,b8x8,i4x4'
 ARMS = dict(
     native=None,
     lim=limited(),
-    lim8=limited('p8x8,i8x8,i4x4', dct=True),
-    lim8t=limited(dct=True),
+    t8=limited(dct=True),
+    b8=limited(B8),
+    b8t8=limited(B8, dct=True),
     limt0=limited('p8x8,i4x4', '--trellis', '0'),
-    lim8t0=limited('p8x8,i8x8,i4x4', '--trellis', '0', dct=True),
-    limb8=limited('p8x8,b8x8,i4x4'),
-    limtree=limited(tree=True),
-    limwp=limited(wp='2'),
-    med=[],
-    medno8=['--no-8x8dct'],
+    t8t0=limited('p8x8,i4x4', '--trellis', '0', dct=True),
+    b8t0=limited(B8, '--trellis', '0'),
+    b8t8t0=limited(B8, '--trellis', '0', dct=True),
+    s6=limited('p8x8,i4x4', '--subme', '6'),
+    b8s6=limited(B8, '--subme', '6'),
+    b8t8s6=limited(B8, '--subme', '6', dct=True),
 )
-TIMED = ('native', 'lim', 'lim8', 'lim8t', 'limb8', 'limwp', 'med', 'medno8')
+TIMED = ('native', 'lim', 't8', 'b8', 'b8t8', 'limt0', 't8t0', 'b8t0', 'b8t8t0')
 source = work / f'{label}.yuv'
 
 
