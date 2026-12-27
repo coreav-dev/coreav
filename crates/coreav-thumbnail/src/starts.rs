@@ -25,6 +25,9 @@ pub struct Start {
     pub color: Option<ColorInfo>,
     /// A message asks to turn or mirror them for display.
     pub turned: bool,
+    /// Several parameter sets state different things, so that the rest is
+    /// unknown.
+    pub disagrees: bool,
 }
 
 impl VideoStream {
@@ -80,6 +83,7 @@ impl VideoStream {
             format,
             color: keyframe_color(self.stream.codec, start.color, head, self.stream.color),
             turned: start.turned,
+            disagrees: start.disagrees,
         }
     }
 

@@ -8,7 +8,7 @@ use crate::codec::Color;
 use crate::frames::FrameFormat;
 use crate::size::{
     Sequence, Size, Vp9Size, av1_key_frame_size, av1_sequence, av1_stored, avc_sequence,
-    configured_sequence, hevc_sequence, prores_size, vp8_size, vp9_samples, vp9_size,
+    configured_sequences, hevc_sequence, prores_size, vp8_size, vp9_samples, vp9_size,
 };
 use crate::{Error, FourCc};
 
@@ -26,16 +26,28 @@ pub struct SampleStart {
     /// An H.264 or HEVC message asks to turn or mirror the picture for
     /// display (ITU-T H.264 D.1.27, ITU-T H.265 D.2.17).
     pub turned: bool,
+    /// Several parameter sets state different things, so that `size`,
+    /// `samples` and `color` are unknown.
+    pub disagrees: bool,
     /// The bytes given end before the first picture.
     pub cut: bool,
 }
 
 impl SampleStart {
-    fn with(self, sequence: Sequence) -> Self {
+    /// Which of several sets a picture uses isn't known.
+    fn with(self, sequences: &[Sequence]) -> Self {
+        let first = sequences.first().copied().unwrap_or_default();
+        let disagrees = sequences.iter().any(|other| *other != first);
+        let stated = if disagrees {
+            Sequence::default()
+        } else {
+            first
+        };
         Self {
-            size: sequence.size,
-            samples: sequence.samples,
-            color: sequence.color,
+            size: stated.size,
+            samples: stated.samples,
+            color: stated.color,
+            disagrees,
             ..self
         }
     }
@@ -44,7 +56,7 @@ impl SampleStart {
 /// What an `avcC`, `hvcC` or `av1C` record states for the pictures until a
 /// sample states it again.
 pub fn configured_start(kind: FourCc, record: &[u8]) -> SampleStart {
-    SampleStart::default().with(configured_sequence(&kind.0, record).unwrap_or_default())
+    SampleStart::default().with(&configured_sequences(&kind.0, record))
 }
 
 /// Reads the first bytes of a sync sample, `head`. NAL units after a length
@@ -92,6 +104,7 @@ const CUT: SampleStart = SampleStart {
     samples: None,
     color: None,
     turned: false,
+    disagrees: false,
     cut: true,
 };
 
@@ -124,22 +137,17 @@ fn hevc_unit(header: u8) -> Unit {
 
 fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> SampleStart {
     let mut start = SampleStart::default();
-    let mut sequence: Option<Sequence> = None;
+    let mut sequences = Vec::new();
     let mut rest = head;
     while let Some((unit, after)) = next_unit(rest, length_size) {
         match unit.first().map(|header| kind(*header)) {
             None | Some(Unit::Other) => {}
             Some(Unit::Picture) => {
-                return start.with(sequence.unwrap_or_default());
+                return start.with(&sequences);
             }
             // A unit that ends with the bytes given may go on after them.
             Some(_) if after.is_none() => break,
-            Some(Unit::Sequence(read)) => {
-                let read = read(unit);
-                // Which of several sets the picture uses isn't known.
-                let same = sequence.is_none_or(|earlier| earlier == read);
-                sequence = Some(if same { read } else { Sequence::default() });
-            }
+            Some(Unit::Sequence(read)) => sequences.push(read(unit)),
             Some(Unit::Messages(header)) => {
                 let messages = unit.get(header..).unwrap_or_default();
                 start.turned |= with_parameter_set_rbsp(messages, turns);
@@ -148,8 +156,11 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
         let Some(after) = after else { break };
         rest = after;
     }
-    start.cut = true;
-    start
+    SampleStart {
+        disagrees: start.with(&sequences).disagrees,
+        cut: true,
+        ..start
+    }
 }
 
 /// The first NAL unit of `data`, and what follows it if `data` holds that.
@@ -194,7 +205,7 @@ fn turns(messages: &[u8]) -> bool {
 /// AV1 specification 5.3 and 5.9.1: the sequence header, then the frame.
 fn av1_start(head: &[u8]) -> SampleStart {
     let mut sequence = None;
-    let mut stored = Sequence::default();
+    let mut stored = Vec::new();
     let mut at = 0usize;
     loop {
         let Some(header) = head.get(at) else {
@@ -218,15 +229,15 @@ fn av1_start(head: &[u8]) -> SampleStart {
         match (header >> 3) & 0x0f {
             1 => {
                 sequence = av1_sequence(bytes);
-                stored = av1_stored(bytes);
+                stored.push(av1_stored(bytes));
             }
             3 | 6 => {
                 let size = (sequence.as_ref()).and_then(|s| av1_key_frame_size(s, bytes));
-                let start = SampleStart {
+                return SampleStart {
+                    size,
                     cut: size.is_none() && sequence.is_some(),
-                    ..SampleStart::default()
+                    ..SampleStart::default().with(&stored)
                 };
-                return start.with(Sequence { size, ..stored });
             }
             _ => {}
         }
@@ -293,6 +304,42 @@ mod tests {
             assert!(sample_start(format, &both[..length]).2, "{length}");
         }
         assert!(!sample_start(format, &both[..whole]).2);
+    }
+
+    #[test]
+    fn parameter_sets_that_disagree_state_nothing() {
+        let (small, large) = (avc_sps(20, 15, true, None), avc_sps(40, 30, true, None));
+        let slice = [0x65, 0x88].as_slice();
+        let record = |sets: &[&[u8]]| {
+            let mut record = vec![1, 66, 0, 30, 0xFF, 0xE0 | u8::try_from(sets.len()).unwrap()];
+            for set in sets {
+                record.extend(u16::try_from(set.len()).unwrap().to_be_bytes());
+                record.extend(*set);
+            }
+            configured_start(FourCc(*b"avcC"), &record)
+        };
+        let sample = |sets: &[&[u8]]| {
+            let units = [sets, &[slice]].concat();
+            sample_start(FrameFormat::H264 { length_size: 4 }, &sized(&units))
+        };
+        let nothing = SampleStart {
+            disagrees: true,
+            ..SampleStart::default()
+        };
+        for sets in [&[&small[..], &large][..], &[&large, &small, &small]] {
+            assert_eq!((record(sets), sample(sets)), (nothing, nothing));
+        }
+        let twice = [&small[..], &small];
+        for start in [record(&twice), sample(&twice)] {
+            assert_eq!((start.size, start.disagrees), (Some((320, 240)), false));
+        }
+        assert_eq!(record(&[]), SampleStart::default());
+        // The picture starts after the bytes given.
+        let cut = sample_start(
+            FrameFormat::H264 { length_size: 4 },
+            &sized(&[&small, &large]),
+        );
+        assert!(cut.disagrees && cut.cut);
     }
 
     #[test]

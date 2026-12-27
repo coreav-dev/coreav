@@ -131,15 +131,49 @@ impl Sequence {
     }
 }
 
-/// [`Sequence`] of the first sequence parameter set in an `avcC` or `hvcC`
-/// record, or the sequence header in an `av1C` record.
-pub(crate) fn configured_sequence(kind: &[u8; 4], record: &[u8]) -> Option<Sequence> {
+/// [`Sequence`] of each sequence parameter set in an `avcC` or `hvcC` record,
+/// or of the sequence header in an `av1C` record, as far as it can be read.
+pub(crate) fn configured_sequences(kind: &[u8; 4], record: &[u8]) -> Vec<Sequence> {
+    let mut found = Vec::new();
     match kind {
-        b"avcC" => first_parameter_set(record, 5, 0x1f, 6).map(avc_sequence),
-        b"hvcC" => hvcc_first_sps(record).map(hevc_sequence),
-        b"av1C" => crate::bitstream::av1_sequence_header(record).map(av1_stored),
-        _ => None,
+        b"avcC" if record.first() == Some(&1) => {
+            let count = record.get(5).map_or(0, |count| u16::from(count & 0x1f));
+            let _ = parameter_sets(record, 6, count, |set| found.push(avc_sequence(set)));
+        }
+        b"hvcC" if record.first() == Some(&1) => {
+            let mut next = Some(23usize);
+            for _ in 0..record.get(22).copied().unwrap_or(0) {
+                next = next.and_then(|at| {
+                    let sequences = record.get(at)? & 0x3f == 33;
+                    let count = be_u16_at(record, at.checked_add(1)?)?;
+                    parameter_sets(record, at.checked_add(3)?, count, |set| {
+                        if sequences {
+                            found.push(hevc_sequence(set));
+                        }
+                    })
+                });
+            }
+        }
+        b"av1C" => found.extend(crate::bitstream::av1_sequence_header(record).map(av1_stored)),
+        _ => {}
     }
+    found
+}
+
+/// Gives `each` of `count` parameter sets, a 16-bit length and its bytes, from
+/// `at` on, and returns where they end.
+fn parameter_sets<'a>(
+    record: &'a [u8],
+    mut at: usize,
+    count: u16,
+    mut each: impl FnMut(&'a [u8]),
+) -> Option<usize> {
+    for _ in 0..count {
+        let start = at.checked_add(2)?;
+        at = start.checked_add(usize::from(be_u16_at(record, at)?))?;
+        each(record.get(start..at)?);
+    }
+    Some(at)
 }
 
 /// How an AV1 sequence header OBU payload says that pictures are stored; a
@@ -1074,6 +1108,28 @@ pub(crate) mod tests {
             Some((1280, 720))
         );
         assert_eq!(hevc_sps_size(&[34 << 1, 1, 0]), None);
+    }
+
+    #[test]
+    fn every_hevc_sequence_of_a_record_is_read() {
+        let (small, large) = (hevc_sps(320, 240, None), hevc_sps(640, 480, None));
+        let mut record = vec![1u8; 22];
+        record.push(2);
+        // A picture parameter set, then the sequence parameter sets.
+        for (kind, sets) in [(34, vec![&large]), (33, vec![&small, &large])] {
+            record.extend([0x80 | kind, 0, u8::try_from(sets.len()).unwrap()]);
+            for set in sets {
+                record.extend(u16::try_from(set.len()).unwrap().to_be_bytes());
+                record.extend(set);
+            }
+        }
+        let sizes = |record: &[u8]| -> Vec<Option<Size>> {
+            let sequences = configured_sequences(b"hvcC", record);
+            sequences.iter().map(|sequence| sequence.size).collect()
+        };
+        assert_eq!(sizes(&record), [Some((320, 240)), Some((640, 480))]);
+        // As far as it can be read.
+        assert_eq!(sizes(&record[..record.len() - 1]), [Some((320, 240))]);
     }
 
     fn av1_header(width: u32, height: u32) -> Vec<u8> {

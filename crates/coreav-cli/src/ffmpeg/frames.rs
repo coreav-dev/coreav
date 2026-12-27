@@ -730,7 +730,8 @@ fn first_decoded(
 /// Refuses, before any output, what the first bytes of the sync samples
 /// already show that the conversion or the output can't follow: pictures of
 /// several sizes or pixel formats, and for raw RGB a matrix that FFmpeg
-/// doesn't convert, or a turn or mirror that the coded data asks for. FFmpeg
+/// doesn't convert, a turn or mirror that the coded data asks for, parameter
+/// sets that disagree, or a seek past which FFmpeg writes fewer frames. FFmpeg
 /// scales and converts every picture as the first one it decodes, of packet
 /// `first`, also when `-ss` leaves that one out. After a change it counts a
 /// `-t` before `-i` anew.
@@ -747,7 +748,18 @@ fn check_starts<S: Source>(
     let counts = |packet: &StreamPacket| packet.presented && packet.pts <= placed.last;
     let end = video.packets.iter().rposition(counts).map_or(0, |i| i + 1);
     let colours = raw_rgb(command).is_some();
+    // The first frame written is shown before the one FFmpeg starts at.
+    let left_out = |packet: &StreamPacket| first > 0 && placed.first < packet.pts;
+    if colours && video.packets.get(first).is_some_and(left_out) {
+        return Err(unsupported(
+            "raw RGB from before the keyframe that the seek starts at",
+        ));
+    }
+    let disagrees = || unsupported("raw RGB from video whose parameter sets disagree");
     let mut now = video.configured_start();
+    if colours && now.disagrees {
+        return Err(disagrees());
+    }
     let (mut size, mut format) = (None, None);
     for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if packet.keyframe {
@@ -757,6 +769,9 @@ fn check_starts<S: Source>(
             };
             if colours && start.turned && !command.noautorotate {
                 return Err(unsupported("raw RGB from video that states its own turn"));
+            }
+            if colours && start.disagrees {
+                return Err(disagrees());
             }
             now.size = start.size.or(now.size);
             now.format = start.format.or(now.format);

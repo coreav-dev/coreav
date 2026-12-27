@@ -1870,6 +1870,128 @@ fn an_input_seek_past_a_size_change_stays_native() {
 }
 
 #[test]
+fn raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-sets") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    // One stream of three frames for each matrix.
+    let part = |matrix: u8, id: u8| {
+        let ids = format!("sps-id={id}");
+        let source = "testsrc2=size=64x48:rate=5:duration=0.6";
+        let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+        let x264 = ["-c:v", "libx264", "-bf", "0", "-threads", "1"];
+        run(&[&source[..], &x264, &["-x264-params", &ids, "plain.h264"]].concat());
+        let tags = format!(
+            "h264_metadata=matrix_coefficients={matrix}:colour_primaries=1:\
+             transfer_characteristics=1:video_full_range_flag=0"
+        );
+        let copy = ["-i", "plain.h264", "-c", "copy", "-bsf:v", &tags];
+        run(&[&copy[..], &["part.h264"]].concat());
+        std::fs::read(f.dir.join("part.h264")).unwrap()
+    };
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+    let mut inputs = Vec::new();
+    for id in [0, 1] {
+        let (first, second) = (part(6, 0), part(0, id));
+        let start = |at: usize| first[at..].windows(3).position(|code| code == [0, 0, 1]);
+        let sequence = start(0).unwrap();
+        assert_eq!(first[sequence + 3] & 0x1f, 7);
+        let end = sequence + 3 + start(sequence + 3).unwrap();
+        // The first stream's parameter set again, before the second's own.
+        let both = [&first[..], &first[sequence..end], &second].concat();
+        std::fs::write(f.dir.join("both.h264"), both).unwrap();
+        for container in ["mp4", "mkv"] {
+            let name = format!("{id}.{container}");
+            let timed = ["-fflags", "+genpts", "-r", "5", "-i", "both.h264"];
+            run(&[&timed[..], &["-c", "copy", &name]].concat());
+            inputs.push(f.dir.join(name));
+        }
+    }
+    for input in inputs {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        let stored = f.success(&["-f", "rawvideo"], "-");
+        assert_eq!(stored.len(), 6 * 64 * 48 * 3 / 2);
+    }
+}
+
+/// Without an edit list a keyframe is shown later than its decode time, by
+/// which FFmpeg seeks, so frames before it can be shown after the time asked.
+#[test]
+fn raw_colours_from_before_the_keyframe_of_a_seek_are_left_to_the_fallback() {
+    let Some(f) = fixture("raw-colour-seeks") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    let raw = |seek: &str, input: &str, args: &[&str], fallback: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-ss", seek, "-i", input])
+            .args(["-f", "rawvideo"])
+            .args(args)
+            .arg("-")
+            .current_dir(&f.dir)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FALLBACK", fallback)
+            .output()
+            .unwrap()
+    };
+    let none = f.dir.join("must-not-run");
+    let rgb = ["-pix_fmt", "rgb24"];
+    let fragments = "frag_keyframe+empty_moov+default_base_moof";
+    for (input, frames, options) in [
+        ("fragments.mp4", "3", ["-movflags", fragments]),
+        ("fragments.mov", "3", ["-movflags", fragments]),
+        ("unedited.mp4", "3", ["-use_editlist", "0"]),
+        ("edited.mp4", "3", ["-use_editlist", "1"]),
+        ("in-order.mp4", "0", ["-movflags", fragments]),
+    ] {
+        let source = "testsrc2=size=64x48:rate=25:duration=2.4";
+        let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+        let x264 = [
+            "-c:v", "libx264", "-g", "25", "-bf", frames, "-threads", "1",
+        ];
+        run(&[&source[..], &x264, &options, &[input]].concat());
+        let moved = frames != "0" && input != "edited.mp4";
+        for (seek, before) in [
+            ("0.5", false),
+            ("0.96", moved),
+            ("1", false),
+            ("1.5", false),
+        ] {
+            let args = [
+                "-ss", seek, "-i", input, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ];
+            let reference = run(&args);
+            let native = raw(seek, input, &rgb, &none);
+            assert_eq!(native.status.success(), !before, "{input} {seek}");
+            let written = if before { 0 } else { reference.len() };
+            assert_eq!(native.stdout.len(), written, "{input} {seek}");
+            if before {
+                let output = checked_output(raw(seek, input, &rgb, f.oracle.ffmpeg()));
+                assert!(output == reference, "{input} {seek}");
+            }
+            // The decoded format stays native.
+            checked_output(raw(seek, input, &[], &none));
+        }
+    }
+}
+
+#[test]
 fn raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback() {
     let Some(mut f) = fixture("raw-tag-changes") else {
         return;
