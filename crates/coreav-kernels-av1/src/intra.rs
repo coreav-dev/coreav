@@ -80,11 +80,6 @@ fn edge_at(edge: &Edge, i: i64) -> i64 {
         .map_or(0, |&e| i64::from(e))
 }
 
-/// `edge[ i ]` for i from 0 to `n - 1`.
-fn edge_from_0(edge: &Edge, n: usize) -> impl Iterator<Item = i64> {
-    edge.iter().skip(EDGE_START).take(n).map(|&e| i64::from(e))
-}
-
 fn edge_set(edge: &mut Edge, i: i64, v: i64) {
     if let Some(e) = usize::try_from(i + EDGE_START as i64)
         .ok()
@@ -169,34 +164,47 @@ pub fn predict_intra<P: Pixel>(
     {
         return None;
     }
+    // Only the directional predictors read the edges past the block's sides.
+    let (across, down) = match mode {
+        IntraMode::Directional(_) => (w + h, w + h),
+        _ => (w, h),
+    };
     let source = plane.as_plane();
     let at = |col: usize, row: usize| source.at(col, row);
     let mid = 1i64 << (bit_depth.bits() - 1);
     let mut above: Edge = [0; 240];
     let mut left: Edge = [0; 240];
-    let above_row = above.iter_mut().skip(EDGE_START).take(w + h);
+    let above_row = above.get_mut(EDGE_START..EDGE_START + across)?;
     match (have_above, have_left) {
-        (false, true) => above_row.for_each(|a| *a = at(x - 1, y) as u16),
-        (false, false) => above_row.for_each(|a| *a = (mid - 1) as u16),
+        (false, true) => above_row.fill(at(x - 1, y) as u16),
+        (false, false) => above_row.fill((mid - 1) as u16),
         _ => {
             let limit = max_x.min(x + (if have_above_right { 2 * w } else { w }) - 1);
             let last = at(limit, y - 1) as u16;
             let row = source.data.get((y - 1) * source.stride + x..)?;
-            let row = row.get(..limit - x + 1)?.iter().map(|p| p.get() as u16);
-            for (a, sample) in above_row.zip(row.chain(core::iter::repeat(last))) {
-                *a = sample;
+            let inside = (limit - x + 1).min(across);
+            let (from_row, past) = above_row.split_at_mut_checked(inside)?;
+            for (a, sample) in from_row.iter_mut().zip(row.get(..inside)?) {
+                *a = sample.get() as u16;
             }
+            past.fill(last);
         }
     }
-    let left_col = left.iter_mut().skip(EDGE_START).take(w + h);
+    let left_col = left.get_mut(EDGE_START..EDGE_START + down)?;
     match (have_left, have_above) {
-        (false, true) => left_col.for_each(|l| *l = at(x, y - 1) as u16),
-        (false, false) => left_col.for_each(|l| *l = (mid + 1) as u16),
+        (false, true) => left_col.fill(at(x, y - 1) as u16),
+        (false, false) => left_col.fill((mid + 1) as u16),
         _ => {
             let limit = max_y.min(y + (if have_below_left { 2 * h } else { h }) - 1);
-            for (i, l) in left_col.enumerate() {
-                *l = at(x - 1, limit.min(y + i)) as u16;
+            let (from_column, past) = left_col.split_at_mut_checked((limit - y + 1).min(down))?;
+            let column = source.data.get(y * source.stride + x - 1..)?;
+            for (l, sample) in from_column
+                .iter_mut()
+                .zip(column.iter().step_by(source.stride))
+            {
+                *l = sample.get() as u16;
             }
+            past.fill(at(x - 1, limit) as u16);
         }
     }
     let corner = match (have_above, have_left) {
@@ -271,6 +279,10 @@ fn paeth<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge) {
 
 /// The recursive intra prediction process (section 7.11.2.3).
 fn recursive<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge, mode: u8) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.recursive(to, above, left, mode);
+    }
     let mut pred = [0i64; 64 * 64];
     let get = |pred: &[i64], i: usize, j: usize| pred.get(i * 64 + j).copied().unwrap_or(0);
     let taps = INTRA_FILTER_TAPS.get(usize::from(mode));
@@ -324,18 +336,21 @@ fn dc<P: Pixel>(
     have_above: bool,
     mid: i64,
 ) {
-    let left_sum: i64 = edge_from_0(left, to.h).sum();
-    let above_sum: i64 = edge_from_0(above, to.w).sum();
+    let sum = |edge: &Edge, n: usize| {
+        let side = edge.get(EDGE_START..EDGE_START + n).unwrap_or_default();
+        side.iter().map(|&e| u32::from(e)).sum::<u32>()
+    };
+    let (left_sum, above_sum) = (sum(left, to.h), sum(above, to.w));
     let v = match (have_left, have_above) {
         (true, true) => {
-            let n = (to.w + to.h) as i64;
+            let n = (to.w + to.h) as u32;
             (left_sum + above_sum + (n >> 1)) / n
         }
-        (true, false) => (left_sum + (to.h as i64 >> 1)) >> to.log2h,
-        (false, true) => (above_sum + (to.w as i64 >> 1)) >> to.log2w,
-        (false, false) => mid,
+        (true, false) => (left_sum + (to.h as u32 >> 1)) >> to.log2h,
+        (false, true) => (above_sum + (to.w as u32 >> 1)) >> to.log2w,
+        (false, false) => mid as u32,
     };
-    let v = P::clip(v, to.bit_depth);
+    let v = P::clip(i64::from(v), to.bit_depth);
     for i in 0..to.h {
         to.row(i).fill(v);
     }
@@ -473,20 +488,26 @@ fn upsample(buf: &mut Edge, num_px: usize, bit_depth: BitDepth) {
 /// The intra edge filter process (section 7.11.2.12) of the first `sz`
 /// samples of `buf`, from `buf[ -1 ]`.
 fn edge_filter(buf: &mut Edge, sz: usize, strength: usize) {
-    if strength == 0 {
+    let Some(kernel) = strength
+        .checked_sub(1)
+        .and_then(|s| INTRA_EDGE_KERNEL.get(s))
+    else {
         return;
+    };
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.edge_filter(buf, sz, kernel);
     }
     let sz = sz as i64;
     let mut edge = [0i64; 160];
     for (i, e) in edge.iter_mut().take(sz as usize).enumerate() {
         *e = edge_at(buf, i as i64 - 1);
     }
-    let kernel = INTRA_EDGE_KERNEL.get(strength - 1);
     for i in 1..sz {
         let s: i64 = (0..INTRA_EDGE_TAPS)
             .map(|j| {
                 let k = (i - 2 + j as i64).clamp(0, sz - 1);
-                let tap = kernel.and_then(|t| t.get(j)).copied().unwrap_or(0);
+                let tap = kernel.get(j).copied().unwrap_or(0);
                 i64::from(tap) * edge.get(k as usize).copied().unwrap_or(0)
             })
             .sum();
@@ -673,6 +694,12 @@ pub fn predict_cfl<P: Pixel>(
         || cfl.max_luma_h < 1 << sub_y
     {
         return None;
+    }
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect()
+        && avx2.predict_cfl(chroma, luma, cfl, bit_depth).is_some()
+    {
+        return Some(());
     }
     let mut l = [0i64; 32 * 32];
     let mut luma_avg = 0i64;

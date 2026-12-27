@@ -30,7 +30,7 @@ VUI records the declared preparation convention for range, matrix, primaries, tr
 
 ## Crate boundary and bounded state
 
-The encoder is a sans-IO library. It accepts checked plane views and sequence settings, then returns complete SPS, PPS, and IDR NAL units and a reconstruction for testing. It reads no file, launches no process, and starts no thread. A test-only driver handles raw-frame input and Annex B output. Container muxing, decoding source files, and CLI integration stay outside the crate.
+The encoder is a sans-IO library. It accepts checked plane views and sequence settings, then returns complete SPS, PPS, and IDR NAL units and, unless the caller leaves it out, a reconstruction for testing. It reads no file, launches no process, and starts no thread. A test-only driver handles raw-frame input and Annex B output. Container muxing, decoding source files, and CLI integration stay outside the crate.
 
 Sequence validation checks dimensions, strides, plane extents, frame counts, QP, arithmetic overflow, and caller limits before allocating. Limits bound coded pixels, total frames, bytes per access unit, and total output bytes. Failure returns an error, never partial successful output. Macroblock scratch holds predictions, coefficient levels, reconstructed candidates, and neighbour state. Reuse that bounded scratch rather than allocate for every mode.
 

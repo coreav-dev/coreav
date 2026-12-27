@@ -127,6 +127,8 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_frames.rs": [
     "a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg",
+    "a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does",
+    "a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
@@ -189,6 +191,9 @@
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
+    "a_copy_of_a_range_keeps_the_audio_outside_the_video",
+    "a_cut_counts_from_a_subtitle_or_chapter_ahead",
+    "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_short_last_packet_ends_every_output",
@@ -196,7 +201,10 @@
     "an_edit_past_the_declared_end_keeps_the_last_packet",
     "an_empty_audio_track_is_refused",
     "encoded_outputs_place_late_audio_after_the_files_start",
-    "lossless_outputs_have_no_silence_before_late_audio"
+    "lossless_outputs_have_no_silence_before_late_audio",
+    "text_behind_many_bytes_in_fragments_does_not_set_the_start",
+    "text_behind_two_videos_in_fragments_can_set_the_start",
+    "text_in_fragments_sets_the_start_only_where_ffprobe_reads_it"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
     "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
@@ -289,6 +297,18 @@
     "remux_and_transcode_keep_the_flags_of_the_source",
     "several_inputs_leave_a_pipe_to_the_fallback",
     "several_inputs_refuse_what_would_differ"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_null.rs": [
+    "a_box_of_another_type_is_left_to_ffmpeg",
+    "a_box_with_an_impossible_value_is_left_to_ffmpeg",
+    "a_changed_bit_outside_the_media_data_is_never_native_success_alone",
+    "a_clean_input_is_decoded_natively",
+    "a_damaged_input_is_left_to_ffmpeg",
+    "a_stream_number_with_a_sign_is_left_to_ffmpeg",
+    "damage_that_ffmpeg_finds_is_never_native_success",
+    "damaged_slice_data_is_never_native_success",
+    "options_and_values_end_as_in_ffmpeg",
+    "what_is_not_only_decoding_is_left_to_ffmpeg"
   ],
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz",

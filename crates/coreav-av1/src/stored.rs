@@ -551,9 +551,46 @@ mod tests {
         let tall = Planes::<u8>::new([(64, 64), (32, 64), (32, 64)]).unwrap();
         let six = tall.run(0..6, [0..6, 0..6, 0..6], &buffers).unwrap();
         assert_eq!(buffers.bytes(), (0, bytes(12)));
+        assert_eq!(six.samples.allocated(), bytes(8));
         for (plane, width) in [(0, 64), (1, 32), (2, 32)] {
             assert_eq!(first(&six, plane, width), [0; 6]);
         }
+    }
+
+    /// Runs of every shape that takes as many bytes as another's, each made
+    /// in the memory of the other.
+    #[test]
+    fn a_run_in_the_memory_of_one_of_another_shape_holds_only_its_own() {
+        let mut shapes = Vec::new();
+        for w in (8..=128).step_by(8) {
+            for h in [8, 16, 48, 56, 64] {
+                for chroma in [(w / 2, h / 2), (w / 2, h), (w, h), (0, 0)] {
+                    shapes.push([(w, h), chroma, chroma]);
+                }
+            }
+        }
+        let bytes = |s: &[(usize, usize); 3]| s.iter().map(|p| p.0 * p.1).sum::<usize>();
+        let mut others = 0;
+        for first in &shapes {
+            for second in shapes.iter().filter(|s| bytes(s) == bytes(first)) {
+                let buffers = Arc::<Buffers>::default();
+                buffers.set_limit(1 << 20);
+                let run = |sizes: &[(usize, usize); 3]| {
+                    let planes = Planes::<u8>::new(*sizes).unwrap();
+                    let rows = sizes.map(|(_, h)| 0..h);
+                    planes.run(rows[0].clone(), rows, &buffers).unwrap()
+                };
+                drop(run(first));
+                let made = run(second);
+                assert_eq!(made.samples.sizes(), *second);
+                let held = made.samples.allocated();
+                assert_eq!(held, bytes(second) as u64, "{first:?} {second:?}");
+                drop(made);
+                assert_eq!(buffers.bytes(), (held, 0));
+                others += usize::from(first != second);
+            }
+        }
+        assert!(others > 100, "{others}");
     }
 
     #[test]

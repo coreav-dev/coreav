@@ -11,6 +11,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   a copy to .m3u8 (or -f hls): the same as HLS segments, with -hls_time,
     -hls_list_size and -start_number
   a copy of one audio stream to .m4a (or -f ipod): an audio extraction
+  -f null, also with -xerror: a check that H.264 and AAC in MP4 or MOV
+    decode without a fault; anything else is left to ffmpeg
   .avi (or -f avi): bounded H.264, MP3 and integer PCM packet output
   -ss, -t or -to, before or after -i: a clip
   -f segment with MP4 segments: a split every -segment_time

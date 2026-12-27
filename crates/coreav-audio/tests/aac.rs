@@ -431,6 +431,150 @@ fn decodes_noise_bands_and_conceals_damaged_packets() {
     assert!(loud > x.len() / 4, "{loud} of {}", x.len());
 }
 
+#[test]
+fn bytes_after_the_last_element_are_damage_only_in_a_strict_decode() {
+    let mut frames: Vec<_> = stream(8, 2, 1);
+    let decode = |frames: &[Vec<u8>], strict: bool| {
+        let options = Options {
+            strict,
+            ..Options::default()
+        };
+        let limits = Limits {
+            max_decode_errors: 0,
+            ..Limits::default()
+        };
+        let file = aac_file(2, frames);
+        let mut sink = Keep::default();
+        let summary = decode(SliceSource::new(&file), &options, &limits, &mut sink);
+        summary.map(|summary| (summary.warnings, sink.bytes))
+    };
+    let clean = decode(&frames, false).unwrap();
+    assert_eq!(decode(&frames, true).unwrap(), clean);
+    // A silent frame: the noise of the others follows from their bytes.
+    frames[3].push(0);
+    assert_eq!(decode(&frames, false).unwrap(), clean);
+    assert!(decode(&frames, true).is_err());
+}
+
+#[test]
+fn a_tns_order_above_the_maximum_is_damage_only_in_a_strict_decode() {
+    for (order, sound) in [(12, true), (13, false)] {
+        let mut bits = Bits::default();
+        bits.put(0, 3); // ID_SCE
+        bits.put(0, 4);
+        bits.put(100, 8); // global_gain
+        bits.put(0, 11); // ics_info() of a long window without bands
+        bits.put(0, 1); // pulse_data_present
+        bits.put(1, 1); // tns_data_present
+        bits.put(1, 2); // n_filt
+        bits.put(0, 1); // coef_res: 3 bits
+        bits.put(4, 6); // length
+        bits.put(order, 5);
+        bits.put(0, 2); // direction, coef_compress
+        for _ in 0..order {
+            bits.put(1, 3);
+        }
+        bits.put(0, 1); // gain_control_data_present
+        bits.put(7, 3); // ID_END
+        let file = aac_file(1, &[bits.bytes]);
+        for strict in [false, true] {
+            let options = Options {
+                strict,
+                ..Options::default()
+            };
+            let limits = Limits {
+                max_decode_errors: 0,
+                ..Limits::default()
+            };
+            let decoded = decode(
+                SliceSource::new(&file),
+                &options,
+                &limits,
+                &mut Keep::default(),
+            );
+            assert_eq!(decoded.is_ok(), sound || !strict, "order {order}, {strict}");
+        }
+    }
+}
+
+#[test]
+fn elements_beyond_the_configuration_are_damage_only_in_a_strict_decode() {
+    type Extra = fn(&mut Bits);
+    let nothing: Extra = |_| {};
+    let coupling: Extra = |bits| {
+        bits.put(2, 3); // ID_CCE
+        bits.put(0, 4);
+        bits.put(1, 1); // ind_sw_cce_flag
+        bits.put(0, 3); // num_coupled_elements
+        bits.put(0, 5); // cc_target_is_cpe, cc_target_tag_select
+        bits.put(1, 1); // cc_domain
+        bits.put(0, 3); // gain_element_sign, gain_element_scale
+        ics(bits, &mut Rng(1), 0);
+    };
+    let program: Extra = |bits| {
+        bits.put(5, 3); // ID_PCE
+        bits.put(0, 4);
+        bits.put(1, 2); // object_type
+        bits.put(4, 4); // sampling_frequency_index
+        bits.put(1, 4); // num_front_channel_elements
+        bits.put(0, 20); // no other element and no mixdown
+        bits.put(0, 5); // front_element_is_cpe, front_element_tag_select
+        bits.put(0, (8 - bits.used % 8) % 8);
+        bits.put(0, 8); // comment_field_bytes
+    };
+    let fill: Extra = |bits| {
+        bits.put(6, 3); // ID_FIL
+        bits.put(2, 4); // count
+        bits.put(0, 16);
+    };
+    let dynamic_range: Extra = |bits| {
+        bits.put(6, 3);
+        bits.put(1, 4);
+        bits.put(0xb, 4); // EXT_DYNAMIC_RANGE
+        bits.put(0, 4);
+    };
+    let data: Extra = |bits| {
+        bits.put(4, 3); // ID_DSE
+        bits.put(0, 5); // element_instance_tag, data_byte_align_flag
+        bits.put(1, 8); // count
+        bits.put(0, 8);
+    };
+    for (name, tag, extra, sound) in [
+        ("nothing more", 0, nothing, true),
+        ("another tag", 1, nothing, false),
+        ("a coupling channel", 0, coupling, false),
+        ("a program configuration", 0, program, false),
+        ("padding", 0, fill, true),
+        ("dynamic range control", 0, dynamic_range, false),
+        ("data", 0, data, true),
+    ] {
+        let mut bits = Bits::default();
+        bits.put(0, 3); // ID_SCE
+        bits.put(tag, 4);
+        ics(&mut bits, &mut Rng(1), 0);
+        extra(&mut bits);
+        bits.put(7, 3); // ID_END
+        let file = aac_file(1, &[bits.bytes]);
+        for strict in [false, true] {
+            let options = Options {
+                strict,
+                ..Options::default()
+            };
+            let limits = Limits {
+                max_decode_errors: 0,
+                ..Limits::default()
+            };
+            let decoded = decode(
+                SliceSource::new(&file),
+                &options,
+                &limits,
+                &mut Keep::default(),
+            );
+            assert_eq!(decoded.is_ok(), sound || !strict, "{name}, {strict}");
+        }
+    }
+}
+
 /// Noise bands depend on the packet's position as well as its bytes: the
 /// same packet frame after frame decodes to different noise, not to a
 /// periodic signal.

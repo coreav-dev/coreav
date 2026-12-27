@@ -16,6 +16,7 @@ use std::thread::JoinHandle;
 use coreav_kernels_h264::{Kernels, Macroblocks};
 
 use crate::deblock::{SliceFilter, ThresholdTable, deblock_rows};
+use crate::decoder::Warning;
 use crate::dpb::RefPic;
 use crate::error::{Error, LimitKind, Result};
 use crate::inter::{InterTables, MotionCtx, Scratch};
@@ -79,6 +80,10 @@ pub(crate) struct PictureWork<K> {
     /// chroma_qp_index_offset of the picture's first slice, which filters
     /// the rows left when the picture is finished.
     chroma_qp_offset: [i32; 2],
+    /// Whether a slice set [`SliceDecoder::bad_intra`].
+    bad_intra: bool,
+    /// Whether a slice set [`SliceDecoder::bad_end`].
+    bad_end: bool,
     spare: Spare,
 }
 
@@ -104,6 +109,8 @@ impl<K: Kernels> PictureWork<K> {
             deblocked: 0,
             last_started: None,
             chroma_qp_offset,
+            bad_intra: false,
+            bad_end: false,
             spare: Spare::default(),
         })
     }
@@ -117,6 +124,19 @@ impl<K: Kernels> PictureWork<K> {
 
     pub(crate) fn complete(&self) -> bool {
         self.mbs.iter().all(|mb| mb.slice != 0)
+    }
+
+    /// What its slices leave to warn about.
+    pub(crate) fn warning(&self) -> Option<Warning> {
+        if !self.complete() {
+            Some(Warning::MissingMacroblocks)
+        } else if self.bad_intra {
+            Some(Warning::IntraPrediction)
+        } else if self.bad_end {
+            Some(Warning::SliceEnd)
+        } else {
+            None
+        }
     }
 
     /// Takes the buffers an earlier picture left.
@@ -230,12 +250,16 @@ impl<K: Kernels> PictureWork<K> {
             level_scales: LevelScales::NONE,
             hints: hints(geometry.mb_width * geometry.mb_height, geometry.bands()),
             band_shift: band_shift(&job.refs, geometry.mb_width, geometry.mb_height),
+            bad_intra: false,
+            bad_end: false,
         };
         let result = slice.decode(rbsp, self.choice);
         slice.store_band();
         if slice.addr != usize::MAX {
             self.last_started = Some(slice.addr);
         }
+        self.bad_intra |= slice.bad_intra;
+        self.bad_end |= slice.bad_end;
         // The per-macroblock state is kept between slices and cleared block
         // by block, trusting each macroblock to have recorded what it wrote.
         // A slice that failed may have stopped between writing and
@@ -285,6 +309,7 @@ pub(crate) enum Message<K> {
 /// slices, if one failed.
 pub(crate) struct Done {
     pub(crate) error: Option<Error>,
+    pub(crate) warning: Option<Warning>,
 }
 
 /// Messages a worker's channel holds before the caller's thread waits.
@@ -425,6 +450,7 @@ impl<K: Kernels> Worker<K> {
                 self.jobs = None;
                 Some(Done {
                     error: Some(Error::Geometry("a decoding thread stopped")),
+                    warning: None,
                 })
             }
         }
@@ -486,7 +512,9 @@ fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: 
                     work = None;
                     continue;
                 }
+                let mut warning = None;
                 if let Some(finished) = work.take() {
+                    warning = finished.warning();
                     let (result, kept) = finished.finish();
                     spare = kept;
                     if let Err(e) = result {
@@ -496,6 +524,7 @@ fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: 
                 if outbox
                     .send(Done {
                         error: error.take(),
+                        warning,
                     })
                     .is_err()
                 {

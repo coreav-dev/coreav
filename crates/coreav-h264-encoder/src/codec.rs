@@ -2676,27 +2676,11 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
         .zip(candidates)
     {
         let slice = slice_of(picture)?;
-        let visible = e.settings.width * e.settings.height * 3 / 2;
-        let mut reconstruction = Vec::new();
-        reconstruction
-            .try_reserve_exact(visible)
-            .map_err(|_| Error::Allocation)?;
-        for (c, plane) in planes.iter().enumerate() {
-            let scale = if c == 0 { 1 } else { 2 };
-            let width = e.settings.width / scale;
-            let height = e.settings.height / scale;
-            if height > plane.height {
-                return Err(Error::Internal);
-            }
-            for y in 0..height {
-                reconstruction.extend_from_slice(
-                    plane
-                        .data
-                        .get(y * plane.width..y * plane.width + width)
-                        .ok_or(Error::Internal)?,
-                );
-            }
-        }
+        let reconstruction = if e.reconstructs {
+            visible(e, &planes)?
+        } else {
+            Vec::new()
+        };
         #[cfg(test)]
         let overflow = output.overflow || crate::tests::CAVLC.get();
         #[cfg(not(test))]
@@ -2717,6 +2701,31 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
         });
     }
     finishing.and(decided).and(prepared)
+}
+
+/// The visible samples of `planes`, tightly packed.
+fn visible(e: &Encoder, planes: &[FramePlane; 3]) -> Result<Vec<u8>> {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(e.settings.width * e.settings.height * 3 / 2)
+        .map_err(|_| Error::Allocation)?;
+    for (c, plane) in planes.iter().enumerate() {
+        let scale = if c == 0 { 1 } else { 2 };
+        let width = e.settings.width / scale;
+        let height = e.settings.height / scale;
+        if height > plane.height {
+            return Err(Error::Internal);
+        }
+        for y in 0..height {
+            samples.extend_from_slice(
+                plane
+                    .data
+                    .get(y * plane.width..y * plane.width + width)
+                    .ok_or(Error::Internal)?,
+            );
+        }
+    }
+    Ok(samples)
 }
 
 #[cfg(test)]
@@ -2891,6 +2900,9 @@ mod tests {
                 b: false,
                 reference: true,
                 release: false,
+                keep: None,
+                dropped: None,
+                forget: false,
                 active: [0; 2],
                 order: 0,
                 id: 0,
@@ -3298,7 +3310,13 @@ mod tests {
             (
                 250,
                 &[&[40, 40, 40, 70, 40, 40, 40, 70, 40]],
-                &[(2, Same), (4, Different), (6, Same), (8, Different)],
+                &[
+                    (2, Same),
+                    (4, Different),
+                    (6, Same),
+                    (7, Different),
+                    (8, Same),
+                ],
             ),
             (
                 6,
@@ -3373,12 +3391,12 @@ mod tests {
             assert_eq!(picture(0), 1);
             INTRA_PAIRS.with(|count| count.set(0));
             let units: usize = (1..13).map(&mut picture).sum();
-            assert!(units >= 10);
+            assert_eq!(units + encoder.finish().unwrap().len(), 12);
             INTRA_PAIRS.with(|count| count.get())
         };
         let cases: [(u32, Level, usize); 6] = [
             (250, |t| t * 4, 132),
-            (250, |t| 32 + t % 2 * 16, 115),
+            (250, |t| 32 + t % 2 * (4 + t * 3), 142),
             (250, |t| 16 + t / 2 * 6, 93),
             (250, |t| 20 + t + usize::from(t % 4 == 0) * 16, 124),
             (250, |t| 16 + t / 3 + usize::from(t % 2 == 0) * 16, 165),

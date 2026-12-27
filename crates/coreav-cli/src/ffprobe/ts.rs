@@ -62,7 +62,7 @@ mod rates;
 
 use super::model::{Unit, Value, s, time};
 use super::names;
-use super::{Entries, Packet, PacketSource, Probed, Program, Report, SideData, Stream, StreamKind};
+use super::{Entries, Packet, PacketSource, Program, Report, SideData, Stream, StreamKind};
 use crate::compat::ratio;
 use crate::error::Failure;
 use crate::mpegts as native;
@@ -109,12 +109,12 @@ const TAIL_RETRIES: u32 = 1;
 const MAX_KEPT_UNIT: usize = 1 << 20;
 
 /// Probes `source` as a transport stream.
-pub fn probe<'a, S: Source + 'a>(
+pub fn probe<S: Source>(
     mut source: S,
     size: u64,
     name: &str,
     listing: Limits,
-) -> Result<Probed<'a>, Failure> {
+) -> Result<(Report, TsPackets<S>), Failure> {
     let limits = Limits {
         max_tail_bytes: TAIL_BYTES,
         tail_retries: TAIL_RETRIES,
@@ -255,15 +255,13 @@ pub fn probe<'a, S: Source + 'a>(
             duration: file.micros,
         }
     };
-    Ok(Probed {
-        report,
-        packets: Box::new(TsPackets {
-            ts,
-            source,
-            listed,
-            limits: listing,
-        }),
-    })
+    let packets = TsPackets {
+        ts,
+        source,
+        listed,
+        limits: listing,
+    };
+    Ok((report, packets))
 }
 
 /// The file's start and the span `ffprobe` gives it, 90 kHz ticks.
@@ -2607,7 +2605,7 @@ fn packet_bytes(data: &[u8], dvb_subtitle: bool) -> usize {
 }
 
 /// The access units of every stream, in the order the reader lists them.
-struct TsPackets<S> {
+pub struct TsPackets<S> {
     ts: TransportStream,
     source: S,
     /// Per stream of the probe.

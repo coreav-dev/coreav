@@ -491,15 +491,12 @@ fn probe_document<S: Source>(mut source: S, options: &ProbeOptions) -> Result<Va
 }
 
 fn ffprobe_document<S: Source>(mut source: S, options: &FfprobeOptions) -> Result<String, Failure> {
-    let command = ["-of", "json", "-show_format", "-show_streams", "input"].map(str::to_owned);
-    let command = ffprobe::args::parse(&command)
-        .map_err(|_| Failure::usage("the ffprobe command line was refused"))?;
     let size = source.len().map_err(CliFailure::library)?;
     let filename = options.filename.as_deref().unwrap_or("-");
     let limits = edge_limits_with(options.limits);
-    let mut probed = ffprobe::probe_limited(&mut source, size, filename, None, &limits)?;
+    let report = ffprobe::probe_report(&mut source, size, filename, &limits)?;
     let mut text = Vec::new();
-    ffprobe::emit(&command, &mut probed, &mut text)?;
+    ffprobe::emit_json(&report, &mut text)?;
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 

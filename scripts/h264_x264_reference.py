@@ -32,7 +32,9 @@ pinned FFmpeg without pixel-format conversion and must equal the encoder's
 reconstruction, and the stream must not depend on the worker count; a failure
 stops the run. Every call starts with its outputs removed and must write them. Quality uses QP or
 CRF 22, 28, 34 and 40; timing uses 22 and 28 at one and the default thread
-count, one warm-up and five retained calls per arm in shuffled order. With
+count, one warm-up and five retained calls per arm in shuffled order. Timed and
+profiled calls of both encoders read the input, encode it and write the stream;
+the native reconstruction is left out of them and checked in the quality calls. With
 --profile, Callgrind counts instructions of the native arms and of x264
 matched and medium at one thread, with x264 capped at AVX2 because Valgrind
 exposes no AVX-512. A count is kept only when the profiled call wrote the stream
@@ -83,6 +85,9 @@ BD_ANCHOR = 'medium-psnr'
 AVX2_ONLY = 'MMX2,SSE2Fast,SSSE3,SSE4.2,AVX,FMA3,BMI2,AVX2'
 TIMED_X264 = ('matched', 'medium', 'medium-psnr', 'matched-avx2', 'medium-avx2')
 RETAINED = 5
+# The RECON of a native call that nothing checks: the driver then neither asks
+# the encoder for its reconstruction nor writes it.
+UNREAD = Path('/dev/null')
 SHA = re.compile(r'[0-9a-f]{40}')
 
 
@@ -252,7 +257,7 @@ def timing(bins, work, natives, cells, seed, gop):
     expected = {(c['input'], c['q'], c['arm'], c['threads']): c['stream'] for c in cells}
     arms = [*natives, *(f'x264-{a}' for a in TIMED_X264)]
     order = random.Random(seed)
-    stream, recon = work / 'scratch' / 't.h264', work / 'scratch' / 't.rec'
+    stream = work / 'scratch' / 't.h264'
     calls = []
     for label in INPUTS:
         source = work / f'{label}.yuv'
@@ -262,8 +267,8 @@ def timing(bins, work, natives, cells, seed, gop):
                     shuffled = arms[:]
                     order.shuffle(shuffled)
                     for arm in shuffled:
-                        fresh(stream, recon)
-                        call = run(command(bins, arm, label, q, threads, source, stream, recon, gop))
+                        fresh(stream)
+                        call = run(command(bins, arm, label, q, threads, source, stream, UNREAD, gop))
                         key = (label, q, arm.removesuffix('-avx2'), threads)
                         written = produced(stream)
                         calls.append(dict(input=label, q=q, arm=arm, threads=threads, warmup=round_ == 0,
@@ -297,15 +302,15 @@ def profile(bins, work, natives, out, cells, calls, gop):
     rows = []
     reports = out / 'profiles'
     reports.mkdir(parents=True, exist_ok=True)
-    stream, recon = work / 'scratch' / 'p.h264', work / 'scratch' / 'p.rec'
+    stream = work / 'scratch' / 'p.h264'
     for label in INPUTS:
         source = work / f'{label}.yuv'
         for q in TIMING_QPS:
             for arm in [*natives, 'x264-matched', 'x264-medium']:
                 keep = arm.startswith('native-')
-                argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, recon, gop)[3:]
+                argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, UNREAD, gop)[3:]
                 record = reports / f'{arm}-{label}-{q}.callgrind'
-                fresh(stream, recon)
+                fresh(stream)
                 call = run(['valgrind', '--tool=callgrind', '--dump-instr=no',
                             f'--callgrind-out-file={record if keep else os.devnull}', *argv], timeout=3600)
                 if produced(stream) not in expected.get((label, q, arm), ()):
@@ -408,7 +413,7 @@ def summarize(results):
     arms = sorted({key[3] for key in retained} - {'native-candidate'})
     for threads in THREADS:
         for arm in arms:
-            walls, encodes = [], []
+            walls = []
             for label in INPUTS:
                 for q in TIMING_QPS:
                     native = retained[(label, q, threads, 'native-candidate')]
@@ -416,13 +421,9 @@ def summarize(results):
                     if not other:
                         continue
                     walls.append(statistics.median(c['wall'] for c in native) / statistics.median(c['wall'] for c in other))
-                    if all(c['encode'] for c in other):
-                        encodes.append(statistics.median(c['encode'] for c in native)
-                                       / statistics.median(c['encode'] for c in other))
             if walls:
                 summary['speed'][f'{arm}@{threads}'] = dict(
-                    wall=statistics.mean(walls), wall_range=[min(walls), max(walls)],
-                    encode=statistics.mean(encodes) if encodes else None, cells=len(walls))
+                    wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
     counts = {(r['input'], r['q'], r['arm']): r['instructions'] for r in results.get('instructions', [])}
     for arm in sorted({k[2] for k in counts} - {'native-candidate'}):
         ratios = [counts[(label, q, 'native-candidate')] / counts[(label, q, arm)]
@@ -441,11 +442,11 @@ def markdown(summary):
              f"Host: {summary['host']['cpu']}, {summary['host']['logical_cpus']} logical CPUs.", '',
              f"IDR interval: native {native}, x264 medium anchors {keyint or 'default (250)'}, matched {native}.", '',
              f"## Speed (native time / x264 time; the target anchor is `{summary['speed_anchor']}`)", '',
-             '| Against | Threads | Wall | Wall range | Encode only |', '|---|---|---:|---|---:|']
+             '| Against | Threads | Whole call | Range |', '|---|---|---:|---|']
     for key, row in summary['speed'].items():
         arm, threads = key.split('@')
         lines.append(f"| {arm} | {threads} | {number(row['wall'], False)} | "
-                     f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} | {number(row['encode'], False)} |")
+                     f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} |")
     if summary['instructions']:
         lines += ['', '## Instructions (native / other, one thread, x264 capped at AVX2)', '', '| Against | Ratio |', '|---|---:|']
         lines += [f'| {arm} | {ratio:.3f} |' for arm, ratio in summary['instructions'].items()]

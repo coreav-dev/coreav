@@ -30,6 +30,27 @@ starting at 0.5 seconds, a timecode start at zero still gives a zero format
 start even when its far end is excluded. Mixed subtitle/data controls and
 reversed track order confirm that the cutoff is applied to the combined maximum.
 
+In a movie with an `mvex` box an ancillary stream can be stated without a start,
+also where no fragment follows the movie box, because `ffprobe` states the
+streams after it has read only some packets. It reads in listing order until
+every audio and video stream had a packet and
+every video stream without samples in the movie box had 21, or 41 in a time
+base coarser than 1/2,000 s. Chapters are never read as packets, so a chapter
+track of such a movie never has a start. A stream without one does not
+contribute a start, is printed with the start and duration of the format, and
+extends the duration only where its own is less than one second longer. A
+control with 20 pictures before the subtitle gives a start of 0 s, and one with
+21 the start of the video. At 1,500 ticks per second the counts are 40 and 41.
+It also stops once it has read 5,000,000 bytes of packets: a subtitle after
+4,999,185 bytes counts, and one after 5,021,140 bytes doesn't. CoreAV looks at
+no more than the first 256 packets of an audio or video track and the first of
+any other, because a file can state millions that are due together. Where more
+than 5,000,000 bytes of video come before the first audio packet, `ffprobe`
+states the audio without a start too. CoreAV still counts that audio, so it
+keeps the audio before the video.
+`unread_text` applies this rule. A copy that cannot subtract the resulting
+start keeps the times it has without this rule.
+
 ## Design boundary
 
 Use the already reported stream kinds, time bases, starts and durations in the

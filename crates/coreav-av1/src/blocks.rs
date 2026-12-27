@@ -461,6 +461,15 @@ impl FrameBlocks {
         self.tiles.get(tile_row * self.tile_cols + tile_col)
     }
 
+    /// [`FrameBlocks::tile_at`] of a position inside the frame.
+    #[inline]
+    pub(crate) fn tile_of(&self, row: usize, col: usize) -> Option<&TileBlocks> {
+        match self.tiles.as_slice() {
+            [tile] => Some(tile),
+            _ => self.tile_at(row, col),
+        }
+    }
+
     /// `MiRows` and `MiCols`.
     pub(crate) fn mi_dims(&self) -> (usize, usize) {
         (self.mi_rows, self.mi_cols)
@@ -488,9 +497,9 @@ impl FrameBlocks {
             .map_or(&UNDECODED, |t| t.mi(row, col))
     }
 
-    /// Calls `f` with half of each odd column of a row of the frame, rounded
-    /// down, and the mode info there.
-    pub(crate) fn for_odd_cols(&self, row: usize, mut f: impl FnMut(usize, &ModeInfo)) {
+    /// Calls `f` with halves of the odd columns of a row of the frame, rounded
+    /// down, and the mode info of the one block that holds them.
+    pub(crate) fn for_odd_cols(&self, row: usize, mut f: impl FnMut(Range<usize>, &ModeInfo)) {
         for tile_col in 0..self.tile_cols {
             let Some(tile) = self
                 .row_tile
@@ -504,8 +513,15 @@ impl FrameBlocks {
                 .mi
                 .get(start..start.wrapping_add(tile.cols))
                 .unwrap_or_default();
-            for (i, mi) in infos.iter().skip(1).step_by(2).enumerate() {
-                f(tile.first_col / 2 + i, tile.info(*mi));
+            let mut odd = infos.iter().skip(1).step_by(2).peekable();
+            let mut start = tile.first_col / 2;
+            while let Some(mi) = odd.next() {
+                let mut end = start + 1;
+                while odd.next_if_eq(&mi).is_some() {
+                    end += 1;
+                }
+                f(start..end, tile.info(*mi));
+                start = end;
             }
         }
     }
@@ -679,7 +695,7 @@ mod tests {
         let one = FrameBlocks::of_one(one);
         for row in 0..42 {
             let mut odd = Vec::new();
-            frame.for_odd_cols(row, |half, mi| odd.push((half, *mi)));
+            frame.for_odd_cols(row, |halves, mi| odd.extend(halves.map(|half| (half, *mi))));
             let cols = if row < 40 { 70 } else { 0 };
             let each = (1..cols).step_by(2).map(|col| (col / 2, *one.mi(row, col)));
             assert!(odd.into_iter().eq(each));
