@@ -419,8 +419,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   unstated or invalid source ratio stays unstated by the pipeline.
   `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
   that only the source's video stream states is kept too. Matroska output
-  states an unknown ratio with the display unit "unknown", as FFmpeg does
-  ([mkv-write.md](mkv-write.md)). The header also states a
+  states an unknown ratio with the display unit "unknown", as FFmpeg does,
+  except with the native encoder ([mkv-write.md](mkv-write.md)). The header also states a
   ratio so close to 1:1 that it moves the width by less than half a pixel,
   such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
   in the header and says square there, although its H.264 stream has 712:711.

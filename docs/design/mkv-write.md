@@ -32,7 +32,9 @@ Video descriptions carry explicit container colour primaries, transfer, matrix a
 
 The display size (RFC 9559 sections 5.1.4.1.28.12 to 5.1.4.1.28.14) states the pixel shape. A copy by `coreav ffmpeg` takes the shape that `coreav ffprobe` reports, which can come from the container or the video stream, and writes it as the pinned FFmpeg does. In Matroska, a known shape is the reduced ratio of the shown picture with DisplayUnit 3, square pixels are nothing, and an unknown shape is DisplayUnit 4, so that a player asks the stream. WebM has only pixels: a copy states the encoded height and the width that goes with it to the nearest pixel, and nothing where that is the encoded width or the shape is unknown. `Display` names the four cases, and the writer refuses a ratio or an unknown size in WebM. Without `SourceMetadata` a copy keeps what the source's container states, with its unit.
 
-One difference stays in Matroska copies: FFmpeg states square pixels for a shape that moves the width by less than half a pixel, such as 65:64 at 16 pixels, and CoreAV states the shape itself. An encode into Matroska keeps a known shape in pixels, as multiples of the encoded size.
+One difference stays in Matroska copies: FFmpeg states square pixels for a shape that moves the width by less than half a pixel, such as 65:64 at 16 pixels, and CoreAV states the shape itself. An encode into Matroska keeps a known shape in pixels, as multiples of the encoded size. With an external encoder program it states an unknown shape as unknown (`OutputOptions::unknown_shape`). With the native H.264 encoder it states square pixels there, because that encode takes the shape from the source's container alone, and the source's stream may state one.
+
+A ratio past 64 bits is not rounded: a Matroska copy keeps what the source's container states, and a WebM copy whose width does not fit is refused. StereoMode is not copied, so the picture that holds both views gets its own pixel shape and not the size of one view.
 
 ## Bounds and verification
 
