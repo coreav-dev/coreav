@@ -56,11 +56,12 @@ What `native` means, option by option. Anything not here is refused.
 |---|---|
 | Codec options | `-c`, `-codec`, `-vcodec`, `-acodec`, `-scodec`, with any stream specifier. The value is `copy`, or a native encoder described below in a build that provides it |
 | With a value | `-i`, `-ss`, `-sseof`, `-t`, `-to`, `-map`, `-map_metadata`, `-map_chapters`, `-movflags`, `-f`, `-loglevel`, `-v`, `-segment_time`, `-segment_format`, `-segment_list`, `-hls_time`, `-hls_list_size`, `-hls_segment_filename`, `-hls_playlist_type`, `-safe`, `-fflags`, `-avoid_negative_ts`, `-reset_timestamps`, `-max_muxing_queue_size`, `-threads` |
-| Flags | `-y`, `-n`, `-an`, `-vn`, `-sn`, `-dn`, `-hide_banner`, `-nostdin`, `-copyts`, `-start_at_zero`, `-ignore_unknown`, `-shortest` |
+| Flags | `-y`, `-n`, `-an`, `-vn`, `-sn`, `-dn`, `-hide_banner`, `-nostdin`, `-copyts`, `-start_at_zero`, `-ignore_unknown`, `-shortest`, and `-xerror` with `-f null` |
 | Frame-output values | `-frames:v`, `-vframes`, `-update`, `-r` and `-pix_fmt`, within the limits in [frame-output.md](frame-output.md) |
 | Demuxers (`-f` before the first `-i`) | `concat`, `mov,mp4,m4a,3gp,3g2,mj2`, `matroska,webm`, and the aliases FFmpeg matches against those names: `mp4`, `mov`, `m4a`, `3gp`, `matroska`, `webm`. **Not** `mpegts`: `coreav probe` reads transport streams, no writer of step 1 does |
 | Muxers (`-f` after it) | `mp4`, `ipod`, `matroska`, `webm`, `hls`, `segment`; builds with a decoder backend also write `image2`, `rawvideo` and `yuv4mpegpipe`. Matroska/WebM support is described in [Matroska output](mkv-write.md) |
 | Containers written | MP4, M4A, Matroska (`.mkv`, audio-only `.mka`), WebM, HLS (`.m3u8`), and numbered segments. Builds with a decoder backend also write PNG/BMP images, image sequences, raw video and YUV4MPEG2 |
+| `-f null` | the job is a decode without output ([null-output.md](null-output.md)) |
 | `-f concat` | the input is a list file, and the job is `coreav join` (`docs/design/join.md`), which takes files sharing a codec configuration |
 
 Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qualification](matroska-audio-copy-clocks.md). It preserves a proved 32 kHz, audio-only, full-frame subset and refuses unqualified presentation before staging, without changing native remux timing, selected-video-only commands or ISO copy. This is a copy-clock predicate, not AAC decoder eligibility.
@@ -68,7 +69,7 @@ Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qua
 **Refused by design,** although common in the set, each because the job
 itself is not native yet: `-vf`, `-af`, `-filter_complex` and `-filter:*` (filtering),
 encoder values outside the native encoders described below, `-f lavfi`,
-`-f null`, `-loop`, `-ignore_loop`, `-bsf:*`
+`-loop`, `-ignore_loop`, `-bsf:*`
 (bitstream filters), `-ar`, `-ac`,
 `-ab`, `-profile:*` but for `-profile:v`,
 plain `-b` (use `-b:v` or `-b:a`),
