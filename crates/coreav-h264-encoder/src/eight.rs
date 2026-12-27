@@ -7,12 +7,12 @@ use crate::transform8 as t8;
 type Levels = [[i32; 64]; 4];
 
 /// The most levels refined in an 8x8 block, last in scanning order first.
-const REFINED: usize = 1;
+const REFINED: usize = 2;
 
 /// Up to `FEW` coded 4x4 blocks with `DENSE` levels each on average hardly
 /// ever cost less with the 8x8 transform.
-const FEW: usize = 4;
-const DENSE: usize = 4;
+const FEW: u32 = 4;
+const DENSE: u32 = 4;
 
 /// What the trial of the 8x8 transform reuses from macroblock to macroblock.
 pub(super) struct Eight {
@@ -52,6 +52,13 @@ fn scatter(levels: &[i32; 64], blocks: &mut [[i32; 16]]) -> Result<()> {
     Ok(())
 }
 
+/// The 8x8 blocks with levels, as CodedBlockPatternLuma.
+fn pattern(levels: &Levels) -> u8 {
+    levels.iter().enumerate().fold(0, |pattern, (b, levels)| {
+        pattern | u8::from(levels.iter().any(|&level| level != 0)) << b
+    })
+}
+
 impl Decision<'_> {
     /// Whether coding the levels of an 8x8 block, which leave `gain` less
     /// squared error than none, costs less than leaving them out.
@@ -87,11 +94,16 @@ impl Decision<'_> {
             return Ok(());
         }
         let four = &candidate.luma.levels;
-        let blocks = four
-            .iter()
-            .filter(|block| block.iter().any(|&level| level != 0))
-            .count();
-        if blocks <= FEW && nonzero(four, &ALL) >= DENSE * blocks {
+        let (mut blocks, mut coded) = (0, 0);
+        for block in four {
+            let levels = block
+                .iter()
+                .map(|&level| u32::from(level != 0))
+                .sum::<u32>();
+            blocks += u32::from(levels != 0);
+            coded += levels;
+        }
+        if blocks <= FEW && coded >= DENSE * blocks {
             return Ok(());
         }
         let Eight {
@@ -133,7 +145,8 @@ impl Decision<'_> {
         let worse = i128::from(self.cost(1, 0)?) * error - self.priced(gains)?;
         luma.eight = true;
         luma.mode = None;
-        let patterns = summarise(luma, &candidate.chroma, false).0;
+        let chroma = candidate.state.cabac.patterns().1;
+        let patterns = (pattern(levels), chroma);
         if patterns.0 == 0 {
             luma.eight = false;
         }
@@ -167,7 +180,7 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
         }
-        let refined = summarise(luma, &candidate.chroma, false).0;
+        let refined = (pattern(levels), chroma);
         luma.eight = refined.0 != 0;
         match admit(luma, &candidate.chroma, Some(inter), self.context) {
             Ok(()) => {}

@@ -469,6 +469,7 @@ impl Contexts {
 
     /// The rate of the coeff_abs_level_minus1 and signs of `levels`, whose
     /// levels that are not 0 are the bits of `rest`.
+    #[inline(always)]
     fn level_rate(&self, cat: usize, mut rest: u64, levels: &[i32]) -> u32 {
         let Some(table) = self.levels.get(cat) else {
             return 0;
