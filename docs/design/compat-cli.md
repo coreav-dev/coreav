@@ -2045,8 +2045,11 @@ stream oracle checks. The other fields include:
   for a list of more than leading empty edits and one media edit, `N/A`
   with fragments, without samples, and in a file with an edit duration or a
   track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
-  without an edit list, the first packets' earliest time; for audio, after
-  the samples the first packet skips.
+  without an edit list, the first packets' earliest time, and in a movie
+  with fragments the first packet's of a video track; for audio, after
+  the samples the first packet skips. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list).
 - Audio priming and padding: the samples the edit list's first media edit
   cuts from the first packet (counted from the first sample listed, which
   for constant-size samples starts a group of 1,024 ticks), or without an edit
@@ -2076,7 +2079,9 @@ stream oracle checks. The other fields include:
   yet); with an edit list and no fragments, at most the durations of all its
   entries together, whatever their rate and order, empty ones and repeats
   included, each rounded to the nearest tick. A file whose streams last
-  zero ticks has no format duration. A data or subtitle track without
+  zero ticks has no format duration. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list). A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
   ticks rounded to the nearest; a timecode track keeps its own.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample
@@ -2137,13 +2142,19 @@ stream oracle checks. The other fields include:
   the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
   `bits_per_raw_sample` and the like) are unknown, `level` is -99 and
   `has_b_frames` 0. Other codecs lose other entries, which are still stated.
-- `coded_width` and `coded_height`: the H.264 sequence parameter set's
-  cropped size, or the sample entry's when it is no larger and falls in
-  the same macroblocks in both directions and the cropping keeps the top
-  left corner (entries patched around a 1920×1080 set: 1905×1080 and
-  1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not); the
-  H.265 set's uncropped size; the size the first ProRes frame header
-  states.
+- `width`, `height`, `coded_width` and `coded_height`: the H.264 sequence
+  parameter set's cropped size, or the container's when it is no larger and
+  falls in the same macroblocks in both directions and the cropping keeps
+  the top left corner (entries patched around a 1920×1080 set: 1905×1080
+  and 1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not). An
+  H.265 set gives its cropped size and, as the coded one, its uncropped
+  size. The first ProRes frame header gives the coded size only. All of this
+  holds in Matroska too, and other codecs there and in MP4 state the
+  container's size, also where `ffprobe` reads another one in the stream
+  (VP9 and AV1 files patched to a wrong size). The pixel shape that a track
+  header's size or a Matroska display size gives is computed over the
+  container's picture size, and `display_aspect_ratio` over `width` and
+  `height`.
 - FLAC's `channel_layout` is the default of its channel count: 3.0, quad,
   5.0(side), 5.1(side), 6.1 or 7.1 from three channels on. The
   `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment (RFC 9639 8.6.2) replaces it
@@ -2596,7 +2607,9 @@ the pinned `ffmpeg` (none of it read from FFmpeg's source):
   what it decodes (H.264 above 8 bits), CoreAV's decoder stops where
   `ffprobe`'s conceals and goes on. So the listing is held in memory, up to
   64 MiB, and a stop within it is a refusal that hands the whole command
-  over; a stop after it is an error (exit status 1).
+  over; a stop after it is an error (exit status 1). The message names the
+  first packet that failed, in the order the packets are read, and the
+  listing before it is the same on every run.
 
 `tools/compat-corpus/frames.py` measures this in the fixture workflows: a
 fixed set of commands (every writer, frames alone and with packets, one

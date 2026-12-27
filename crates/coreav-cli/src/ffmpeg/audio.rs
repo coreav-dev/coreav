@@ -254,6 +254,13 @@ pub(super) fn write(
             &encode,
             start.map_or(AudioPlacement::Source, AudioPlacement::At),
             audio::Timing {
+                gaps: if command.muxer.ogg() {
+                    coreav_audio::Gaps::Fill
+                } else if command.muxer == Muxer::Mp3 {
+                    coreav_audio::Gaps::Join
+                } else {
+                    coreav_audio::Gaps::Report
+                },
                 two_packets_if_late: command.muxer.ogg(),
                 two_packets_if_padded: command.muxer.matroska().is_some(),
             },

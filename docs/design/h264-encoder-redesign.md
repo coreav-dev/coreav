@@ -228,8 +228,8 @@ The ranges are typical published gains for each tool on its own; they overlap an
 Step 9 changes neither output nor speed, so it is built as the first commit of the first part of step 10: CABAC as the final entropy coder, with decisions unchanged.
 
 - `crates/coreav-tables-h264` holds the generated tables of clauses 9.2 and 9.3: the CAVLC codes, the CABAC context initialisation values, rangeTabLPS, the state transitions and the block-category offsets. The decoder uses it as its `tables` module; the encoder derives its packed CAVLC tables from it at compile time. `crates/coreav-tables-h264/tools/gen_tables.py` writes it from the specification.
-- The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
-- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. High profile comes with step 11's 8x8 transform.
+- The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. The 8x8 transform later raised the profile to High and added two sets (see "8x8 transform of inter macroblocks"). An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
+- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. The High profile comes with the [8x8 transform](#8x8-transform-of-inter-macroblocks).
 - Clause A.3.1 limits a `macroblock_layer` to 3,200 bits. A CABAC macroblock can exceed it where its CAVLC coding does not; the encoder then codes that whole picture with CAVLC through set 1. A picture whose CAVLC coding exceeds it is refused, as before.
 - Clause 7.4.2.10 bounds the bins of a slice by its bytes; `cabac_zero_word` completes a slice that would exceed it.
 - `AccessUnit::nals` is a `Vec<Vec<u8>>`, because the number of NALs depends on the picture.
@@ -279,7 +279,7 @@ The first part of step 13 codes one B picture between reference pictures, placed
 
 - A B picture is not a reference picture (`nal_ref_idc = 0`). An IDR picture, the picture before an IDR picture and the last picture of a sequence are reference pictures, so no B picture is predicted across an IDR picture. With an IDR interval below three no picture waits, and the sequence keeps `pic_order_cnt_type = 2`.
 - Otherwise the SPS signals `pic_order_cnt_type = 0` with a `pic_order_cnt_lsb` of twice the picture's position since its IDR picture (4 bits; 5 since [adaptive B pictures](#adaptive-b-pictures)), `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2` (3, 2 and 3 since [reference B pictures](#reference-b-pictures)). A picture is at most 2 × (B pictures + 1) in picture order count from the reference picture before it in decoding order, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
-- Only an IDR access unit carries the SPS and both picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
+- Only an IDR access unit carries the SPS and the picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
 - Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture became a P picture instead when the next picture cost more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost; [adaptive B pictures](#adaptive-b-pictures) removed this rule.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
 - A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
@@ -325,7 +325,7 @@ Variants measured with the same harness, against main before the level refinemen
 | B_8x8 as well, each sub-macroblock direct, list 0, list 1 or both | −0.47% | 1.076 |
 | Two B pictures | −1.06% (A +1.93%, E +2.51%) | 1.050 |
 
-B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
+B_8x8 adds 0.04% for 4% more wall time and is not built. x264's `b8x8` switch, which [the later count of tools](#subpel-refinement) turns on and off, promises more than that because it also turns on 16x8 and 8x16 in B macroblocks, which this encoder already codes. At an interval of 250, x264 medium codes 16x8 or 8x16 in 0.4%, 0%, 0.3%, 5.5% and 13.5% of B macroblocks on A to E, and 8x8 in 0.3%, 0%, 0.1%, 1.0% and 2.7%. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
 
 ### Adaptive B pictures
 
@@ -644,7 +644,7 @@ A single offset does not suit every clip: some clips lose bits to the finer I pi
 | 0 where each of the next two pictures costs at least as much to predict as the I picture does by itself | −0.05 / −0.42 | 7 / 6 | +4.1 / +2.7 |
 | The same at 0.8 of that cost | −0.26 / −0.54 | 9 / 9 | +4.1 / +25.9 |
 | A random forest over the next three pictures' costs | +0.21 / −1.45 | 58 / 72 | +42.1 / +25.9 |
-| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | |
+| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | +42.1 / +25.9 |
 
 On A to E even the perfect choice averages only −0.10% and −0.18%, from B and E, and the U planes of B and E lose 2.4% and 3.9% at 250. Any such rule also has to see at least the picture after the I picture first, which adds a picture of delay.
 
@@ -920,7 +920,57 @@ One run timed the reference drivers of main and this change, the old and the new
 
 The copy costs the same for every picture of a size, so inputs that encode quickly gain most: 3 to 11% on B and 0.4 to 2% on E.
 
-Whole `coreav ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files.
+Whole `coreav --native-h264-encoder ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files. In the same run the command takes 1.11 to 1.22 times as long as the pinned FFmpeg with libx264 at one thread and 1.20 to 1.31 times at the default thread count, at the same CRF, at which the sizes and the quality differ.
+
+### 8x8 transform of inter macroblocks
+
+An inter macroblock whose partitions are all 8x8 or larger now chooses between the 4x4 and the 8x8 transform. Intra 8x8 is not coded. The transform needs the High profile, so the default output changes from Main to High, as x264 medium's and libx264's under FFmpeg are. A sequence of IDR pictures alone cannot use it and keeps the Main profile. A command that asks for a profile or a level does not reach the native encoder.
+
+- The choice is made after the best inter candidate is known and before its levels are refined. The luma residual is transformed and quantized again with the 8x8 transform, and the macroblock takes it where distortion plus rate falls. The distortion of the 8x8 levels comes from their coefficients, so a macroblock that keeps the 4x4 transform needs no inverse transform.
+- An 8x8 block whose levels cost more than they save is left out. A chosen macroblock refines the last two levels of 1 or 2 in each block, trying the nearest level, one less and none. The 4x4 luma refinement is then skipped, which pays for about half of the trial.
+- No trial is made where at most four 4x4 blocks are coded with four or more levels each on average, because the 8x8 transform hardly ever wins there.
+- The transform keeps each coefficient at full precision and divides by the exact step through a stored reciprocal. `forward8` in `simd.rs` computes it with AVX2; the scalar twin gives the same coefficients.
+- Deblocking treats an 8x8 block with levels as coded in all of its four 4x4 blocks and leaves the edges inside it alone.
+- CAVLC pictures interleave the 64 levels into four 4x4 blocks (clause 7.3.5.3.2), and the encoder stores them that way for both entropy coders.
+- With `transform_8x8_mode_flag` set, every I_NxN macroblock and every inter macroblock with luma levels that could use the transform carries one more flag. That bit can push a macroblock past the 3,200 bits of clause A.3.1, or a picture past the caller's access-unit cap, although both fit without the transform. A group that passes a limit is therefore coded again without the transform before anything else is tried, with picture parameter sets that do not allow it, and the attempts for size keep it off.
+- Such a picture can still be a little larger than in a Main stream, because its reference pictures were coded with the transform. When no grouping fits, the call therefore runs once more with the coarser retry that kept flashes brought: a P picture and its B pictures take the QP offset of 6, and if that is not enough, as for an outer B picture, which always has it, another 3. Only pictures that would otherwise be refused get coarser. This also codes pictures that a Main stream refuses.
+- A sequence that may use the transform carries four picture parameter sets: 0 (CABAC) and 3 (CAVLC) allow the transform, 1 (CAVLC) and 2 (CABAC) do not. A picture coded without the transform is never larger than in a Main stream with the same reference pictures: with set 1 the slice header has the same length, and set 2 leaves out the deblocking syntax, which is worth more than the longer set number. Without deblocking, set 2 has to name it and costs two bits.
+- The parameter sets share the access unit of an IDR picture and are about 9 bytes longer than in a Main stream. An IDR picture that would fit but for them is quantized 6 steps coarser, which costs quality in that picture but refuses nothing at the default cap. With caps below about 130 bytes, or from QP 47, where little or nothing coarser exists, such a picture can be refused. The largest 1920x1080 picture found at QP 51, black and white noise, takes 892,000 bytes, below the default cap.
+
+BD-rate against main, weighted over the planes, at QP 22, 28, 34 and 40, percent:
+
+| IDR interval | A | B | C | D | E | Mean |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | +0.08 | +0.12 | −2.03 | −1.87 | −3.02 | −1.34 |
+| 32 | +0.10 | +0.13 | −0.85 | −1.42 | −2.83 | −0.97 |
+
+The largest loss of a single plane is 0.13% (Y of B at 32). The longer parameter sets cost 16 bytes per IDR picture with start codes, 0.06 and 0.08 points of the means. Against x264 medium with PSNR tuning, at one thread, the weighted mean is +0.7% at 250 and +2.8% at 32.
+
+Encoding time against main, whole calls, mean over the five inputs at QP 22 and 28, in three runs of the reference workflow with five calls per arm and cell:
+
+| IDR interval | Host | One thread | Default threads |
+|---:|---|---:|---:|
+| 250 | Xeon 8573C | 1.014 | 1.016 |
+| 250 | Xeon 8573C | 1.016 | 1.019 |
+| 250 | EPYC 9V45 | 1.026 | 1.031 |
+| 32 | EPYC 7763 | 1.015 | 1.012 |
+| 32 | Xeon 8573C | 1.019 | 1.017 |
+| 32 | EPYC 9V45 | 1.016 | 1.028 |
+
+The twelve figures range from +1.2% to +3.1%, with a mean of +1.9%. The third run is the only one with the retries for pictures past a size limit. A longer lab run compared main, the encoder before those retries and the encoder with them in the same eight jobs, on five kinds of host, with 30 calls per arm and cell at one thread and 24 at the default thread count. With the retries the encoder takes 1.4 to 1.6% longer than main at one thread and 1.0 to 2.1% at the default thread count, and as long as without them (−0.3 to +1.0%). The higher figures of the third run are therefore most likely its host, whose repeated calls of main differ by up to 33% in one cell; this is not proven.
+
+Instructions at one thread rise 1.0% at an interval of 250 and 0.9% at 32. The time goes to the inputs that gain: in the lab run E takes 0.8 to 3.5% longer, 2.2% on average, and A and B 0.8%.
+
+Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.5% on average over a kind. The kinds that lose most on average are fades of a still picture at an interval of 32 (+1.9%), chroma-only changes of flat areas (+0.6% at 250 and +1.0% at 32), flashes (+0.4% and +0.9%), scrolling text (+0.7% and +0.6%) and typed text (+0.6% and +0.5%); the worst single clip loses 4.4%. The clips are small, so the longer parameter sets weigh more in them than in the inputs.
+
+Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against main, before the AVX2 transform and the added parameter sets:
+
+| Variant | 250 | 32 | Instructions |
+|---|---:|---:|---:|
+| Every inter macroblock with levels tried, two levels refined | −1.39 | −1.06 | +2.2% |
+| One level refined | −1.32 | −1.05 | +2.8% |
+
+The second row also carries the rule for few dense blocks, whose first form kept the compiler from inlining the level rates in the rest of the encoder. Skipping the trial where the 4x4 levels cost less than 64 bits made one generated clip 2.4% larger. Deciding by the ratio of the Hadamard sums of 4x4 and 8x8 blocks kept no more than −1.0% of mean BD-rate and cost A 0.2%.
 
 ## Comparison basis
 

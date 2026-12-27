@@ -135,6 +135,8 @@ pub struct Request {
     pub input_capture: Option<coreav_transcode::capture::Target>,
     /// The pixel format the encoder must be given (`-pix_fmt`).
     pub pixel_format: Option<PixelFormat>,
+    /// The size the source's frames must decode to; only `coreav ffmpeg` asks.
+    pub frame_size: Option<(u32, u32)>,
     /// Refuse a stream whose frame size changes, instead of resizing it.
     pub one_size: bool,
     /// `--encoder`, as strict-safe mode allows it.
@@ -228,6 +230,7 @@ pub fn make<S: Source>(
         scale: request.scale,
         crop: request.crop,
         pixel_format: request.pixel_format,
+        frame_size: request.frame_size,
         one_size: request.one_size,
         audio: match (
             &request.pcm,

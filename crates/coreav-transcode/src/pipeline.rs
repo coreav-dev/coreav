@@ -206,6 +206,9 @@ pub struct TranscodeOptions {
     /// decoded to another format is refused before the encoder starts.
     /// `None` for the decoded format.
     pub pixel_format: Option<PixelFormat>,
+    /// The size that the source's frames must decode to; a source of another
+    /// size is refused before the encoder starts. `None` for any size.
+    pub frame_size: Option<(u32, u32)>,
     /// Refuse a stream whose frame size changes instead of resizing its
     /// frames to the first one's (`coreav ffmpeg`: FFmpeg resizes them with
     /// its own scaler).
@@ -282,6 +285,7 @@ impl Default for TranscodeOptions {
             scale: None,
             crop: None,
             pixel_format: None,
+            frame_size: None,
             one_size: false,
             audio: AudioMode::Copy,
             aac_mp4_tail: false,
@@ -843,7 +847,10 @@ fn execute<S: Source, W: Write>(
             &mut source,
             &encode,
             placement,
-            crate::audio::Timing::default(),
+            crate::audio::Timing {
+                gaps: coreav_audio::Gaps::Report,
+                ..Default::default()
+            },
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -944,6 +951,7 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -963,7 +971,13 @@ fn execute<S: Source, W: Write>(
                 },
             )?;
         }
-        let data = video.read_packet(&mut source, index, limits.max_packet_bytes)?;
+        let data = match video.read_packet(&mut source, index, limits.max_packet_bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         decoder
             .send_packet(&Packet {
                 data: &data,
@@ -985,6 +999,12 @@ fn execute<S: Source, W: Write>(
             }
             run.take(frame)?;
         }
+    }
+    while let Some(frame) = decoder.settled_frame().map_err(Error::Decode)? {
+        run.take(frame)?;
+    }
+    if let Some(error) = unread {
+        return Err(error.into());
     }
     decoder.send_eof().map_err(Error::Decode)?;
     while let Some(frame) = decoder.receive_frame().map_err(Error::Decode)? {
@@ -1021,6 +1041,7 @@ fn execute<S: Source, W: Write>(
             sample_entry,
             timescale: encoded.timescale,
             samples: &encoded.samples,
+            sample_ticks: encoded.packet_samples,
             start: encoded.start,
             priming: u32::from(encoded.summary.pre_skip),
             presented: encoded.summary.samples,
@@ -1087,6 +1108,7 @@ fn execute<S: Source, W: Write>(
             streams,
             metadata: None,
             origin: Rational::from_int(0),
+            unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
         };
         let summary = match native_cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(
@@ -2264,6 +2286,11 @@ impl Run<'_> {
             ));
         }
         let (width, height) = (frame.width(), frame.height());
+        if (self.options.frame_size).is_some_and(|wanted| wanted != (width, height)) {
+            return Err(unsupported(
+                "the frames decode to another size than the one asked for, and are not resized",
+            ));
+        }
         let scaled_to = self
             .options
             .scale

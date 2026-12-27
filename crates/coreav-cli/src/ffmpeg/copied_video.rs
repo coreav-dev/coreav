@@ -510,7 +510,10 @@ fn encode_and_copy(
             open(job.audio.input)?,
             &encode,
             start.map_or(AudioPlacement::Source, AudioPlacement::At),
-            audio::Timing::default(),
+            audio::Timing {
+                gaps: coreav_audio::Gaps::Report,
+                ..Default::default()
+            },
             &coreav_audio::Limits::default(),
             Some(&launcher),
             deadline,

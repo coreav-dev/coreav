@@ -8,7 +8,9 @@ use std::time::Instant;
 use coreav_decode::{Backend, Frame, Packet};
 use coreav_frame::{ColorInfo, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
-use coreav_mkv::write::{CodecId, Media, Options as WriteOptions, Packet as OutputPacket, Track};
+use coreav_mkv::write::{
+    CodecId, Display, Media, Options as WriteOptions, Packet as OutputPacket, Track,
+};
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
 /// Source admission and independent resource limits for one encode.
@@ -374,7 +376,10 @@ impl Run<'_> {
                 media: Media::Video {
                     width: shape.0,
                     height: shape.1,
-                    display: display(shape.0, shape.1, self.aspect)?,
+                    display: display(shape.0, shape.1, self.aspect)?
+                        .map_or(Display::Encoded, |(w, h)| {
+                            Display::Pixels(u64::from(w), u64::from(h))
+                        }),
                     colour: Color {
                         primaries: colour.primaries.map(u16::from),
                         transfer: colour.transfer.map(u16::from),
@@ -557,11 +562,16 @@ pub fn transcode<S: Source, W: Write>(
         bytes: 0,
         deadline: end,
     };
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
         deadline(end)?;
-        let data = video
-            .read_packet(&mut source, index, decode_limits.max_packet_bytes)
-            .map_err(Error::Source)?;
+        let data = match video.read_packet(&mut source, index, decode_limits.max_packet_bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         decoder
             .send_packet(&Packet {
                 data: &data,
@@ -577,6 +587,15 @@ pub fn transcode<S: Source, W: Write>(
         {
             run.take(frame)?;
         }
+    }
+    while let Some(frame) = decoder
+        .settled_frame()
+        .map_err(|error| run.decode_error(error))?
+    {
+        run.take(frame)?;
+    }
+    if let Some(error) = unread {
+        return Err(Error::Source(error));
     }
     decoder
         .send_eof()

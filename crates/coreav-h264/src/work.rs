@@ -306,9 +306,10 @@ pub(crate) enum Message<K> {
 }
 
 /// What a worker reports for a finished picture: the first error of its
-/// slices, if one failed.
+/// slices, if one failed, with that slice's [`SliceJob::slice_id`], or
+/// `u32::MAX` where finishing the picture failed.
 pub(crate) struct Done {
-    pub(crate) error: Option<Error>,
+    pub(crate) error: Option<(u32, Error)>,
     pub(crate) warning: Option<Warning>,
 }
 
@@ -449,7 +450,7 @@ impl<K: Kernels> Worker<K> {
             Err(TryRecvError::Disconnected) => {
                 self.jobs = None;
                 Some(Done {
-                    error: Some(Error::Geometry("a decoding thread stopped")),
+                    error: Some((u32::MAX, Error::Geometry("a decoding thread stopped"))),
                     warning: None,
                 })
             }
@@ -481,6 +482,10 @@ impl<K> Drop for Workers<K> {
     }
 }
 
+/// How long a worker of a test keeps a finished picture to itself.
+#[cfg(test)]
+pub(crate) static HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A worker's loop: pictures, one at a time, until its channel closes.
 fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: &Shared) {
     let _stopped = Stopped(shared);
@@ -499,7 +504,7 @@ fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: 
                 if !cancelled {
                     if let Some(work) = work.as_mut() {
                         if let Err(e) = work.decode_slice(&job, &job.rbsp) {
-                            error.get_or_insert(e);
+                            error.get_or_insert((job.slice_id, e));
                         }
                     }
                 }
@@ -518,9 +523,13 @@ fn run<K: Kernels>(inbox: &Receiver<Message<K>>, outbox: &Sender<Done>, shared: 
                     let (result, kept) = finished.finish();
                     spare = kept;
                     if let Err(e) = result {
-                        error.get_or_insert(e);
+                        error.get_or_insert((u32::MAX, e));
                     }
                 }
+                #[cfg(test)]
+                std::thread::sleep(std::time::Duration::from_millis(
+                    HOLD_MS.load(Ordering::Relaxed),
+                ));
                 if outbox
                     .send(Done {
                         error: error.take(),

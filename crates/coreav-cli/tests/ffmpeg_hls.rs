@@ -500,7 +500,6 @@ fn same_in_container(ours: &Path, theirs: &Path, stated: Option<&str>) {
         let (ours, theirs) = (shape_of(ours), shape_of(theirs));
         match (theirs.as_str(), stated) {
             ("1:1", Some(stated)) => assert_eq!(ours, stated),
-            ("N/A", None) => assert_eq!(ours, "1:1"),
             (_, stated) => assert!(ours == theirs && stated.is_none(), "{ours} {theirs}"),
         }
     }

@@ -51,6 +51,28 @@ keeps the audio before the video.
 `unread_text` applies this rule. A copy that cannot subtract the resulting
 start keeps the times it has without this rule.
 
+## Fragmented files with an edit list
+
+`ffprobe` doesn't cut the samples of fragments to their edit list. In a file with only video and AAC, MP3, Opus, FLAC, ALAC, AC-3 or E-AC-3 audio, when every sample of a track is in fragments:
+
+- A video track starts with its first packet, before 0 where the edit list starts inside that frame, also when a later packet is shown earlier. So does audio other than AAC, whose decoder drops what comes before 0.
+- A video or audio track lasts as long as its samples, plus the decode time of its first fragment. The edit list shortens nothing.
+- With segment indexes (`sidx`), it lasts to the end of the last index that describes it, or to the end of the fragments after that index that `ffprobe` reads before it states the streams, where that is later. It reads the fragments before the last index of any track, which matters where each track has its own fragments (`-movflags separate_moof`), and until it has a packet of every audio track and 21 of the video, or 41 in a time base coarser than 1/2,000 s. When no last index reaches the last fragment, or a track has none, it reads every fragment, and the samples count. With `-show_packets`, `-show_frames`, `-count_packets` or `-count_frames` it has read every fragment before it prints the streams, so the samples count there too, but the format keeps its duration.
+
+A track with samples in the movie box too starts where its edit list says, and lasts as long as all its samples.
+
+These rules were found on 460 files with edit lists changed by hand, about 4,200 files that `ffmpeg` fragmented in 16 ways, 1,608 DASH files of up to 200 frames, and 3,240 files with the tracks in shared and separate fragments. CoreAV keeps other values in these cases:
+
+- The index of a video with reordered frames can end past every sample, and `ffprobe` then prints that end. CoreAV prints the length of the samples ([KD-FF9-FIXTURE-SIDX-DURATION](../known-divergences-ffprobe9.md#kd-ff9-fixture-sidx-duration)).
+- `ffprobe` moves the presentation times of a fragmented track with negative composition offsets, such as `-movflags cmaf` writes, later by the largest of them. ISO/IEC 14496-12 8.6.1.3 adds the offset to the decode time and nothing else, so CoreAV doesn't.
+- A file that also has any other track, such as PCM, G.711, text, chapters or a time code, keeps all its times as the edit lists give them. `ffprobe` has further rules for each of these tracks, and new times for the video alone made some format durations wrong that were right.
+- A file with a malformed index after its first fragment, or one over a limit on box size, work or memory, keeps all its times too. Nothing else needs those indexes, so such a file can still be probed, copied and encoded.
+- In a file whose first segment is missing, `ffprobe` starts AAC at the time of the first fragment. CoreAV starts it near 0, where the edit list says.
+- With `-movflags frag_every_frame`, some samples have a duration of 0, and `ffprobe` takes the time from the next fragment's `tfdt`. CoreAV adds up the durations and prints a shorter one.
+- With `-read_intervals`, the fragments that `ffprobe` reads depend on the interval. CoreAV prints the durations it prints without packets.
+
+`printed_spans` applies this to what `coreav ffprobe` prints. Copies and encodes are planned with the times the edit list gives, so no command changes its output or moves to FFmpeg because of it.
+
 ## Design boundary
 
 Use the already reported stream kinds, time bases, starts and durations in the
@@ -74,7 +96,7 @@ timing override cannot carry a stream count, and emission overlays only its
 three named values on the completed record. Cover-art regressions check the
 emitted count against the listed streams and pinned JSON/default/CSV output.
 
-The change must not add source reads, sample scans, metadata parsing, budgets
+Outside the rules for fragmented files above, the change must not add source reads, sample scans, metadata parsing, budgets
 or codec admission. Do not change stream duration selection, subtitle codec
 classification, fragment-origin behavior or comparison policy. Keep the oracle
 pin, command rows, known divergences, baselines and thresholds unchanged.

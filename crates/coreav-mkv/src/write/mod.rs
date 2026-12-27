@@ -18,17 +18,36 @@ pub use tags::{duration_tag, source_tags};
 
 use crate::{DocType, Limits};
 
+/// The size or the shape at which a picture is shown (RFC 9559
+/// 5.1.4.1.28.12 to 5.1.4.1.28.14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Display {
+    /// The encoded size, so the pixels are square. Nothing is written.
+    #[default]
+    Encoded,
+    /// This width and height in pixels.
+    Pixels(u64, u64),
+    /// This width and height in centimetres. Not permitted in WebM.
+    Centimetres(u64, u64),
+    /// This width and height in inches. Not permitted in WebM.
+    Inches(u64, u64),
+    /// The ratio of this width to this height. Not permitted in WebM.
+    Ratio(u64, u64),
+    /// Unknown, so a player asks the stream. Not permitted in WebM.
+    Unknown,
+}
+
 /// The parameters that differ between video and audio tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
-    /// Pixel dimensions and optional display dimensions in pixels.
+    /// Pixel dimensions, and those at which the picture is shown.
     Video {
         /// Encoded width in pixels.
         width: u32,
         /// Encoded height in pixels.
         height: u32,
-        /// Display width and height in pixels, without changing encoded size.
-        display: Option<(u32, u32)>,
+        /// How the picture is shown, without changing the encoded size.
+        display: Display,
         /// Container colour primaries, transfer, matrix and range overrides.
         /// Unspecified fields are omitted, not inferred from codec bytes.
         colour: coreav_isobmff::Color,

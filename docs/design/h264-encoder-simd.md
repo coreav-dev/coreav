@@ -127,6 +127,6 @@ One job on each of three x86-64 hosts, 60 pictures at an IDR interval of 250, QP
 | EPYC 9V74 | 0.987 | 0.986 |
 | Xeon 8573C | 0.989 | 0.987 |
 
-Instructions at one thread and QP 28 are 0.970 of main's on A, 0.959 on B, 0.977 on C, 0.990 on D and 0.996 on E. The kernel saves a fixed amount per picture, so inputs that encode quickly gain most.
+Instructions at one thread and QP 28, over the first 30 pictures, are 0.970 of main's on A, 0.959 on B, 0.977 on C, 0.990 on D and 0.996 on E. The kernel saves a fixed amount per picture, so inputs that encode quickly gain most.
 
 Counting a macroblock's non-zero levels in one pass, measured in the same jobs, changed the time to between 0.994 and 1.002 and was left out.

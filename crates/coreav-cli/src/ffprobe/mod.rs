@@ -298,10 +298,42 @@ pub struct CopyTiming {
     pub(super) output: FormatTiming,
 }
 
+/// A start and a duration, each absent when unknown.
+type Times = (Option<i64>, Option<i64>);
+
+/// The times `ffprobe` prints where copies and encodes are planned with others.
+#[derive(Clone, Debug)]
+pub struct PrintedTiming {
+    /// Each stream's start and duration in its time base, by its index.
+    streams: Vec<(usize, Times)>,
+    /// Those that differ once every packet is listed or counted. The format
+    /// keeps its own.
+    listed: Vec<(usize, Times)>,
+    format: FormatTiming,
+}
+
 impl Report {
+    /// States the times to print in place of those for planning, `listed` once
+    /// every packet is read.
+    fn state_printed(&mut self, listed: bool) {
+        let Some(printed) = self.printed.take() else {
+            return;
+        };
+        let later = printed.listed.into_iter().filter(|_| listed);
+        for (index, times) in printed.streams.into_iter().chain(later) {
+            if let (Some(stream), Some((_, timescale))) =
+                (self.streams.get_mut(index), self.time_bases.get(index))
+            {
+                iso::state_times(stream, times, *timescale);
+            }
+        }
+        self.iso_format_output = Some(printed.format);
+    }
+
     /// States of the format what `ffprobe` knows of an input it cannot seek
     /// in: no bit rate, and `size` as the protocol reports it.
     pub fn unseekable(&mut self, size: Option<i64>) {
+        self.state_printed(false);
         for (key, value) in &mut self.format {
             match *key {
                 "size" => *value = size.map_or(Value::Na, |n| Value::Unit(n, model::Unit::Byte)),
@@ -354,6 +386,11 @@ pub struct Report {
     pub summary_aspects: Vec<SummaryAspect>,
     /// The streams, in index order.
     pub streams: Vec<Stream>,
+    /// By stream index, a size that the file states for an H.264 or H.265
+    /// picture and that can differ from the entries: the container's, or for
+    /// H.264 in Matroska the parameter set's. An `-s` that repeats it is
+    /// taken as one that changes nothing. Never printed.
+    pub(crate) other_sizes: Vec<(usize, (u32, u32))>,
     /// Each stream's time base, for the packets' times.
     pub time_bases: Vec<(i64, i64)>,
     /// The format's entries.
@@ -363,6 +400,9 @@ pub struct Report {
     /// The timing that decides whether a stream copy of an ISO file is
     /// native, absent where it is the timing above.
     pub copy_timing: Option<CopyTiming>,
+    /// The times to print for an ISO file with fragments, absent where they
+    /// are the timing above.
+    pub printed: Option<PrintedTiming>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
     /// The file has metadata these tags leave out, such as a tag over the
@@ -785,6 +825,12 @@ pub fn emit(
             "standalone audio packet and frame inspection is not supported".to_owned(),
         ));
     }
+    let listed = sel.shown(Sid::Packets)
+        || sel.shown(Sid::Frames)
+        || options.count_packets
+        || options.count_frames;
+    let listed = listed && options.read_intervals.is_empty();
+    probed.report.state_printed(listed);
     let mut w = Writer::new(options.writer.clone(), options.style);
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     w.header(&mut buf, Sid::Root, None);
@@ -797,9 +843,10 @@ pub fn emit(
 }
 
 /// [`emit`] of `-of json -show_format -show_streams`, which lists no packets.
-pub fn emit_json(report: &Report, out: &mut dyn Write) -> Result<(), Failure> {
+pub fn emit_json(report: &mut Report, out: &mut dyn Write) -> Result<(), Failure> {
     let sel = Selection::format_and_streams();
     check_printable(&sel, report)?;
+    report.state_printed(false);
     let mut w = Writer::new(writer::Kind::Json { compact: false }, Style::default());
     let mut buf = Vec::new();
     w.header(&mut buf, Sid::Root, None);
@@ -931,6 +978,13 @@ fn list(
                             .packet(packet, show_packets)
                             .map_err(|e| late(e, flushed))?;
                         print_ready(w, buf, sel, report, frames);
+                        // Whether a part has been written decides how a
+                        // later failure ends the command, so it must not
+                        // depend on how far the decoders are.
+                        if buf.len() + frames.waiting() * MAX_ROW > hold {
+                            frames.settle().map_err(|e| late(e, flushed))?;
+                            print_ready(w, buf, sel, report, frames);
+                        }
                     }
                     None if show_packets => {
                         print_packet(w, buf, sel, report, &packet, tb);
@@ -943,7 +997,11 @@ fn list(
                 }
                 Ok(true)
             };
-            probed.packets.visit(&payloads, &mut visit)?;
+            let read = probed.packets.visit(&payloads, &mut visit);
+            if let (Err(_), Some(frames)) = (&read, frames.as_mut()) {
+                frames.settle().map_err(|e| late(e, flushed))?;
+            }
+            read?;
         }
         if let Some(frames) = frames.as_mut() {
             frames.finish().map_err(|e| late(e, flushed))?;
@@ -1168,6 +1226,9 @@ fn print_stream(
 
 /// Bytes of a listing of frames held back before any is written.
 const HOLD: usize = 64 << 20;
+
+/// More bytes than a packet or a frame takes in any listing.
+const MAX_ROW: usize = 4 << 10;
 
 /// A refusal once part of the listing is written is an error: handing the
 /// command over then would print that part twice.

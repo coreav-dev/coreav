@@ -341,8 +341,12 @@ pub struct AudioReplacement<'a, R> {
     pub sample_entry: &'a [u8],
     /// The media timescale; at least 1.
     pub timescale: u32,
-    /// The samples, in order; at least one.
+    /// The samples, in order; at least one. Each lasts to the start of the
+    /// next one.
     pub samples: &'a [AudioSample],
+    /// Media ticks that a sample before the last one plays: less than it
+    /// lasts where a gap follows it. A Matroska block states them.
+    pub sample_ticks: u32,
     /// Media ticks of silence before the presentation (an empty edit).
     pub start: u64,
     /// Media ticks at the start of the media that are not presented (the

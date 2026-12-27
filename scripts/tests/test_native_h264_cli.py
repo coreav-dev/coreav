@@ -37,7 +37,7 @@ REFERENCES = ue(cli.syntax.reference_frames(2))
 
 def generated_sps(rate=Fraction(30), sar=Fraction(1)):
     aspect = '0' if sar == 1 else '1' + f'{255:08b}{sar.numerator:016b}{sar.denominator:016b}'
-    bits = (f'{0x4d4033:024b}' + '111010' + REFERENCES + '0' + '11' + '1101' + aspect
+    bits = (f'{0x640033:024b}' + '1' + '0101100' + '11010' + REFERENCES + '0' + '11' + '1101' + aspect
             + '0110101' + f'{0x010101:024b}' + '1111'
             + f'{rate.denominator:032b}{2 * rate.numerator:032b}' + '1000' + '111100011100001100011' + REFERENCES + '1')
     bits += '0' * (-len(bits) % 8)
@@ -55,7 +55,7 @@ def generated_matroska(*, rate=Fraction(30), sar=Fraction(1), scale=1_000_000,
                        sps_rate=None, sps_sar=None, lacing=False, group=False):
     sps = generated_sps(sps_rate or rate, sps_sar or sar)
     pps = b'\x68\x80'
-    private = b'\x01\x42\xc0\x33\xff\xe1' + struct.pack('>H', len(sps)) + sps + b'\x01\x00\x02' + pps
+    private = b'\x01\x64\x00\x33\xff\xe1' + struct.pack('>H', len(sps)) + sps + b'\x01\x00\x02' + pps + b'\xfd\xf8\xf8\x00'
     pictures = [b'\x65\x80', b'\x41\x80', b'\x41\x80', b'\x41\x80']
     packets = [struct.pack('>I', len(picture)) + picture for picture in pictures]
     period = duration if duration is not None else mkv.round_half_up(Fraction(1_000_000_000) / rate)
@@ -774,11 +774,14 @@ class NativeCli(unittest.TestCase):
         def box(kind, body):
             return struct.pack('>I', 8 + len(body)) + kind + body
 
-        def record(profile=77, reserved=0xFF, sps_profile=77, sets=((b'\x68\xce',),)):
-            sps = bytes([0x67, sps_profile, 0x40, 0x33, 0xab])
+        def record(profile=77, reserved=0xFF, sps_profile=77, sets=((b'\x68\xce',),), fields=0xab, extension=b''):
+            sps = bytes([0x67, sps_profile, 0x40, 0x33, fields, 0x80])
             pps = b''.join(struct.pack('>H', len(n)) + n for n in sets[0])
             return (bytes([1, profile, 0x40, 0x33, reserved, 0xE1]) + struct.pack('>H', len(sps)) + sps
-                    + bytes([len(sets[0])]) + pps)
+                    + bytes([len(sets[0])]) + pps + extension)
+
+        def high(fields=0b10101100, extension=b'\xfd\xf8\xf8\0'):
+            return record(profile=100, sps_profile=100, fields=fields, extension=extension)
 
         def mp4(config=record(), sizes=(10, 20), offset=40, media=b'samples', video=b'vmhd', timing=1024,
                 audio=b'audio', edits=None, composition=None):
@@ -805,7 +808,11 @@ class NativeCli(unittest.TestCase):
                                (record(reserved=0xFC | 1), 'length size'),
                                (record(reserved=3), 'reserved bits'),
                                (b'\x02' + record()[1:], 'configurationVersion'),
-                               (record() + b'\0', 'bytes after the PPS list')):
+                               (record() + b'\0', 'bytes after the PPS list'),
+                               (high(extension=b''), 'bytes after the PPS list'),
+                               (high(extension=b'\xfd\xf9\xf8\0'), 'bytes after the PPS list'),
+                               (high(extension=b'\xfd\xf8\xf8\1'), 'bytes after the PPS list'),
+                               (high(fields=0b11110000), 'bytes after the PPS list')):
             with self.subTest(config=config):
                 if reason == 'length size':
                     self.assertNotEqual(cli.mp4_structure(mp4(config=config)), original)
@@ -813,6 +820,7 @@ class NativeCli(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, reason):
                         cli.mp4_structure(mp4(config=config))
         self.assertEqual(cli.mp4_structure(mp4(config=record(profile=66, sps_profile=66))), original)
+        self.assertEqual(cli.mp4_structure(mp4(config=high())), original)
         self.assertEqual(cli.mp4_structure(mp4(edits=[(160, 512, 0x10000)], composition=(512, 1024))), original)
         self.assertEqual(cli.mp4_structure(mp4(edits=[(40, -1, 0x10000), (160, 512, 0x10000)])),
                          cli.mp4_structure(mp4(edits=[(40, -1, 0x10000), (160, 0, 0x10000)])))
@@ -1001,7 +1009,7 @@ class NativeCli(unittest.TestCase):
 
     def test_explicit_sps_sample_aspect_rejects_zero_terms_with_a_label(self):
         def sps(width, height):
-            bits = (f'{0x4d4033:024b}' + '111010' + REFERENCES + '0111101111111111'
+            bits = (f'{0x640033:024b}' + '1' + '0101100' + '11010' + REFERENCES + '0111101111111111'
                     + f'{width:016b}{height:016b}' + '0110101'
                     + f'{0x010101:024b}' + '1111' + f'{1:032b}{60:032b}' + '1000' + '111100011100001100011' + REFERENCES + '1')
             bits += '0' * (-len(bits) % 8)

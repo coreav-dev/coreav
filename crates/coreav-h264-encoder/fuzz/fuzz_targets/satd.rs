@@ -11,6 +11,8 @@ mod kernels;
 mod simd;
 #[path = "../../src/transform.rs"]
 mod transform;
+#[path = "../../src/transform8.rs"]
+mod transform8;
 
 fuzz_target!(|data: &[u8]| {
     let byte = |i| data.get(i).copied().unwrap_or(0);

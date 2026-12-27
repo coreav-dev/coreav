@@ -96,8 +96,30 @@ enum Shape {
     Samples(u64),
 }
 
-/// A decoder, as the listing drives it. An error says why the decoder
-/// stopped.
+/// Why a decoder stopped, and at which of the stream's packets, counted
+/// from 0, where it is not the last one sent.
+struct Stopped {
+    packet: Option<u64>,
+    why: String,
+}
+
+impl From<String> for Stopped {
+    fn from(why: String) -> Self {
+        Stopped { packet: None, why }
+    }
+}
+
+#[cfg(feature = "native-h264")]
+impl From<coreav_decode::Error> for Stopped {
+    fn from(error: coreav_decode::Error) -> Self {
+        Stopped {
+            packet: error.packet,
+            why: error.message,
+        }
+    }
+}
+
+/// A decoder, as the listing drives it.
 trait FrameDecoder {
     /// Decodes one packet, appending the frames it finished to `out` in
     /// output order.
@@ -106,10 +128,16 @@ trait FrameDecoder {
         data: &[u8],
         facts: Facts,
         out: &mut VecDeque<Decoded>,
-    ) -> Result<(), String>;
+    ) -> Result<(), Stopped>;
+
+    /// Waits for the packets sent so far, for a decoder that reads on
+    /// while its threads decode, and appends their frames.
+    fn settle(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+        Ok(())
+    }
 
     /// The input ended: appends the frames left.
-    fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), String>;
+    fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped>;
 
     /// Fills in what the packet's bytes say of its frame.
     fn facts(&mut self, _data: &[u8], facts: &mut Facts) {
@@ -141,6 +169,9 @@ struct Lane {
     /// Packets read before `ffprobe`'s decoder returns the first frame.
     delay: u64,
     sent: u64,
+    /// The place in the listing's reading order of the packets sent since
+    /// all were last waited for.
+    reads: Vec<u64>,
     /// Frames due so far, and frames decoded so far.
     due: u64,
     decoded_count: u64,
@@ -178,6 +209,10 @@ pub struct Frames {
     show: bool,
     /// The input ended: a frame never decoded is not waited for.
     ended: bool,
+    /// Packets of the decoded streams read.
+    read: u64,
+    /// A decoder's failure has been returned.
+    stopped: bool,
 }
 
 impl Frames {
@@ -277,6 +312,7 @@ impl Frames {
                 time_base: report.time_bases.get(index).copied().unwrap_or((1, 1)),
                 delay,
                 sent: 0,
+                reads: Vec::new(),
                 due: 0,
                 decoded_count: 0,
                 decoded: VecDeque::new(),
@@ -293,6 +329,8 @@ impl Frames {
             queue: VecDeque::new(),
             show,
             ended: false,
+            read: 0,
+            stopped: false,
         }))
     }
 
@@ -329,16 +367,25 @@ impl Frames {
             self.queue.push_back(Slot::Ready(Item::Packet(packet)));
         }
         if let Some(index) = lane_index {
+            // No failure can name a packet that has been waited for.
+            if (self.lanes.get(index)).is_some_and(|lane| lane.reads.len() >= MAX_QUEUED) {
+                self.settle()?;
+                self.lanes.iter_mut().for_each(|lane| lane.reads.clear());
+            }
             if let Some(lane) = self.lanes.get_mut(index) {
                 lane.decoder.facts(&data, &mut facts);
-                let before = lane.decoded.len();
-                lane.decoder
-                    .send(&data, facts, &mut lane.decoded)
-                    .map_err(|why| lane.stopped(&why))?;
-                lane.decoded_count += (lane.decoded.len() - before) as u64;
+                self.read += 1;
+                lane.reads.push(self.read);
                 lane.sent += 1;
-                if lane.sent > lane.delay {
-                    lane.due += 1;
+                let sent = lane.decode(|decoder, out| decoder.send(&data, facts, out));
+                let due = lane.sent > lane.delay;
+                lane.due += u64::from(due);
+                if let Err(stopped) = sent {
+                    return self
+                        .first_failure(Some((index, stopped)))
+                        .map_or(Ok(()), Err);
+                }
+                if due {
                     self.queue.push_back(Slot::Frame {
                         lane: index,
                         pkt_dts: dts,
@@ -347,6 +394,9 @@ impl Frames {
             }
         }
         if self.queue.len() > MAX_QUEUED {
+            self.settle()?;
+        }
+        if self.queue.len() > MAX_QUEUED && !self.printable() {
             return Err(Failure::Unsupported(format!(
                 "a frame is decoded more than {MAX_QUEUED} items after ffprobe lists it"
             )));
@@ -357,12 +407,10 @@ impl Frames {
     /// The input ended: every decoder returns what it holds, stream by
     /// stream, each frame with no packet read to return it.
     pub fn finish(&mut self) -> Result<(), Failure> {
+        self.settle()?;
         for (index, lane) in self.lanes.iter_mut().enumerate() {
-            let before = lane.decoded.len();
-            lane.decoder
-                .finish(&mut lane.decoded)
-                .map_err(|why| lane.stopped(&why))?;
-            lane.decoded_count += (lane.decoded.len() - before) as u64;
+            let finished = lane.decode(|decoder, out| decoder.finish(out));
+            finished.map_err(|stopped| lane.failure(&stopped, lane.sent + 1))?;
             while lane.due < lane.decoded_count {
                 lane.due += 1;
                 self.queue.push_back(Slot::Frame {
@@ -373,6 +421,53 @@ impl Frames {
         }
         self.ended = true;
         Ok(())
+    }
+
+    /// Waits until every packet read is decoded, so that what the listing
+    /// has does not depend on how far the decoders' threads are. Fails
+    /// where the first packet that failed, of all streams, stopped its
+    /// decoder.
+    pub fn settle(&mut self) -> Result<(), Failure> {
+        if self.stopped {
+            return Ok(());
+        }
+        self.first_failure(None).map_or(Ok(()), Err)
+    }
+
+    /// The failure of the first packet that failed, in reading order:
+    /// `found`, which the decoder of that lane has returned, or one that
+    /// another decoder has yet to return.
+    fn first_failure(&mut self, found: Option<(usize, Stopped)>) -> Option<Failure> {
+        let known = found.as_ref().map(|(index, _)| *index);
+        let mut stops: Vec<(usize, Stopped)> = found.into_iter().collect();
+        for (index, lane) in self.lanes.iter_mut().enumerate() {
+            if Some(index) != known {
+                let settled = lane.decode(|decoder, out| decoder.settle(out));
+                stops.extend(settled.err().map(|stopped| (index, stopped)));
+            }
+        }
+        let stops = stops.iter().filter_map(|(index, stopped)| {
+            let lane = self.lanes.get(*index)?;
+            Some((lane.read_of(stopped), lane.failure(stopped, lane.sent)))
+        });
+        let first = stops.min_by_key(|(read, _)| *read);
+        self.stopped |= first.is_some();
+        first.map(|(_, failure)| failure)
+    }
+
+    /// Items not printed yet.
+    pub fn waiting(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the next item can be printed.
+    fn printable(&self) -> bool {
+        match self.queue.front() {
+            Some(Slot::Frame { lane, .. }) => {
+                (self.lanes.get(*lane)).is_some_and(|lane| !lane.decoded.is_empty())
+            }
+            _ => true,
+        }
     }
 
     /// The next item that can be printed, if any.
@@ -420,14 +515,34 @@ impl Frames {
 }
 
 impl Lane {
+    /// Runs the decoder and counts the frames it gives.
+    fn decode(
+        &mut self,
+        run: impl FnOnce(&mut dyn FrameDecoder, &mut VecDeque<Decoded>) -> Result<(), Stopped>,
+    ) -> Result<(), Stopped> {
+        let before = self.decoded.len();
+        let result = run(self.decoder.as_mut(), &mut self.decoded);
+        self.decoded_count += (self.decoded.len() - before) as u64;
+        result
+    }
+
     /// The refusal of a stream whose decoder stopped where `ffprobe`'s
-    /// goes on, concealing what it cannot decode.
-    fn stopped(&self, why: &str) -> Failure {
+    /// goes on, concealing what it cannot decode: at the packet it names,
+    /// counted from 1, or at packet `last`.
+    fn failure(&self, stopped: &Stopped, last: u64) -> Failure {
         Failure::Unsupported(format!(
-            "{}: CoreAV's decoder stopped at packet {}: {why}",
+            "{}: CoreAV's decoder stopped at packet {}: {}",
             self.refusal,
-            self.sent + 1
+            stopped.packet.map_or(last, |packet| packet + 1),
+            stopped.why
         ))
+    }
+
+    /// Where in the reading order the packet that `stopped` names is.
+    fn read_of(&self, stopped: &Stopped) -> u64 {
+        let packet = stopped.packet.map_or(self.sent, |packet| packet + 1);
+        let after = usize::try_from(self.sent.saturating_sub(packet)).unwrap_or(usize::MAX);
+        self.reads.iter().rev().nth(after).copied().unwrap_or(0)
     }
 
     /// The frame as printed, or `None` for one `ffprobe` does not list:
@@ -724,7 +839,7 @@ impl FrameDecoder for Mp3 {
         data: &[u8],
         facts: Facts,
         out: &mut VecDeque<Decoded>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         self.decoder
             .decode(data, &mut self.pcm)
             .map_err(|e| e.to_string())?;
@@ -735,7 +850,7 @@ impl FrameDecoder for Mp3 {
         Ok(())
     }
 
-    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), String> {
+    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
         Ok(())
     }
 }
@@ -751,7 +866,7 @@ impl FrameDecoder for Flac {
         data: &[u8],
         facts: Facts,
         out: &mut VecDeque<Decoded>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         let frame = self
             .decoder
             .decode(data, &mut self.pcm)
@@ -763,7 +878,7 @@ impl FrameDecoder for Flac {
         Ok(())
     }
 
-    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), String> {
+    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
         Ok(())
     }
 }
@@ -779,7 +894,7 @@ impl FrameDecoder for Raw {
         data: &[u8],
         facts: Facts,
         out: &mut VecDeque<Decoded>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         out.push_back(Decoded {
             facts,
             shape: Shape::Samples((data.len() / self.frame_bytes.max(1)) as u64),
@@ -787,7 +902,7 @@ impl FrameDecoder for Raw {
         Ok(())
     }
 
-    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), String> {
+    fn finish(&mut self, _out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
         Ok(())
     }
 }
@@ -885,26 +1000,25 @@ const FIELDS: &str = "pictures that may be coded as fields (frame_mbs_only_flag 
 
 #[cfg(feature = "native-h264")]
 impl H264 {
-    fn drain(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), String> {
-        while let Some(frame) = self.decoder.receive_frame().map_err(|e| e.message)? {
-            let Some(at) = self
-                .pending
-                .iter()
-                .position(|(mark, _, _)| Some(*mark) == frame.pts)
-            else {
-                continue;
-            };
-            if let Some((_, facts, uncropped)) = self.pending.remove(at) {
-                out.push_back(Decoded {
-                    facts,
-                    shape: Shape::Picture {
-                        width: frame.width().saturating_add(uncropped),
-                        height: frame.height(),
-                    },
-                });
-            }
+    fn drain(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+        while let Some(frame) = self.decoder.receive_frame()? {
+            self.take(&frame, out);
         }
         Ok(())
+    }
+
+    fn take(&mut self, frame: &coreav_decode::Frame, out: &mut VecDeque<Decoded>) {
+        let sent = |(mark, _, _): &(i64, Facts, u32)| Some(*mark) == frame.pts;
+        let at = self.pending.iter().position(sent);
+        if let Some((_, facts, uncropped)) = at.and_then(|at| self.pending.remove(at)) {
+            out.push_back(Decoded {
+                facts,
+                shape: Shape::Picture {
+                    width: frame.width().saturating_add(uncropped),
+                    height: frame.height(),
+                },
+            });
+        }
     }
 }
 
@@ -933,9 +1047,11 @@ impl FrameDecoder for H264 {
         data: &[u8],
         facts: Facts,
         out: &mut VecDeque<Decoded>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Stopped> {
         if self.fields {
-            return Err(FIELDS.to_owned());
+            // A packet before this one may have failed.
+            self.settle(out)?;
+            return Err(FIELDS.to_owned().into());
         }
         let mark = self.next;
         self.next += 1;
@@ -953,20 +1069,25 @@ impl FrameDecoder for H264 {
         if self.pending.len() > 256 {
             self.pending.pop_front();
         }
-        self.decoder
-            .send_packet(&coreav_decode::Packet {
-                data,
-                pts: Some(mark),
-                dts: Some(mark),
-                keyframe: false,
-                discard: false,
-            })
-            .map_err(|e| e.message)?;
+        self.decoder.send_packet(&coreav_decode::Packet {
+            data,
+            pts: Some(mark),
+            dts: Some(mark),
+            keyframe: false,
+            discard: false,
+        })?;
         self.drain(out)
     }
 
-    fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), String> {
-        self.decoder.send_eof().map_err(|e| e.message)?;
+    fn settle(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+        while let Some(frame) = self.decoder.settled_frame()? {
+            self.take(&frame, out);
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+        self.decoder.send_eof()?;
         self.drain(out)
     }
 }
@@ -1172,5 +1293,90 @@ mod h264 {
             assert_eq!(p.crop_left, Some(48));
             assert!(!p.fields);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decoder whose packet `bad` fails, which it tells only when waited
+    /// for.
+    struct Late {
+        bad: u64,
+        sent: u64,
+    }
+
+    impl FrameDecoder for Late {
+        fn send(&mut self, _: &[u8], _: Facts, _: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn settle(&mut self, _: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            if self.sent <= self.bad {
+                return Ok(());
+            }
+            Err(Stopped {
+                packet: Some(self.bad),
+                why: "damaged".into(),
+            })
+        }
+
+        fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            self.settle(out)
+        }
+    }
+
+    #[test]
+    fn the_first_failure_read_is_named_however_many_packets_follow() {
+        let lane = |stream: usize| Lane {
+            stream,
+            decoder: Box::new(Late { bad: 0, sent: 0 }),
+            fixed: Fixed::Audio {
+                sample_fmt: Value::Na,
+                channels: Value::Na,
+                channel_layout: Value::Na,
+                rate: None,
+            },
+            time_base: (1, 1),
+            delay: 16,
+            sent: 0,
+            reads: Vec::new(),
+            due: 0,
+            decoded_count: 0,
+            decoded: VecDeque::new(),
+            carry: 0,
+            listed: 0,
+            last: [None; 2],
+            faults: [0; 2],
+            refusal: format!("stream {stream}"),
+        };
+        let mut frames = Frames {
+            lanes: vec![lane(0), lane(1)],
+            by_stream: vec![Some(0), Some(1)],
+            queue: VecDeque::new(),
+            show: true,
+            ended: false,
+            read: 0,
+            stopped: false,
+        };
+        let failure = [1]
+            .into_iter()
+            .chain(std::iter::repeat_n(0, 3 * MAX_QUEUED))
+            .find_map(|stream| {
+                let packet = Packet {
+                    stream,
+                    ..Packet::default()
+                };
+                frames.packet(packet, false).err()
+            });
+        let Some(Failure::Unsupported(message)) = failure else {
+            panic!("no refusal");
+        };
+        assert_eq!(
+            message,
+            "stream 1: CoreAV's decoder stopped at packet 1: damaged"
+        );
     }
 }

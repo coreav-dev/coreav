@@ -48,8 +48,8 @@ pub mod wav;
 
 pub use coreav_opus::Head as OpusHead;
 pub use decode::{
-    Codec, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary, Timeline,
-    decode,
+    Codec, Gaps, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, StreamFormat, Summary,
+    Timeline, decode,
 };
 pub use error::{Error, LimitKind, Warning};
 pub use limits::Limits;

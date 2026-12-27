@@ -40,9 +40,15 @@ fn times(audio: &EncodedAudio) -> Option<(Vec<Packet>, u64)> {
     let mut at = start - skip;
     let mut last = 0;
     let mut packets = Vec::with_capacity(audio.samples.len());
+    let duration = i64::from(audio.packet_samples);
+    let mut left = audio.samples.len();
     for sample in &audio.samples {
-        let duration = i64::from(sample.duration);
-        let padding = (at + duration - end).clamp(0, duration);
+        left -= 1;
+        let padding = if left == 0 {
+            (at + duration - end).clamp(0, duration)
+        } else {
+            0
+        };
         let tick = ms(at) + ms(skip);
         let shown = (ns(duration) - ns(padding) + MS / 2) / MS;
         last = tick + shown;
@@ -55,7 +61,7 @@ fn times(audio: &EncodedAudio) -> Option<(Vec<Packet>, u64)> {
             invisible: false,
             discard_padding_ns: (padding != 0).then(|| ns(padding)),
         });
-        at += duration;
+        at += i64::from(sample.duration);
     }
     Some((packets, u64::try_from(last).ok()?))
 }

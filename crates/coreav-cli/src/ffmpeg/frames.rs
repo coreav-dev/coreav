@@ -624,6 +624,7 @@ pub(super) fn write(
     };
     let mut pending = decoder.queue(options.decode_limits.max_pending_bytes / 4);
     let mut progress = Instant::now();
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
         if run.complete() {
             break;
@@ -648,9 +649,14 @@ pub(super) fn write(
         if run.complete() {
             break;
         }
-        let data = video
-            .read_packet(&mut source, index, options.decode_limits.max_packet_bytes)
-            .map_err(image_error)?;
+        let read = video.read_packet(&mut source, index, options.decode_limits.max_packet_bytes);
+        let data = match read {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(image_error(error));
+                break;
+            }
+        };
         decoder
             .inner
             .send_packet(&Packet {
@@ -675,7 +681,16 @@ pub(super) fn write(
             }
         }
     }
+    while !run.complete() {
+        let Some(frame) = decoder.settled()? else {
+            break;
+        };
+        run.take(frame)?;
+    }
     if !run.complete() {
+        if let Some(stop) = unread {
+            return Err(stop);
+        }
         decoder.inner.send_eof().map_err(decode_error)?;
         while let Some(frame) = decoder.receive()? {
             run.take(frame)?;
@@ -1406,6 +1421,12 @@ impl Decoding {
             bytes: 0,
             budget,
         })
+    }
+
+    /// [`Decoder::settled_frame`], within the limits.
+    fn settled(&mut self) -> Result<Option<Frame>, Stop> {
+        self.inner.settle().map_err(decode_error)?;
+        self.receive()
     }
 
     fn receive(&mut self) -> Result<Option<Frame>, Stop> {

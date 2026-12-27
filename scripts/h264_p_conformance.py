@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -192,14 +193,22 @@ def te(r, active):
     return bounded(value, 0, active - 1, 'ref_idx_l0')
 
 
-def parameter_sets(sps, pps, width, height, reorder=0):
+# How the slices of each picture parameter set are coded in a sequence that may
+# use the 8x8 transform: with CABAC, and with that transform.
+SETS = {0: (True, True), 1: (False, False), 2: (True, False), 3: (False, True)}
+
+
+def parameter_sets(sps, pps, width, height, reorder=0, eight=False, deblocking=True):
     r = rbsp(sps)
-    g1.require((r.u(8), r.u(8), r.u(8)), (77, 0x40, 51), 'profile constraints level')
+    g1.require((r.u(8), r.u(8), r.u(8)), (100, 0, 51) if eight else (77, 0x40, 51), 'profile constraints level')
+    g1.require(r.ue(), 0, 'seq_parameter_set_id')
+    if eight:
+        g1.require((r.ue(), r.ue(), r.ue(), r.u(1), r.u(1)), (1, 0, 0, 0, 0), '8-bit 4:2:0 without scaling matrices')
     if reorder:
-        g1.require([r.ue() for _ in range(5)], [0, 0, 0, POC_LSB_BITS - 4, reference_frames(reorder)],
+        g1.require([r.ue() for _ in range(4)], [0, 0, POC_LSB_BITS - 4, reference_frames(reorder)],
                    'SPS fixed fields with output order')
     else:
-        g1.require([r.ue() for _ in range(4)], [0, 0, 2, 1], 'SPS fixed fields')
+        g1.require([r.ue() for _ in range(3)], [0, 2, 1], 'SPS fixed fields')
     g1.require(r.u(1), 0, 'frame number gaps')
     cw, ch = (r.ue() + 1) * 16, (r.ue() + 1) * 16
     g1.require((cw, ch), ((width + 15) // 16 * 16, (height + 15) // 16 * 16), 'coded geometry')
@@ -217,30 +226,35 @@ def parameter_sets(sps, pps, width, height, reorder=0):
         g1.require((r.u(1), *(r.ue() for _ in range(6))), (1, 0, 0, 13, 11, reorder, reference_frames(reorder)),
                    'reorder and buffering restriction')
     r.finish()
-    g1.require(sorted(pps), [0, 1], 'CABAC and CAVLC picture parameter sets')
+    g1.require(sorted(pps), [0, 1, 2, 3] if eight else [0, 1], 'picture parameter sets')
     for pps_id, nal in pps.items():
         r = rbsp(nal)
+        entropy, transform = SETS[pps_id] if eight else (pps_id == 0, False)
         g1.require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)],
-                   [pps_id, 0, int(pps_id == 0)] + [0] * 6, 'PPS coding tools')
+                   [pps_id, 0, int(entropy)] + [0] * 6, 'PPS coding tools')
         g1.require([r.se() for _ in range(3)], [0] * 3, 'QP offsets')
-        g1.require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
+        g1.require([r.u(1) for _ in range(3)], [int(pps_id != 2 or not deblocking), 1, 0], 'PPS flags')
+        if transform:
+            g1.require((r.u(1), r.u(1), r.se()), (1, 0, 0), 'transform_8x8_mode_flag without scaling matrices')
         r.finish()
 
 
 def access_units(nals):
     """Each access unit as ('I', 'P', 'B' or 'R', {pic_parameter_set_id: PPS},
-    SPS or None, slice): an IDR access unit carries the sequence and both
+    SPS or None, slice): an IDR access unit carries the sequence and all
     picture parameter sets before its slice, another only its slice."""
     units, at = [], 0
     while at < len(nals):
         kind = {0x67: 'I', 0x61: 'P', 0x01: 'B', 0x41: 'R'}.get(nals[at][0])
         if kind is None:
             raise ValueError(f'NAL headers: unexpected {nals[at][0]:#x} starting an access unit')
-        count = 4 if kind == 'I' else 1
+        count = 1
+        if kind == 'I':
+            count = 2 + sum(1 for _ in itertools.takewhile(lambda n: n[0] == 0x68, nals[at + 1:]))
         group = nals[at:at + count]
         at += count
         if kind == 'I':
-            g1.require([n[0] for n in group], [0x67, 0x68, 0x68, 0x65], 'NAL headers')
+            g1.require([n[0] for n in group], [0x67, *[0x68] * (len(group) - 2), 0x65], 'NAL headers')
         sets = {}
         for nal in group[1:-1]:
             pps_id = rbsp(nal).ue()
@@ -252,7 +266,7 @@ def access_units(nals):
 
 
 class Picture:
-    def __init__(self, width, height, tables, previous):
+    def __init__(self, width, height, tables, previous, eight=False):
         self.mbw, self.mbh = (width + 15) // 16, (height + 15) // 16
         self.grids = [[None] * (self.mbw * self.mbh * blocks * blocks) for blocks in (4, 2, 2)]
         self.tables = tables
@@ -262,6 +276,8 @@ class Picture:
         self.bits = []
         self.partitions = []
         self.references = []
+        self.eight = eight
+        self.sizes = []
 
     def context(self, component, x, y):
         stride = self.mbw * (4 if component == 0 else 2)
@@ -327,6 +343,8 @@ class Picture:
         elif intra:
             mode = 'I_16x16' if i16 else 'I_4x4'
             if not i16:
+                if self.eight:
+                    g1.require(r.u(1), 0, 'transform_size_8x8_flag of an I_4x4 macroblock')
                 for _ in range(16):
                     if not r.u(1):
                         r.u(3)
@@ -349,6 +367,8 @@ class Picture:
             cbp = 15 * ((t - 1) // 12) + 16 * (((t - 1) // 4) % 3)
         else:
             cbp = (INTRA_CBP if intra else INTER_CBP)[bounded(r.ue(), 0, 47, 'coded_block_pattern')]
+        if self.eight and not intra and cbp % 16 and not any(subtypes):
+            self.sizes.append(bool(r.u(1)))
         if cbp or i16:
             g1.require(r.se(), 0, 'fixed mb_qp_delta')
         x, y = address % self.mbw * 4, address // self.mbw * 4
@@ -368,8 +388,10 @@ class Picture:
 
 
 def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, picture_qps=None, b_picture_qps=None,
-            b_pictures=0):
-    """The syntax of each picture in decoding order. `picture_qps` holds the
+            b_pictures=0, eight=None):
+    """The syntax of each picture in decoding order. A sequence of IDR pictures
+    alone has the Main profile, any other the High profile, whose inter
+    macroblocks choose their transform size, unless `eight` says which. `picture_qps` holds the
     QP of each picture in output order as an I or P picture, and
     `b_picture_qps` maps each B picture QP offset (B_QP_OFFSET,
     MIDDLE_QP_OFFSET, OUTER_QP_OFFSET) to the QP of each picture as such a B
@@ -398,6 +420,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
     units = access_units(nals)
     order = coding_order([unit[0] for unit in units], frames, interval, b_pictures)
     reorder = reorders(interval, b_pictures)
+    eight = interval > 1 if eight is None else eight
     outer = {frame + step for frame, kind in order if kind == 'R' for step in (-1, 1)}
     frame_num, release = 0, False
     # Reference pictures the decoder holds before each picture: memory
@@ -416,7 +439,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         bounded(len(sps or b'') + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
                 'access unit NAL bytes')
         if position == 0:
-            parameter_sets(sps, sets, width, height, reorder)
+            parameter_sets(sps, sets, width, height, reorder, eight, deblocking)
             parameters = (sps, dict(sets))
         if idr:
             g1.require(sps, parameters[0], 'identical sequence parameter bytes')
@@ -426,7 +449,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         pps_id = r.ue()
         if pps_id not in parameters[1]:
             raise ValueError('slice refers to an unknown picture parameter set')
-        entropy = 'CABAC' if pps_id == 0 else 'CAVLC'
+        with_cabac, transform = SETS[pps_id] if eight else (pps_id == 0, False)
+        entropy = 'CABAC' if with_cabac else 'CAVLC'
         if words and entropy == 'CAVLC':
             raise ValueError('cabac_zero_word in a CAVLC slice')
         g1.require(r.u(4), frame_num, 'frame_num')
@@ -473,18 +497,20 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         else:
             selected_qp = picture_qps[frame]
         g1.require(r.se(), selected_qp - 26, 'fixed slice QP' if picture_qps is None else 'CRF slice QP')
-        g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
-        if deblocking:
-            g1.require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
-        picture = Picture(width, height, vlc, previous)
+        if pps_id != 2 or not deblocking:
+            g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
+            if deblocking:
+                g1.require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
+        picture = Picture(width, height, vlc, previous, transform)
         total = picture.mbw * picture.mbh
         if entropy == 'CABAC':
             while r.at % 8:
                 g1.require(r.u(1), 1, 'cabac_alignment_one_bit')
             data = bytes(r.data[r.at // 8:])
-            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b, active)
+            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b, active, transform)
             reader.macroblocks(lambda count, mode, bits, subtypes: picture.admit(count, mode, bits, subtypes))
             picture.references = reader.references
+            picture.sizes = reader.sizes
             if not cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * words, total):
                 raise ValueError('slice exceeds the bin bound of clause 7.4.2.10')
             if words and cabac.bin_bound(reader.engine.bins, len(slice_nal) + 3 * (words - 1), total):
@@ -508,6 +534,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
                          'mvcnt': picture.counts, 'macroblock_bits': picture.bits,
                          'partitions': picture.partitions, 'active': active,
                          'references': dict(Counter(picture.references)),
+                         'transform_8x8': sum(picture.sizes),
                          'modes': dict(picture.modes)})
     return pictures
 
@@ -682,7 +709,7 @@ def compare(driver, tools, jm, raw, output, width, height, qp, frames, deblockin
     (output / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
     size = width * height * 3 // 2 * frames
     g1.same_planes(recon, own, size)
-    decode_oracles(tools, jm, stream, recon, output, width, height, frames)
+    decode_oracles(tools, jm, stream, recon, output, width, height, frames, 'High' if interval > 1 else 'Main')
     modes, references = Counter(), Counter()
     for picture in syntax:
         modes.update(picture['modes'])
@@ -695,7 +722,7 @@ def compare(driver, tools, jm, raw, output, width, height, qp, frames, deblockin
                 bytes=stream.stat().st_size, conforming=True)
 
 
-def decode_oracles(tools, jm, stream, recon, output, width, height, frames):
+def decode_oracles(tools, jm, stream, recon, output, width, height, frames, profile):
     size = width * height * 3 // 2 * frames
     probe = json.loads(run([tools.ffprobe, '-v', 'warning', '-select_streams', 'v:0',
                             '-count_frames', '-show_entries',
@@ -707,7 +734,7 @@ def decode_oracles(tools, jm, stream, recon, output, width, height, frames):
     g1.require(pixel_format, '+yuv420p', 'limited native format')
     for field, expected in (('color_space', 'bt709'), ('color_transfer', 'bt709'),
                             ('color_primaries', 'bt709'), ('chroma_location', 'left'),
-                            ('profile', 'Main'), ('level', 51), ('nb_read_frames', str(frames))):
+                            ('profile', profile), ('level', 51), ('nb_read_frames', str(frames))):
         g1.require(info.get(field), expected, f'oracle {field}')
     oracle = output / 'ffmpeg.yuv'
     run([tools.ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'warning', '-xerror', '-err_detect', 'explode',
@@ -725,7 +752,8 @@ def compare_forced(decoder, tools, jm, directory, entry, output):
     output.mkdir(parents=True, exist_ok=False)
     fixture_unchanged(directory, entry)
     stream, recon = (directory / entry[suffix]['name'] for suffix in ('h264', 'yuv'))
-    syntax = inspect(stream.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32, b_pictures=B_PICTURES)
+    syntax = inspect(stream.read_bytes(), 16, 16, entry['qp'], 2, bool(entry['deblocking']), 32, b_pictures=B_PICTURES,
+                     eight=False)
     (output / 'syntax.json').write_text(json.dumps(syntax, indent=2) + '\n')
     forced_layout(syntax, entry['layout'])
     own = output / 'coreav.yuv'
@@ -735,7 +763,7 @@ def compare_forced(decoder, tools, jm, directory, entry, output):
     if result.stderr:
         raise ValueError('decoder diagnostics are not conforming')
     g1.same_planes(recon, own, 16 * 16 * 3)
-    decode_oracles(tools, jm, stream, recon, output, 16, 16, 2)
+    decode_oracles(tools, jm, stream, recon, output, 16, 16, 2, 'Main')
     fixture_unchanged(directory, entry)
     modes = Counter()
     for picture in syntax:

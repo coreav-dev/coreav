@@ -207,7 +207,7 @@ reading of the programs' help:
   lossless: 79 dB, with `trellis=1 fast_pskip=1` in the stream's settings
   where a lossless encode has 0. With `setsar` the frames state the ratio, the
   stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and lossless
-  encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
+  8-bit encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
   ratios) only lossless ones differ between the two. `coreav transcode` passes
   no ratio to FFmpeg: the Matroska stream makes FFmpeg take square pixels, so
   the H.264 stream says 1:1 and only the output file states the ratio. For
@@ -419,8 +419,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   unstated or invalid source ratio stays unstated by the pipeline.
   `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
   that only the source's video stream states is kept too. Matroska output
-  has no statement for an unknown ratio: its header then means square pixels,
-  where FFmpeg writes the display unit "unknown". The header also states a
+  states an unknown ratio with the display unit "unknown", as FFmpeg does,
+  except with the native encoder ([mkv-write.md](mkv-write.md)). The header also states a
   ratio so close to 1:1 that it moves the width by less than half a pixel,
   such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
   in the header and says square there, although its H.264 stream has 712:711.
@@ -1228,6 +1228,67 @@ Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 field with the pinned FFmpeg's, except the writer's name, sizes, positions
 and bit rates, and the number of samples the pinned FFmpeg decodes.
 
+### Gaps between the source's packets
+
+A recording that lost packets, or whose clock drifts, has audio packets that
+do not start where the one before ends. FFmpeg adds no silence for them. It
+gives each encoded packet the time of the source, so that the gap falls between
+two packets. MP4, M4A, Matroska and WebM outputs do the same
+(`Gaps::Report`), from `coreav ffmpeg` and from `coreav transcode`:
+
+- The decoder says before which sample the time jumps, and by how much. A
+  shift no larger than one tick of the source's clock is rounding and is
+  ignored. The distance is measured from the first packet, so ignored shifts
+  do not add up.
+- An encoded packet takes the time of the first sample it plays. FFmpeg takes
+  that of the first sample it gave to the encoder for this packet, which comes
+  after it by the encoder's delay. The one packet across an edge can therefore
+  be on the other side of it.
+- Where the source's packets overlap by more than an encoded packet lasts,
+  packets start one tick apart in MP4, and at equal times in Matroska, until
+  the time has caught up. Both programs decode every sample of such files.
+- In MP4 a sample lasts to the start of the next one. A Matroska block states
+  what it plays.
+- What `CodecDelay` or an edit list leaves out at the start is a number of
+  samples. Packets that go back to the start are not left out a second time.
+- An MP4 edit list ends by the packets' times. Samples that run into the next
+  packet's time do not count towards its end, so packets that overlap keep all
+  their samples, up to the last.
+- `-ss` and `-t` beside an encode count time, not samples. Where `-ss` falls
+  in a gap, the packets have FFmpeg's times, but the edit list leaves out the
+  encoder's priming before the first of them and ends the last one at the
+  limit. FFmpeg plays both.
+
+**Ogg** cannot hold this. The position of a page must grow by exactly the
+samples its packets hold (RFC 7845 section 4.1). There the audio itself is kept
+within 20 ms of the source's times (`Gaps::Fill`): a longer gap becomes silence,
+and in an overlap the samples whose time has passed are left out. FFmpeg lets
+the position jump instead. The section's own repair for lost packets, empty ones
+that ask for concealment, covers only multiples of 2.5 ms and no overlaps.
+
+In files joined by FFmpeg, the AAC priming of each file but the first overlaps
+the end of the one before it. FFmpeg's Ogg file keeps the priming, with
+positions that grow by less than its packets hold. Here only the priming is left
+out, so that every part starts with its video.
+
+Only an offset that lasts is corrected. A recording made with FFmpeg's
+`-use_wallclock_as_timestamps 1` gives all packets of one read from the network
+the same time, and the next read makes up for it. So while packets are off their
+place, they are held back until the times return, and are then joined with
+neither a cut nor silence. An offset that has not returned after one second of
+sound, or 1,024 packets, is corrected where it began. An overlap in the last
+second of a file is joined, and a gap there is filled. What is held back is
+decoded sound of at most one second and one packet: 384 kB for 48 kHz stereo in
+32-bit samples. Packets on their place are not held back.
+
+Silence counts toward `max_output_samples`, as decoded samples do. A gap that
+would pass the limit is closed. When the encode with silence fails on a limit
+that the encode without it keeps, when it has no samples, or when more of the
+source's samples would be left out than written, the packets are joined, as they
+were before. No time in a file makes an encode fail.
+
+MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
+
 ### Source tags over 1 MiB
 
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.
@@ -1622,7 +1683,13 @@ is still refused, not silently reduced to audio. Segment output still
 requires explicit codecs. MP4 crop, CRF, preset, pixel-format and passthrough
 options also apply to default libx264 selection. Output `-s` is admitted
 only when it repeats the selected source dimensions and is then a no-op,
-preserving the source aspect ratio. Implicit `-vf scale`,
+preserving the source aspect ratio. Where the container and an H.264 or
+H.265 stream state different sizes, the output keeps the size of the decoded
+picture. The container's size counts as the source's, or for H.264 in Matroska
+the stream's. The other one that `coreav ffprobe` reports counts only if the
+first frame decodes to it: the H.264 decoder also cuts the picture to a
+container size that is less than 16 pixels smaller. Otherwise the command
+reaches fallback before anything is encoded. Implicit `-vf scale`,
 `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach fallback:
 the existing scaler and bitrate encoder path do not produce frame-identical
 output to the pinned FFmpeg. Explicit libx264 commands keep their previous

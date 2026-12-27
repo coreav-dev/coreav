@@ -8,6 +8,7 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
+    pub(crate) static MAIN_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
     pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -20,6 +21,12 @@ std::thread_local! {
 /// the P picture path.
 pub(crate) fn p_only() {
     B_PICTURES.set(0);
+}
+
+/// Codes with the 4x4 transform alone, in the Main profile, for tests that
+/// need streams of a known size or syntax.
+pub(crate) fn main_profile() {
+    MAIN_PROFILE.set(true);
 }
 
 fn settings(width: usize, height: usize, qp: u8) -> Settings {
@@ -159,11 +166,15 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
             let mut stream = Vec::new();
             for frame in 0..64 {
                 let au = encoder.encode_one(picture).unwrap();
-                assert_eq!(au.nals.len(), if frame % 32 == 0 { 4 } else { 1 });
+                assert_eq!(au.nals.len(), if frame % 32 == 0 { 6 } else { 1 });
                 if frame % 32 == 0 {
                     let mut r = nal_reader(&au.nals[0]);
-                    assert_eq!(r.u(24), 0x4d4033);
-                    for expected in [0, 0, 2, 1] {
+                    assert_eq!(r.u(24), 0x640033);
+                    for expected in [0, 1, 0, 0] {
+                        assert_eq!(r.ue(), expected);
+                    }
+                    assert_eq!(r.u(2), 0);
+                    for expected in [0, 2, 1] {
                         assert_eq!(r.ue(), expected);
                     }
                     assert_eq!(r.bit(), 0);
@@ -678,6 +689,11 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
                 start.elapsed() < std::time::Duration::from_secs(1),
                 "cap {cap}"
             );
+            if gop != Gop::AllIntra && (least.saturating_sub(12)..least).contains(&cap) {
+                // Coded without the transform's parameter sets, it would fit.
+                assert!(result.is_ok_and(|size| size <= cap), "cap {cap}");
+                continue;
+            }
             assert_eq!(
                 result,
                 if cap < least {
@@ -1078,9 +1094,9 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
         if !idr {
             assert_eq!(&reader.bytes[reader.at / 8..], [0xcc, 0x80]);
         }
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
         if idr {
-            let sets = [au.nals[0].clone(), au.nals[1].clone(), au.nals[2].clone()];
+            let sets = au.nals[..5].to_vec();
             if let Some(previous) = &parameters {
                 assert_eq!(&sets, previous);
             } else {
@@ -1213,6 +1229,7 @@ fn idr_shortlist_falls_back_to_every_candidate_when_none_is_admitted() {
 #[test]
 fn p_intra_fallback_keeps_every_candidate() {
     p_only();
+    main_profile();
     let mut s = settings(16, 16, 16);
     s.gop = Gop::Fixed { idr_interval: 32 };
     let mut encoder = Encoder::new(s, Limits::default()).unwrap();
@@ -1316,6 +1333,15 @@ fn thread_counts_preserve_streams_reconstruction_and_sequence_rollback() {
             }
         }
     }
+}
+
+fn xorshift_bytes(mut state: u32) -> impl Iterator<Item = u8> {
+    std::iter::repeat_with(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 24) as u8
+    })
 }
 
 fn slice_qp(nal: &[u8]) -> u8 {
@@ -1674,16 +1700,16 @@ fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
                 let mut pps = nal_reader(nal);
                 let id = pps.ue();
                 assert_eq!(pps.ue(), 0);
-                assert_eq!(pps.bit() == 0, id == 1);
+                assert_eq!(pps.bit() == 0, id % 2 == 1);
                 id
             })
             .collect();
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
-        assert_eq!(sets, if idr { vec![0, 1] } else { vec![] });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
+        assert_eq!(sets, if idr { vec![0, 1, 2, 3] } else { vec![] });
         let mut slice = nal_reader(au.nals.last().unwrap());
         slice.ue();
         slice.ue();
-        assert_eq!(slice.ue(), u32::from(!cabac));
+        assert_eq!(slice.ue(), if cabac { 0 } else { 3 });
         nals.extend(au.nals);
         expected.push(au.reconstruction);
     }
@@ -1887,11 +1913,11 @@ fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_code
                     .iter()
                     .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
                     .collect();
-                let pps = u32::from(cavlc);
+                let pps = 3 * u32::from(cavlc);
                 assert_eq!(headers, [(0, (7, pps)), (2, (5, pps)), (1, (6, pps))]);
                 if cavlc {
                     let mut syntax = nal_reader(units[2].nals.last().unwrap());
-                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
+                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 3]);
                     syntax.u(4 + syntax::POC_LSB_BITS);
                     assert_eq!(syntax.u(4), 0b1000);
                     syntax.ue();
@@ -1991,7 +2017,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
         .iter()
         .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
         .collect();
-    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 1))]);
+    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 3))]);
     assert!(units[1..].iter().all(|unit| unit.nals.len() == 1));
     let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
     let mut expected: Vec<_> = units.iter().collect();
@@ -2038,7 +2064,10 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
-    for kind in [0, 4] {
+    // Where macroblocks choose their transform size, a group past a limit is
+    // coded coarser before it fails.
+    for (kind, main, share) in [(0, true, 1), (4, true, 1), (0, false, 4), (4, false, 4)] {
+        MAIN_PROFILE.set(main);
         let frames: Vec<_> = (0..8)
             .map(|t| moving_frame(kind, width, height, t))
             .collect();
@@ -2057,7 +2086,7 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
                 None => encoder.finish(),
             };
             for coded in 0..units.len() {
-                let allowed = total + units[..coded].iter().map(size).sum::<u64>();
+                let allowed = total + units[..coded].iter().map(size).sum::<u64>() / share;
                 let motion = encoder.previous_motion.clone();
                 encoder.limits.total_bytes = allowed;
                 assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
@@ -2085,7 +2114,53 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
 }
 
 #[test]
+fn a_picture_after_pictures_with_the_8x8_transform_fits_where_it_fits_after_others() {
+    let (width, height) = (48, 48);
+    let mut larger = 0;
+    for case in 0..256 {
+        let mut s = settings(width, height, [10, 14, 20, 26][case % 4]);
+        s.gop = Gop::Fixed { idr_interval: 250 };
+        s.deblocking = Deblocking::Disabled;
+        let mut frames: Vec<_> = (0..2 + case % 3)
+            .map(|t| moving_frame([0, 2, 5, 3][case / 4 % 4], width, height, t))
+            .collect();
+        let noisy = frames.last_mut().unwrap();
+        for (sample, noise) in noisy.iter_mut().zip(xorshift_bytes(case as u32 + 1)) {
+            *sample = sample.saturating_add(noise % (8 + case as u8 % 64));
+        }
+        let encode = |cap: usize| -> Result<Vec<AccessUnit>> {
+            let limits = Limits {
+                access_unit_bytes: cap,
+                ..Limits::default()
+            };
+            let mut encoder = Encoder::with_threads(s, limits, 1)?;
+            let mut units = Vec::new();
+            for raw in &frames {
+                units.extend(encoder.encode(raw_picture(raw, width, height))?);
+            }
+            units.extend(encoder.finish()?);
+            Ok(units)
+        };
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+        let largest = |units: &[AccessUnit]| units.iter().map(size).max().unwrap();
+        MAIN_PROFILE.set(true);
+        let without = encode(1_000_000);
+        MAIN_PROFILE.set(false);
+        let Ok(without) = without else {
+            continue;
+        };
+        let cap = largest(&without);
+        larger += usize::from(largest(&encode(1_000_000).unwrap()) > cap);
+        let units = encode(cap).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(largest(&units) <= cap, "{case}");
+    }
+    assert!(larger > 10, "{larger}");
+}
+
+#[test]
 fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
+    // Without a choice of transform size, no coarser attempt follows the first.
+    MAIN_PROFILE.set(true);
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
@@ -2810,30 +2885,34 @@ fn a_failed_split_of_a_waiting_run_changes_no_sequence_state() {
         Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
         None => encoder.finish(),
     };
-    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
-    let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
-    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
-    let (mut total, mut splits) = (0, 0);
-    for t in 0..=frames.len() {
-        let expected = call(&mut control, t).unwrap();
-        if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
-            splits += 1;
+    for (main, share) in [(true, 1), (false, 4)] {
+        MAIN_PROFILE.set(main);
+        let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+        let (mut total, mut splits) = (0, 0);
+        for t in 0..=frames.len() {
+            let expected = call(&mut control, t).unwrap();
+            if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
+                splits += 1;
+            }
+            for coded in 0..expected.len() {
+                encoder.limits.total_bytes =
+                    total + expected[..coded].iter().map(size).sum::<u64>() / share;
+                assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
+                encoder.limits.total_bytes = Limits::default().total_bytes;
+            }
+            let units = call(&mut encoder, t).unwrap();
+            assert_eq!(units.len(), expected.len());
+            for (a, b) in units.iter().zip(&expected) {
+                assert_eq!(a.nals, b.nals);
+                assert_eq!(a.reconstruction, b.reconstruction);
+                assert_eq!(a.presentation, b.presentation);
+                total += size(a);
+            }
         }
-        for coded in 0..expected.len() {
-            encoder.limits.total_bytes = total + expected[..coded].iter().map(size).sum::<u64>();
-            assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
-            encoder.limits.total_bytes = Limits::default().total_bytes;
-        }
-        let units = call(&mut encoder, t).unwrap();
-        assert_eq!(units.len(), expected.len());
-        for (a, b) in units.iter().zip(&expected) {
-            assert_eq!(a.nals, b.nals);
-            assert_eq!(a.reconstruction, b.reconstruction);
-            assert_eq!(a.presentation, b.presentation);
-            total += size(a);
-        }
+        assert!(splits > 0);
     }
-    assert!(splits > 0);
 }
 
 #[test]
@@ -2930,6 +3009,7 @@ fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_
 
 #[test]
 fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded_whole() {
+    main_profile();
     use Step::{Cut, Flash, Same};
     let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
     let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();

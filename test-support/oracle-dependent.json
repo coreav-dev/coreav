@@ -77,6 +77,14 @@
     "aac_filter_refuses_every_packet_the_pinned_ffmpeg_changes",
     "aac_filter_takes_only_the_object_types_read_as_aac"
   ],
+  "crates/coreav-cli/tests/ffmpeg_audio_gaps.rs": [
+    "a_decode_of_overlapping_packets_keeps_the_last_samples",
+    "encoded_packets_start_when_ffmpegs_do",
+    "mp3_files_join_the_packets",
+    "ogg_has_silence_in_gaps_and_cuts_overlaps",
+    "ogg_joins_packets_that_arrive_in_bursts",
+    "packets_whose_times_go_back_keep_their_samples"
+  ],
   "crates/coreav-cli/tests/ffmpeg_audio_options.rs": [
     "aac_terminal_timing_matches_the_complete_oracle_boxes",
     "copied_aac_and_opus_match_oracle_metadata_without_other_file_changes",
@@ -98,6 +106,7 @@
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
+    "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "frame_and_time_limits_match_the_pinned_ffmpeg",
     "limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg",
     "limits_on_a_source_without_an_edit_list_write_the_edit_ffmpeg_writes",
@@ -214,12 +223,14 @@
     "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
     "a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does",
     "a_copy_of_audio_that_starts_before_zero_starts_as_the_oracles_does",
+    "a_copy_states_the_display_size_as_the_oracle_does",
     "a_copy_that_leaves_tags_out_says_so_unless_told_not_to",
     "a_copy_to_matroska_keeps_chapters_and_dispositions_as_the_oracle_does",
     "a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does",
     "a_late_file_with_only_a_nero_list_keeps_its_chapters",
     "a_late_video_after_an_early_subtitle_is_copied_into_mp4",
     "a_map_selects_by_the_tags_that_a_long_one_leaves",
+    "a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does",
     "a_subtitle_before_zero_does_not_move_the_copied_video",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
@@ -308,6 +319,7 @@
     "a_changed_bit_outside_the_media_data_is_never_native_success_alone",
     "a_clean_input_is_decoded_natively",
     "a_damaged_input_is_left_to_ffmpeg",
+    "a_mono_stream_whose_box_keeps_the_default_of_two_channels_is_clean",
     "a_stream_number_with_a_sign_is_left_to_ffmpeg",
     "damage_that_ffmpeg_finds_is_never_native_success",
     "damaged_slice_data_is_never_native_success",
@@ -423,8 +435,16 @@
     "cover_pictures_list_the_fields_the_pinned_ffmpeg_lists"
   ],
   "crates/coreav-cli/tests/ffprobe_format_span.rs": [
+    "a_printed_start_before_zero_does_not_change_copy_planning",
+    "an_index_past_the_samples_does_not_lengthen_a_fragmented_cut",
+    "an_index_that_ends_early_does_not_shorten_a_fragmented_cut",
+    "an_unreadable_index_stops_neither_ffprobe_nor_a_copy",
+    "cuts_with_sound_as_pcm_or_a_time_code_keep_the_pinned_duration",
     "format_output_counts_all_cover_picture_streams",
-    "output_span_does_not_change_copy_planning_or_trimmed_bytes"
+    "fragmented_cuts_print_the_pinned_start_and_duration",
+    "negative_composition_offsets_keep_the_start_of_the_edit_list",
+    "output_span_does_not_change_copy_planning_or_trimmed_bytes",
+    "tracks_in_separate_fragments_print_the_pinned_duration"
   ],
   "crates/coreav-cli/tests/ffprobe_iso_tags.rs": [
     "tags_with_several_values_and_in_tracks_go_where_the_pinned_ffmpeg_puts_them",

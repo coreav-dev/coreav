@@ -42,6 +42,17 @@ pub struct SegmentIndex {
     pub references: Vec<SegmentReference>,
 }
 
+/// The segment indexes and movie fragments of a whole file
+/// ([`Movie::read_segment_indexes`](crate::Movie::read_segment_indexes)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileIndexes {
+    /// By track index: the last segment index in the file that describes it,
+    /// and its offset, 0 for one before the first fragment.
+    pub last: Vec<Option<(u64, SegmentIndex)>>,
+    /// The offset of every movie fragment, in file order.
+    pub fragments: Vec<u64>,
+}
+
 /// Parses a `sidx` payload. `payload_offset` is the absolute offset of the
 /// payload and `box_end` the offset just past the box (the anchor of
 /// `first_offset`); every referenced range must end within `file_len`.

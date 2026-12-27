@@ -107,7 +107,7 @@ struct Cli {
     /// refused (exit status 4).
     #[arg(long)]
     strict_safe: bool,
-    /// Prefer native Main-profile H.264 for eligible ffmpeg commands;
+    /// Prefer native H.264 for eligible ffmpeg commands;
     /// other commands keep the external encoder. Requires a decoder backend.
     #[cfg(feature = "native-h264-encoder")]
     #[arg(long)]
@@ -1236,6 +1236,7 @@ fn run_transcode(
         #[cfg(feature = "input-capture")]
         input_capture: None,
         pixel_format: None,
+        frame_size: None,
         one_size: false,
         encoder,
         x264: args.x264.clone(),
@@ -1562,6 +1563,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         skip_leading_silence: false,
         trim_last_packet: false,
         strict: false,
+        gaps: coreav_audio::Gaps::Join,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

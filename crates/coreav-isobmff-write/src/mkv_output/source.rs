@@ -1,7 +1,7 @@
 use super::{
-    Data, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
-    Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks, overflow,
-    unsupported,
+    Data, Display, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
+    Rational, Source, Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks,
+    overflow, unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
@@ -361,16 +361,17 @@ pub(super) fn matroska<S: Source>(
                     colour: t.colour,
                     interlaced: u8::try_from(v.interlaced).map_err(|_| overflow())?,
                     field_order: u8::try_from(v.field_order).map_err(|_| overflow())?,
-                    display: v
-                        .display_width
-                        .zip(v.display_height)
-                        .map(|(w, h)| {
-                            Ok::<_, Error>((
-                                u32::try_from(w).map_err(|_| overflow())?,
-                                u32::try_from(h).map_err(|_| overflow())?,
-                            ))
-                        })
-                        .transpose()?,
+                    display: match (v.display_unit, v.display_width, v.display_height) {
+                        (0, None, None) => Display::Encoded,
+                        (0, w, h) => Display::Pixels(
+                            w.or(v.pixel_width).unwrap_or(0),
+                            h.or(v.pixel_height).unwrap_or(0),
+                        ),
+                        (1, Some(w), Some(h)) => Display::Centimetres(w, h),
+                        (2, Some(w), Some(h)) => Display::Inches(w, h),
+                        (3, Some(w), Some(h)) => Display::Ratio(w, h),
+                        _ => Display::Unknown,
+                    },
                 }
             }
             (_, Some(a)) => {
@@ -523,7 +524,7 @@ pub(super) fn matroska<S: Source>(
 /// The header `write_output` builds for a copied ISO track. One mapping,
 /// shared with the encode preflight.
 pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track, Error> {
-    config::description(
+    let mut header = config::description(
         config::iso_codec(d.codec)?,
         d.width
             .zip(d.height)
@@ -535,7 +536,9 @@ pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track
         d.codec_config
             .as_ref()
             .map_or(&[][..], |c| c.data.as_slice()),
-    )
+    )?;
+    config::unstated(&mut header, d.pixel_aspect);
+    Ok(header)
 }
 
 /// The sampling-frequency refusal `write_output` raises. A replaced track

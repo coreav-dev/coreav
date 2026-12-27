@@ -111,6 +111,7 @@ fn options() -> OutputOptions<'static> {
         streams: None,
         metadata: None,
         origin: Rational::from_int(0),
+        unknown_shape: false,
     }
 }
 
@@ -121,6 +122,42 @@ fn probe(bytes: &[u8]) -> coreav_mkv::Segment {
         &coreav_mkv::Allowlist::any(),
     )
     .unwrap()
+}
+
+#[test]
+fn an_encode_without_a_shape_is_unknown_only_where_the_caller_says_so() {
+    let fixture = Fixture::new(&[0, 33_333_333], 33_333_333);
+    for (unknown_shape, unit) in [(false, 0), (true, 4)] {
+        let options = OutputOptions {
+            unknown_shape,
+            ..options()
+        };
+        let mut out = Vec::new();
+        fixture.write(None, 0, &options, &mut out).unwrap();
+        let segment = probe(&out);
+        let video = segment.tracks[0].video.as_ref().unwrap();
+        assert_eq!((video.display_width, video.display_unit), (None, unit));
+    }
+}
+
+#[test]
+fn a_shape_past_64_bits_is_never_stated_as_another() {
+    const MOST: u64 = u64::MAX;
+    for (shape, size, expected) in [
+        ((1 << 32, 1), (16, 32), Some(Display::Ratio(1 << 31, 1))),
+        ((MOST, 1), (16, 16), Some(Display::Ratio(MOST, 1))),
+        ((MOST, 1), (32, 16), None),
+        ((1, MOST), (16, 32), None),
+        ((MOST, MOST), (16, 32), Some(Display::Encoded)),
+    ] {
+        assert_eq!(config::shown(Some(shape), size), expected, "{shape:?}");
+    }
+    for (shown, expected) in [
+        (Display::Ratio(MOST, 16), Display::Pixels(MOST, 16)),
+        (Display::Ratio(MOST, 1), Display::Ratio(MOST, 1)),
+    ] {
+        assert_eq!(config::in_pixels(shown, (16, 16)), expected);
+    }
 }
 
 #[test]

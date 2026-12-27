@@ -494,9 +494,9 @@ fn ffprobe_document<S: Source>(mut source: S, options: &FfprobeOptions) -> Resul
     let size = source.len().map_err(CliFailure::library)?;
     let filename = options.filename.as_deref().unwrap_or("-");
     let limits = edge_limits_with(options.limits);
-    let report = ffprobe::probe_report(&mut source, size, filename, &limits)?;
+    let mut report = ffprobe::probe_report(&mut source, size, filename, &limits)?;
     let mut text = Vec::new();
-    ffprobe::emit_json(&report, &mut text)?;
+    ffprobe::emit_json(&mut report, &mut text)?;
     Ok(String::from_utf8_lossy(&text).into_owned())
 }
 

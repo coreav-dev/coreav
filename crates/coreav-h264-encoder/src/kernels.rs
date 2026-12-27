@@ -231,6 +231,23 @@ pub(crate) fn quarter_row_scalar(rows: [&[u8]; 4], columns: &mut [u32]) -> Resul
     Ok(())
 }
 
+/// The coefficients of `transform8::Forward` of the 8x8 residual at `at`.
+pub(crate) fn forward8(
+    source: &[u8],
+    predicted: &[u8],
+    at: usize,
+    stride: usize,
+) -> Result<[i32; 64]> {
+    let (source, predicted) = square(source, predicted, at, stride, 8)?;
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .forward8(source, predicted, stride)
+            .ok_or(Error::Internal);
+    }
+    crate::transform8::forward_scalar(source, predicted, stride)
+}
+
 /// The `width` by `width` areas at `at` of both planes, for widths 4, 8
 /// and 16 and a stride of at least the width.
 fn square<'a>(
