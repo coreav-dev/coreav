@@ -1311,3 +1311,59 @@ fn a_monochrome_macroblock_with_coded_chroma_is_refused() {
         "{results:?}"
     );
 }
+
+#[test]
+fn the_largest_picture_number_difference_names_no_picture() {
+    // One P picture, whose reference list or marking names a picture by its
+    // distance (clauses 7.4.3.1 and 7.4.3.3).
+    let decode = |list: Option<[u32; 2]>, unmarked: Option<u32>| {
+        let mut slice = Writer::default();
+        slice.ue(0).ue(5).ue(0); // first_mb_in_slice, slice_type P, its set
+        slice.u(4, 1).u(6, 2); // frame_num, pic_order_cnt_lsb
+        slice.flag(false); // num_ref_idx_active_override_flag
+        slice.flag(list.is_some()); // ref_pic_list_modification_flag_l0
+        if let Some([idc, difference]) = list {
+            slice.ue(idc).ue(difference).ue(3);
+        }
+        slice.flag(unmarked.is_some()); // adaptive_ref_pic_marking_mode_flag
+        if let Some(difference) = unmarked {
+            slice.ue(1).ue(difference).ue(0);
+        }
+        slice.se(0).ue(4); // slice_qp_delta, mb_skip_run
+        let mut decoder = Decoder::new(Limits::default());
+        for unit in [
+            nal(3, 7, sps_with_max_refs(2, 2, 2)),
+            nal(3, 8, pps()),
+            nal(3, 5, idr_pcm_slice(4, pcm_samples)),
+        ] {
+            for unit in annex_b(&unit) {
+                decoder.decode_nal(unit).unwrap();
+            }
+        }
+        // Emulation prevention (clause 7.4.1), for the zeros of the number.
+        let mut payload = Vec::new();
+        for byte in slice.finish() {
+            if byte <= 3 && payload.ends_with(&[0, 0]) {
+                payload.push(3);
+            }
+            payload.push(byte);
+        }
+        let slice = nal(1, 1, payload);
+        let found: Vec<_> = annex_b(&slice)
+            .map(|unit| decoder.decode_nal(unit).map_err(|e| e.to_string()))
+            .collect();
+        let ended = decoder.flush().map_err(|e| e.to_string());
+        (found, ended, decoder.take_pictures().len())
+    };
+    for largest in [i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX - 2] {
+        for idc in [0, 1] {
+            let list = |difference| decode(Some([idc, difference]), None);
+            assert_eq!(list(largest), list(9), "{idc} {largest}");
+        }
+        assert_eq!(
+            decode(None, Some(largest)),
+            decode(None, Some(9)),
+            "{largest}"
+        );
+    }
+}
