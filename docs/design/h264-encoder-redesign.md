@@ -635,6 +635,19 @@ This design in the other conditions, where the longer clips hold 300 pictures (6
 | 32 | 60 | −4.81 | −0.65 | −9.46 | −4.60 | −2.40 | −4.39 |
 | 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
 
+A single offset does not suit every clip: some clips lose bits to the finer I picture that the pictures after it never repay. Choosing 0 instead of −3 for some I pictures was measured on 474 generated clips and not built, because no rule finds those clips reliably. BD-rate against always using −3, percent, at an IDR interval of 250 and then 32:
+
+| Choice for each clip | Mean | Clips that lose more than 0.5% | Worst clip |
+|---|---:|---:|---:|
+| The better of the two, known afterwards | −1.88 / −2.95 | 0 / 0 | 0 / 0 |
+| Always 0 | +1.28 / −0.86 | 192 / 163 | — |
+| 0 where each of the next two pictures costs at least as much to predict as the I picture does by itself | −0.05 / −0.42 | 7 / 6 | +4.1 / +2.7 |
+| The same at 0.8 of that cost | −0.26 / −0.54 | 9 / 9 | +4.1 / +25.9 |
+| A random forest over the next three pictures' costs | +0.21 / −1.45 | 58 / 72 | +42.1 / +25.9 |
+| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | |
+
+On A to E even the perfect choice averages only −0.10% and −0.18%, from B and E, and the U planes of B and E lose 2.4% and 3.9% at 250. Any such rule also has to see at least the picture after the I picture first, which adds a picture of delay.
+
 The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Over nine sets of QPs, shifted by up to 8, the first figure runs from −35% to +74% and the one at 250 with the longer clip from −27% to +81%; unrelated changes run from −26% to +43% and from −48% to +37% there. The medians are −2.7%, +0.7%, −1.0% and +10.8%, for 250 and then 32, each with 60 pictures and then the longer clip. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
 
 ### Higher rates for intra 4x4 and in fades
