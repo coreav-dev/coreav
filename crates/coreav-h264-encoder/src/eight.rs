@@ -25,6 +25,45 @@ fn offset() -> f64 {
     *V.get_or_init(|| knob("EXP_O", 10) as f64 / 60.0)
 }
 
+/// EXP_B: decide before the levels are refined.
+pub(super) fn before() -> bool {
+    static V: Once<bool> = Once::new();
+    *V.get_or_init(|| knob("EXP_B", 0) != 0)
+}
+/// EXP_T: take the distortion of the trial from its coefficients.
+fn cheap() -> bool {
+    static V: Once<bool> = Once::new();
+    *V.get_or_init(|| knob("EXP_T", 0) != 0)
+}
+/// EXP_S: try only where the 8x8 Hadamard sum is at most this percentage of
+/// the 4x4 one.
+fn most() -> i64 {
+    static V: Once<i64> = Once::new();
+    *V.get_or_init(|| knob("EXP_S", 0))
+}
+
+fn hadamard(source: &Tile, predicted: &Tile) -> f64 {
+    let mut sum = 0.0f64;
+    for b in 0..4 {
+        let mut m = [0.0f64; 64];
+        for (p, v) in m.iter_mut().enumerate() {
+            let at = Tile::at(b % 2 * 8 + p % 8, b / 2 * 8 + p / 8);
+            *v = f64::from(source.0[at]) - f64::from(predicted.0[at]);
+        }
+        for step in [1, 2, 4, 8, 16, 32] {
+            for i in 0..64 {
+                if i & step == 0 {
+                    let (a, c) = (m[i], m[i + step]);
+                    m[i] = a + c;
+                    m[i + step] = a - c;
+                }
+            }
+        }
+        sum += m.iter().map(|v| v.abs()).sum::<f64>();
+    }
+    sum
+}
+
 /// EXP_LOG: a file that takes a line for each macroblock tried.
 fn log() -> Option<&'static std::sync::Mutex<std::io::BufWriter<std::fs::File>>> {
     static V: Once<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> = Once::new();
@@ -171,11 +210,19 @@ impl Decision<'_> {
         if !open(inter) || candidate.state.cabac.patterns().0 == 0 {
             return Ok(false);
         }
+        if most() != 0
+            && hadamard(self.source, predicted) * 100.0
+                > most() as f64 * predicted.satd(self.source, 0, 0, 16)? as f64
+        {
+            return Ok(false);
+        }
         let factor = f64::from(1u32 << (self.qp / 6)) / 4.0;
         let norms: [f64; 8] = BASIS.map(|r| r.iter().map(|v| v * v).sum::<f64>() / 64.0);
         let weight = t::rate_weight(self.qp)? as f64;
         let unit = 512.0 * f64::from(cabac::BIT);
         let mut luma = candidate.luma.clone();
+        let mut estimated = 0.0;
+        let mut kept: [([i32; 64], [f64; 64], [f64; 64]); 4] = [([0; 64], [0.0; 64], [0.0; 64]); 4];
         luma.eight = true;
         luma.tile.clone_from(predicted);
         luma.levels = [[0; 16]; 16];
@@ -213,7 +260,7 @@ impl Decision<'_> {
             let mut old = rate(&levels);
             let mut found = 0;
             for i in (0..64).rev() {
-                if found == refined() {
+                if before() || found == refined() {
                     break;
                 }
                 if !(1..=2).contains(&levels[i].unsigned_abs()) {
@@ -242,6 +289,10 @@ impl Decision<'_> {
             if unit * gain <= weight * old {
                 levels = [0; 64];
             }
+            estimated += (0..64)
+                .map(|i| energy[i] * (real[i] - f64::from(levels[i])).powi(2))
+                .sum::<f64>();
+            kept[b] = (levels, real, energy);
             let mut raster = [0; 64];
             for (i, &p) in tables::ZIGZAG_8X8.iter().enumerate() {
                 raster[usize::from(p)] = levels[i];
@@ -261,27 +312,11 @@ impl Decision<'_> {
         let (rate4, _) = self.rate(&candidate.luma, &candidate.chroma, inter, candidate.state.cabac.patterns())?;
         let (rate8, mb) = self.rate(&luma, &candidate.chroma, inter, patterns)?;
         let four = self.cost(self.luma_error(&candidate.luma)? + chroma, rate4)?;
-        let eight = self.cost(self.luma_error(&luma)? + chroma, rate8)?;
+        let luma8 = if cheap() { estimated.round() as u64 } else { self.luma_error(&luma)? };
+        let eight = self.cost(luma8 + chroma, rate8)?;
         if let Some(log) = log() {
             use std::io::Write;
-            let mut sa8d = 0.0f64;
-            for b in 0..4 {
-                let mut m = [0.0f64; 64];
-                for (p, v) in m.iter_mut().enumerate() {
-                    let at = Tile::at(b % 2 * 8 + p % 8, b / 2 * 8 + p / 8);
-                    *v = f64::from(self.source.0[at]) - f64::from(predicted.0[at]);
-                }
-                for step in [1, 2, 4, 8, 16, 32] {
-                    for i in 0..64 {
-                        if i & step == 0 {
-                            let (a, c) = (m[i], m[i + step]);
-                            m[i] = a + c;
-                            m[i + step] = a - c;
-                        }
-                    }
-                }
-                sa8d += m.iter().map(|v| v.abs()).sum::<f64>();
-            }
+            let sa8d = hadamard(self.source, predicted);
             let four_levels = candidate.luma.levels.as_flattened();
             let nonzero = four_levels.iter().filter(|&&l| l != 0).count();
             let sum: u32 = four_levels.iter().map(|l| l.unsigned_abs()).sum();
@@ -314,6 +349,69 @@ impl Decision<'_> {
         }
         if eight >= four || admit(&luma, &candidate.chroma, inter, self.context).is_err() {
             return Ok(false);
+        }
+        if before() {
+            for (b, (levels, real, energy)) in kept.iter_mut().enumerate() {
+                if levels.iter().all(|&l| l == 0) {
+                    continue;
+                }
+                let rate = |levels: &[i32; 64]| {
+                    let mut e = self.contexts.estimate();
+                    bins(&mut e, levels);
+                    f64::from(e.rate)
+                };
+                let mut old = rate(levels);
+                let mut found = 0;
+                for i in (0..64).rev() {
+                    if found == refined() {
+                        break;
+                    }
+                    if !(1..=2).contains(&levels[i].unsigned_abs()) {
+                        continue;
+                    }
+                    found += 1;
+                    let nearest = real[i].round() as i32;
+                    for level in [nearest, nearest - nearest.signum(), 0] {
+                        let was = levels[i];
+                        if level == was {
+                            continue;
+                        }
+                        levels[i] = level;
+                        let new = rate(levels);
+                        let error = |l: i32| energy[i] * (real[i] - f64::from(l)).powi(2);
+                        if unit * (error(level) - error(was)) + weight * (new - old) < 0.0 {
+                            old = new;
+                        } else {
+                            levels[i] = was;
+                        }
+                    }
+                }
+                let gain: f64 = (0..64)
+                    .map(|i| energy[i] * (real[i].powi(2) - (real[i] - f64::from(levels[i])).powi(2)))
+                    .sum();
+                if unit * gain <= weight * old {
+                    *levels = [0; 64];
+                }
+                let (x0, y0) = (b % 2 * 8, b / 2 * 8);
+                let mut raster = [0; 64];
+                for (i, &p) in tables::ZIGZAG_8X8.iter().enumerate() {
+                    raster[usize::from(p)] = levels[i];
+                    luma.levels[4 * b + i % 4][t::SCAN[i / 4]] = levels[i];
+                }
+                for (p, v) in inverse(&raster, self.qp).into_iter().enumerate() {
+                    let at = Tile::at(x0 + p % 8, y0 + p / 8);
+                    luma.tile.0[at] = (i32::from(predicted.0[at]) + v).clamp(0, 255) as u8;
+                }
+            }
+            let patterns = summarise(&luma, &candidate.chroma, false).0;
+            luma.eight = patterns.0 != 0;
+            let (rate, mb) = self.rate(&luma, &candidate.chroma, inter, patterns)?;
+            candidate.state.counts = Residuals::new(&luma, &candidate.chroma, false)?.counts();
+            candidate.state.cabac = mb;
+            candidate.key.rate = rate;
+            candidate.key.cost = self.cost(self.luma_error(&luma)? + chroma, rate)?;
+            candidate.luma = luma;
+            return Ok(true);
         }
         candidate.state.counts = Residuals::new(&luma, &candidate.chroma, false)?.counts();
         candidate.state.cabac = mb;

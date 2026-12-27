@@ -269,8 +269,13 @@ pub(super) fn decide(
             let refined = candidate.refinable();
             if refined {
                 prediction.reset(candidate, &base, &cbases, available, sources.refs, (mx, my))?;
+                if eight::before() {
+                    decision.eight(candidate, prediction.predicted())?;
+                }
                 decision.refine_levels(candidate, prediction, scratch)?;
-                decision.eight(candidate, prediction.predicted())?;
+                if !eight::before() {
+                    decision.eight(candidate, prediction.predicted())?;
+                }
             }
             let inter = candidate.inter.as_ref();
             if !inter.is_some_and(|i| i.skip) {

@@ -1092,7 +1092,8 @@ impl Decision<'_> {
         }
         if AC_COORDINATES != 0 {
             let quant = prediction.quant(self.qp, false)?;
-            for (k, forward) in forwards.iter().enumerate() {
+            let whole = candidate.luma.eight;
+            for (k, forward) in forwards.iter().enumerate().filter(|_| !whole) {
                 let separate_dc = prediction.mode == LumaPrediction::Sixteen;
                 let coordinates = Coordinates::of(
                     candidate.luma.levels.get(k).ok_or(Error::Internal)?,
