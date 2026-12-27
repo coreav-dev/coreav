@@ -407,6 +407,8 @@ pub(crate) struct Pps {
     pub(crate) deblocking_filter_control_present: bool,
     pub(crate) constrained_intra_pred: bool,
     pub(crate) redundant_pic_cnt_present: bool,
+    /// It holds the fields after redundant_pic_cnt_present_flag.
+    pub(crate) extended: bool,
     pub(crate) transform_8x8_mode: bool,
     /// The scaling lists this picture parameter set decodes with, in zig-zag
     /// order (flat 16s where neither it nor its sequence parameter set has a
@@ -457,10 +459,11 @@ pub(crate) fn read_pps(r: &mut BitReader, sps_of: impl Fn(u32) -> Option<Sps>) -
     let constrained_intra_pred = r.flag()?;
     let redundant_pic_cnt_present = r.flag()?;
     let mut transform_8x8_mode = false;
+    let extended = r.more_rbsp_data();
     let mut second_chroma_qp_index_offset = chroma_qp_index_offset;
     let mut scaling4x4 = sps.scaling4x4.unwrap_or([[16; 16]; 6]);
     let mut scaling8x8 = sps.scaling8x8.unwrap_or([[16; 64]; 6]);
-    if r.more_rbsp_data() {
+    if extended {
         transform_8x8_mode = r.flag()?;
         if r.flag()? {
             let lists_8x8 = match (transform_8x8_mode, sps.chroma_format_idc) {
@@ -504,6 +507,7 @@ pub(crate) fn read_pps(r: &mut BitReader, sps_of: impl Fn(u32) -> Option<Sps>) -
         deblocking_filter_control_present,
         constrained_intra_pred,
         redundant_pic_cnt_present,
+        extended,
         transform_8x8_mode,
         scaling4x4,
         scaling8x8,
@@ -781,6 +785,7 @@ mod tests {
             deblocking_filter_control_present: false,
             constrained_intra_pred: false,
             redundant_pic_cnt_present: false,
+            extended: false,
             transform_8x8_mode: false,
             scaling4x4: [[16; 16]; 6],
             scaling8x8: [[16; 64]; 6],

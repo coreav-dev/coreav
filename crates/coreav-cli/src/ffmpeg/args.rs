@@ -1055,7 +1055,9 @@ fn null(args: &[String]) -> Option<Command> {
             }
             "-i" if input.is_none() => {
                 let path = rest.next()?;
-                if stdin(path) || !path.starts_with("file:") && !local(path, cfg!(windows)) {
+                // FFmpeg may take a name with `%` for a numbered series.
+                let named = path.starts_with("file:") || local(path, cfg!(windows));
+                if stdin(path) || !named || path.contains('%') {
                     return None;
                 }
                 input = Some(path);

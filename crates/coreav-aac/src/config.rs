@@ -391,19 +391,16 @@ impl Config {
     }
 
     /// Whether `data` is an `AudioSpecificConfig` of AAC LC as encoders
-    /// commonly write it: a rate from the table, frames of 1,024 samples, no
-    /// extension except the one that says there is no SBR, and nothing after
-    /// it.
+    /// commonly write it: a rate and a channel configuration from their
+    /// tables, frames of 1,024 samples, no extension except the one that says
+    /// there is no SBR, and nothing after it.
     pub fn is_plain(data: &[u8]) -> bool {
         let mut bits = Bits::new(data);
         let lc = object_type(&mut bits) == AOT_LC;
         let rate = (bits.read(4) as usize) < SAMPLE_RATES.len();
-        let configuration = bits.read(4);
+        let channels = matches!(bits.read(4), 1..=7);
         // frameLengthFlag, dependsOnCoreCoder and extensionFlag.
         let flags = bits.read(3);
-        if configuration == 0 {
-            let _ = Program::read(&mut bits, 0);
-        }
         if bits.left() >= 16 {
             // The extension of object type 5, with sbrPresentFlag 0.
             if bits.read(11) != 0x2b7 || bits.read(6) != 5 << 1 {
@@ -411,22 +408,15 @@ impl Config {
             }
         }
         let left = bits.left();
-        lc && rate && flags == 0 && !bits.overrun() && left < 8 && bits.read(left as u32) == 0
+        let ended = !bits.overrun() && left < 8 && bits.read(left as u32) == 0;
+        lc && rate && channels && flags == 0 && ended
     }
 
     /// Whether the `nth` channel element of a frame, the `of_type`th of type
     /// `id`, may have `tag`. A channel configuration gives the types in their
-    /// order (Table 1.19), and encoders count the tags of each type from 0. A
-    /// program configuration names the tags.
+    /// order (Table 1.19), and encoders count the tags of each type from 0.
     pub(crate) fn expects(&self, nth: usize, id: u32, of_type: usize, tag: u32) -> bool {
-        let Some(slots) = configuration_slots(self.channel_configuration) else {
-            let tags = match id {
-                0 => &self.layout.sce_tags,
-                1 => &self.layout.cpe_tags,
-                _ => &self.layout.lfe_tags,
-            };
-            return tags.get(of_type).copied().flatten().map(u32::from) == Some(tag);
-        };
+        let slots = configuration_slots(self.channel_configuration).unwrap_or_default();
         let kind = match slots.get(nth) {
             Some(Slot::Single(_)) => 0,
             Some(Slot::Pair(..)) => 1,
@@ -632,6 +622,10 @@ mod tests {
             (&[0x12, 0x14], false),
             (&[0x12, 0x12], false),
             (&[0x12, 0x11], false),
+            // Channels in a program configuration, or none known.
+            (&[0x12, 0x00], false),
+            (&[0x12, 0x00, 0x05, 0x00, 0x08, 0x00, 0x00], false),
+            (&[0x12, 0x40], false),
             // AAC Main.
             (&[0x0a, 0x10], false),
             // Bits and bytes after the end, and a missing byte.

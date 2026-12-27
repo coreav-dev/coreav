@@ -283,6 +283,7 @@
   "crates/coreav-cli/tests/ffmpeg_null.rs": [
     "a_box_of_another_type_is_left_to_ffmpeg",
     "a_box_with_an_impossible_value_is_left_to_ffmpeg",
+    "a_changed_bit_outside_the_media_data_is_never_native_success_alone",
     "a_clean_input_is_decoded_natively",
     "a_damaged_input_is_left_to_ffmpeg",
     "a_stream_number_with_a_sign_is_left_to_ffmpeg",

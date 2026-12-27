@@ -12,6 +12,7 @@ use crate::error::{Error, Result, require};
 use crate::nal::rbsp;
 use crate::params::{Pps, Sps, read_pps, read_sps};
 use crate::slice::{Mmco, SliceHeader, SliceType, parse_slice_header};
+use crate::tables as t;
 
 /// The bytes of a slice that are read for its header, which takes less than
 /// half of them with every list and table at its largest.
@@ -192,6 +193,17 @@ impl HeaderCheck {
         let mut r = BitReader::new(&bytes);
         let (sps, has_vui) = read_sps(&mut r)?;
         require(sps.constraint_flags & 3 == 0, "reserved_zero_2bits")?;
+        // Baseline, Main and High, and those of High for more bits or colour.
+        require(
+            matches!(sps.profile_idc, 66 | 77 | 100 | 110 | 122 | 244)
+                && (sps.profile_idc != 66 || sps.frame_mbs_only),
+            "profile_idc",
+        )?;
+        let mut levels = t::MAX_DPB_MBS.iter();
+        require(
+            levels.any(|(level, _)| *level == sps.level_idc),
+            "level_idc",
+        )?;
         if let Some(sequence) = &self.sequence {
             if sequence.sps.id != sps.id {
                 return Err(Error::Unsupported("several sequence parameter sets"));
@@ -225,12 +237,23 @@ impl HeaderCheck {
             return Ok(());
         }
         let sequence = self.sequence.as_ref();
+        let profile = sequence.map(|sequence| sequence.sps.profile_idc);
         let mut r = BitReader::new(&bytes);
         let pps = read_pps(&mut r, |id| {
             let sps = sequence.map(|sequence| &sequence.sps);
             sps.filter(|sps| sps.id == id).cloned()
         })?;
         ends(&r)?;
+        // What the profile allows (clause A.2). Common encoders write neither
+        // slice groups nor redundant pictures in any.
+        let main = !pps.cabac && !pps.weighted_pred && pps.weighted_bipred_idc == 0;
+        require(
+            pps.num_slice_groups == 1
+                && !pps.redundant_pic_cnt_present
+                && (main || profile != Some(66))
+                && (!pps.extended || !matches!(profile, Some(66 | 77))),
+            "a picture parameter set that its profile does not allow",
+        )?;
         *slot = Some(PictureSet { bytes, pps });
         Ok(())
     }
@@ -337,8 +360,8 @@ impl HeaderCheck {
             "an IDR picture that is not one",
         )?;
         require(header.idr_pic_id <= 0xffff, "idr_pic_id")?;
-        if header.redundant_pic_cnt > 0
-            || matches!(header.slice_type, SliceType::Sp | SliceType::Si)
+        if matches!(header.slice_type, SliceType::Sp | SliceType::Si)
+            || header.slice_type == SliceType::B && sps.profile_idc == 66
         {
             return Err(Error::Unsupported("a slice of a rare type"));
         }

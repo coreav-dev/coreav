@@ -41,9 +41,11 @@ impl Files {
         let video = ["-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25"];
         let audio = ["-f", "lavfi", "-i", "sine=sample_rate=48000"];
         let codecs = ["-c:v", "libx264", "-threads:v", "1", "-c:a", "aac"];
+        let colour = ["-color_primaries", "bt709", "-color_trc", "bt709"];
+        let matrix = ["-colorspace", "bt709", "-movflags", "+write_colr"];
         self.make(
             "source.mp4",
-            &[&video[..], &audio, &["-t", "2"], &codecs].concat(),
+            &[&video[..], &audio, &["-t", "2"], &codecs, &colour, &matrix].concat(),
         )
     }
 
@@ -88,14 +90,33 @@ fn find(bytes: &[u8], kind: &[u8; 4]) -> usize {
 fn a_clean_input_is_decoded_natively() {
     let files = Files::new("clean");
     let source = files.source();
-    let fragmented = ["-i", &source, "-c", "copy", "-movflags"];
-    let fragmented = [&fragmented[..], &["+frag_keyframe+empty_moov"]].concat();
-    let fragmented = files.make("fragmented.mp4", &fragmented);
     let copy = ["-i", &source, "-c", "copy"];
+    let first = files.make(
+        "first.mp4",
+        &[&copy[..], &["-movflags", "+faststart"]].concat(),
+    );
+    let quicktime = files.make("quicktime.mov", &copy);
+    let shaped = files.make("shaped.mov", &[&copy[..], &["-aspect", "2"]].concat());
+    let tags = [
+        "-metadata",
+        "title=T",
+        "-metadata",
+        "track=3/9",
+        "-metadata",
+        "compilation=1",
+        "-metadata",
+        "media_type=9",
+        "-metadata:s:v",
+        "title=V",
+    ];
+    let tags = files.make("tags.mp4", &[&copy[..], &tags].concat());
+    let phone = files.make("phone.m4v", &copy);
     let video = files.make("video.mp4", &[&copy[..], &["-an"]].concat());
     let audio = files.make("audio.m4a", &[&copy[..], &["-vn"]].concat());
     let unwritten = files.0.join("unwritten").to_str().unwrap().to_owned();
-    for source in [&source, &fragmented, &video, &audio] {
+    for source in [
+        &source, &first, &quicktime, &shaped, &phone, &tags, &video, &audio,
+    ] {
         for args in [
             &["-i", source, "-f", "null", "-"][..],
             &["-xerror", "-i", source, "-f", "null", "-"],
@@ -258,6 +279,12 @@ fn what_is_not_only_decoding_is_left_to_ffmpeg() {
     let files = Files::new("refused");
     let source = files.source();
     let matroska = files.make("source.mkv", &["-i", &source, "-c", "copy"]);
+    let fragments = ["-c", "copy", "-movflags", "+frag_keyframe+empty_moov"];
+    let fragments = files.make(
+        "fragments.mp4",
+        &[&["-i", &source][..], &fragments].concat(),
+    );
+    let series = files.changed("a%03d.mp4", &source, |_| {});
     let output = files.0.join("o.mp4").to_str().unwrap().to_owned();
     let null = ["-f", "null", "-"];
     for args in [
@@ -271,6 +298,8 @@ fn what_is_not_only_decoding_is_left_to_ffmpeg() {
         [&["-i", &source, "-c:v", "libx264"][..], &null].concat(),
         [&["-i", &source, "-r", "5"][..], &null].concat(),
         [&["-i", &matroska][..], &null].concat(),
+        [&["-i", &fragments][..], &null].concat(),
+        [&["-i", &series][..], &null].concat(),
         [&["-i", "-"][..], &null].concat(),
         vec!["-xerror", "-i", &source, "-c", "copy", &output],
     ] {
@@ -302,11 +331,14 @@ fn boxes(bytes: &[u8], mut start: usize, end: usize, found: &mut Vec<Found>) {
         };
         found.push(this);
         let skipped = match &this.kind {
-            b"moov" | b"trak" | b"edts" | b"mdia" | b"minf" | b"dinf" | b"stbl" | b"mvex"
-            | b"moof" | b"traf" => Some(0),
+            b"moov" | b"trak" | b"edts" | b"mdia" | b"minf" | b"dinf" | b"stbl" | b"udta"
+            | b"ilst" | b"wave" => Some(0),
+            b"meta" => Some(4),
             b"dref" | b"stsd" => Some(8),
             b"avc1" => Some(78),
-            b"mp4a" => Some(28),
+            // The version of QuickTime has four more values, and in `wave` it is empty.
+            b"mp4a" if this.end - this.body < 28 => None,
+            b"mp4a" => Some(if bytes[this.body + 9] == 1 { 44 } else { 28 }),
             _ => None,
         };
         if let Some(skipped) = skipped {
@@ -323,11 +355,9 @@ fn all_boxes(bytes: &[u8]) -> Vec<Found> {
 }
 
 impl Files {
-    /// `source` in fragments, with an index before them.
-    fn fragmented(&self, source: &str) -> String {
-        let copy = ["-i", source, "-c", "copy", "-movflags"];
-        let flags = ["+frag_keyframe+empty_moov+default_base_moof+global_sidx"];
-        self.make("fragmented.mp4", &[&copy[..], &flags].concat())
+    /// `source` as QuickTime.
+    fn quicktime(&self, source: &str) -> String {
+        self.make("quicktime.mov", &["-i", source, "-c", "copy"])
     }
 }
 
@@ -335,8 +365,8 @@ impl Files {
 fn a_box_of_another_type_is_left_to_ffmpeg() {
     let files = Files::new("boxes");
     let source = files.source();
-    let fragmented = files.fragmented(&source);
-    for source in [&source, &fragmented] {
+    let quicktime = files.quicktime(&source);
+    for source in [&source, &quicktime] {
         let clean = run(native(), &["-i", source, "-f", "null", "-"]);
         assert!(clean.status.success(), "{clean:?}");
         let all = all_boxes(&std::fs::read(source).unwrap());
@@ -365,28 +395,60 @@ fn a_box_of_another_type_is_left_to_ffmpeg() {
 }
 
 #[test]
+fn a_changed_bit_outside_the_media_data_is_never_native_success_alone() {
+    let files = Files::new("bits");
+    let source = files.source();
+    let mut native_ones = 0;
+    for source in [files.quicktime(&source), source] {
+        let bytes = std::fs::read(&source).unwrap();
+        let media = all_boxes(&bytes);
+        let media = media.iter().find(|found| found.kind == *b"mdat").unwrap();
+        // A prime step reaches every bit of a byte and most fields.
+        for bit in (0..bytes.len() * 8).step_by(41) {
+            if (media.body..media.end).contains(&(bit / 8)) {
+                continue;
+            }
+            let path = files.changed("bit.mp4", &source, |bytes| {
+                bytes[bit / 8] ^= 0x80 >> (bit % 8);
+            });
+            let args = ["-xerror", "-i", &path, "-f", "null", "-"];
+            if run(native(), &args).status.success() {
+                native_ones += 1;
+                let theirs = run(ffmpeg(), &args);
+                assert!(theirs.status.success(), "bit {bit}: {theirs:?}");
+            }
+        }
+    }
+    assert!(native_ones > 0);
+}
+
+#[test]
 fn a_box_with_an_impossible_value_is_left_to_ffmpeg() {
+    const TABLE: &str = "a table of another length than its count";
+    const VALUE: &str = "a box with an unusual value";
+    const DISAGREE: &str = "sample tables that contradict each other";
     let files = Files::new("values");
     let source = files.source();
-    let fragmented = files.fragmented(&source);
     // The box, where in its body, the value, and what the refusal says.
     for (kind, at, value, message) in [
-        (b"dref", 4, 0, "media data in another place"),
-        (b"tfhd", 4, 7, "a fragment for an unknown track"),
-        (b"trex", 4, 7, "unknown track"),
-        (b"trex", 8, 2, "an unknown sample description"),
-        (b"sidx", 28, 0, "a segment index that cannot be read"),
+        (b"dref", 4, 0, VALUE),
         (b"mvhd", 12, 0, "zero timescale"),
-        (b"tkhd", 12, 0, "unknown track"),
-        (b"trun", 4, 1, "a table of another length than its count"),
-        (b"stss", 4, 0, "a table of another length than its count"),
+        (b"mdhd", 12, 0x8000_0000, VALUE),
+        (b"mvhd", 20, 0x0002_0000, VALUE),
+        (b"tkhd", 0, 0, VALUE),
+        (b"tkhd", 12, 2, "duplicate track ID"),
+        (b"tkhd", 40, 0, VALUE),
+        (b"elst", 12, 0x8000_0000, VALUE),
+        (b"colr", 6, 0x0001_0003, VALUE),
+        (b"avc1", 74, 0x0008_0000, VALUE),
+        (b"avc1", 74, 0x0008_ffff, VALUE),
+        (b"stss", 4, 0, TABLE),
+        (b"stts", 4, 0, TABLE),
+        (b"stss", 8, 51, DISAGREE),
+        (b"stts", 8, 49, DISAGREE),
+        (b"stsd", 4, 0, ""),
     ] {
-        let source = if kind == b"stss" {
-            &source
-        } else {
-            &fragmented
-        };
-        let path = files.changed("value.mp4", source, |bytes| {
+        let path = files.changed("value.mp4", &source, |bytes| {
             let found = all_boxes(bytes);
             let found = found.iter().find(|found| found.kind == *kind).unwrap();
             let at = found.body + at;
@@ -399,6 +461,25 @@ fn a_box_with_an_impossible_value_is_left_to_ffmpeg() {
         let said = String::from_utf8_lossy(&result.stderr);
         assert!(said.contains(message), "{kind}: {said}");
     }
+    // The mark for iPods, of which every byte is fixed.
+    let phone = files.make("phone.m4v", &["-i", &source, "-c", "copy"]);
+    let path = files.changed("mark.m4v", &phone, |bytes| {
+        let mark = find(bytes, b"uuid");
+        bytes[mark + 8 + 19] = 1;
+    });
+    let result = run(native(), &["-i", &path, "-f", "null", "-"]);
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    // An order of the boxes that no writer produces.
+    let path = files.changed("order.mp4", &source, |bytes| {
+        let found = all_boxes(bytes);
+        let place = |kind: &[u8; 4]| found.iter().find(|found| found.kind == *kind).unwrap();
+        let (header, track) = (place(b"mvhd"), place(b"trak"));
+        bytes[header.start..track.end].rotate_left(header.end - header.start);
+    });
+    let result = run(native(), &["-i", &path, "-f", "null", "-"]);
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    let said = String::from_utf8_lossy(&result.stderr);
+    assert!(said.contains("a box out of its order"), "{said}");
 }
 
 struct Random(u64);
@@ -417,7 +498,7 @@ fn damage_that_ffmpeg_finds_is_never_native_success() {
     const VALUES: [u32; 8] = [0, 1, 2, 16, 255, 0x7fff_ffff, 0x8000_0000, u32::MAX];
     let files = Files::new("random");
     let source = files.source();
-    let sources = [files.fragmented(&source), source];
+    let sources = [files.quicktime(&source), source];
     let mut random = Random(0x9e37_79b9_7f4a_7c15);
     let mut refused = 0;
     for round in 0..300 {

@@ -12,6 +12,15 @@ use streams::Writer;
 /// The values of the headers that the tests change.
 #[derive(Clone)]
 struct Stream {
+    profile: u32,
+    level: u32,
+    cabac: bool,
+    /// frame_mbs_only_flag.
+    frames: bool,
+    /// transform_8x8_mode_flag, if the picture parameter set goes on to it.
+    transform: Option<bool>,
+    groups: u32,
+    redundant: bool,
     reserved: u32,
     refs: u32,
     reordered: u32,
@@ -32,6 +41,8 @@ struct Stream {
     second_first_mb: u32,
     /// frame_num, and what the marking of each P picture holds.
     pictures: Vec<(u32, Vec<[u32; 3]>)>,
+    /// Whether these are B pictures instead.
+    bipredicted: bool,
     modification: Option<[u32; 2]>,
     alignment: bool,
 }
@@ -42,6 +53,13 @@ const PPS: u8 = 0x68;
 impl Stream {
     fn new() -> Stream {
         Stream {
+            profile: 77,
+            level: 40,
+            cabac: true,
+            frames: true,
+            transform: None,
+            groups: 1,
+            redundant: false,
             reserved: 0,
             refs: 2,
             reordered: 0,
@@ -61,6 +79,7 @@ impl Stream {
             idr_reference: 3,
             second_first_mb: 1,
             pictures: vec![(1, vec![]), (2, vec![]), (3, vec![])],
+            bipredicted: false,
             modification: Some([0, 0]),
             alignment: true,
         }
@@ -68,9 +87,17 @@ impl Stream {
 
     fn sps(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.u(8, 77).u(8, self.reserved).u(8, 40);
-        w.ue(0).ue(0).ue(2).ue(self.refs); // frame_num of 4 bits, no order count
-        w.flag(false).ue(1).ue(0).flag(true).flag(true).flag(false);
+        w.u(8, self.profile).u(8, self.reserved).u(8, self.level);
+        w.ue(0);
+        if self.profile == 100 {
+            w.ue(1).ue(0).ue(0).flag(false).flag(false); // 4:2:0 and 8 bits
+        }
+        w.ue(0).ue(2).ue(self.refs); // frame_num of 4 bits, no order count
+        w.flag(false).ue(1).ue(0).flag(self.frames);
+        if !self.frames {
+            w.flag(false); // mb_adaptive_frame_field_flag
+        }
+        w.flag(true).flag(false);
         w.flag(true); // vui_parameters_present_flag
         w.flag(true).u(8, self.aspect).flag(false);
         w.flag(true).u(3, self.video_format).flag(false);
@@ -90,9 +117,20 @@ impl Stream {
 
     fn pps(&self) -> Vec<u8> {
         let mut w = Writer::default();
-        w.ue(0).ue(0).flag(true).flag(false).ue(0).ue(0).ue(0);
+        w.ue(0)
+            .ue(0)
+            .flag(self.cabac)
+            .flag(false)
+            .ue(self.groups - 1);
+        if self.groups > 1 {
+            w.ue(1);
+        }
+        w.ue(0).ue(0);
         w.flag(false).u(2, 0).se(0).se(0).se(0);
-        w.flag(false).flag(false).flag(false);
+        w.flag(false).flag(false).flag(self.redundant);
+        if let Some(transform) = self.transform {
+            w.flag(transform).flag(false).se(0);
+        }
         nal(PPS, &[w.finish(), self.after_pps.clone()].concat())
     }
 
@@ -126,7 +164,14 @@ impl Stream {
         let slice = |first_mb: u32| {
             let mut w = Writer::default();
             w.ue(first_mb).ue(self.idr_type).ue(0);
-            w.u(4, self.idr_frame_num).ue(0);
+            w.u(4, self.idr_frame_num);
+            if !self.frames {
+                w.flag(false); // field_pic_flag
+            }
+            w.ue(0);
+            if self.redundant {
+                w.ue(0); // redundant_pic_cnt
+            }
             if self.idr_type == 5 {
                 w.flag(false).flag(false);
             }
@@ -146,10 +191,23 @@ impl Stream {
 
     fn predicted(&self, frame_num: u32, marking: &[[u32; 3]]) -> Vec<Vec<u8>> {
         let mut w = Writer::default();
-        w.ue(0).ue(5).ue(0).u(4, frame_num).flag(false);
-        w.flag(self.modification.is_some());
-        if let Some([idc, value]) = self.modification {
-            w.ue(idc).ue(value).ue(3);
+        let kind = if self.bipredicted { 6 } else { 5 };
+        w.ue(0).ue(kind).ue(0).u(4, frame_num);
+        if !self.frames {
+            w.flag(false); // field_pic_flag
+        }
+        if self.redundant {
+            w.ue(0); // redundant_pic_cnt
+        }
+        if self.bipredicted {
+            w.flag(true); // direct_spatial_mv_pred_flag
+        }
+        w.flag(false); // num_ref_idx_active_override_flag
+        for _ in 0..=u32::from(self.bipredicted) {
+            w.flag(self.modification.is_some());
+            if let Some([idc, value]) = self.modification {
+                w.ue(idc).ue(value).ue(3);
+            }
         }
         w.flag(!marking.is_empty());
         for &[operation, first, second] in marking {
@@ -164,7 +222,9 @@ impl Stream {
         if !marking.is_empty() {
             w.ue(0);
         }
-        w.ue(0); // cabac_init_idc
+        if self.cabac {
+            w.ue(0); // cabac_init_idc
+        }
         vec![nal(0x41, &self.end(&mut w))]
     }
 
@@ -207,6 +267,23 @@ fn check(name: &str, conforms: bool, change: impl FnOnce(&mut Stream)) {
 fn parameter_sets_hold_only_what_the_specification_allows() {
     check("unchanged", true, |_| {});
     check("reserved_zero_2bits", false, |s| s.reserved = 1);
+    check("a profile of its own", false, |s| s.profile = 99);
+    check("a level that is not in the table", false, |s| s.level = 45);
+    check("High with 8x8 transforms", true, |s| {
+        s.profile = 100;
+        s.transform = Some(true);
+    });
+    check("Main with 8x8 transforms", false, |s| {
+        s.transform = Some(true)
+    });
+    check("Baseline", true, |s| (s.profile, s.cabac) = (66, false));
+    check("Baseline with CABAC", false, |s| s.profile = 66);
+    check("Main with fields", true, |s| s.frames = false);
+    check("Baseline with fields", false, |s| {
+        (s.profile, s.cabac, s.frames) = (66, false, false);
+    });
+    check("slice groups", false, |s| s.groups = 2);
+    check("redundant pictures", false, |s| s.redundant = true);
     check("max_num_reorder_frames 2", true, |s| s.reordered = 2);
     check("max_num_reorder_frames 3 of 2", false, |s| s.reordered = 3);
     check("max_dec_frame_buffering below the references", false, |s| {
@@ -237,6 +314,10 @@ fn slice_headers_hold_only_what_the_specification_allows() {
     });
     check("nal_ref_idc 0 of an IDR picture", false, |s| {
         s.idr_reference = 0
+    });
+    check("B slices", true, |s| s.bipredicted = true);
+    check("B slices in Baseline", false, |s| {
+        (s.profile, s.cabac, s.bipredicted) = (66, false, true);
     });
     check("a slice that starts again at 0", false, |s| {
         s.second_first_mb = 0
