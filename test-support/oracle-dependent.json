@@ -152,6 +152,7 @@
     "matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames",
     "raw_colours_are_the_png_pixels_for_every_matrix_and_range",
     "raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn",
+    "raw_colours_leave_other_matrices_to_the_fallback",
     "raw_file_pipe_and_y4m_keep_every_decoded_sample",
     "raw_stdout_keeps_the_closed_pipe_exit_status",
     "raw_stdout_reports_a_final_flush_failure",

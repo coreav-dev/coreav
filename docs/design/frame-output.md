@@ -23,7 +23,7 @@ Raw output accepts the decoded pixel format, or `rgb24` and `bgr24` from 8-bit v
 
 The packet reader supplies presentation seconds relative to the input start, including leading empty edits. Frame selection never treats a media timestamp as a presentation timestamp. This retains one optional rational per packet that the thumbnail planner already computed. Stream-copy commands add an output-family/default-codec check; their instruction-count guard and tolerance are unchanged.
 
-The output loop drains ready frames before sending more packets. Pacing starts at 64 pending packets or one quarter of the decoder's pending-byte budget. A five-second no-frame stall clears the pacing estimate and starts a fresh observation interval, because a decoder may consume packets without producing pictures. The default decoded-byte limit is 4 GiB per decoder. Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a 60-second decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink can make the next decoder call time out. The command adds no separate wall-clock deadline. File outputs use a temporary file; image sequences commit each image independently, and a pipe cannot be rolled back. Binary stdout uses the shared duplicated-descriptor writer and checks its final flush. A closed reader exits with status 141. After any output is emitted, an error can no longer become an FFmpeg fallback.
+The output loop drains ready frames before sending more packets. Pacing starts at 64 pending packets or one quarter of the decoder's pending-byte budget. A five-second no-frame stall clears the pacing estimate and starts a fresh observation interval, because a decoder may consume packets without producing pictures. The default decoded-byte limit is 4 GiB per decoder. Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a 60-second decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink can make the next decoder call time out. The command adds no separate wall-clock deadline. File outputs use a temporary file; image sequences commit each image independently, and a pipe cannot be rolled back. Raw video goes to standard output under each of FFmpeg's names for it: `-`, `pipe:` and `pipe:1`. Binary stdout uses the shared duplicated-descriptor writer and checks its final flush. A closed reader exits with status 141. After any output is emitted, an error can no longer become an FFmpeg fallback.
 
 Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
 
@@ -65,7 +65,7 @@ Some differences from FFmpeg remain:
 
 ## RGB values
 
-CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to the nearest integer, so a file gives the same bytes on every machine. FFmpeg uses fixed-point approximations that depend on the processor, and its own builds disagree with each other. The table compares CoreAV with the pinned FFmpeg on random 4:2:0 pictures of 320 by 192 and 322 by 182, one set over all sample values and one kept inside the RGB range. The mean is the lowest and highest of the four clips, over all bytes.
+CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to the nearest integer, halves up, so a file gives the same bytes on every machine. FFmpeg uses fixed-point approximations that depend on the processor, and its own builds disagree with each other. The table compares CoreAV with the pinned FFmpeg on random 4:2:0 pictures of 320 by 192 and 322 by 182, one set over all sample values and one kept inside the RGB range. The mean is the lowest and highest of the four clips, over all bytes.
 
 | Matrix | Range | Linux x86-64: largest | Linux x86-64: mean | macOS arm64: largest | macOS arm64: mean |
 |---|---|---|---|---|---|
@@ -80,9 +80,13 @@ CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to th
 | SMPTE 240M | full | 2 | 0.59 to 0.65 | 2 | 0.08 to 0.47 |
 | FCC | full | 2 | 0.59 to 0.65 | 1 | 0.08 to 0.38 |
 
-Against the same equations in 64-bit floating point, CoreAV's values were at most 1 apart, and equal in at least 99.8% of the bytes of every clip. Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
+A unit test checks all 2^24 combinations of 8-bit samples against the equations in whole numbers, for these five matrices in both ranges.
 
-Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg interpolates chroma instead of repeating it, and so does CoreAV ("Chroma" in `docs/design/thumbnails.md`); the largest difference there is 4. At an odd width and an even height, the pinned FFmpeg for macOS arm64 leaves the last column of 4:2:0 and 4:2:2 pictures black. CoreAV writes that column, as FFmpeg does on Linux.
+Raw RGB is native for the matrices that FFmpeg converts: those in the table, matrix 5 (the same as BT.601), and full-range 4:4:4 video whose planes are green, blue and red (matrix 0). Any other matrix goes to the fallback before any output. FFmpeg refuses YCgCo, constant luminance, SMPTE ST 2085, the matrices derived from the primaries and ICtCp, and the reserved codes in AV1. PNG and BMP files are still written for these. They use YCgCo's own equations, take BT.2020 constant luminance as non-constant, and take the others as BT.601, so except for YCgCo their colours are only approximate.
+
+Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg: limited-range grey isn't stretched. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
+
+Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg interpolates chroma instead of repeating it, and so does CoreAV ("Chroma" in `docs/design/thumbnails.md`); the largest difference there is 4, at every size from 1 by 1 to 9 by 9 too. At an odd width and an even height, the pinned FFmpeg for macOS arm64 leaves the last column of 4:2:0 and 4:2:2 pictures black. CoreAV writes that column, as FFmpeg does on Linux.
 
 ## Local correctness comparison
 

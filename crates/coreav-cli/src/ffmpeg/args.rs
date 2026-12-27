@@ -1558,8 +1558,10 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         && !(stdout(output)
             && (command.muxer.ogg()
                 || command.muxer.matroska().is_some()
-                || matches!(command.muxer, Muxer::S16le | Muxer::F32le | Muxer::Wav))
-            || output == "-" && command.muxer == Muxer::Rawvideo)
+                || matches!(
+                    command.muxer,
+                    Muxer::S16le | Muxer::F32le | Muxer::Wav | Muxer::Rawvideo
+                )))
     {
         return Err(Refusal::not_native("an output to a pipe"));
     }

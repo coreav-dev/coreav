@@ -840,6 +840,9 @@ impl Run<'_> {
                         ..
                     }
                 );
+                if raw_rgb.is_some() && !mono && !converted_by_ffmpeg(&picture, &frame.color) {
+                    return Err(unsupported("raw RGB from this colour matrix"));
+                }
                 // FFmpeg keeps grey samples as they are, in any stated range.
                 let kept = ColorInfo {
                     full_range: Some(true),
@@ -1039,6 +1042,25 @@ enum Rgb {
     Bgr24,
 }
 
+/// Whether FFmpeg converts these planes to RGB with the matrix they state.
+/// It refuses YCgCo and the matrices of ITU-T H.273 above 9.
+fn converted_by_ffmpeg(picture: &Picture, color: &ColorInfo) -> bool {
+    let whole = matches!(
+        picture.format(),
+        PixelFormat::Gbr { .. }
+            | PixelFormat::Yuv {
+                chroma: Chroma::Cs444,
+                ..
+            }
+    );
+    match color.matrix {
+        // The planes are green, blue and red, which FFmpeg copies.
+        Some(0) => whole && color.full_range == Some(true),
+        None | Some(1 | 2 | 4..=7 | 9) => true,
+        _ => false,
+    }
+}
+
 /// The packed rows of an RGB picture with each pixel's blue byte first.
 fn blue_first(picture: &Picture) -> Vec<u8> {
     let pixels = picture.rows(0).flat_map(|row| row.chunks_exact(3));
@@ -1162,7 +1184,7 @@ impl PacketQueue {
 impl Continuous {
     fn open(command: &Command) -> Result<Self, Stop> {
         let path = PathBuf::from(&command.output);
-        if command.output == "-" {
+        if super::args::stdout(&command.output) {
             return Ok(Self {
                 writer: Some(Sink::Stdout(output::media_stdout())),
                 temporary: PathBuf::new(),

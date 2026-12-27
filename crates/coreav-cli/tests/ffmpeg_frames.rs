@@ -64,8 +64,8 @@ impl Fixture {
             .args(["--strict-safe", "ffmpeg", "-i"])
             .arg(&self.input)
             .args(args)
-            .arg(if name == "-" {
-                PathBuf::from("-")
+            .arg(if name == "-" || name.starts_with("pipe:") {
+                PathBuf::from(name)
             } else {
                 self.dir.join(name)
             })
@@ -118,7 +118,13 @@ fn raw_file_pipe_and_y4m_keep_every_decoded_sample() {
     assert_eq!(reference.len(), 64 * 48 * 3 / 2 * 10);
     f.success(&["-c:v", "rawvideo", "-pix_fmt", "yuv420p"], "out.yuv");
     assert_eq!(std::fs::read(f.dir.join("out.yuv")).unwrap(), reference);
-    assert_eq!(f.success(&["-f", "rawvideo"], "-"), reference);
+    let colours = f.success(&["-f", "rawvideo", "-pix_fmt", "rgb24"], "-");
+    assert_eq!(colours.len(), 64 * 48 * 3 * 10);
+    for pipe in ["-", "pipe:", "pipe:1"] {
+        assert_eq!(f.success(&["-f", "rawvideo"], pipe), reference, "{pipe}");
+        let raw = f.success(&["-f", "rawvideo", "-pix_fmt", "rgb24"], pipe);
+        assert!(raw == colours, "{pipe}");
+    }
     f.success(&[], "out.y4m");
     assert_eq!(f.decode("out.y4m", "yuv420p"), reference);
     checked(
@@ -1410,6 +1416,41 @@ fn raw_colours_are_the_png_pixels_for_every_matrix_and_range() {
 }
 
 #[test]
+fn raw_colours_leave_other_matrices_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-matrices") else {
+        return;
+    };
+    let plain = f.input.clone();
+    f.input = f.dir.join("tagged.mp4");
+    for matrix in [0, 3, 8, 10, 11, 12, 13, 14] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&plain)
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("h264_metadata=matrix_coefficients={matrix}"))
+                .arg(&f.input),
+        );
+        let raw = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+        let refused = f.coreav(&raw, "-");
+        assert_eq!(refused.status.code(), Some(4), "{matrix}");
+        assert!(refused.stdout.is_empty(), "{matrix}");
+        let reference = Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(raw)
+            .arg("-")
+            .output()
+            .unwrap();
+        // It converts these two in ways that CoreAV doesn't follow.
+        let converts = matches!(matrix, 0 | 3);
+        assert_eq!(reference.status.success(), converts, "{matrix}");
+        f.success(&["-f", "rawvideo"], "-");
+        f.success(&["-frames:v", "1"], &format!("{matrix}.png"));
+    }
+}
+
+#[test]
 fn raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn() {
     let Some(mut f) = fixture("raw-colour-frames") else {
         return;
@@ -1438,7 +1479,8 @@ fn raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn() {
 }
 
 /// FFmpeg repeats chroma samples at even heights and interpolates them at odd
-/// ones, where an odd width also interpolates between columns.
+/// ones, where an odd width also interpolates between columns. The fewer
+/// chroma samples an axis has, the fewer of them each pixel is made from.
 #[test]
 fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
     use coreav_frame::{Chroma, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat};
@@ -1450,7 +1492,9 @@ fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
         (Chroma::Cs422, "yuv422p"),
         (Chroma::Cs444, "yuv444p"),
     ] {
-        for (width, height) in [(64, 48), (64, 47), (65, 48), (63, 47), (17, 33), (18, 17)] {
+        let small = (1..=9).flat_map(|width| (1..=9).map(move |height| (width, height)));
+        let larger = [(64, 48), (64, 47), (65, 48), (63, 47), (17, 33), (18, 17)];
+        for (width, height) in small.chain(larger) {
             let mut picture =
                 Picture::zeroed(width, height, PixelFormat::Yuv { chroma, depth: 8 }).unwrap();
             for plane in 0..3 {
@@ -1490,8 +1534,10 @@ fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
             let stride = width as usize * 3;
             for (a, b) in native.chunks(stride).zip(reference.chunks(stride)) {
                 let seen = stride - 3 * last;
-                let far = furthest(&a[..seen], &b[..seen]);
-                assert!(far <= COLOUR_ROUNDING, "{name} {width}x{height}: {far}");
+                if seen > 0 {
+                    let far = furthest(&a[..seen], &b[..seen]);
+                    assert!(far <= COLOUR_ROUNDING, "{name} {width}x{height}: {far}");
+                }
             }
             assert_eq!(native.len(), reference.len());
         }

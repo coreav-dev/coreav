@@ -436,6 +436,15 @@ grey and 16-bit 4:2:0, then test pictures at 8 and 10 bits.
   1.0844 and −0.0844. Checked on 14 size pairs; at exactly 1.5, the
   rounded step decides which side a position falls on (8 → 12 drops,
   16 → 40 keeps). Shrinking, and the right and bottom edges, clamp.
+- **Short axes.** When the bicubic enlarges a plane of fewer than 7
+  samples on an axis, FFmpeg weighs fewer of them: at most 2 fewer than
+  there are, and at least 1. The window starts at the output position
+  less half of (its length − 2), cut towards zero. With a window of 5,
+  for planes of 7 samples or more, this is the rule for the left and top
+  edges above. Two samples enlarged to three show the effect: the middle
+  output lies halfway between the samples, so interpolation gives 0.5 and
+  0.5, and FFmpeg gives 0 and 1. Measured with impulses in 8-bit chroma
+  at all sizes from 1×1 to 9×9 on Linux and macOS, and in 16-bit grey.
 - **Intermediate rows.** The horizontal pass comes first, and its results
   are cut at 2^depth before the vertical pass, with no lower cut:
   negative overshoots pass through. On a bright
@@ -449,7 +458,7 @@ grey and 16-bit 4:2:0, then test pictures at 8 and 10 bits.
   difference changes sign with the factor (−0.07 to +0.11 levels). It is
   not modelled.
 
-`ChromaSiting::FfmpegCompatible` does all five; bilinear and area use the
+`ChromaSiting::FfmpegCompatible` does all six; bilinear and area use the
 same geometry, and agree with FFmpeg's `bilinear` and `area` flags within
 ±1 on the three size pairs tried (2:1 area is bit-identical).
 

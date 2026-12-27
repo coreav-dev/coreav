@@ -60,7 +60,8 @@ encoded to AAC, which may come from another MP4/MOV input.
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
   -f image2: one image, a %d or %0Nd sequence, or -update 1
   -frames:v / -vframes: limit the frames written
-  -f rawvideo: packed frames to a file or standard output (-)
+  -f rawvideo: packed frames to a file or standard output
+    (-, pipe: or pipe:1)
   -pix_fmt: the decoded format for raw output, or rgb24 or bgr24
   -s: the size the picture already has, for raw output
   -r after -i: select frames without duplicating them
