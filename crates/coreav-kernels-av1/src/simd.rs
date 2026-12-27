@@ -20,6 +20,7 @@ mod restoration;
 #[cfg(test)]
 mod tests;
 mod transform;
+mod warp;
 
 /// Proof that the CPU has AVX2: only [`Avx2::detect`] makes one.
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ pub(crate) fn disabled<T>(f: impl FnOnce() -> T) -> T {
 
 /// Integers, of which any bytes are a value and which have no padding.
 trait Word: Copy {}
+impl Word for i8 {}
 impl Word for u8 {}
 impl Word for i16 {}
 impl Word for u16 {}

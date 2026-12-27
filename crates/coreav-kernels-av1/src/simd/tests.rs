@@ -5,10 +5,10 @@ use crate::tables::SUBPEL_FILTERS;
 use crate::{
     BitDepth, Blend, CdefStrength, FilmGrain, FilterSize, GrainFrame, InterBlock, InterpFilter,
     Intra, IntraMode, Mask, Pass, Pixel, Plane, PlaneMut, RestorationBlock, Source, Strength,
-    TxSize, TxType, block_inter_prediction, cdef_direction, cdef_filter, difference_weight_mask,
-    film_grain, inverse_transform_add, loop_filter_edge, overlap_blend, predict_intra,
-    self_guided_filter, wiener_filter, without_simd, write_compound, write_inter_intra,
-    write_prediction,
+    TxSize, TxType, WarpBlock, block_inter_prediction, block_warp, cdef_direction, cdef_filter,
+    difference_weight_mask, film_grain, inverse_transform_add, loop_filter_edge, overlap_blend,
+    predict_intra, self_guided_filter, setup_shear, wiener_filter, without_simd, write_compound,
+    write_inter_intra, write_prediction,
 };
 
 pub(super) struct Random(u64);
@@ -747,6 +747,60 @@ fn film_grain_equals_the_scalar_kernels() {
             grain::<u8>(random, BitDepth::Eight);
             grain::<u16>(random, BitDepth::Ten);
             grain::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+/// Parameters whose shears are valid, of small and of the largest changes.
+fn warp_params(random: &mut Random) -> [i64; 6] {
+    loop {
+        let most = random.pick(&[0, 40, 2000, 1 << 13, 1 << 14]);
+        let mut near = |v: i64| v + random.range(-most, most);
+        let [a, b, c, d] = [near(1 << 16), near(0), near(0), near(1 << 16)];
+        let mut far = || random.range(-(1 << 21), 1 << 21);
+        let params = [far(), far(), a, b, c, d];
+        if setup_shear(&params).is_some() {
+            return params;
+        }
+    }
+}
+
+fn warp<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let (width, height) = (random.range(1, 90) as usize, random.range(1, 90) as usize);
+    let stride = width + random.range(0, 20) as usize;
+    let data = random.samples::<P>(stride * height, bit_depth);
+    let side = |random: &mut Random| match random.range(0, 3) {
+        0 => random.range(8, 40) as usize,
+        _ => random.pick(&[8, 16, 32]),
+    };
+    let block = WarpBlock {
+        params: warp_params(random),
+        x: random.range(0, 80) as usize,
+        y: random.range(0, 80) as usize,
+        w: side(random),
+        h: side(random),
+        sub_x: random.next() & 1 == 0,
+        sub_y: random.next() & 1 == 0,
+        last_x: width - 1 - random.range(0, 3).min(width as i64 - 1) as usize,
+        last_y: height - 1 - random.range(0, 3).min(height as i64 - 1) as usize,
+        compound: random.next() & 1 == 0,
+    };
+    let len = block.w * block.h + random.range(0, 3) as usize;
+    same(&format!("{block:?} {bit_depth:?} {width} {height}"), || {
+        let reference = Plane::new(&data, stride, width, height).unwrap();
+        let mut pred = vec![i16::MIN; len];
+        block_warp(&reference, &block, bit_depth, &mut pred).unwrap();
+        pred
+    });
+}
+
+#[test]
+fn block_warp_equals_the_scalar_kernel() {
+    with_avx2(|random| {
+        for _ in 0..3000 {
+            warp::<u8>(random, BitDepth::Eight);
+            warp::<u16>(random, BitDepth::Ten);
+            warp::<u16>(random, BitDepth::Twelve);
         }
     });
 }
