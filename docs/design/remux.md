@@ -215,6 +215,14 @@ round (below), so:
   1,000 or 600), the computed values shifted presentation by up to half a
   tick, which the corpus found (ffmpeg trimmed a last frame to a rounded
   edit; MediaInfo reported durations a millisecond off).
+- FFmpeg reads the movie timescale as a signed number and takes one above 31
+  bits for 1, so every start and duration in the file for seconds. All writers
+  therefore halve such a timescale, their own or the source's, in the one
+  function that writes the head. Whether a source can be copied, and where its
+  streams start and end, is decided before that in the exact timescale. Each
+  edit then ends at its exact end rounded up, less than a nanosecond later:
+  rounded down, it could end before its last frame does, and a later copy
+  would take the file for a trimmed one.
 
 ## Sample entries and per-sample boxes
 

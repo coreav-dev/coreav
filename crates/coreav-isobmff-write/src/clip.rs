@@ -538,7 +538,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"isom", &[b"isom", b"mp42"]),
-        &MovieBox {
+        MovieBox {
             timescale: ta,
             created: movie.creation_time,
             modified: None,
@@ -816,7 +816,7 @@ pub(crate) fn write_cut_head<W: Write>(
     let (data_start, data_bytes) = write_head(
         out,
         ftyp(b"isom", &brands),
-        &MovieBox {
+        MovieBox {
             timescale: tm,
             created: movie.creation_time,
             modified: None,

@@ -435,7 +435,7 @@ pub fn join_mp4<S: Source, W: Write>(
     let (data_start, data_bytes) = write_head(
         &mut out,
         file_type,
-        &MovieBox {
+        MovieBox {
             timescale: tm,
             created: first_movie.creation_time,
             modified: None,

@@ -508,6 +508,37 @@ fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, Extrac
     Ok(edits.map(|e| (e.segment_duration, e.media_time)).collect())
 }
 
+/// FFmpeg reads a movie timescale above 31 bits as 1.
+#[test]
+fn a_movie_timescale_above_31_bits_is_halved() {
+    let one = [(3_000_000_001, -1, 0), (80_000_001, 1_024, 1 << 16)];
+    let two = [
+        (3_000_000_001, -1, 0),
+        (40_000_001, 1_024, 1 << 16),
+        (40_000_000, 3_072, 1 << 16),
+    ];
+    let first = (1_500_000_001, -1);
+    for (edits, wanted) in [
+        (&one[..], vec![first, (40_000_000, 1_024)]),
+        (&two, vec![first, (20_000_000, 1_024), (20_000_000, 3_072)]),
+    ] {
+        let mut source = aac_movie_with_edits(4, 20, edits);
+        let clock = source.windows(4).position(|w| w == b"mvhd").unwrap() + 16;
+        source[clock..clock + 4].copy_from_slice(&4_000_000_000u32.to_be_bytes());
+        let (_, output) = extract(&source, TrackChoice::FirstAudio).unwrap();
+        let movie = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(movie.timescale, 2_000_000_000);
+        let edits = movie.tracks[0].edits.iter();
+        let edits: Vec<_> = edits.map(|e| (e.segment_duration, e.media_time)).collect();
+        assert_eq!(edits, wanted);
+    }
+}
+
 #[test]
 fn an_origin_shortens_the_leading_empty_edits() {
     let seconds = |num, den| Rational::new(num, den).unwrap();

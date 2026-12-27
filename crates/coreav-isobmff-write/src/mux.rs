@@ -628,7 +628,7 @@ impl Muxer {
         let head = write_head(
             out,
             ftyp_minor(&self.file_type.major.0, self.file_type.minor, &brands),
-            &MovieBox {
+            MovieBox {
                 timescale: movie_timescale,
                 created: self.movie.creation_time,
                 modified: None,

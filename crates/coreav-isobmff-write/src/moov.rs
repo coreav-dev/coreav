@@ -130,10 +130,11 @@ pub(crate) fn ftyp_minor(major: &[u8; 4], minor: u32, compatible: &[&[u8; 4]]) -
 pub(crate) fn write_head<W: Write>(
     out: &mut W,
     ftyp: Node<'_>,
-    movie: &MovieBox<'_>,
-    tracks: Vec<TrackBox<'_>>,
+    mut movie: MovieBox<'_>,
+    mut tracks: Vec<TrackBox<'_>>,
     ties: Ties,
 ) -> Result<(u64, u64), ExtractError> {
+    make_readable(&mut movie, &mut tracks);
     let data_bytes = tracks
         .iter()
         .try_fold(0u64, |sum, t| sum.checked_add(t.tables.data_bytes))
@@ -146,7 +147,7 @@ pub(crate) fn write_head<W: Write>(
         .iter()
         .map(|t| t.tables.sized_boxes(true))
         .collect::<Result<Vec<_>, _>>()?;
-    let wide = moov(movie, &tracks, sized).len();
+    let wide = moov(&movie, &tracks, sized).len();
     let narrow = wide
         .checked_sub(chunks.saturating_mul(4))
         .ok_or_else(overflow)?;
@@ -179,7 +180,7 @@ pub(crate) fn write_head<W: Write>(
         .zip(offsets)
         .map(|(t, offsets)| t.tables.boxes(offsets, co64))
         .collect::<Result<Vec<_>, _>>()?;
-    let moov = moov(movie, &tracks, built);
+    let moov = moov(&movie, &tracks, built);
     if moov.len() != moov_len {
         return Err(overflow().into());
     }
@@ -191,6 +192,39 @@ pub(crate) fn write_head<W: Write>(
     drop((ftyp, tracks));
     write_header(out, b"mdat", data_bytes)?;
     Ok((data_start, data_bytes))
+}
+
+/// Halves a movie timescale above 31 bits: FFmpeg reads the field as a signed
+/// number and takes such a one for 1. Each edit then ends at its exact end
+/// rounded up, less than a nanosecond later, and lasts at least one tick, as a
+/// duration of 0 has another meaning.
+fn make_readable(movie: &mut MovieBox<'_>, tracks: &mut [TrackBox<'_>]) {
+    let from = movie.timescale;
+    if i32::try_from(from).is_ok() {
+        return;
+    }
+    let to = from / 2;
+    movie.timescale = to;
+    let scale = |ticks: u64| {
+        let ticks = (u128::from(ticks) * u128::from(to)).div_ceil(u128::from(from));
+        u64::try_from(ticks).unwrap_or(u64::MAX)
+    };
+    // All bits set mean an unknown duration (ISO/IEC 14496-12 8.2.2, 8.3.2).
+    let header = |ticks: u64| match ticks {
+        0xFFFF_FFFF | u64::MAX => ticks,
+        _ => scale(ticks),
+    };
+    movie.duration = header(movie.duration);
+    for track in tracks {
+        track.duration = header(track.duration);
+        let (mut exact, mut end) = (0u64, 0u64);
+        for edit in track.edits.to_mut().iter_mut().filter(|e| e.duration != 0) {
+            exact = exact.saturating_add(edit.duration);
+            let next = scale(exact).max(end.saturating_add(1));
+            edit.duration = next.saturating_sub(end);
+            end = next;
+        }
+    }
 }
 
 /// How chunks that start at the same time are ordered.

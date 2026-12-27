@@ -175,6 +175,8 @@ Rejected alternatives:
    - Every such duration is a whole multiple of 1 / (source movie
      timescale) seconds, so a multiple exists. When it does not fit in 32
      bits, the clip fails with that reason.
+   - Above 31 bits, the header states half of it ([`remux.md`](remux.md),
+     "Samples and timing").
    - Where the audio's timescale also divides it within 32 bits, it is a
      multiple of both; else of the video's alone, the audio edits rounded.
    - Audio edits are converted to it, rounded to the nearest tick where
@@ -798,7 +800,9 @@ entries.
 ### Decisions
 
 1. **The output's edit list is the source's entries.** Each entry keeps its
-   duration in movie ticks and its rate; a media edit's media time moves by
+   duration in movie ticks and its rate, except that a movie timescale above
+   31 bits is halved ([`remux.md`](remux.md), "Samples and timing"); a
+   media edit's media time moves by
    the source's first decode time, which output decode times leave at 0, as
    the simple model's one media edit already does; an empty edit stays −1.
    The output's movie duration is the entries' durations added up (ISO/IEC

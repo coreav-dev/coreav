@@ -30,7 +30,7 @@ use std::path::Path;
 
 use movies::{
     S, TrackSpec, aac_audio, av_movie, fragmented_video, h264_frames, h264_slices, ibbp_video,
-    movie, without_sync_table, written_sync,
+    movie, on_clock, without_sync_table, written_sync,
 };
 
 mod movies;
@@ -2104,6 +2104,33 @@ fn a_clip_across_a_splice_keeps_both_windows() {
         output_edits(&out, 0),
         vec![(192_000, 1024), (192_000, 1024 + 25_600)]
     );
+}
+
+/// FFmpeg gives a file with text subtitles and 44.1 kHz audio this movie
+/// timescale. The exact clock of its edits, 3,528,000,000, needs 32 bits, and
+/// FFmpeg reads 31.
+#[test]
+fn a_clip_whose_exact_movie_timescale_needs_32_bits_has_half_of_it() {
+    let edits = vec![
+        (441_001_001, 1024),
+        (220_501_003, -1),
+        (441_000_000, 1024 + 25_600),
+    ];
+    let source = on_clock(spliced(edits), 441_000_000);
+    let (summary, out) = clip(&source, &options(q(0, 1), Some(q(5, 2)))).unwrap();
+    assert_eq!(summary.written_end, q(5, 2));
+    let movie = probe(
+        SliceSource::new(&out),
+        &Limits::default(),
+        &Allowlist::default(),
+    );
+    assert_eq!(movie.unwrap().timescale, 1_764_000_000);
+    let edits = vec![
+        (1_764_004_004, 1024),
+        (882_004_012, -1),
+        (1_763_991_984, 1024 + 25_600),
+    ];
+    assert_eq!(output_edits(&out, 0), edits);
 }
 
 #[test]

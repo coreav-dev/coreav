@@ -1848,6 +1848,104 @@ fn the_first_track_of_each_type_is_enabled_only_on_request() {
     }
 }
 
+/// FFmpeg reads a movie timescale above 31 bits as 1.
+#[test]
+fn a_movie_timescale_above_31_bits_is_halved() {
+    let mut video = video(30, 10);
+    video.edits = vec![
+        (0, -1, 0x10000),
+        (1_000_001, -1, 0x10000),
+        (2_000_000_001, 1024, 0x10000),
+        (1, -1, 0x10000),
+        (1, 5120, 0x10000),
+    ];
+    let mut audio = aac(30, false);
+    audio.edits = vec![(2_400_000_000, 1024, 0x10000)];
+    let mut source = build(&file(vec![video, audio]));
+    let clock = source.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+    source[clock..clock + 4].copy_from_slice(&4_000_000_000u32.to_be_bytes());
+    let headers = |bytes: &[u8]| -> Vec<usize> {
+        let at = bytes.windows(4).enumerate();
+        at.filter(|(_, kind)| kind == b"tkhd")
+            .map(|(at, _)| at + 24)
+            .collect()
+    };
+    for (at, duration) in headers(&source)
+        .into_iter()
+        .zip([2_001_000_004, 2_400_000_000u32])
+    {
+        source[at..at + 4].copy_from_slice(&duration.to_be_bytes());
+    }
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let movie = probe(
+        SliceSource::new(&output),
+        &Limits::default(),
+        &Allowlist::default(),
+    )
+    .unwrap();
+    assert_eq!(movie.timescale, 2_000_000_000);
+    assert_eq!(movie.mvhd_duration, 1_200_000_000);
+    let edits = |track: usize| -> Vec<_> {
+        let edits = movie.tracks[track].edits.iter();
+        edits.map(|e| (e.segment_duration, e.media_time)).collect()
+    };
+    let whole = vec![
+        (0, -1),
+        (500_001, -1),
+        (1_000_000_000, 1024),
+        (1, -1),
+        (1, 5120),
+    ];
+    assert_eq!(edits(0), whole);
+    assert_eq!(edits(1), [(1_200_000_000, 1024)]);
+    let durations = headers(&output).into_iter().map(|at| &output[at..at + 4]);
+    let halves = [1_000_500_002, 1_200_000_000u32].map(u32::to_be_bytes);
+    assert_eq!(durations.collect::<Vec<_>>(), halves);
+
+    // An unknown duration, all bits set, stays one.
+    let unknown = [0xFF; 4];
+    let at = headers(&source)[0];
+    source[at..at + 4].copy_from_slice(&unknown);
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let at = headers(&output)[0];
+    assert_eq!(output[at..at + 4], unknown);
+    let at = output.windows(4).position(|kind| kind == b"mvhd").unwrap() + 20;
+    assert_eq!(output[at..at + 4], unknown);
+}
+
+/// The edit is judged in the source's timescale, and halving does not end it
+/// before the last frame, so that the copy can be copied again.
+#[test]
+fn an_edit_that_ends_with_the_media_still_does_on_half_the_clock() {
+    let mut video = video(26, 10);
+    for sample in &mut video.samples {
+        sample.offset = 0;
+    }
+    video.edits = vec![(3_120_000_026, 0, 0x10000)];
+    let mut source = build(&file(vec![video]));
+    let clock = source.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+    source[clock..clock + 4].copy_from_slice(&3_000_000_025u32.to_be_bytes());
+    let options = RemuxOptions {
+        rebuild_durations: true,
+        ..RemuxOptions::default()
+    };
+    let (_, copy) = remux(&source, &options).unwrap();
+    let (_, again) = remux(&copy, &options).unwrap();
+    for output in [copy, again] {
+        let movie = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(movie.timescale, 1_500_000_012);
+        // 1.04 seconds are 1,560,000,012.48 ticks.
+        let edits = movie.tracks[0].edits.iter();
+        let edits: Vec<_> = edits.map(|e| (e.segment_duration, e.media_time)).collect();
+        assert_eq!(edits, [(1_560_000_013, 0)]);
+    }
+}
+
 #[test]
 fn a_finer_movie_timescale_keeps_every_edit_exact() {
     use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
