@@ -69,29 +69,36 @@ impl Lowres {
             .try_reserve_exact(tops * width * 4)
             .map_err(|_| Error::Allocation)?;
         self.columns.resize(tops * width * 4, 0);
+        let mut columns = [0u32; 480];
+        let columns = columns.get_mut(..width).ok_or(Error::Internal)?;
         for y in 0..height {
-            let mut sums = [0u32; 480];
-            let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
+            let mut pairs = [0u32; 480];
+            let pairs = pairs.get_mut(..width).ok_or(Error::Internal)?;
             for row in 0..4 {
                 let start = (y * 4 + row) * luma.stride;
                 let samples = luma
                     .bytes
                     .get(start..start + width * 4)
                     .ok_or(Error::Internal)?;
-                for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(4)) {
-                    *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
+                for (pair, block) in pairs.iter_mut().zip(samples.chunks_exact(4)) {
+                    let &[a, b, c, d] = block else {
+                        return Err(Error::Internal);
+                    };
+                    let block = u32::from_le_bytes([a, b, c, d]);
+                    *pair += (block & 0x00ff_00ff) + (block >> 8 & 0x00ff_00ff);
                 }
             }
-            for below in 0..4 {
-                let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
-                    continue;
-                };
+            for (column, &mut pair) in columns.iter_mut().zip(pairs) {
+                let mean = ((pair & 0xffff) + (pair >> 16) + 8) / 16;
+                *column = *column >> 8 | mean << 24;
+            }
+            if let Some(top) = y.checked_sub(3) {
                 let row = self
                     .columns
                     .get_mut(top * width * 4..(top + 1) * width * 4)
                     .ok_or(Error::Internal)?;
-                for (column, &sum) in row.chunks_exact_mut(4).zip(sums.iter()) {
-                    *column.get_mut(below).ok_or(Error::Internal)? = ((sum + 8) / 16) as u8;
+                for (samples, column) in row.chunks_exact_mut(4).zip(&*columns) {
+                    samples.copy_from_slice(&column.to_le_bytes());
                 }
             }
         }
