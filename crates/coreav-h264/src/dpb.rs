@@ -185,7 +185,8 @@ impl Dpb {
     ) -> Option<u32> {
         let mut current_long = None;
         for m in mmcos {
-            let pic_num_x = current as i32 - (m.difference_of_pic_nums_minus1 as i32 + 1);
+            let pic_num_x = (current as i32)
+                .wrapping_sub((m.difference_of_pic_nums_minus1 as i32).wrapping_add(1));
             match m.op {
                 // Mark a short-term picture as unused.
                 1 => {
@@ -452,8 +453,12 @@ fn modify(
         let found = match m.idc {
             0 | 1 => {
                 // picNumLXNoWrap and picNumLX (Equations 8-34 to 8-37).
-                let d = m.value as i32 + 1;
-                let mut no_wrap = if m.idc == 0 { pred - d } else { pred + d };
+                // A stream may hold any difference, so the numbers wrap.
+                let d = (m.value as i32).wrapping_add(1);
+                let mut no_wrap = match m.idc {
+                    0 => pred.wrapping_sub(d),
+                    _ => pred.wrapping_add(d),
+                };
                 if no_wrap < 0 {
                     no_wrap += max_pic_num;
                 } else if no_wrap >= max_pic_num {

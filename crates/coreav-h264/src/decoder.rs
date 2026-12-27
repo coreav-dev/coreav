@@ -1499,7 +1499,7 @@ impl<K: Kernels> Decoder<K> {
             // becomes 0 (clause 8.2.1); the picture has carried 0 since it
             // started (`start_picture`).
             let smallest = current.top.min(current.bottom);
-            top -= smallest;
+            top = top.wrapping_sub(smallest);
         }
         let mut mark = RefMark::Unused;
         let mut long_term_frame_idx = 0;

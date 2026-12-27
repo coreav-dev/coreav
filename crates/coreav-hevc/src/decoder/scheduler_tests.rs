@@ -2576,6 +2576,52 @@ fn a_caller_that_asks_for_fewer_threads_gets_no_more() -> Result<()> {
 
 #[cfg(feature = "native-hevc-rows-private")]
 #[test]
+fn a_new_picture_size_decodes_after_a_change_of_threads() -> Result<()> {
+    let limits = DecodeLimits {
+        threads: 4,
+        ..DecodeLimits::default()
+    };
+    let parts = [8, 4, 16]
+        .map(|rows| raster::stream_geometry(true, rows, 4))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let nals = joined(&parts);
+    let (serial, expected, _) = decode_rows(&nals, DecodeLimits::default(), false);
+    serial?;
+    let heights: Vec<_> = expected.iter().map(|output| output.info.height).collect();
+    assert_eq!(heights, [128, 128, 64, 64, 256, 256]);
+    for threads in [1, 2] {
+        for changed in 0..nals.len() {
+            let mut decoder = test_decoder(limits);
+            let mut sink = NativeRowsSink {
+                headers: Vec::new(),
+                output: Vec::new(),
+                packet: nals.iter().map(|nal| nal.len() + 4).sum(),
+            };
+            let mut started = 0;
+            for (index, nal) in nals.iter().enumerate() {
+                if index == changed {
+                    decoder = decoder.with_threads(threads);
+                }
+                started += u64::from(nal[0] >> 1 < 32 && nal[2] & 0x80 != 0);
+                let picture = started.saturating_sub(1);
+                let read =
+                    decoder.read_nal_rows(nal, Some(picture as i64), Some(picture), &mut sink);
+                assert_eq!(
+                    read,
+                    Ok(()),
+                    "threads={threads} changed={changed} index={index}"
+                );
+            }
+            decoder.finish_rows(&mut sink)?;
+            assert_eq!(sink.output, expected, "threads={threads} changed={changed}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-hevc-rows-private")]
+#[test]
 fn a_spare_picture_takes_no_memory_that_the_others_need() -> Result<()> {
     let nals = stream_pictures(true, 1, 3, 6)?;
     let plan = |limit, spare| crowded(&nals, limit, spare).map(|(plan, ..)| plan);

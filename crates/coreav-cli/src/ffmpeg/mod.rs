@@ -191,10 +191,12 @@ pub enum Job {
         /// Source time that becomes 0 in the output.
         origin: Rational,
     },
-    /// A keyframe-aligned clip.
-    Clip(ClipOptions),
-    /// A clip of one AAC stream alone, presenting the range exactly.
-    AudioClip(AudioClipOptions),
+    /// A keyframe-aligned clip, and the range to take where its own holds
+    /// nothing.
+    Clip(ClipOptions, Option<Range>),
+    /// A clip of one AAC stream alone, presenting the range exactly, and the
+    /// range to take where its own holds nothing.
+    AudioClip(AudioClipOptions, Option<Range>),
     /// Segments, written to the names of the output pattern.
     Split(SplitOptions),
     /// The video stream encoded with libx264 and these audio streams copied,
@@ -1546,32 +1548,51 @@ pub fn plan(
                 ));
             }
         }
-        let (start, end) = clip_range(command, input_start(report))
-            .ok_or(Refusal::not_native("a time CoreAV cannot represent"))?;
+        let range = |origin| {
+            clip_range(command, origin).ok_or(Refusal::not_native("a time CoreAV cannot represent"))
+        };
+        let (start, end) = range(copy_origin(report))?;
+        // `ffmpeg` writes a file without packets for a range that ends before
+        // the audio and video start. The range is then counted from them.
+        let otherwise = Some(range(input_start(report))?).filter(|other| *other != (start, end));
         if of(StreamKind::Video).next().is_none() {
             if command.input_seek.is_some() {
                 return Err(Refusal::not_native("an input-seek copy with audio"));
             }
             return match selected.as_slice() {
-                [stream] if kind(*stream) == Some(StreamKind::Audio) => {
-                    Ok(Job::AudioClip(AudioClipOptions {
+                [stream] if kind(*stream) == Some(StreamKind::Audio) => Ok(Job::AudioClip(
+                    AudioClipOptions {
                         audio: TrackChoice::Stream(*stream),
                         start,
                         end,
-                    }))
-                }
+                    },
+                    otherwise,
+                )),
                 _ => Err(Refusal::not_native(
                     "a clip without video of other than one audio stream",
                 )),
             };
         }
         let (video, audio) = one_video_one_audio()?;
-        return Ok(Job::Clip(ClipOptions {
-            video: VideoChoice::Stream(video),
-            audio,
-            start,
-            end,
-        }));
+        let starts = report.streams.get(video).and_then(|stream| {
+            Rational::new(entry_micros(&stream.entries, "start_time")?, 1_000_000)
+        });
+        let without_video = starts
+            .zip(end)
+            .is_some_and(|(starts, end)| starts.checked_lt(end) == Some(false));
+        let ((start, end), otherwise) = match otherwise {
+            Some(counted) if without_video => (counted, None),
+            otherwise => ((start, end), otherwise),
+        };
+        return Ok(Job::Clip(
+            ClipOptions {
+                video: VideoChoice::Stream(video),
+                audio,
+                start,
+                end,
+            },
+            otherwise,
+        ));
     }
     if command.muxer == Muxer::Ipod {
         if container != Container::Isobmff {
@@ -3042,6 +3063,10 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
     })
 }
 
+/// A start and an end on the timeline of the input, without an end up to its
+/// own.
+type Range = (Rational, Option<Rational>);
+
 impl Job {
     /// Whether the output holds the packets of the input, not a decode of it.
     fn copies(&self) -> bool {
@@ -3049,8 +3074,8 @@ impl Job {
             self,
             Job::Remux { .. }
                 | Job::RemuxInputs { .. }
-                | Job::Clip(_)
-                | Job::AudioClip(_)
+                | Job::Clip(..)
+                | Job::AudioClip(..)
                 | Job::ExtractAudio { .. }
                 | Job::MatroskaOutput { .. }
                 | Job::Join { .. }
@@ -3075,6 +3100,21 @@ fn plan_admitted(
     }
     let admitted: Vec<Report> = reports.iter().map(Report::for_copy).collect();
     match plan(&admitted) {
+        // A clip names both itself, so that its source is read twice at most.
+        Ok(Job::Clip(main, counted)) => {
+            let counted = counted.unwrap_or((main.start, main.end));
+            Ok(match stated {
+                Ok(Job::Clip(clip, _)) => (Job::Clip(clip, Some(counted)), None),
+                _ => (Job::Clip(main, Some(counted)), None),
+            })
+        }
+        Ok(Job::AudioClip(main, counted)) => {
+            let counted = counted.unwrap_or((main.start, main.end));
+            Ok(match stated {
+                Ok(Job::AudioClip(clip, _)) => (Job::AudioClip(clip, Some(counted)), None),
+                _ => (Job::AudioClip(main, Some(counted)), None),
+            })
+        }
         Ok(job) if job.copies() => {
             let corrected = stated.ok().filter(|other| *other != job);
             Ok((job, corrected))
@@ -3103,6 +3143,29 @@ impl Write for Begun<'_> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.out.as_mut().map_or(Ok(()), |out| out.flush())
+    }
+}
+
+/// Clips `range`, or `otherwise` where the writer refuses `range` before it
+/// writes.
+fn clip_or<T>(
+    range: Range,
+    otherwise: Option<Range>,
+    out: &mut dyn Write,
+    clip: impl Fn(Range, &mut dyn Write) -> Result<T, WriteFailure>,
+) -> Result<T, WriteFailure> {
+    let mut begun = Begun {
+        out: Some(&mut *out),
+        begun: false,
+    };
+    match (clip(range, &mut begun), otherwise) {
+        (
+            Err(WriteFailure::Rejected(Failure::Library(coreav_isobmff::Error::Unsupported {
+                ..
+            }))),
+            Some(otherwise),
+        ) if !begun.begun && otherwise != range => clip(otherwise, out),
+        (clipped, _) => clipped,
     }
 }
 
@@ -3449,16 +3512,35 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             out,
         )
         .map(|summary| crate::extract::document(&summary)),
-        Job::Clip(options) => {
-            let summary = if command.input_seek.is_some() {
-                crate::clip::run_input_seek(input, options, &allowlist, out)
+        Job::Clip(options, otherwise) => {
+            let of = |(start, end)| ClipOptions {
+                start,
+                end,
+                ..*options
+            };
+            let range = (options.start, options.end);
+            if command.input_seek.is_some() {
+                clip_or(range, *otherwise, out, |range, out| {
+                    crate::clip::run_input_seek(input, &of(range), &allowlist, out)
+                })
             } else {
-                crate::clip::run(input, options, &allowlist, out)
-            }?;
-            Ok(crate::clip::document(&summary))
+                let otherwise = of(otherwise.unwrap_or(range));
+                crate::clip::run_range(input, options, &otherwise, &allowlist, out)
+            }
+            .map(|summary| crate::clip::document(&summary))
         }
-        Job::AudioClip(options) => crate::clip::run_audio(input, options, &allowlist, out)
-            .map(|summary| crate::clip::audio_document(&summary)),
+        Job::AudioClip(options, otherwise) => {
+            let clip = |(start, end), out: &mut dyn Write| {
+                let options = AudioClipOptions {
+                    start,
+                    end,
+                    ..*options
+                };
+                crate::clip::run_audio(input, &options, &allowlist, out)
+            };
+            clip_or((options.start, options.end), *otherwise, out, clip)
+                .map(|summary| crate::clip::audio_document(&summary))
+        }
         Job::Join {
             paths,
             video,
@@ -3769,7 +3851,7 @@ mod tests {
             .map(str::to_owned),
         )
         .unwrap();
-        assert!(matches!(plan(&command, &report, None), Ok(Job::Clip(_))));
+        assert!(matches!(plan(&command, &report, None), Ok(Job::Clip(..))));
         for (seek, bound, end) in [
             ("0.200000001", "-t", "1"),
             ("0.2", "-t", "1.000000001"),

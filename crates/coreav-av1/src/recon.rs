@@ -309,7 +309,11 @@ impl<P: Held> Planes<P> {
     ) -> Result<Run> {
         let mut samples = buffers.take_run(self.rows_bytes(&planes));
         samples.fill(|idle| {
-            let mut copy = P::planes(idle).unwrap_or_else(Planes::empty);
+            let rows = planes.each_ref().map(|rows| rows.len());
+            let lengths = std::array::from_fn(|i| at(&self.stride, i) * at(&rows, i));
+            let same =
+                P::planes(idle).filter(|copy| copy.data.each_ref().map(Vec::capacity) == lengths);
+            let mut copy = same.unwrap_or_else(Planes::empty);
             self.copy_rows(planes, &mut copy)?;
             Ok(P::samples_of(copy))
         })?;

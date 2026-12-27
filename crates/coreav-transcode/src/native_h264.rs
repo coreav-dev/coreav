@@ -134,7 +134,8 @@ impl<S: Sink> Encoder<S> {
             }
             None => coreav_h264_encoder::Encoder::new(settings_native, limits),
         }
-        .map_err(ineligible)?;
+        .map_err(ineligible)?
+        .without_reconstruction();
         Ok(Self {
             encoder,
             sink,
