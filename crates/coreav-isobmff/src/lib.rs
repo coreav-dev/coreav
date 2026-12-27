@@ -61,7 +61,7 @@ pub use remote::{
     plan_index,
 };
 pub use seek::Seeker;
-pub use segment::{SegmentIndex, SegmentReference};
+pub use segment::{FileIndexes, SegmentIndex, SegmentReference};
 pub use size::Size;
 pub use source::{BufferedSource, FileSource, MAX_READ, SliceSource, Source};
 

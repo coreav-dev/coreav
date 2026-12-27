@@ -298,10 +298,37 @@ pub struct CopyTiming {
     pub(super) output: FormatTiming,
 }
 
+/// A start and a duration, each absent when unknown.
+type Times = (Option<i64>, Option<i64>);
+
+/// The times `ffprobe` prints where copies and encodes are planned with others.
+#[derive(Clone, Debug)]
+pub struct PrintedTiming {
+    /// Each stream's start and duration in its time base, by its index.
+    streams: Vec<(usize, Times)>,
+    format: FormatTiming,
+}
+
 impl Report {
+    /// States the times to print in place of those for planning.
+    fn state_printed(&mut self) {
+        let Some(printed) = self.printed.take() else {
+            return;
+        };
+        for (index, times) in printed.streams {
+            if let (Some(stream), Some((_, timescale))) =
+                (self.streams.get_mut(index), self.time_bases.get(index))
+            {
+                iso::state_times(stream, times, *timescale);
+            }
+        }
+        self.iso_format_output = Some(printed.format);
+    }
+
     /// States of the format what `ffprobe` knows of an input it cannot seek
     /// in: no bit rate, and `size` as the protocol reports it.
     pub fn unseekable(&mut self, size: Option<i64>) {
+        self.state_printed();
         for (key, value) in &mut self.format {
             match *key {
                 "size" => *value = size.map_or(Value::Na, |n| Value::Unit(n, model::Unit::Byte)),
@@ -363,6 +390,9 @@ pub struct Report {
     /// The timing that decides whether a stream copy of an ISO file is
     /// native, absent where it is the timing above.
     pub copy_timing: Option<CopyTiming>,
+    /// The times to print for an ISO file with fragments, absent where they
+    /// are the timing above.
+    pub printed: Option<PrintedTiming>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
     /// The file has metadata these tags leave out, such as a tag over the
@@ -785,6 +815,7 @@ pub fn emit(
             "standalone audio packet and frame inspection is not supported".to_owned(),
         ));
     }
+    probed.report.state_printed();
     let mut w = Writer::new(options.writer.clone(), options.style);
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
     w.header(&mut buf, Sid::Root, None);
@@ -797,9 +828,10 @@ pub fn emit(
 }
 
 /// [`emit`] of `-of json -show_format -show_streams`, which lists no packets.
-pub fn emit_json(report: &Report, out: &mut dyn Write) -> Result<(), Failure> {
+pub fn emit_json(report: &mut Report, out: &mut dyn Write) -> Result<(), Failure> {
     let sel = Selection::format_and_streams();
     check_printable(&sel, report)?;
+    report.state_printed();
     let mut w = Writer::new(writer::Kind::Json { compact: false }, Style::default());
     let mut buf = Vec::new();
     w.header(&mut buf, Sid::Root, None);

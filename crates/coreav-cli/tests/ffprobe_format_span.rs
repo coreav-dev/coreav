@@ -330,3 +330,129 @@ fn summaries_refuse_a_separate_format_output_span() {
         );
     }
 }
+
+/// Cuts of `input` into fragments, which an edit list starts inside a frame.
+fn fragmented_cut(dir: &Path, input: &str, [start, length, flags]: [&str; 3]) -> PathBuf {
+    let cut = dir.join(format!("{start}-{length}-{flags}-{input}"));
+    let made = Command::new(test_oracle::require().ffmpeg())
+        .args(["-nostdin", "-v", "error", "-y", "-ss", start, "-i"])
+        .arg(dir.join(input))
+        .args(["-t", length, "-map", "0", "-c", "copy", "-movflags", flags])
+        .arg(&cut)
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    cut
+}
+
+fn long_clip(dir: &Path, name: &str, video: &[&str], audio: &str) {
+    let made = Command::new(test_oracle::require().ffmpeg())
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=64x48:rate=25:duration=5", "-f", "lavfi"])
+        .args(["-i", "sine=d=5:r=48000", "-c:v", "libx264"])
+        .args(video)
+        .args(["-c:a", audio, "-video_track_timescale", "12800"])
+        .arg(dir.join(name))
+        .output()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
+#[test]
+fn fragmented_cuts_print_the_pinned_start_and_duration() {
+    let dir = FixtureDir::new("cuts");
+    let straight = ["-g", "12", "-bf", "0", "-x264-params", "scenecut=0"];
+    let open = "open-gop=1:keyint=12:min-keyint=12:scenecut=0:b-adapt=0:bframes=3";
+    long_clip(&dir.0, "straight.mp4", &straight, "aac");
+    long_clip(&dir.0, "open.mp4", &["-x264-params", open], "ac3");
+    let whole = ["delay_moov", "frag_keyframe+delay_moov"];
+    let indexed = ["dash+delay_moov", "dash+delay_moov+global_sidx"];
+    let entries = "stream=codec_type,start_pts,start_time,duration_ts,duration\
+                   :format=start_time,duration,bit_rate";
+    let mut early = 0;
+    for (input, flags) in [
+        ("straight.mp4", [whole, indexed].concat()),
+        ("open.mp4", whole.to_vec()),
+    ] {
+        for flags in flags {
+            // 0.52 s and 0.88 s end around the 21 packets read of an index.
+            for (start, length) in [
+                ("0", "0.6"),
+                ("0.017", "0.4"),
+                ("0.017", "0.52"),
+                ("0.21", "0.88"),
+                ("0.5", "3"),
+            ] {
+                let cut = fragmented_cut(&dir.0, input, [start, length, flags]);
+                let pinned = Command::new(test_oracle::require().ffprobe())
+                    .args(["-v", "error", "-of", "json", "-show_entries", entries])
+                    .arg(&cut)
+                    .output()
+                    .unwrap();
+                assert!(pinned.status.success());
+                let printed = run(&cut, "json", entries);
+                assert!(printed.status.success(), "{}", cut.display());
+                assert_eq!(
+                    String::from_utf8_lossy(&printed.stdout),
+                    String::from_utf8_lossy(&pinned.stdout),
+                    "{}",
+                    cut.display()
+                );
+                early += usize::from(String::from_utf8_lossy(&pinned.stdout).contains("\"-0."));
+            }
+        }
+    }
+    assert!(early > 20, "{early} cuts start before 0");
+}
+
+/// `ffprobe` ends these past every sample (`KD-FF9-FIXTURE-SIDX-DURATION`).
+#[test]
+fn an_index_past_the_samples_does_not_lengthen_a_fragmented_cut() {
+    let dir = FixtureDir::new("index");
+    let video = [
+        "-g",
+        "12",
+        "-bf",
+        "2",
+        "-x264-params",
+        "scenecut=0:b-adapt=0",
+    ];
+    long_clip(&dir.0, "reordered.mp4", &video, "aac");
+    let cut = ["0.017", "2", "dash+delay_moov"];
+    let cut = fragmented_cut(&dir.0, "reordered.mp4", cut);
+    let mut bytes = coreav_isobmff::FileSource::open(&cut).unwrap();
+    let limits = coreav_isobmff::Limits::default();
+    let allowed = coreav_isobmff::Allowlist::listing();
+    let mut movie = coreav_isobmff::probe(&mut bytes, &limits, &allowed).unwrap();
+    movie.scan_fragments(&mut bytes, &limits).unwrap();
+    let printed = run(&cut, "csv=p=0", "stream=duration_ts");
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    let video: u64 = printed.lines().next().unwrap().parse().unwrap();
+    assert_eq!(video, movie.tracks[0].sample_duration);
+}
+
+#[test]
+fn a_printed_start_before_zero_does_not_change_copy_planning() {
+    let dir = FixtureDir::new("plan");
+    let video = ["-g", "12", "-bf", "0", "-x264-params", "scenecut=0"];
+    long_clip(&dir.0, "input.mp4", &video, "aac");
+    let cut = fragmented_cut(&dir.0, "input.mp4", ["0.017", "2", "delay_moov"]);
+    let bytes = std::fs::read(&cut).unwrap();
+    let mut source = coreav_isobmff::SliceSource::new(&bytes);
+    let probed = coreav_cli::ffprobe::probe(&mut source, bytes.len() as u64, "cut.mp4", None)
+        .unwrap_or_else(|error| panic!("{}", error.to_json()));
+    assert!(probed.report.format.iter().any(|(name, value)| {
+        *name == "start_time"
+            && matches!(value, coreav_cli::ffprobe::model::Value::Time(time) if *time == 0.0)
+    }));
+    let printed = run(&cut, "csv=p=0", "format=start_time");
+    assert_eq!(printed.stdout, b"-0.017031\n");
+}

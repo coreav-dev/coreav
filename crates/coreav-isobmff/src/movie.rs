@@ -956,6 +956,68 @@ impl Movie {
         longest
     }
 
+    /// Reads the segment indexes (`sidx`) of the whole file, also those that
+    /// probe leaves out because they follow the first fragment. Fragment
+    /// count, box size and work are bounded by `limits`; a truncated or
+    /// malformed box is an error.
+    pub fn read_segment_indexes<S: Source>(
+        &self,
+        mut source: S,
+        limits: &Limits,
+    ) -> Result<crate::FileIndexes, Error> {
+        let planning = self.planning.as_ref();
+        let mut found = crate::FileIndexes::default();
+        crate::planning::reserve_exact(planning, &mut found.last, self.tracks.len(), 0)?;
+        found.last.extend(self.tracks.iter().map(|_| None));
+        let mut keep = |at: u64, index: SegmentIndex| {
+            let track = self
+                .tracks
+                .iter()
+                .position(|t| t.track_id == index.reference_id);
+            if let Some(last) = track.and_then(|i| found.last.get_mut(i)) {
+                *last = Some((at, index));
+            }
+        };
+        for index in &self.segment_indexes {
+            keep(0, index.clone());
+        }
+        let mut work = Work::new(limits);
+        let mut next = self.first_fragment;
+        while let Some(at) = next.filter(|at| *at < self.file_len) {
+            let header = read_header(&mut source, at, self.file_len)?;
+            work.add(1)?;
+            if header.kind == FourCc(*b"moof") {
+                let count = u64::try_from(found.fragments.len()).unwrap_or(u64::MAX);
+                if count >= u64::from(limits.max_fragments) {
+                    return Err(Error::LimitExceeded {
+                        limit: LimitKind::Fragments,
+                        offset: at,
+                    });
+                }
+                crate::planning::reserve(planning, &mut found.fragments, 1, at)?;
+                found.fragments.push(at);
+            } else if header.kind == FourCc(*b"sidx") {
+                let payload = crate::header::read_payload_with_planning(
+                    &mut source,
+                    &header,
+                    limits.max_box_bytes,
+                    LimitKind::BoxBytes,
+                    planning,
+                )?;
+                let index = crate::segment::parse_sidx_with_planning(
+                    &payload,
+                    header.payload_offset(),
+                    header.end(),
+                    self.file_len,
+                    planning,
+                )?;
+                keep(at, index);
+            }
+            next = Some(header.end());
+        }
+        Ok(found)
+    }
+
     /// Reads every movie fragment and reports each fragmented track's
     /// observed sample span as its duration. Probe never does this; call it
     /// when the duration of a

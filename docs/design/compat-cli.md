@@ -2045,8 +2045,11 @@ stream oracle checks. The other fields include:
   for a list of more than leading empty edits and one media edit, `N/A`
   with fragments, without samples, and in a file with an edit duration or a
   track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
-  without an edit list, the first packets' earliest time; for audio, after
-  the samples the first packet skips.
+  without an edit list, the first packets' earliest time, and in a movie
+  with fragments the first packet's of a video track; for audio, after
+  the samples the first packet skips. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list).
 - Audio priming and padding: the samples the edit list's first media edit
   cuts from the first packet (counted from the first sample listed, which
   for constant-size samples starts a group of 1,024 ticks), or without an edit
@@ -2076,7 +2079,9 @@ stream oracle checks. The other fields include:
   yet); with an edit list and no fragments, at most the durations of all its
   entries together, whatever their rate and order, empty ones and repeats
   included, each rounded to the nearest tick. A file whose streams last
-  zero ticks has no format duration. A data or subtitle track without
+  zero ticks has no format duration. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list). A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
   ticks rounded to the nearest; a timecode track keeps its own.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample

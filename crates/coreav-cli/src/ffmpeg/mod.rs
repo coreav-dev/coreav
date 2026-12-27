@@ -4143,6 +4143,7 @@ mod tests {
             summary_aspects: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
+            printed: None,
             streams: vec![
                 stream(StreamKind::Video, vec![]),
                 stream(
@@ -4205,6 +4206,7 @@ mod tests {
             summary_aspects: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
+            printed: None,
             streams: vec![
                 Stream {
                     kind: StreamKind::Video,
