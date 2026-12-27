@@ -3,12 +3,12 @@
 
 use crate::tables::SUBPEL_FILTERS;
 use crate::{
-    BitDepth, Blend, CdefStrength, FilmGrain, FilterSize, GrainFrame, InterBlock, InterpFilter,
-    Intra, IntraMode, Mask, Pass, Pixel, Plane, PlaneMut, RestorationBlock, Source, Strength,
-    TxSize, TxType, WarpBlock, block_inter_prediction, block_warp, cdef_direction, cdef_filter,
-    difference_weight_mask, film_grain, inverse_transform_add, loop_filter_edge, overlap_blend,
-    predict_intra, self_guided_filter, setup_shear, wiener_filter, without_simd, write_compound,
-    write_inter_intra, write_prediction,
+    BitDepth, Blend, CdefStrength, Cfl, FilmGrain, FilterSize, GrainFrame, InterBlock,
+    InterpFilter, Intra, IntraMode, Mask, Pass, Pixel, Plane, PlaneMut, RestorationBlock, Source,
+    Strength, TxSize, TxType, WarpBlock, block_inter_prediction, block_warp, cdef_direction,
+    cdef_filter, difference_weight_mask, film_grain, inverse_transform_add, loop_filter_edge,
+    overlap_blend, predict_cfl, predict_intra, self_guided_filter, setup_shear, wiener_filter,
+    without_simd, write_compound, write_inter_intra, write_prediction,
 };
 
 pub(super) struct Random(u64);
@@ -659,6 +659,46 @@ fn intra_prediction_equals_the_scalar_kernels() {
             intra::<u8>(random, BitDepth::Eight);
             intra::<u16>(random, BitDepth::Ten);
             intra::<u16>(random, BitDepth::Twelve);
+        }
+    });
+}
+
+fn cfl<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
+    let (log2w, log2h) = (random.range(2, 5) as u32, random.range(2, 5) as u32);
+    let (w, h) = (1usize << log2w, 1usize << log2h);
+    let (x, y) = (random.range(0, 9) as usize, random.range(0, 9) as usize);
+    let (sub_x, sub_y) = random.pick(&[(false, false), (true, false), (true, true)]);
+    let (step_x, step_y) = (1usize << u8::from(sub_x), 1usize << u8::from(sub_y));
+    let (width, height) = ((x + w) * step_x + 3, (y + h) * step_y + 3);
+    let cfl = Cfl {
+        x,
+        y,
+        log2w,
+        log2h,
+        sub_x,
+        sub_y,
+        max_luma_w: random.range(step_x as i64, width as i64) as usize,
+        max_luma_h: random.range(step_y as i64, height as i64) as usize,
+        alpha: random.range(-16, 16) as i32,
+    };
+    let luma = random.samples::<P>(width * height, bit_depth);
+    let before = random.samples::<P>((x + w + 2) * (y + h), bit_depth);
+    same(&format!("{cfl:?} {bit_depth:?}"), || {
+        let mut data = before.clone();
+        let luma = Plane::new(&luma, width, width, height).unwrap();
+        let mut chroma = PlaneMut::new(&mut data, x + w + 2, x + w, y + h).unwrap();
+        predict_cfl(&mut chroma, &luma, &cfl, bit_depth).unwrap();
+        data
+    });
+}
+
+#[test]
+fn chroma_from_luma_equals_the_scalar_kernel() {
+    with_avx2(|random| {
+        for _ in 0..20000 {
+            cfl::<u8>(random, BitDepth::Eight);
+            cfl::<u16>(random, BitDepth::Ten);
+            cfl::<u16>(random, BitDepth::Twelve);
         }
     });
 }

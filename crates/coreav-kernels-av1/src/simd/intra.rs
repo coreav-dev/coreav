@@ -4,9 +4,10 @@
 use core::arch::x86_64::*;
 
 use super::transform::{transpose8_halves, transpose16};
-use super::{Avx2, load, load_row, store, store_row};
+use super::{Avx2, clip, load, load_half, load_row, store, store_four, store_quarter, store_row};
 use crate::Pixel;
 use crate::intra::{EDGE_START, Edge, IntraMode, Target, sm_weights};
+use crate::tables::INTRA_FILTER_TAPS;
 
 /// The samples predicted at once.
 const LANES: usize = 16;
@@ -16,6 +17,25 @@ const LANES: usize = 16;
 type Slope<'a> = (&'a Edge, i64, u32);
 
 impl Avx2 {
+    /// The recursive intra prediction process with `mode`, below 5.
+    pub(crate) fn recursive<P: Pixel>(
+        self,
+        to: &mut Target<'_, '_, P>,
+        above: &Edge,
+        left: &Edge,
+        mode: u8,
+    ) {
+        // SAFETY: `self` proves that the CPU has AVX2.
+        unsafe { recursive(to, above, left, mode) }
+    }
+
+    /// The intra edge filter process of the first `size` samples of `edge`,
+    /// from `edge[ -1 ]`, with the taps `kernel`.
+    pub(crate) fn edge_filter(self, edge: &mut Edge, size: usize, kernel: &[u8; 5]) {
+        // SAFETY: `self` proves that the CPU has AVX2.
+        unsafe { edge_filter(edge, size, kernel) }
+    }
+
     /// The basic intra prediction process.
     pub(crate) fn paeth<P: Pixel>(self, to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge) {
         // SAFETY: `self` proves that the CPU has AVX2.
@@ -70,6 +90,109 @@ fn all(v: u16) -> __m256i {
 #[inline]
 fn at(edge: &Edge, i: usize) -> u16 {
     edge.get(EDGE_START + i).copied().unwrap_or(0)
+}
+
+/// `Intra_Filter_Taps` by mode and pair of taps: for each of the 8 samples,
+/// the taps of `p[ 2 * k ]` and `p[ 2 * k + 1 ]`.
+static FILTER_PAIRS: [[[i16; 16]; 4]; 5] = filter_pairs();
+
+#[expect(clippy::indexing_slicing, reason = "evaluated when compiling")]
+const fn filter_pairs() -> [[[i16; 16]; 4]; 5] {
+    let mut pairs = [[[0; 16]; 4]; 5];
+    let mut i = 0;
+    while i < 5 * 8 * 7 {
+        let (mode, sample, tap) = (i / 56, i / 7 % 8, i % 7);
+        pairs[mode][tap / 2][2 * sample + tap % 2] = INTRA_FILTER_TAPS[mode][sample][tap] as i16;
+        i += 1;
+    }
+    pairs
+}
+
+#[target_feature(enable = "avx2")]
+fn recursive<P: Pixel>(to: &mut Target<'_, '_, P>, above: &Edge, left: &Edge, mode: u8) {
+    let Some(pairs) = FILTER_PAIRS.get(usize::from(mode)) else {
+        return;
+    };
+    let taps = pairs.map(|pair| load(&pair, 0));
+    let max = _mm256_set1_epi16(to.bit_depth.max() as i16);
+    // The row above the samples predicted next, from the block's first column.
+    let mut line = [0u16; 80];
+    for x in (0..to.w).step_by(LANES) {
+        store(&mut line, x, load(above, EDGE_START + x));
+    }
+    let mut corner = edge_before(above);
+    for y in (0..to.h).step_by(2) {
+        let [mut before, mut before_below] = [at(left, y), at(left, y + 1)];
+        let next_corner = before_below;
+        for x in (0..to.w).step_by(4) {
+            // p[ 0 ] to p[ 6 ].
+            let p = _mm_slli_si128::<2>(load_half(&line, x));
+            let p = _mm_insert_epi16::<0>(p, i32::from(corner));
+            let p = _mm_insert_epi16::<5>(p, i32::from(before));
+            let p = _mm_insert_epi16::<6>(p, i32::from(before_below));
+            let p = _mm256_broadcastsi128_si256(p);
+            let [a, b, c, d] = taps;
+            let sum = _mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_shuffle_epi32::<0b00_00_00_00>(p), a),
+                    _mm256_madd_epi16(_mm256_shuffle_epi32::<0b01_01_01_01>(p), b),
+                ),
+                _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_shuffle_epi32::<0b10_10_10_10>(p), c),
+                    _mm256_madd_epi16(_mm256_shuffle_epi32::<0b11_11_11_11>(p), d),
+                ),
+            );
+            // Round2Signed and Round2 differ below 0 only, which is clipped.
+            let v = _mm256_srai_epi32::<4>(_mm256_add_epi32(sum, _mm256_set1_epi32(8)));
+            let v = clip(_mm256_packs_epi32(v, v), max);
+            let (first, second) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+            store_four(to.row(y), x, first);
+            store_four(to.row(y + 1), x, second);
+            corner = at_line(&line, x + 3);
+            before = _mm_extract_epi16::<3>(first) as u16;
+            before_below = _mm_extract_epi16::<3>(second) as u16;
+            store_quarter(&mut line, x, second);
+        }
+        corner = next_corner;
+    }
+}
+
+#[inline]
+fn at_line(line: &[u16; 80], x: usize) -> u16 {
+    line.get(x).copied().unwrap_or(0)
+}
+
+#[target_feature(enable = "avx2")]
+fn edge_filter(edge: &mut Edge, size: usize, kernel: &[u8; 5]) {
+    let Some(samples) = edge.get_mut(EDGE_START - 1..EDGE_START - 1 + size) else {
+        return;
+    };
+    let (Some(&first), Some(&last)) = (samples.first(), samples.last()) else {
+        return;
+    };
+    // The samples with the first and the last repeated twice.
+    let mut around = [last; 176];
+    if let Some(start) = around.first_chunk_mut::<2>() {
+        *start = [first; 2];
+    }
+    for (to, from) in around.iter_mut().skip(2).zip(&*samples) {
+        *to = *from;
+    }
+    let [a, b, c, ..] = kernel.map(|tap| _mm256_set1_epi16(tap.into()));
+    let filtered = samples.get_mut(1..).unwrap_or_default();
+    for (to, x) in filtered.chunks_mut(LANES).zip((1..).step_by(LANES)) {
+        let ends = _mm256_add_epi16(load(&around, x), load(&around, x + 4));
+        let next = _mm256_add_epi16(load(&around, x + 1), load(&around, x + 3));
+        // The taps add up to 16, so a sum of 12-bit samples fits 16 bits.
+        let sum = _mm256_add_epi16(
+            _mm256_add_epi16(_mm256_mullo_epi16(ends, a), _mm256_mullo_epi16(next, b)),
+            _mm256_add_epi16(
+                _mm256_mullo_epi16(load(&around, x + 2), c),
+                _mm256_set1_epi16(8),
+            ),
+        );
+        store_row(to, _mm256_srli_epi16::<4>(sum));
+    }
 }
 
 #[target_feature(enable = "avx2")]

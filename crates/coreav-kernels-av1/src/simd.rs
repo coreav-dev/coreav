@@ -12,6 +12,7 @@ use crate::sealed::{Samples, SamplesMut};
 
 mod blend;
 mod cdef;
+mod cfl;
 mod deblock;
 mod grain;
 mod inter;
@@ -192,8 +193,14 @@ fn load_samples<P: Pixel>(s: &[P], at: usize) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn load_row<P: Pixel>(s: &[P]) -> __m256i {
-    if s.len() >= 16 {
-        return load_samples(s, 0);
+    match (s.len(), P::samples(s)) {
+        (16.., _) => return load_samples(s, 0),
+        (8, Samples::Eight(s)) => {
+            return _mm256_zextsi128_si256(_mm_cvtepu8_epi16(load_quarter(s, 0)));
+        }
+        (8, Samples::High(s)) => return _mm256_zextsi128_si256(load_half(s, 0)),
+        (4, _) => return _mm256_zextsi128_si256(load_four(s, 0)),
+        _ => {}
     }
     let mut row = [P::default(); 16];
     for (to, from) in row.iter_mut().zip(s) {
