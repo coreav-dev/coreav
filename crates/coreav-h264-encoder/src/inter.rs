@@ -896,21 +896,9 @@ impl Probing<'_> {
     fn ring(&self, origin: Mv, step: i32, batches: &[Batch], best: &mut Best) -> Result<u64> {
         #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
         if let Some((simd, at)) = &self.kernel {
-            let mut most = 0;
-            for [columns, rows] in batches {
-                let keys = simd
-                    .probe(
-                        at,
-                        columns.map(|x| origin.x + x * step),
-                        rows.map(|y| origin.y + y * step),
-                    )
-                    .ok_or(Error::Internal)?;
-                for key in keys {
-                    best.rank(key);
-                    most = most.max(key);
-                }
-            }
-            return Ok(most);
+            return simd
+                .ring(at, [origin.x, origin.y], step, batches, &mut best.ranked)
+                .ok_or(Error::Internal);
         }
         let mut most = 0;
         for batch in batches {
