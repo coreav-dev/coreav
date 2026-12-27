@@ -92,8 +92,9 @@ def avc_configuration(record):
     5.3.3.1) that do not depend on the coded samples, after checking the
     rest against its own parameter sets: configurationVersion 1, the
     reserved bits, profile, compatibility and level equal to bytes 1 to 3 of
-    every SPS, NAL-unit types 7 and 8, and nothing after the PPS list for
-    the profiles that carry no extension."""
+    every SPS, NAL-unit types 7 and 8, and after the PPS list nothing for
+    the profiles that carry no extension, or otherwise the chroma format and
+    bit depths of its SPS and no SPS extension."""
     def fail(reason):
         raise ValueError(f'avcC: {reason}')
 
@@ -120,9 +121,9 @@ def avc_configuration(record):
             at += 2 + size
     if not any(n[0] & 31 == 7 for n in sets) or not any(n[0] & 31 == 8 for n in sets):
         fail('missing SPS or PPS')
-    if record[1] in (66, 77, 88) and at != len(record):
+    if bytes(record[at:]) != matroska.avc_extension(next(n for n in sets if n[0] & 31 == 7)):
         fail('bytes after the PPS list')
-    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0])) + bytes(record[at:])
+    return bytes(record[0:1] + record[4:5] + bytes([record[5] & 0xE0]))
 
 
 def edit_without_media_time(body):
