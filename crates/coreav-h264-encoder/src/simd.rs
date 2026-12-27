@@ -139,6 +139,19 @@ impl Avx2 {
         Some(())
     }
 
+    pub(crate) fn quarter_row(self, rows: [&[u8]; 4], columns: &mut [u32]) -> Option<()> {
+        let samples = columns.len().checked_mul(4)?;
+        if rows.iter().any(|row| row.len() != samples) {
+            return None;
+        }
+        let whole = columns.len() / 8 * 8;
+        let (columns, rest) = columns.split_at_mut_checked(whole)?;
+        let [a, b, c, d] = rows.map(|row| row.split_at_checked(whole * 4));
+        let ((a, e), (b, f), (c, g), (d, h)) = (a?, b?, c?, d?);
+        unsafe { quarter_row([a, b, c, d], columns) };
+        crate::kernels::quarter_row_scalar([e, f, g, h], rest).ok()
+    }
+
     pub(crate) fn satd4(self, a: &[u8; 16], b: &[u8; 16]) -> u64 {
         unsafe { satd4(a, b) }
     }
@@ -175,6 +188,28 @@ unsafe fn average_rows<const W: usize>(
                 8 => _mm_storel_epi64(out.cast(), mean),
                 _ => _mm_storeu_si128(out.cast(), mean),
             }
+        }
+    }
+}
+
+/// Handles eight 4x4 blocks at a time: `columns` holds a multiple of eight
+/// words, and each row four samples for each of them.
+#[target_feature(enable = "avx2")]
+unsafe fn quarter_row(rows: [&[u8]; 4], columns: &mut [u32]) {
+    let ones = _mm256_set1_epi8(1);
+    for (i, words) in columns.chunks_exact_mut(8).enumerate() {
+        let pairs = |row: &[u8]| {
+            let samples = unsafe { _mm256_loadu_si256(row.as_ptr().add(i * 32).cast()) };
+            _mm256_maddubs_epi16(samples, ones)
+        };
+        let [a, b, c, d] = rows.map(pairs);
+        let sums = _mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, d));
+        let sums = _mm256_madd_epi16(sums, _mm256_set1_epi16(1));
+        let means = _mm256_srli_epi32::<4>(_mm256_add_epi32(sums, _mm256_set1_epi32(8)));
+        let words = words.as_mut_ptr().cast();
+        unsafe {
+            let old = _mm256_srli_epi32::<8>(_mm256_loadu_si256(words));
+            _mm256_storeu_si256(words, _mm256_or_si256(old, _mm256_slli_epi32::<24>(means)));
         }
     }
 }
@@ -946,6 +981,46 @@ mod tests {
         assert_eq!(simd.forward_blocks::<8, 16>(a, b, 0, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, usize::MAX, 16), None);
         assert_eq!(simd.forward_blocks::<16, 16>(a, b, 0, usize::MAX / 2), None);
+    }
+
+    #[test]
+    fn quarter_rows_stay_in_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x6a09_e667_f3bc_c909);
+        let mut fences: Vec<Fence> = (0..5).map(|_| Fence::new()).collect();
+        for extreme in [Some(0), Some(255), None] {
+            for blocks in 0..=70 {
+                for short in 0..5 {
+                    for tail in [true, false] {
+                        for fence in &mut fences {
+                            fence.fill(|| extreme.unwrap_or_else(|| rng.next() as u8));
+                        }
+                        let (last, sources) = fences.split_last_mut().unwrap();
+                        let rows: [&[u8]; 4] = std::array::from_fn(|k| {
+                            let len = (blocks * 4usize).saturating_sub(usize::from(short == k));
+                            if tail {
+                                sources[k].tail(len)
+                            } else {
+                                sources[k].head(len)
+                            }
+                        });
+                        let bytes = if tail {
+                            last.tail_mut(blocks * 4)
+                        } else {
+                            last.head_mut(blocks * 4)
+                        };
+                        let (before, columns, after) = unsafe { bytes.align_to_mut::<u32>() };
+                        assert!(before.is_empty() && after.is_empty());
+                        let mut want = columns.to_vec();
+                        let scalar = crate::kernels::quarter_row_scalar(rows, &mut want);
+                        assert_eq!(simd.quarter_row(rows, columns), scalar.ok());
+                        assert_eq!(columns, want, "{blocks} {short} {tail}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
