@@ -2589,10 +2589,11 @@ fn coded(calls: &[Vec<AccessUnit>]) -> Vec<(u64, usize, bool)> {
 fn a_repeated_flash_is_kept_beside_the_other_reference_pictures_once_the_light_returns() {
     let calls = flashing(&[3, 8, 13, 14, 19], 23, 32, UNCAPPED);
     // The first flash is a B picture. The second waits beside the pictures
-    // held, which are coded with it once the picture after it arrives.
+    // held, which are coded with it once the picture after it arrives. That
+    // one is a P picture.
     assert_eq!(presentations(&calls[6]), [4, 3]);
     assert_eq!(presentations(&calls[8]), []);
-    assert_eq!(presentations(&calls[9]), [7, 5, 6, 8]);
+    assert_eq!(presentations(&calls[9]), [7, 5, 6, 8, 9]);
     let first = unit_size(&calls[9][3]);
     assert!(first > 300);
     // Later flashes are predicted from it, also two in a row.
@@ -2658,18 +2659,18 @@ fn a_light_that_stays_on_is_predicted_from_the_flash_kept_and_releases_it() {
 
 #[test]
 fn a_picture_unlike_the_flash_before_it_ends_the_wait() {
-    let mut frames = changing_frames(&[Step::Same; 17]);
+    let mut frames = changing_frames(&[Step::Same; 18]);
     let flash = changing_frames(&[Step::Flash]).remove(1);
-    for at in [3, 8, 13] {
+    for at in [3, 8, 14] {
         frames[at].clone_from(&flash);
     }
-    frames[14] = changing_frames(&[Step::Cut, Step::Flash]).remove(2);
+    frames[15] = changing_frames(&[Step::Cut, Step::Flash]).remove(2);
     let calls = coded_calls(&frames, 32, UNCAPPED);
-    let first = calls[13..]
+    let first = calls[14..]
         .iter()
         .flatten()
-        .find(|unit| unit.presentation > 12);
-    assert!(first.unwrap().presentation > 13);
+        .find(|unit| unit.presentation > 13);
+    assert!(first.unwrap().presentation > 14);
 }
 
 #[test]
@@ -2732,6 +2733,55 @@ fn flashes_kept_at_any_point_of_a_sequence_decode_to_the_reconstruction() {
         }
     }
     assert!(kept > 300, "{kept}");
+}
+
+/// Asserts that the nearest earlier reference picture of no B picture in
+/// output order is the long-term one, and returns how often one was kept.
+fn no_b_picture_starts_from_the_flash<'a>(
+    units: impl IntoIterator<Item = &'a AccessUnit>,
+) -> usize {
+    let mut held = Marked::default();
+    let (mut kept, mut flash) = (0, None);
+    let mut references = Vec::new();
+    for unit in units {
+        let nal = unit.nals.last().unwrap();
+        let at = unit.presentation;
+        let mut r = nal_reader(nal);
+        r.ue();
+        if r.ue() == 6 {
+            let before = references.iter().filter(|&&other| other < at).max();
+            assert!(before.is_none() || before != flash.as_ref(), "{at}");
+        }
+        if nal[0] != 0x01 {
+            references.push(at);
+        }
+        if held.mark(nal) {
+            flash = Some(at);
+            kept += 1;
+        } else if !held.long {
+            flash = None;
+        }
+    }
+    kept
+}
+
+#[test]
+fn the_picture_after_a_kept_flash_is_a_p_picture() {
+    let mut kept = 0;
+    for idr_interval in [12, 32] {
+        for dark in 2..=7 {
+            for light in 1..=3 {
+                for start in 0..4 {
+                    let lit: Vec<_> = (0..36)
+                        .filter(|at| (at + start) % (dark + light) >= dark)
+                        .collect();
+                    let calls = flashing(&lit, 36, idr_interval, UNCAPPED);
+                    kept += no_b_picture_starts_from_the_flash(calls.iter().flatten());
+                }
+            }
+        }
+    }
+    assert!(kept > 100, "{kept}");
 }
 
 #[test]

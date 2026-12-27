@@ -596,10 +596,18 @@ fn hadamard2([a, b, c, d]: [i64; 4]) -> [i64; 4] {
     [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
 }
 
+/// The first level times the step stays within 16 bits. Clause 8.5.11.2 allows
+/// twice that, but where it is the only level of a component, VideoToolbox's
+/// software decoder wraps the product and shows 0 for 255.
 fn chroma_dc_levels(sums: [i32; 4], qp: u8, offset: u64) -> Result<[i32; 4]> {
+    let step = norm(qp, 0)? * (1i64 << (qp / 6));
     let mut levels = [0i32; 4];
     for (out, v) in levels.iter_mut().zip(hadamard2(sums.map(i64::from))) {
-        *out = rounded(2 * v, norm(qp, 0)? * (1i64 << (qp / 6)), offset)?;
+        *out = rounded(2 * v, step, offset)?;
+    }
+    if let [dc, ..] = &mut levels {
+        let most = i32::try_from(32767 / step).map_err(|_| Error::Internal)?;
+        *dc = (*dc).clamp(-most, most);
     }
     Ok(levels)
 }
@@ -1308,6 +1316,9 @@ mod tests {
             for (out, v) in levels.iter_mut().zip(h(sums)) {
                 *out = round(2 * v, norm(qp, 0)? * (1i64 << (qp / 6)), offset)?;
             }
+            while i64::from(levels[0]).abs() * norm(qp, 0)? * (1i64 << (qp / 6)) > 32767 {
+                levels[0] -= levels[0].signum();
+            }
             let mut dc = [0i32; 4];
             for (out, v) in dc.iter_mut().zip(h(levels.map(i64::from))) {
                 range(v)?;
@@ -1669,6 +1680,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_first_chroma_dc_level_stays_within_sixteen_bits_when_scaled() -> Result<()> {
+        let mut limited = 0;
+        for qp in 0..=39 {
+            let step = norm(qp, 0)? * (1i64 << (qp / 6));
+            for value in (-4080..=4080).chain([-32768, 32767]) {
+                for offset in [
+                    CHROMA_INTRA_OFFSET,
+                    CHROMA_INTER_OFFSET,
+                    OFFSET_DENOMINATOR / 2,
+                ] {
+                    let [level, rest @ ..] = chroma_dc_levels([value; 4], qp, offset)?;
+                    assert_eq!(rest, [0; 3]);
+                    let scaled = i64::from(level) * step;
+                    assert!(scaled.abs() <= 32767, "{qp} {value} {scaled}");
+                    let free = i64::from(rounded(8 * i64::from(value), step, offset)?);
+                    let expected = free.clamp(-(32767 / step), 32767 / step);
+                    assert_eq!(i64::from(level), expected);
+                    limited += usize::from(free != expected && value.abs() <= 4080);
+                }
+            }
+        }
+        assert!(limited > 0);
+        Ok(())
     }
 
     #[test]

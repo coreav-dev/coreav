@@ -972,6 +972,23 @@ Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against ma
 
 The second row also carries the rule for few dense blocks, whose first form kept the compiler from inlining the level rates in the rest of the encoder. Skipping the trial where the 4x4 levels cost less than 64 bits made one generated clip 2.4% larger. Deciding by the ratio of the Hadamard sums of 4x4 and 8x8 blocks kept no more than −1.0% of mean BD-rate and cost A 0.2%.
 
+### Two streams that Apple's software decoder misreads
+
+VideoToolbox's software decoder shows wrong pictures for two kinds of valid stream; FFmpeg and `coreav-h264` decode them exactly. On macOS 27.0 with an M5 Pro, VideoToolbox used that decoder when the coded width or height was 48 or less, and its hardware decoder, which is exact, from 64x64 up. Forced to software, larger pictures go wrong too, so a machine without hardware decoding may show them at any size. The encoder avoids both.
+
+- **A lone chroma DC level.** The decoder wraps the product of the level and its step, `normAdjust4x4 << (QP′c / 6)`, to 16 bits where the first DC level is the only level of a chroma component and the picture parameter set does not allow the 8x8 transform, so 255 becomes 0. Clause 8.5.11.2 limits the input of the scaling and its result, which is half of this product, but not the product. The first chroma DC level is now at most 32,767 divided by the step. Only a component that goes from one end of the range to the other reaches that, and it is then at most a step from 255 or 0.
+- **A B picture next to a kept flash.** Clause 8.2.4.2.3 puts long-term reference pictures last in list 0, but the decoder predicts from the long-term picture when it is the nearest earlier reference picture in output order: 78 of 79 such B pictures were wrong, and all 49 other B pictures with a long-term picture held were right. Naming the right picture with a list modification (clause 8.2.4.3.1) does not help. The first picture after a kept flash is therefore a P picture without B pictures before it. The streams of A to E do not change.
+
+Weighted BD-rate against the encoder without these two rules, percent:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Blinking lights, 288 clips | −0.10 | −0.04 |
+| Flashes, captions and scrolling, 88 clips | +0.55 | +0.21 |
+| A strobe, 8 of the 88 | +2.36 | +1.47 |
+
+Single blinking clips move by up to 48% down and 34% up, because the groups after a flash start at another picture.
+
 ## Comparison basis
 
 - Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.
