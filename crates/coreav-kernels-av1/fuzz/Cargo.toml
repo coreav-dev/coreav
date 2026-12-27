@@ -66,5 +66,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "warp"
+path = "fuzz_targets/warp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cfl"
+path = "fuzz_targets/cfl.rs"
+test = false
+doc = false
+bench = false
+
 [lints.rust]
 unsafe_code = "forbid"
