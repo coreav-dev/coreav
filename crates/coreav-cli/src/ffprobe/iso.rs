@@ -1396,16 +1396,19 @@ fn shown_start<S: Source>(
         Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
         Err(error) => return quiet(error).map(|()| None),
     };
-    let skipped = packets
-        .iter()
-        .skip(1)
-        .take_while(|p| {
-            let size = usize::try_from(p.size.min(FIELD_ORDER_BYTES)).unwrap_or(0);
-            let mut sample = vec![0; size];
-            source.read_exact_at(p.offset, &mut sample).is_ok()
-                && super::video::hevc_skipped_leading(&hvcc.data, &sample)
-        })
-        .count();
+    let mut skipped = 0;
+    for packet in packets.iter().skip(1) {
+        let size = u64::from(packet.size).min(limits.max_packet_bytes);
+        let mut sample = vec![0; usize::try_from(size).unwrap_or(0)];
+        if let Err(error) = source.read_exact_at(packet.offset, &mut sample) {
+            quiet(error)?;
+            break;
+        }
+        if !super::video::hevc_skipped_leading(&hvcc.data, &sample) {
+            break;
+        }
+        skipped += 1;
+    }
     let decoded = packets
         .iter()
         .take(1)
