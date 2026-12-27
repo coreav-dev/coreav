@@ -678,8 +678,8 @@ fn parse_spec(text: &str) -> Option<Spec> {
 fn stream_index(text: &str) -> Option<usize> {
     let octal = text.len() > 1 && text.starts_with('0');
     let digits = text.bytes().all(|b| b.is_ascii_digit());
-    let index = text.parse::<usize>().ok().filter(|_| digits)?;
-    (!octal || index < 8).then_some(index)
+    let index = usize::from_str_radix(text, if octal { 8 } else { 10 });
+    index.ok().filter(|_| digits)
 }
 
 /// `[-]0[:SPEC]`, with `m:language[:VALUE]` among the specifiers.
