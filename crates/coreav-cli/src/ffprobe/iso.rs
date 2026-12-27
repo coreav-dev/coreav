@@ -561,11 +561,8 @@ pub(super) fn probe<S: Source>(
             head.start = start;
         }
         copy_starts.push(if simple { head.start } else { from_packets });
-        // `ffmpeg` leaves out a frame of the movie box that an edit list
-        // starts inside, but a file starts with such a frame of a fragment.
-        let cut_open =
-            track.kind == TrackKind::Video && movie.has_fragments() && track.sample_count == 0;
-        shown_starts.push(from_packets.filter(|start| cut_open && *start < 0));
+        let shown = shown_start(movie, track, from_packets, &mut *source, limits);
+        shown_starts.push(shown.map_err(Failure::library)?);
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
         let undecoded = undecoded(movie, track);
@@ -1336,6 +1333,52 @@ pub(super) fn head<S: Source>(
             .filter(|d| *d > 0)
             .collect(),
     })
+}
+
+/// Where `ffmpeg` starts a video track with every frame in fragments whose
+/// edit list starts inside one of its first frames: with that frame, before 0.
+/// H.265 pictures that can't be decoded after a cut don't count.
+/// `packets_start` is the start with those pictures.
+fn shown_start<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    packets_start: Option<i64>,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Option<i64>, coreav_isobmff::Error> {
+    let in_fragments = movie.has_fragments() && track.sample_count == 0;
+    let start = packets_start.filter(|start| *start < 0);
+    if track.kind != TrackKind::Video || !in_fragments || start.is_none() {
+        return Ok(None);
+    }
+    let config = track.description.codec_config.as_ref();
+    let Some(hvcc) = config.filter(|_| track.description.codec == Codec::Hevc) else {
+        return Ok(start);
+    };
+    let mut budget = Budget::new(limits);
+    let packets: Vec<_> = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
+        Err(error) => return quiet(error).map(|()| None),
+    };
+    let skipped = packets
+        .iter()
+        .skip(1)
+        .take_while(|p| {
+            let size = usize::try_from(p.size.min(FIELD_ORDER_BYTES)).unwrap_or(0);
+            let mut sample = vec![0; size];
+            source.read_exact_at(p.offset, &mut sample).is_ok()
+                && super::video::hevc_skipped_leading(&hvcc.data, &sample)
+        })
+        .count();
+    let decoded = packets
+        .iter()
+        .take(1)
+        .chain(packets.iter().skip(1 + skipped));
+    Ok(decoded
+        .filter(|p| p.presented)
+        .filter_map(|p| p.pts.and_then(|pts| i64::try_from(pts.round()).ok()))
+        .min()
+        .filter(|start| *start < 0))
 }
 
 fn hevc_summary_authority<S: Source>(

@@ -959,6 +959,49 @@ fn an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
     }
 }
 
+/// The pictures before the first keyframe shown can't be decoded, so the file
+/// doesn't start with them.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("fragmented-h265-cut") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=r=48000:duration=2"])
+            .args(["-c:v", "libx265", "-g", "20", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let sound = &["-map", "0"][..];
+    let mute = &["-map", "0:v"][..];
+    for (start, streams) in [
+        ("0.744", sound),
+        ("0.784", sound),
+        ("0.784", mute),
+        ("0.82", sound),
+        ("0.82", mute),
+    ] {
+        let cut = f.dir.join("cut.mp4");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(streams)
+                .args(["-c", "copy", "-movflags", "frag_keyframe+delay_moov"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &["-ss", "0.02"], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v", "-frames:v", "5"]);
+    }
+}
+
 /// An H.265 cut copied from Matroska to MP4 has timestamps that stop
 /// increasing, and pictures that give no frame before them.
 #[cfg(feature = "native-hevc")]
