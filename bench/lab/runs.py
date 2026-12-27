@@ -50,3 +50,20 @@ def encode(job):
 with ThreadPoolExecutor(os.cpu_count()) as pool:
     cells = list(pool.map(encode, [(a, q) for q in range(20, 43, 2) for a in ARMS]))
 (out / 'cells.json').write_text(json.dumps(dict(label=label, gop=gop, cells=cells)))
+
+if gop == 'default':
+    def count(job):
+        arm, q = job
+        d = work / 'c' / f'{arm}-{q}'
+        d.mkdir(parents=True, exist_ok=True)
+        cg = out / f'{arm}-{q}.cg'
+        r = subprocess.run(['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', str(bins / f'native-{arm}'), str(w), str(h), str(q),
+                            '30', str(source), str(d / 's'), '/dev/null', str(INTERVAL), '1'], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr[-800:]
+        n = int(r.stderr.split('Collected :')[1].split()[0])
+        (out / f'{arm}-{q}.tree.txt').write_text(subprocess.run(['callgrind_annotate', '--tree=calling', '--inclusive=yes', '--threshold=99.5', str(cg)],
+                                                               capture_output=True, text=True).stdout)
+        cg.unlink()
+        return arm, q, n
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        (out / 'ir.json').write_text(json.dumps(list(pool.map(count, [(a, q) for a in ARMS for q in (22, 28)]))))

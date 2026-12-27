@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [A-default, B-default, C-default, D-default, E-default, A-32, B-32, C-32, D-32, E-32]
+        shard: [A-default, B-default, C-default, D-default, E-default, A-32, B-32, C-32, D-32, E-32, T-default-1, T-default-2, T-32-1, T-32-2]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -46,7 +46,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nasm
+          sudo apt-get install -y --no-install-recommends nasm valgrind
           scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/bin"
           scripts/install-x264.sh "$RUNNER_TEMP/bin"
           python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/bin"
@@ -58,7 +58,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
-        run: '"$RUNNER_TEMP/venv/bin/python" -I bench/lab/runs.py prepare "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "${{ matrix.shard }}"'
+        run: '"$RUNNER_TEMP/venv/bin/python" -I ${{ startsWith(matrix.shard, 'T') && 'scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"' || format('bench/lab/runs.py prepare "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "{0}"', matrix.shard) }}'
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
@@ -82,7 +82,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/lab"
-          "$RUNNER_TEMP/venv/bin/python" -I bench/lab/runs.py run "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "${{ matrix.shard }}" "$RUNNER_TEMP/lab"
+          case "${{ matrix.shard }}" in
+            T-*) python3 -I bench/lab/spin.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" ${{ contains(matrix.shard, 'default') && '250' || '32' }} ;;
+            *) "$RUNNER_TEMP/venv/bin/python" -I bench/lab/runs.py run "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "${{ matrix.shard }}" "$RUNNER_TEMP/lab" ;;
+          esac
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
