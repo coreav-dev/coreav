@@ -189,7 +189,7 @@ impl Grain {
         let across = 2 * lag + 1;
         let (above, before) = coeffs.split_at(coeffs.len().min(lag * across));
         let w = self.w;
-        let mut sums: GrainSums = [0; 96];
+        let mut sums = [0; LUMA_W - 6];
         for y in 3..self.data.len() / w.max(1) {
             sums.fill(0);
             let inside = sums.get_mut(..w - 6).unwrap_or_default();
@@ -197,12 +197,11 @@ impl Grain {
             if lag > 0 {
                 for (row, weights) in (y - lag..y).zip(above.chunks_exact(across)) {
                     let from = self.data.get(row * w + 3 - lag..).unwrap_or_default();
-                    add_weighed(&mut sums, w - 6, from, weights);
+                    add_weighed(inside, from, weights);
                 }
             }
-            let sums = sums.get(..w - 6).unwrap_or_default();
             let rest = self.data.get_mut(y * w..).unwrap_or_default();
-            for (x, &sum) in (3..).zip(sums) {
+            for (x, &sum) in (3..).zip(&*inside) {
                 let near = rest.get(x - lag..x).unwrap_or_default();
                 let near = near.iter().zip(before);
                 let sum = sum + near.map(|(&g, &c)| weighed(g, c)).sum::<i32>();
@@ -214,24 +213,17 @@ impl Grain {
     }
 }
 
-/// The sums of a row's samples, at most 76, and room for whole vectors.
-pub(crate) type GrainSums = [i32; 96];
-
 /// `grain` by the weight whose sum with 128 is `coeff`.
 fn weighed(grain: i16, coeff: u8) -> i32 {
     i32::from(grain) * (i32::from(coeff) - 128)
 }
 
-/// Adds to each of the first `n` of `sums` as many samples of `from` as
-/// there are `coeffs`, weighed by them, from one sample after the last on.
-fn add_weighed(sums: &mut GrainSums, n: usize, from: &[i16], coeffs: &[u8]) {
-    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
-    if let Some(avx2) = Avx2::detect() {
-        return avx2.add_weighed_grain(sums, n, from, coeffs);
-    }
+/// Adds to each of `sums` as many samples of `from` as there are `coeffs`,
+/// weighed by them, from one sample after the last on.
+fn add_weighed(sums: &mut [i32], from: &[i16], coeffs: &[u8]) {
     for (k, &coeff) in coeffs.iter().enumerate() {
         let from = from.get(k..).unwrap_or_default();
-        for (sum, &g) in sums.iter_mut().zip(from).take(n) {
+        for (sum, &g) in sums.iter_mut().zip(from) {
             *sum += weighed(g, coeff);
         }
     }

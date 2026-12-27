@@ -359,9 +359,24 @@ The eleventh round removes repeated decisions outside the kernels: 0.969 times t
 
 Slowing parsing down by 15% makes decoding 6% slower at 1, 4 and 8 threads alike, so faster parsing gains no more with threads than without. A build whose parsing checks no index, which safe Rust does not allow, took 0.985 of the time.
 
+The twelfth round is the last kernels: warped motion, recursive intra prediction, the intra edge filter, chroma from luma and the CDEF direction search with AVX2, and DC prediction, the gathering of intra edges and film grain as plain loops over rows. It takes 0.919 times the instructions and 0.952 of the time at one thread (0.77 to 1.04), 0.954 at 4 threads and 0.957 at 8: 1.69, 1.25 and 1.28 times FFmpeg's time. The gain is smaller for large video:
+
+| Files | 1 thread | 4 threads | 8 threads | Time over FFmpeg |
+|---|---:|---:|---:|---|
+| Up to 1080p (64) | 0.944 | 0.947 | 0.951 | 1.61, 1.13, 1.15 |
+| Larger (24) | 0.972 | 0.973 | 0.970 | 1.93, 1.63, 1.69 |
+
+Profiles give each kernel's part of the time saved, as a mean over the files: warped motion 1.4%, with at least 2% in 20 files and up to 16%; the direction search 1.0%, at least 2% in 21 files; film grain 0.7%, all of it in the 3 files that have grain, 19% to 20% each; gathering edges 0.6%; chroma from luma 0.3%, up to 6%; the recursive predictor and the edge filter 0.1% each, up to 1.5% and 1%. An AVX2 kernel for the filter that makes the grain gained nothing measurable and is left out. Edge upsampling, 0.06% of the time, stays scalar.
+
+Three more ways to use threads or memory were measured on the same files:
+
+- Parsing the tiles of a frame in parallel takes 0.997, 1.015 and 1.011 of the time at 1, 4 and 8 threads and is left out. Only 17 of the 88 files have several tiles. One 8K file gains 10% at 4 threads, but short decodes lose more.
+- Keeping the memory of frames at one thread too takes 0.994 of the time (0.989 to 0.998), and is left out.
+- The build in which later frames read the rows in place, repeated on the code of the eleventh round without copies of blocks that touch two runs, takes 0.951 of the time at 4 threads and 0.946 at 8, or 0.932 and 0.924 for video above 1080p, where peak memory falls to 0.83 and 0.81.
+
 ## SIMD kernels
 
-Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
+Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%. The last ones, each smaller than that over the whole corpus, were built and measured together, and each saves time in some of the files.
 
 **Boundary.** The public kernel functions check their arguments as before, then run the AVX2 kernel when the crate is built for x86-64, the `scalar` feature is off and the CPU has AVX2. Otherwise the scalar kernel runs. The decoder crate does not know which one ran. An input outside what a frame header can ask for, such as a CDEF strength above the syntax's range, also goes to the scalar kernel, so the vector code need only be right where the specification's ranges hold.
 
@@ -385,7 +400,7 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **Loop restoration** (7.17) first copies the block and three samples around it through the get source sample process, so the filters have no case for stripes or picture edges. The Wiener filter runs 16 columns at once with 16-bit intermediates. The box filters run 8 columns at once in 32 bits; their division by `z + 1` is a division of floats, which rounds down to the same quotient for all 256 values of `z`.
 
-**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. The filter that makes the grain adds up the rows above a row 16 samples at once; the up to 3 samples before each one in its own row depend on each other and stay scalar. The grain is held in 16 bits, so a noise stripe is a copy of its rows.
+**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. The filter that makes the grain is scalar and adds up the rows above a row before the up to 3 samples before each one in its own row, which depend on each other. The grain is held in 16 bits, so a noise stripe is a copy of its rows.
 
 **How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `warp`, `intra`, `cfl`, `cdef`, `transform`, `deblock`, `restoration` and `grain` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
