@@ -53,10 +53,11 @@ pub(crate) enum Edge {
     Clamp,
     /// As FFmpeg's default scaler, measured as a black box
     /// (`docs/design/thumbnails.md`, "Y'CbCr to Y'CbCr"): as `Clamp`,
-    /// except that when the bicubic enlarges, a tap before the first
-    /// sample and more than 1.5 samples from the output position is
-    /// dropped before the weights are normalized instead of read from the
-    /// edge.
+    /// except that when the bicubic enlarges, an output position `x` reads
+    /// a window of `n` taps, and the others are dropped before the weights
+    /// are normalized. `n` is 5, or the number of samples less 2 if that
+    /// is fewer, but at least 1. The first tap is `x - (n - 2) / 2`, cut
+    /// towards zero.
     FfmpegCompatible,
 }
 
@@ -86,12 +87,15 @@ pub(crate) fn taps(
     let stretch = step.max(1.0);
     let support = filter.radius() * stretch;
     let last = src - 1;
-    // How far before the first sample FFmpeg's scaler keeps taps.
-    let reach = if edge == Edge::FfmpegCompatible && filter == Filter::Bicubic && step < 1.0 {
-        1.5
-    } else {
-        f64::INFINITY
-    };
+    // The window's last tap less its first.
+    let span = (edge == Edge::FfmpegCompatible && filter == Filter::Bicubic && step < 1.0)
+        .then_some(match src {
+            0..=3 => 0.0,
+            4 => 1.0,
+            5 => 2.0,
+            6 => 3.0,
+            _ => 4.0,
+        });
     let mut out = Vec::new();
     out.try_reserve_exact(dst)
         .map_err(|_| FrameError::OutOfMemory)?;
@@ -102,9 +106,13 @@ pub(crate) fn taps(
         let (first, end) = ((x - support).ceil(), (x + support).floor());
         let mut weights = floats(hi.saturating_sub(lo) + 1)?;
         let mut sum = 0f64;
+        let window = span.map(|span: f64| {
+            let start = (x - (span - 1.0) / 2.0).trunc();
+            start..=start + span
+        });
         let mut j = first;
         while j <= end {
-            let w = if j < 0.0 && x - j > reach {
+            let w = if window.as_ref().is_some_and(|kept| !kept.contains(&j)) {
                 0.0
             } else if filter == Filter::Area && step > 1.0 {
                 // Overlap of the output pixel's area with source pixel j.

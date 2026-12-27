@@ -941,6 +941,33 @@ mod tests {
         );
     }
 
+    /// Three rows from two chroma samples: the middle row is halfway
+    /// between them, so interpolation would weigh them equally. FFmpeg
+    /// filters fewer samples on short axes, and here takes the nearest.
+    #[test]
+    fn short_axes_filter_fewer_samples() {
+        let rows = |src: usize, dst: usize| -> Vec<(usize, Vec<f32>)> {
+            let taps = ffmpeg_taps(src, dst, Filter::Bicubic).expect("taps");
+            taps.into_iter().map(|t| (t.start, t.weights)).collect()
+        };
+        let one = |start| (start, vec![1.0]);
+        assert_eq!(rows(2, 3), [one(0), one(1), one(1)]);
+        assert_eq!(rows(3, 5), [one(0), one(0), one(1), one(2), one(2)]);
+        // Measured with 16-bit impulses: a window of two samples of four,
+        // three of five and four of six.
+        for (src, dst, i, start, want) in [
+            (4, 7, 3, 1, vec![0.5, 0.5]),
+            (5, 9, 3, 0, vec![-0.0772, 0.6087, 0.4685]),
+            (6, 11, 1, 0, vec![0.7368, 0.3013, -0.0380]),
+        ] {
+            let (at, weights) = &rows(src, dst)[i];
+            assert_eq!((*at, weights.len()), (start, want.len()), "{weights:?}");
+            for (w, m) in weights.iter().zip(want) {
+                assert!((w - m).abs() < 5e-4, "{src}->{dst} {i}: {weights:?}");
+            }
+        }
+    }
+
     #[test]
     fn single_thread_rgb_matches_native_for_profile_pictures() {
         for chroma in [Chroma::Cs420, Chroma::Mono] {
@@ -1096,7 +1123,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(digest, 0x389b_1ffc_5508_2ff7, "{digest:#018x}");
+        assert_eq!(digest, 0x4770_2c13_c6ba_dd4b, "{digest:#018x}");
     }
 
     #[test]
