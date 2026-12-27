@@ -2142,13 +2142,19 @@ stream oracle checks. The other fields include:
   the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
   `bits_per_raw_sample` and the like) are unknown, `level` is -99 and
   `has_b_frames` 0. Other codecs lose other entries, which are still stated.
-- `coded_width` and `coded_height`: the H.264 sequence parameter set's
-  cropped size, or the sample entry's when it is no larger and falls in
-  the same macroblocks in both directions and the cropping keeps the top
-  left corner (entries patched around a 1920×1080 set: 1905×1080 and
-  1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not); the
-  H.265 set's uncropped size; the size the first ProRes frame header
-  states.
+- `width`, `height`, `coded_width` and `coded_height`: the H.264 sequence
+  parameter set's cropped size, or the container's when it is no larger and
+  falls in the same macroblocks in both directions and the cropping keeps
+  the top left corner (entries patched around a 1920×1080 set: 1905×1080
+  and 1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not). An
+  H.265 set gives its cropped size and, as the coded one, its uncropped
+  size. The first ProRes frame header gives the coded size only. All of this
+  holds in Matroska too, and other codecs there and in MP4 state the
+  container's size, also where `ffprobe` reads another one in the stream
+  (VP9 and AV1 files patched to a wrong size). The pixel shape that a track
+  header's size or a Matroska display size gives is computed over the
+  container's picture size, and `display_aspect_ratio` over `width` and
+  `height`.
 - FLAC's `channel_layout` is the default of its channel count: 3.0, quad,
   5.0(side), 5.1(side), 6.1 or 7.1 from three channels on. The
   `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment (RFC 9639 8.6.2) replaces it

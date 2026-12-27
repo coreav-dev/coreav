@@ -207,7 +207,7 @@ reading of the programs' help:
   lossless: 79 dB, with `trellis=1 fast_pskip=1` in the stream's settings
   where a lossless encode has 0. With `setsar` the frames state the ratio, the
   stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and lossless
-  encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
+  8-bit encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
   ratios) only lossless ones differ between the two. `coreav transcode` passes
   no ratio to FFmpeg: the Matroska stream makes FFmpeg take square pixels, so
   the H.264 stream says 1:1 and only the output file states the ratio. For
@@ -419,8 +419,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   unstated or invalid source ratio stays unstated by the pipeline.
   `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
   that only the source's video stream states is kept too. Matroska output
-  has no statement for an unknown ratio: its header then means square pixels,
-  where FFmpeg writes the display unit "unknown". The header also states a
+  states an unknown ratio with the display unit "unknown", as FFmpeg does,
+  except with the native encoder ([mkv-write.md](mkv-write.md)). The header also states a
   ratio so close to 1:1 that it moves the width by less than half a pixel,
   such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
   in the header and says square there, although its H.264 stream has 712:711.
@@ -1683,7 +1683,13 @@ is still refused, not silently reduced to audio. Segment output still
 requires explicit codecs. MP4 crop, CRF, preset, pixel-format and passthrough
 options also apply to default libx264 selection. Output `-s` is admitted
 only when it repeats the selected source dimensions and is then a no-op,
-preserving the source aspect ratio. Implicit `-vf scale`,
+preserving the source aspect ratio. Where the container and an H.264 or
+H.265 stream state different sizes, the output keeps the size of the decoded
+picture. The container's size counts as the source's, or for H.264 in Matroska
+the stream's. The other one that `coreav ffprobe` reports counts only if the
+first frame decodes to it: the H.264 decoder also cuts the picture to a
+container size that is less than 16 pixels smaller. Otherwise the command
+reaches fallback before anything is encoded. Implicit `-vf scale`,
 `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach fallback:
 the existing scaler and bitrate encoder path do not produce frame-identical
 output to the pinned FFmpeg. Explicit libx264 commands keep their previous

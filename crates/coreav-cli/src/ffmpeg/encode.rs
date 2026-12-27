@@ -582,6 +582,7 @@ pub fn request(
         #[cfg(feature = "input-capture")]
         input_capture: None,
         pixel_format,
+        frame_size: job.frame_size,
         one_size: true,
         encoder,
         x264: None,
@@ -1303,6 +1304,7 @@ mod tests {
             audio_encoder: Some(audio_encoder),
             pcm: None,
             shape: None,
+            frame_size: None,
             reordered: false,
             left_out_covers: Vec::new(),
             flv_tags: None,

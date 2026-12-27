@@ -651,6 +651,14 @@ pub(super) fn probe<S: Source>(
             _ => super::SummaryAspect::Unverified,
         };
         report.summary_aspects.push(aspect);
+        if let (Codec::H264 | Codec::Hevc, Some(w), Some(h)) = (
+            track.description.codec,
+            track.description.width,
+            track.description.height,
+        ) {
+            let index = report.streams.len();
+            report.other_sizes.push((index, (w.into(), h.into())));
+        }
         let mut audio_header = Vec::new();
         if matches!(&track.description.fourcc.0, b"ac-3" | b"ec-3") {
             if let Some((offset, size)) = head.first {
@@ -1932,26 +1940,23 @@ pub(super) fn stream(
     // The bit rate of a constant-rate coding: rate, channels and bits.
     let mut coded_rate: Option<i64> = None;
     if video {
-        let (w, h) = info.size.map_or(
-            (d.width.map(u32::from), d.height.map(u32::from)),
-            |(w, h)| (Some(w), Some(h)),
-        );
+        let entry = d.width.map(u32::from).zip(d.height.map(u32::from));
+        // An H.264 decoder may take the entry's size as its own.
+        let coded = match (info.h264_corner, entry) {
+            (Some(set), Some(entry)) if compat::narrows(compat::wide(entry), compat::wide(set)) => {
+                Some(entry)
+            }
+            _ => info.coded_size,
+        };
+        let size = match d.codec {
+            Codec::H264 => coded,
+            _ => info.size,
+        }
+        .or(entry);
+        let (w, h) = (size.map(|(w, _)| w), size.map(|(_, h)| h));
         coded_rate = info.bit_rate;
         e.push(("width", w.map_or(Value::Na, int)));
         e.push(("height", h.map_or(Value::Na, int)));
-        // An H.264 decoder takes the entry's size as its coded size when it
-        // is no larger than the parameter set's cropped size and falls in
-        // the same macroblocks, in both directions, and the cropping keeps
-        // the top left corner; else the cropped size. Found on entries
-        // patched to sizes around a 1920×1080 set (1905×1080 and 1920×1073
-        // are taken, 1904×1080, 1920×1072 and 1921×1080 are not), and on
-        // the development set (854×480 in a 864×480 set, 581×375 in
-        // 582×376, but not 356×365 in 356×364).
-        let fits = |entry: u32, set: u32| entry <= set && entry.div_ceil(16) == set.div_ceil(16);
-        let coded = match (info.h264_corner, w, h) {
-            (Some((sw, sh)), Some(w), Some(h)) if fits(w, sw) && fits(h, sh) => Some((w, h)),
-            _ => info.coded_size,
-        };
         let (cw, ch) = coded.map_or((w, h), |(cw, ch)| (Some(cw), Some(ch)));
         e.push(("coded_width", cw.map_or(Value::Na, int)));
         e.push(("coded_height", ch.map_or(Value::Na, int)));
@@ -1960,7 +1965,8 @@ pub(super) fn stream(
         e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
         // The container's ratio (`pasp`, else the track header's size), else
         // the one the stream signals.
-        let header = header_aspect(track.presentation_size, &matrix, w, h);
+        let (ew, eh) = entry.or(size).unzip();
+        let header = header_aspect(track.presentation_size, &matrix, ew, eh);
         let stated = d.pixel_aspect.filter(|(h, v)| *h > 0 && *v > 0);
         let aspect = stated.or(header).or(info.sar.ratio()).or_else(|| {
             (d.codec == Codec::Av1 && d.parameter_set_size.is_some()).then_some((1, 1))

@@ -386,6 +386,11 @@ pub struct Report {
     pub summary_aspects: Vec<SummaryAspect>,
     /// The streams, in index order.
     pub streams: Vec<Stream>,
+    /// By stream index, a size that the file states for an H.264 or H.265
+    /// picture and that can differ from the entries: the container's, or for
+    /// H.264 in Matroska the parameter set's. An `-s` that repeats it is
+    /// taken as one that changes nothing. Never printed.
+    pub(crate) other_sizes: Vec<(usize, (u32, u32))>,
     /// Each stream's time base, for the packets' times.
     pub time_bases: Vec<(i64, i64)>,
     /// The format's entries.

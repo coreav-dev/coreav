@@ -8,7 +8,8 @@ mod tests;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag, source_tags,
+    Chapter, Display, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag,
+    source_tags,
 };
 use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
@@ -35,6 +36,9 @@ pub struct OutputOptions<'a> {
     /// The time in seconds of the source that becomes 0 in the output. It
     /// moves the copied packets, not the replaced streams or the chapters.
     pub origin: Rational,
+    /// Whether a replaced video whose sample entry states no pixel shape is
+    /// written as one of unknown shape, not as square.
+    pub unknown_shape: bool,
 }
 
 /// Tags, each a name and its text.
@@ -62,6 +66,12 @@ pub struct SourceStream {
     pub tags: Tags,
     /// What it is for.
     pub flags: Flags,
+    /// The size of the picture that the stream gives, where that is known. A
+    /// container can state another one.
+    pub size: Option<(u32, u32)>,
+    /// The width and height of a pixel in relation to each other, or nothing
+    /// where neither the container nor the stream says.
+    pub shape: Option<(u64, u64)>,
 }
 
 /// One chapter of a source.
@@ -275,7 +285,10 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let mut replacement_headers = Vec::new();
     if let Some(v) = &replacements.video {
         metadata.track(v.sample_entry.len(), 3, 0, 0)?;
-        replacement_headers.push((v.stream_index, config::entry(v.sample_entry, false)?));
+        replacement_headers.push((
+            v.stream_index,
+            config::replacement(v.sample_entry, false, options.unknown_shape)?,
+        ));
     }
     if let Some(a) = &replacements.audio {
         if replacement_headers
@@ -465,7 +478,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             heads.insert((key(s)?, index));
         }
     }
-    let summaries = tracks
+    let summaries: Vec<_> = tracks
         .iter()
         .map(|t| OutputTrack {
             stream_index: t.index,
@@ -476,6 +489,26 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, prefixes): (Vec<_>, Vec<_>) =
         tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
+    for (header, track) in headers.iter_mut().zip(&summaries) {
+        let source = options.metadata.filter(|_| !track.replaced);
+        let source = source.and_then(|source| source.streams.get(track.stream_index));
+        if let Media::Video {
+            width,
+            height,
+            display,
+            ..
+        } = &mut header.media
+        {
+            if let Some(source) = source {
+                (*width, *height) = source.size.unwrap_or((*width, *height));
+                // A shape past 64 bits leaves what the container states.
+                *display = config::shown(source.shape, (*width, *height)).unwrap_or(*display);
+            }
+            if options.doc_type == DocType::Webm {
+                *display = config::in_pixels(*display, (*width, *height));
+            }
+        }
+    }
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
     let (metadata, left_out) = options.metadata.as_ref().map_or_else(
         || Ok(Default::default()),

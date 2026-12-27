@@ -8,7 +8,9 @@ use std::time::Instant;
 use coreav_decode::{Backend, Frame, Packet};
 use coreav_frame::{ColorInfo, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
-use coreav_mkv::write::{CodecId, Media, Options as WriteOptions, Packet as OutputPacket, Track};
+use coreav_mkv::write::{
+    CodecId, Display, Media, Options as WriteOptions, Packet as OutputPacket, Track,
+};
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
 /// Source admission and independent resource limits for one encode.
@@ -374,7 +376,10 @@ impl Run<'_> {
                 media: Media::Video {
                     width: shape.0,
                     height: shape.1,
-                    display: display(shape.0, shape.1, self.aspect)?,
+                    display: display(shape.0, shape.1, self.aspect)?
+                        .map_or(Display::Encoded, |(w, h)| {
+                            Display::Pixels(u64::from(w), u64::from(h))
+                        }),
                     colour: Color {
                         primaries: colour.primaries.map(u16::from),
                         transfer: colour.transfer.map(u16::from),
