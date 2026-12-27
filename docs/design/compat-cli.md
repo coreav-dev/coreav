@@ -2607,7 +2607,9 @@ the pinned `ffmpeg` (none of it read from FFmpeg's source):
   what it decodes (H.264 above 8 bits), CoreAV's decoder stops where
   `ffprobe`'s conceals and goes on. So the listing is held in memory, up to
   64 MiB, and a stop within it is a refusal that hands the whole command
-  over; a stop after it is an error (exit status 1).
+  over; a stop after it is an error (exit status 1). The message names the
+  first packet that failed, in the order the packets are read, and the
+  listing before it is the same on every run.
 
 `tools/compat-corpus/frames.py` measures this in the fixture workflows: a
 fixed set of commands (every writer, frames alone and with packets, one

@@ -1368,8 +1368,16 @@ fn decode_through<S: Source>(
             }
         }
     }
+    let mut unread = None;
     for index in choice.start..=last {
-        let data = read_packet(source, plan, index, options.decode_limits.max_packet_bytes)?;
+        let read = read_packet(source, plan, index, options.decode_limits.max_packet_bytes);
+        let data = match read {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         let packet = plan
             .packets
             .get(index)
@@ -1402,7 +1410,18 @@ fn decode_through<S: Source>(
             break;
         }
     }
+    while found.is_none() {
+        let Some(frame) = decoder.settled_frame()? else {
+            break;
+        };
+        if frame.pts == Some(target_pts) {
+            found = Some(frame);
+        }
+    }
     if found.is_none() || native_hevc {
+        if let Some(error) = unread {
+            return Err(error);
+        }
         decoder.send_eof()?;
         // Frames come in presentation order: stop at the target, without
         // waiting for the decoder to drain.
