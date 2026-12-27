@@ -2,7 +2,7 @@
 
 use core::arch::x86_64::*;
 
-use super::{Avx2, copy, load_half, load_quarter, load_samples, store, store_quarter};
+use super::{Avx2, copy, load, load_half, load_quarter, load_samples, store, store_quarter};
 use crate::sealed::SamplesMut;
 use crate::tables::{CDEF_DIRECTIONS, CDEF_PRI_TAPS, CDEF_SEC_TAPS, DIV_TABLE};
 use crate::{BitDepth, CdefStrength, Pixel, Plane, PlaneMut};
@@ -244,56 +244,89 @@ fn put_rows<P: Pixel, const W: usize>(
     }
 }
 
+/// The bytes of a row of 8 values, in both halves of a vector, that a row
+/// moved by 0 to 7 lines adds to the sums 0 to 7 and 8 to 15.
+static MOVED: [[i8; 32]; 8] = moved();
+
+#[expect(clippy::indexing_slicing, reason = "evaluated when compiling")]
+const fn moved() -> [[i8; 32]; 8] {
+    let mut moved = [[-1; 32]; 8];
+    let mut i = 0;
+    while i < 8 * 16 {
+        let (by, byte) = (i / 16, i % 16);
+        moved[by][2 * by + byte] = byte as i8;
+        i += 1;
+    }
+    moved
+}
+
 /// `cost[ ]` of the CDEF direction process (section 7.15.2).
 ///
 /// `partial[ d ]` has up to 15 sums, one for each line of samples in
-/// direction `d`. They are made by adding the rows of the block, each moved
-/// by the columns its lines are displaced by, in a vector for the sums 0 to
-/// 7 and one for 8 to 14.
+/// direction `d`. They are made in one vector by adding the rows of the
+/// block, each moved by the columns its lines are displaced by.
 #[target_feature(enable = "avx2")]
 fn costs<P: Pixel>(plane: &Plane<'_, P>, (x, y): (usize, usize), bit_depth: BitDepth) -> [i32; 8] {
-    let zero = _mm_setzero_si128();
-    let mut rows = [zero; 8];
+    let mut rows = [_mm_setzero_si128(); 8];
     let depth = _mm_cvtsi32_si128(bit_depth.bits() as i32 - 8);
     for (i, row) in rows.iter_mut().enumerate() {
         let samples = eight_samples(plane, x, y + i);
         *row = _mm_sub_epi16(_mm_srl_epi16(samples, depth), _mm_set1_epi16(128));
     }
-    let backwards = _mm_setr_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
-    // The sums of columns 0 and 1, 2 and 3, 4 and 5, 6 and 7, then zeros.
-    let in_pairs = |row| _mm_packs_epi32(_mm_madd_epi16(row, _mm_set1_epi16(1)), zero);
-    let mut lines = [Lines([zero; 2]); 6];
-    let [d0, d1, d3, d4, d5, d7] = &mut lines;
-    let mut columns = zero;
-    let mut across = [zero; 8];
-    for (i, (&row, across)) in rows.iter().zip(&mut across).enumerate() {
-        let reversed = _mm_shuffle_epi8(row, backwards);
-        d0.add(row, i);
-        d4.add(reversed, i);
-        d1.add(in_pairs(row), i);
-        d3.add(in_pairs(reversed), i);
-        d5.add(row, 3 - i / 2);
-        d7.add(row, i / 2);
-        columns = _mm_add_epi16(columns, row);
-        *across = _mm_madd_epi16(row, _mm_set1_epi16(1));
+    let one = _mm256_set1_epi16(1);
+    let backwards = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1,
+    ));
+    let zero = _mm256_setzero_si256();
+    let add = |sums: &mut __m256i, row: __m256i, moved: &[i8; 32]| {
+        *sums = _mm256_add_epi16(*sums, _mm256_shuffle_epi8(row, load(moved, 0)));
+    };
+    let [mut d0, mut d1, mut d3, mut d4, mut d5, mut d7] = [zero; 6];
+    for (&row, moved) in rows.iter().zip(&MOVED) {
+        let row = _mm256_broadcastsi128_si256(row);
+        let reversed = _mm256_shuffle_epi8(row, backwards);
+        add(&mut d0, row, moved);
+        add(&mut d4, reversed, moved);
+        // The sums of columns 0 and 1, 2 and 3, 4 and 5, 6 and 7, then zeros.
+        let pairs = _mm256_packs_epi32(_mm256_madd_epi16(row, one), zero);
+        add(&mut d1, pairs, moved);
+        let pairs = _mm256_packs_epi32(_mm256_madd_epi16(reversed, one), zero);
+        add(&mut d3, pairs, moved);
     }
-    let [a, b, c, d, e, f, g, h] = across;
-    let rows_low = _mm_hadd_epi32(_mm_hadd_epi32(a, b), _mm_hadd_epi32(c, d));
-    let rows_high = _mm_hadd_epi32(_mm_hadd_epi32(e, f), _mm_hadd_epi32(g, h));
-    let squares = |v| _mm_madd_epi16(v, v);
-    let eighth = i32::from(DIV_TABLE[8]);
-    let cost2 = total(squares(_mm_packs_epi32(rows_low, rows_high))) * eighth;
-    let cost6 = total(squares(columns)) * eighth;
-    [
-        d0.diagonal(),
-        d1.oblique(),
-        cost2,
-        d3.oblique(),
-        d4.diagonal(),
-        d5.oblique(),
-        cost6,
-        d7.oblique(),
-    ]
+    let [a, b, c, d, e, f, g, h] = rows;
+    let mut columns = _mm_setzero_si128();
+    let twos = [(a, b), (c, d), (e, f), (g, h)];
+    for ((first, second), (up, down)) in twos
+        .into_iter()
+        .zip(MOVED.iter().zip(MOVED.iter().take(4).rev()))
+    {
+        let both = _mm_add_epi16(first, second);
+        columns = _mm_add_epi16(columns, both);
+        let both = _mm256_broadcastsi128_si256(both);
+        add(&mut d5, both, down);
+        add(&mut d7, both, up);
+    }
+    let sums = |upper, lower| _mm256_madd_epi16(_mm256_set_m128i(lower, upper), one);
+    let sums = _mm256_hadd_epi32(
+        _mm256_hadd_epi32(sums(a, e), sums(b, f)),
+        _mm256_hadd_epi32(sums(c, g), sums(d, h)),
+    );
+    let squares = _mm256_mullo_epi32(sums, sums);
+    let straight = _mm256_set_m128i(
+        _mm_madd_epi16(columns, columns),
+        _mm_add_epi32(
+            _mm256_castsi256_si128(squares),
+            _mm256_extracti128_si256::<1>(squares),
+        ),
+    );
+    let straight = _mm256_mullo_epi32(straight, _mm256_set1_epi32(DIV_TABLE[8].into()));
+    let costs = _mm256_hadd_epi32(
+        _mm256_hadd_epi32(diagonal(d0, d4), oblique(d1, d5)),
+        _mm256_hadd_epi32(straight, oblique(d3, d7)),
+    );
+    let mut cost = [0; 8];
+    store(&mut cost, 0, costs);
+    cost
 }
 
 /// The 8 samples from `(x, y)`, which are inside `plane`, in 16 bits.
@@ -308,79 +341,46 @@ fn eight_samples<P: Pixel>(plane: &Plane<'_, P>, x: usize, y: usize) -> __m128i 
     }
 }
 
+/// `Div_Table` at 4 lines, for the two directions of a vector.
 #[inline]
 #[target_feature(enable = "avx2")]
-fn total(v: __m128i) -> i32 {
-    let v = _mm_add_epi32(v, _mm_shuffle_epi32::<0b01_00_11_10>(v));
-    _mm_cvtsi128_si32(_mm_add_epi32(v, _mm_shuffle_epi32::<0b10_11_00_01>(v)))
+fn div(lines: [usize; 4]) -> __m256i {
+    let [a, b, c, d] = lines.map(|n| DIV_TABLE.get(n).copied().map_or(0, i32::from));
+    _mm256_broadcastsi128_si256(_mm_setr_epi32(a, b, c, d))
 }
 
-/// `partial[ d ][ 0 ]` to `[ 7 ]` of a direction, then `[ 8 ]` to `[ 14 ]`.
-#[derive(Clone, Copy)]
-struct Lines([__m128i; 2]);
+/// The parts of the costs of two diagonals from their 15 sums, of 1 to 8 and
+/// back to 1 samples: 4 for each.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn diagonal(first: __m256i, second: __m256i) -> __m256i {
+    let low = _mm256_permute2x128_si256::<0x20>(first, second);
+    let high = _mm256_permute2x128_si256::<0x31>(first, second);
+    // Sums 14 to 8, then 0.
+    let backwards = _mm_setr_epi8(12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, -1, -1);
+    let high = _mm256_shuffle_epi8(high, _mm256_broadcastsi128_si256(backwards));
+    let few = _mm256_unpacklo_epi16(low, high);
+    let many = _mm256_unpackhi_epi16(low, high);
+    _mm256_add_epi32(
+        _mm256_mullo_epi32(_mm256_madd_epi16(few, few), div([1, 2, 3, 4])),
+        _mm256_mullo_epi32(_mm256_madd_epi16(many, many), div([5, 6, 7, 8])),
+    )
+}
 
-impl Lines {
-    /// Adds the 8 values of `v` to the sums from `first`, below 8.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn add(&mut self, v: __m128i, first: usize) {
-        // Byte k of the first vector takes byte k - 2 * first of `v`, and
-        // of the second byte k + 16 - 2 * first; an index whose top bit is
-        // set gives 0.
-        let bytes = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        let by = 2 * first as i8;
-        let low = _mm_shuffle_epi8(v, _mm_sub_epi8(bytes, _mm_set1_epi8(by)));
-        // Indexes from 16 on get their top bit from the addition.
-        let high = _mm_add_epi8(bytes, _mm_set1_epi8(16 - by));
-        let past = _mm_cmpgt_epi8(high, _mm_set1_epi8(15));
-        let high = _mm_shuffle_epi8(v, _mm_or_si128(high, past));
-        self.0 = [
-            _mm_add_epi16(self.0[0], low),
-            _mm_add_epi16(self.0[1], high),
-        ];
-    }
-
-    /// The cost of the 15 lines of a diagonal, of 1 to 8 and back to 1
-    /// samples.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn diagonal(&self) -> i32 {
-        let [low, high] = self.0;
-        // Sums 14 to 8, then 0.
-        let backwards = _mm_setr_epi8(12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, -1, -1);
-        let high = _mm_shuffle_epi8(high, backwards);
-        let div = DIV_TABLE.map(i32::from);
-        let first = _mm_unpacklo_epi16(low, high);
-        let last = _mm_unpackhi_epi16(low, high);
-        total(_mm_add_epi32(
-            _mm_mullo_epi32(
-                _mm_madd_epi16(first, first),
-                _mm_setr_epi32(div[1], div[2], div[3], div[4]),
-            ),
-            _mm_mullo_epi32(
-                _mm_madd_epi16(last, last),
-                _mm_setr_epi32(div[5], div[6], div[7], div[8]),
-            ),
-        ))
-    }
-
-    /// The cost of the 11 lines of an oblique direction, the middle 5 of 8
-    /// samples and the others of 2, 4 and 6.
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn oblique(&self) -> i32 {
-        let [low, high] = self.0;
-        let div = DIV_TABLE.map(i32::from);
-        // Sums 0 to 3 beside 10, 9 and 8 and a 0.
-        let backwards = _mm_setr_epi8(4, 5, 2, 3, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-        let ends = _mm_unpacklo_epi16(low, _mm_shuffle_epi8(high, backwards));
-        let middle = _mm_srli_si128::<8>(low);
-        total(_mm_add_epi32(
-            _mm_mullo_epi32(
-                _mm_madd_epi16(ends, ends),
-                _mm_setr_epi32(div[2], div[4], div[6], div[8]),
-            ),
-            _mm_mullo_epi32(_mm_madd_epi16(middle, middle), _mm_set1_epi32(div[8])),
-        ))
-    }
+/// The parts of the costs of two oblique directions from their 11 sums, the
+/// middle 5 of 8 samples and the others of 2, 4 and 6: 4 for each.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn oblique(first: __m256i, second: __m256i) -> __m256i {
+    let low = _mm256_permute2x128_si256::<0x20>(first, second);
+    let high = _mm256_permute2x128_si256::<0x31>(first, second);
+    // Sums 0 to 3 beside 10, 9 and 8 and a 0.
+    let backwards = _mm_setr_epi8(4, 5, 2, 3, 0, 1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    let high = _mm256_shuffle_epi8(high, _mm256_broadcastsi128_si256(backwards));
+    let ends = _mm256_unpacklo_epi16(low, high);
+    let middle = _mm256_srli_si256::<8>(low);
+    _mm256_add_epi32(
+        _mm256_mullo_epi32(_mm256_madd_epi16(ends, ends), div([2, 4, 6, 8])),
+        _mm256_mullo_epi32(_mm256_madd_epi16(middle, middle), div([8; 4])),
+    )
 }

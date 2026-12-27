@@ -243,6 +243,11 @@ fn test_pictures_match_ffmpeg_scale() {
         (352, 288, 117, 95),
         (176, 144, 501, 333),
         (353, 289, 176, 144),
+        // Short axes, which FFmpeg filters over fewer samples.
+        (2, 3, 7, 10),
+        (4, 5, 9, 12),
+        (6, 7, 10, 16),
+        (8, 12, 13, 24),
     ];
     let others = [
         (352, 288, 176, 144),

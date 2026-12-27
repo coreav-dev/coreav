@@ -84,10 +84,10 @@ impl ColorInfo {
 pub(crate) enum Matrix {
     /// R' = Y' + `cr_r`·Pr, G' = Y' − `cb_g`·Pb − `cr_g`·Pr, B' = Y' + `cb_b`·Pb.
     Kr {
-        cr_r: f32,
-        cb_g: f32,
-        cr_g: f32,
-        cb_b: f32,
+        cr_r: f64,
+        cb_g: f64,
+        cr_g: f64,
+        cb_b: f64,
     },
     /// YCgCo (H.273 matrix 8).
     YCgCo,
@@ -124,16 +124,16 @@ impl Matrix {
 /// range: Y' in 0 to 1 and Pb, Pr in −0.5 to 0.5.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Levels {
-    pub(crate) luma_offset: f32,
-    pub(crate) luma_scale: f32,
-    pub(crate) chroma_offset: f32,
-    pub(crate) chroma_scale: f32,
+    pub(crate) luma_offset: f64,
+    pub(crate) luma_scale: f64,
+    pub(crate) chroma_offset: f64,
+    pub(crate) chroma_scale: f64,
 }
 
 impl Levels {
     pub(crate) fn new(depth: u8, full_range: bool) -> Self {
-        let unit = f32::from(1u16 << (depth.clamp(8, 16) - 8));
-        let max = (2f32).powi(i32::from(depth.clamp(8, 16))) - 1.0;
+        let unit = f64::from(1u16 << (depth.clamp(8, 16) - 8));
+        let max = 256.0 * unit - 1.0;
         if full_range {
             Self {
                 luma_offset: 0.0,
@@ -152,10 +152,10 @@ impl Levels {
     }
 }
 
-/// Converts one pixel (samples at the source depth, as `f32`) to 8-bit
+/// Converts one pixel (samples at the source depth) to 8-bit
 /// R'G'B'.
 #[inline]
-pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f32, b: f32, c: f32) -> [u8; 3] {
+pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f64, b: f64, c: f64) -> [u8; 3] {
     let (r, g, bl) = match matrix {
         Matrix::Kr {
             cr_r,
@@ -187,16 +187,14 @@ pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f32, b: f32, c: f32) ->
 
 /// Converts one output row to 8-bit R'G'B' (`out`, three bytes a pixel):
 /// `luma` has a sample per pixel, `cb` and `cr` one per `step` pixels (1 or
-/// 2), `mid` where a chroma sample is missing. The arithmetic of
-/// [`to_rgb8`], operation for operation, so the result is the same, with
-/// the matrix chosen once per row rather than per pixel and the chroma
-/// sample of a pair of pixels read once.
+/// 2). The arithmetic of [`to_rgb8`], operation for operation, so the result
+/// is the same, with the matrix chosen once per row rather than per pixel and
+/// the chroma sample of a pair of pixels read once.
 pub(crate) fn row_to_rgb8(
     matrix: Matrix,
     levels: Levels,
-    rows: (&[f32], &[f32], &[f32]),
+    rows: (&[f32], &[f64], &[f64]),
     step: usize,
-    mid: f32,
     out: &mut [u8],
 ) {
     match matrix {
@@ -205,7 +203,7 @@ pub(crate) fn row_to_rgb8(
             cb_g,
             cr_g,
             cb_b,
-        } => fill(rows, step, mid, out, |a, b, c| {
+        } => fill(rows, step, out, |a, b, c| {
             let y = (a - levels.luma_offset) * levels.luma_scale;
             let pb = (b - levels.chroma_offset) * levels.chroma_scale;
             let pr = (c - levels.chroma_offset) * levels.chroma_scale;
@@ -215,62 +213,53 @@ pub(crate) fn row_to_rgb8(
                 byte(y + cb_b * pb),
             ]
         }),
-        Matrix::YCgCo | Matrix::Identity => fill(rows, step, mid, out, |a, b, c| {
-            to_rgb8(matrix, levels, a, b, c)
-        }),
+        Matrix::YCgCo | Matrix::Identity => {
+            fill(rows, step, out, |a, b, c| to_rgb8(matrix, levels, a, b, c))
+        }
     }
 }
 
 /// [`row_to_rgb8`] for one conversion `f`.
 #[inline(always)]
 fn fill(
-    (luma, cb, cr): (&[f32], &[f32], &[f32]),
+    (luma, cb, cr): (&[f32], &[f64], &[f64]),
     step: usize,
-    mid: f32,
     out: &mut [u8],
-    f: impl Fn(f32, f32, f32) -> [u8; 3],
+    f: impl Fn(f64, f64, f64) -> [u8; 3],
 ) {
-    let pixels = luma.len().min(out.len() / 3);
-    let chroma = pixels.div_ceil(step.max(1));
-    if step == 2 && cb.len() >= chroma && cr.len() >= chroma {
+    if step == 2 {
         // Two pixels share a chroma sample.
         let mut pairs = out.chunks_exact_mut(6);
         let mut luma_pairs = luma.chunks_exact(2);
         for ((px, l), (b, c)) in (&mut pairs).zip(&mut luma_pairs).zip(cb.iter().zip(cr)) {
             if let ([l0, l1], (first, second)) = (l, px.split_at_mut(3)) {
-                first.copy_from_slice(&f(*l0, *b, *c));
-                second.copy_from_slice(&f(*l1, *b, *c));
+                first.copy_from_slice(&f(f64::from(*l0), *b, *c));
+                second.copy_from_slice(&f(f64::from(*l1), *b, *c));
             }
         }
-        let last = pixels / 2;
+        let last = luma.len() / 2;
         if let (Some(l), Some(b), Some(c)) =
             (luma_pairs.remainder().first(), cb.get(last), cr.get(last))
         {
             if let Some(px) = pairs.into_remainder().get_mut(..3) {
-                px.copy_from_slice(&f(*l, *b, *c));
+                px.copy_from_slice(&f(f64::from(*l), *b, *c));
             }
         }
-    } else if step == 1 && cb.len() >= pixels && cr.len() >= pixels {
-        for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
-            px.copy_from_slice(&f(*l, *b, *c));
-        }
     } else {
-        let step = step.max(1);
-        for (x, (px, l)) in out.chunks_exact_mut(3).zip(luma).enumerate() {
-            let (b, c) = (
-                cb.get(x / step).copied().unwrap_or(mid),
-                cr.get(x / step).copied().unwrap_or(mid),
-            );
-            px.copy_from_slice(&f(*l, b, c));
+        for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
+            px.copy_from_slice(&f(f64::from(*l), *b, *c));
         }
     }
 }
 
-/// A nominal value (0 to 1) as an 8-bit value, rounded to nearest and
-/// clamped.
+/// A nominal value (0 to 1) as an 8-bit value, rounded to nearest, halves
+/// up, and clamped.
 #[inline]
-fn byte(value: f32) -> u8 {
-    let scaled = (value * 255.0 + 0.5).clamp(0.0, 255.0);
+fn byte(value: f64) -> u8 {
+    // An exact half can come out below it by a few units of 2^-46. Every
+    // other result from 8-bit samples is farther than this from a half.
+    const HALF: f64 = 0.5 + 1e-12;
+    let scaled = (value * 255.0 + HALF).clamp(0.0, 255.0);
     // In 0..=255 after the clamp; NaN becomes 0.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out = scaled as u8;
@@ -301,6 +290,95 @@ mod tests {
             240.0,
         );
         assert_eq!(rgb709, [255, 24, 0]);
+    }
+
+    /// H.273 matrix codes with Kr and Kb in ten-thousandths.
+    const MATRICES: [(u8, i64, i64); 5] = [
+        (1, 2126, 722),
+        (4, 3000, 1100),
+        (6, 2990, 1140),
+        (7, 2120, 870),
+        (9, 2627, 593),
+    ];
+
+    /// The equations of ITU-T H.273 for 8-bit samples in whole numbers.
+    fn exact((kr, kb): (i64, i64), full: bool, [y, cb, cr]: [u8; 3]) -> [u8; 3] {
+        let rounded = |n: i64, d: i64| (2 * n + d).div_euclid(2 * d).clamp(0, 255) as u8;
+        let kg = 10_000 - kr - kb;
+        let (offset, ys, cs) = if full { (0, 255, 255) } else { (16, 219, 224) };
+        let unit = ys * cs * 10_000;
+        let (pb, pr) = (i64::from(cb) - 128, i64::from(cr) - 128);
+        let red = 2 * (10_000 - kr) * pr * ys;
+        let blue = 2 * (10_000 - kb) * pb * ys;
+        let grey = (i64::from(y) - offset) * cs * 10_000;
+        [
+            rounded(255 * (grey + red), unit),
+            rounded(255 * (grey * kg - kb * blue - kr * red), unit * kg),
+            rounded(255 * (grey + blue), unit),
+        ]
+    }
+
+    #[test]
+    fn every_8_bit_colour_is_the_exact_value_rounded() {
+        let luma: Vec<f32> = (0..=255u8).map(f32::from).collect();
+        for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+            for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
+                let mut row = [0u8; 768];
+                let chroma = (&[f64::from(cb); 256], &[f64::from(cr); 256]);
+                row_to_rgb8(matrix, levels, (&luma, chroma.0, chroma.1), 1, &mut row);
+                for (y, got) in (0..=255u8).zip(row.chunks_exact(3)) {
+                    let want = exact((kr, kb), full, [y, cb, cr]);
+                    assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");
+                }
+            }
+        }
+    }
+
+    /// One colour stays one colour at every size and subsampling, and is the
+    /// exact value rounded, also where that is halfway between two levels.
+    #[test]
+    fn a_flat_picture_stays_flat() {
+        use crate::{Chroma, ChromaUpsampling, Filter, Picture, PixelFormat, Plane};
+        let sizes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17];
+        for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let info = ColorInfo {
+                matrix: Some(code),
+                full_range: Some(full),
+                ..ColorInfo::default()
+            };
+            // The nearest colours to a half: a little less red, green or
+            // blue gives another level.
+            let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+            let halves = (0..1u32 << 18)
+                .map(|n| [n >> 10, n >> 2, n * 37].map(|sample| (sample % 256) as u8))
+                .filter(|&[y, cb, cr]| {
+                    let [y, cb, cr] = [y, cb, cr].map(f64::from);
+                    let less = |cb, cr| to_rgb8(matrix, levels, y, cb, cr);
+                    less(cb, cr) != less(cb - 1e-6, cr - 1e-6)
+                });
+            for color in halves.take(6).chain([[235, 0, 16], [77, 200, 31]]) {
+                let want = exact((kr, kb), full, color);
+                for chroma in [Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
+                    let format = PixelFormat::Yuv { chroma, depth: 8 };
+                    for (w, h) in sizes.into_iter().flat_map(|w| sizes.map(|h| (w, h))) {
+                        let planes = (0..3).map(|plane| {
+                            let (width, height) = format.plane_size(plane, w, h).unwrap();
+                            let samples = vec![color[plane]; (width * height) as usize];
+                            Plane::new(samples, width as usize)
+                        });
+                        let picture = Picture::new(w, h, format, planes.collect()).unwrap();
+                        let upsampling = ChromaUpsampling::FfmpegCompatible;
+                        let rgb = picture.resize_to_rgb(w, h, Filter::Bicubic, &info, upsampling);
+                        let rgb = rgb.unwrap();
+                        assert!(
+                            (rgb.rows(0).flat_map(|row| row.chunks_exact(3))).all(|p| p == want),
+                            "{color:?} {info:?} {format:?} {w}x{h}: {want:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

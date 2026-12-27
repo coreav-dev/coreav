@@ -359,6 +359,17 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// What `-show_format -show_streams` selects.
+    pub fn format_and_streams() -> Self {
+        let mut selection = Self::default();
+        selection.select_all(Sid::Format);
+        selection.select_all(Sid::Stream);
+        selection.select_bare(Sid::ProgramStreamDisposition);
+        selection.select_bare(Sid::ProgramStreamTags);
+        selection.finish();
+        selection
+    }
+
     /// Selects `sid` and every section inside it whole (`-show_streams`,
     /// `-show_entries stream`), in place of what was selected before.
     pub fn select_all(&mut self, sid: Sid) {

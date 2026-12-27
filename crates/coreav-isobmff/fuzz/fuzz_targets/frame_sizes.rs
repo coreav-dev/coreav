@@ -2,13 +2,16 @@
 //! (docs/design/frame-sizes.md): as a file, probed and every track's
 //! samples scanned; as an `avcC`, `hvcC` or `av1C` record; or as one frame
 //! of each format through `frames::read_frame` (length-prefixed and Annex B
-//! NAL units, AV1 OBUs, VP8, VP9 and ProRes headers), with a work limit.
+//! NAL units, AV1 OBUs, VP8, VP9 and ProRes headers), with a work limit,
+//! and `sample_start`.
 //! Every result is a size or `None`, never a panic, and a scanned size is
 //! never smaller than the configuration's parameter set size.
 #![no_main]
 
 use coreav_isobmff::frames::{self, FrameFormat, FrameSizes};
-use coreav_isobmff::{Allowlist, Budget, FourCc, Limits, SliceSource, describe_config_record, probe};
+use coreav_isobmff::{
+    Allowlist, Budget, FourCc, Limits, SliceSource, describe_config_record, probe, sample_start,
+};
 use libfuzzer_sys::fuzz_target;
 
 const FORMATS: [FrameFormat; 9] = [
@@ -33,6 +36,7 @@ fuzz_target!(|data: &[u8]| {
         3 => *b"av1C",
         4 => {
             let format = FORMATS[usize::from(mode / 5) % FORMATS.len()];
+            let _ = sample_start(format, rest);
             let mut sizes = FrameSizes::new(None);
             let mut work = 0u32;
             let len = rest.len() as u64;

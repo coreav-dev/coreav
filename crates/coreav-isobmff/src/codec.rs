@@ -1640,6 +1640,21 @@ pub fn parameter_set_color_with_planning(
     Ok(parameter_set_color(kind, record))
 }
 
+impl bitstream::Signal {
+    /// The code points as [`Color`] has them.
+    pub(crate) fn color(self) -> Color {
+        let (primaries, transfer, matrix) = self.colour.map_or((None, None, None), |(p, t, m)| {
+            (Some(u16::from(p)), Some(u16::from(t)), Some(u16::from(m)))
+        });
+        Color {
+            primaries,
+            transfer,
+            matrix,
+            full_range: self.full_range,
+        }
+    }
+}
+
 /// [`parameter_set_color`] by the record's type.
 fn signalled_color(kind: &[u8; 4], record: &[u8]) -> Option<Color> {
     let signal = match kind {
@@ -1648,15 +1663,7 @@ fn signalled_color(kind: &[u8; 4], record: &[u8]) -> Option<Color> {
         b"av1C" => bitstream::av1_signal(record),
         _ => None,
     }?;
-    let (primaries, transfer, matrix) = signal.colour.map_or((None, None, None), |(p, t, m)| {
-        (Some(u16::from(p)), Some(u16::from(t)), Some(u16::from(m)))
-    });
-    Some(Color {
-        primaries,
-        transfer,
-        matrix,
-        full_range: signal.full_range,
-    })
+    Some(signal.color())
 }
 
 fn parse_colr(payload: &[u8], color: &mut Color) {

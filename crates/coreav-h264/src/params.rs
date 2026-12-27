@@ -254,6 +254,17 @@ fn has_chroma_format(profile_idc: u8) -> bool {
 /// seq_parameter_set_data() (clause 7.3.2.1).
 pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     let mut r = BitReader::new(rbsp);
+    let (mut sps, has_vui) = read_sps(&mut r)?;
+    if has_vui {
+        // Malformed VUI retains the inferred colour and buffering defaults.
+        sps.vui = parse_vui(&mut r).unwrap_or_default();
+    }
+    Ok(sps)
+}
+
+/// seq_parameter_set_data() up to vui_parameters(), and whether those
+/// follow.
+pub(crate) fn read_sps(r: &mut BitReader) -> Result<(Sps, bool)> {
     let profile_idc = r.u(8)? as u8;
     let constraint_flags = r.u(8)? as u8;
     let level_idc = r.u(8)? as u8;
@@ -299,7 +310,7 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
             let lists_8x8 = if sps.chroma_format_idc == 3 { 6 } else { 2 };
             // Fall-back rule A: a missing first list is the default list.
             let (l4, l8) = scaling_lists(
-                &mut r,
+                r,
                 lists_8x8,
                 [t::DEFAULT_4X4_INTRA, t::DEFAULT_4X4_INTER],
                 [t::DEFAULT_8X8_INTRA, t::DEFAULT_8X8_INTER],
@@ -346,13 +357,10 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     }
     sps.direct_8x8_inference = r.flag()?;
     if r.flag()? {
-        sps.crop = parse_crop(&mut r, &sps)?;
+        sps.crop = parse_crop(r, &sps)?;
     }
-    if r.flag()? {
-        // Malformed VUI retains the inferred colour and buffering defaults.
-        sps.vui = parse_vui(&mut r).unwrap_or_default();
-    }
-    Ok(sps)
+    let has_vui = r.flag()?;
+    Ok((sps, has_vui))
 }
 
 /// The frame cropping rectangle in luma samples (clause 7.4.2.1.1,
@@ -399,6 +407,8 @@ pub(crate) struct Pps {
     pub(crate) deblocking_filter_control_present: bool,
     pub(crate) constrained_intra_pred: bool,
     pub(crate) redundant_pic_cnt_present: bool,
+    /// It holds the fields after redundant_pic_cnt_present_flag.
+    pub(crate) extended: bool,
     pub(crate) transform_8x8_mode: bool,
     /// The scaling lists this picture parameter set decodes with, in zig-zag
     /// order (flat 16s where neither it nor its sequence parameter set has a
@@ -411,7 +421,10 @@ pub(crate) struct Pps {
 /// parameter set the picture parameter set names, which must already be
 /// known.
 pub(crate) fn parse_pps(rbsp: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Result<Pps> {
-    let mut r = BitReader::new(rbsp);
+    read_pps(&mut BitReader::new(rbsp), sps_of)
+}
+
+pub(crate) fn read_pps(r: &mut BitReader, sps_of: impl Fn(u32) -> Option<Sps>) -> Result<Pps> {
     r.ue_max(MAX_PPS as u32 - 1, "pic_parameter_set_id")?;
     let sps_id = r.ue_max(MAX_SPS as u32 - 1, "seq_parameter_set_id")?;
     let sps = sps_of(sps_id).ok_or(Error::Invalid(
@@ -423,7 +436,7 @@ pub(crate) fn parse_pps(rbsp: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Res
     let mut slice_group_map_type = 0;
     if num_slice_groups > 1 {
         slice_group_map_type = r.ue_max(6, "slice_group_map_type")?;
-        skip_slice_groups(&mut r, slice_group_map_type, num_slice_groups)?;
+        skip_slice_groups(r, slice_group_map_type, num_slice_groups)?;
     }
     let l0 = 1 + r.ue_max(31, "num_ref_idx_l0_default_active_minus1")?;
     let l1 = 1 + r.ue_max(31, "num_ref_idx_l1_default_active_minus1")?;
@@ -446,10 +459,11 @@ pub(crate) fn parse_pps(rbsp: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Res
     let constrained_intra_pred = r.flag()?;
     let redundant_pic_cnt_present = r.flag()?;
     let mut transform_8x8_mode = false;
+    let extended = r.more_rbsp_data();
     let mut second_chroma_qp_index_offset = chroma_qp_index_offset;
     let mut scaling4x4 = sps.scaling4x4.unwrap_or([[16; 16]; 6]);
     let mut scaling8x8 = sps.scaling8x8.unwrap_or([[16; 64]; 6]);
-    if r.more_rbsp_data() {
+    if extended {
         transform_8x8_mode = r.flag()?;
         if r.flag()? {
             let lists_8x8 = match (transform_8x8_mode, sps.chroma_format_idc) {
@@ -469,7 +483,7 @@ pub(crate) fn parse_pps(rbsp: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Res
                     [t::DEFAULT_8X8_INTRA, t::DEFAULT_8X8_INTER],
                 ),
             };
-            let (l4, l8) = scaling_lists(&mut r, lists_8x8, first4, first8)?;
+            let (l4, l8) = scaling_lists(r, lists_8x8, first4, first8)?;
             scaling4x4 = l4;
             scaling8x8 = l8;
         }
@@ -493,6 +507,7 @@ pub(crate) fn parse_pps(rbsp: &[u8], sps_of: impl Fn(u32) -> Option<Sps>) -> Res
         deblocking_filter_control_present,
         constrained_intra_pred,
         redundant_pic_cnt_present,
+        extended,
         transform_8x8_mode,
         scaling4x4,
         scaling8x8,
@@ -770,6 +785,7 @@ mod tests {
             deblocking_filter_control_present: false,
             constrained_intra_pred: false,
             redundant_pic_cnt_present: false,
+            extended: false,
             transform_8x8_mode: false,
             scaling4x4: [[16; 16]; 6],
             scaling8x8: [[16; 64]; 6],

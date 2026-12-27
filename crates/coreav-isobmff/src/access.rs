@@ -781,7 +781,7 @@ fn recovery_point(payload: &[u8]) -> Option<(u32, bool)> {
 
 /// An SEI `payloadType` or `payloadSize`: bytes of 0xFF, each adding 255,
 /// then the last byte.
-fn sei_value(data: &[u8], at: &mut usize) -> Option<u32> {
+pub(crate) fn sei_value(data: &[u8], at: &mut usize) -> Option<u32> {
     let mut value = 0u32;
     loop {
         let byte = *data.get(*at)?;

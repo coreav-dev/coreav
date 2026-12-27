@@ -75,6 +75,15 @@ pub enum Warning {
     /// A picture could not be finished. The pictures that reference it may
     /// differ from what a complete stream would give.
     PictureIncomplete(Error),
+    /// The slices of a picture left out some of its macroblocks, which are
+    /// grey (clause 7.4.1.2 wants every macroblock in a slice).
+    MissingMacroblocks,
+    /// An intra macroblock predicts from samples that are not available to
+    /// it, which clauses 8.3.1.2, 8.3.2.2, 8.3.3 and 8.3.4 rule out.
+    IntraPrediction,
+    /// The macroblocks of a slice do not end at its rbsp_stop_one_bit
+    /// (clause 7.3.2.11), so some of them were read from the wrong bits.
+    SliceEnd,
 }
 
 /// Warnings a decoder keeps ([`Decoder::warnings`]).
@@ -527,12 +536,16 @@ impl<K: Kernels> Decoder<K> {
                 // picture, which is as good as lost.
                 None => Some(Done {
                     error: Some(Error::Geometry("a picture without a thread")),
+                    warning: None,
                 }),
             };
             let Some(done) = done else {
                 return;
             };
             if let Some(flight) = self.flights.pop_front() {
+                if let Some(warning) = done.warning {
+                    self.warn(warning);
+                }
                 if let Some(e) = done.error {
                     self.errors.push_back((flight.seq, e));
                 }
@@ -1164,17 +1177,7 @@ impl<K: Kernels> Decoder<K> {
     /// How many pictures the decoded picture buffer holds (clause A.3.1 and
     /// Annex E.2.1), bounded by the caller's limits.
     fn dpb_size(&self, sps: &Sps, mbs: usize) -> usize {
-        // Level 1b is listed as level_idc 9 in Table A-1.
-        let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
-            9
-        } else {
-            sps.level_idc
-        };
-        let max_dpb_mbs = t::MAX_DPB_MBS
-            .iter()
-            .find(|(l, _)| *l == level)
-            .map_or(696_320, |(_, m)| *m as usize);
-        let max_frames = (max_dpb_mbs / mbs).min(16);
+        let max_frames = max_dpb_frames(sps, mbs);
         let mut size = max_frames;
         if let Some(buffering) = sps.vui.max_dec_frame_buffering {
             // max_dec_frame_buffering shall not exceed MaxDpbFrames.
@@ -1469,6 +1472,9 @@ impl<K: Kernels> Decoder<K> {
                 if self.mode == Mode::OneIdr && !work.complete() {
                     return Err(Error::OneIdr(crate::OneIdrError::IncompletePicture));
                 }
+                if let Some(warning) = work.warning() {
+                    self.warn(warning);
+                }
                 let (result, spare) = work.finish();
                 self.spare = spare;
                 result
@@ -1493,7 +1499,7 @@ impl<K: Kernels> Decoder<K> {
             // becomes 0 (clause 8.2.1); the picture has carried 0 since it
             // started (`start_picture`).
             let smallest = current.top.min(current.bottom);
-            top -= smallest;
+            top = top.wrapping_sub(smallest);
         }
         let mut mark = RefMark::Unused;
         let mut long_term_frame_idx = 0;
@@ -1686,6 +1692,21 @@ fn need(
         .saturating_add(nal)
         .saturating_add(queues)
         .saturating_add(DECODER_BYTES)
+}
+
+/// MaxDpbFrames for pictures of `mbs` macroblocks (clause A.3.1).
+pub(crate) fn max_dpb_frames(sps: &Sps, mbs: usize) -> usize {
+    // Level 1b is listed as level_idc 9 in Table A-1.
+    let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
+        9
+    } else {
+        sps.level_idc
+    };
+    let max_dpb_mbs = t::MAX_DPB_MBS
+        .iter()
+        .find(|(l, _)| *l == level)
+        .map_or(696_320, |(_, m)| *m as usize);
+    (max_dpb_mbs / mbs).min(16)
 }
 
 /// How long [`Decoder::retire`] waits.

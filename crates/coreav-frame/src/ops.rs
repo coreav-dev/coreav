@@ -4,7 +4,7 @@
 use crate::color::{Levels, Matrix, row_to_rgb8};
 use crate::picture::zeros;
 use crate::resample::{
-    Channel, Edge, Order, Source, Taps, resample, resample_with_parallelism, taps,
+    Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
 };
 use crate::{ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
 
@@ -360,6 +360,9 @@ impl Picture {
             dst_w
         };
         let sample = format.sample_bytes();
+        // Chroma between rows is kept unrounded until the conversion.
+        let between = compatible && unscaled && dst_h % 2 != 0;
+        let mut whole: Vec<Vec<f64>> = Vec::new();
         let mut channels: Vec<Vec<f32>> = Vec::new();
         channels
             .try_reserve_exact(format.plane_count())
@@ -373,7 +376,19 @@ impl Picture {
                     axis_taps(src_h, dst_h, lh, fy, siting.1, false, filter)?,
                 )
             } else if unscaled {
-                (nearest_taps(dst_w, fx)?, nearest_taps(dst_h, fy)?)
+                let odd = (dst_w % 2 != 0, dst_h % 2 != 0);
+                (
+                    if odd == (true, true) {
+                        ffmpeg_taps(src_w, dst_w, filter)?
+                    } else {
+                        nearest_taps(dst_w, fx)?
+                    },
+                    if odd.1 {
+                        ffmpeg_taps(src_h, dst_h, filter)?
+                    } else {
+                        nearest_taps(dst_h, fy)?
+                    },
+                )
             } else {
                 (
                     pair_taps(src_w, chroma_w, lw, fx, siting.0, filter)?,
@@ -381,6 +396,10 @@ impl Picture {
                 )
             };
             let source = self.source(plane, src_w, 0, sample)?;
+            if between && plane != 0 {
+                whole.push(resample_whole(&source, &h, &v)?);
+                continue;
+            }
             channels.push(resample_with_parallelism(
                 &source,
                 &h,
@@ -395,38 +414,34 @@ impl Picture {
             Matrix::from_code(color.matrix)
         };
         let levels = Levels::new(format.depth(), color.full_range.unwrap_or(false));
-        let mid = f32::from(1u16 << (format.depth().clamp(8, 16) - 1));
+        let (luma, narrow) =
+            (channels.split_first()).ok_or(FrameError::InvalidGeometry("no luma plane"))?;
         // Monochrome has no chroma planes: neutral chroma.
-        let mut neutral = Vec::new();
-        neutral
-            .try_reserve_exact(dst_w)
-            .map_err(|_| FrameError::OutOfMemory)?;
-        neutral.resize(dst_w, mid);
-        let empty: Vec<f32> = Vec::new();
-        let (a, b, c) = match channels.as_slice() {
-            [a, b, c] => (a.as_slice(), b.as_slice(), c.as_slice()),
-            [a] => (a.as_slice(), empty.as_slice(), empty.as_slice()),
-            _ => return Err(FrameError::Unsupported("pixel format")),
-        };
+        let mid = f64::from(1u16 << (format.depth().clamp(8, 16) - 1));
+        let mut lines = [Vec::new(), Vec::new()];
+        for line in &mut lines {
+            line.try_reserve_exact(chroma_w)
+                .map_err(|_| FrameError::OutOfMemory)?;
+            line.resize(chroma_w, mid);
+        }
+        let step = if chroma_w == dst_w { 1 } else { 2 };
         for y in 0..dst_h {
-            let Some(row) = out.row_mut(0, y) else {
-                continue;
-            };
-            let range = y * dst_w..(y + 1) * dst_w;
-            let chroma_range = y * chroma_w..(y + 1) * chroma_w;
-            let (lb, lc) = (
-                line(b, &chroma_range, &neutral),
-                line(c, &chroma_range, &neutral),
-            );
-            let step = if chroma_w == dst_w { 1 } else { 2 };
-            row_to_rgb8(
-                matrix,
-                levels,
-                (line(a, &range, &neutral), lb, lc),
-                step,
-                mid,
-                row,
-            );
+            let range = y * chroma_w..(y + 1) * chroma_w;
+            for (plane, line) in lines.iter_mut().enumerate() {
+                if let Some(row) = whole.get(plane).and_then(|p| p.get(range.clone())) {
+                    line.copy_from_slice(row);
+                } else if let Some(row) = narrow.get(plane).and_then(|p| p.get(range.clone())) {
+                    for (to, from) in line.iter_mut().zip(row) {
+                        *to = f64::from(*from);
+                    }
+                }
+            }
+            let [cb, cr] = &lines;
+            let line = (luma.get(y * dst_w..(y + 1) * dst_w))
+                .ok_or(FrameError::InvalidGeometry("short luma plane"))?;
+            if let Some(row) = out.row_mut(0, y) {
+                row_to_rgb8(matrix, levels, (line, cb, cr), step, row);
+            }
         }
         Ok(out)
     }
@@ -537,7 +552,8 @@ pub enum ChromaUpsampling {
     /// the stream signals, resampled to half the output width (rounded up)
     /// and the full output height, and each chroma sample is shown on two
     /// output pixels; at the source size, each chroma sample is repeated
-    /// over the pixels it covers.
+    /// over the pixels it covers, but an odd height resamples chroma
+    /// between rows, and an odd width with it also between columns.
     #[default]
     FfmpegCompatible,
 }
@@ -660,12 +676,6 @@ fn index_f64(i: usize) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let x = i as f64;
     x
-}
-
-/// Row `range` of a resampled channel, or `neutral` for a channel the
-/// format lacks.
-fn line<'a>(channel: &'a [f32], range: &core::ops::Range<usize>, neutral: &'a [f32]) -> &'a [f32] {
-    channel.get(range.clone()).unwrap_or(neutral)
 }
 
 fn subsampling(format: PixelFormat) -> (u32, u32) {
@@ -928,6 +938,33 @@ mod tests {
         );
     }
 
+    /// Three rows from two chroma samples: the middle row is halfway
+    /// between them, so interpolation would weigh them equally. FFmpeg
+    /// filters fewer samples on short axes, and here takes the nearest.
+    #[test]
+    fn short_axes_filter_fewer_samples() {
+        let rows = |src: usize, dst: usize| -> Vec<(usize, Vec<f32>)> {
+            let taps = ffmpeg_taps(src, dst, Filter::Bicubic).expect("taps");
+            taps.into_iter().map(|t| (t.start, t.weights)).collect()
+        };
+        let one = |start| (start, vec![1.0]);
+        assert_eq!(rows(2, 3), [one(0), one(1), one(1)]);
+        assert_eq!(rows(3, 5), [one(0), one(0), one(1), one(2), one(2)]);
+        // Measured with 16-bit impulses: a window of two samples of four,
+        // three of five and four of six.
+        for (src, dst, i, start, want) in [
+            (4, 7, 3, 1, vec![0.5, 0.5]),
+            (5, 9, 3, 0, vec![-0.0772, 0.6087, 0.4685]),
+            (6, 11, 1, 0, vec![0.7368, 0.3013, -0.0380]),
+        ] {
+            let (at, weights) = &rows(src, dst)[i];
+            assert_eq!((*at, weights.len()), (start, want.len()), "{weights:?}");
+            for (w, m) in weights.iter().zip(want) {
+                assert!((w - m).abs() < 5e-4, "{src}->{dst} {i}: {weights:?}");
+            }
+        }
+    }
+
     #[test]
     fn single_thread_rgb_matches_native_for_profile_pictures() {
         for chroma in [Chroma::Cs420, Chroma::Mono] {
@@ -1055,6 +1092,35 @@ mod tests {
                 Err(FrameError::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn rgb_has_the_same_bytes_on_every_machine() {
+        let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+        for matrix in [None, Some(1), Some(4), Some(7), Some(9)] {
+            for full_range in [false, true] {
+                for (w, h) in [(64, 48), (65, 48), (64, 47), (63, 47)] {
+                    let color = ColorInfo {
+                        matrix,
+                        full_range: Some(full_range),
+                        ..ColorInfo::default()
+                    };
+                    let rgb = gradient(w, h, PixelFormat::YUV420P)
+                        .resize_to_rgb(
+                            w,
+                            h,
+                            Filter::Bicubic,
+                            &color,
+                            ChromaUpsampling::FfmpegCompatible,
+                        )
+                        .expect("rgb");
+                    for byte in rgb.rows(0).flatten() {
+                        digest = (digest ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(digest, 0x4603_f5c8_4c55_90ee, "{digest:#018x}");
     }
 
     #[test]

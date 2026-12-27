@@ -1981,6 +1981,7 @@ mod tests {
             deblocking_filter_control_present: false,
             constrained_intra_pred: false,
             redundant_pic_cnt_present: false,
+            extended: false,
             transform_8x8_mode: false,
             scaling4x4: [[16; 16]; 6],
             scaling8x8: [[16; 64]; 6],

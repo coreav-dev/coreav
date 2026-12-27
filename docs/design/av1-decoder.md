@@ -359,9 +359,24 @@ The eleventh round removes repeated decisions outside the kernels: 0.969 times t
 
 Slowing parsing down by 15% makes decoding 6% slower at 1, 4 and 8 threads alike, so faster parsing gains no more with threads than without. A build whose parsing checks no index, which safe Rust does not allow, took 0.985 of the time.
 
+The twelfth round is the last kernels: warped motion, recursive intra prediction, the intra edge filter, chroma from luma and the CDEF direction search with AVX2, and DC prediction, the gathering of intra edges and film grain as plain loops over rows. It takes 0.920 times the instructions and 0.952 of the time at one thread (0.78 to 1.03), 0.959 at 4 threads and 0.959 at 8: 1.70, 1.26 and 1.28 times FFmpeg's time. The gain is smaller for large video:
+
+| Files | 1 thread | 4 threads | 8 threads | Time over FFmpeg |
+|---|---:|---:|---:|---|
+| Up to 1080p (64) | 0.946 | 0.955 | 0.955 | 1.61, 1.13, 1.15 |
+| Larger (24) | 0.966 | 0.970 | 0.970 | 1.98, 1.68, 1.73 |
+
+Profiles give each kernel's part of the time saved, as a mean over the files: warped motion 1.5%, with at least 2% in 19 files and up to 19%; the direction search 0.8%, at least 2% in 13 files; film grain 0.7%, all of it in the 3 files that have grain, 17% to 24% each; gathering edges 0.5%; chroma from luma 0.2%, up to 2%; the recursive predictor and the edge filter 0.1% each. DC prediction shows no gain. An AVX2 kernel for the filter that makes the grain gained nothing measurable and is left out. Edge upsampling, 0.06% of the time, stays scalar.
+
+Three more ways to use threads or memory were measured on the same files:
+
+- Parsing the tiles of a frame in parallel takes 0.997, 1.015 and 1.011 of the time at 1, 4 and 8 threads and is left out. Only 17 of the 88 files have several tiles. One 8K file gains 10% at 4 threads, but short decodes lose more.
+- Keeping the memory of frames at one thread too takes 0.994 of the time (0.989 to 0.998), and is left out.
+- The build in which later frames read the rows in place, repeated on the code of the eleventh round without copies of blocks that touch two runs, takes 0.951 of the time at 4 threads and 0.946 at 8, or 0.932 and 0.924 for video above 1080p, where peak memory falls to 0.83 and 0.81.
+
 ## SIMD kernels
 
-Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%.
+Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%. The last ones, each smaller than that over the whole corpus, were built and measured together, and each saves time in some of the files.
 
 **Boundary.** The public kernel functions check their arguments as before, then run the AVX2 kernel when the crate is built for x86-64, the `scalar` feature is off and the CPU has AVX2. Otherwise the scalar kernel runs. The decoder crate does not know which one ran. An input outside what a frame header can ask for, such as a CDEF strength above the syntax's range, also goes to the scalar kernel, so the vector code need only be right where the specification's ranges hold.
 
@@ -373,17 +388,21 @@ Milestone 8 replaces kernels in the order of their share of the profile. A famil
 
 **The inverse transforms** (7.13.3) cover every size and type at 8 and 10 bits; 12 bits and the lossless transform stay scalar. The butterfly networks are written once, as a macro both the scalar and the vector code expand. Columns, and rows at 8 bits, run 16 at a time in 16-bit elements, in which the clamp of the butterfly additions is a saturating addition; rows at 10 bits run 8 at a time in 32-bit elements. Rows that hold no coefficient are skipped, and a DCT block with only its first coefficient adds one value. Section 7.13.2 requires that a stream keep the intermediate values in range and defines no output for one that does not. For such a stream every kernel, scalar or not, saturates the values of a transform with a 16-bit range to it, so the same file decodes to the same frames on every CPU. With the `conformance` feature the scalar transforms run after the AVX2 ones, only to report the values that leave the ranges.
 
-**Intra prediction** (7.11.2) covers the Paeth, smooth and directional predictors at every size, angle and bit depth. The edges are prepared by scalar code and lie in arrays with room for a vector to load around them. A directional prediction above 90 degrees is made column by column from the left edge and transposed, then the samples whose position is on the edge above replace theirs. The DC and recursive predictors and chroma from luma stay scalar.
+**Warped motion** (7.11.3.5) changes its filter from sample to sample, so a vector holds two samples' filters rather than one tap for many samples. The 8 by 8 block between the horizontal and the vertical filters is transposed, and both then run the same code. Finding the filters' places in the table is scalar and takes about a third of the instructions.
+
+**Intra prediction** (7.11.2) covers the recursive, Paeth, smooth and directional predictors at every size, angle and bit depth, and the edge filter. The edges are gathered and upsampled by scalar code and lie in arrays with room for a vector to load around them. A directional prediction above 90 degrees is made column by column from the left edge and transposed, then the samples whose position is on the edge above replace theirs. The recursive predictor makes 8 samples at a time, each group from the one before it. The DC predictor stays scalar.
+
+**Chroma from luma** (7.11.5) holds the subsampled luma in 16 bits. A luma sample past the last column repeats it. The scaled value is rounded as a magnitude and gets its sign back.
 
 **Deblocking** (7.14.6) filters 16, 8 or 4 lines across an edge at once, in 16 bits. Around a vertical edge it reads 8 samples of each line, or 16 for the 16 sample filter, and transposes them on the way in and out; the scalar kernel runs where they do not all lie in the plane, which no edge of a frame needs. The masks select, line by line, among the unfiltered, narrow and wide results.
 
-**CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the partial sums.
+**CDEF** (7.15) copies the block and the samples around it to a small buffer in 16 bits, in which a sample that is not available has a value so far from every other that the constraint function gives 0 for it. The filter then has no case for edges. The direction search adds the block's rows, each displaced by its direction, to make the 15 partial sums of a direction in one vector, and weighs those of two directions at once.
 
 **Loop restoration** (7.17) first copies the block and three samples around it through the get source sample process, so the filters have no case for stripes or picture edges. The Wiener filter runs 16 columns at once with 16-bit intermediates. The box filters run 8 columns at once in 32 bits; their division by `z + 1` is a division of floats, which rounds down to the same quotient for all 256 values of `z`.
 
-**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. Making the grain and the noise stripes stays scalar.
+**Film grain** (7.18.3) adds the noise 16 samples at once and computes the indexes of the chroma samples into the scaling table the same way. The table is expanded to one entry per sample value first, so the interpolation at 10 and 12 bits is done once per frame. The filter that makes the grain is scalar and adds up the rows above a row before the up to 3 samples before each one in its own row, which depend on each other. The grain is held in 16 bits, so a noise stripe is a copy of its rows.
 
-**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `intra`, `cdef`, `transform`, `deblock`, `restoration` and `grain` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
+**How equality is checked (bar C3).** `src/simd/tests.rs` compares each kernel with its scalar one over every block size, filter, fraction and depth. The fuzz targets `inter`, `warp`, `intra`, `cfl`, `cdef`, `transform`, `deblock`, `restoration` and `grain` do so on inputs the fuzzer chooses. `av1-conformance.yml` runs the tests with `COREAV_REQUIRE_AVX2` set, which makes them fail rather than pass unrun on a CPU without AVX2, and again with the `scalar` feature.
 
 ## Risks
 

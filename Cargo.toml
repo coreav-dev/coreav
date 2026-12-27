@@ -88,6 +88,9 @@ unimplemented = "deny"
 [profile.test.package.coreav-av1]
 opt-level = 1
 
+[profile.test.package.coreav-frame]
+opt-level = 1
+
 [profile.test.package.coreav-kernels-av1]
 opt-level = 1
 

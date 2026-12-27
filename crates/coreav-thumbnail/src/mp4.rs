@@ -5,8 +5,8 @@ use coreav_decode::{Codec, CodecConfig, ConfigKind, StreamConfig};
 use coreav_frame::{ChromaLocation, ColorInfo};
 use coreav_isobmff::access::{AccessFormat, read_frame_access_with_planning};
 use coreav_isobmff::{
-    Allowlist, Budget, Color, EditList, Limits, Movie, Packet, PlanningBudget, Rational,
-    SampleDescription, Source, Track, TrackKind, probe,
+    Allowlist, Budget, Color, EditList, IDENTITY_MATRIX, Limits, Movie, Packet, PlanningBudget,
+    Rational, SampleDescription, Source, Track, TrackKind, probe,
 };
 
 use crate::select::Sample;
@@ -245,6 +245,7 @@ pub(crate) fn plan<S: Source>(
         stream_index: track.stream_index,
         stream,
         quarter_turns,
+        otherwise_shown: track.rotation.is_none() || movie.matrix != IDENTITY_MATRIX,
         pixel_aspect,
         start,
         samples: listing.samples,
