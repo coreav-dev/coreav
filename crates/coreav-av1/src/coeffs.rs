@@ -2,6 +2,8 @@
 //! 5.11.47 and 5.11.48): transform types, scans and levels, with the
 //! coefficient contexts of 8.3.2.
 
+use std::sync::LazyLock;
+
 use crate::error::{Error, Result};
 use crate::parsed::Level;
 use crate::symbol::Symbols;
@@ -18,8 +20,8 @@ use crate::tables::{
     SIG_COEF_CONTEXTS_EOB, SIG_REF_DIFF_OFFSET, SIG_REF_DIFF_OFFSET_NUM, TX_16X16, TX_16X64,
     TX_32X32, TX_64X16, TX_64X64, TX_CLASS_2D, TX_CLASS_HORIZ, TX_CLASS_VERT, TX_HEIGHT,
     TX_HEIGHT_LOG2, TX_SET_DCTONLY, TX_SET_INTRA_1, TX_SET_INTRA_2, TX_SIZE_SQR, TX_SIZE_SQR_UP,
-    TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH, TX_WIDTH_LOG2,
-    V_ADST, V_DCT, V_FLIPADST,
+    TX_SIZES_ALL, TX_TYPE_IN_SET_INTRA, TX_TYPE_INTRA_INV_SET1, TX_TYPE_INTRA_INV_SET2, TX_WIDTH,
+    TX_WIDTH_LOG2, V_ADST, V_DCT, V_FLIPADST,
 };
 use crate::tables::{
     TX_SET_INTER_1, TX_SET_INTER_2, TX_SET_INTER_3, TX_TYPE_IN_SET_INTER, TX_TYPE_INTER_INV_SET1,
@@ -203,8 +205,9 @@ impl<S: Symbols> Tile<'_, S> {
                 self.transform_type(b, t)?;
             }
             plane_tx_type = self.compute_tx_type(b, t);
-            let scan = get_scan(tx_sz, plane_tx_type);
             let tx_class = get_tx_class(plane_tx_type);
+            let places = PLACES.get(tx_sz).and_then(|p| p.get(tx_class));
+            let places = places.map_or(&[][..], Vec::as_slice);
             let eob = self.read_eob(tx_sz, tx_sz_ctx, ptype, tx_class)?;
             let adj = usize::from(at(&ADJUSTED_TX_SIZE, tx_sz));
             let bwl = usize::from(at(&TX_WIDTH_LOG2, adj));
@@ -227,7 +230,7 @@ impl<S: Symbols> Tile<'_, S> {
                 return Err(Error::Invalid("a symbol's context is out of range"));
             };
             let cdfs = LevelCdfs { base_eob, base, br };
-            let scan = scan.get(..eob).unwrap_or(scan);
+            let places = places.get(..eob).unwrap_or(places);
             let read = match tx_class {
                 TX_CLASS_2D => read_levels::<S, TX_CLASS_2D>,
                 TX_CLASS_HORIZ => read_levels::<S, TX_CLASS_HORIZ>,
@@ -237,18 +240,9 @@ impl<S: Symbols> Tile<'_, S> {
             let start = self.parsed.levels.len();
             self.parsed
                 .levels
-                .resize(start + scan.len(), Level::default());
+                .resize(start + places.len(), Level::default());
             let levels = self.parsed.levels.get_mut(start..).unwrap_or_default();
-            nonzero = read(
-                &mut self.sd,
-                cdfs,
-                &mut self.quant,
-                levels,
-                scan,
-                tx_sz,
-                bwl,
-                eob_ctx,
-            )?;
+            nonzero = read(&mut self.sd, cdfs, &mut self.quant, levels, places, eob_ctx)?;
             self.parsed.levels.truncate(start + nonzero);
             // Every scan starts at position 0, so only the last level read may
             // be that of the DC coefficient, whose sign comes first.
@@ -464,30 +458,93 @@ struct LevelCdfs<'a> {
     br: &'a mut [[u16; 5]; 21],
 }
 
-/// Reads the levels, up to 15, of the coefficients at the positions `scan`
-/// into `quant`, last to first (5.11.39), for a transform type of class
-/// `CLASS`. Those that are not 0 also go to the start of `levels`, which is as
-/// long as `scan`: how many.
-#[allow(clippy::too_many_arguments)]
-fn read_levels<S: Symbols, const CLASS: usize>(
-    sd: &mut S,
-    cdfs: LevelCdfs<'_>,
-    quant: &mut [u8],
-    levels: &mut [Level],
-    scan: &[u16],
-    tx_sz: usize,
-    bwl: usize,
-    eob_ctx: usize,
-) -> Result<usize> {
-    let base_offsets = at(&COEFF_BASE_CTX_OFFSET, tx_sz);
-    let mut nonzero = 0;
-    let mut last = true;
-    for &pos in scan.iter().rev() {
+/// A coefficient's position, its place in `Tile::quant` and what its place
+/// adds to the contexts of `coeff_base` and `coeff_br` (8.3.2).
+#[derive(Clone, Copy)]
+struct Place(u32);
+
+impl Place {
+    fn new(pos: usize, index: usize, base: u8, br: u8) -> Place {
+        debug_assert!(pos < 1 << 10 && index < 1 << 11 && base < 1 << 6 && br < 1 << 5);
+        Place(pos as u32 | (index as u32) << 10 | u32::from(base) << 21 | u32::from(br) << 27)
+    }
+
+    #[inline]
+    fn position(self) -> usize {
+        (self.0 & 0x3FF) as usize
+    }
+
+    #[inline]
+    fn index(self) -> usize {
+        (self.0 >> 10 & 0x7FF) as usize
+    }
+
+    #[inline]
+    fn base(self) -> usize {
+        (self.0 >> 21 & 0x3F) as usize
+    }
+
+    #[inline]
+    fn br(self) -> usize {
+        (self.0 >> 27) as usize
+    }
+}
+
+/// The places of the scan (5.11.41) of each transform size and class.
+static PLACES: LazyLock<[[Vec<Place>; 3]; TX_SIZES_ALL]> = LazyLock::new(|| {
+    std::array::from_fn(|tx_sz| std::array::from_fn(|tx_class| places(tx_sz, tx_class)))
+});
+
+fn places(tx_sz: usize, tx_class: usize) -> Vec<Place> {
+    let bwl = usize::from(at(&TX_WIDTH_LOG2, at(&ADJUSTED_TX_SIZE, tx_sz).into()));
+    let offsets = at(&COEFF_BASE_CTX_OFFSET, tx_sz);
+    let tx_type = match tx_class {
+        TX_CLASS_2D => DCT_DCT,
+        TX_CLASS_HORIZ => H_DCT,
+        _ => V_DCT,
+    };
+    let place = |&pos: &u16| {
         let pos = usize::from(pos);
         let row = pos >> bwl;
         let col = pos - (row << bwl);
+        let (base, first) = match tx_class {
+            TX_CLASS_2D => (at2(&offsets, row.min(4), col.min(4)), row < 2 && col < 2),
+            TX_CLASS_HORIZ => (at(&COEFF_BASE_POS_CTX_OFFSET, col.min(2)), col == 0),
+            _ => (at(&COEFF_BASE_POS_CTX_OFFSET, row.min(2)), row == 0),
+        };
+        let br = match pos {
+            0 => 0,
+            _ if first => 7,
+            _ => 14,
+        };
+        Place::new(pos, quant_index(pos, bwl), base, br)
+    };
+    get_scan(tx_sz, tx_type).iter().map(place).collect()
+}
+
+/// A level as `Tile::quant` holds it: at most 15 in the low byte, and at most
+/// 3 in the high one, so that the levels a context adds up need no limit.
+fn both_limits(level: usize) -> u16 {
+    (level | level.min(3) << 8) as u16
+}
+
+/// Reads the levels, up to 15, of the coefficients at `places` into `quant`,
+/// last to first (5.11.39), for a transform type of class `CLASS`. Those that
+/// are not 0 also go to the start of `levels`, which is as long as `places`:
+/// how many.
+fn read_levels<S: Symbols, const CLASS: usize>(
+    sd: &mut S,
+    cdfs: LevelCdfs<'_>,
+    quant: &mut [u16],
+    levels: &mut [Level],
+    places: &[Place],
+    eob_ctx: usize,
+) -> Result<usize> {
+    let mut nonzero = 0;
+    let mut last = true;
+    for place in places.iter().rev() {
         let near = quant
-            .get_mut(quant_index(pos, bwl)..)
+            .get_mut(place.index()..)
             .and_then(|quant| quant.first_chunk_mut::<QUANT_REACH>())
             .ok_or(Error::Invalid(
                 "a coefficient is outside its transform block",
@@ -496,11 +553,11 @@ fn read_levels<S: Symbols, const CLASS: usize>(
             last = false;
             symbol(sd, cdfs.base_eob.get_mut(eob_ctx))? + 1
         } else {
-            let ctx = coeff_base_ctx::<CLASS>(near, &base_offsets, row, col);
+            let ctx = coeff_base_ctx::<CLASS>(near, *place);
             symbol(sd, cdfs.base.get_mut(ctx))?
         };
         if level > NUM_BASE_LEVELS {
-            let ctx = coeff_br_ctx::<CLASS>(near, row, col);
+            let ctx = coeff_br_ctx::<CLASS>(near, *place);
             for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
                 let coeff_br = symbol(sd, cdfs.br.get_mut(ctx))?;
                 level += coeff_br;
@@ -509,10 +566,10 @@ fn read_levels<S: Symbols, const CLASS: usize>(
                 }
             }
         }
-        near[0] = level as u8;
+        near[0] = both_limits(level);
         // Without a branch on the level, which is hard to predict.
         if let Some(to) = levels.get_mut(nonzero) {
-            *to = Level::new(pos, level as u32, false);
+            *to = Level::new(place.position(), level as u32, false);
         }
         nonzero += usize::from(level != 0);
     }
@@ -525,7 +582,7 @@ fn read_levels<S: Symbols, const CLASS: usize>(
 fn read_signs<S: Symbols>(
     sd: &mut S,
     mut dc_sign: Option<&mut [u16; 3]>,
-    quant: &mut [u8],
+    quant: &mut [u16],
     levels: &mut [Level],
     bwl: usize,
 ) -> Result<(u32, u8)> {
@@ -573,44 +630,22 @@ fn read_signs<S: Symbols>(
 /// `get_coeff_base_ctx( )` (8.3.2) for a coefficient other than the last
 /// nonzero one, from which `near` starts.
 #[inline(always)]
-fn coeff_base_ctx<const CLASS: usize>(
-    near: &[u8; QUANT_REACH],
-    offsets: &[[u8; 5]; 5],
-    row: usize,
-    col: usize,
-) -> usize {
-    let mag: u8 = at(&BASE_STEPS, CLASS)
-        .iter()
-        .map(|&step| at(near, step).min(3))
-        .sum();
-    let ctx = usize::from((mag + 1) >> 1).min(4);
-    match CLASS {
-        TX_CLASS_2D if row == 0 && col == 0 => 0,
-        TX_CLASS_2D => ctx + usize::from(at2(offsets, row.min(4), col.min(4))),
-        TX_CLASS_VERT => ctx + usize::from(at(&COEFF_BASE_POS_CTX_OFFSET, row.min(2))),
-        _ => ctx + usize::from(at(&COEFF_BASE_POS_CTX_OFFSET, col.min(2))),
+fn coeff_base_ctx<const CLASS: usize>(near: &[u16; QUANT_REACH], place: Place) -> usize {
+    if CLASS == TX_CLASS_2D && place.position() == 0 {
+        return 0;
     }
+    let steps = at(&BASE_STEPS, CLASS);
+    let mag = steps.iter().map(|&step| at(near, step)).sum::<u16>() >> 8;
+    usize::from((mag + 1) >> 1).min(4) + place.base()
 }
 
 /// The context of `coeff_br` (8.3.2) for the coefficient from which `near`
 /// starts.
 #[inline(always)]
-fn coeff_br_ctx<const CLASS: usize>(near: &[u8; QUANT_REACH], row: usize, col: usize) -> usize {
-    let mag: u8 = at(&BR_STEPS, CLASS)
-        .iter()
-        .map(|&step| at(near, step))
-        .sum();
-    let mag = usize::from((mag + 1) >> 1).min(6);
-    let first = match CLASS {
-        TX_CLASS_2D => row < 2 && col < 2,
-        TX_CLASS_HORIZ => col == 0,
-        _ => row == 0,
-    };
-    match (row, col) {
-        (0, 0) => mag,
-        _ if first => mag + 7,
-        _ => mag + 14,
-    }
+fn coeff_br_ctx<const CLASS: usize>(near: &[u16; QUANT_REACH], place: Place) -> usize {
+    let steps = at(&BR_STEPS, CLASS);
+    let mag = steps.iter().map(|&step| at(near, step)).sum::<u16>() & 0xFF;
+    usize::from((mag + 1) >> 1).min(6) + place.br()
 }
 
 /// `get_coeff_base_ctx( )` (8.3.2) for the last nonzero coefficient, as
@@ -776,7 +811,7 @@ mod tests {
         let mut base: [[u16; 5]; SIG_COEF_CONTEXTS] =
             core::array::from_fn(|i| [BASE + i as u16, 0, 0, 0, 0]);
         let mut br: [[u16; 5]; 21] = core::array::from_fn(|i| [BR + i as u16, 0, 0, 0, 0]);
-        let mut grid = vec![0u8; QUANT_SIZE];
+        let mut grid = vec![0u16; QUANT_SIZE];
         for (tx_sz, offsets) in COEFF_BASE_CTX_OFFSET.iter().enumerate() {
             let w = usize::from(at(&TX_WIDTH, tx_sz)).min(32);
             let h = usize::from(at(&TX_HEIGHT, tx_sz)).min(32);
@@ -788,6 +823,9 @@ mod tests {
                 }
                 let scan = get_scan(tx_sz, tx_type);
                 assert_eq!((scan.len(), scan[0]), (w * h, 0));
+                let places = &PLACES[tx_sz][class];
+                let positions = places.iter().map(|p| p.position() as u16);
+                assert!(positions.eq(scan.iter().copied()), "{tx_sz} {tx_type}");
                 for round in 0..60 {
                     let eob = if round == 0 {
                         w * h
@@ -814,9 +852,7 @@ mod tests {
                         cdfs,
                         &mut grid,
                         &mut levels,
-                        taken,
-                        tx_sz,
-                        bwl,
+                        &places[..eob],
                         eob_ctx,
                     )
                     .unwrap();
@@ -878,7 +914,7 @@ mod tests {
                     assert_eq!(levels, want.filter(|&(_, q)| q != 0).collect::<Vec<_>>());
                     for (pos, &level) in quant.iter().enumerate() {
                         let slot = &mut grid[quant_index(pos, bwl)];
-                        assert_eq!(i32::from(*slot), level);
+                        assert_eq!(i32::from(*slot), level | level.min(3) << 8);
                         *slot = 0;
                     }
                     assert!(grid.iter().all(|&level| level == 0));
@@ -915,7 +951,7 @@ mod tests {
         };
         let mut quant = vec![0; QUANT_SIZE];
         for &(pos, level) in levels {
-            quant[quant_index(pos, 2)] = level as u8;
+            quant[quant_index(pos, 2)] = both_limits(level as usize);
         }
         let mut levels: Vec<_> = levels
             .iter()
