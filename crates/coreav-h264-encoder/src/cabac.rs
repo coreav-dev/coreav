@@ -493,12 +493,8 @@ impl Contexts {
     }
 
     /// The rate of the significance map and levels of an 8x8 luma block in
-    /// scanning order.
-    pub(super) fn eight_rate(&self, levels: &[i32; 64]) -> u32 {
-        let mask = levels
-            .iter()
-            .enumerate()
-            .fold(0u64, |mask, (i, &level)| mask | u64::from(level != 0) << i);
+    /// scanning order, of which the bits of `mask` are not 0.
+    pub(super) fn eight_rate(&self, levels: &[i32; 64], mask: u64) -> u32 {
         if mask == 0 {
             return 0;
         }
@@ -767,7 +763,11 @@ impl Bins for Estimate<'_> {
     }
 
     fn eight(&mut self, levels: &[i32; 64]) {
-        self.rate += self.contexts.eight_rate(levels);
+        let mask = levels
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, &level)| mask | u64::from(level != 0) << i);
+        self.rate += self.contexts.eight_rate(levels, mask);
     }
 }
 

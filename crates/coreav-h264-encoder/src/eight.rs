@@ -3,8 +3,31 @@
 use super::*;
 use crate::transform8 as t8;
 
-/// The levels of each 8x8 luma block of a macroblock, in scanning order.
-type Levels = [[i32; 64]; 4];
+/// The levels of an 8x8 luma block in scanning order.
+#[derive(Clone, Copy)]
+struct Block {
+    levels: [i32; 64],
+    /// The bits of the levels that are not 0.
+    coded: u64,
+}
+
+impl Block {
+    const EMPTY: Self = Self {
+        levels: [0; 64],
+        coded: 0,
+    };
+
+    fn set(&mut self, i: usize, level: i32) -> Result<()> {
+        *self.levels.get_mut(i).ok_or(Error::Internal)? = level;
+        self.coded = self.coded & !(1 << i) | u64::from(level != 0) << i;
+        Ok(())
+    }
+
+    /// The levels that are not 0 and their places in scanning order.
+    fn iter(&self) -> impl Iterator<Item = (usize, i32)> + '_ {
+        t8::bits(self.coded).map(|i| (i, self.levels.get(i).copied().unwrap_or(0)))
+    }
+}
 
 /// The most levels refined in an 8x8 block, last in scanning order first.
 const REFINED: usize = 2;
@@ -17,7 +40,7 @@ const DENSE: u32 = 4;
 /// What the trial of the 8x8 transform reuses from macroblock to macroblock.
 pub(super) struct Eight {
     luma: Luma,
-    levels: Levels,
+    blocks: [Block; 4],
     forwards: [t8::Forward; 4],
 }
 
@@ -25,45 +48,59 @@ impl Eight {
     pub(super) fn new() -> Self {
         Self {
             luma: Luma::empty(),
-            levels: [[0; 64]; 4],
+            blocks: [Block::EMPTY; 4],
             forwards: [t8::Forward::zero(); 4],
         }
     }
 }
 
-/// The levels in scanning order of the 8x8 block `b`, which `levels` keeps
-/// in four 4x4 blocks the way clause 7.3.5.3.2 interleaves them for CAVLC.
-pub(super) fn gather(levels: &[[i32; 16]; 16], b: usize) -> Result<[i32; 64]> {
-    let mut out = [0; 64];
-    for (k, block) in levels.iter().skip(4 * b).take(4).enumerate() {
-        for (out, level) in out.iter_mut().skip(k).step_by(4).zip(t::scan(block)?) {
-            *out = level;
+/// Where four 4x4 blocks in a row keep each level of an 8x8 block in
+/// scanning order, the way clause 7.3.5.3.2 interleaves them for CAVLC.
+const PLACES: [u8; 64] = {
+    let mut places = [0; 64];
+    let mut i = 0;
+    while i < 64 {
+        #[allow(clippy::indexing_slicing)]
+        {
+            places[i] = (i % 4 * 16 + t::SCAN[i / 4]) as u8;
         }
+        i += 1;
     }
-    Ok(out)
+    places
+};
+
+/// The levels in scanning order of the 8x8 block `b` of `levels`.
+pub(super) fn gather(levels: &[[i32; 16]; 16], b: usize) -> Result<[i32; 64]> {
+    let blocks: &[i32; 64] = levels
+        .as_flattened()
+        .get(64 * b..)
+        .and_then(<[i32]>::first_chunk)
+        .ok_or(Error::Internal)?;
+    Ok(PLACES.map(|p| blocks.get(usize::from(p)).copied().unwrap_or(0)))
 }
 
-fn scatter(levels: &[i32; 64], blocks: &mut [[i32; 16]]) -> Result<()> {
-    for (k, block) in blocks.iter_mut().enumerate() {
-        for (&level, p) in levels.iter().skip(k).step_by(4).zip(t::SCAN) {
-            *block.get_mut(p).ok_or(Error::Internal)? = level;
-        }
+fn scatter(block: &Block, levels: &mut [[i32; 16]]) -> Result<()> {
+    let levels = levels.as_flattened_mut();
+    levels.fill(0);
+    for (i, level) in block.iter() {
+        let place = PLACES.get(i).map_or(0, |&p| usize::from(p));
+        *levels.get_mut(place).ok_or(Error::Internal)? = level;
     }
     Ok(())
 }
 
 /// The 8x8 blocks with levels, as CodedBlockPatternLuma.
-fn pattern(levels: &Levels) -> u8 {
-    levels.iter().enumerate().fold(0, |pattern, (b, levels)| {
-        pattern | u8::from(levels.iter().any(|&level| level != 0)) << b
+fn pattern(blocks: &[Block; 4]) -> u8 {
+    blocks.iter().enumerate().fold(0, |pattern, (b, block)| {
+        pattern | u8::from(block.coded != 0) << b
     })
 }
 
 impl Decision<'_> {
     /// Whether coding the levels of an 8x8 block, which leave `gain` less
     /// squared error than none, costs less than leaving them out.
-    fn pays(&self, levels: &[i32; 64], gain: i64) -> Result<bool> {
-        let rate = self.contexts.eight_rate(levels);
+    fn pays(&self, block: &Block, gain: i64) -> Result<bool> {
+        let rate = self.contexts.eight_rate(&block.levels, block.coded);
         Ok(self.priced(gain)? > i128::from(t::rate_weight(self.qp)?) * i128::from(rate))
     }
 
@@ -94,26 +131,27 @@ impl Decision<'_> {
             return Ok(());
         }
         let four = &candidate.luma.levels;
-        let (mut blocks, mut coded) = (0, 0);
+        let (mut some, mut coded) = (0, 0);
         for block in four {
             let levels = block
                 .iter()
                 .map(|&level| u32::from(level != 0))
                 .sum::<u32>();
-            blocks += u32::from(levels != 0);
+            some += u32::from(levels != 0);
             coded += levels;
         }
-        if blocks <= FEW && coded >= DENSE * blocks {
+        if some <= FEW && coded >= DENSE * some {
             return Ok(());
         }
         let Eight {
             luma,
-            levels,
+            blocks,
             forwards,
         } = eight;
         let quant = t8::Quant::of(self.qp)?;
+        let (index, scan) = (&*t8::INDEX, &*t8::SCAN);
         let mut gains = 0;
-        for (b, ((levels, forward), blocks)) in levels
+        for (b, ((block, forward), levels)) in blocks
             .iter_mut()
             .zip(forwards.iter_mut())
             .zip(luma.levels.chunks_exact_mut(4))
@@ -123,21 +161,20 @@ impl Decision<'_> {
             *forward = t8::forward(&self.source.0, &predicted.0, at, STRIDE)?;
             let coded = quant.coded(forward);
             let mut gain = 0;
-            *levels = [0; 64];
+            *block = Block::EMPTY;
             if coded != 0 {
-                for (level, &p) in levels.iter_mut().zip(&*t8::SCAN) {
-                    if coded >> p & 1 != 0 {
-                        *level = quant.level(forward, p)?;
-                        gain += quant.gain(forward, p, *level)?;
-                    }
+                for p in t8::bits(coded) {
+                    let level = quant.level(forward, p)?;
+                    gain += quant.gain(forward, p, level)?;
+                    block.set(usize::from(*index.get(p).ok_or(Error::Internal)?), level)?;
                 }
-                if self.pays(levels, gain)? {
+                if self.pays(block, gain)? {
                     gains += gain;
                 } else {
-                    *levels = [0; 64];
+                    *block = Block::EMPTY;
                 }
             }
-            scatter(levels, blocks)?;
+            scatter(block, levels)?;
         }
         let error = i128::from(predicted.error(self.source, 0, 0, 16)?)
             - i128::from(self.luma_error(&candidate.luma)?);
@@ -146,7 +183,7 @@ impl Decision<'_> {
         luma.eight = true;
         luma.mode = None;
         let chroma = candidate.state.cabac.patterns().1;
-        let patterns = (pattern(levels), chroma);
+        let patterns = (pattern(blocks), chroma);
         if patterns.0 == 0 {
             luma.eight = false;
         }
@@ -158,20 +195,21 @@ impl Decision<'_> {
         luma.modes = [2; 16];
         luma.dc = [0; 16];
         luma.tile.clone_from(predicted);
-        for (b, ((levels, forward), blocks)) in levels
+        for (b, ((block, forward), levels)) in blocks
             .iter_mut()
             .zip(forwards.iter())
             .zip(luma.levels.chunks_exact_mut(4))
             .enumerate()
         {
-            if levels.iter().all(|&level| level == 0) {
+            if block.coded == 0 {
                 continue;
             }
-            let (before, after) = self.refine_eight(levels, forward, quant)?;
+            let (before, after) = self.refine_eight(block, forward, quant)?;
             rate = (rate + after).wrapping_sub(before);
-            scatter(levels, blocks)?;
+            scatter(block, levels)?;
             let mut placed = [0; 64];
-            for (&level, &p) in levels.iter().zip(&*t8::SCAN) {
+            for (i, level) in block.iter() {
+                let p = *scan.get(i).ok_or(Error::Internal)?;
                 *placed.get_mut(p).ok_or(Error::Internal)? = level;
             }
             match quant.residual(&placed) {
@@ -180,7 +218,7 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
         }
-        let refined = (pattern(levels), chroma);
+        let refined = (pattern(blocks), chroma);
         luma.eight = refined.0 != 0;
         match admit(luma, &candidate.chroma, Some(inter), self.context) {
             Ok(()) => {}
@@ -205,20 +243,20 @@ impl Decision<'_> {
     /// Returns the rate of the levels before and after.
     fn refine_eight(
         &self,
-        levels: &mut [i32; 64],
+        block: &mut Block,
         forward: &t8::Forward,
         quant: &t8::Quant,
     ) -> Result<(u32, u32)> {
         let weight = i128::from(t::rate_weight(self.qp)?);
-        let before = self.contexts.eight_rate(levels);
+        let before = self.contexts.eight_rate(&block.levels, block.coded);
         let mut rate = before;
         let mut found = 0;
-        for i in (0..64).rev() {
-            if found == REFINED {
-                break;
-            }
-            let level = *levels.get(i).ok_or(Error::Internal)?;
-            if !(1..=2).contains(&level.unsigned_abs()) {
+        let mut rest = block.coded;
+        while rest != 0 && found < REFINED {
+            let i = 63 - rest.leading_zeros() as usize;
+            rest &= !(1 << i);
+            let level = *block.levels.get(i).ok_or(Error::Internal)?;
+            if level.unsigned_abs() > 2 {
                 continue;
             }
             found += 1;
@@ -229,25 +267,24 @@ impl Decision<'_> {
                 if level == kept {
                     continue;
                 }
-                *levels.get_mut(i).ok_or(Error::Internal)? = level;
-                let tried = self.contexts.eight_rate(levels);
+                block.set(i, level)?;
+                let tried = self.contexts.eight_rate(&block.levels, block.coded);
                 let gain = quant.gain(forward, p, level)? - quant.gain(forward, p, kept)?;
                 if self.priced(gain)? > weight * (i128::from(tried) - i128::from(rate)) {
                     kept = level;
                     rate = tried;
                 } else {
-                    *levels.get_mut(i).ok_or(Error::Internal)? = kept;
+                    block.set(i, kept)?;
                 }
             }
         }
         let mut gain = 0;
-        for (&level, &p) in levels.iter().zip(&*t8::SCAN) {
-            if level != 0 {
-                gain += quant.gain(forward, p, level)?;
-            }
+        for (i, level) in block.iter() {
+            let p = *t8::SCAN.get(i).ok_or(Error::Internal)?;
+            gain += quant.gain(forward, p, level)?;
         }
         if self.priced(gain)? <= weight * i128::from(rate) {
-            *levels = [0; 64];
+            *block = Block::EMPTY;
             rate = 0;
         }
         Ok((before, rate))

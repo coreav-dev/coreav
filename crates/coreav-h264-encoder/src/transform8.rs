@@ -42,6 +42,26 @@ static QUANT: LazyLock<[Quant; 52]> =
 pub(crate) static SCAN: LazyLock<[usize; 64]> =
     LazyLock::new(|| ZIGZAG_8X8.map(|p| usize::from(p % 8 * 8 + p / 8)));
 
+/// The index in [`SCAN`] of each position.
+pub(crate) static INDEX: LazyLock<[u8; 64]> = LazyLock::new(|| {
+    let mut index = [0; 64];
+    for (i, &p) in (0u8..).zip(&*SCAN) {
+        if let Some(index) = index.get_mut(p) {
+            *index = i;
+        }
+    }
+    index
+});
+
+/// The bits of `mask` that are set, lowest first.
+pub(crate) fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        let bit = mask.trailing_zeros();
+        mask &= mask.wrapping_sub(1);
+        (bit < 64).then_some(bit as usize)
+    })
+}
+
 /// The forward transform of an 8x8 residual of 8-bit samples by the matrix
 /// of 8 times clause 8.5.13's values. A coefficient is at most
 /// 255 * 64 * 64 in magnitude.
