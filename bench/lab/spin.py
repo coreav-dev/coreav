@@ -4,17 +4,17 @@ from pathlib import Path
 
 bins, work, out, gop = *map(Path, sys.argv[1:4]), sys.argv[4]
 CELLS = {'A': (640, 480), 'B': (368, 800), 'C': (480, 416), 'D': (640, 368), 'E': (640, 368)}
-ARMS = {k: (k, None) for k in ('base', 'first', 'fast', 'dense', 'one')}
+ARMS = {k: (k, None) for k in ('base', 'inline', 'simd')}
 MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
-    't1': (1, 1, 0, (22, 28), tuple(ARMS), 20),
-    't0': (0, 1, 0, (22, 28), tuple(ARMS), 16),
+    't1': (1, 1, 0, (22, 28), tuple(ARMS), 30),
+    't0': (0, 1, 0, (22, 28), tuple(ARMS), 24),
 }
 (out / 'host.txt').write_text(subprocess.run('nproc; lscpu | grep -E "Model name|Thread|L3"', shell=True, capture_output=True, text=True).stdout)
 print((out / 'host.txt').read_text(), flush=True)
 want = {}
 rng = random.Random(int.from_bytes(os.urandom(4), 'big'))
 rows = open(out / 'runs.jsonl', 'w')
-for r in range(24):
+for r in range(30):
     for mode, (threads, copies, hogs, qps, arms, rounds) in MODES.items():
         if r >= rounds:
             continue
