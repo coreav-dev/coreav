@@ -1471,7 +1471,7 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
+            --test ffmpeg_audio_options --test ffmpeg_audio_gaps --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
             --test ffmpeg_copied_video --test ffmpeg_flv \
             --target-dir target/fallback

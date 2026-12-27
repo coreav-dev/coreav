@@ -90,9 +90,13 @@ on standard error, a temporary file renamed into place, `--force`.
   is decoded. Padded laces and padded packets requiring MP3 reframing are
   refused rather than applying a Block's padding repeatedly or losing it.
   See [signed Matroska padding](matroska-audio-padding.md).
-  Timestamps do not otherwise move samples:
+  By default timestamps do not otherwise move samples (`Gaps::Join`):
   gaps between packets are not filled, overlaps not cut, which is what
-  `ffmpeg -i IN OUT.wav` writes too.
+  `ffmpeg -i IN OUT.wav` writes too. An encode asks for one of the other
+  modes, so that its audio stays with the video: `Gaps::Report` tells the
+  sink where the times jump, and `Gaps::Fill` writes silence and leaves
+  samples out ([transcode.md](transcode.md), "Gaps between the source's
+  packets").
 - **End of the file**: a demuxer error after the first packet (a truncated
   file, a damaged end) ends the stream there with a `DemuxStopped` warning
   and keeps what was decoded, as `ffmpeg` does; before the first packet it

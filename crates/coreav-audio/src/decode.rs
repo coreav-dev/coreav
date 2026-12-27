@@ -256,6 +256,9 @@ pub struct Summary {
     pub packets: u64,
     /// Samples written per channel, without the ones the sink did not want.
     pub samples: u64,
+    /// With [`Gaps::Fill`]: whether more samples were left out for overlaps
+    /// than written. The packets' times are then hardly right.
+    pub mostly_left_out: bool,
     /// Where the presented media sits in the output: the silence written
     /// for empty edits (`docs/design/audio-decode.md`, "Edit lists").
     pub timeline: Timeline,

@@ -314,6 +314,8 @@ pub struct EncodedAudio {
     pub(crate) start: u64,
     /// Samples of silence the decoder wrote for leading empty edits.
     leading_silence: u64,
+    /// [`coreav_audio::Summary::mostly_left_out`].
+    mostly_left_out: bool,
     /// The packets, back to back in `spool`. Each lasts to the start of the
     /// next one, which a gap or an overlap in the source moves.
     pub(crate) samples: Vec<AudioSample>,
@@ -366,6 +368,7 @@ impl EncodedAudio {
             input_rate: audio.sample_rate,
             start: 0,
             leading_silence: 0,
+            mostly_left_out: false,
             samples,
             packet_samples: RUN_FRAMES,
             spool: Arc::clone(&audio.spool),
@@ -815,7 +818,9 @@ pub fn encode<S: Source>(
         )
     };
     let mut gaps = timing.gaps;
-    let encoded = match attempt(0, gaps) {
+    let mut encoded = attempt(0, gaps);
+    let join = match &encoded {
+        Ok(encoded) => encoded.mostly_left_out,
         // The silence in the gaps can be what passes a limit.
         Err(
             Error::Audio(coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples))
@@ -823,12 +828,16 @@ pub fn encode<S: Source>(
                 kind: ErrorKind::Limit,
                 ..
             }),
-        ) if gaps == Gaps::Fill => {
-            gaps = Gaps::Join;
-            attempt(0, gaps)?
-        }
-        encoded => encoded?,
+        ) => true,
+        Err(_) => false,
     };
+    if join && gaps == Gaps::Fill {
+        // The next encode takes this one's spool file.
+        drop(encoded);
+        gaps = Gaps::Join;
+        encoded = attempt(0, gaps);
+    }
+    let encoded = encoded?;
     let lead = match (encode, encoded.samples.as_slice()) {
         (Encode::Opus(_), [only])
             if (timing.two_packets_if_late && encoded.start > 0)
@@ -1332,6 +1341,7 @@ fn encode_with(
             .collect(),
         packet_samples: duration,
         leading_silence: summary.timeline.start,
+        mostly_left_out: summary.mostly_left_out,
         spool: Arc::new(spool),
     })
 }
@@ -2384,7 +2394,7 @@ mod tests {
     /// An MP4 file of 500 silent mono MP3 frames at 48 kHz, and where its
     /// samples start.
     #[cfg(unix)]
-    fn mp3_movie() -> (Vec<u8>, u64) {
+    fn mp3_movie(gap: u32) -> (Vec<u8>, u64) {
         use coreav_isobmff_write::mux::{
             FileType, MovieHeader, Muxer, Sample, TrackHeader, TrackMedia,
         };
@@ -2426,7 +2436,11 @@ mod tests {
             sync: true,
             composition_offset: 0,
         };
-        for _ in 0..500 {
+        for index in 0..500 {
+            let mut sample = sample;
+            if index == 99 {
+                sample.duration += gap;
+            }
             muxer.push_sample(track, sample).unwrap();
         }
         let mut file = Vec::new();
@@ -2443,7 +2457,7 @@ mod tests {
     fn the_deadline_ends_the_decode_before_a_late_start() {
         let (dir, script) =
             ffmpeg_stand_in("late", "cat >/dev/null; printf '\\032\\105\\337\\243'");
-        let (file, samples) = mp3_movie();
+        let (file, samples) = mp3_movie(0);
         let reads = std::cell::Cell::new(0);
         let deadline = Instant::now() + Duration::from_secs(2);
         let source = Slow {
@@ -2480,6 +2494,68 @@ mod tests {
             result.err()
         );
         assert_eq!(reads.get(), 1, "reads from the deadline on");
+    }
+
+    /// Where the silence in a gap makes the audio pass a limit, it is encoded
+    /// without the silence.
+    #[cfg(unix)]
+    #[test]
+    fn a_limit_passed_with_silence_is_kept_without_it() {
+        let (dir, script) =
+            ffmpeg_stand_in("silence", "cat >/dev/null; printf '\\032\\105\\337\\243'");
+        let (file, _) = mp3_movie(100_000);
+        let settings = AacAudio {
+            stream: None,
+            bitrate: None,
+            #[cfg(feature = "input-capture")]
+            input_capture: None,
+        };
+        // The packets hold 576,000 samples.
+        for (max_output_samples, passed) in [(600_000, false), (500_000, true)] {
+            let result = encode(
+                coreav_isobmff::SliceSource::new(&file),
+                &Encode::Aac(&settings, script.clone()),
+                AudioPlacement::Source,
+                Timing {
+                    gaps: Gaps::Fill,
+                    ..Timing::default()
+                },
+                &coreav_audio::Limits {
+                    max_output_samples,
+                    ..coreav_audio::Limits::default()
+                },
+                None,
+                Instant::now() + Duration::from_secs(60),
+                &dir.join("out.mp4"),
+                1 << 20,
+            );
+            // The stand-in's output holds no packets.
+            let error = result.err().unwrap();
+            let limit = coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples);
+            let limited = matches!(&error, Error::Audio(e) if e.to_string() == limit.to_string());
+            assert_eq!(limited, passed, "{error:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Four or five packets of 960 samples after 312 of pre-skip. A packet
+    /// moves when the first sample it plays comes at or after the jump.
+    #[test]
+    fn packets_last_to_the_time_of_the_next_one() {
+        let times = |count, samples, jumps: &[(u64, i64)]| {
+            let times = super::times(count, 960, 312, samples, jumps, 1);
+            (times.durations, times.presented)
+        };
+        assert_eq!(times(4, 3000, &[]), (vec![960; 4], 3000));
+        let gap = (vec![960, 960, 1440, 960], 3480);
+        assert_eq!(times(4, 3000, &[(1700, 480)]), gap);
+        // The packets after an overlap start a sample apart until the time
+        // has caught up.
+        let overlap = (vec![960, 1, 1, 878, 960], 2000);
+        assert_eq!(times(5, 4000, &[(1000, -2000)]), overlap);
+        // A gap too long for a sample's duration is closed.
+        let closed = (vec![960; 4], 3000);
+        assert_eq!(times(4, 3000, &[(1700, 1 << 33)]), closed);
     }
 
     #[test]
@@ -2702,6 +2778,7 @@ mod tests {
                 output,
                 packets: 1,
                 samples: u64::from(sample_rate),
+                mostly_left_out: false,
                 timeline: coreav_audio::Timeline::default(),
                 warnings: Vec::new(),
             };
@@ -3041,6 +3118,7 @@ mod tests {
                             output,
                             packets: 1,
                             samples: 1100,
+                            mostly_left_out: false,
                             timeline: coreav_audio::Timeline::default(),
                             warnings: Vec::new(),
                         },

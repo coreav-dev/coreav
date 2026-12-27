@@ -1228,6 +1228,44 @@ Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 field with the pinned FFmpeg's, except the writer's name, sizes, positions
 and bit rates, and the number of samples the pinned FFmpeg decodes.
 
+### Gaps between the source's packets
+
+A recording that lost packets, or whose clock drifts, has audio packets that
+do not start where the one before ends. FFmpeg adds no silence for them. It
+gives each encoded packet the time of the source, so that the gap falls between
+two packets. MP4, M4A, Matroska and WebM outputs do the same
+(`Gaps::Report`), from `coreav ffmpeg` and from `coreav transcode`:
+
+- The decoder says before which sample the time jumps, and by how much. A
+  shift no larger than one tick of the source's clock is rounding and is
+  ignored. The distance is measured from the first packet, so ignored shifts
+  do not add up.
+- An encoded packet takes the time of the first sample it plays. FFmpeg takes
+  that of the first sample it gave to the encoder for this packet, which comes
+  after it by the encoder's delay. The one packet across an edge can therefore
+  be on the other side of it.
+- Where the source's packets overlap by more than an encoded packet lasts,
+  packets start one tick apart in MP4, and at equal times in Matroska, until
+  the time has caught up. Both programs decode every sample of such files.
+- In MP4 a sample lasts to the start of the next one. A Matroska block states
+  what it plays.
+- `-ss`, `-t` and `-to` beside an encode count time, not samples.
+
+**Ogg** cannot hold this. The position of a page grows by the samples its
+packets decode to, and a smaller step means lost packets (RFC 7845 section
+4.1). There the audio itself is kept within 20 ms of the source's times
+(`Gaps::Fill`): a longer gap becomes silence, and in an overlap the samples
+whose time has passed are left out. FFmpeg lets the position jump over a gap
+instead, which states packets that are not there.
+
+Silence counts toward `max_output_samples`, as decoded samples do. A gap that
+would pass the limit is closed. When the encode with silence fails on a limit
+that the encode without it keeps, or when more samples would be left out than
+written, the packets are joined, as they were before. No time in a file makes
+an encode fail.
+
+MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
+
 ### Source tags over 1 MiB
 
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.

@@ -606,6 +606,8 @@ pub(crate) struct Output {
     gaps: Gaps,
     /// Whether samples were left out and the output is still behind.
     late: bool,
+    /// Samples per channel left out for overlaps.
+    left_out: u64,
     /// Samples per channel of the gaps too long to keep.
     closed: u64,
     /// The samples per channel of the output the sink wants.
@@ -661,6 +663,7 @@ impl Output {
             Some(time) => self.follow(time, sink)?,
             None => 0,
         };
+        self.left_out = self.left_out.saturating_add(late.min(frames));
         let start = trim.start.saturating_add(late).min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
@@ -1101,6 +1104,7 @@ impl<'scope> Stream<'scope> {
                 sent: 0,
                 gaps: options.gaps,
                 late: false,
+                left_out: 0,
                 closed: 0,
                 wanted: 0..u64::MAX,
                 packets: 0,
@@ -1424,6 +1428,7 @@ impl<'scope> Stream<'scope> {
             output: out.output,
             packets: out.packets,
             samples: out.sent,
+            mostly_left_out: out.left_out > out.written,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,
