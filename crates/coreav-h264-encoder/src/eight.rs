@@ -9,10 +9,6 @@ type Levels = [[i32; 64]; 4];
 /// The most levels refined in an 8x8 block, last in scanning order first.
 const REFINED: usize = 2;
 
-/// Levels per coded 4x4 block from which the 8x8 transform hardly ever costs
-/// less.
-const DENSE: usize = 4;
-
 /// Bits that the 8x8 levels hardly ever save against the 4x4 ones.
 const SAVED: i128 = 64;
 
@@ -86,14 +82,6 @@ impl Decision<'_> {
             || !inter.sizes_transform()
             || candidate.state.cabac.patterns().0 == 0
         {
-            return Ok(());
-        }
-        let four = &candidate.luma.levels;
-        let blocks = four
-            .iter()
-            .filter(|block| block.iter().any(|&level| level != 0))
-            .count();
-        if nonzero(four, &ALL) >= DENSE * blocks {
             return Ok(());
         }
         let Eight {
