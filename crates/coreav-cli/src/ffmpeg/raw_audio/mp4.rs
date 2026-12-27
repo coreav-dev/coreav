@@ -122,7 +122,7 @@ fn frame_count(bytes: u64, declared: Option<u64>) -> Option<u32> {
     })
 }
 
-fn encoder_metadata() -> RawBox {
+pub(crate) fn encoder_metadata() -> RawBox {
     fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         [
             (payload.len() as u32 + 8).to_be_bytes().as_slice(),

@@ -29,7 +29,7 @@ pub(super) fn run(command: &Command) -> Result<serde_json::Value, Stop> {
             }
             // Such as a map that matches no stream.
             Stop::Refused(Refusal::Usage(message)) => message,
-            Stop::Refused(_) => return stop,
+            Stop::Refused(_) | Stop::Consumed(..) => return stop,
         };
         faulty(&message).into()
     })

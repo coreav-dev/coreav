@@ -26,6 +26,7 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | One audio stream to `.wav` or `-f wav` | Signed 16-bit little-endian PCM, the default codec for WAV |
 | One audio stream with `-f s16le` or `-f f32le` after `-i` | Registered raw PCM paths to a file or standard output |
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |
+| `-f rawvideo -pix_fmt rgb24 -s WxH` before `-i`, with `-pix_fmt yuv420p` to `.mp4` | [Raw RGB frames](#raw-rgb-video-input) from a file or standard input, encoded with libx264 |
 
 In a build with a decoder backend, it also runs a command line that encodes the video with `libx264`, through [`coreav transcode`](/commands/transcode). The build's backends decode the video, and an `x264` program encodes it, or an `ffmpeg` program built with libx264 when no `x264` program is found. In strict-safe mode no `ffmpeg` program runs: the command line needs an `x264` program and a backend other than `ffmpeg-fallback` that decodes the video, and is refused with exit status 4 otherwise ([what strict-safe mode covers](/strict-safe#what-strict-safe-mode-covers)).
 
@@ -299,6 +300,20 @@ Raw output keeps the decoder's pixel format unless `-pix_fmt` asks for `rgb24` o
 [The frame-output design note](https://github.com/coreav-dev/coreav/blob/main/docs/design/frame-output.md) records the correctness bars and limits.
 
 Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a 60-second decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink can make the next decoder call time out. The command adds no separate wall-clock deadline. Decoded bytes remain limited to 4 GiB per decoder. A failed binary-stdout write or final flush fails the command; a closed pipe exits with status 141.
+
+### Raw RGB video input
+
+Programs that draw frames can send them to `coreav ffmpeg` as packed 8-bit red, green and blue samples, and get an H.264 MP4 file. A build with a decoder backend and an `x264` or `ffmpeg` program are needed, as for other [libx264 encodes](#examples).
+
+```sh
+draw-frames | coreav ffmpeg -f rawvideo -pix_fmt rgb24 -s 640x480 -r 30 -i - -c:v libx264 -pix_fmt yuv420p output.mp4
+```
+
+Before `-i`, give the size with `-s` or `-video_size`, and the rate with `-r` or `-framerate`. Without a rate it is 25 frames a second. The width and height must be even. After `-i`, `-pix_fmt yuv420p` is required, and `-crf`, `-b:v`, `-preset`, `-g`, `-profile:v`, `-level` and `-threads` are accepted. Bytes after the last whole frame are left out, with a warning.
+
+The picture is converted to BT.601 with limited range, as FFmpeg does. Converted samples differ from FFmpeg's by at most 1 of 255 in the videos measured, so the encoded files are not identical.
+
+Other pixel formats, such as `bgr24`, other outputs, filters, seeking, limits and a second input go to the fallback. Once frames from a pipe have been encoded, a failure ends the command, because the pipe cannot be read again.
 
 ### Raw signed-16 input
 

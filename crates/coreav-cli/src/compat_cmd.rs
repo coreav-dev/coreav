@@ -171,6 +171,29 @@ fn finish_ffmpeg(
                 fallback_cmd::refuse(Tool::Ffmpeg, args, refusal, strict_safe)
             }
         }
+        Err(Stop::Consumed(refusal, bytes)) => {
+            let input = EncodedInput::create()
+                .and_then(|input| {
+                    input
+                        .unnamed()?
+                        .filled_from(&mut bytes.as_slice(), u64::MAX)
+                })
+                .and_then(EncodedInput::into_replay);
+            match input {
+                Ok((file, input)) => fallback_cmd::refuse_with_input(
+                    Tool::Ffmpeg,
+                    args,
+                    refusal,
+                    strict_safe,
+                    file,
+                    input,
+                ),
+                Err(error) => {
+                    message("ffmpeg", &format!("could not replay stdin: {error}"));
+                    ExitCode::from(EXIT_IO)
+                }
+            }
+        }
         Err(Stop::Refused(Refusal::Usage(text))) => {
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
@@ -367,7 +390,7 @@ pub fn run_ffmpeg_captured(args: &[OsString], strict_safe: StrictSafe, target: &
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
         }
-        Err(Stop::Refused(_)) => {
+        Err(Stop::Refused(_) | Stop::Consumed(..)) => {
             message(
                 "ffmpeg",
                 "input capture requires a supported native AAC encode",

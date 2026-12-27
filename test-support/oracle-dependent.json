@@ -385,6 +385,16 @@
     "pcm_beside_encoded_video_matches_the_pinned_ffmpeg",
     "unmatched_pcm_beside_video_refuses_without_touching_the_destination"
   ],
+  "crates/coreav-cli/tests/ffmpeg_raw_video.rs": [
+    "a_bit_rate_and_a_preset_reach_the_encoder",
+    "a_cut_last_frame_is_left_out_with_a_warning",
+    "a_file_and_every_name_of_the_pipe_give_the_same_bytes",
+    "an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback",
+    "matroska_output_is_left_to_the_fallback",
+    "raw_rgb_encodes_match_the_pinned_ffmpeg",
+    "the_edit_of_raw_noise_is_as_long_as_the_pinned_ffmpegs",
+    "what_is_not_native_gives_the_pinned_ffmpegs_file_and_status"
+  ],
   "crates/coreav-cli/tests/ffmpeg_several_outputs.rs": [
     "a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves",
     "a_file_created_while_the_outputs_are_written_is_kept",

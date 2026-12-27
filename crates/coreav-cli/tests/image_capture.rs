@@ -37,7 +37,9 @@ fn capture() -> Result<(), String> {
         Path::new(directory),
     )
     .map_err(|error| match error {
-        coreav_cli::ffmpeg::Stop::Refused(_) => "image capture command refused".to_owned(),
+        coreav_cli::ffmpeg::Stop::Refused(_) | coreav_cli::ffmpeg::Stop::Consumed(..) => {
+            "image capture command refused".to_owned()
+        }
         coreav_cli::ffmpeg::Stop::Failed(failure) => {
             format!("image capture failed: {}", failure.to_json())
         }
