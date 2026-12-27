@@ -7,7 +7,7 @@ use crate::transform8 as t8;
 type Levels = [[i32; 64]; 4];
 
 /// The most levels refined in an 8x8 block, last in scanning order first.
-const REFINED: usize = 2;
+const REFINED: usize = 1;
 
 /// Up to `FEW` coded 4x4 blocks with `DENSE` levels each on average hardly
 /// ever cost less with the 8x8 transform.
