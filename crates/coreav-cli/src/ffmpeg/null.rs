@@ -148,8 +148,11 @@ fn video(input: &Path, index: usize) -> Result<u64, Stop> {
     let mut headers = HeaderCheck::new(&record.data).map_err(header)?;
     let mut decoder = backend.open(&video.stream, &limits).map_err(failed)?;
     let (mut frames, mut last) = (0u64, None);
-    let mut take = |decoder: &mut dyn coreav_decode::Decoder| -> Result<(), Stop> {
-        while let Some(frame) = decoder.receive_frame().map_err(failed)? {
+    type Next = fn(
+        &mut dyn coreav_decode::Decoder,
+    ) -> Result<Option<coreav_decode::Frame>, coreav_decode::Error>;
+    let mut take = |decoder: &mut dyn coreav_decode::Decoder, next: Next| -> Result<(), Stop> {
+        while let Some(frame) = next(decoder).map_err(failed)? {
             if frame.pts.is_none() || frame.pts <= last {
                 return Err(fault("the frames are not in the order of their times"));
             }
@@ -158,11 +161,20 @@ fn video(input: &Path, index: usize) -> Result<u64, Stop> {
         }
         Ok(())
     };
+    let mut stopped = None;
     for (at, packet) in video.packets.iter().enumerate() {
-        let data = video
-            .read_packet(&mut source, at, limits.max_packet_bytes)
-            .map_err(thumbnail)?;
-        headers.access_unit(&data).map_err(header)?;
+        let read = video.read_packet(&mut source, at, limits.max_packet_bytes);
+        let checked = read.map_err(thumbnail).and_then(|data| {
+            headers.access_unit(&data).map_err(header)?;
+            Ok(data)
+        });
+        let data = match checked {
+            Ok(data) => data,
+            Err(stop) => {
+                stopped = Some(stop);
+                break;
+            }
+        };
         let packet = Packet {
             data: &data,
             pts: Some(packet.pts),
@@ -171,10 +183,14 @@ fn video(input: &Path, index: usize) -> Result<u64, Stop> {
             discard: false,
         };
         decoder.send_packet(&packet).map_err(failed)?;
-        take(decoder.as_mut())?;
+        take(decoder.as_mut(), |decoder| decoder.receive_frame())?;
+    }
+    take(decoder.as_mut(), |decoder| decoder.settled_frame())?;
+    if let Some(stop) = stopped {
+        return Err(stop);
     }
     decoder.send_eof().map_err(failed)?;
-    take(decoder.as_mut())?;
+    take(decoder.as_mut(), |decoder| decoder.receive_frame())?;
     if frames != video.packets.len() as u64 {
         return Err(fault("a packet without a picture"));
     }

@@ -1211,6 +1211,83 @@ fn a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations() {
     }
 }
 
+/// A damaged packet leaves the frames before it as they are, on every run: the
+/// first picture takes long to decode, so the damage is read before it is done.
+#[test]
+fn frames_before_a_damaged_packet_are_written_on_every_run() {
+    let Some(f) = fixture("damaged-packet") else {
+        return;
+    };
+    for reorder in ["0", "2"] {
+        let input = f.dir.join(format!("damaged{reorder}.mp4"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "12"])
+                .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+                .args(["-bf", reorder, "-b_strategy", "0"])
+                .arg(&input),
+        );
+        let packets = checked(
+            Command::new(f.oracle.ffprobe())
+                .args(["-v", "error", "-show_entries", "packet=pts,size,pos"])
+                .args(["-of", "csv=p=0"])
+                .arg(&input),
+        );
+        let packets: Vec<[usize; 3]> = (String::from_utf8(packets).unwrap().lines())
+            .map(|line| {
+                let mut fields = line.split(',').map(|field| field.parse().unwrap());
+                [(); 3].map(|()| fields.next().unwrap())
+            })
+            .collect();
+        let whole = std::fs::read(&input).unwrap();
+        for (at, header) in [(1, false), (1, true), (3, false), (3, true)] {
+            let [_, _, place] = packets[at];
+            let mut bytes = whole.clone();
+            if header {
+                bytes[place + 5..place + 8].fill(0);
+            } else {
+                bytes[place] = 0x7f;
+            }
+            std::fs::write(&input, bytes).unwrap();
+            let after = packets[at..].iter().map(|[pts, ..]| *pts).min().unwrap();
+            let before = (packets[..at].iter())
+                .filter(|[pts, ..]| *pts < after)
+                .count();
+            let case = format!("-bf {reorder}, packet {at}, header {header}");
+            let limited = |command: &mut Command, frames: usize| {
+                let command = command.arg("-i").arg(&input);
+                let command = command.args(["-frames:v", &frames.to_string()]);
+                command.args(["-f", "rawvideo", "-"]).output().unwrap()
+            };
+            let reference = checked_output(limited(
+                Command::new(f.oracle.ffmpeg()).args(["-v", "error"]),
+                before,
+            ));
+            assert_eq!(reference.len(), before * 1280 * 720 * 3 / 2, "{case}");
+            let coreav = |tool: &str| {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+                command.args(["--strict-safe", tool]);
+                command.env("COREAV_FALLBACK", f.dir.join("must-not-run"));
+                command
+            };
+            for _ in 0..4 {
+                let native = limited(&mut coreav("ffmpeg"), before);
+                assert!(checked_output(native) == reference, "{case}");
+                let more = limited(&mut coreav("ffmpeg"), before + 1);
+                assert_eq!(more.status.code(), Some(1), "{case}");
+                let listed = (coreav("ffprobe").arg("-show_frames").arg(&input))
+                    .output()
+                    .unwrap();
+                let message = String::from_utf8(listed.stderr).unwrap();
+                assert_eq!(listed.status.code(), Some(4), "{case}: {message}");
+                let named = format!("stopped at packet {}:", at + 1);
+                assert!(message.contains(&named), "{case}: {message}");
+            }
+        }
+    }
+}
+
 /// FFmpeg fills the time to a frame that one damaged composition offset puts
 /// seconds late. An offset of more than 30 hours makes it lose the times of
 /// the whole track, and then no gap may be filled.

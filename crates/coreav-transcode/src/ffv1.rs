@@ -557,11 +557,16 @@ pub fn transcode<S: Source, W: Write>(
         bytes: 0,
         deadline: end,
     };
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
         deadline(end)?;
-        let data = video
-            .read_packet(&mut source, index, decode_limits.max_packet_bytes)
-            .map_err(Error::Source)?;
+        let data = match video.read_packet(&mut source, index, decode_limits.max_packet_bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         decoder
             .send_packet(&Packet {
                 data: &data,
@@ -577,6 +582,15 @@ pub fn transcode<S: Source, W: Write>(
         {
             run.take(frame)?;
         }
+    }
+    while let Some(frame) = decoder
+        .settled_frame()
+        .map_err(|error| run.decode_error(error))?
+    {
+        run.take(frame)?;
+    }
+    if let Some(error) = unread {
+        return Err(Error::Source(error));
     }
     decoder
         .send_eof()

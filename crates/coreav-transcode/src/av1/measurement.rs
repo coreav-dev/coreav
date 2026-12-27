@@ -56,6 +56,10 @@ impl coreav_decode::Decoder for Decoder {
         result
     }
 
+    fn settle(&mut self) -> Result<(), Error> {
+        self.inner.settle()
+    }
+
     fn info(&self) -> &coreav_decode::DecoderInfo {
         self.inner.info()
     }

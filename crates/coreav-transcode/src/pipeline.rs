@@ -944,6 +944,7 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -963,7 +964,13 @@ fn execute<S: Source, W: Write>(
                 },
             )?;
         }
-        let data = video.read_packet(&mut source, index, limits.max_packet_bytes)?;
+        let data = match video.read_packet(&mut source, index, limits.max_packet_bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         decoder
             .send_packet(&Packet {
                 data: &data,
@@ -985,6 +992,12 @@ fn execute<S: Source, W: Write>(
             }
             run.take(frame)?;
         }
+    }
+    while let Some(frame) = decoder.settled_frame().map_err(Error::Decode)? {
+        run.take(frame)?;
+    }
+    if let Some(error) = unread {
+        return Err(error.into());
     }
     decoder.send_eof().map_err(Error::Decode)?;
     while let Some(frame) = decoder.receive_frame().map_err(Error::Decode)? {

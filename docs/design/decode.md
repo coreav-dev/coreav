@@ -51,6 +51,8 @@ pub trait Decoder {
     fn send_packet(&mut self, packet: &Packet<'_>) -> Result<(), Error>;
     fn send_eof(&mut self) -> Result<(), Error>;
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error>;
+    fn settle(&mut self) -> Result<(), Error> { Ok(()) }
+    fn settled_frame(&mut self) -> Result<Option<Frame>, Error>;
     fn info(&self) -> &DecoderInfo;
 }
 ```
@@ -65,9 +67,18 @@ pub trait Decoder {
   leaves waiting count against `Limits::max_pending_bytes`, so a caller
   that never receives gets an error rather than unbounded memory or a
   deadlock.
+- `settle` waits for the packets sent so far, for a backend that reads on
+  while its threads decode, and fails with the error of the first packet
+  that failed once the frames before it are received. `settled_frame` is
+  `settle` and then `receive_frame`. A caller that stops sending, at the
+  end of the stream or because it could not read a packet, takes these
+  frames first, so what it writes does not depend on how far the threads
+  are.
 - `info()` names the backend that runs and whether it is the fallback
   (section "Selection").
-- Errors: `Error { kind, message }`, with kinds `InvalidData` (the packets
+- Errors: `Error { kind, message, packet }`, where `packet` is the place
+  of the packet that failed in the order sent, if the backend tells, with
+  kinds `InvalidData` (the packets
   or the configuration), `Unsupported`, `CodecNotAllowed`, `Limit`,
   `Timeout`, `Backend` (the backend failed: a decoder error, a worker
   that exited or broke the protocol) and `Io`.

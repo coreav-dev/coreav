@@ -931,6 +931,13 @@ fn list(
                             .packet(packet, show_packets)
                             .map_err(|e| late(e, flushed))?;
                         print_ready(w, buf, sel, report, frames);
+                        // Whether a part has been written decides how a
+                        // later failure ends the command, so it must not
+                        // depend on how far the decoders are.
+                        if buf.len() + frames.waiting() * MAX_ROW > hold {
+                            frames.settle().map_err(|e| late(e, flushed))?;
+                            print_ready(w, buf, sel, report, frames);
+                        }
                     }
                     None if show_packets => {
                         print_packet(w, buf, sel, report, &packet, tb);
@@ -943,7 +950,11 @@ fn list(
                 }
                 Ok(true)
             };
-            probed.packets.visit(&payloads, &mut visit)?;
+            let read = probed.packets.visit(&payloads, &mut visit);
+            if let (Err(_), Some(frames)) = (&read, frames.as_mut()) {
+                frames.settle().map_err(|e| late(e, flushed))?;
+            }
+            read?;
         }
         if let Some(frames) = frames.as_mut() {
             frames.finish().map_err(|e| late(e, flushed))?;
@@ -1168,6 +1179,9 @@ fn print_stream(
 
 /// Bytes of a listing of frames held back before any is written.
 const HOLD: usize = 64 << 20;
+
+/// More bytes than a packet or a frame takes in any listing.
+const MAX_ROW: usize = 4 << 10;
 
 /// A refusal once part of the listing is written is an error: handing the
 /// command over then would print that part twice.

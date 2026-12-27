@@ -70,6 +70,13 @@ fn decode_error(error: coreav_decode::Error) -> Stop {
     Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(error)))
 }
 
+/// A decode error, with the number of the packet it belongs to: 0 where the
+/// decoder does not say, so that no frame is taken to come before it.
+fn damage(error: coreav_decode::Error) -> (usize, Stop) {
+    let packet = error.packet.and_then(|n| usize::try_from(n).ok());
+    (packet.unwrap_or(0), decode_error(error))
+}
+
 fn checked<T>(value: Option<T>) -> Result<T, Stop> {
     value.ok_or({
         Stop::Failed(WriteFailure::Rejected(Failure::Invalid(
@@ -612,9 +619,13 @@ pub(super) fn write(
         shape: None,
         input_shape: None,
         continuous: None,
+        taken: 0,
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
+    // What ended the decode, and the packet it is from.
+    let mut stopped = None;
+    let mut unread = None;
     let mut pending = PacketQueue {
         sizes: VecDeque::new(),
         bytes: 0,
@@ -642,18 +653,25 @@ pub(super) fn write(
         if run.complete() {
             break;
         }
-        let data = video
-            .read_packet(&mut source, index, options.decode_limits.max_packet_bytes)
-            .map_err(image_error)?;
-        decoder
-            .send_packet(&Packet {
-                data: &data,
-                pts: Some(packet.pts),
-                dts: packet.dts,
-                keyframe: packet.keyframe,
-                discard: !packet.presented,
-            })
-            .map_err(decode_error)?;
+        let read = video.read_packet(&mut source, index, options.decode_limits.max_packet_bytes);
+        let data = match read {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some((index, image_error(error)));
+                break;
+            }
+        };
+        let sent = decoder.send_packet(&Packet {
+            data: &data,
+            pts: Some(packet.pts),
+            dts: packet.dts,
+            keyframe: packet.keyframe,
+            discard: !packet.presented,
+        });
+        if let Err(error) = sent {
+            stopped = Some(damage(error));
+            break;
+        }
         pending.sent(data.len());
         while let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
             pending.retire();
@@ -662,6 +680,31 @@ pub(super) fn write(
             if run.complete() {
                 break;
             }
+        }
+    }
+    while stopped.is_none() && !run.complete() {
+        match decoder.settled_frame() {
+            Ok(Some(frame)) => run.take(frame)?,
+            Ok(None) => {
+                stopped = unread.take();
+                break;
+            }
+            Err(error) => stopped = Some(damage(error)),
+        }
+    }
+    if let Some((packet, stop)) = stopped {
+        if run.only_needs_before(packet, &video) {
+            let reopened = coreav_decode::open(
+                &video.stream,
+                &options.policy,
+                &options.decode_limits,
+                &backends.list(),
+            );
+            decoder = reopened.map_err(decode_error)?.decoder;
+            run.take_before(packet, &video, &mut source, &options, decoder.as_mut())?;
+        }
+        if !run.complete() {
+            return Err(stop);
         }
     }
     if !run.complete() {
@@ -755,7 +798,7 @@ fn check_starts<S: Source>(
     choice: Choice,
     first: usize,
 ) -> Result<(), Stop> {
-    let Some(placed) = choice.placed(video)? else {
+    let Some(placed) = choice.placed(video, 0)? else {
         return Ok(());
     };
     let counts = |packet: &StreamPacket| packet.presented && packet.pts <= placed.last;
@@ -866,16 +909,16 @@ impl Choice {
         }))
     }
 
-    /// The frames that are placed, if every packet that is presented gives
-    /// its frame.
-    fn placed(mut self, video: &VideoStream) -> Result<Option<Placed>, Stop> {
+    /// The frames that are placed after the first `taken`, which have been,
+    /// if every packet that is presented gives its frame.
+    fn placed(mut self, video: &VideoStream, taken: usize) -> Result<Option<Placed>, Stop> {
         let mut shown: Vec<i64> = (video.packets.iter())
             .filter(|p| p.presented)
             .map(|p| p.pts)
             .collect();
         shown.sort_unstable();
         let mut range = None;
-        for pts in shown {
+        for pts in shown.into_iter().skip(taken) {
             if self.complete() {
                 break;
             }
@@ -919,6 +962,8 @@ struct Run<'a> {
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
     continuous: Option<Continuous>,
+    /// Frames received.
+    taken: usize,
     #[cfg(feature = "input-capture")]
     capture: Option<super::image_capture::Recorder>,
 }
@@ -928,7 +973,62 @@ impl Run<'_> {
         self.choice.complete()
     }
 
+    /// Whether every frame still to be written is shown before packet
+    /// `damaged` and all after it, so that none depends on the damage.
+    fn only_needs_before(&self, damaged: usize, video: &VideoStream) -> bool {
+        let placed = self.choice.clone().placed(video, self.taken);
+        let Ok(Some(Placed { last, .. })) = placed else {
+            return false;
+        };
+        let mut after = video.packets.iter().skip(damaged);
+        damaged > 0 && !after.any(|p| p.presented && p.pts <= last)
+    }
+
+    /// Takes the frames that the decoder held back for their order when
+    /// packet `damaged` ended the decode: `decoder`, a new one, decodes the
+    /// packets before it as a stream of their own.
+    fn take_before<S: Source>(
+        &mut self,
+        damaged: usize,
+        video: &VideoStream,
+        source: &mut S,
+        options: &ThumbnailOptions,
+        decoder: &mut dyn coreav_decode::Decoder,
+    ) -> Result<(), Stop> {
+        let mut again = self.taken;
+        let mut packets = video.packets.iter().enumerate().take(damaged);
+        let mut ended = false;
+        while !self.complete() {
+            if let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
+                if again > 0 {
+                    again -= 1;
+                } else {
+                    self.take(frame)?;
+                }
+            } else if let Some((index, packet)) = packets.next() {
+                let data = video
+                    .read_packet(source, index, options.decode_limits.max_packet_bytes)
+                    .map_err(image_error)?;
+                let packet = Packet {
+                    data: &data,
+                    pts: Some(packet.pts),
+                    dts: packet.dts,
+                    keyframe: packet.keyframe,
+                    discard: !packet.presented,
+                };
+                decoder.send_packet(&packet).map_err(decode_error)?;
+            } else if ended {
+                break;
+            } else {
+                decoder.send_eof().map_err(decode_error)?;
+                ended = true;
+            }
+        }
+        Ok(())
+    }
+
     fn take(&mut self, frame: Frame) -> Result<(), Stop> {
+        self.taken += 1;
         let taken = self.take_frame(frame);
         self.kept_from_ffmpeg(taken)
     }
@@ -1575,6 +1675,7 @@ mod tests {
             shape: Some(original_shape),
             input_shape: Some(original_shape),
             continuous: None,
+            taken: 0,
             #[cfg(feature = "input-capture")]
             capture: None,
         };
@@ -1622,6 +1723,7 @@ mod tests {
             shape: None,
             input_shape: None,
             continuous: None,
+            taken: 0,
             #[cfg(feature = "input-capture")]
             capture: None,
         };

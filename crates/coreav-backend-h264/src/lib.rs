@@ -33,7 +33,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -249,7 +249,34 @@ struct Mark {
     discard: bool,
 }
 
+/// What failed in a packet, in the order one thread returns it: only the
+/// first failure of a packet is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    /// A NAL unit.
+    Unit,
+    /// The split of the packet into NAL units.
+    Framing,
+    /// A frame over the limits, or of a kind the boundary has no name for.
+    Frame,
+    /// A warning, in a strict decode.
+    Warning,
+}
+
+/// A frame decoded and not yet received.
+struct Ready {
+    frame: Frame,
+    /// The bytes it holds.
+    bytes: u64,
+    /// The packet that released it for output.
+    packet: u64,
+}
+
 /// The native decoder: access units in, frames out in display order.
+///
+/// Whatever the threads have finished, a caller that receives what is
+/// ready after each packet gets what one thread gives it: the frames each
+/// packet releases, up to the first packet that fails, then its error.
 ///
 /// A call that fails with a limit or a broken stream ends the decode:
 /// the pictures the decoder had finished are dropped with it, and the
@@ -275,9 +302,11 @@ struct NativeDecoder {
     /// The width and height the container declares, if it does
     /// ([`visible`]).
     shown: (Option<u32>, Option<u32>),
-    /// Frames decoded and not yet received, in display order, each with
-    /// the bytes it holds.
-    ready: VecDeque<(Frame, u64)>,
+    /// Frames decoded and not yet received, in display order.
+    ready: VecDeque<Ready>,
+    /// Failures not yet reported, by packet. A packet's own frames come
+    /// after its failure.
+    failures: BTreeMap<(u64, Stage), Error>,
     /// The packets whose pictures have not come out yet, oldest first.
     marks: VecDeque<Mark>,
     next_mark: u64,
@@ -362,6 +391,7 @@ impl NativeDecoder {
             length_size,
             shown: (stream.width, stream.height),
             ready: VecDeque::new(),
+            failures: BTreeMap::new(),
             marks: VecDeque::new(),
             next_mark: 0,
             decoded_bytes: 0,
@@ -370,10 +400,12 @@ impl NativeDecoder {
         })
     }
 
-    /// Fails on a warning of a strict decode.
-    fn check_warnings(&self) -> Result<(), Error> {
-        match self.decoder.warnings().first() {
-            Some(warning) if self.strict => Err(Error::new(
+    /// The first warning of a strict decode, as the failure it is there.
+    fn strict_warning(&self) -> Option<(u64, Error)> {
+        let (packet, warning) = self.decoder.first_warning().filter(|_| self.strict)?;
+        Some((
+            packet,
+            Error::new(
                 ErrorKind::InvalidData,
                 match warning {
                     Warning::FrameNumGap => "reference pictures are missing".to_owned(),
@@ -384,9 +416,60 @@ impl NativeDecoder {
                         "an intra prediction from samples that are not available".to_owned()
                     }
                 },
-            )),
-            _ => Ok(()),
+            ),
+        ))
+    }
+
+    /// Keeps a failure of `packet` until its turn to be reported.
+    fn fail(&mut self, packet: u64, stage: Stage, error: Error) {
+        let error = error.at_packet(packet);
+        self.failures.entry((packet, stage)).or_insert(error);
+    }
+
+    /// Takes in what a call of the decoder gave: an error, which may
+    /// belong to an earlier packet, and the pictures finished since.
+    fn note(&mut self, result: coreav_h264::Result<()>) {
+        if let Err(e) = result {
+            let packet = self.decoder.error_mark();
+            self.fail(packet, Stage::Unit, codec_error(&e));
         }
+        self.collect();
+    }
+
+    /// Waits for every packet sent, and takes in what they gave.
+    fn finish_sent(&mut self) {
+        loop {
+            let result = self.decoder.settle();
+            let settled = result.is_ok();
+            self.note(result);
+            if settled {
+                break;
+            }
+        }
+        if let Some((packet, error)) = self.strict_warning() {
+            self.fail(packet, Stage::Warning, error);
+        }
+    }
+
+    /// The first failure, once the frames before it are received, but for
+    /// the `left` frames the caller chose not to receive.
+    fn first_failure(&mut self, left: usize) -> Result<(), Error> {
+        let Some(&(packet, _)) = self.failures.keys().next() else {
+            return Ok(());
+        };
+        if self.ready.partition_point(|r| r.packet < packet) > left {
+            return Ok(());
+        }
+        let error = self.failures.pop_first().map(|(_, error)| error);
+        self.failures.retain(|(failed, _), _| *failed != packet);
+        error.map_or(Ok(()), Err)
+    }
+
+    /// Whether what `packet` gave is known, and no failure not yet
+    /// reported comes before the frames it released.
+    fn due(&self, packet: u64) -> bool {
+        self.decoder.decoding().is_none_or(|oldest| oldest > packet)
+            && self.failures.keys().next().is_none_or(|k| k.0 > packet)
     }
 
     /// Fails once the deadline has passed.
@@ -408,8 +491,13 @@ impl NativeDecoder {
     }
 
     /// Turns the pictures the decoder has finished into frames.
-    fn collect(&mut self) -> Result<(), Error> {
-        for picture in self.decoder.take_pictures() {
+    fn collect(&mut self) {
+        for (picture, packet) in self.decoder.take_released() {
+            // After a frame over the limits, the frames released with it
+            // are dropped.
+            if self.failures.contains_key(&(packet, Stage::Frame)) {
+                continue;
+            }
             // A frame carries the timestamp of the packet whose picture
             // it is (`docs/design/decode.md`), so a picture whose packet
             // is no longer known is dropped rather than returned without
@@ -424,17 +512,19 @@ impl NativeDecoder {
             if mark.discard {
                 continue;
             }
-            self.push_frame(&picture, mark.pts)?;
+            if let Err(e) = self.push_frame(&picture, mark.pts, packet) {
+                self.fail(packet, Stage::Frame, e);
+            }
         }
-        Ok(())
     }
 
-    /// One decoded picture, checked against the limits and copied into a
-    /// frame.
+    /// One decoded picture that `packet` released, checked against the
+    /// limits and copied into a frame.
     fn push_frame(
         &mut self,
         picture: &coreav_h264::Picture,
         pts: Option<i64>,
+        packet: u64,
     ) -> Result<(), Error> {
         let signal = picture.color();
         let [top, bottom] = signal.chroma_location;
@@ -505,24 +595,24 @@ impl NativeDecoder {
         }
         self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         self.pool.pending(self.pending_bytes);
-        self.ready.push_back((
-            Frame {
+        self.ready.push_back(Ready {
+            frame: Frame {
                 pts,
                 color,
                 pixels: Pixels::Cpu(picture),
             },
             bytes,
-        ));
+            packet,
+        });
         Ok(())
     }
 
-    /// Decodes the NAL units of one access unit, and returns the first
-    /// error.
+    /// Decodes the NAL units of the access unit of `packet`.
     ///
     /// Every NAL unit is decoded and the access unit ended even after one
-    /// fails. With threads the decoder reports a slice's error from a later
-    /// call than the one that sent it — possibly a NAL unit of a later
-    /// packet — so stopping at the first error would leave out NAL units
+    /// fails. With threads the decoder reports an error from a later call
+    /// than the one that sent the NAL unit, possibly one of a later packet,
+    /// so stopping at the first error would leave out NAL units
     /// depending on how far the threads had got, and a caller that carries
     /// on would get other frames than with one thread.
     ///
@@ -530,11 +620,8 @@ impl NativeDecoder {
     /// NAL unit, not once the packet is done: a packet may carry many
     /// pictures, and the decoder would hold every one released meanwhile,
     /// beyond what its memory budget counts. The frames wait for the
-    /// caller within `max_pending_bytes`. The first error of the frames,
-    /// if there is one, comes after the decoding's; a frame over the
-    /// limits drops the frames after it that the same NAL unit released,
-    /// not the rest of the packet's.
-    fn decode_access_unit(&mut self, data: &[u8]) -> Result<(), Error> {
+    /// caller within `max_pending_bytes`.
+    fn decode_access_unit(&mut self, packet: u64, data: &[u8]) -> Result<(), Error> {
         if self.one_idr {
             let admit = self.one_idr_admission;
             let limits = &self.limits;
@@ -542,35 +629,22 @@ impl NativeDecoder {
                 .decode_one_idr_with(data, self.length_size, |geometry| {
                     admit.map_or(Ok(()), |admit| admit(geometry, limits))
                 })
-                .map_err(|e| Error::new(kind_of(&e), e.to_string()))?;
-            return self.collect();
+                .map_err(|e| codec_error(&e))?;
+            self.collect();
+            return Ok(());
         }
-        let mut first = Ok(());
-        let mut framed = Ok(());
-        let mut note = |this: &mut Self, result: coreav_h264::Result<()>| {
-            if let Err(e) = result {
-                if first.is_ok() {
-                    first = Err(Error::new(kind_of(&e), e.to_string()));
-                }
-            }
-            if let Err(e) = this.collect() {
-                if framed.is_ok() {
-                    framed = Err(e);
-                }
-            }
-        };
         match self.length_size {
             Some(size) => {
                 for unit in coreav_h264::length_prefixed(data, size) {
                     match unit {
                         Ok(unit) => {
                             let result = self.decoder.decode_nal(unit);
-                            note(self, result);
+                            self.note(result);
                         }
                         // The framing is broken: nothing after it can be
                         // found.
                         Err(e) => {
-                            note(self, Err(e));
+                            self.fail(packet, Stage::Framing, codec_error(&e));
                             break;
                         }
                     }
@@ -579,7 +653,7 @@ impl NativeDecoder {
             None => {
                 for unit in coreav_h264::annex_b(data) {
                     let result = self.decoder.decode_nal(unit);
-                    note(self, result);
+                    self.note(result);
                 }
             }
         }
@@ -587,8 +661,8 @@ impl NativeDecoder {
         // here: its frame is ready without waiting for the packet after
         // it.
         let result = self.decoder.end_access_unit();
-        note(self, result);
-        first.and(framed)
+        self.note(result);
+        Ok(())
     }
 }
 
@@ -609,6 +683,7 @@ impl Decoder for NativeDecoder {
                     "a packet after the end of the stream",
                 ));
             }
+            let left = self.ready.iter().take_while(|r| self.due(r.packet)).count();
             let mark = self.next_mark;
             self.next_mark = self.next_mark.wrapping_add(1);
             self.decoder.set_mark(mark);
@@ -620,8 +695,13 @@ impl Decoder for NativeDecoder {
                 pts: packet.pts,
                 discard: packet.discard,
             });
-            self.decode_access_unit(packet.data)?;
-            self.check_warnings()
+            self.decode_access_unit(mark, packet.data)?;
+            // Nothing is gained by reading on past a failure: waiting
+            // here keeps the failures not yet reported few.
+            if !self.failures.is_empty() || self.strict_warning().is_some() {
+                self.finish_sent();
+            }
+            self.first_failure(left)
         })();
         if self.one_idr && result.is_err() {
             self.one_idr_failed = true;
@@ -642,14 +722,16 @@ impl Decoder for NativeDecoder {
         self.check_deadline()?;
         if !self.eof {
             self.eof = true;
-            // With threads, an error of a slice not reported yet comes
-            // from here (`coreav_h264::Decoder::flush`).
-            let flushed = self
-                .decoder
-                .flush()
-                .map_err(|e| Error::new(kind_of(&e), e.to_string()));
-            let collected = self.collect();
-            let result = flushed.and(collected).and_then(|()| self.check_warnings());
+            // With threads, an error not reported yet comes from here,
+            // before the frames not received yet: a caller that wants
+            // those first calls `settled_frame`.
+            // The frames after it are received whatever failed.
+            self.finish_sent();
+            self.decoder.set_mark(self.next_mark);
+            let flushed = self.decoder.flush();
+            self.note(flushed);
+            let failures = std::mem::take(&mut self.failures);
+            let result = failures.into_values().next().map_or(Ok(()), Err);
             if self.one_idr && result.is_err() {
                 self.one_idr_failed = true;
                 self.ready.clear();
@@ -662,7 +744,10 @@ impl Decoder for NativeDecoder {
 
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {
         self.check_deadline()?;
-        let Some((frame, bytes)) = self.ready.pop_front() else {
+        if !self.ready.front().is_some_and(|r| self.due(r.packet)) {
+            return Ok(None);
+        }
+        let Some(Ready { frame, bytes, .. }) = self.ready.pop_front() else {
             return Ok(None);
         };
         self.pending_bytes = self.pending_bytes.saturating_sub(bytes);
@@ -670,9 +755,23 @@ impl Decoder for NativeDecoder {
         Ok(Some(frame))
     }
 
+    fn settle(&mut self) -> Result<(), Error> {
+        self.check_deadline()?;
+        if self.one_idr || self.eof {
+            return Ok(());
+        }
+        self.finish_sent();
+        self.first_failure(0)
+    }
+
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+}
+
+/// A decoder's error as the boundary's.
+fn codec_error(e: &coreav_h264::Error) -> Error {
+    Error::new(kind_of(e), e.to_string())
 }
 
 /// The threads to decode with where the caller does not say: the host's
