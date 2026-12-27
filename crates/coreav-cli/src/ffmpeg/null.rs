@@ -212,7 +212,15 @@ fn audio(command: &Command, input: &Path, index: usize) -> Result<u64, Stop> {
     };
     let summary = coreav_audio::decode(source, &options, &limits, &mut Discard)
         .map_err(|e| Stop::Failed(WriteFailure::from(e)))?;
-    if let Some(warning) = summary.warnings.first() {
+    // Some writers leave the default of 2 in the sample entry beside a mono
+    // configuration, which is the one that counts. A packet that widens such
+    // a stream to stereo has failed before.
+    let template = coreav_audio::Warning::ContainerMismatch {
+        field: "channels",
+        container: 2,
+        codec: 1,
+    };
+    if let Some(warning) = summary.warnings.iter().find(|w| **w != template) {
         return Err(Refusal::NotNative(NotNative::property(
             "-f null with audio that does not decode without a fault",
             format!(

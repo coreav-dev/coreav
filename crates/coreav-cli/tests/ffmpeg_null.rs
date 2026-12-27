@@ -134,6 +134,37 @@ fn a_clean_input_is_decoded_natively() {
     assert!(!Path::new(&unwritten).exists());
 }
 
+#[test]
+fn a_mono_stream_whose_box_keeps_the_default_of_two_channels_is_clean() {
+    let files = Files::new("mono");
+    let source = files.source();
+    // From ADTS, the configuration has nothing after the channels, as the
+    // one of Apple's encoder.
+    let bare = files.make("mono.aac", &["-i", &source, "-vn", "-ac", "1"]);
+    let mono = files.make("mono.m4a", &["-i", &bare, "-c", "copy"]);
+    let changed = files.changed("default.m4a", &mono, |bytes| {
+        let at = find(bytes, b"mp4a") + 24;
+        assert_eq!(bytes[at..at + 2], [0, 1]);
+        bytes[at + 1] = 2;
+    });
+    for args in [
+        &["-i", &changed, "-f", "null", "-"][..],
+        &["-xerror", "-i", &changed, "-f", "null", "-"],
+    ] {
+        for command in [native(), ffmpeg()] {
+            let output = run(command, args);
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        }
+    }
+    let damaged = files.changed("damaged.m4a", &changed, |bytes| {
+        let at = find(bytes, b"mdat") + 200;
+        bytes[at..at + 100].fill(0xff);
+    });
+    let args = ["-xerror", "-i", &damaged, "-f", "null", "-"];
+    assert_eq!(run(native(), &args).status.code(), Some(4));
+}
+
 /// A fault: its name, what it does to a file, and what the refusal says.
 type Fault = (&'static str, fn(&mut Vec<u8>), &'static str);
 
