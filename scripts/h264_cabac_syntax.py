@@ -2,7 +2,7 @@
 """Reads CABAC slice data of I, P and B slices (Rec. ITU-T H.264 (08/2024)
 clauses 7.3.4, 7.3.5 and 9.3) as the native H.264 encoder writes it: frame
 macroblocks of 8-bit 4:2:0 pictures, one reference picture in each list, no
-I_PCM, no 8x8 transform, a fixed QP, and B macroblocks that are skipped,
+I_PCM, an 8x8 transform in inter macroblocks only, a fixed QP, and B macroblocks that are skipped,
 direct or one 16x16 partition. It is written from the specification for the
 conformance checks, which also decode every stream with three decoders; it
 returns what those checks need of each macroblock (its type, partitions,
@@ -46,6 +46,7 @@ DIRECT_VECTORS = 8
 REF_IDX = 54
 MVD, QP_DELTA, CHROMA_MODE, PREVIOUS_MODE, REMAINING_MODE = (40, 47), 60, 64, 68, 69
 CBP_LUMA, CBP_CHROMA, CODED_BLOCK, SIGNIFICANT, LAST, LEVEL = 73, 77, 85, 105, 166, 227
+TRANSFORM_SIZE, SIGNIFICANT_8X8, LAST_8X8, LEVEL_8X8 = 399, 402, 417, 426
 # ctxBlockCat: Intra16x16DCLevel, Intra16x16ACLevel, LumaLevel4x4, ChromaDCLevel, ChromaACLevel.
 LUMA_DC, LUMA_AC, LUMA, CHROMA_DC, CHROMA_AC = range(5)
 MAX_COEFFICIENTS = (16, 15, 16, 4, 15)
@@ -83,6 +84,8 @@ def spec_tables(path=TABLES):
                       ('last', 'BLOCK_CAT_OFFSET_LAST_SIGNIFICANT_COEFF_FLAG'),
                       ('level', 'BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1')):
         tables[key] = numbers(name, 14)
+    for key, name in (('significant8', 'SIG_CTX_INC_8X8_FRAME'), ('last8', 'LAST_CTX_INC_8X8')):
+        tables[key] = numbers(name, 64)
     for name, rows, fields, sizes in (('COEFF_TOKEN', 6, 4, [62] * 4 + [14, 30]),
                                       ('TOTAL_ZEROS_4X4', 15, 3, [16 - i for i in range(15)]),
                                       ('TOTAL_ZEROS_CHROMA_DC_2X2', 3, 3, [4 - i for i in range(3)]),
@@ -224,6 +227,7 @@ class Mb:
     def __init__(self, skip=False, intra=False, intra4=False, cbp=0, chroma_mode=0, direct=False):
         self.skip, self.intra, self.intra4, self.cbp, self.chroma_mode = skip, intra, intra4, cbp, chroma_mode
         self.direct = direct
+        self.eight = False
         self.coded = set()
         self.mvd = [[[0, 0] for _ in range(16)] for _ in range(2)]
         # The 8x8 blocks that predict from list 0 with a reference index above 0.
@@ -251,11 +255,15 @@ def _flag(mb, key, intra):
 
 
 class Slice:
-    def __init__(self, data, tables, qp, p_slice, mbw, mbh, b_slice=False, active=1):
+    def __init__(self, data, tables, qp, p_slice, mbw, mbh, b_slice=False, active=1, eight=False):
         self.engine = Engine(data, tables, qp, 1 if p_slice or b_slice else 0)
         # The active entries of a P slice's list 0, and each ref_idx_l0 read.
         self.active = active
         self.references = []
+        # transform_8x8_mode_flag, and each transform_size_8x8_flag read of an
+        # inter macroblock.
+        self.eight = eight
+        self.sizes = []
         self.tables = tables
         self.p_slice = p_slice and not b_slice
         self.b_slice = b_slice
@@ -361,12 +369,16 @@ class Slice:
                     (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, block)
                     self.vector(mb, 0, component, (na, ba), (nb, bb), x, y, w, h)
             cbpy, cbpc = self.pattern(mb, left, top)
+            if cbpy and not any(subtypes):
+                self.transform_size(mb, left, top)
         else:
             i16_mode, cbpy, cbpc = self.intra_type(left, top)
             intra16 = i16_mode is not None
             mb.intra4 = not intra16
             mode = 'I_16x16' if intra16 else 'I_4x4'
             if not intra16:
+                if self.eight and self.engine.decision(TRANSFORM_SIZE + self.size_context(left, top)):
+                    raise ValueError('Intra 8x8 is outside the encoder syntax')
                 for _ in range(16):
                     if not e.decision(PREVIOUS_MODE):
                         for _ in range(3):
@@ -404,8 +416,21 @@ class Slice:
                         for component in (0, 1):
                             self.vector(mb, chosen, component, (na, ba), (nb, bb), x, y, w, h)
         cbpy, cbpc = self.pattern(mb, left, top)
+        if cbpy:
+            self.transform_size(mb, left, top)
         self.coded(mb, False, cbpy, cbpc, left, top)
         return mb, mode, count, ()
+
+    @staticmethod
+    def size_context(left, top):
+        return sum(int(n is not None and n.eight) for n in (left, top))
+
+    def transform_size(self, mb, left, top):
+        """transform_size_8x8_flag of an inter macroblock whose partitions are
+        all at least 8x8, when the picture parameter set allows it."""
+        if self.eight:
+            mb.eight = bool(self.engine.decision(TRANSFORM_SIZE + self.size_context(left, top)))
+            self.sizes.append(mb.eight)
 
     def reference(self, mb, left, top, x, y, w, h):
         """ref_idx_l0 of the macroblock partition at 4x4 block (`x`, `y`),
@@ -483,6 +508,11 @@ class Slice:
             x = blk // 4 % 2 * 2 + blk % 2
             y = blk // 8 * 2 + blk // 2 % 2
             block = y * 4 + x
+            if mb.eight:
+                if blk % 4 == 0:
+                    self.block_8x8()
+                mb.coded.add(('y', block))
+                continue
             (na, ba), (nb, bb) = _luma_neighbours(mb, left, top, block)
             inc = _flag(na, ('y', ba), mb.intra) + 2 * _flag(nb, ('y', bb), mb.intra)
             if self.block(LUMA_AC if intra16 else LUMA, inc):
@@ -515,13 +545,32 @@ class Slice:
                     break
         else:
             significant += 1
-        base = LEVEL + t['level'][category]
+        self.levels(LEVEL + t['level'][category], significant, 4 - (category == CHROMA_DC))
+        return 1
+
+    def block_8x8(self):
+        """residual_block_cabac of an 8x8 luma block, which has no
+        coded_block_flag in 4:2:0."""
+        e, t = self.engine, self.tables
+        significant = 0
+        for i in range(63):
+            if e.decision(SIGNIFICANT_8X8 + t['significant8'][i]):
+                significant += 1
+                if e.decision(LAST_8X8 + t['last8'][i]):
+                    break
+        else:
+            significant += 1
+        self.levels(LEVEL_8X8, significant, 4)
+
+    def levels(self, base, significant, limit):
+        """coeff_abs_level_minus1 and coeff_sign_flag of `significant` levels."""
+        e = self.engine
         ones = greater = 0
         for _ in range(significant):
             value = 0
             if e.decision(base + (0 if greater else min(4, 1 + ones))):
                 value = 1
-                context = base + 5 + min(4 - (category == CHROMA_DC), greater)
+                context = base + 5 + min(limit, greater)
                 while value < 14 and e.decision(context):
                     value += 1
                 if value == 14:
@@ -532,7 +581,6 @@ class Slice:
             e.bypass()
             if value >= 1 << 16:
                 raise ValueError('coefficient level outside the encoder range')
-        return 1
 
 
 def strip_zero_words(nal):
