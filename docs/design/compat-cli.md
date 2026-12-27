@@ -1518,8 +1518,13 @@ source shows it within the range, to half a tick, the packets shown must be
 those of `ffmpeg`'s clip, and the clip oracle judges the rest. A range that
 presents no video is refused. Where the rest of the range cannot be written
 because its audio is damaged or a limit is exceeded, the audio starts and ends
-with the video, so such a command neither fails nor goes to `ffmpeg`. An error
-from reading the input is reported.
+with the video, so such a command neither fails nor goes to `ffmpeg`. That
+second clip, and the one of a range that turns out to hold no video, is
+counted from the first audio or video and is `clip_mp4`'s, so the source is
+read for at most two clips. An error from reading the input is reported.
+With B pictures `ffmpeg` can also keep a few pictures that are shown after
+the end of the range (black box: 22 for `-t 1.145` where 20 are shown before
+it), and CoreAV leaves them out.
 
 A clip without video is not snapped: it presents the range exactly, through
 an edit list in the audio's media timescale, from one frame of pre-roll

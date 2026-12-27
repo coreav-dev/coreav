@@ -1565,6 +1565,16 @@ pub fn plan(
             };
         }
         let (video, audio) = one_video_one_audio()?;
+        let starts = report.streams.get(video).and_then(|stream| {
+            Rational::new(entry_micros(&stream.entries, "start_time")?, 1_000_000)
+        });
+        let without_video = starts
+            .zip(end)
+            .is_some_and(|(starts, end)| starts.checked_lt(end) == Some(false));
+        let ((start, end), otherwise) = match otherwise {
+            Some(counted) if without_video => (counted, None),
+            otherwise => ((start, end), otherwise),
+        };
         return Ok(Job::Clip(
             ClipOptions {
                 video: VideoChoice::Stream(video),
@@ -3081,6 +3091,21 @@ fn plan_admitted(
     }
     let admitted: Vec<Report> = reports.iter().map(Report::for_copy).collect();
     match plan(&admitted) {
+        // A clip names both itself, so that its source is read twice at most.
+        Ok(Job::Clip(main, counted)) => {
+            let counted = counted.unwrap_or((main.start, main.end));
+            Ok(match stated {
+                Ok(Job::Clip(clip, _)) => (Job::Clip(clip, Some(counted)), None),
+                _ => (Job::Clip(main, Some(counted)), None),
+            })
+        }
+        Ok(Job::AudioClip(main, counted)) => {
+            let counted = counted.unwrap_or((main.start, main.end));
+            Ok(match stated {
+                Ok(Job::AudioClip(clip, _)) => (Job::AudioClip(clip, Some(counted)), None),
+                _ => (Job::AudioClip(main, Some(counted)), None),
+            })
+        }
         Ok(job) if job.copies() => {
             let corrected = stated.ok().filter(|other| *other != job);
             Ok((job, corrected))
@@ -3130,7 +3155,7 @@ fn clip_or<T>(
                 ..
             }))),
             Some(otherwise),
-        ) if !begun.begun => clip(otherwise, out),
+        ) if !begun.begun && otherwise != range => clip(otherwise, out),
         (clipped, _) => clipped,
     }
 }
@@ -3479,20 +3504,21 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         )
         .map(|summary| crate::extract::document(&summary)),
         Job::Clip(options, otherwise) => {
-            let clip = |(start, end), out: &mut dyn Write| {
-                let options = ClipOptions {
-                    start,
-                    end,
-                    ..*options
-                };
-                if command.input_seek.is_some() {
-                    crate::clip::run_input_seek(input, &options, &allowlist, out)
-                } else {
-                    crate::clip::run_range(input, &options, &allowlist, out)
-                }
+            let of = |(start, end)| ClipOptions {
+                start,
+                end,
+                ..*options
             };
-            clip_or((options.start, options.end), *otherwise, out, clip)
-                .map(|summary| crate::clip::document(&summary))
+            let range = (options.start, options.end);
+            if command.input_seek.is_some() {
+                clip_or(range, *otherwise, out, |range, out| {
+                    crate::clip::run_input_seek(input, &of(range), &allowlist, out)
+                })
+            } else {
+                let otherwise = of(otherwise.unwrap_or(range));
+                crate::clip::run_range(input, options, &otherwise, &allowlist, out)
+            }
+            .map(|summary| crate::clip::document(&summary))
         }
         Job::AudioClip(options, otherwise) => {
             let clip = |(start, end), out: &mut dyn Write| {

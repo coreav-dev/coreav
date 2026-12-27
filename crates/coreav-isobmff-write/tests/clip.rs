@@ -722,6 +722,7 @@ fn range(source: &[u8], options: &ClipOptions) -> (ClipSummary, Vec<u8>, Vec<(f6
         &Limits::default(),
         &Allowlist::default(),
         options,
+        options,
         &mut out,
     )
     .unwrap();
@@ -802,11 +803,13 @@ fn a_range_from_the_start_of_the_audio_keeps_its_priming() {
         (&between, q(477_007, 1_000_000), 1, 0.0),
     ] {
         let mut out = Vec::new();
+        let options = options(start, Some(q(1, 1)));
         let summary = clip_mp4_range(
             SliceSource::new(source),
             &Limits::default(),
             &Allowlist::default(),
-            &options(start, Some(q(1, 1))),
+            &options,
+            &options,
             &mut out,
         )
         .unwrap();
@@ -854,6 +857,19 @@ fn a_range_starts_late_video_with_several_edits_on_its_clock() {
 }
 
 #[test]
+fn a_range_keeps_its_first_audio_beside_several_edits_on_part_of_a_tick() {
+    // 503 ms are 6438.4 ticks of the video, so its lead is rounded.
+    for lead in [500, 503] {
+        let mut video = ibbp_video(50, 25);
+        video.edits = vec![(lead, -1), (400, 1024), (200, -1), (1000, 1024 + 12_800)];
+        let source = movie(&[video, aac_audio(120, vec![(2500, 2112)])]);
+        let (summary, _, spans) = range(&source, &options(q(0, 1), Some(q(1, 1))));
+        assert_eq!(summary.audio.unwrap().first_sample, 1, "{lead}");
+        near(&spans[1..], &[(0.0, 1.0)]);
+    }
+}
+
+#[test]
 fn a_range_past_a_limit_is_the_clip() {
     let mut video = ibbp_video(25, 25);
     video.edits = vec![(200, 1024), (100, -1), (400, 1024 + 5120)];
@@ -870,7 +886,7 @@ fn a_range_past_a_limit_is_the_clip() {
         let input = || SliceSource::new(&source);
         let all = Allowlist::default();
         let (mut out, mut video) = (Vec::new(), Vec::new());
-        let range = clip_mp4_range(input(), &limits, &all, &options, &mut out);
+        let range = clip_mp4_range(input(), &limits, &all, &options, &options, &mut out);
         let clip = clip_mp4(input(), &limits, &all, &options, &mut video);
         assert_eq!(range.is_ok(), clip.is_ok(), "{max_sample_work}: {range:?}");
         let kind = match range {
@@ -898,6 +914,7 @@ fn a_range_with_damaged_audio_after_the_video_is_the_clip() {
             SliceSource::new(&source),
             &Limits::default(),
             &Allowlist::default(),
+            &options,
             &options,
             &mut out,
         )
@@ -966,6 +983,7 @@ fn a_range_reports_a_failed_read_and_never_starts_again_after_writing() {
             out: Vec::new(),
             armed: &armed,
         };
+        let options = options(q(0, 1), None);
         let result = clip_mp4_range(
             WrongOnce {
                 data: SliceSource::new(source),
@@ -974,13 +992,112 @@ fn a_range_reports_a_failed_read_and_never_starts_again_after_writing() {
             },
             &Limits::default(),
             &Allowlist::default(),
-            &options(q(0, 1), None),
+            &options,
+            &options,
             &mut out,
         );
         assert!(matches!(result, Err(ExtractError::Source(_))), "{result:?}");
         let headers = out.out.windows(4).filter(|kind| kind == b"ftyp").count();
         assert_eq!(headers, usize::from(!before_writing));
     }
+}
+
+/// A source that counts how often it is asked for its length and for bytes,
+/// and fails one of these reads.
+struct Counted<'a> {
+    data: SliceSource<'a>,
+    calls: &'a Cell<(usize, usize)>,
+    fails: usize,
+}
+
+impl Counted<'_> {
+    fn read(&mut self, offset: u64) -> Result<(), Error> {
+        let (lengths, reads) = self.calls.get();
+        self.calls.set((lengths, reads + 1));
+        if reads == self.fails {
+            return Err(Error::Truncated { offset });
+        }
+        Ok(())
+    }
+}
+
+impl Source for Counted<'_> {
+    fn len(&mut self) -> Result<u64, Error> {
+        let (lengths, reads) = self.calls.get();
+        self.calls.set((lengths + 1, reads));
+        self.data.len()
+    }
+
+    fn read_exact_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        self.read(offset)?;
+        self.data.read_exact_at(offset, bytes)
+    }
+
+    fn read_append(&mut self, offset: u64, len: usize, bytes: &mut Vec<u8>) -> Result<(), Error> {
+        self.read(offset)?;
+        self.data.read_append(offset, len, bytes)
+    }
+}
+
+#[test]
+fn a_range_reports_a_failure_of_any_read() {
+    let samples = movie(&[ibbp_video(25, 25), aac_audio(100, vec![(2000, 2112)])]);
+    let fragmented = fragmented_video("IPPIPP");
+    for source in [&samples, &fragmented] {
+        let mut fails = 0;
+        loop {
+            let calls = Cell::new((0, 0));
+            let source = Counted {
+                data: SliceSource::new(source),
+                calls: &calls,
+                fails,
+            };
+            let (limits, all) = (Limits::default(), Allowlist::default());
+            let range = options(q(0, 1), None);
+            let result = clip_mp4_range(source, &limits, &all, &range, &range, &mut Vec::new());
+            if calls.get().1 <= fails {
+                result.unwrap();
+                break;
+            }
+            assert!(
+                matches!(result, Err(ExtractError::Source(Error::Truncated { .. }))),
+                "read {fails}: {result:?}"
+            );
+            fails += 1;
+        }
+        assert!(fails > 0);
+    }
+}
+
+#[test]
+fn a_range_without_video_is_read_once_for_each_range() {
+    let source = movie(&[ibbp_video(25, 25), aac_audio(100, vec![(2000, 2112)])]);
+    let (limits, all) = (Limits::default(), Allowlist::default());
+    let past = options(q(5, 1), None);
+    let whole = options(q(0, 1), None);
+    let run = |range: &ClipOptions, otherwise: Option<&ClipOptions>| {
+        let calls = Cell::new((0, 0));
+        let input = Counted {
+            data: SliceSource::new(&source),
+            calls: &calls,
+            fails: usize::MAX,
+        };
+        let mut out = Vec::new();
+        let result = match otherwise {
+            Some(other) => clip_mp4_range(input, &limits, &all, range, other, &mut out),
+            None => clip_mp4(input, &limits, &all, range, &mut out),
+        };
+        (result, calls.get(), out)
+    };
+    let (refused, once, _) = run(&past, None);
+    assert!(matches!(
+        refused,
+        Err(ExtractError::Source(Error::Unsupported { .. }))
+    ));
+    assert_eq!(run(&past, Some(&past)), (refused, once, Vec::new()));
+    let (clipped, other, bytes) = run(&whole, None);
+    let both = (once.0 + other.0, once.1 + other.1);
+    assert_eq!(run(&past, Some(&whole)), (clipped, both, bytes));
 }
 
 #[test]

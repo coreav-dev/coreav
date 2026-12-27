@@ -36,11 +36,11 @@ AUDIO_START = re.compile(r"audio: \d+ output samples differ from the source's at
 ROUNDED = Fraction(1, 1_000_000)
 
 
-def times(ffprobe, path, kind, zero=Fraction(0)):
-    """When the packets of a file's first stream of a kind are shown, in
-    order, how many more are not shown, and the length of a tick."""
+def times(ffprobe, path, stream, zero=Fraction(0)):
+    """When the packets of a stream, given as ffprobe selects it, are shown,
+    in order, how many more are not shown, and the length of a tick."""
     import clip_check
-    found = clip_check.ffprobe_json(ffprobe, '-select_streams', f'{kind[0]}:0', '-show_packets', '-show_entries',
+    found = clip_check.ffprobe_json(ffprobe, '-select_streams', str(stream), '-show_packets', '-show_entries',
                                     'packet=pts,flags:stream=time_base', str(path))
     if not found['streams']:
         return [], 0, Fraction(0)
@@ -124,7 +124,7 @@ def ranges(record, tools):
         kind, start, end, base = source[stream['stream_index']]
         start, end = max(start - zero, 0), end - zero
         if kind == 'audio' and whole:
-            packets = times(tools['ffprobe'], record['source'], kind, -zero)[0]
+            packets = times(tools['ffprobe'], record['source'], stream['stream_index'], -zero)[0]
             start = max(min((at for at in packets if at >= -ROUNDED), default=start), 0)
         found.append((kind, start, end if last is None else min(end, last), empty, empty + length, base / 2))
     return found
@@ -144,8 +144,8 @@ def against_ffmpeg(record, tools):
                           timeout=copy_check.TIMEOUT).returncode != 0:
             return []
         for kind, _, end, _, _, half in ranges(record, tools):
-            ours, hidden, _ = times(tools['ffprobe'], record['output'], kind, zero)
-            wanted, _, base = times(tools['ffprobe'], theirs, kind, requested)
+            ours, hidden, _ = times(tools['ffprobe'], record['output'], f'{kind[0]}:0', zero)
+            wanted, _, base = times(tools['ffprobe'], theirs, f'{kind[0]}:0', requested)
             if kind == 'video' and not wanted:
                 continue
             tick = base + ROUNDED

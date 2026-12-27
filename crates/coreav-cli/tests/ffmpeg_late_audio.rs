@@ -226,6 +226,84 @@ fn a_cut_counts_from_a_subtitle_or_chapter_ahead() {
     }
 }
 
+/// `ffprobe` states the streams of a file with fragments before it has read
+/// all of them, and so without the start of text that it has not reached.
+#[test]
+fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
+    let fixture = fixture("fragments");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:02,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let chapter = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=a\n";
+    std::fs::write(dir.join("chapter.txt"), chapter).unwrap();
+    let audio = ["-itsoffset", "0.3", "-i", "clean.mp4"];
+    let subtitle = &["-i", "text.srt", "-c:s", "mov_text"][..];
+    let chapters = &["-i", "chapter.txt"][..];
+    let written = "frag_keyframe+empty_moov";
+    let delayed = "frag_keyframe+delay_moov";
+    // The text, whether audio comes too, the pictures of a fragment, those of
+    // a second, the video's timescale, the flags and the start of the file.
+    for (text, sound, pictures, rate, timescale, flags, starts) in [
+        (subtitle, false, "20", "30", "15360", written, "0.000000"),
+        (subtitle, false, "21", "30", "15360", written, "0.066667"),
+        (subtitle, false, "40", "60", "1500", written, "0.000000"),
+        (subtitle, false, "41", "60", "1500", written, "0.033333"),
+        (chapters, false, "25", "30", "15360", written, "0.066667"),
+        (subtitle, false, "25", "30", "15360", delayed, "0.000000"),
+        (subtitle, true, "25", "30", "15360", delayed, "0.000000"),
+        (chapters, true, "25", "30", "15360", delayed, "0.300000"),
+    ] {
+        let video = format!("testsrc2=size=64x48:rate={rate}:duration=2");
+        let late = if flags == delayed { "0.4" } else { "0" };
+        let mut args = vec!["-itsoffset", late, "-f", "lavfi", "-i", &video];
+        if sound {
+            args.extend(audio);
+        }
+        let (input, codec) = text.split_at(2);
+        args.extend(input);
+        let last = if sound { "2" } else { "1" };
+        args.extend(["-map", "0"]);
+        if sound {
+            args.extend(["-map", "1"]);
+        }
+        if codec.is_empty() {
+            args.extend(["-map_chapters", last]);
+        } else {
+            args.extend(["-map", last]);
+            args.extend(codec);
+        }
+        let frames = if flags == delayed { "0" } else { "2" };
+        args.extend(["-c:v", "libx264", "-c:a", "copy", "-sc_threshold", "0"]);
+        args.extend(["-g", pictures, "-bf", frames, "-movflags", flags]);
+        args.extend(["-video_track_timescale", timescale, "source.mp4"]);
+        ffmpeg(dir, &args);
+        let case = format!("{pictures} {timescale} {flags} {text:?} {sound}");
+        let listing = |program: &mut Command, entries: &str, file: &str| {
+            let args = ["-count_packets", "-show_entries", entries];
+            let listed = probe(program, dir, &args, file);
+            let media = listed.lines().filter(|line| !line.starts_with("data"));
+            media.collect::<Vec<_>>().join("\n")
+        };
+        let theirs = || Command::new(test_oracle::require().ffprobe());
+        let mut mine = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        mine.arg("ffprobe");
+        let entries = "stream=codec_type,start_pts,start_time:format=start_time,duration";
+        let stated = listing(&mut theirs(), entries, "source.mp4");
+        assert!(stated.contains(&format!("\n{starts},")), "{case}: {stated}");
+        assert_eq!(listing(&mut mine, entries, "source.mp4"), stated, "{case}");
+        let copy = ["-i", "source.mp4", "-t", "1.02", "-c", "copy", "-sn"];
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{case}: {result:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        let entries = "stream=codec_type,start_time";
+        assert_eq!(
+            listing(&mut theirs(), entries, "mine.mp4"),
+            listing(&mut theirs(), entries, "theirs.mp4"),
+            "{case}"
+        );
+    }
+}
+
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.
 fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;

@@ -115,6 +115,30 @@ class GeneratedRecords(unittest.TestCase):
                 found = checker.against_ffmpeg(other, self.tools)
                 self.assertTrue(any(message.startswith('audio: ') for message in found), found)
 
+    def test_a_clip_starts_where_its_own_audio_stream_does(self):
+        import subprocess
+        make = [self.tools['ffmpeg'], '-nostdin', '-v', 'error']
+        args = ['-i', 'INPUT', '-ss', '0.145', '-map', '0:v', '-map', '0:a:1', '-c', 'copy', 'OUTPUT']
+        with tempfile.TemporaryDirectory() as temporary:
+            source, output = (str(Path(temporary) / name) for name in ('in.mp4', 'out.mp4'))
+            tones = [part for rate in (32000, 48000) for part in ('-f', 'lavfi', '-i', f'sine=r={rate}:d=2')]
+            subprocess.run([*make, '-itsoffset', '0.5', '-f', 'lavfi', '-i', 'testsrc2=s=96x64:r=25:d=2', *tones,
+                            '-map', '0', '-map', '1', '-map', '2', '-c:v', 'mpeg4', '-c:a', 'aac', source], check=True)
+            subprocess.run([*make, *({'INPUT': source, 'OUTPUT': output}.get(a, a) for a in args)], check=True)
+            start = ratio('0.145')
+            row = record('0.145', '0.145', None, source=source, output=output, args=args)
+            row['detail'] = {
+                'streams': [{'kind': kind, 'stream_index': index, 'first_sample': first,
+                             'samples': len(checker.times(self.tools['ffprobe'], output, f'{kind[0]}:0')[0])}
+                            for kind, index, first in (('video', 0, 0), ('audio', 2, 8))],
+                'start': {'requested': start, 'snapped': {'ticks': start, 'timescale': 1}},
+                'end': {'requested': None, 'written': {'ticks': ratio('2.5'), 'timescale': 1}}}
+            self.assertTrue(checker.applies(row, self.tools))
+            self.assertEqual(flac_concat_ci.current_oracle(row, self.tools), [])
+            row['detail']['streams'][1]['stream_index'] = 1
+            found = flac_concat_ci.current_oracle(row, self.tools)
+            self.assertTrue(any(message.startswith('audio starts at') for message in found), found)
+
     def test_a_clip_with_other_edits_or_bytes_fails(self):
         import clip_check
         for row in (self.late, self.long):

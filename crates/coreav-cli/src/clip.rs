@@ -70,6 +70,7 @@ pub fn run<W: Write>(
 pub fn run_range<W: Write>(
     path: &Path,
     options: &ClipOptions,
+    otherwise: &ClipOptions,
     allowlist: &Allowlist,
     out: W,
 ) -> Result<ClipSummary, ClipFailure> {
@@ -79,6 +80,7 @@ pub fn run_range<W: Write>(
         &Limits::default(),
         allowlist,
         options,
+        otherwise,
         out,
     )?)
 }

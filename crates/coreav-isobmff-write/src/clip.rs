@@ -59,7 +59,8 @@ pub fn clip_mp4<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, Kind::Video)
+    let kind = Kind::Video;
+    clip_mp4_inner(source, limits, allowlist, options, out, kind, &mut false)
 }
 
 /// Copies an input-seek interval only when native clipping preserves its
@@ -75,23 +76,28 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
     options: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
-    clip_mp4_inner(source, limits, allowlist, options, out, Kind::InputSeek)
+    let kind = Kind::InputSeek;
+    clip_mp4_inner(source, limits, allowlist, options, out, kind, &mut false)
 }
 
 /// [`clip_mp4`] with all of the range, as FFmpeg copies it, where the video
 /// covers less of it than the audio does. Where the first sync sample that
 /// can start the video is presented after `options.start`, the output's time
 /// 0 is `options.start` and the video starts later, with an empty edit. The
-/// audio then starts with the first packet that starts there or later. It lasts to `options.end`, or to its own end without one, also
-/// where the video ends earlier. [`ClipSummary::snapped_start`] is the
-/// output's time 0. Where a limit, damaged audio after the video or a break
-/// in its times refuses that before anything is written, the clip is
-/// [`clip_mp4`]'s, with the limits anew. An error of `source` is returned.
+/// audio then starts with the first packet that starts there or later. It
+/// lasts to `options.end`, or to its own end without one, also where the
+/// video ends earlier. [`ClipSummary::snapped_start`] is the output's time
+/// 0. Where a limit, damaged audio after the video or a break in its times
+/// refuses that before anything is written, the clip is [`clip_mp4`]'s of
+/// `otherwise`, with the limits anew. So it is where the range has no video and
+/// `otherwise` is another one. An error of `source` is returned. The source is
+/// read for at most two clips.
 pub fn clip_mp4_range<S: Source, W: Write>(
     source: S,
     limits: &Limits,
     allowlist: &Allowlist,
     options: &ClipOptions,
+    otherwise: &ClipOptions,
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
     let mut source = Watched {
@@ -99,6 +105,7 @@ pub fn clip_mp4_range<S: Source, W: Write>(
         failed: false,
     };
     let mut out = Started { out, any: false };
+    let mut placed = false;
     let range = clip_mp4_inner(
         &mut source,
         limits,
@@ -106,10 +113,12 @@ pub fn clip_mp4_range<S: Source, W: Write>(
         options,
         &mut out,
         Kind::Range,
+        &mut placed,
     );
+    let again = placed || otherwise != options;
     match range {
-        Err(ExtractError::Source(_)) if !out.any && !source.failed => {
-            clip_mp4_inner(source, limits, allowlist, options, out.out, Kind::Video)
+        Err(ExtractError::Source(_)) if again && !out.any && !source.failed => {
+            clip_mp4(source, limits, allowlist, otherwise, out.out)
         }
         range => range,
     }
@@ -130,6 +139,28 @@ impl<S: Source> Source for Watched<S> {
         self.source
             .read_exact_at(offset, buf)
             .inspect_err(|_| self.failed = true)
+    }
+
+    fn will_read(&mut self, offset: u64, len: u64) {
+        self.source.will_read(offset, len);
+    }
+
+    fn release(&mut self) {
+        self.source.release();
+    }
+
+    fn read_append(&mut self, offset: u64, len: usize, buf: &mut Vec<u8>) -> Result<(), Error> {
+        self.source
+            .read_append(offset, len, buf)
+            .inspect_err(|_| self.failed = true)
+    }
+
+    fn will_read_regions(&mut self, regions: &[(u64, u64)]) {
+        self.source.will_read_regions(regions);
+    }
+
+    fn wants_regions(&mut self) -> bool {
+        self.source.wants_regions()
     }
 }
 
@@ -161,6 +192,8 @@ enum Kind {
     InputSeek,
 }
 
+/// Clips as `kind` says. `placed` is set once the video's place in the clip is
+/// known: what fails before that fails for every kind.
 fn clip_mp4_inner<S: Source, W: Write>(
     source: S,
     limits: &Limits,
@@ -168,6 +201,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     options: &ClipOptions,
     mut out: W,
     kind: Kind,
+    placed: &mut bool,
 ) -> Result<ClipSummary, ExtractError> {
     let input_seek = kind == Kind::InputSeek;
     let mut source = source;
@@ -220,6 +254,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         limits,
         &mut budget,
     )?;
+    *placed = true;
     let late = kind == Kind::Range && lt(start_v, plan.zero)?;
     if late {
         // With several edits, every edit is a whole number of movie ticks:
@@ -248,7 +283,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
                     .map(|end| scale(end, ta, video.timescale))
                     .transpose()?,
                 if late {
-                    FirstAudio::Whole
+                    FirstAudio::Whole(scale(start_v, ta, video.timescale)?)
                 } else {
                     FirstAudio::WithPreRoll
                 },
@@ -2484,9 +2519,10 @@ enum FirstAudio {
     /// At the clip's start, with one sample of pre-roll before the first one
     /// presented.
     WithPreRoll,
-    /// With the first sample that starts in the clip, as `ffmpeg` copies
-    /// from a time on. The pre-roll is kept only before the track's start.
-    Whole,
+    /// With the first sample that starts at this time or later, in audio media
+    /// ticks, as `ffmpeg` copies from a time on. The pre-roll is kept only
+    /// before the track's start.
+    Whole(Rational),
 }
 
 /// Listing 1 for the audio: the samples presented in the clip
@@ -2512,10 +2548,10 @@ fn plan_audio<'a, S: Source>(
     let start_floor = scaled.floor(clip_start)?;
     let whole = match begin {
         FirstAudio::WithPreRoll => None,
-        FirstAudio::Whole => {
+        FirstAudio::Whole(start) => {
             // `ffmpeg` rounds a packet's time to a whole media tick, and a
             // start to a whole microsecond, which can be one later.
-            let from = add(clip_start, scale(MICROSECOND_BEFORE, track.timescale, 1)?)?;
+            let from = add(start, scale(MICROSECOND_BEFORE, track.timescale, 1)?)?;
             let from = add(Rational::from_int(ceil(from)?), HALF_TICK_BEFORE)?;
             let begins = scaled.ceil(from)?;
             lt(timeline.window()?.0, from)?.then_some(begins)
