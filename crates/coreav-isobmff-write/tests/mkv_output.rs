@@ -28,6 +28,7 @@ fn options() -> OutputOptions<'static> {
         streams: None,
         metadata: None,
         origin: Rational::from_int(0),
+        unknown_shape: false,
     }
 }
 fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {

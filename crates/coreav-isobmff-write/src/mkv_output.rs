@@ -36,6 +36,9 @@ pub struct OutputOptions<'a> {
     /// The time in seconds of the source that becomes 0 in the output. It
     /// moves the copied packets, not the replaced streams or the chapters.
     pub origin: Rational,
+    /// Whether a replaced video whose sample entry states no pixel shape is
+    /// written as one of unknown shape, not as square.
+    pub unknown_shape: bool,
 }
 
 /// Tags, each a name and its text.
@@ -65,7 +68,7 @@ pub struct SourceStream {
     pub flags: Flags,
     /// The width and height of a pixel in relation to each other, or nothing
     /// where neither the container nor the stream says.
-    pub shape: Option<(u32, u32)>,
+    pub shape: Option<(u64, u64)>,
 }
 
 /// One chapter of a source.
@@ -279,7 +282,10 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let mut replacement_headers = Vec::new();
     if let Some(v) = &replacements.video {
         metadata.track(v.sample_entry.len(), 3, 0, 0)?;
-        replacement_headers.push((v.stream_index, config::entry(v.sample_entry, false)?));
+        replacement_headers.push((
+            v.stream_index,
+            config::replacement(v.sample_entry, false, options.unknown_shape)?,
+        ));
     }
     if let Some(a) = &replacements.audio {
         if replacement_headers
@@ -489,7 +495,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         } = &mut header.media
         {
             if let Some(source) = source {
-                *display = config::shown(source.shape, (*width, *height));
+                // A shape past 64 bits leaves what the container states.
+                *display = config::shown(source.shape, (*width, *height)).unwrap_or(*display);
             }
             if options.doc_type == DocType::Webm {
                 *display = config::in_pixels(*display, (*width, *height));

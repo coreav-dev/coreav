@@ -2101,7 +2101,7 @@ fn transcode_job(
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.
-fn shape(video: &Stream) -> Option<(u32, u32)> {
+fn shape<T: std::str::FromStr>(video: &Stream) -> Option<(T, T)> {
     let mut entries = video.entries.iter();
     let (_, value) = entries.find(|(name, _)| *name == "sample_aspect_ratio")?;
     let Value::Str(ratio) = value else {
@@ -3449,6 +3449,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                     streams: Some(streams.clone()),
                     metadata: Some(metadata),
                     origin: *origin,
+                    unknown_shape: false,
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),

@@ -39,33 +39,38 @@ pub(super) fn codec_id(id: &str) -> Result<CodecId, Error> {
     })
 }
 
-/// How a copied picture is shown whose pixels have this shape.
-pub(super) fn shown(shape: Option<(u32, u32)>, (width, height): (u32, u32)) -> Display {
+/// How a copied picture is shown whose pixels have this shape, unless the
+/// reduced ratio is past 64 bits.
+pub(super) fn shown(shape: Option<(u64, u64)>, (width, height): (u32, u32)) -> Option<Display> {
     let Some((h, v)) = shape.filter(|(h, v)| *h > 0 && *v > 0) else {
-        return Display::Unknown;
+        return Some(Display::Unknown);
     };
     if h == v {
-        return Display::Encoded;
+        return Some(Display::Encoded);
     }
     let (w, h) = (
-        u64::from(width) * u64::from(h),
-        u64::from(height) * u64::from(v),
+        u128::from(width) * u128::from(h),
+        u128::from(height) * u128::from(v),
     );
     let (mut divisor, mut rest) = (w, h);
     while rest != 0 {
         (divisor, rest) = (rest, divisor % rest);
     }
     let divisor = divisor.max(1);
-    Display::Ratio(w / divisor, h / divisor)
+    let (w, h) = (u64::try_from(w / divisor), u64::try_from(h / divisor));
+    Some(Display::Ratio(w.ok()?, h.ok()?))
 }
 
 /// The same in pixels, the only unit that WebM has: the encoded height, and
-/// the width that goes with it to the nearest pixel, as FFmpeg writes it.
+/// the width that goes with it to the nearest pixel, as FFmpeg writes it. A
+/// width past 64 bits stays a ratio, which the writer refuses.
 pub(super) fn in_pixels(display: Display, (width, height): (u32, u32)) -> Display {
     match display {
         Display::Ratio(w, h) if h > 0 => {
             let (w, h, height) = (u128::from(w), u128::from(h), u128::from(height));
-            let shown = u64::try_from((2 * height * w + h) / (2 * h)).unwrap_or(u64::MAX);
+            let Ok(shown) = u64::try_from((2 * height * w + h) / (2 * h)) else {
+                return display;
+            };
             if shown == u64::from(width) {
                 Display::Encoded
             } else {
@@ -74,6 +79,17 @@ pub(super) fn in_pixels(display: Display, (width, height): (u32, u32)) -> Displa
         }
         Display::Unknown => Display::Encoded,
         display => display,
+    }
+}
+
+/// Marks the shape of a sample entry as unknown that only its H.264 or HEVC
+/// stream can state.
+pub(super) fn unstated(header: &mut Track, aspect: Option<(u32, u32)>) {
+    let stream = matches!(header.codec, CodecId::H264 | CodecId::Hevc);
+    if let Media::Video { display, .. } = &mut header.media {
+        if stream && aspect.is_none_or(|aspect| aspect == (0, 0)) {
+            *display = Display::Unknown;
+        }
     }
 }
 
@@ -98,7 +114,6 @@ pub(super) fn description(
                     width.checked_mul(a).ok_or_else(overflow)?.into(),
                     height.checked_mul(b).ok_or_else(overflow)?.into(),
                 ),
-                None if matches!(codec, CodecId::H264 | CodecId::Hevc) => Display::Unknown,
                 _ => Display::Encoded,
             },
         }
@@ -205,7 +220,13 @@ pub(super) fn opus_duration(header: &[u8]) -> Result<u64, Error> {
     ns_u(u64::from(samples), 48_000)
 }
 
-pub(super) fn entry(entry: &[u8], audio: bool) -> Result<Track, Error> {
+pub(super) fn entry(bytes: &[u8], audio: bool) -> Result<Track, Error> {
+    replacement(bytes, audio, false)
+}
+
+/// The header of a replaced track. With `unknown_shape`, a video entry that
+/// states no pixel shape is one of unknown shape instead of square.
+pub(super) fn replacement(entry: &[u8], audio: bool, unknown_shape: bool) -> Result<Track, Error> {
     let codec = match entry.get(4..8) {
         Some(b"avc1" | b"avc3") => CodecId::H264,
         Some(b"hvc1" | b"hev1") => CodecId::Hevc,
@@ -276,6 +297,9 @@ pub(super) fn entry(entry: &[u8], audio: bool) -> Result<Track, Error> {
         None,
         config,
     )?;
+    if unknown_shape {
+        unstated(&mut header, aspect);
+    }
     if let Media::Video { colour: c, .. } = &mut header.media {
         let signalled = match codec {
             CodecId::H264 => {

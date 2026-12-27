@@ -522,7 +522,7 @@ pub(super) fn matroska<S: Source>(
 /// The header `write_output` builds for a copied ISO track. One mapping,
 /// shared with the encode preflight.
 pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track, Error> {
-    config::description(
+    let mut header = config::description(
         config::iso_codec(d.codec)?,
         d.width
             .zip(d.height)
@@ -534,7 +534,9 @@ pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track
         d.codec_config
             .as_ref()
             .map_or(&[][..], |c| c.data.as_slice()),
-    )
+    )?;
+    config::unstated(&mut header, d.pixel_aspect);
+    Ok(header)
 }
 
 /// The sampling-frequency refusal `write_output` raises. A replaced track
