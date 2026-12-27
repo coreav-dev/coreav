@@ -1398,13 +1398,10 @@ fn shown_start<S: Source>(
     };
     let mut skipped = 0;
     for packet in packets.iter().skip(1) {
-        let size = u64::from(packet.size).min(limits.max_packet_bytes);
-        let mut sample = vec![0; usize::try_from(size).unwrap_or(0)];
-        if let Err(error) = source.read_exact_at(packet.offset, &mut sample) {
-            quiet(error)?;
-            break;
-        }
-        if !super::video::hevc_skipped_leading(&hvcc.data, &sample) {
+        let read =
+            |at: u64, head: &mut [u8]| source.read_exact_at(packet.offset.saturating_add(at), head);
+        let leading = super::video::hevc_skipped_leading_at(&hvcc.data, packet.size.into(), read);
+        if !leading.or_else(|error| quiet(error).map(|()| false))? {
             break;
         }
         skipped += 1;

@@ -603,25 +603,24 @@ pub(super) fn write(
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
-    let mut pending = PacketQueue {
-        sizes: VecDeque::new(),
-        bytes: 0,
-        budget: options.decode_limits.max_pending_bytes / 4,
-    };
+    let mut pending = decoder.queue(options.decode_limits.max_pending_bytes / 4);
     let mut progress = Instant::now();
     for (index, packet) in video.packets.iter().enumerate() {
         if run.complete() {
             break;
         }
-        while decoder.queues && pending.full() && !run.complete() {
+        while let Some(queue) = pending.as_mut().filter(|queue| queue.full()) {
+            if run.complete() {
+                break;
+            }
             match decoder.receive()? {
                 Some(frame) => {
                     run.take(frame)?;
-                    pending.retire();
+                    queue.retire();
                     progress = Instant::now();
                 }
                 None if progress.elapsed() >= Duration::from_secs(5) => {
-                    pending.clear();
+                    queue.clear();
                     progress = Instant::now();
                 }
                 None => std::thread::sleep(Duration::from_millis(1)),
@@ -643,9 +642,13 @@ pub(super) fn write(
                 discard: !packet.presented,
             })
             .map_err(decode_error)?;
-        pending.sent(data.len());
+        if let Some(queue) = &mut pending {
+            queue.sent(data.len());
+        }
         while let Some(frame) = decoder.receive()? {
-            pending.retire();
+            if let Some(queue) = &mut pending {
+                queue.retire();
+            }
             progress = Instant::now();
             run.take(frame)?;
             if run.complete() {
@@ -1135,6 +1138,14 @@ impl Decoding {
         }
     }
 
+    fn queue(&self, budget: u64) -> Option<PacketQueue> {
+        self.queues.then(|| PacketQueue {
+            sizes: VecDeque::new(),
+            bytes: 0,
+            budget,
+        })
+    }
+
     fn receive(&mut self) -> Result<Option<Frame>, Stop> {
         let Some(frame) = self.inner.receive_frame().map_err(decode_error)? else {
             return Ok(None);
@@ -1438,23 +1449,31 @@ mod tests {
         }
     }
 
+    fn endless(isolation: Isolation, packets: usize) -> Decoding {
+        let info = coreav_decode::DecoderInfo {
+            backend: coreav_decode::BackendKind::Native,
+            isolation,
+            decoder: "endless".to_owned(),
+        };
+        Decoding::new(Box::new(Endless(info)), packets, 5 * 24)
+    }
+
     #[test]
     fn more_frames_than_packets_end_at_the_first_limit() {
-        let decoding = |packets| {
-            let info = coreav_decode::DecoderInfo {
-                backend: coreav_decode::BackendKind::Native,
-                isolation: Isolation::InProcess,
-                decoder: "endless".to_owned(),
-            };
-            Decoding::new(Box::new(Endless(info)), packets, 5 * 24)
-        };
-        let frames = |mut decoder: Decoding| {
+        let frames = |packets| {
+            let mut decoder = endless(Isolation::InProcess, packets);
             std::iter::from_fn(|| decoder.receive().ok().flatten())
                 .take(100)
                 .count()
         };
-        assert_eq!(frames(decoding(2)), 5);
-        assert_eq!(frames(decoding(8)), 8);
+        assert_eq!(frames(2), 5);
+        assert_eq!(frames(8), 8);
+    }
+
+    #[test]
+    fn only_a_sandboxed_decoder_keeps_a_packet_queue() {
+        assert!(endless(Isolation::InProcess, 1).queue(1).is_none());
+        assert!(endless(Isolation::Sandboxed, 1).queue(1).is_some());
     }
 
     #[test]

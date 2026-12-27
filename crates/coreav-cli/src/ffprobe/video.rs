@@ -477,24 +477,48 @@ fn hrd(b: &mut Bits<'_>) -> Option<()> {
 /// picture (H.265 7.4.2.2, `nal_unit_type` 8 and 9). `hvcc` is the track's
 /// configuration record.
 pub fn hevc_skipped_leading(hvcc: &[u8], frame: &[u8]) -> bool {
-    let (Some(1), Some(lengths)) = (hvcc.first(), hvcc.get(21)) else {
-        return false;
+    let read = |at: u64, head: &mut [u8]| {
+        let at = usize::try_from(at).map_err(|_| ())?;
+        let bytes = frame.get(at..).and_then(|rest| rest.get(..head.len()));
+        head.copy_from_slice(bytes.ok_or(())?);
+        Ok::<_, ()>(())
     };
-    let length_size = usize::from(lengths & 3) + 1;
-    let mut rest = frame;
-    loop {
-        let Some((prefix, unit)) = rest.split_at_checked(length_size) else {
-            return false;
-        };
-        let len = prefix
-            .iter()
-            .fold(0usize, |len, b| (len << 8) | usize::from(*b));
-        match unit.first().map(|header| (header >> 1) & 0x3F) {
-            Some(8 | 9) => return true,
-            None | Some(..32) => return false,
-            Some(_) => rest = unit.get(len..).unwrap_or_default(),
+    hevc_skipped_leading_at(hvcc, frame.len() as u64, read).unwrap_or(false)
+}
+
+/// [`hevc_skipped_leading`] for a frame of `size` bytes that `read` reads from
+/// an offset. It reads only the headers of the units before the first slice,
+/// and at most 1,024 of them.
+pub fn hevc_skipped_leading_at<E>(
+    hvcc: &[u8],
+    size: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<(), E>,
+) -> Result<bool, E> {
+    let (Some(1), Some(lengths)) = (hvcc.first(), hvcc.get(21)) else {
+        return Ok(false);
+    };
+    let mut head = [0; 5];
+    let Some(head) = head.get_mut(..usize::from(lengths & 3) + 2) else {
+        return Ok(false);
+    };
+    let mut at = 0u64;
+    for _ in 0..1024 {
+        if at.saturating_add(head.len() as u64) > size {
+            break;
         }
+        read(at, head)?;
+        let Some((header, prefix)) = head.split_last() else {
+            break;
+        };
+        match (header >> 1) & 0x3F {
+            8 | 9 => return Ok(true),
+            ..32 => break,
+            _ => {}
+        }
+        let len = prefix.iter().fold(0, |len, b| (len << 8) | u64::from(*b));
+        at = at.saturating_add(prefix.len() as u64).saturating_add(len);
     }
+    Ok(false)
 }
 
 /// An `hvcC` record's first sequence parameter set.
@@ -1129,6 +1153,42 @@ mod tests {
         assert_eq!(b.ue(), Some(1));
         assert_eq!(b.ue(), Some(2));
         assert_eq!(b.ue(), Some(3));
+    }
+
+    #[test]
+    fn a_leading_picture_is_found_by_unit_headers_alone() {
+        let mut hvcc = [0; 23];
+        hvcc[0] = 1;
+        hvcc[21] = 3;
+        let message = vec![39 << 1; 200_000];
+        for (kind, leading) in [(8, true), (9, true), (1, false), (21, false)] {
+            let mut frame = Vec::new();
+            for unit in [&message[..], &[kind << 1, 1, 0]] {
+                frame.extend(u32::try_from(unit.len()).unwrap().to_be_bytes());
+                frame.extend(unit);
+            }
+            assert_eq!(hevc_skipped_leading(&hvcc, &frame), leading);
+            let mut read = 0;
+            let found = hevc_skipped_leading_at(&hvcc, frame.len() as u64, |at, head| {
+                read += head.len();
+                let at = usize::try_from(at).unwrap();
+                head.copy_from_slice(&frame[at..at + head.len()]);
+                Ok::<_, ()>(())
+            });
+            assert_eq!((found, read), (Ok(leading), 10));
+        }
+        let endless = [0, 0, 0, 1, 39 << 1].repeat(5000);
+        let mut reads = 0;
+        let found = hevc_skipped_leading_at(&hvcc, endless.len() as u64, |_, head| {
+            reads += 1;
+            head.copy_from_slice(&endless[..head.len()]);
+            Ok::<_, ()>(())
+        });
+        assert_eq!((found, reads), (Ok(false), 1024));
+        assert_eq!(
+            hevc_skipped_leading_at(&hvcc, 9, |_, _| Err("lost")),
+            Err("lost")
+        );
     }
 
     #[test]
