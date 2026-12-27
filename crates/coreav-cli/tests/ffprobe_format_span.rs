@@ -413,6 +413,106 @@ fn fragmented_cuts_print_the_pinned_start_and_duration() {
     assert!(early > 20, "{early} cuts start before 0");
 }
 
+/// With reordered frames the last index of the video ends before its last
+/// fragment does. `ffprobe` reads that fragment when it comes before the last
+/// index of the sound, or to list or count the packets.
+#[test]
+fn tracks_in_separate_fragments_print_the_pinned_duration() {
+    let dir = FixtureDir::new("separate");
+    let video = ["-g", "12", "-x264-params", "scenecut=0:b-adapt=0:bframes=2"];
+    long_clip(&dir.0, "reordered.mp4", &video, "aac");
+    for (flags, read, ticks) in [
+        ("dash+delay_moov", &[][..], "26112\n2.040000\n"),
+        ("dash+delay_moov", &["-count_packets"], "26624\n2.040000\n"),
+        ("dash+delay_moov+separate_moof", &[], "26624\n2.080000\n"),
+    ] {
+        let cut = dir.0.join("cut.mp4");
+        let made = Command::new(test_oracle::require().ffmpeg())
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(dir.0.join("reordered.mp4"))
+            .args(["-t", "2", "-c", "copy", "-frag_duration", "120000"])
+            .args(["-movflags", flags])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let printed = |program: &mut Command| {
+            let output = program
+                .args(["-v", "error", "-of", "csv=p=0", "-select_streams", "v"])
+                .args(["-show_entries", "stream=duration_ts:format=duration"])
+                .args(read)
+                .arg(&cut)
+                .env("COREAV_FALLBACK", dir.0.join("must-not-run"))
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let pinned = printed(&mut Command::new(test_oracle::require().ffprobe()));
+        assert_eq!(pinned, ticks, "{flags} {read:?}");
+        let coreav = printed(Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffprobe"));
+        assert_eq!(coreav, ticks, "{flags} {read:?}");
+    }
+}
+
+/// The start and length of these files follow further rules of each kind of
+/// track, so they keep what their edit lists say.
+#[test]
+fn cuts_with_sound_as_pcm_or_a_time_code_keep_the_pinned_duration() {
+    let dir = FixtureDir::new("others");
+    let sound = ["-f", "lavfi", "-i", "sine=d=5:r=48000", "-bf", "0"];
+    let pcm = [&sound[..], &["-g", "12", "-c:a", "pcm_s16le"]].concat();
+    let g711 = [&sound[..], &["-g", "12", "-c:a", "pcm_alaw"]].concat();
+    let code = ["-g", "30", "-bf", "2", "-timecode", "01:00:00:00"];
+    let clock = ["-video_track_timescale", "90000"];
+    let code = [&code[..], &clock].concat();
+    for (name, rate, options, length, flags, video) in [
+        ("pcm.mov", 25, pcm, "1.5", "dash+delay_moov", true),
+        ("g711.mov", 25, g711, "1.5", "dash+delay_moov", true),
+        (
+            "code.mov",
+            60,
+            code,
+            "0.3",
+            "frag_keyframe+delay_moov",
+            false,
+        ),
+    ] {
+        let made = Command::new(test_oracle::require().ffmpeg())
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=64x48:rate={rate}:duration=5"))
+            .args(options)
+            .args(["-c:v", "libx264"])
+            .arg(dir.0.join(name))
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let cut = dir.0.join(format!("cut-{name}"));
+        let made = Command::new(test_oracle::require().ffmpeg())
+            .args(["-nostdin", "-v", "error", "-ss", "1.02", "-i"])
+            .arg(dir.0.join(name))
+            .args(["-t", length, "-c", "copy", "-movflags", flags])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let entries = match video {
+            true => "stream=duration_ts:format=duration,bit_rate",
+            false => "format=duration,bit_rate",
+        };
+        let pinned = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-of", "json", "-show_entries", entries])
+            .arg(&cut)
+            .output()
+            .unwrap();
+        let printed = run(&cut, "json", entries);
+        assert_eq!(
+            String::from_utf8_lossy(&printed.stdout),
+            String::from_utf8_lossy(&pinned.stdout),
+            "{name}"
+        );
+    }
+}
+
 /// Turns the segment indexes of `file` but the first two into free space.
 fn without_later_indexes(file: &Path) {
     let mut bytes = std::fs::read(file).unwrap();

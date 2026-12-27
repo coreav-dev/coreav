@@ -789,10 +789,9 @@ pub(super) fn probe<S: Source>(
         .collect();
     let unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
     let file_end = output_span(&spans);
-    let mut printed = printed_spans(movie, &spans, &first_starts, &mut *source, limits)
-        .map_err(Failure::library)?;
     let lasting = without_unread(&mut spans, &unread);
-    let printed_lasting = without_unread(&mut printed, &unread);
+    let [printed, listed] = printed_spans(movie, &spans, &first_starts, &mut *source, limits)
+        .map_err(Failure::library)?;
     let (start, duration) = span(&spans);
     let mut decoded = spans.clone();
     let starts = movie.tracks.iter().zip(shown_starts);
@@ -872,25 +871,22 @@ pub(super) fn probe<S: Source>(
         .map(|(st, (_, _, _, duration))| Listed::of(st, *duration))
         .collect();
     let covers = cover_streams(&mut report, &spans, &meta.covers);
-    if printed != spans {
-        let file = lasting_span(&printed, printed_lasting);
+    if printed != spans || listed != spans {
+        let times = |&(.., start, duration): &Span| (start, duration);
         let tracks = printed
             .iter()
+            .map(times)
             .zip(0..)
-            .map(|(&(_, timescale, start, duration), i)| {
-                let times = if unread.contains(&i) {
-                    in_ticks(file, timescale)
-                } else {
-                    (start, duration)
-                };
-                (i, times)
-            });
+            .map(|(times, i)| (i, times));
         let covers = covers
             .iter()
             .map(|(i, ..)| (*i, in_ticks(span(&printed), COVER_TIME_BASE)));
+        let later = listed.iter().zip(&printed).zip(0..);
+        let later = later.filter(|((listed, printed), _)| listed != printed);
         report.printed = Some(super::PrintedTiming {
             streams: tracks.chain(covers).collect(),
-            format: format_timing(probed.size, file),
+            listed: later.map(|((listed, _), i)| (i, times(listed))).collect(),
+            format: format_timing(probed.size, output_span(&printed)),
         });
     }
     report.covers = covers.iter().map(|(index, at, _)| (*index, *at)).collect();
@@ -2985,61 +2981,76 @@ fn listed_first((due, offset): (i128, u64), (best_due, best): (i128, u64)) -> bo
 }
 
 /// The spans `ffprobe` prints for the tracks of a movie with fragments, whose
-/// edit lists it doesn't cut from the samples: a video or audio track starts
-/// with its first packet, before 0 where the edit list starts inside it, also
-/// when a later packet is shown earlier, and lasts as long as its samples, or as
-/// its segment index says where that is shorter ([`indexed_durations`]; with
-/// reordered pictures the index of a file by `ffmpeg` ends past every sample,
-/// and `ffprobe` too, `KD-FF9-FIXTURE-SIDX-DURATION`). AAC starts where its edit
-/// list says, and so does a track with samples in the movie box too. Found on
-/// cuts by `ffmpeg` and on crafted edit lists. `first` leaves out tracks with
-/// negative composition offsets, whose presentation times `ffprobe` moves:
-/// they keep their start.
+/// edit lists it doesn't cut from the samples: when it has opened the file, and
+/// when it has read every packet. A video or audio track starts with its first
+/// packet, before 0 where the edit list starts inside it, also when a later
+/// packet is shown earlier, and lasts as long as its samples, or before they
+/// are read as its segment index says where that is shorter
+/// ([`indexed_durations`]; with reordered pictures the index of a file by
+/// `ffmpeg` can end past every sample, and `ffprobe` too,
+/// `KD-FF9-FIXTURE-SIDX-DURATION`). AAC starts where its edit list says, and so
+/// does a track with samples in the movie box too. Found on cuts by `ffmpeg`
+/// and on crafted edit lists. `first` leaves out tracks with negative
+/// composition offsets, whose presentation times `ffprobe` moves: they keep
+/// their start. A file with any other track, such as PCM, G.711, text, chapters
+/// or a time code, keeps its spans, because each kind has rules of its own.
 fn printed_spans<S: Source>(
     movie: &Movie,
     spans: &[Span],
     first: &[Option<i64>],
     source: &mut S,
     limits: &Limits,
-) -> Result<Vec<Span>, coreav_isobmff::Error> {
-    let mut printed = spans.to_vec();
-    if !movie.has_fragments() {
-        return Ok(printed);
+) -> Result<[Vec<Span>; 2], coreav_isobmff::Error> {
+    let known = |track: &Track| match track.kind {
+        TrackKind::Video => true,
+        TrackKind::Audio => matches!(
+            track.description.codec,
+            Codec::Aac
+                | Codec::Mp3
+                | Codec::Opus
+                | Codec::Flac
+                | Codec::Alac
+                | Codec::Ac3
+                | Codec::Eac3
+        ),
+        _ => false,
+    };
+    if !movie.has_fragments() || !movie.tracks.iter().all(known) {
+        return Ok([spans.to_vec(), spans.to_vec()]);
     }
-    let mut durations: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
+    let whole: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
+    let mut opened = whole.clone();
     if !movie.segment_indexes.is_empty() {
         let indexed = indexed_durations(movie, source, limits)?;
-        for (whole, indexed) in durations.iter_mut().zip(indexed) {
+        for (whole, indexed) in opened.iter_mut().zip(indexed) {
             *whole = whole.map(|whole| indexed.map_or(whole, |end| whole.min(end)));
         }
     }
-    let tracks = movie.tracks.iter().zip(first).zip(durations);
-    for (((track, first), whole), (.., start, duration)) in tracks.zip(&mut printed) {
-        let edited = track.edit_list != coreav_isobmff::EditList::None;
-        let uncut = match track.kind {
-            TrackKind::Video => true,
-            TrackKind::Audio => track.description.codec != Codec::Aac,
-            _ => false,
-        };
-        if uncut && first.is_some() && !(edited && track.sample_count > 0) {
-            *start = *first;
+    Ok([opened, whole].map(|durations| {
+        let mut printed = spans.to_vec();
+        let tracks = movie.tracks.iter().zip(first).zip(durations);
+        for (((track, first), whole), (.., start, duration)) in tracks.zip(&mut printed) {
+            let edited = track.edit_list != coreav_isobmff::EditList::None;
+            let uncut = track.description.codec != Codec::Aac;
+            if uncut && first.is_some() && !(edited && track.sample_count > 0) {
+                *start = *first;
+            }
+            if edited && whole.is_some() {
+                *duration = whole;
+            }
         }
-        let media = matches!(track.kind, TrackKind::Video | TrackKind::Audio);
-        if edited && media && whole.is_some() {
-            *duration = whole;
-        }
-    }
-    Ok(printed)
+        printed
+    }))
 }
 
 /// How long the tracks of a movie with segment indexes last for `ffprobe`: to
 /// the end of the last index, or of the samples in the fragments after it that
-/// it reads before it states the streams, where that is later. It reads a
-/// fragment until it has a packet of every audio track and 21 of a video track
-/// (41 in a time base coarser than 1/2,000 s). None unless every track has an
-/// index and one of the last ones reaches the last fragment, without which
-/// `ffprobe` reads the fragments. Found on DASH and HLS files by `ffmpeg` with
-/// 1 to 200 frames.
+/// it reads before it states the streams, where that is later. It reads the
+/// fragments before the last index of any track, and until it has a packet of
+/// every audio track and 21 of a video track (41 in a time base coarser than
+/// 1/2,000 s). None unless every track has an index and one of the last ones
+/// reaches the last fragment, without which `ffprobe` reads the fragments.
+/// Found on DASH and HLS files by `ffmpeg` with 1 to 200 frames.
 fn indexed_durations<S: Source>(
     movie: &Movie,
     source: &mut S,
@@ -3074,6 +3085,7 @@ fn indexed_durations<S: Source>(
             .sum::<u64>();
         let end = index.earliest_presentation_time.saturating_add(total);
         ends.push((*at, i64::try_from(end).ok()));
+        enough = enough.max(*at);
         let wanted = match track.kind {
             TrackKind::Video if track.timescale < 2_000 => 41,
             TrackKind::Video => 21,
