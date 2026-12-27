@@ -76,7 +76,7 @@ pub(super) mod video;
 
 use super::model::{Unit, Value, s, time};
 use super::names;
-use super::{Chapter, Entries, Packet, PacketSource, Probed, Report, SideData, Stream, StreamKind};
+use super::{Chapter, Entries, Packet, PacketSource, Report, SideData, Stream, StreamKind};
 use crate::compat::{gcd, ratio};
 use crate::error::Failure;
 use crate::names as cnames;
@@ -136,12 +136,12 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
 }
 
 /// Probes `source` as Matroska.
-pub fn probe<'a, S: Source + 'a>(
+pub fn probe<S: Source>(
     mut source: S,
     size: u64,
     name: &str,
     limits: Limits,
-) -> Result<Probed<'a>, Failure> {
+) -> Result<(Report, MkvPackets<S>), Failure> {
     let segment = coreav_mkv::probe_with_metadata(&mut source, &limits, &Allowlist::any())
         .map_err(Failure::Matroska)?;
     let (early, incomplete) = early_packets(&segment, &mut source, &limits);
@@ -199,15 +199,13 @@ pub fn probe<'a, S: Source + 'a>(
             };
         }
     }
-    Ok(Probed {
-        report,
-        packets: Box::new(MkvPackets {
-            segment,
-            source,
-            infos,
-            limits,
-        }),
-    })
+    let packets = MkvPackets {
+        segment,
+        source,
+        infos,
+        limits,
+    };
+    Ok((report, packets))
 }
 
 /// The first packets of a track, with the first bytes of each and its
@@ -3179,7 +3177,7 @@ pub(super) fn picture_stream(
 }
 
 /// The packets of every track in storage order.
-struct MkvPackets<S> {
+pub struct MkvPackets<S> {
     segment: Segment,
     source: S,
     infos: Vec<Info>,
@@ -3729,10 +3727,10 @@ mod tests {
             data,
             read: &Cell::new(0),
         };
-        let Ok(probed) = probe(&mut source, data.len() as u64, "fixture.mkv", limits) else {
+        let Ok((report, _)) = probe(&mut source, data.len() as u64, "fixture.mkv", limits) else {
             panic!("the summary fixture does not probe");
         };
-        probed.report
+        report
     }
 
     /// The report of 20 titled chapters, with a tag for each `named` of them.
@@ -4184,7 +4182,7 @@ mod tests {
             data: &data,
             read: &read,
         };
-        let Ok(mut probed) = probe(
+        let Ok((_, mut packets)) = probe(
             &mut source,
             data.len() as u64,
             "lace.mkv",
@@ -4194,7 +4192,7 @@ mod tests {
         };
         read.set(0);
         let mut listed = Vec::new();
-        let visited = probed.packets.visit(&[true], &mut |packet| {
+        let visited = packets.visit(&[true], &mut |packet| {
             listed.push((packet.data.len(), read.get()));
             Ok(true)
         });

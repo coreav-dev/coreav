@@ -421,14 +421,8 @@ impl Options {
     /// Whether this asks for the whole format and stream sections as JSON,
     /// and nothing else.
     pub fn complete_json(&self) -> bool {
-        let mut complete = Selection::default();
-        complete.select_all(Sid::Format);
-        complete.select_all(Sid::Stream);
-        complete.select_bare(Sid::ProgramStreamDisposition);
-        complete.select_bare(Sid::ProgramStreamTags);
-        complete.finish();
         matches!(self.writer, Kind::Json { .. })
-            && self.selection == complete
+            && self.selection == Selection::format_and_streams()
             && self.select_streams.is_none()
             && !self.show_error
             && !self.style.units
