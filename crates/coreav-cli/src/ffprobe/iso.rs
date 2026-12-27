@@ -765,7 +765,7 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
-    let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
+    let mut spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
         .streams
         .iter()
         .zip(&report.time_bases)
@@ -782,6 +782,15 @@ pub(super) fn probe<S: Source>(
             (st.kind, *ts, get("start_pts"), get("duration_ts"))
         })
         .collect();
+    let unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    let file_end = output_span(&spans);
+    let mut lasting = None;
+    for &i in &unread {
+        if let Some((_, timescale, start, duration)) = spans.get_mut(i) {
+            *start = None;
+            lasting = lasting.max(duration.and_then(|d| us(d, *timescale)));
+        }
+    }
     let (start, duration) = span(&spans);
     let mut decoded = spans.clone();
     for (track, (.., start, _)) in movie.tracks.iter().zip(&mut decoded) {
@@ -790,6 +799,18 @@ pub(super) fn probe<S: Source>(
         }
     }
     report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);
+    let mut output_timing = output_span(&spans);
+    if let (Some(duration), Some(lasting)) = (&mut output_timing.1, lasting)
+        && lasting < duration.saturating_add(1_000_000)
+    {
+        *duration = lasting.max(*duration);
+    }
+    for i in unread {
+        if let (Some(stream), Some(&(_, timescale, ..))) = (report.streams.get_mut(i), spans.get(i))
+        {
+            state_times(stream, timescale, output_timing);
+        }
+    }
     report.format = format(
         movie,
         &probed,
@@ -797,9 +818,8 @@ pub(super) fn probe<S: Source>(
         (start, duration),
         meta.stream_group_count,
     );
-    let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
-    report.chapters = super::iso_meta::with_ends(output_timing, meta.chapters);
+    report.chapters = super::iso_meta::with_ends(file_end, meta.chapters);
     report.long_tags_differ = meta
         .long_tags_plain
         .is_some_and(|plain| !(plain && report.tags_are_plain()));
@@ -2733,6 +2753,154 @@ fn extradata_size(track: &Track) -> Option<usize> {
     }
 }
 
+/// The text and data tracks of a movie with an `mvex` box, also one without any
+/// fragment, that start before its audio and video, but whose packets `ffprobe`
+/// has not read when it states the streams: it reads until every audio and
+/// video track had a packet, and a video track without samples in the movie box
+/// 21 of them (41 in a time base coarser than 1/2,000 s), but no further once
+/// it has 5,000,000 bytes of packets. Chapters are never read as packets. Such
+/// a track takes the times of the format. Its start does not count for them,
+/// and its length does where it is less than one second longer. Found with
+/// files by `ffmpeg` in which the text is stored before and after each of these
+/// bounds. None where the fragments cannot be read.
+fn unread_text<S: Source>(
+    movie: &Movie,
+    spans: &[(StreamKind, i64, Option<i64>, Option<i64>)],
+    shifts: &[Result<i64, coreav_isobmff::Error>],
+    source: &mut S,
+    limits: &Limits,
+) -> Vec<usize> {
+    let Some(first) = span(spans).0.filter(|_| movie.fragmented) else {
+        return Vec::new();
+    };
+    let media = |track: &Track| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
+    let mut unread: Vec<usize> = movie
+        .tracks
+        .iter()
+        .zip(spans)
+        .filter(|(track, (_, timescale, start, _))| {
+            !media(track)
+                && start
+                    .and_then(|s| us(s, *timescale))
+                    .is_some_and(|s| s < first)
+        })
+        .map(|(track, _)| track.index)
+        .collect();
+    let listed = |i: &usize| {
+        let track = movie.tracks.get(*i);
+        track.is_some_and(|track| !chapter_data(movie, track))
+    };
+    if !unread.iter().any(listed) {
+        return unread;
+    }
+    let mut wanted = vec![0u32; movie.tracks.len()];
+    let mut packets = Vec::new();
+    for (track, wanted) in movie.tracks.iter().zip(&mut wanted) {
+        if chapter_data(movie, track) {
+            packets.push(VecDeque::new());
+            continue;
+        }
+        let Some(Ok(shift)) = shifts.get(track.index) else {
+            return Vec::new();
+        };
+        let mut budget = Budget::new(limits);
+        let Ok(read) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
+            return Vec::new();
+        };
+        let read = read.map(|packet| {
+            let packet = packet?;
+            let due = listed_micros(Some(track), &packet, *shift);
+            Ok(((due, packet.offset), u64::from(packet.size)))
+        });
+        let Ok::<_, coreav_isobmff::Error>(next) = read_ahead(media(track), read) else {
+            return Vec::new();
+        };
+        *wanted = match track.kind {
+            _ if next.is_empty() => 0,
+            TrackKind::Video if track.sample_count > 0 => 1,
+            TrackKind::Video if track.timescale < 2000 => 41,
+            TrackKind::Video => 21,
+            TrackKind::Audio => 1,
+            _ => 0,
+        };
+        packets.push(next);
+    }
+    let mut bytes = 0u64;
+    while bytes < 5_000_000 && wanted.iter().any(|n| *n > 0) && unread.iter().any(listed) {
+        let live = packets.iter().enumerate();
+        let live = live.filter_map(|(i, next)| Some((i, *next.front()?)));
+        let Some((i, (_, size))) =
+            live.reduce(|a, b| if listed_first(b.1.0, a.1.0) { b } else { a })
+        else {
+            break;
+        };
+        bytes = bytes.saturating_add(size);
+        unread.retain(|track| *track != i);
+        packets.get_mut(i).and_then(VecDeque::pop_front);
+        if let Some(n) = wanted.get_mut(i) {
+            *n = n.saturating_sub(1);
+        }
+    }
+    unread
+}
+
+/// The packets of a track that [`unread_text`] looks at. The file sets how many
+/// are due together, so that is a fixed number. At ordinary rates 256 audio or
+/// video packets last more than a second, and then other packets are due first.
+fn read_ahead<T, E>(
+    media: bool,
+    packets: impl Iterator<Item = Result<T, E>>,
+) -> Result<VecDeque<T>, E> {
+    packets.take(if media { 256 } else { 1 }).collect()
+}
+
+/// States `times`, a start and a duration in microseconds, in a stream.
+fn state_times(stream: &mut Stream, timescale: i64, times: (Option<i64>, Option<i64>)) {
+    let ticks = |us: i64| {
+        let n = i128::from(us) * i128::from(timescale);
+        i64::try_from((2 * n + 1_000_000).div_euclid(2_000_000)).ok()
+    };
+    let (start, duration) = (times.0.and_then(ticks), times.1.and_then(ticks));
+    let seconds = |ticks| time(ticks, 1, timescale);
+    for (key, value) in &mut stream.entries {
+        match *key {
+            "start_pts" => *value = start.map_or(Value::Na, Value::Int),
+            "start_time" => *value = start.map_or(Value::Na, seconds),
+            "duration_ts" => *value = duration.map_or(Value::Na, Value::Int),
+            "duration" => *value = duration.map_or(Value::Na, seconds),
+            _ => {}
+        }
+    }
+}
+
+/// The decode time a packet is listed at (moved back by the track's smallest
+/// composition offset, `shift`), in microseconds rounded to the nearest.
+fn listed_micros(track: Option<&Track>, p: &coreav_isobmff::Packet, shift: i64) -> i128 {
+    let ts = i128::from(track.map_or(1, |t| t.timescale.max(1)));
+    let dts = p.presentation_dts.map_or(i128::from(p.dts), |r| r.round());
+    let v = dts
+        .saturating_sub(i128::from(shift))
+        .saturating_mul(1_000_000);
+    let half = ts / 2;
+    if v >= 0 {
+        v.saturating_add(half) / ts
+    } else {
+        v.saturating_sub(half) / ts
+    }
+}
+
+/// Whether `ffprobe` lists a track's next packet before the `best` one of the
+/// tracks before it, each given as its [`listed_micros`] and its offset: the
+/// one stored first when they are due within a second of each other, else the
+/// one due first.
+fn listed_first((due, offset): (i128, u64), (best_due, best): (i128, u64)) -> bool {
+    if best_due.abs_diff(due) <= 1_000_000 {
+        offset < best
+    } else {
+        due < best_due
+    }
+}
+
 /// The format's start and duration in microseconds, as `ffprobe` counts
 /// them from the streams. The earliest ancillary start comes before the first
 /// audio/video start only when it is less than one second earlier, and the
@@ -4493,41 +4661,24 @@ impl<S: Source> PacketSource for IsoPackets<S> {
         loop {
             // The packet stored first, unless one of another track is due
             // more than a second earlier, as `ffprobe` interleaves a file
-            // whose tracks are stored apart.
-            // The decode time as listed (moved back by the track's smallest
-            // composition offset), in microseconds rounded to the nearest.
-            let micros = |i: usize, p: &coreav_isobmff::Packet| -> i128 {
-                let ts = i128::from(movie.tracks.get(i).map_or(1, |t| t.timescale.max(1)));
-                let dts = p.presentation_dts.map_or(i128::from(p.dts), |r| r.round());
-                let shift = i128::from(prepared.shifts.get(i).copied().unwrap_or(0));
-                let v = dts.saturating_sub(shift).saturating_mul(1_000_000);
-                let half = ts / 2;
-                if v >= 0 {
-                    v.saturating_add(half) / ts
-                } else {
-                    v.saturating_sub(half) / ts
-                }
-            };
-            let live = || {
-                queues
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, q)| q.front().map(|(p, _, _, _)| (i, *p)))
-            };
-            // Each track's next packet in turn against the best so far: the
-            // one stored first when they are due within a second of each
-            // other, else the one due first.
-            let next = live()
-                .reduce(|(i, best), (j, p)| {
-                    let (a, b) = (micros(i, &best), micros(j, &p));
-                    let later = if a.abs_diff(b) <= 1_000_000 {
-                        p.offset < best.offset
-                    } else {
-                        b < a
-                    };
-                    if later { (j, p) } else { (i, best) }
+            // whose tracks are stored apart: each track's next packet in turn
+            // against the best so far.
+            let next = queues
+                .iter()
+                .enumerate()
+                .filter_map(|(i, q)| {
+                    let (p, ..) = q.front()?;
+                    let shift = prepared.shifts.get(i).copied().unwrap_or(0);
+                    Some((i, *p, listed_micros(movie.tracks.get(i), p, shift)))
                 })
-                .map(|(i, _)| i);
+                .reduce(|a, b| {
+                    if listed_first((b.2, b.1.offset), (a.2, a.1.offset)) {
+                        b
+                    } else {
+                        a
+                    }
+                })
+                .map(|(i, ..)| i);
             let Some(i) = next else {
                 for packet in held.into_iter().flatten() {
                     if !f(packet)? {
@@ -4727,6 +4878,19 @@ mod avc_summary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_ahead_takes_a_fixed_number_of_packets() {
+        for (media, most) in [(true, 256), (false, 1)] {
+            let mut read = 0;
+            let packets = std::iter::repeat_with(|| {
+                read += 1;
+                assert!(read <= most, "{media}");
+                Ok::<_, ()>(read)
+            });
+            assert_eq!(super::read_ahead(media, packets).unwrap().len(), most);
+        }
+    }
 
     #[test]
     #[allow(clippy::indexing_slicing)]

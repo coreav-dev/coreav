@@ -7,7 +7,7 @@ use crate::output::WriteFailure;
 use coreav_isobmff::{Allowlist, BufferedSource, FileSource, Limits, Rational, SliceSource};
 use coreav_isobmff_write::{
     AudioClipOptions, AudioClipSummary, ClipOptions, ClipSummary, ClipTrack, LeftOut,
-    LeftOutReason, clip_audio_mp4, clip_mp4, clip_mp4_input_seek,
+    LeftOutReason, clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -61,6 +61,26 @@ pub fn run<W: Write>(
         &Limits::default(),
         allowlist,
         options,
+        out,
+    )?)
+}
+
+/// Clips all of the range of the file at `path`, as `ffmpeg` copies it
+/// ([`clip_mp4_range`]).
+pub fn run_range<W: Write>(
+    path: &Path,
+    options: &ClipOptions,
+    otherwise: &ClipOptions,
+    allowlist: &Allowlist,
+    out: W,
+) -> Result<ClipSummary, ClipFailure> {
+    let source = BufferedSource::new(FileSource::open(path)?);
+    Ok(clip_mp4_range(
+        source,
+        &Limits::default(),
+        allowlist,
+        options,
+        otherwise,
         out,
     )?)
 }
