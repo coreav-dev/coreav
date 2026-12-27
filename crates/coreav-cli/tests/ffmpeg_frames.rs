@@ -1492,7 +1492,7 @@ fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
         (Chroma::Cs422, "yuv422p"),
         (Chroma::Cs444, "yuv444p"),
     ] {
-        let small = (1..=9).flat_map(|width| (1..=9).map(move |height| (width, height)));
+        let small = (1..=13).flat_map(|width| (1..=13).map(move |height| (width, height)));
         let larger = [(64, 48), (64, 47), (65, 48), (63, 47), (17, 33), (18, 17)];
         for (width, height) in small.chain(larger) {
             let mut picture =
@@ -1671,9 +1671,24 @@ fn raw_video_that_changes_size_is_left_to_the_fallback() {
         );
         path
     };
-    let x264 = ["-c:v", "libx264", "-threads", "1"];
+    let x264 = ["-c:v", "libx264", "-threads", "1", "-bf", "0"];
     let annex_b = ["-bsf:v", "h264_mp4toannexb"];
     let mut inputs = vec![join(&x264, "mp4", &[]), join(&x264, "mkv", &annex_b)];
+    // Here only the pictures after the change state their size themselves.
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    run(&["-i", "b.mp4", "-c", "copy", "-bsf:v", annex_b[1], "b.h264"]);
+    run(&["-r", "5", "-i", "b.h264", "-c", "copy", "own.mp4"]);
+    std::fs::write(f.dir.join("list"), "file 'a.mp4'\nfile 'own.mp4'\n").unwrap();
+    let list = ["-f", "concat", "-auto_convert", "0", "-i", "list"];
+    run(&[&list[..], &["-c", "copy", "later.mp4"]].concat());
+    inputs.push(f.dir.join("later.mp4"));
     if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
         inputs.push(join(&["-c:v", "libvpx-vp9", "-cpu-used", "8"], "webm", &[]));
     }
@@ -1688,6 +1703,7 @@ fn raw_video_that_changes_size_is_left_to_the_fallback() {
             &["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "64x48"],
             &["-f", "rawvideo"],
             &["-f", "rawvideo", "-frames:v", "4"],
+            &["-f", "rawvideo", "-ss", "0.8"],
         ] {
             check_left_to_ffmpeg(&f, args);
         }

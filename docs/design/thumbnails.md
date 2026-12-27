@@ -444,7 +444,7 @@ grey and 16-bit 4:2:0, then test pictures at 8 and 10 bits.
   edges above. Two samples enlarged to three show the effect: the middle
   output lies halfway between the samples, so interpolation gives 0.5 and
   0.5, and FFmpeg gives 0 and 1. Measured with impulses in 8-bit chroma
-  at all sizes from 1×1 to 9×9 on Linux and macOS, and in 16-bit grey.
+  at all sizes from 1×1 to 13×13 on Linux and macOS, and in 16-bit grey.
 - **Intermediate rows.** The horizontal pass comes first, and its results
   are cut at 2^depth before the vertical pass, with no lower cut:
   negative overshoots pass through. On a bright

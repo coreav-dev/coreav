@@ -678,22 +678,24 @@ pub(super) fn write(
 
 /// Refuses, before any output, what the first bytes of the sync samples
 /// already show that the conversion or the output can't follow: pictures of
-/// several sizes among those written, which FFmpeg scales to the first size,
-/// and for raw RGB a turn or a mirror that the coded data asks for.
+/// several sizes, and for raw RGB a turn or a mirror that the coded data asks
+/// for. FFmpeg scales every picture to the size of the first one it decodes,
+/// also when `-ss` leaves that one out.
 fn check_starts<S: Source>(
     command: &Command,
     video: &VideoStream,
     source: &mut S,
     choice: Choice,
 ) -> Result<(), Stop> {
-    let written = choice.written(video)?;
-    let Some(last) = (video.packets.iter()).rposition(|p| written.contains(&p.pts)) else {
+    let Some(last) = choice.last(video)? else {
         return Ok(());
     };
+    let counts = |packet: &StreamPacket| packet.presented && packet.pts <= last;
+    let end = video.packets.iter().rposition(counts).map_or(0, |i| i + 1);
     let colours = raw_rgb(command).is_some() && !command.noautorotate;
     let mut size = video.configured_size();
     let mut first = None;
-    for (index, packet) in video.packets.iter().enumerate().take(last + 1) {
+    for (index, packet) in video.packets.iter().enumerate().take(end) {
         if packet.keyframe {
             // Decoding reaches a sample that can't be read, and reports it.
             let Ok(start) = video.read_start(source, index) else {
@@ -704,7 +706,7 @@ fn check_starts<S: Source>(
             }
             size = start.size.or(size);
         }
-        if packet.presented && size.is_some() && written.contains(&packet.pts) {
+        if size.is_some() && counts(packet) {
             if first.is_some_and(|first| first != size) {
                 return Err(unsupported("raw video whose size changes"));
             }
@@ -760,36 +762,26 @@ impl Choice {
         }))
     }
 
-    /// The timestamps of the frames written, if every packet that is
-    /// presented gives its frame.
-    fn written(mut self, video: &VideoStream) -> Result<BTreeSet<i64>, Stop> {
+    /// The timestamp of the last frame that is placed, if every packet that
+    /// is presented gives its frame.
+    fn last(mut self, video: &VideoStream) -> Result<Option<i64>, Stop> {
         let mut shown: Vec<i64> = (video.packets.iter())
             .filter(|p| p.presented)
             .map(|p| p.pts)
             .collect();
         shown.sort_unstable();
-        let mut written = BTreeSet::new();
         let mut last = None;
         for pts in shown {
             if self.complete() {
-                return Ok(written);
+                break;
             }
-            let Some(writes) = self.place(pts)? else {
-                continue;
-            };
-            written.extend(last.filter(|_| writes.previous > 0));
-            self.count = self.count.saturating_add(writes.previous);
-            if self.complete() {
-                return Ok(written);
+            if let Some(writes) = self.place(pts)? {
+                let count = writes.previous.saturating_add(writes.current);
+                self.count = self.count.saturating_add(count);
+                last = Some(pts);
             }
-            written.extend((writes.current > 0).then_some(pts));
-            self.count = self.count.saturating_add(writes.current);
-            last = Some(pts);
         }
-        if !self.complete() && self.any && checked(self.pacer.finish())? > 0 {
-            written.extend(last);
-        }
-        Ok(written)
+        Ok(last)
     }
 }
 
