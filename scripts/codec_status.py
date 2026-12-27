@@ -570,6 +570,11 @@ def runs(args):
         print(workflow, run and f"{run['conclusion']} {run['run_id']} {run['head_sha'][:8]}")
 
 
+# What a speed ratio against x264 times. History entries without it also
+# timed the native driver writing its reconstruction.
+X264_TIMED = 'whole call: read the input, encode, write the stream'
+
+
 def x264_row(results, source, commit):
     import h264_x264_reference as reference
     s = reference.summarize(results)
@@ -581,7 +586,7 @@ def x264_row(results, source, commit):
     def mean(key):
         row = s['bd_rate'].get(key, {}).get('mean', {})
         return {p: None if row.get(p) is None else round(row[p], 2) for p in ('y', 'u', 'v', 'weighted')}
-    speed = {'ratio': round(speed1['wall'], 3), 'threads': 1,
+    speed = {'ratio': round(speed1['wall'], 3), 'threads': 1, 'timed': X264_TIMED,
              'inputs': 'A-E reference sequences, QP 22 and 28, 60 pictures each',
              'ffmpeg': 'x264 core 165 --preset medium (the libx264 encoder FFmpeg uses)',
              'measured_utc': measured, 'source': source, 'stale': False,
@@ -596,7 +601,7 @@ def x264_row(results, source, commit):
                    'idr_interval_basis': s['gop'], 'source': source, 'measured_utc': measured,
                    'note': 'positive = native needs more bits; PCHIP on log rate'}
     history = [{'codec': 'H.264', 'direction': 'encode', 'metric': 'speed_vs_x264_medium_1t', 'ratio': speed['ratio'],
-                'instructions_ratio': speed['ratio_instructions']}]
+                'instructions_ratio': speed['ratio_instructions'], 'timed': X264_TIMED}]
     if bd['y'] is not None:
         history.append({'codec': 'H.264', 'direction': 'encode', 'metric': 'bd_rate_pct_vs_x264_medium_psnr_y',
                         'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop']})

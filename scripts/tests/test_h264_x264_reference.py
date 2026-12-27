@@ -1,5 +1,6 @@
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -100,6 +101,10 @@ class X264Commands(unittest.TestCase):
         x264 = reference.command(bins, 'x264-medium', 'B', 22, 'default', path, path, path, 'default')
         self.assertNotIn('--threads', x264)
         self.assertIn('368x800', x264)
+
+    def test_the_driver_knows_the_path_of_a_reconstruction_nothing_reads(self):
+        driver = (SCRIPTS.parent / 'bench/h264-x264-reference/encode.rs').read_text(encoding='utf-8')
+        self.assertEqual(re.search(r'const UNREAD: &str = "(.*)";', driver).group(1), str(reference.UNREAD))
 
     def test_the_avx2_arm_runs_the_same_anchor_with_its_instruction_set_capped(self):
         bins, path = pathlib.Path('/bin'), pathlib.Path('/w/x')
@@ -229,6 +234,25 @@ class MeasurementBoundaries(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'wrote no'):
                         self.measure()
                     self.timing.assert_not_called()
+
+    def test_only_quality_calls_ask_for_the_reconstruction(self):
+        asked = []
+
+        def encode(argv, timeout=900):
+            asked.append(argv[-3])
+            return self.encode(argv, timeout)
+
+        good = hashlib.sha256(b'stream').hexdigest()
+        cells = [dict(input=label, q=q, arm='native-candidate', threads=t, stream=good)
+                 for label in reference.INPUTS for q in reference.TIMING_QPS for t in reference.THREADS]
+        (self.work / 'scratch').mkdir()
+        with mock.patch.object(reference, 'run', side_effect=encode), mock.patch.object(reference, 'TIMED_X264', ()), \
+                mock.patch.object(reference, 'ANCHORS', ()), contextlib.redirect_stdout(io.StringIO()):
+            self.real_timing(self.bins, self.work, ['native-candidate'], cells, 0, 'default')
+            self.assertEqual(set(asked), {str(reference.UNREAD)})
+            asked.clear()
+            reference.quality(self.bins, self.work, ['native-candidate'], 'default')
+        self.assertEqual({pathlib.Path(path).name for path in asked}, {'q.rec'})
 
     def test_a_timed_call_that_writes_no_stream_stops_the_run(self):
         cells = [dict(input='A', q=22, arm='native-candidate', threads=t, stream=reference.digest(self.source))

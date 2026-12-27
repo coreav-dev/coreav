@@ -111,6 +111,325 @@ fn an_empty_audio_track_is_refused() {
     }
 }
 
+/// A copy of part of a file keeps the audio that plays before a late video and
+/// after the video ends.
+#[test]
+fn a_copy_of_a_range_keeps_the_audio_outside_the_video() {
+    let fixture = fixture("range");
+    let dir = &fixture.0;
+    let late = [(1500, None), (2500, Some(0.0))];
+    edited(dir, "both.mp4", 0, &late, "late.mp4");
+    let short = [(1000, None), (1000, Some(0.0))];
+    edited(dir, "both.mp4", 0, &short, "short.mp4");
+    let whole = samples(dir, "clean.mp4");
+    let at = |tenths: usize| tenths * RATE / 10 * 2;
+    let times = |file| {
+        let mut program = Command::new(test_oracle::require().ffprobe());
+        let entries = "stream=codec_type,start_time";
+        probe(&mut program, dir, &["-show_entries", entries], file)
+    };
+    for (source, range, from, to) in [
+        ("late.mp4", &["-t", "1"][..], 0, 10),
+        ("late.mp4", &["-to", "0.8"], 0, 8),
+        ("short.mp4", &["-t", "2.5"], 0, 25),
+        ("short.mp4", &["-t", "9"], 0, 30),
+    ] {
+        let copy = [&["-i", source][..], range, &["-c", "copy"]].concat();
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{source} {range:?}: {result:?}");
+        let kept = samples(dir, "mine.mp4");
+        assert!(kept == whole[at(from)..at(to)], "{source} {range:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        assert_eq!(times("mine.mp4"), times("theirs.mp4"), "{range:?}");
+    }
+    // From a later start on, the audio starts with the first packet in the
+    // range. FFmpeg's ends with a whole packet, up to 1024 samples later.
+    for range in [&["-ss", "0.2"][..], &["-ss", "0.2", "-t", "1"]] {
+        let copy = [&["-i", "late.mp4"][..], range, &["-c", "copy"]].concat();
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{range:?}: {result:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        assert_eq!(times("mine.mp4"), times("theirs.mp4"), "{range:?}");
+        let (mine, theirs) = (samples(dir, "mine.mp4"), samples(dir, "theirs.mp4"));
+        assert!(theirs.starts_with(&mine), "{range:?}");
+        assert!(theirs.len() - mine.len() < 1024 * 2, "{range:?}");
+    }
+    // A break in the decode times of the audio after the video ends its part
+    // of the clip with the video, which is still copied.
+    let fragments = "empty_moov+default_base_moof";
+    let video = "testsrc2=size=64x48:rate=25:duration=1";
+    let inputs = ["-f", "lavfi", "-i", video, "-i", "clean.mp4"];
+    let codecs = ["-c:v", "libx264", "-bf", "0", "-c:a", "copy"];
+    let split = ["-frag_duration", "500000", "-movflags", fragments];
+    ffmpeg(
+        dir,
+        &[&inputs[..], &codecs, &split, &["broken.mp4"]].concat(),
+    );
+    let mut bytes = std::fs::read(dir.join("broken.mp4")).unwrap();
+    let last = bytes.windows(4).rposition(|kind| kind == b"tfdt").unwrap();
+    bytes[last + 8 + 5] += 1;
+    std::fs::write(dir.join("broken.mp4"), bytes).unwrap();
+    let copy = ["-i", "broken.mp4", "-ss", "0", "-c", "copy", "mine.mp4"];
+    let result = native(dir, &copy);
+    assert!(result.status.success(), "{result:?}");
+    assert!(samples(dir, "mine.mp4") == whole[..at(10)]);
+}
+
+/// The times of a cut count from the start of the file, which a subtitle or
+/// chapter less than a second ahead of the audio and video sets.
+#[test]
+fn a_cut_counts_from_a_subtitle_or_chapter_ahead() {
+    let fixture = fixture("ahead");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:01,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let chapter = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1500\ntitle=a\n";
+    std::fs::write(dir.join("chapter.txt"), chapter).unwrap();
+    let video = "testsrc2=size=64x48:rate=25:duration=2";
+    let inputs = ["-itsoffset", "1", "-f", "lavfi", "-i", video];
+    let audio = ["-itsoffset", "0.5", "-i", "clean.mp4"];
+    let codecs = ["-c:v", "libx264", "-bf", "0", "-c:a", "copy"];
+    let subtitle = ["-i", "text.srt", "-map", "2", "-c:s", "mov_text"];
+    let chapters = ["-i", "chapter.txt", "-map_chapters", "2"];
+    for (ahead, source) in [(&subtitle[..], "subtitle.mp4"), (&chapters, "chapter.mp4")] {
+        let maps = ["-map", "0", "-map", "1"];
+        let (input, options) = ahead.split_at(2);
+        let args = [&inputs[..], &audio, input, &maps, options, &codecs].concat();
+        ffmpeg(dir, &[&args[..], &[source]].concat());
+        let listing = |file| {
+            let mut program = Command::new(test_oracle::require().ffprobe());
+            let entries = "stream=codec_type,start_time,nb_read_packets";
+            let args = ["-count_packets", "-show_entries", entries];
+            let listed = probe(&mut program, dir, &args, file);
+            let media = listed.lines().filter(|line| !line.starts_with("data"));
+            media.collect::<Vec<_>>().join("\n")
+        };
+        for range in [
+            &["-ss", "0.25"][..],
+            &["-ss", "0.7"],
+            &["-t", "1.5"],
+            &["-to", "1.24"],
+            &["-ss", "0.25", "-t", "1.2"],
+        ] {
+            let copy = [&["-i", source][..], range, &["-c", "copy", "-sn"]].concat();
+            let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+            assert!(result.status.success(), "{source} {range:?}: {result:?}");
+            ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+            let (mine, theirs) = (listing("mine.mp4"), listing("theirs.mp4"));
+            assert_eq!(mine, theirs, "{source} {range:?}");
+        }
+        // The range ends before the video starts.
+        let copy = ["-i", source, "-t", "0.7", "-c", "copy", "mine.mp4"];
+        let result = native(dir, &copy);
+        assert!(result.status.success(), "{source}: {result:?}");
+        assert!(listing("mine.mp4").contains("video,0.500000,5"), "{source}");
+    }
+}
+
+/// `ffprobe` states the streams of a file with fragments before it has read
+/// all of them, and so without the start of text that it has not reached.
+#[test]
+fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
+    let fixture = fixture("fragments");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:02,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let chapter = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=a\n";
+    std::fs::write(dir.join("chapter.txt"), chapter).unwrap();
+    let audio = ["-itsoffset", "0.3", "-i", "clean.mp4"];
+    let subtitle = &["-i", "text.srt", "-c:s", "mov_text"][..];
+    let chapters = &["-i", "chapter.txt"][..];
+    let written = "frag_keyframe+empty_moov";
+    let delayed = "frag_keyframe+delay_moov";
+    // The movie box holds the only group of pictures, so no fragment follows.
+    let single = "frag_keyframe";
+    // The text, whether audio comes too, the pictures of a fragment, those of
+    // a second, the video's timescale, the flags and the start of the file.
+    for (text, sound, pictures, rate, timescale, flags, starts) in [
+        (subtitle, false, "20", "30", "15360", written, "0.000000"),
+        (subtitle, false, "21", "30", "15360", written, "0.066667"),
+        (subtitle, false, "40", "60", "1500", written, "0.000000"),
+        (subtitle, false, "41", "60", "1500", written, "0.033333"),
+        (chapters, false, "25", "30", "15360", written, "0.066667"),
+        (chapters, false, "60", "30", "15360", single, "0.066667"),
+        (subtitle, false, "25", "30", "15360", delayed, "0.000000"),
+        (subtitle, true, "25", "30", "15360", delayed, "0.000000"),
+        (chapters, true, "25", "30", "15360", delayed, "0.300000"),
+    ] {
+        let video = format!("testsrc2=size=64x48:rate={rate}:duration=2");
+        let late = if flags == delayed { "0.4" } else { "0" };
+        let mut args = vec!["-itsoffset", late, "-f", "lavfi", "-i", &video];
+        if sound {
+            args.extend(audio);
+        }
+        let (input, codec) = text.split_at(2);
+        args.extend(input);
+        let last = if sound { "2" } else { "1" };
+        args.extend(["-map", "0"]);
+        if sound {
+            args.extend(["-map", "1"]);
+        }
+        if codec.is_empty() {
+            args.extend(["-map_chapters", last]);
+        } else {
+            args.extend(["-map", last]);
+            args.extend(codec);
+        }
+        let frames = if flags == delayed { "0" } else { "2" };
+        args.extend(["-c:v", "libx264", "-c:a", "copy", "-sc_threshold", "0"]);
+        args.extend(["-g", pictures, "-bf", frames, "-movflags", flags]);
+        args.extend(["-video_track_timescale", timescale, "source.mp4"]);
+        ffmpeg(dir, &args);
+        let case = format!("{pictures} {timescale} {flags} {text:?} {sound}");
+        let listing = |program: &mut Command, entries: &str, file: &str| {
+            let args = ["-count_packets", "-show_entries", entries];
+            let listed = probe(program, dir, &args, file);
+            let media = listed.lines().filter(|line| !line.starts_with("data"));
+            media.collect::<Vec<_>>().join("\n")
+        };
+        let theirs = || Command::new(test_oracle::require().ffprobe());
+        let mut mine = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        mine.arg("ffprobe");
+        let entries = "stream=codec_type,start_pts,start_time:format=start_time,duration";
+        let stated = listing(&mut theirs(), entries, "source.mp4");
+        assert!(stated.contains(&format!("\n{starts},")), "{case}: {stated}");
+        assert_eq!(listing(&mut mine, entries, "source.mp4"), stated, "{case}");
+        let copy = ["-i", "source.mp4", "-t", "1.02", "-c", "copy", "-sn"];
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{case}: {result:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        let entries = "stream=codec_type,start_time";
+        assert_eq!(
+            listing(&mut theirs(), entries, "mine.mp4"),
+            listing(&mut theirs(), entries, "theirs.mp4"),
+            "{case}"
+        );
+    }
+}
+
+/// A file written for fragments, but so short that the movie box holds all of
+/// it, is cut like one with fragments.
+#[test]
+fn a_cut_of_a_short_file_without_a_fragment_starts_with_the_video() {
+    let fixture = fixture("single");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:03,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let chapter = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=3000\ntitle=a\n";
+    std::fs::write(dir.join("chapter.txt"), chapter).unwrap();
+    let video = ["-f", "lavfi", "-i", "testsrc2=s=96x64:r=30:d=3", "-i"];
+    let codecs = ["-c:v", "libx264", "-bf", "2", "-c:s", "mov_text"];
+    let chapters = ["chapter.txt", "-map", "0", "-map_chapters", "1"];
+    let subtitle = ["text.srt", "-map", "0", "-map", "1"];
+    for (input, source) in [
+        (&chapters[..], "chapters.mp4"),
+        (&chapters, "chapters.mov"),
+        (&subtitle, "subtitle.mp4"),
+        (&subtitle, "subtitle.mov"),
+    ] {
+        let output = ["-movflags", "frag_keyframe", source];
+        ffmpeg(dir, &[&video[..], input, &codecs, &output].concat());
+        let bytes = std::fs::read(dir.join(source)).unwrap();
+        assert!(!bytes.windows(4).any(|kind| kind == b"moof"), "{source}");
+        let cut = ["-i", source, "-t", "1", "-c", "copy", "-sn"];
+        let result = native(dir, &[&cut[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{source}: {result:?}");
+        ffmpeg(dir, &[&cut[..], &["theirs.mp4"]].concat());
+        let video = ["mine.mp4", "theirs.mp4"].map(|file| {
+            let entries = "stream=start_time,nb_read_packets";
+            let args = ["-select_streams", "v", "-count_packets", "-show_entries"];
+            let program = &mut Command::new(test_oracle::require().ffprobe());
+            probe(program, dir, &[&args[..], &[entries]].concat(), file)
+        });
+        assert_eq!(video[0], video[1], "{source}");
+        assert!(video[0].starts_with("0.000000,"), "{source}: {}", video[0]);
+    }
+}
+
+/// The start that `ffprobe` and `coreav ffprobe` state for a file.
+fn stated_starts(dir: &Path, file: &str) -> [String; 2] {
+    let args = ["-show_entries", "format=start_time"];
+    let theirs = &mut Command::new(test_oracle::require().ffprobe());
+    let mine = &mut Command::new(env!("CARGO_BIN_EXE_coreav"));
+    mine.arg("ffprobe");
+    [theirs, mine].map(|program| probe(program, dir, &args, file).trim().to_owned())
+}
+
+/// A video whose next packet is due more than a second after a text packet
+/// lets it be read, also where another video has had too few packets.
+#[test]
+fn text_behind_two_videos_in_fragments_can_set_the_start() {
+    let fixture = fixture("videos");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:02,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let video = ["-itsoffset", "0.3", "-f", "lavfi", "-i"];
+    let input = [&video[..], &["testsrc2=s=64x48:r=30:d=2", "-i"]].concat();
+    let maps = ["text.srt", "-map", "0", "-map", "0", "-map", "1"];
+    let codecs = ["-c:s", "mov_text", "-c:v", "libx264", "-bf", "2"];
+    let flags = [
+        "-sc_threshold",
+        "0",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+    ];
+    for (pictures, start) in [("21", "0.066667"), ("25", "0.000000")] {
+        let args = [&input[..], &maps, &codecs, &flags].concat();
+        ffmpeg(dir, &[&args[..], &["-g", pictures, "source.mp4"]].concat());
+        assert_eq!(stated_starts(dir, "source.mp4"), [start; 2], "{pictures}");
+    }
+}
+
+/// `ffprobe` reads no further ahead than 5,000,000 bytes of packets.
+#[test]
+fn text_behind_many_bytes_in_fragments_does_not_set_the_start() {
+    let fixture = fixture("bytes");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:01,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    // Noise, about 500,000 bytes a picture.
+    let noise = "color=gray:s=640x360:r=30:d=1,noise=alls=100:allf=t";
+    let input = ["-f", "lavfi", "-i", noise, "-i", "text.srt", "-map", "0"];
+    let codecs = ["-map", "1", "-c:s", "mov_text", "-c:v", "libx264"];
+    let video = ["-preset", "ultrafast", "-qp", "1", "-bf", "2"];
+    let flags = [
+        "-sc_threshold",
+        "0",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+    ];
+    for (pictures, start) in [("9", "0.000000"), ("10", "0.066667")] {
+        let args = [&input[..], &codecs, &video, &flags].concat();
+        ffmpeg(dir, &[&args[..], &["-g", pictures, "source.mp4"]].concat());
+        let first = "stream=codec_type:packet=size";
+        let args = [
+            "-select_streams",
+            "v",
+            "-show_entries",
+            first,
+            "-read_intervals",
+        ];
+        let interval = format!("%+#{pictures}");
+        let oracle = &mut Command::new(test_oracle::require().ffprobe());
+        let sizes = probe(
+            oracle,
+            dir,
+            &[&args[..], &[&interval]].concat(),
+            "source.mp4",
+        );
+        let sizes = sizes
+            .lines()
+            .filter_map(|line| line.trim_end_matches(',').parse::<u64>().ok());
+        let bytes = sizes.sum::<u64>();
+        assert_eq!(
+            bytes > 5_000_000,
+            start != "0.000000",
+            "{pictures}: {bytes}"
+        );
+        assert_eq!(stated_starts(dir, "source.mp4"), [start; 2], "{pictures}");
+    }
+}
+
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.
 fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;

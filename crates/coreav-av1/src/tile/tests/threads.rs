@@ -13,7 +13,7 @@ use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
 use crate::stored::Stored;
-use crate::threads::Threads;
+use crate::threads::{Grain, Threads};
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
 
@@ -226,6 +226,19 @@ fn the_samples_kept_leave_room_for_what_the_frames_in_flight_need() {
                 assert_eq!(threads.buffers().limit(), frames * samples);
             }
             sizes.insert(samples);
+            // A film grain copy has no runs.
+            let mut threads = Threads::start(4).unwrap();
+            let source = Stored::of(Samples::new(seq, &hdr).unwrap());
+            let grain = Grain {
+                sequence: *seq,
+                header: hdr,
+                output: Arc::new(Stored::new(source.bytes())),
+                source,
+            };
+            let bytes = grain.output.bytes();
+            threads.grain(grain, 3 * bytes + 5).unwrap();
+            assert_eq!((threads.depth(), threads.buffers().limit()), (3, 5));
+            threads.wait().unwrap();
         }
     }
     assert!(sizes.len() > 1);
