@@ -68,6 +68,27 @@ pub(crate) struct Taps {
     pub(crate) weights: Vec<f32>,
 }
 
+/// The sum of [`Taps::whole`]. Two passes over 8-bit samples then give sums
+/// that an `f64` holds exactly.
+const WHOLE: i64 = 1 << 22;
+
+impl Taps {
+    /// The weights as whole numbers that sum to exactly [`WHOLE`]; the
+    /// largest weight takes what rounding leaves.
+    fn whole(&self) -> Vec<i64> {
+        // Weights are below 2, and 2^22 is exact in an f32.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+        let mut whole: Vec<i64> = (self.weights.iter())
+            .map(|w| (w * WHOLE as f32).round() as i64)
+            .collect();
+        let rest = WHOLE - whole.iter().sum::<i64>();
+        if let Some(largest) = whole.iter_mut().max_by_key(|w| w.abs()) {
+            *largest += rest;
+        }
+        whole
+    }
+}
+
 /// Weights for `dst` output positions over `src` source samples. `pos(i)`
 /// is the centre of output position `i` in source sample coordinates and
 /// `step` the source samples per output position (the kernel is stretched
@@ -344,6 +365,51 @@ pub(crate) fn resample_with_parallelism(
         match result {
             Some(result) => result?,
             None => rows_in_order(src, htaps, vts, order, rows)?,
+        }
+    }
+    Ok(out)
+}
+
+/// [`resample`] in whole numbers, so that nothing is rounded between the
+/// passes and equal samples give exactly their value.
+pub(crate) fn resample_whole(
+    src: &Source<'_>,
+    htaps: &[Taps],
+    vtaps: &[Taps],
+) -> Result<Vec<f64>, FrameError> {
+    let total = (htaps.len().checked_mul(vtaps.len()))
+        .ok_or(FrameError::InvalidGeometry("output size overflows"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| FrameError::OutOfMemory)?;
+    let across: Vec<(usize, Vec<i64>)> = htaps.iter().map(|t| (t.start, t.whole())).collect();
+    let mut row = floats(src.width)?;
+    let mut sums: Vec<i64> = Vec::new();
+    sums.try_reserve_exact(src.width)
+        .map_err(|_| FrameError::OutOfMemory)?;
+    #[allow(clippy::cast_precision_loss)]
+    let unit = 1.0 / (WHOLE * WHOLE) as f64;
+    for down in vtaps {
+        sums.clear();
+        sums.resize(src.width, 0);
+        for (y, weight) in (down.start..).zip(down.whole()) {
+            if let Some(bytes) = src.rows.get(y) {
+                src.channel.load(bytes, &mut row);
+            }
+            for (sum, sample) in sums.iter_mut().zip(&row) {
+                // A sample of at most 16 bits.
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = *sample as i64;
+                *sum += weight * sample;
+            }
+        }
+        for (start, weights) in &across {
+            let window = sums
+                .get(*start..start + weights.len())
+                .ok_or(FrameError::InvalidGeometry("taps outside the row"))?;
+            let sum: i64 = window.iter().zip(weights).map(|(s, w)| s * w).sum();
+            #[allow(clippy::cast_precision_loss)]
+            out.push(sum as f64 * unit);
         }
     }
     Ok(out)

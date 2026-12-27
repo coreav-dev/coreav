@@ -191,12 +191,12 @@ pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f64, b: f64, c: f64) ->
 /// [`to_rgb8`], operation for operation, so the result is the same, with
 /// the matrix chosen once per row rather than per pixel and the chroma
 /// sample of a pair of pixels read once.
-pub(crate) fn row_to_rgb8(
+pub(crate) fn row_to_rgb8<C: Copy + Into<f64>>(
     matrix: Matrix,
     levels: Levels,
-    rows: (&[f32], &[f32], &[f32]),
+    rows: (&[f32], &[C], &[C]),
     step: usize,
-    mid: f32,
+    mid: C,
     out: &mut [u8],
 ) {
     match matrix {
@@ -223,10 +223,10 @@ pub(crate) fn row_to_rgb8(
 
 /// [`row_to_rgb8`] for one conversion `f`.
 #[inline(always)]
-fn fill(
-    (luma, cb, cr): (&[f32], &[f32], &[f32]),
+fn fill<C: Copy + Into<f64>>(
+    (luma, cb, cr): (&[f32], &[C], &[C]),
     step: usize,
-    mid: f32,
+    mid: C,
     out: &mut [u8],
     f: impl Fn(f64, f64, f64) -> [u8; 3],
 ) {
@@ -238,8 +238,8 @@ fn fill(
         let mut luma_pairs = luma.chunks_exact(2);
         for ((px, l), (b, c)) in (&mut pairs).zip(&mut luma_pairs).zip(cb.iter().zip(cr)) {
             if let ([l0, l1], (first, second)) = (l, px.split_at_mut(3)) {
-                first.copy_from_slice(&f(f64::from(*l0), f64::from(*b), f64::from(*c)));
-                second.copy_from_slice(&f(f64::from(*l1), f64::from(*b), f64::from(*c)));
+                first.copy_from_slice(&f(f64::from(*l0), (*b).into(), (*c).into()));
+                second.copy_from_slice(&f(f64::from(*l1), (*b).into(), (*c).into()));
             }
         }
         let last = pixels / 2;
@@ -247,12 +247,12 @@ fn fill(
             (luma_pairs.remainder().first(), cb.get(last), cr.get(last))
         {
             if let Some(px) = pairs.into_remainder().get_mut(..3) {
-                px.copy_from_slice(&f(f64::from(*l), f64::from(*b), f64::from(*c)));
+                px.copy_from_slice(&f(f64::from(*l), (*b).into(), (*c).into()));
             }
         }
     } else if step == 1 && cb.len() >= pixels && cr.len() >= pixels {
         for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
-            px.copy_from_slice(&f(f64::from(*l), f64::from(*b), f64::from(*c)));
+            px.copy_from_slice(&f(f64::from(*l), (*b).into(), (*c).into()));
         }
     } else {
         let step = step.max(1);
@@ -261,7 +261,7 @@ fn fill(
                 cb.get(x / step).copied().unwrap_or(mid),
                 cr.get(x / step).copied().unwrap_or(mid),
             );
-            px.copy_from_slice(&f(f64::from(*l), f64::from(b), f64::from(c)));
+            px.copy_from_slice(&f(f64::from(*l), b.into(), c.into()));
         }
     }
 }
@@ -306,25 +306,37 @@ mod tests {
         assert_eq!(rgb709, [255, 24, 0]);
     }
 
-    /// Every 8-bit sample triple, against the equations of ITU-T H.273 in
-    /// whole numbers.
+    /// H.273 matrix codes with Kr and Kb in ten-thousandths.
+    const MATRICES: [(u8, i64, i64); 5] = [
+        (1, 2126, 722),
+        (4, 3000, 1100),
+        (6, 2990, 1140),
+        (7, 2120, 870),
+        (9, 2627, 593),
+    ];
+
+    /// The equations of ITU-T H.273 for 8-bit samples in whole numbers.
+    fn exact((kr, kb): (i64, i64), full: bool, [y, cb, cr]: [u8; 3]) -> [u8; 3] {
+        let rounded = |n: i64, d: i64| (2 * n + d).div_euclid(2 * d).clamp(0, 255) as u8;
+        let kg = 10_000 - kr - kb;
+        let (offset, ys, cs) = if full { (0, 255, 255) } else { (16, 219, 224) };
+        let unit = ys * cs * 10_000;
+        let (pb, pr) = (i64::from(cb) - 128, i64::from(cr) - 128);
+        let red = 2 * (10_000 - kr) * pr * ys;
+        let blue = 2 * (10_000 - kb) * pb * ys;
+        let grey = (i64::from(y) - offset) * cs * 10_000;
+        [
+            rounded(255 * (grey + red), unit),
+            rounded(255 * (grey * kg - kb * blue - kr * red), unit * kg),
+            rounded(255 * (grey + blue), unit),
+        ]
+    }
+
     #[test]
     fn every_8_bit_colour_is_the_exact_value_rounded() {
-        // Kr and Kb in ten-thousandths.
-        let matrices = [
-            (1, 2126, 722),
-            (4, 3000, 1100),
-            (6, 2990, 1140),
-            (7, 2120, 870),
-            (9, 2627, 593),
-        ];
-        let rounded = |n: i64, d: i64| (2 * n + d).div_euclid(2 * d).clamp(0, 255);
         let luma: Vec<f32> = (0..=255u8).map(f32::from).collect();
-        for ((code, kr, kb), full) in matrices.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+        for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
             let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
-            let kg = 10_000 - kr - kb;
-            let (offset, ys, cs) = if full { (0, 255, 255) } else { (16, 219, 224) };
-            let unit = ys * cs * 10_000;
             for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
                 let mut row = [0u8; 768];
                 let chroma = (&[f32::from(cb); 256], &[f32::from(cr); 256]);
@@ -336,18 +348,55 @@ mod tests {
                     128.0,
                     &mut row,
                 );
-                let (pb, pr) = (i64::from(cb) - 128, i64::from(cr) - 128);
-                let red = 2 * (10_000 - kr) * pr * ys;
-                let blue = 2 * (10_000 - kb) * pb * ys;
-                for (y, pixel) in (0i64..).zip(row.chunks_exact(3)) {
-                    let grey = (y - offset) * cs * 10_000;
-                    let want = [
-                        rounded(255 * (grey + red), unit),
-                        rounded(255 * (grey * kg - kb * blue - kr * red), unit * kg),
-                        rounded(255 * (grey + blue), unit),
-                    ];
-                    let got = [pixel[0], pixel[1], pixel[2]].map(i64::from);
+                for (y, got) in (0..=255u8).zip(row.chunks_exact(3)) {
+                    let want = exact((kr, kb), full, [y, cb, cr]);
                     assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");
+                }
+            }
+        }
+    }
+
+    /// One colour stays one colour at every size and subsampling, and is the
+    /// exact value rounded, also where that is halfway between two levels.
+    #[test]
+    fn a_flat_picture_stays_flat() {
+        use crate::{Chroma, ChromaUpsampling, Filter, Picture, PixelFormat, Plane};
+        let sizes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 16, 17];
+        for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let info = ColorInfo {
+                matrix: Some(code),
+                full_range: Some(full),
+                ..ColorInfo::default()
+            };
+            // The nearest colours to a half: a little less red, green or
+            // blue gives another level.
+            let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+            let halves = (0..1u32 << 18)
+                .map(|n| [n >> 10, n >> 2, n * 37].map(|sample| (sample % 256) as u8))
+                .filter(|&[y, cb, cr]| {
+                    let [y, cb, cr] = [y, cb, cr].map(f64::from);
+                    let less = |cb, cr| to_rgb8(matrix, levels, y, cb, cr);
+                    less(cb, cr) != less(cb - 1e-6, cr - 1e-6)
+                });
+            for color in halves.take(6).chain([[235, 0, 16], [77, 200, 31]]) {
+                let want = exact((kr, kb), full, color);
+                for chroma in [Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
+                    let format = PixelFormat::Yuv { chroma, depth: 8 };
+                    for (w, h) in sizes.into_iter().flat_map(|w| sizes.map(|h| (w, h))) {
+                        let planes = (0..3).map(|plane| {
+                            let (width, height) = format.plane_size(plane, w, h).unwrap();
+                            let samples = vec![color[plane]; (width * height) as usize];
+                            Plane::new(samples, width as usize)
+                        });
+                        let picture = Picture::new(w, h, format, planes.collect()).unwrap();
+                        let upsampling = ChromaUpsampling::FfmpegCompatible;
+                        let rgb = picture.resize_to_rgb(w, h, Filter::Bicubic, &info, upsampling);
+                        let rgb = rgb.unwrap();
+                        assert!(
+                            (rgb.rows(0).flat_map(|row| row.chunks_exact(3))).all(|p| p == want),
+                            "{color:?} {info:?} {format:?} {w}x{h}: {want:?}"
+                        );
+                    }
                 }
             }
         }

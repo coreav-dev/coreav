@@ -377,7 +377,8 @@ matrix is converted as BT.601 and an unspecified range as limited, which
 is what `ffmpeg` does (checked on an untagged 1920×1080 stream: its RGB
 matches BT.601, not BT.709). H.273 leaves unspecified values to the
 application; matching `ffmpeg` gives users of a drop-in replacement the
-colours they had. Results are rounded to nearest and clamped. FFmpeg's
+colours they had. Results are rounded to nearest and clamped; at the source
+size nothing is rounded before that. FFmpeg's
 own conversion of 10-bit input is about two levels darker than this (its
 white at 10 bits is 253, not 255); CoreAV keeps the exact values.
 

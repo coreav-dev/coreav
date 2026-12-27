@@ -4,7 +4,7 @@
 use crate::color::{Levels, Matrix, row_to_rgb8};
 use crate::picture::zeros;
 use crate::resample::{
-    Channel, Edge, Order, Source, Taps, resample, resample_with_parallelism, taps,
+    Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
 };
 use crate::{ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
 
@@ -360,6 +360,9 @@ impl Picture {
             dst_w
         };
         let sample = format.sample_bytes();
+        // Chroma between rows is kept unrounded until the conversion.
+        let between = compatible && unscaled && dst_h % 2 != 0;
+        let mut whole: Vec<Vec<f64>> = Vec::new();
         let mut channels: Vec<Vec<f32>> = Vec::new();
         channels
             .try_reserve_exact(format.plane_count())
@@ -393,6 +396,10 @@ impl Picture {
                 )
             };
             let source = self.source(plane, src_w, 0, sample)?;
+            if between && plane != 0 {
+                whole.push(resample_whole(&source, &h, &v)?);
+                continue;
+            }
             channels.push(resample_with_parallelism(
                 &source,
                 &h,
@@ -407,38 +414,18 @@ impl Picture {
             Matrix::from_code(color.matrix)
         };
         let levels = Levels::new(format.depth(), color.full_range.unwrap_or(false));
-        let mid = f32::from(1u16 << (format.depth().clamp(8, 16) - 1));
-        // Monochrome has no chroma planes: neutral chroma.
-        let mut neutral = Vec::new();
-        neutral
-            .try_reserve_exact(dst_w)
-            .map_err(|_| FrameError::OutOfMemory)?;
-        neutral.resize(dst_w, mid);
-        let empty: Vec<f32> = Vec::new();
-        let (a, b, c) = match channels.as_slice() {
-            [a, b, c] => (a.as_slice(), b.as_slice(), c.as_slice()),
-            [a] => (a.as_slice(), empty.as_slice(), empty.as_slice()),
-            _ => return Err(FrameError::Unsupported("pixel format")),
+        let convert = Convert {
+            matrix,
+            levels,
+            width: dst_w,
+            chroma_width: chroma_w,
         };
-        for y in 0..dst_h {
-            let Some(row) = out.row_mut(0, y) else {
-                continue;
-            };
-            let range = y * dst_w..(y + 1) * dst_w;
-            let chroma_range = y * chroma_w..(y + 1) * chroma_w;
-            let (lb, lc) = (
-                line(b, &chroma_range, &neutral),
-                line(c, &chroma_range, &neutral),
-            );
-            let step = if chroma_w == dst_w { 1 } else { 2 };
-            row_to_rgb8(
-                matrix,
-                levels,
-                (line(a, &range, &neutral), lb, lc),
-                step,
-                mid,
-                row,
-            );
+        let mid = f32::from(1u16 << (format.depth().clamp(8, 16) - 1));
+        match (channels.as_slice(), whole.as_slice()) {
+            ([a, b, c], []) => convert.rows(a, b, c, mid, &mut out)?,
+            ([a], [b, c]) => convert.rows(a, b, c, f64::from(mid), &mut out)?,
+            ([a], []) => convert.rows(a, &[], &[], mid, &mut out)?,
+            _ => return Err(FrameError::Unsupported("pixel format")),
         }
         Ok(out)
     }
@@ -534,6 +521,53 @@ impl Picture {
                 shift,
             },
         })
+    }
+}
+
+/// The conversion of resampled planes in [`Picture::resize_to_rgb`].
+struct Convert {
+    matrix: Matrix,
+    levels: Levels,
+    width: usize,
+    /// Chroma samples in a row: `width`, or one for two pixels.
+    chroma_width: usize,
+}
+
+impl Convert {
+    /// Writes every row of `out`. Monochrome has no chroma: `mid`.
+    fn rows<C: Copy + Into<f64>>(
+        &self,
+        luma: &[f32],
+        cb: &[C],
+        cr: &[C],
+        mid: C,
+        out: &mut Picture,
+    ) -> Result<(), FrameError> {
+        let mut neutral = Vec::new();
+        neutral
+            .try_reserve_exact(self.width)
+            .map_err(|_| FrameError::OutOfMemory)?;
+        neutral.resize(self.width, mid);
+        let step = if self.chroma_width == self.width {
+            1
+        } else {
+            2
+        };
+        let (rows, _) = out
+            .plane_rows(0)
+            .ok_or(FrameError::InvalidGeometry("no plane"))?;
+        for y in 0..rows {
+            let line = luma
+                .get(y * self.width..(y + 1) * self.width)
+                .ok_or(FrameError::InvalidGeometry("short luma plane"))?;
+            let range = y * self.chroma_width..(y + 1) * self.chroma_width;
+            let cb = cb.get(range.clone()).unwrap_or(&neutral);
+            let cr = cr.get(range).unwrap_or(&neutral);
+            if let Some(row) = out.row_mut(0, y) {
+                row_to_rgb8(self.matrix, self.levels, (line, cb, cr), step, mid, row);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -673,12 +707,6 @@ fn index_f64(i: usize) -> f64 {
     #[allow(clippy::cast_precision_loss)]
     let x = i as f64;
     x
-}
-
-/// Row `range` of a resampled channel, or `neutral` for a channel the
-/// format lacks.
-fn line<'a>(channel: &'a [f32], range: &core::ops::Range<usize>, neutral: &'a [f32]) -> &'a [f32] {
-    channel.get(range.clone()).unwrap_or(neutral)
 }
 
 fn subsampling(format: PixelFormat) -> (u32, u32) {
@@ -1123,7 +1151,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(digest, 0x4770_2c13_c6ba_dd4b, "{digest:#018x}");
+        assert_eq!(digest, 0x4603_f5c8_4c55_90ee, "{digest:#018x}");
     }
 
     #[test]
