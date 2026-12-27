@@ -1733,6 +1733,10 @@ rate" in [`frame-output.md`](frame-output.md)):
 `TranscodeOptions::numbered` carries the numbers, and `FrameClock` gives the
 rate and the frames' durations to the writers.
 
+The length of a Matroska output is the end of its last packet. A copied AAC
+packet without a duration counts as one AAC frame. The opt-in native H.264
+encoder gets the same numbers.
+
 Some sources keep the rules for MP4 sources: `-fps_mode passthrough`, a file
 whose rate is not known, two frames with one time, and an H.264 stream whose
 headers state another rate than the one found. A video of unknown rate that

@@ -140,13 +140,23 @@ fn times_that_are_not_even_match_ffmpeg() {
         "vfr",
     ];
     source(dir, "gap.mkv", "25", 40, &[], &gap);
-    // Its last frame lasts longer than the one an encoder with B-frames
-    // decodes last.
+    // Its last frame comes too early for its number.
     let gaps = "select=not(between(n\\,9\\,14)+eq(n\\,42))";
     let gaps = ["-vf", gaps, "-fps_mode", "vfr", "-bf", "3"];
     source(dir, "gaps.mp4", "50", 40, &[], &gaps);
     ffmpeg(&["-i", "gaps.mp4", "-c", "copy", "gaps.mkv"], dir);
-    for file in ["stated.mkv", "late.mkv", "gap.mkv", "gaps.mkv"] {
+    // Here the frame decoded last lasts longer than the last one shown.
+    let sparse = "select=lt(n\\,30)+not(mod(n\\,2))";
+    let sparse = ["-vf", sparse, "-fps_mode", "vfr", "-bf", "0"];
+    source(dir, "sparse.mp4", "50", 36, &[], &sparse);
+    ffmpeg(&["-i", "sparse.mp4", "-c", "copy", "sparse.mkv"], dir);
+    for file in [
+        "stated.mkv",
+        "late.mkv",
+        "gap.mkv",
+        "gaps.mkv",
+        "sparse.mkv",
+    ] {
         for audio in [&["-an"][..], &["-c:a", "copy"]] {
             compare(dir, &[], file, audio);
         }
