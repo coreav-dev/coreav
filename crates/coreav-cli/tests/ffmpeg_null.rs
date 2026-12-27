@@ -341,10 +341,15 @@ fn a_box_of_another_type_is_left_to_ffmpeg() {
         assert!(clean.status.success(), "{clean:?}");
         let all = all_boxes(&std::fs::read(source).unwrap());
         for found in &all {
-            // A type that no file has, one that belongs elsewhere, and the
-            // one of the next box, which is then there twice.
+            // A type that no file has, one that belongs elsewhere, and those of
+            // the boxes beside it, one of which is then there twice.
             let next = all.iter().find(|next| next.start == found.end);
-            for kind in [*b"xxxx", *b"stsc", next.map_or(*b"xxxx", |next| next.kind)] {
+            let previous = all.iter().find(|previous| previous.end == found.start);
+            let beside = [previous, next]
+                .into_iter()
+                .flatten()
+                .map(|found| found.kind);
+            for kind in [*b"xxxx", *b"stsc"].into_iter().chain(beside) {
                 if found.kind == kind || matches!(&kind, b"mdat" | b"free") {
                     continue;
                 }
