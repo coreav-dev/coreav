@@ -359,14 +359,14 @@ The eleventh round removes repeated decisions outside the kernels: 0.969 times t
 
 Slowing parsing down by 15% makes decoding 6% slower at 1, 4 and 8 threads alike, so faster parsing gains no more with threads than without. A build whose parsing checks no index, which safe Rust does not allow, took 0.985 of the time.
 
-The twelfth round is the last kernels: warped motion, recursive intra prediction, the intra edge filter, chroma from luma and the CDEF direction search with AVX2, and DC prediction, the gathering of intra edges and film grain as plain loops over rows. It takes 0.919 times the instructions and 0.952 of the time at one thread (0.77 to 1.04), 0.954 at 4 threads and 0.957 at 8: 1.69, 1.25 and 1.28 times FFmpeg's time. The gain is smaller for large video:
+The twelfth round is the last kernels: warped motion, recursive intra prediction, the intra edge filter, chroma from luma and the CDEF direction search with AVX2, and DC prediction, the gathering of intra edges and film grain as plain loops over rows. It takes 0.920 times the instructions and 0.952 of the time at one thread (0.78 to 1.03), 0.959 at 4 threads and 0.959 at 8: 1.70, 1.26 and 1.28 times FFmpeg's time. The gain is smaller for large video:
 
 | Files | 1 thread | 4 threads | 8 threads | Time over FFmpeg |
 |---|---:|---:|---:|---|
-| Up to 1080p (64) | 0.944 | 0.947 | 0.951 | 1.61, 1.13, 1.15 |
-| Larger (24) | 0.972 | 0.973 | 0.970 | 1.93, 1.63, 1.69 |
+| Up to 1080p (64) | 0.946 | 0.955 | 0.955 | 1.61, 1.13, 1.15 |
+| Larger (24) | 0.966 | 0.970 | 0.970 | 1.98, 1.68, 1.73 |
 
-Profiles give each kernel's part of the time saved, as a mean over the files: warped motion 1.4%, with at least 2% in 20 files and up to 16%; the direction search 1.0%, at least 2% in 21 files; film grain 0.7%, all of it in the 3 files that have grain, 19% to 20% each; gathering edges 0.6%; chroma from luma 0.3%, up to 6%; the recursive predictor and the edge filter 0.1% each, up to 1.5% and 1%. An AVX2 kernel for the filter that makes the grain gained nothing measurable and is left out. Edge upsampling, 0.06% of the time, stays scalar.
+Profiles give each kernel's part of the time saved, as a mean over the files: warped motion 1.5%, with at least 2% in 19 files and up to 19%; the direction search 0.8%, at least 2% in 13 files; film grain 0.7%, all of it in the 3 files that have grain, 17% to 24% each; gathering edges 0.5%; chroma from luma 0.2%, up to 2%; the recursive predictor and the edge filter 0.1% each. DC prediction shows no gain. An AVX2 kernel for the filter that makes the grain gained nothing measurable and is left out. Edge upsampling, 0.06% of the time, stays scalar.
 
 Three more ways to use threads or memory were measured on the same files:
 
