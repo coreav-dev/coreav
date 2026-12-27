@@ -41,7 +41,33 @@ fuzz_target!(|data: &[u8]| {
     }
     four(data.get(3..).unwrap_or_default());
     averaged(data.get(3..).unwrap_or_default());
+    quarter(data);
 });
+
+fn quarter(data: &[u8]) {
+    let byte = |i| data.get(i).copied().unwrap_or(0);
+    let blocks = usize::from(byte(0) % 70);
+    let short = usize::from(byte(1) % 5);
+    let rows: [Vec<u8>; 4] = std::array::from_fn(|k| {
+        let len = (blocks * 4).saturating_sub(usize::from(short == k));
+        (0..len).map(|i| byte(2 + k * 61 + i)).collect()
+    });
+    let rows = rows.each_ref().map(Vec::as_slice);
+    let columns: Vec<u32> = (0..blocks)
+        .map(|i| u32::from_le_bytes([byte(i), byte(i + 1), byte(i + 2), byte(i + 3)]))
+        .collect();
+    let mut want = columns.clone();
+    let scalar = kernels::quarter_row_scalar(rows, &mut want);
+    let mut out = columns.clone();
+    assert_eq!(kernels::quarter_row(rows, &mut out), scalar);
+    assert_eq!(out, want);
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = simd::Avx2::detect() {
+        let mut out = columns;
+        assert_eq!(simd.quarter_row(rows, &mut out), scalar.ok());
+        assert_eq!(out, want);
+    }
+}
 
 fn four(data: &[u8]) {
     let byte = |i| data.get(i).copied().unwrap_or(0);
@@ -115,9 +141,8 @@ fn averaged(data: &[u8]) {
     let stride = width + usize::from(byte(3) % 40);
     let extent = |stride: usize| height.saturating_sub(1) * stride + width;
     let short = usize::from(byte(4) % 10);
-    let fill = |seed: usize, len: usize| -> Vec<u8> {
-        (0..len).map(|i| byte(8 + seed * 5 + i)).collect()
-    };
+    let fill =
+        |seed: usize, len: usize| -> Vec<u8> { (0..len).map(|i| byte(8 + seed * 5 + i)).collect() };
     let source = fill(
         0,
         extent(source_stride).saturating_sub(usize::from(short == 9)),

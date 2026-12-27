@@ -413,7 +413,7 @@ def summarize(results):
     arms = sorted({key[3] for key in retained} - {'native-candidate'})
     for threads in THREADS:
         for arm in arms:
-            walls, encodes = [], []
+            walls = []
             for label in INPUTS:
                 for q in TIMING_QPS:
                     native = retained[(label, q, threads, 'native-candidate')]
@@ -421,13 +421,9 @@ def summarize(results):
                     if not other:
                         continue
                     walls.append(statistics.median(c['wall'] for c in native) / statistics.median(c['wall'] for c in other))
-                    if all(c['encode'] for c in other):
-                        encodes.append(statistics.median(c['encode'] for c in native)
-                                       / statistics.median(c['encode'] for c in other))
             if walls:
                 summary['speed'][f'{arm}@{threads}'] = dict(
-                    wall=statistics.mean(walls), wall_range=[min(walls), max(walls)],
-                    encode=statistics.mean(encodes) if encodes else None, cells=len(walls))
+                    wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
     counts = {(r['input'], r['q'], r['arm']): r['instructions'] for r in results.get('instructions', [])}
     for arm in sorted({k[2] for k in counts} - {'native-candidate'}):
         ratios = [counts[(label, q, 'native-candidate')] / counts[(label, q, arm)]
@@ -446,11 +442,11 @@ def markdown(summary):
              f"Host: {summary['host']['cpu']}, {summary['host']['logical_cpus']} logical CPUs.", '',
              f"IDR interval: native {native}, x264 medium anchors {keyint or 'default (250)'}, matched {native}.", '',
              f"## Speed (native time / x264 time; the target anchor is `{summary['speed_anchor']}`)", '',
-             '| Against | Threads | Wall | Wall range | Encode only |', '|---|---|---:|---|---:|']
+             '| Against | Threads | Whole call | Range |', '|---|---|---:|---|']
     for key, row in summary['speed'].items():
         arm, threads = key.split('@')
         lines.append(f"| {arm} | {threads} | {number(row['wall'], False)} | "
-                     f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} | {number(row['encode'], False)} |")
+                     f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} |")
     if summary['instructions']:
         lines += ['', '## Instructions (native / other, one thread, x264 capped at AVX2)', '', '| Against | Ratio |', '|---|---:|']
         lines += [f'| {arm} | {ratio:.3f} |' for arm, ratio in summary['instructions'].items()]

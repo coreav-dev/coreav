@@ -179,6 +179,9 @@
     "input_seek_copy_keeps_only_exact_packet_timelines"
   ],
   "crates/coreav-cli/tests/ffmpeg_late_audio.rs": [
+    "a_copy_of_a_range_keeps_the_audio_outside_the_video",
+    "a_cut_counts_from_a_subtitle_or_chapter_ahead",
+    "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_short_last_packet_ends_every_output",
@@ -186,7 +189,10 @@
     "an_edit_past_the_declared_end_keeps_the_last_packet",
     "an_empty_audio_track_is_refused",
     "encoded_outputs_place_late_audio_after_the_files_start",
-    "lossless_outputs_have_no_silence_before_late_audio"
+    "lossless_outputs_have_no_silence_before_late_audio",
+    "text_behind_many_bytes_in_fragments_does_not_set_the_start",
+    "text_behind_two_videos_in_fragments_can_set_the_start",
+    "text_in_fragments_sets_the_start_only_where_ffprobe_reads_it"
   ],
   "crates/coreav-cli/tests/ffmpeg_matroska.rs": [
     "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
