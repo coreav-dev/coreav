@@ -36,7 +36,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [0, 1]
-        gop: [default, "32"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -62,7 +61,7 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"'
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
-          toolchain: stable
+          toolchain: 1.101.0
       - name: Build
         env:
           PR: ${{ inputs.candidate }}
@@ -72,27 +71,20 @@ jobs:
           git fetch -q origin "$PR" "$BASE"
           git worktree add -q "$RUNNER_TEMP/src" "$PR"
           cd "$RUNNER_TEMP/src"
-          git show "$PR:bench/h264-x264-reference/encode.rs" > /tmp/new.rs
-          git show "$BASE:bench/h264-x264-reference/encode.rs" > /tmp/old.rs
-          sed 's/encoder = encoder.without_reconstruction();/{}/; s/let mut encoder/#[allow(unused_mut)] let mut encoder/' /tmp/new.rs > /tmp/plain.rs
           build() {
             git checkout -qf "$2"
-            mkdir -p crates/coreav-h264-encoder/examples
-            cp "$3" crates/coreav-h264-encoder/examples/x264_reference.rs
-            CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference
-            cp target/dist/examples/x264_reference "$RUNNER_TEMP/bin/native-$1"
+            cargo build -q --locked --profile dist -p coreav-cli --features native-h264-encoder,native-h264
+            cp target/dist/coreav "$RUNNER_TEMP/bin/coreav-$1"
           }
-          build old-main "$BASE" /tmp/old.rs
-          build new-main "$BASE" /tmp/plain.rs
-          build old-pr "$PR" /tmp/old.rs
-          build new-pr "$PR" /tmp/new.rs
+          build main "$BASE"
+          build pr "$PR"
       - name: Lab
         run: |
           set -euo pipefail
-          python3 -I bench/lab/basis.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" "${{ matrix.gop }}"
+          python3 -I bench/lab/cli.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: lab-${{ github.run_id }}-${{ matrix.gop }}-${{ matrix.shard }}
+          name: lab-${{ github.run_id }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/lab
           retention-days: 7
