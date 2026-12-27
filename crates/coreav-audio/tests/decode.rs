@@ -1337,8 +1337,8 @@ const BLOCK: i64 = 882;
 /// Mono FLAC of 44.1 kHz with a block at each of these times in ms. Block n
 /// holds the value n + 1.
 fn at_times(times: &[i16]) -> Vec<u8> {
-    let frames: Vec<_> = (0..times.len() as u8)
-        .map(|n| constant_frame(n, BLOCK as u16, 1, 16, i64::from(n) + 1))
+    let frames: Vec<_> = (0..times.len())
+        .map(|n| constant_frame((n % 128) as u8, BLOCK as u16, 1, 16, n as i64 + 1))
         .collect();
     let private = flac_private(44_100, 1, 16);
     let padding = Padding {
@@ -1593,10 +1593,15 @@ fn an_offset_that_does_not_last_is_joined() {
         .map(|value| (Some(value), BLOCK))
         .collect();
     assert_eq!(runs(&times, Gaps::Fill), kept);
-    // A burst of more than two seconds is not made up for in time. It is
+    // A burst of more than three seconds is not made up for in time. It is
     // joined because the cuts would leave out most of the sound, whatever
     // silence comes after it.
-    let times: Vec<_> = (0..128).map(|n| if n < 120 { 0 } else { n * 20 }).collect();
+    let time = |n| match n {
+        0..10 => n * 20,
+        10..190 => 200,
+        _ => n * 20 + 20_000,
+    };
+    let times: Vec<_> = (0..198).map(time).collect();
     let options = Options {
         gaps: Gaps::Fill,
         ..options(SampleFormat::S16)
@@ -1609,8 +1614,8 @@ fn an_offset_that_does_not_last_is_joined() {
 /// which hardly grow.
 #[test]
 fn a_second_of_sound_at_one_time_is_a_burst() {
-    let uneven = |time: &dyn Fn(i16) -> i16| {
-        let times: Vec<_> = (0..120).map(time).collect();
+    let uneven_in = |count: i16, time: &dyn Fn(i16) -> i16| {
+        let times: Vec<_> = (0..count).map(time).collect();
         let options = Options {
             gaps: Gaps::Fill,
             ..options(SampleFormat::S16)
@@ -1619,6 +1624,7 @@ fn a_second_of_sound_at_one_time_is_a_burst() {
         let (summary, _) = at_times_with(&times, &options, &limits, Runs::default());
         summary.uneven_times
     };
+    let uneven = |time: &dyn Fn(i16) -> i16| uneven_in(120, time);
     for burst in [53, 64, 96] {
         assert!(uneven(&|n| n / burst * burst * 20), "{burst}");
     }
@@ -1631,13 +1637,30 @@ fn a_second_of_sound_at_one_time_is_a_burst() {
     } else {
         n * 20
     }));
-    // Two packets of a burst at the end are not enough.
+    // Less than a second of sound is not enough, at the start or the end.
+    assert!(!uneven_in(40, &|n| n * 20 - (n - 8).max(0) * 11));
     assert!(!uneven(&|n| if n >= 118 { 2800 } else { n * 20 }));
     // Times that grow by a quarter of the sound for a while, by two thirds, and
     // by twice as much.
     assert!(uneven(&|n| n * 20 - n.min(60) * 15));
     assert!(!uneven(&|n| n * 40 / 3));
     assert!(!uneven(&|n| if n >= 30 { n * 40 } else { n * 20 }));
+    assert!(!uneven(&|n| n * 40));
+    // FFmpeg copies an overlap of joined files as packets at one time. Nothing
+    // makes up for it, or a gap does within ten seconds or later.
+    let joined = |first: i16, gap: i16| {
+        move |n: i16| {
+            let back = n.clamp(first, first + 55) - first;
+            (n - back + if n >= gap { 55 } else { 0 }) * 20
+        }
+    };
+    assert!(!uneven(&joined(9, 120)));
+    assert!(!uneven(&joined(60, 120)));
+    // In the first fifth of a second it is a live stream.
+    assert!(uneven(&joined(8, 120)));
+    assert!(uneven(&joined(9, 119)));
+    assert!(uneven_in(600, &joined(9, 550)));
+    assert!(!uneven_in(600, &joined(9, 580)));
     // Overlaps and gaps, also a short time apart.
     assert!(!uneven(&|n| n * 20 - if n >= 30 { 400 } else { 0 }));
     assert!(!uneven(&|n| n * 20 + if n >= 30 { 400 } else { 0 }));

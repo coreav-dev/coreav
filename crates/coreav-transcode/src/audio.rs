@@ -818,9 +818,12 @@ pub fn encode<S: Source>(
         )
     };
     let mut gaps = timing.gaps;
+    let started = Instant::now();
     let mut encoded = attempt(0, gaps);
+    let time_left = deadline.saturating_duration_since(Instant::now());
     let join = match &encoded {
-        Ok(encoded) => encoded.uneven_times,
+        // A second encode takes about as long.
+        Ok(encoded) => encoded.uneven_times && started.elapsed() < time_left,
         // The silence in the gaps can be what passes a limit.
         Err(
             Error::Audio(coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples))

@@ -1281,15 +1281,26 @@ second of a file is joined, and a gap there is filled. What is held back is
 decoded sound of at most one second and one packet: 384 kB for 48 kHz stereo in
 32-bit samples. Packets on their place are not held back.
 
-Where the times of that second grow by less than half of its length, it came in
-one burst: a longer read, the first segments of a live HLS stream, for which no
-later gap makes up, or what a stall held up. Times that hardly grow do not say
-when their sound plays. The file is then encoded again with all packets joined,
-real gaps and overlaps in it included. Nothing more is held back for this, but
-the encode takes up to twice as long. A burst that is shorter than about half a
-second and is not made up for is still cut, as an overlap that lasts. Packets
-between an overlap and a gap keep their pace, so both are corrected, however
-close they are.
+Where the times of that second grow by less than half of its length, it can
+have come in one burst. FFmpeg writes the same times where it joins two files at
+a point between key frames, though: it never lets the times of a copy go back,
+and gives all packets from the key frame to the point nearly one time. Those
+repeat sound and are cut. So such a second counts as a burst only
+
+- in the first fifth of a second of the stream, as the first segments of a live
+  HLS stream, for which no later gap makes up, or
+- when the corrections of ten seconds cancel out to within a quarter: a longer
+  read and the pause after it, or a stall and what it held up.
+
+The file is then encoded again with all packets joined, real gaps and overlaps in
+it included. Nothing more is held back for this, but the encode takes up to twice
+as long. When less time is left than the first encode took, its result is kept.
+
+A join that repeats sound is joined too when a gap of the same length follows
+within ten seconds. Sound is still lost in a live stream that connects again in
+the middle of a recording, as its first segments look like a join, and in a first
+burst shorter than about half a second. An overlap whose packets keep their pace
+is corrected even when a gap makes up for it.
 
 Silence counts toward `max_output_samples`, as decoded samples do. A gap that
 would pass the limit is closed. When the encode with silence fails on a limit

@@ -374,6 +374,45 @@ fn ogg_joins_packets_that_arrive_in_bursts() {
     }
 }
 
+/// Where FFmpeg joins files at a time between two key frames, the packets from
+/// the key frame on have the time of the join, as those of a burst do. A later
+/// gap that makes up for them is all that tells the two apart.
+#[test]
+fn ogg_cuts_what_a_join_repeats() {
+    let fixture = fixture("repeats");
+    let dir = &fixture.0;
+    let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=20"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=20"];
+    let codecs = ["-c:v", "libx264", "-g", "250", "-c:a", "aac", "whole.mp4"];
+    ffmpeg(dir, &[&picture[..], &sound, &codecs].concat());
+    ffmpeg(dir, &["-i", "whole.mp4", "-c", "copy", "whole.mkv"]);
+    for kind in ["mp4", "mkv"] {
+        let whole = format!("file whole.{kind}\n");
+        // From 12.5 seconds, 2.5 after the key frame.
+        let cut = format!("{whole}outpoint 6\n{whole}inpoint 12.5\n");
+        let paired = format!("{cut}outpoint 16\nduration 6.1\n{whole}outpoint 6\n");
+        // The gap in `paired` is as long as the overlap, and all is joined.
+        for (list, seconds) in [(cut, 13.5), (paired, 18.1)] {
+            std::fs::write(dir.join("list.txt"), list).unwrap();
+            let joined = format!("joined.{kind}");
+            let join = ["-f", "concat", "-i", "list.txt", "-c", "copy"];
+            let clean = ["-map_metadata", "-1", "-bitexact", &joined];
+            ffmpeg(dir, &[&join[..], &clean].concat());
+            let encode = ["ffmpeg", "-y", "-i", &joined, "-vn", "-c:a", "libopus"];
+            coreav(dir, &[&encode[..], &["out.ogg"]].concat());
+            let samples = ffmpeg(dir, &["-i", "out.ogg", "-f", "s16le", "-"]);
+            let length = (samples.len() / 2) as f64 / 48_000.0;
+            assert!((length - seconds).abs() < 0.06, "{joined}: {length}");
+            let chunks: Vec<_> = samples.chunks(960).collect();
+            let quiet = chunks[5..chunks.len() - 5].iter().filter(|chunk| {
+                let mut samples = chunk.chunks_exact(2);
+                samples.all(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() < 200)
+            });
+            assert_eq!(quiet.count(), 0, "{joined}");
+        }
+    }
+}
+
 /// The packets between an overlap and a gap keep their pace, so they are not a
 /// burst: both are corrected.
 #[test]
