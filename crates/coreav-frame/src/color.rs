@@ -133,7 +133,7 @@ pub(crate) struct Levels {
 impl Levels {
     pub(crate) fn new(depth: u8, full_range: bool) -> Self {
         let unit = f64::from(1u16 << (depth.clamp(8, 16) - 8));
-        let max = (2f64).powi(i32::from(depth.clamp(8, 16))) - 1.0;
+        let max = 256.0 * unit - 1.0;
         if full_range {
             Self {
                 luma_offset: 0.0,
@@ -187,16 +187,14 @@ pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f64, b: f64, c: f64) ->
 
 /// Converts one output row to 8-bit R'G'B' (`out`, three bytes a pixel):
 /// `luma` has a sample per pixel, `cb` and `cr` one per `step` pixels (1 or
-/// 2), `mid` where a chroma sample is missing. The arithmetic of
-/// [`to_rgb8`], operation for operation, so the result is the same, with
-/// the matrix chosen once per row rather than per pixel and the chroma
-/// sample of a pair of pixels read once.
-pub(crate) fn row_to_rgb8<C: Copy + Into<f64>>(
+/// 2). The arithmetic of [`to_rgb8`], operation for operation, so the result
+/// is the same, with the matrix chosen once per row rather than per pixel and
+/// the chroma sample of a pair of pixels read once.
+pub(crate) fn row_to_rgb8(
     matrix: Matrix,
     levels: Levels,
-    rows: (&[f32], &[C], &[C]),
+    rows: (&[f32], &[f64], &[f64]),
     step: usize,
-    mid: C,
     out: &mut [u8],
 ) {
     match matrix {
@@ -205,7 +203,7 @@ pub(crate) fn row_to_rgb8<C: Copy + Into<f64>>(
             cb_g,
             cr_g,
             cb_b,
-        } => fill(rows, step, mid, out, |a, b, c| {
+        } => fill(rows, step, out, |a, b, c| {
             let y = (a - levels.luma_offset) * levels.luma_scale;
             let pb = (b - levels.chroma_offset) * levels.chroma_scale;
             let pr = (c - levels.chroma_offset) * levels.chroma_scale;
@@ -215,53 +213,41 @@ pub(crate) fn row_to_rgb8<C: Copy + Into<f64>>(
                 byte(y + cb_b * pb),
             ]
         }),
-        Matrix::YCgCo | Matrix::Identity => fill(rows, step, mid, out, |a, b, c| {
-            to_rgb8(matrix, levels, a, b, c)
-        }),
+        Matrix::YCgCo | Matrix::Identity => {
+            fill(rows, step, out, |a, b, c| to_rgb8(matrix, levels, a, b, c))
+        }
     }
 }
 
 /// [`row_to_rgb8`] for one conversion `f`.
 #[inline(always)]
-fn fill<C: Copy + Into<f64>>(
-    (luma, cb, cr): (&[f32], &[C], &[C]),
+fn fill(
+    (luma, cb, cr): (&[f32], &[f64], &[f64]),
     step: usize,
-    mid: C,
     out: &mut [u8],
     f: impl Fn(f64, f64, f64) -> [u8; 3],
 ) {
-    let pixels = luma.len().min(out.len() / 3);
-    let chroma = pixels.div_ceil(step.max(1));
-    if step == 2 && cb.len() >= chroma && cr.len() >= chroma {
+    if step == 2 {
         // Two pixels share a chroma sample.
         let mut pairs = out.chunks_exact_mut(6);
         let mut luma_pairs = luma.chunks_exact(2);
         for ((px, l), (b, c)) in (&mut pairs).zip(&mut luma_pairs).zip(cb.iter().zip(cr)) {
             if let ([l0, l1], (first, second)) = (l, px.split_at_mut(3)) {
-                first.copy_from_slice(&f(f64::from(*l0), (*b).into(), (*c).into()));
-                second.copy_from_slice(&f(f64::from(*l1), (*b).into(), (*c).into()));
+                first.copy_from_slice(&f(f64::from(*l0), *b, *c));
+                second.copy_from_slice(&f(f64::from(*l1), *b, *c));
             }
         }
-        let last = pixels / 2;
+        let last = luma.len() / 2;
         if let (Some(l), Some(b), Some(c)) =
             (luma_pairs.remainder().first(), cb.get(last), cr.get(last))
         {
             if let Some(px) = pairs.into_remainder().get_mut(..3) {
-                px.copy_from_slice(&f(f64::from(*l), (*b).into(), (*c).into()));
+                px.copy_from_slice(&f(f64::from(*l), *b, *c));
             }
         }
-    } else if step == 1 && cb.len() >= pixels && cr.len() >= pixels {
-        for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
-            px.copy_from_slice(&f(f64::from(*l), (*b).into(), (*c).into()));
-        }
     } else {
-        let step = step.max(1);
-        for (x, (px, l)) in out.chunks_exact_mut(3).zip(luma).enumerate() {
-            let (b, c) = (
-                cb.get(x / step).copied().unwrap_or(mid),
-                cr.get(x / step).copied().unwrap_or(mid),
-            );
-            px.copy_from_slice(&f(f64::from(*l), b.into(), c.into()));
+        for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
+            px.copy_from_slice(&f(f64::from(*l), *b, *c));
         }
     }
 }
@@ -339,15 +325,8 @@ mod tests {
             let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
             for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
                 let mut row = [0u8; 768];
-                let chroma = (&[f32::from(cb); 256], &[f32::from(cr); 256]);
-                row_to_rgb8(
-                    matrix,
-                    levels,
-                    (&luma, chroma.0, chroma.1),
-                    1,
-                    128.0,
-                    &mut row,
-                );
+                let chroma = (&[f64::from(cb); 256], &[f64::from(cr); 256]);
+                row_to_rgb8(matrix, levels, (&luma, chroma.0, chroma.1), 1, &mut row);
                 for (y, got) in (0..=255u8).zip(row.chunks_exact(3)) {
                     let want = exact((kr, kb), full, [y, cb, cr]);
                     assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");

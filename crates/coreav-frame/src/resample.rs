@@ -73,19 +73,23 @@ pub(crate) struct Taps {
 const WHOLE: i64 = 1 << 22;
 
 impl Taps {
-    /// The weights as whole numbers that sum to exactly [`WHOLE`]; the
-    /// largest weight takes what rounding leaves.
-    fn whole(&self) -> Vec<i64> {
-        // Weights are below 2, and 2^22 is exact in an f32.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-        let mut whole: Vec<i64> = (self.weights.iter())
-            .map(|w| (w * WHOLE as f32).round() as i64)
-            .collect();
-        let rest = WHOLE - whole.iter().sum::<i64>();
-        if let Some(largest) = whole.iter_mut().max_by_key(|w| w.abs()) {
-            *largest += rest;
+    /// Appends the weights as whole numbers that sum to exactly [`WHOLE`];
+    /// the largest weight takes what rounding leaves.
+    fn whole(&self, out: &mut Vec<i64>) {
+        let (mut rest, mut largest, mut at) = (WHOLE, 0, out.len());
+        for weight in &self.weights {
+            // Weights are below 2, and 2^22 is exact in an f32.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let weight = (weight * WHOLE as f32).round() as i64;
+            rest -= weight;
+            if weight.abs() >= largest {
+                (largest, at) = (weight.abs(), out.len());
+            }
+            out.push(weight);
         }
-        whole
+        if let Some(weight) = out.get_mut(at) {
+            *weight += rest;
+        }
     }
 }
 
@@ -382,17 +386,22 @@ pub(crate) fn resample_whole(
     let mut out = Vec::new();
     out.try_reserve_exact(total)
         .map_err(|_| FrameError::OutOfMemory)?;
-    let across: Vec<(usize, Vec<i64>)> = htaps.iter().map(|t| (t.start, t.whole())).collect();
+    let (mut across, mut down) = (Vec::new(), Vec::new());
+    for taps in htaps {
+        taps.whole(&mut across);
+    }
     let mut row = floats(src.width)?;
     let mut sums: Vec<i64> = Vec::new();
     sums.try_reserve_exact(src.width)
         .map_err(|_| FrameError::OutOfMemory)?;
     #[allow(clippy::cast_precision_loss)]
     let unit = 1.0 / (WHOLE * WHOLE) as f64;
-    for down in vtaps {
+    for taps in vtaps {
+        down.clear();
+        taps.whole(&mut down);
         sums.clear();
         sums.resize(src.width, 0);
-        for (y, weight) in (down.start..).zip(down.whole()) {
+        for (y, weight) in (taps.start..).zip(&down) {
             if let Some(bytes) = src.rows.get(y) {
                 src.channel.load(bytes, &mut row);
             }
@@ -403,11 +412,12 @@ pub(crate) fn resample_whole(
                 *sum += weight * sample;
             }
         }
-        for (start, weights) in &across {
-            let window = sums
-                .get(*start..start + weights.len())
+        let mut weights = across.iter();
+        for taps in htaps {
+            let window = (sums.get(taps.start..taps.start + taps.weights.len()))
                 .ok_or(FrameError::InvalidGeometry("taps outside the row"))?;
-            let sum: i64 = window.iter().zip(weights).map(|(s, w)| s * w).sum();
+            // The window first: `zip` then takes no weight past its end.
+            let sum: i64 = window.iter().zip(&mut weights).map(|(s, w)| s * w).sum();
             #[allow(clippy::cast_precision_loss)]
             out.push(sum as f64 * unit);
         }

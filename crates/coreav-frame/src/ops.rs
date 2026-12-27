@@ -414,18 +414,34 @@ impl Picture {
             Matrix::from_code(color.matrix)
         };
         let levels = Levels::new(format.depth(), color.full_range.unwrap_or(false));
-        let convert = Convert {
-            matrix,
-            levels,
-            width: dst_w,
-            chroma_width: chroma_w,
-        };
-        let mid = f32::from(1u16 << (format.depth().clamp(8, 16) - 1));
-        match (channels.as_slice(), whole.as_slice()) {
-            ([a, b, c], []) => convert.rows(a, b, c, mid, &mut out)?,
-            ([a], [b, c]) => convert.rows(a, b, c, f64::from(mid), &mut out)?,
-            ([a], []) => convert.rows(a, &[], &[], mid, &mut out)?,
-            _ => return Err(FrameError::Unsupported("pixel format")),
+        let (luma, narrow) =
+            (channels.split_first()).ok_or(FrameError::InvalidGeometry("no luma plane"))?;
+        // Monochrome has no chroma planes: neutral chroma.
+        let mid = f64::from(1u16 << (format.depth().clamp(8, 16) - 1));
+        let mut lines = [Vec::new(), Vec::new()];
+        for line in &mut lines {
+            line.try_reserve_exact(chroma_w)
+                .map_err(|_| FrameError::OutOfMemory)?;
+            line.resize(chroma_w, mid);
+        }
+        let step = if chroma_w == dst_w { 1 } else { 2 };
+        for y in 0..dst_h {
+            let range = y * chroma_w..(y + 1) * chroma_w;
+            for (plane, line) in lines.iter_mut().enumerate() {
+                if let Some(row) = whole.get(plane).and_then(|p| p.get(range.clone())) {
+                    line.copy_from_slice(row);
+                } else if let Some(row) = narrow.get(plane).and_then(|p| p.get(range.clone())) {
+                    for (to, from) in line.iter_mut().zip(row) {
+                        *to = f64::from(*from);
+                    }
+                }
+            }
+            let [cb, cr] = &lines;
+            let line = (luma.get(y * dst_w..(y + 1) * dst_w))
+                .ok_or(FrameError::InvalidGeometry("short luma plane"))?;
+            if let Some(row) = out.row_mut(0, y) {
+                row_to_rgb8(matrix, levels, (line, cb, cr), step, row);
+            }
         }
         Ok(out)
     }
@@ -521,53 +537,6 @@ impl Picture {
                 shift,
             },
         })
-    }
-}
-
-/// The conversion of resampled planes in [`Picture::resize_to_rgb`].
-struct Convert {
-    matrix: Matrix,
-    levels: Levels,
-    width: usize,
-    /// Chroma samples in a row: `width`, or one for two pixels.
-    chroma_width: usize,
-}
-
-impl Convert {
-    /// Writes every row of `out`. Monochrome has no chroma: `mid`.
-    fn rows<C: Copy + Into<f64>>(
-        &self,
-        luma: &[f32],
-        cb: &[C],
-        cr: &[C],
-        mid: C,
-        out: &mut Picture,
-    ) -> Result<(), FrameError> {
-        let mut neutral = Vec::new();
-        neutral
-            .try_reserve_exact(self.width)
-            .map_err(|_| FrameError::OutOfMemory)?;
-        neutral.resize(self.width, mid);
-        let step = if self.chroma_width == self.width {
-            1
-        } else {
-            2
-        };
-        let (rows, _) = out
-            .plane_rows(0)
-            .ok_or(FrameError::InvalidGeometry("no plane"))?;
-        for y in 0..rows {
-            let line = luma
-                .get(y * self.width..(y + 1) * self.width)
-                .ok_or(FrameError::InvalidGeometry("short luma plane"))?;
-            let range = y * self.chroma_width..(y + 1) * self.chroma_width;
-            let cb = cb.get(range.clone()).unwrap_or(&neutral);
-            let cr = cr.get(range).unwrap_or(&neutral);
-            if let Some(row) = out.row_mut(0, y) {
-                row_to_rgb8(self.matrix, self.levels, (line, cb, cr), step, mid, row);
-            }
-        }
-        Ok(())
     }
 }
 
