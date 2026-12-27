@@ -1543,3 +1543,161 @@ fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
         }
     }
 }
+
+/// Runs `ffmpeg -i` on the fixture's input, with the pinned FFmpeg as the
+/// fallback if `fallback`.
+fn piped(f: &Fixture, args: &[&str], fallback: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command.args(["ffmpeg", "-v", "error", "-i"]).arg(&f.input);
+    command.args(args).arg("-").env_remove("COREAV_STRICT_SAFE");
+    let none = f.dir.join("must-not-run");
+    let program = if fallback { f.oracle.ffmpeg() } else { &none };
+    command.env("COREAV_FALLBACK", program).output().unwrap()
+}
+
+/// The pinned FFmpeg's bytes for `args`, which CoreAV leaves to it before
+/// any output.
+fn check_left_to_ffmpeg(f: &Fixture, args: &[&str]) {
+    let input = f.input.display();
+    let refused = piped(f, args, false);
+    assert!(!refused.status.success(), "{input} {args:?}");
+    assert!(refused.stdout.is_empty(), "{input} {args:?}");
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(args)
+            .arg("-"),
+    );
+    let output = piped(f, args, true);
+    assert!(output.status.success(), "{input} {args:?}");
+    assert!(output.stdout == reference, "{input} {args:?}");
+}
+
+#[test]
+fn raw_colours_of_mirrored_video_are_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-mirrors") else {
+        return;
+    };
+    let plain = f.input.clone();
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+    let copy = |options: &[&str], name: &str, last: &[&str]| {
+        let path = f.dir.join(name);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(options)
+                .arg("-i")
+                .arg(&plain)
+                .args(["-c", "copy"])
+                .args(last)
+                .arg(&path),
+        );
+        path
+    };
+    let mut inputs = Vec::new();
+    for (name, options) in [
+        ("hflip", &["-display_hflip:v:0"][..]),
+        ("vflip", &["-display_vflip:v:0"]),
+        ("45", &["-display_rotation:v:0", "45"]),
+        ("2", &["-display_rotation:v:0", "2"]),
+        (
+            "90h",
+            &["-display_rotation:v:0", "90", "-display_hflip:v:0"],
+        ),
+    ] {
+        for container in ["mp4", "mkv"] {
+            inputs.push(copy(options, &format!("{name}.{container}"), &[]));
+        }
+    }
+    for (name, message) in [("sei-90", "rotate=90"), ("sei-h", "flip=horizontal")] {
+        let filter = format!("h264_metadata=display_orientation=insert:{message}");
+        inputs.push(copy(&[], &format!("{name}.mp4"), &["-bsf:v", &filter]));
+    }
+    // The movie's own matrix applies after the track's.
+    let mut movie = std::fs::read(&plain).unwrap();
+    let mvhd = movie.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
+    assert_eq!(movie[mvhd], 0);
+    let matrix = mvhd + 36;
+    assert_eq!(movie[matrix..matrix + 4], 0x1_0000i32.to_be_bytes());
+    movie[matrix..matrix + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
+    inputs.push(f.dir.join("movie.mp4"));
+    std::fs::write(inputs.last().unwrap(), movie).unwrap();
+    for input in inputs {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        // The samples as they are stored need no turn.
+        let stored = [&rgb[..], &["-frames:v", "1"]].concat();
+        let native = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
+            .arg(&f.input)
+            .args(&stored)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert!(native.status.success(), "{}", f.input.display());
+        assert_eq!(native.stdout.len(), 64 * 48 * 3);
+    }
+}
+
+#[test]
+fn raw_video_that_changes_size_is_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-size-changes") else {
+        return;
+    };
+    let join = |encoder: &[&str], container: &str, copy: &[&str]| {
+        let mut list = String::new();
+        for (name, size) in [("a", "64x48"), ("b", "96x64")] {
+            let part = f.dir.join(format!("{name}.{container}"));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg(format!("testsrc2=size={size}:rate=5:duration=0.6"))
+                    .args(encoder)
+                    .args(["-pix_fmt", "yuv420p"])
+                    .arg(&part),
+            );
+            list += &format!("file '{}'\n", part.display());
+        }
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        let path = f.dir.join(format!("{}-joined.{container}", encoder[1]));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+                .arg(f.dir.join("list"))
+                .args(["-c", "copy"])
+                .args(copy)
+                .arg(&path),
+        );
+        path
+    };
+    let x264 = ["-c:v", "libx264", "-threads", "1"];
+    let annex_b = ["-bsf:v", "h264_mp4toannexb"];
+    let mut inputs = vec![join(&x264, "mp4", &[]), join(&x264, "mkv", &annex_b)];
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        inputs.push(join(&["-c:v", "libvpx-vp9", "-cpu-used", "8"], "webm", &[]));
+    }
+    if cfg!(any(feature = "native-av1", feature = "dav1d")) {
+        inputs.push(join(&["-c:v", "libaom-av1", "-cpu-used", "8"], "webm", &[]));
+    }
+    for input in inputs {
+        f.input = input;
+        let shown = f.input.display().to_string();
+        for args in [
+            &["-f", "rawvideo", "-pix_fmt", "rgb24"][..],
+            &["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "64x48"],
+            &["-f", "rawvideo"],
+            &["-f", "rawvideo", "-frames:v", "4"],
+        ] {
+            check_left_to_ffmpeg(&f, args);
+        }
+        // Frames before the change don't need FFmpeg.
+        let first = f.success(&["-f", "rawvideo", "-frames:v", "3"], "-");
+        assert_eq!(first.len(), 64 * 48 * 3 / 2 * 3, "{shown}");
+        let first = f.success(&["-f", "rawvideo", "-t", "0.6"], "-");
+        assert_eq!(first.len(), 64 * 48 * 3 / 2 * 3, "{shown}");
+        let refused = f.coreav(&[], "whole.y4m");
+        assert_eq!(refused.status.code(), Some(4), "{shown}");
+        assert!(!f.dir.join("whole.y4m").exists());
+    }
+}

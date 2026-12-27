@@ -25,7 +25,11 @@ The packet reader supplies presentation seconds relative to the input start, inc
 
 The output loop drains ready frames before sending more packets. Pacing starts at 64 pending packets or one quarter of the decoder's pending-byte budget. A five-second no-frame stall clears the pacing estimate and starts a fresh observation interval, because a decoder may consume packets without producing pictures. The default decoded-byte limit is 4 GiB per decoder. Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a 60-second decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink can make the next decoder call time out. The command adds no separate wall-clock deadline. File outputs use a temporary file; image sequences commit each image independently, and a pipe cannot be rolled back. Raw video goes to standard output under each of FFmpeg's names for it: `-`, `pipe:` and `pipe:1`. Binary stdout uses the shared duplicated-descriptor writer and checks its final flush. A closed reader exits with status 141. After any output is emitted, an error can no longer become an FFmpeg fallback.
 
-Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames. RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
+Frame limits and the exclusive end of a time window stop decoding once reached. Geometry is checked only on selected frames.
+
+A change of size among the frames written is refused before any output, because FFmpeg scales later frames to the first size. One pass before decoding finds it (`check_starts`): the size of the decoder's configuration, then what each sync sample states before its first picture, up to the last frame written. That is the sequence parameter set of H.264 and HEVC, the sequence header and key frame header of AV1, and the frame header of VP8, VP9 and ProRes. Of each sample, 64 bytes are read, or 4,096 when the picture starts later. A two-hour H.264 file of 1.78 GB with 3,600 sync samples took 0.72 MB. The check covers raw video and YUV4MPEG2, not image files. Three kinds of change still end the command with an error at the changed frame: a size that only other samples than sync samples state, as VP9 and AV1 inter frames can; parameter sets after the first 4,096 bytes; and a change of pixel format alone.
+
+RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::FfmpegCompatible`. A quarter-turn of 4:2:2 converts to RGB first, as the thumbnail renderer does. YUV4MPEG2 requires a known constant frame rate, known progressive video and 8-bit planar samples. Autorotation is refused for YUV4MPEG2 rather than declare an incorrect rotated chroma location; `-noautorotate` keeps the stored planes and their original location.
 
 `-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
 
@@ -62,6 +66,7 @@ Some differences from FFmpeg remain:
 - An unevenly timed VP9 track in MP4 or MOV whose rate is its `avg_frame_rate` (the first rule above) is also written once per frame. How long FFmpeg takes such a frame to last changes within the stream.
 - In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
 - In a damaged file the two decoders can recover different frames.
+- Images and raw video in the decoded format follow only quarter turns of the track. FFmpeg also follows a mirror, any other angle, the movie header's matrix and an H.264 or HEVC display orientation message.
 
 ## RGB values
 
@@ -82,7 +87,7 @@ CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to th
 
 A unit test checks all 2^24 combinations of 8-bit samples against the equations in whole numbers, for these five matrices in both ranges.
 
-Raw RGB is native for the matrices that FFmpeg converts: those in the table, matrix 5 (the same as BT.601), and full-range 4:4:4 video whose planes are green, blue and red (matrix 0). Any other matrix goes to the fallback before any output. FFmpeg refuses YCgCo, constant luminance, SMPTE ST 2085, the matrices derived from the primaries and ICtCp, and the reserved codes in AV1. PNG and BMP files are still written for these. They use YCgCo's own equations, take BT.2020 constant luminance as non-constant, and take the others as BT.601, so except for YCgCo their colours are only approximate.
+Raw RGB is native for the matrices that FFmpeg converts: those in the table, matrix 5 (the same as BT.601), and full-range 4:4:4 video whose planes are green, blue and red (matrix 0). Any other matrix goes to the fallback before any output. So does video that is shown mirrored, scaled or at an angle other than a quarter turn, or whose movie header or H.264 or HEVC display orientation message asks for a turn, unless `-noautorotate` is given. FFmpeg refuses YCgCo, constant luminance, SMPTE ST 2085, the matrices derived from the primaries and ICtCp, and the reserved codes in AV1. PNG and BMP files are still written for these matrices. They use YCgCo's own equations, take BT.2020 constant luminance as non-constant, and take the others as BT.601, so except for YCgCo their colours are only approximate.
 
 Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg: limited-range grey isn't stretched. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
 

@@ -294,28 +294,54 @@ fn hevc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
 /// (AV1 specification 6.8.2: `frame_width_minus_1` is at most
 /// `max_frame_width_minus_1`, and the upscaled width likewise).
 pub(crate) fn av1_sequence_size(payload: &[u8]) -> Option<Size> {
-    let mut bits = Bits::new(payload);
+    av1_sequence_start(&mut Bits::new(payload)).map(|sequence| sequence.size)
+}
+
+/// What [`av1_key_frame_size`] needs of a sequence header.
+pub(crate) struct Av1Sequence {
+    size: Size,
+    size_bits: (u32, u32),
+    reduced: bool,
+    decoder_model: bool,
+    /// The bits of `frame_presentation_time`, which a shown frame states
+    /// when pictures aren't equally spaced.
+    presentation_time: Option<u32>,
+    /// The bits of `current_frame_id`.
+    frame_id: Option<u32>,
+    /// Whether a frame header chooses these itself.
+    chooses_screen_content: bool,
+    screen_content: bool,
+    chooses_integer_mv: bool,
+}
+
+/// Reads a sequence header OBU up to `max_frame_height_minus_1`; the fields
+/// after it keep the values of a reduced still picture header.
+fn av1_sequence_start(bits: &mut Bits<'_>) -> Option<Av1Sequence> {
     if bits.bits(3)? > 2 {
         return None;
     }
     bits.skip(1)?;
     let reduced = bits.flag()?;
+    let mut decoder_model = false;
+    let mut presentation_time = None;
     if reduced {
         bits.skip(5)?;
     } else {
-        let mut decoder_model = false;
         let mut buffer_delay_len = 0u32;
         if bits.flag()? {
             // timing_info (5.5.3)
             bits.skip(64)?;
-            if bits.flag()? {
-                uvlc(&mut bits)?;
+            let equal_picture_interval = bits.flag()?;
+            if equal_picture_interval {
+                uvlc(bits)?;
             }
             decoder_model = bits.flag()?;
             if decoder_model {
                 // decoder_model_info (5.5.4)
                 buffer_delay_len = bits.bits(5)?.checked_add(1)?;
-                bits.skip(32 + 5 + 5)?;
+                bits.skip(32 + 5)?;
+                let length = bits.bits(5)?.checked_add(1)?;
+                presentation_time = (!equal_picture_interval).then_some(length);
             }
         }
         let initial_delay = bits.flag()?;
@@ -338,6 +364,91 @@ pub(crate) fn av1_sequence_size(payload: &[u8]) -> Option<Size> {
     let height_bits = bits.bits(4)?.checked_add(1)?;
     let width = bits.bits(width_bits)?.checked_add(1)?;
     let height = bits.bits(height_bits)?.checked_add(1)?;
+    Some(Av1Sequence {
+        size: (width, height),
+        size_bits: (width_bits, height_bits),
+        reduced,
+        decoder_model,
+        presentation_time,
+        frame_id: None,
+        chooses_screen_content: true,
+        screen_content: false,
+        chooses_integer_mv: true,
+    })
+}
+
+/// Reads a sequence header OBU up to `seq_force_integer_mv` (AV1
+/// specification 5.5.1).
+pub(crate) fn av1_sequence(payload: &[u8]) -> Option<(Av1Sequence, u32)> {
+    let mut bits = Bits::new(payload);
+    let mut sequence = av1_sequence_start(&mut bits)?;
+    if sequence.reduced {
+        return Some((sequence, 0));
+    }
+    if bits.flag()? {
+        let delta = bits.bits(4)?.checked_add(2)?;
+        sequence.frame_id = Some(bits.bits(3)?.checked_add(1)?.checked_add(delta)?);
+    }
+    // use_128x128_superblock to enable_dual_filter
+    bits.skip(3 + 4)?;
+    let order_hint = bits.flag()?;
+    if order_hint {
+        bits.skip(2)?;
+    }
+    sequence.chooses_screen_content = bits.flag()?;
+    if !sequence.chooses_screen_content {
+        sequence.screen_content = bits.flag()?;
+    }
+    if sequence.chooses_screen_content || sequence.screen_content {
+        sequence.chooses_integer_mv = bits.flag()?;
+        if !sequence.chooses_integer_mv {
+            bits.skip(1)?;
+        }
+    }
+    let order_hint_bits = if order_hint {
+        bits.bits(3)?.checked_add(1)?
+    } else {
+        0
+    };
+    Some((sequence, order_hint_bits))
+}
+
+/// The size of the shown key frame whose header a frame OBU payload starts
+/// with (AV1 specification 5.9.2 and 5.9.5); `None` for any other frame.
+pub(crate) fn av1_key_frame_size(
+    (sequence, order_hint_bits): &(Av1Sequence, u32),
+    payload: &[u8],
+) -> Option<Size> {
+    if sequence.reduced {
+        return Some(sequence.size);
+    }
+    let mut bits = Bits::new(payload);
+    // show_existing_frame, frame_type KEY_FRAME, show_frame
+    if bits.bits(4)? != 0b0001 {
+        return None;
+    }
+    bits.skip(sequence.presentation_time.unwrap_or(0))?;
+    // disable_cdf_update
+    bits.skip(1)?;
+    let screen_content = if sequence.chooses_screen_content {
+        bits.flag()?
+    } else {
+        sequence.screen_content
+    };
+    if screen_content && sequence.chooses_integer_mv {
+        bits.skip(1)?;
+    }
+    bits.skip(sequence.frame_id.unwrap_or(0))?;
+    if !bits.flag()? {
+        return Some(sequence.size);
+    }
+    bits.skip(*order_hint_bits)?;
+    // A decoder model puts buffer removal times before the size.
+    if sequence.decoder_model {
+        return None;
+    }
+    let width = bits.bits(sequence.size_bits.0)?.checked_add(1)?;
+    let height = bits.bits(sequence.size_bits.1)?.checked_add(1)?;
     Some((width, height))
 }
 
@@ -662,18 +773,18 @@ fn av1c_sequence_header(av1c: &[u8]) -> Option<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Packs `(value, width)` fields most significant bit first; `ue` and
     /// `se` values are written as Exp-Golomb codes.
     #[derive(Clone, Copy)]
-    enum F {
+    pub(crate) enum F {
         U(u64, u32),
         Ue(u32),
     }
 
-    fn pack(fields: &[F]) -> Vec<u8> {
+    pub(crate) fn pack(fields: &[F]) -> Vec<u8> {
         let mut bits: Vec<bool> = Vec::new();
         let mut put = |value: u64, width: u32| {
             for i in (0..width).rev() {
@@ -707,7 +818,7 @@ mod tests {
 
     /// An H.264 SPS NAL unit: Main profile (no chroma fields), 4:2:0,
     /// `width_mbs` × `height_units`, with optional cropping.
-    fn avc_sps(
+    pub(crate) fn avc_sps(
         width_mbs: u32,
         height_units: u32,
         frame_mbs_only: bool,

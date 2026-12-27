@@ -14,7 +14,7 @@ use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
-use super::pacing::{Pacer, Window};
+use super::pacing::{Pacer, Window, Writes};
 use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
 use crate::ffprobe::{Report, Stream, model::Value, video::hevc_skipped_leading};
@@ -269,7 +269,7 @@ fn reordering(stream: &Stream) -> Option<usize> {
 /// Corrects the timestamps of an MP4 or MOV file's decoded frames as FFmpeg
 /// does: once more of them than of the decode times failed to increase, the
 /// decode times take their place.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Believed {
     /// The decode times by decoded frame: a decoder gives a frame back when
     /// it reads the packet that many places later as frames are reordered.
@@ -494,6 +494,9 @@ pub(super) fn write(
     let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
     let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
     let (source_rate, rate) = validate(command, &video, decoded_rate)?;
+    if raw_rgb(command).is_some() && video.otherwise_shown && !command.noautorotate {
+        return Err(unsupported("raw RGB from video shown other than turned"));
+    }
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
             !s.entries.iter().any(|(key, value)| {
@@ -547,6 +550,21 @@ pub(super) fn write(
     if each_once {
         pacer.write_each_once();
     }
+    let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
+    let choice = Choice {
+        times,
+        believed: Believed::new(video.container, &video.packets, skipped, delay),
+        pacer,
+        limit: command.frames.limit,
+        count: 0,
+        any: false,
+    };
+    if command.muxer != Muxer::Image2 {
+        // Without the window, which would read far more than is looked at.
+        let mut file = source.into_inner();
+        check_starts(command, &video, &mut file, choice.clone())?;
+        source = BufferedSource::new(file);
+    }
     let this = std::env::current_exe().ok();
     let threads = command
         .encoding
@@ -563,18 +581,14 @@ pub(super) fn write(
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
     let mut decoder = opened.decoder;
-    let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
     let mut run = Run {
         command,
         stream: &video.stream,
         encoder,
         pixel_aspect: video.pixel_aspect,
         quarter_turns: video.quarter_turns,
-        times,
-        believed: Believed::new(video.container, &video.packets, skipped, delay),
-        pacer,
+        choice,
         rate,
-        count: 0,
         last: None,
         header: None,
         shape: None,
@@ -644,7 +658,7 @@ pub(super) fn write(
     drop(decoder);
     run.finish()?;
     if command.muxer != Muxer::Image2 {
-        if command.muxer == Muxer::Yuv4mpeg && run.count == 0 {
+        if command.muxer == Muxer::Yuv4mpeg && run.choice.count == 0 {
             return Err(unsupported("YUV4MPEG output without a selected frame"));
         }
         let output = match run.continuous.take() {
@@ -653,13 +667,142 @@ pub(super) fn write(
         };
         output.finish()?;
     }
-    let summary = serde_json::json!({"frames": run.count});
+    let summary = serde_json::json!({"frames": run.choice.count});
     #[cfg(feature = "input-capture")]
     if let Some(capture) = run.capture.take() {
         capture.finish()?;
-        return Ok(serde_json::json!({"frames": run.count, "image_capture_stream": stream}));
+        return Ok(serde_json::json!({"frames": run.choice.count, "image_capture_stream": stream}));
     }
     Ok(summary)
+}
+
+/// Refuses, before any output, what the first bytes of the sync samples
+/// already show that the conversion or the output can't follow: pictures of
+/// several sizes among those written, which FFmpeg scales to the first size,
+/// and for raw RGB a turn or a mirror that the coded data asks for.
+fn check_starts<S: Source>(
+    command: &Command,
+    video: &VideoStream,
+    source: &mut S,
+    choice: Choice,
+) -> Result<(), Stop> {
+    let written = choice.written(video)?;
+    let Some(last) = (video.packets.iter()).rposition(|p| written.contains(&p.pts)) else {
+        return Ok(());
+    };
+    let colours = raw_rgb(command).is_some() && !command.noautorotate;
+    let mut size = video.configured_size();
+    let mut first = None;
+    for (index, packet) in video.packets.iter().enumerate().take(last + 1) {
+        if packet.keyframe {
+            // Decoding reaches a sample that can't be read, and reports it.
+            let Ok(start) = video.read_start(source, index) else {
+                return Ok(());
+            };
+            if colours && start.turned {
+                return Err(unsupported("raw RGB from video that states its own turn"));
+            }
+            size = start.size.or(size);
+        }
+        if packet.presented && size.is_some() && written.contains(&packet.pts) {
+            if first.is_some_and(|first| first != size) {
+                return Err(unsupported("raw video whose size changes"));
+            }
+            first = Some(size);
+        }
+    }
+    Ok(())
+}
+
+/// Which decoded frames the output holds, and how often.
+#[derive(Clone)]
+struct Choice {
+    times: FrameTimes,
+    believed: Believed,
+    pacer: Pacer,
+    limit: Option<u64>,
+    count: u64,
+    /// A frame was placed before.
+    any: bool,
+}
+
+impl Choice {
+    fn complete(&self) -> bool {
+        self.limit.is_some_and(|limit| self.count >= limit) || self.pacer.done()
+    }
+
+    /// How often to write the frame placed before the one of `pts` again,
+    /// and then that one. `None` leaves it out.
+    fn place(&mut self, pts: i64) -> Result<Option<Writes>, Stop> {
+        let Some(times) = self.times.get_mut(&pts) else {
+            return Ok(None);
+        };
+        let next = if times.len() > 1 {
+            times.pop_front()
+        } else {
+            times.front().copied()
+        };
+        let Some(mut time) = next else {
+            return Ok(None);
+        };
+        let believed = self.believed.take(pts);
+        let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
+        time.start = checked(time.start.checked_add(correction))?;
+        let Some(writes) = checked(self.pacer.take(time.start, time.duration))? else {
+            return Ok(None);
+        };
+        // The first frame also stands for the time before it.
+        let previous = if self.any { writes.previous } else { 0 };
+        self.any = true;
+        Ok(Some(Writes {
+            previous,
+            current: (writes.previous.saturating_sub(previous)).saturating_add(writes.current),
+        }))
+    }
+
+    /// The timestamps of the frames written, if every packet that is
+    /// presented gives its frame.
+    fn written(mut self, video: &VideoStream) -> Result<BTreeSet<i64>, Stop> {
+        let mut shown: Vec<i64> = (video.packets.iter())
+            .filter(|p| p.presented)
+            .map(|p| p.pts)
+            .collect();
+        shown.sort_unstable();
+        let mut written = BTreeSet::new();
+        let mut last = None;
+        for pts in shown {
+            if self.complete() {
+                return Ok(written);
+            }
+            let Some(writes) = self.place(pts)? else {
+                continue;
+            };
+            written.extend(last.filter(|_| writes.previous > 0));
+            self.count = self.count.saturating_add(writes.previous);
+            if self.complete() {
+                return Ok(written);
+            }
+            written.extend((writes.current > 0).then_some(pts));
+            self.count = self.count.saturating_add(writes.current);
+            last = Some(pts);
+        }
+        if !self.complete() && self.any && checked(self.pacer.finish())? > 0 {
+            written.extend(last);
+        }
+        Ok(written)
+    }
+}
+
+/// The packed colours that raw video asks for, if any.
+fn raw_rgb(command: &Command) -> Option<Rgb> {
+    if command.muxer != Muxer::Rawvideo {
+        return None;
+    }
+    match command.encoding.pixel_format.as_deref() {
+        Some("rgb24") => Some(Rgb::Rgb24),
+        Some("bgr24") => Some(Rgb::Bgr24),
+        _ => None,
+    }
 }
 
 struct Run<'a> {
@@ -668,11 +811,8 @@ struct Run<'a> {
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
     quarter_turns: u8,
-    times: FrameTimes,
-    believed: Believed,
-    pacer: Pacer,
+    choice: Choice,
     rate: Rational,
-    count: u64,
     last: Option<Last>,
     header: Option<String>,
     shape: Option<(u32, u32, PixelFormat)>,
@@ -684,11 +824,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn complete(&self) -> bool {
-        self.command
-            .frames
-            .limit
-            .is_some_and(|limit| self.count >= limit)
-            || self.pacer.done()
+        self.choice.complete()
     }
 
     fn take(&mut self, frame: Frame) -> Result<(), Stop> {
@@ -700,9 +836,12 @@ impl Run<'_> {
     /// start the command again.
     fn kept_from_ffmpeg(&self, result: Result<(), Stop>) -> Result<(), Stop> {
         match result {
-            Err(Stop::Refused(Refusal::NotNative(reason))) if self.count > 0 => Err(decode_error(
-                coreav_decode::Error::new(coreav_decode::ErrorKind::InvalidData, reason.message),
-            )),
+            Err(Stop::Refused(Refusal::NotNative(reason))) if self.choice.count > 0 => {
+                Err(decode_error(coreav_decode::Error::new(
+                    coreav_decode::ErrorKind::InvalidData,
+                    reason.message,
+                )))
+            }
             result => result,
         }
     }
@@ -717,32 +856,12 @@ impl Run<'_> {
                 "a decoded frame without a presentation timestamp",
             ))
         })?;
-        let Some(times) = self.times.get_mut(&pts) else {
+        let Some(writes) = self.choice.place(pts)? else {
             return Ok(());
         };
-        let next = if times.len() > 1 {
-            times.pop_front()
-        } else {
-            times.front().copied()
-        };
-        let Some(mut time) = next else {
-            return Ok(());
-        };
-        let believed = self.believed.take(pts);
-        let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
-        time.start = checked(time.start.checked_add(correction))?;
-        let Some(writes) = checked(self.pacer.take(time.start, time.duration))? else {
-            return Ok(());
-        };
-        let previous = if self.last.is_some() {
-            writes.previous
-        } else {
-            0
-        };
-        self.write_last(previous)?;
+        self.write_last(writes.previous)?;
         self.last = Some(Last::Decoded(frame));
-        let current = writes.previous.saturating_sub(previous);
-        self.write_last(current.saturating_add(writes.current))
+        self.write_last(writes.current)
     }
 
     /// Repeats the last frame where FFmpeg does at the end of the input.
@@ -750,7 +869,7 @@ impl Run<'_> {
         if self.last.is_none() {
             return Ok(());
         }
-        let times = checked(self.pacer.finish())?;
+        let times = checked(self.choice.pacer.finish())?;
         let written = self.write_last(times);
         self.kept_from_ffmpeg(written)
     }
@@ -759,12 +878,7 @@ impl Run<'_> {
     /// once.
     fn write_last(&mut self, times: u64) -> Result<(), Stop> {
         for _ in 0..times {
-            if self
-                .command
-                .frames
-                .limit
-                .is_some_and(|limit| self.count >= limit)
-            {
+            if (self.choice.limit).is_some_and(|limit| self.choice.count >= limit) {
                 break;
             }
             let image = match self.last.take() {
@@ -773,7 +887,7 @@ impl Run<'_> {
                 None => break,
             };
             self.write_image(&image)?;
-            self.count += 1;
+            self.choice.count += 1;
             self.last = Some(Last::Encoded(image));
         }
         Ok(())
@@ -801,7 +915,7 @@ impl Run<'_> {
                 "YUV4MPEG autorotation without chroma resiting (use -noautorotate)",
             ));
         }
-        let raw_rgb = self.raw_rgb();
+        let raw_rgb = raw_rgb(self.command);
         let convert_first = (self.encoder != VideoEncoder::Rawvideo || raw_rgb.is_some())
             && turns % 2 != 0
             && matches!(
@@ -904,7 +1018,7 @@ impl Run<'_> {
         if let Some(capture) = &mut self.capture {
             let (pts, time) = frame
                 .pts
-                .and_then(|pts| Some((pts, self.times.get(&pts)?.front()?.shown)))
+                .and_then(|pts| Some((pts, self.choice.times.get(&pts)?.front()?.shown)))
                 .ok_or_else(|| unsupported("a video without known presentation times"))?;
             capture.picture(&picture, pts, time, pixel_name(input_shape.2), &frame.color)?;
         }
@@ -923,18 +1037,6 @@ impl Run<'_> {
         })
     }
 
-    /// The packed colours that raw video asks for, if any.
-    fn raw_rgb(&self) -> Option<Rgb> {
-        if self.command.muxer != Muxer::Rawvideo {
-            return None;
-        }
-        match self.command.encoding.pixel_format.as_deref() {
-            Some("rgb24") => Some(Rgb::Rgb24),
-            Some("bgr24") => Some(Rgb::Bgr24),
-            _ => None,
-        }
-    }
-
     fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
         if self.command.muxer == Muxer::Image2 {
             let path = if self.command.frames.update {
@@ -942,11 +1044,11 @@ impl Run<'_> {
             } else if let Some(pattern) = Pattern::parse(&self.command.output) {
                 PathBuf::from(
                     pattern.name(
-                        usize::try_from(self.count + 1)
+                        usize::try_from(self.choice.count + 1)
                             .map_err(|_| unsupported("too many image files"))?,
                     ),
                 )
-            } else if self.count == 0 {
+            } else if self.choice.count == 0 {
                 PathBuf::from(&self.command.output)
             } else {
                 return Err(Refusal::Usage(
@@ -954,7 +1056,7 @@ impl Run<'_> {
                 )
                 .into());
             };
-            let force = if self.command.frames.update && self.count != 0 {
+            let force = if self.command.frames.update && self.choice.count != 0 {
                 if let Some(why) = output::refuse(Path::new(&self.command.input), &path, true) {
                     return Err(Refusal::Usage(why).into());
                 }
@@ -1356,11 +1458,15 @@ mod tests {
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             quarter_turns: 0,
-            times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
-            believed: Believed::default(),
-            pacer,
+            choice: Choice {
+                times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+                believed: Believed::default(),
+                pacer,
+                limit: None,
+                count: 3,
+                any: false,
+            },
             rate,
-            count: 3,
             last: None,
             header: None,
             shape: Some(original_shape),
@@ -1375,14 +1481,14 @@ mod tests {
             pixels: Picture::zeroed(2, 1, PixelFormat::Rgb24).unwrap().into(),
         };
         assert!(run.take(frame.clone()).is_ok());
-        assert_eq!(run.count, 3);
+        assert_eq!(run.choice.count, 3);
         assert_eq!(run.input_shape, Some(original_shape));
         assert!(run.continuous.is_none());
         frame.pts = Some(1);
         assert!(
             matches!(run.take(frame), Err(Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(error)))) if error.kind == coreav_decode::ErrorKind::InvalidData)
         );
-        assert_eq!(run.count, 3);
+        assert_eq!(run.choice.count, 3);
     }
 
     /// What `args` writes for one decoded picture of limited range.
@@ -1399,11 +1505,15 @@ mod tests {
             encoder,
             pixel_aspect: None,
             quarter_turns,
-            times: BTreeMap::new(),
-            believed: Believed::default(),
-            pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
+            choice: Choice {
+                times: BTreeMap::new(),
+                believed: Believed::default(),
+                pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
+                limit: None,
+                count: 0,
+                any: false,
+            },
             rate,
-            count: 0,
             last: None,
             header: None,
             shape: None,

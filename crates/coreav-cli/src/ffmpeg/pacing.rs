@@ -29,7 +29,7 @@ pub(super) struct Window {
 
 /// A [`Window`] and the first frame it let through, which its duration
 /// counts from.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Trim {
     window: Window,
     first: Option<i128>,
@@ -74,7 +74,7 @@ pub(super) struct Writes {
 }
 
 /// Repeats and drops frames to keep the output's rate.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Pacer {
     input: Trim,
     output: Trim,

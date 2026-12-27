@@ -159,6 +159,7 @@ pub(crate) fn plan<S: Source>(
         stream_index: track.stream_index,
         stream,
         quarter_turns,
+        otherwise_shown: video.rotation().is_none(),
         pixel_aspect,
         start,
         samples,

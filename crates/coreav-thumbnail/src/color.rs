@@ -124,7 +124,7 @@ fn record(config: Option<&CodecConfig>) -> Option<ColorInfo> {
     parameter_set_color(kind, &config.data).map(record_color)
 }
 
-fn record_kind(config: &CodecConfig) -> Option<FourCc> {
+pub(crate) fn record_kind(config: &CodecConfig) -> Option<FourCc> {
     Some(match config.kind {
         ConfigKind::Avcc => FourCc(*b"avcC"),
         ConfigKind::Hvcc => FourCc(*b"hvcC"),

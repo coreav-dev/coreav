@@ -33,6 +33,7 @@ mod seek;
 mod segment;
 mod size;
 mod source;
+mod start;
 mod tables;
 
 pub use bitstream::{AvcClock, AvcCopyFacts, avc_clock, avc_copy_facts};
@@ -64,6 +65,7 @@ pub use seek::Seeker;
 pub use segment::{SegmentIndex, SegmentReference};
 pub use size::Size;
 pub use source::{BufferedSource, FileSource, MAX_READ, SliceSource, Source};
+pub use start::{SampleStart, sample_start};
 
 use core::fmt;
 
