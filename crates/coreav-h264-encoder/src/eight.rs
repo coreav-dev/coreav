@@ -9,6 +9,13 @@ type Levels = [[i32; 64]; 4];
 /// The most levels refined in an 8x8 block, last in scanning order first.
 const REFINED: usize = 2;
 
+/// Levels per coded 4x4 block from which the 8x8 transform hardly ever costs
+/// less.
+const DENSE: usize = 4;
+
+/// Bits that the 8x8 levels hardly ever save against the 4x4 ones.
+const SAVED: i128 = 64;
+
 /// What the trial of the 8x8 transform reuses from macroblock to macroblock.
 pub(super) struct Eight {
     luma: Luma,
@@ -81,6 +88,14 @@ impl Decision<'_> {
         {
             return Ok(());
         }
+        let four = &candidate.luma.levels;
+        let blocks = four
+            .iter()
+            .filter(|block| block.iter().any(|&level| level != 0))
+            .count();
+        if nonzero(four, &ALL) >= DENSE * blocks {
+            return Ok(());
+        }
         let Eight {
             luma,
             levels,
@@ -114,6 +129,13 @@ impl Decision<'_> {
             }
             scatter(levels, blocks)?;
         }
+        let error = i128::from(predicted.error(self.source, 0, 0, 16)?)
+            - i128::from(self.luma_error(&candidate.luma)?);
+        let weight = i128::from(t::rate_weight(self.qp)?);
+        let worse = i128::from(self.cost(1, 0)?) * error - self.priced(gains)?;
+        if worse >= weight * SAVED * i128::from(cabac::BIT) {
+            return Ok(());
+        }
         luma.eight = true;
         luma.mode = None;
         let patterns = summarise(luma, &candidate.chroma, false).0;
@@ -121,11 +143,7 @@ impl Decision<'_> {
             luma.eight = false;
         }
         let (mut rate, mut mb) = self.rate(luma, &candidate.chroma, Some(inter), patterns)?;
-        let error = i128::from(predicted.error(self.source, 0, 0, 16)?)
-            - i128::from(self.luma_error(&candidate.luma)?);
-        let weight = i128::from(t::rate_weight(self.qp)?);
-        let more = i128::from(self.cost(1, 0)?) * error - self.priced(gains)?
-            + weight * (i128::from(rate) - i128::from(candidate.key.rate));
+        let more = worse + weight * (i128::from(rate) - i128::from(candidate.key.rate));
         if more >= 0 {
             return Ok(());
         }
