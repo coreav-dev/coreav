@@ -268,6 +268,30 @@ fn sad(a: &[u8; 16], b: &[u8; 16]) -> u32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn padding_between_rows_changes_nothing() {
+        let (width, height, stride) = (50usize, 34usize, 61usize);
+        let sample = |x: usize, y: usize| (x * 37 + y * 101) as u8;
+        let tight: Vec<u8> = (0..width * height)
+            .map(|i| sample(i % width, i / width))
+            .collect();
+        let padded: Vec<u8> = (0..stride * (height - 1) + width)
+            .map(|i| {
+                if i % stride < width {
+                    sample(i % stride, i / stride)
+                } else {
+                    255
+                }
+            })
+            .collect();
+        let (mut a, mut b) = (Lowres::default(), Lowres::default());
+        a.fill(Plane::new(&tight, width, width, height).unwrap())
+            .unwrap();
+        b.fill(Plane::new(&padded, stride, width, height).unwrap())
+            .unwrap();
+        assert_eq!(a.columns, b.columns);
+    }
+
     /// The search as first written: every position the order names is
     /// costed, repeats included, and a cost stops counting rows once it
     /// reaches the best so far.

@@ -115,7 +115,7 @@ The means over the ten cells are 3.29% fewer instructions, and 2.97% less one-wo
 
 ## Quarter-size lookahead picture
 
-The lookahead shrinks each picture's luma to a quarter of its width and height before it searches. That took 1.9% of instructions at one thread on average over the reference inputs, 3.1% on A and 4.5% on B, because the compiler left the scalar loop unvectorized in the release build. A rewrite in safe Rust that sums packed words vectorized on one compiler and target but not in the release build, where it saved no time.
+The lookahead shrinks each picture's luma to a quarter of its width and height before it searches. That took 2.3% of instructions at one thread and QP 28 on average over the reference inputs, from 0.5% on E to 4.4% on B, because the compiler left the scalar loop unvectorized in the release build. A rewrite in safe Rust that sums packed words vectorized on one compiler and target but not in the release build, where it saved no time.
 
 `quarter_row` turns four rows of samples into one row of means in one call. For eight blocks at a time it loads 32 bytes of each row, adds neighbouring samples and then neighbouring pairs, rounds, and shifts each mean into the top byte of its word, which holds the last four means of that column. The scalar twin does the words that are left over and every word without AVX2. The means, and so every decision and stream, are the same.
 
