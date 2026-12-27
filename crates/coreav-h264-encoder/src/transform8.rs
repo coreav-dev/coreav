@@ -23,6 +23,11 @@ const UNIT: u64 = 1 << 14;
 const OFFSET: u64 = 2;
 const OFFSET_DENOMINATOR: u64 = 12;
 
+/// A dividend of [`Quant::quantized`] is below 2^35 and a divisor below
+/// 2^33, so multiplying by the reciprocal in units of 1/2^68, rounded up,
+/// and dropping 68 bits divides exactly.
+const RECIPROCAL: u32 = 68;
+
 /// The largest sum of coefficient magnitudes for which every intermediate
 /// value of the inverse transform is in its range: a coefficient adds at
 /// most 9/4 of itself to any of them.
@@ -54,6 +59,8 @@ pub(crate) struct Quant {
     zero: [i32; 64],
     scale: [i32; 64],
     norm: [u32; 64],
+    divisor: [u64; 64],
+    reciprocal: [u64; 64],
 }
 
 fn norm(p: usize) -> u64 {
@@ -76,26 +83,24 @@ impl Quant {
                 .and_then(|row| row.get(class))
                 .map_or(1, |&v| v << (qp / 6))
         };
+        let divisor = |p: usize| norm(p) * u64::from(scale(p).unsigned_abs());
         Self {
             zero: std::array::from_fn(|p| {
-                let divisor = norm(p) * u64::from(scale(p).unsigned_abs());
+                let divisor = divisor(p);
                 let bound = divisor * (OFFSET_DENOMINATOR - OFFSET) - 1;
                 i32::try_from(bound / (UNIT * OFFSET_DENOMINATOR)).unwrap_or(i32::MAX)
             }),
             scale: std::array::from_fn(scale),
             norm: std::array::from_fn(|p| norm(p) as u32),
+            divisor: std::array::from_fn(divisor),
+            reciprocal: std::array::from_fn(|p| {
+                (1u128 << RECIPROCAL).div_ceil(u128::from(divisor(p))) as u64
+            }),
         }
     }
 
     pub(crate) fn of(qp: u8) -> Result<&'static Self> {
         QUANT.get(usize::from(qp)).ok_or(Error::Internal)
-    }
-
-    fn divisor(&self, p: usize) -> Result<u64> {
-        let (Some(&norm), Some(&scale)) = (self.norm.get(p), self.scale.get(p)) else {
-            return Err(Error::Internal);
-        };
-        Ok(u64::from(norm) * u64::from(scale.unsigned_abs()))
     }
 
     /// The positions whose levels are not 0, as bits of their index.
@@ -108,18 +113,25 @@ impl Quant {
             .enumerate()
         {
             let mut bits = 0u32;
-            for (i, (c, &zero)) in c.iter().zip(zero).enumerate() {
-                bits |= u32::from(c.wrapping_abs() > zero) << i;
+            for ((c, &zero), bit) in c.iter().zip(zero).zip([1u32, 2, 4, 8, 16, 32, 64, 128]) {
+                bits |= u32::from(c.wrapping_abs() > zero).wrapping_neg() & bit;
             }
             coded |= u64::from(bits) << (8 * row);
         }
         coded
     }
 
+    #[inline(always)]
     fn quantized(&self, forward: &Forward, p: usize, offset: u64, of: u64) -> Result<i32> {
-        let c = *forward.0.get(p).ok_or(Error::Internal)?;
-        let divisor = self.divisor(p)?;
-        let magnitude = (u64::from(c.unsigned_abs()) * UNIT + divisor * offset / of) / divisor;
+        let (Some(&c), Some(&divisor), Some(&reciprocal)) = (
+            forward.0.get(p),
+            self.divisor.get(p),
+            self.reciprocal.get(p),
+        ) else {
+            return Err(Error::Internal);
+        };
+        let dividend = u64::from(c.unsigned_abs()) * UNIT + divisor * offset / of;
+        let magnitude = u128::from(dividend) * u128::from(reciprocal) >> RECIPROCAL;
         Ok(magnitude as i32 * c.signum())
     }
 
@@ -407,6 +419,30 @@ mod tests {
                     assert!((f64::from(level.abs()) - real.abs() - 1.0 / 6.0).abs() <= 1.0);
                     let nearest = quant.nearest_level(&forward, p).unwrap();
                     assert!((f64::from(nearest) - real).abs() <= 0.5 + 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reciprocals_divide_exactly_next_to_every_step() {
+        const LARGEST: u64 = 255 * 64 * 64;
+        for qp in 0..52 {
+            let quant = Quant::of(qp).unwrap();
+            for p in 0..64 {
+                let divisor = norm(p) * u64::from(quant.scale[p].unsigned_abs());
+                let half = divisor / 2;
+                let last = LARGEST * UNIT / divisor + 1;
+                for level in (0..=last).step_by((last / 50).max(1) as usize) {
+                    let c = (level * divisor).saturating_sub(half) / UNIT;
+                    for c in c.saturating_sub(2)..=(c + 2).min(LARGEST) {
+                        let mut forward = Forward::zero();
+                        forward.0[p] = -(c as i32);
+                        let exact = (c * UNIT + half) / divisor;
+                        assert_eq!(quant.nearest_level(&forward, p).unwrap(), -(exact as i32));
+                        let exact = (c * UNIT + divisor / 6) / divisor;
+                        assert_eq!(quant.level(&forward, p).unwrap(), -(exact as i32));
+                    }
                 }
             }
         }

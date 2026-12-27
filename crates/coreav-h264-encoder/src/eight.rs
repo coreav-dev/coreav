@@ -120,7 +120,7 @@ impl Decision<'_> {
         if patterns.0 == 0 {
             luma.eight = false;
         }
-        let (rate, _) = self.rate(luma, &candidate.chroma, Some(inter), patterns)?;
+        let (mut rate, mut mb) = self.rate(luma, &candidate.chroma, Some(inter), patterns)?;
         let error = i128::from(predicted.error(self.source, 0, 0, 16)?)
             - i128::from(self.luma_error(&candidate.luma)?);
         let weight = i128::from(t::rate_weight(self.qp)?);
@@ -141,7 +141,8 @@ impl Decision<'_> {
             if levels.iter().all(|&level| level == 0) {
                 continue;
             }
-            self.refine_eight(levels, forward, quant)?;
+            let (before, after) = self.refine_eight(levels, forward, quant)?;
+            rate = (rate + after).wrapping_sub(before);
             scatter(levels, blocks)?;
             let mut placed = [0; 64];
             for (&level, &p) in levels.iter().zip(&*t8::SCAN) {
@@ -153,14 +154,18 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
         }
-        let patterns = summarise(luma, &candidate.chroma, false).0;
-        luma.eight = patterns.0 != 0;
+        let refined = summarise(luma, &candidate.chroma, false).0;
+        luma.eight = refined.0 != 0;
         match admit(luma, &candidate.chroma, Some(inter), self.context) {
             Ok(()) => {}
             Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => return Ok(()),
             Err(error) => return Err(error),
         }
-        let (rate, mb) = self.rate(luma, &candidate.chroma, Some(inter), patterns)?;
+        // The levels of a block add their own rate to the rest of the
+        // macroblock's, which changes only with the coded block pattern.
+        if refined != patterns {
+            (rate, mb) = self.rate(luma, &candidate.chroma, Some(inter), refined)?;
+        }
         let distortion = self.luma_error(luma)? + self.chroma_error(&candidate.chroma)?;
         candidate.key.cost = self.cost(distortion, rate)?;
         candidate.key.rate = rate;
@@ -171,14 +176,16 @@ impl Decision<'_> {
 
     /// Tries the nearest level, one less and none for the last small levels
     /// of an 8x8 block, and leaves the block out where that costs less.
+    /// Returns the rate of the levels before and after.
     fn refine_eight(
         &self,
         levels: &mut [i32; 64],
         forward: &t8::Forward,
         quant: &t8::Quant,
-    ) -> Result<()> {
+    ) -> Result<(u32, u32)> {
         let weight = i128::from(t::rate_weight(self.qp)?);
-        let mut rate = self.contexts.eight_rate(levels);
+        let before = self.contexts.eight_rate(levels);
+        let mut rate = before;
         let mut found = 0;
         for i in (0..64).rev() {
             if found == REFINED {
@@ -213,9 +220,10 @@ impl Decision<'_> {
                 gain += quant.gain(forward, p, level)?;
             }
         }
-        if !self.pays(levels, gain)? {
+        if self.priced(gain)? <= weight * i128::from(rate) {
             *levels = [0; 64];
+            rate = 0;
         }
-        Ok(())
+        Ok((before, rate))
     }
 }
