@@ -419,17 +419,17 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     ));
                 }
                 t.header.default_duration_ns = Some(cadence.default_duration_ns);
-                let longer = v.clock.is_some_and(|clock| clock.den != v.last_duration);
-                let last = presented.last().copied().filter(|_| longer);
-                for packet in &mut t.packets {
-                    packet.packet.duration_ns = match packet.packet.duration_ns {
-                        Some(ns) if last == Some(packet.packet.pts_ns) => Some(
-                            u64::try_from(milliseconds(
-                                i64::try_from(ns).map_err(|_| overflow())?,
-                            )?)
-                            .map_err(|_| overflow())?,
-                        ),
-                        _ => None,
+                let durations = v.clock.map_or(&[][..], |clock| clock.durations);
+                let frame = v.clock.map_or(0, |clock| clock.den);
+                for (i, packet) in t.packets.iter_mut().enumerate() {
+                    let longer = durations.get(i).filter(|own| **own != frame);
+                    packet.packet.duration_ns = match longer {
+                        Some(own) => {
+                            let ns = media_ns(i128::from(*own), t.time_base)?;
+                            let ns = milliseconds(ns)?;
+                            Some(u64::try_from(ns).map_err(|_| overflow())?)
+                        }
+                        None => None,
                     };
                 }
             } else {

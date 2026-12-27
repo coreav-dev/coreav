@@ -925,6 +925,7 @@ fn execute<S: Source, W: Write>(
         Some(numbered) => Some(FrameClock {
             num: numbered.rate.num,
             den: numbered.rate.den,
+            durations: &[],
             origin_ns: numbered
                 .origin_us
                 .checked_mul(1_000)
@@ -1063,6 +1064,7 @@ fn execute<S: Source, W: Write>(
             first_size: None,
             sent: Arc::new(AtomicU64::new(0)),
             sent_pts: Vec::new(),
+            sent_durations: Vec::new(),
             repeats,
             last: None,
             decode_order: times_in_decode_order(&video),
@@ -1165,7 +1167,10 @@ fn execute<S: Source, W: Write>(
             Some(_) => OwnEnd::LastFrame,
             None => OwnEnd::SourceEdit,
         }),
-        clock,
+        clock: clock.map(|clock| FrameClock {
+            durations: &completed.durations,
+            ..clock
+        }),
         data,
     };
     let audio_description = audio
@@ -2042,6 +2047,8 @@ struct CompletedVideo {
     sample_entry: Vec<u8>,
     samples: Vec<ReplacementSample>,
     last_duration: u32,
+    /// How long the frame of each sample lasts, when they are numbered.
+    durations: Vec<u32>,
     presentation_size: (u32, u32),
     frames: u64,
     dropped: u64,
@@ -2162,6 +2169,8 @@ struct Run<'a> {
     /// The time each frame was sent at: its source presentation time, or
     /// the time [`frame_time`] moved it to.
     sent_pts: Vec<i64>,
+    /// How long each frame sent lasts, when they are numbered.
+    sent_durations: Vec<u32>,
     /// The times of the frames that are sent more than once, and how often.
     repeats: std::collections::HashMap<i64, u32>,
     /// The last frame sent: its source presentation time, and the time it
@@ -2209,6 +2218,11 @@ impl Run<'_> {
             H264Program::Native(_) => None,
         };
         let last = u64::from(last_duration);
+        let durations = order
+            .iter()
+            .filter_map(|k| self.sent_durations.get(usize::try_from(*k).ok()?))
+            .copied()
+            .collect();
         let times = match (reorder, &self.options.numbered) {
             (Some(reorder), Some(_)) => {
                 timing::sample_times_delayed(&self.sent_pts, &order, last, reorder)
@@ -2247,6 +2261,7 @@ impl Run<'_> {
             sample_entry,
             samples,
             last_duration,
+            durations,
             presentation_size,
             frames,
             dropped: self.dropped,
@@ -2428,7 +2443,8 @@ impl Run<'_> {
         if Instant::now() >= self.deadline {
             return Err(timed_out());
         }
-        let step = (self.options.numbered.as_ref()).map_or(0, |n| i64::from(n.rate.den));
+        let den = (self.options.numbered.as_ref()).map_or(0, |n| n.rate.den);
+        let step = i64::from(den);
         let mut time = time;
         for _ in 1..self.repeats.get(&pts).copied().unwrap_or(1) {
             if Instant::now() >= self.deadline {
@@ -2437,7 +2453,14 @@ impl Run<'_> {
             self.sent.fetch_add(1, Ordering::SeqCst);
             encoder.send_frame_at(pixels.clone(), time)?;
             self.sent_pts.push(time);
+            self.sent_durations.push(den);
             time = time.saturating_add(step);
+        }
+        if self.options.numbered.is_some() {
+            let own = self.presented.durations.get(&pts).copied();
+            let own = own.filter(|_| !self.repeats.contains_key(&pts));
+            self.sent_durations
+                .push(own.and_then(|d| u32::try_from(d).ok()).unwrap_or(den));
         }
         // Before the frame is queued: the encoder may write its picture as
         // soon as the writer thread has written the frame.

@@ -251,7 +251,7 @@ impl Pacer {
     /// The number of the output frame that the next frame in presentation
     /// order becomes in an output that leaves gaps open, as FFmpeg's MP4 and
     /// Matroska do: the nearest one that is still free, and how many output
-    /// frames it lasts. The outer `None` is an arithmetic overflow, the inner
+    /// frames it lasts, less what it is too early for a free number. The outer `None` is an arithmetic overflow, the inner
     /// one a frame outside the options' time windows or one that would end too
     /// long before the next number.
     #[cfg(feature = "transcode")]
@@ -273,7 +273,8 @@ impl Pacer {
             return Some(None);
         }
         self.next = number.checked_add(1)?;
-        Some(Some((number, round(lasts, self.per_frame)?.max(1))))
+        let lasts = round(lasts.min(reach), self.per_frame)?;
+        Some(Some((number, lasts.max(1))))
     }
 
     /// The time from the start of both windows of a frame inside them.

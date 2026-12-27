@@ -1335,7 +1335,10 @@ fn replaced_timing<R>(
     for (i, (d, p)) in times.iter().enumerate() {
         let duration = match times.get(i + 1) {
             Some((next, _)) => next - d,
-            None => last_duration,
+            None => replacement
+                .clock
+                .and_then(|clock| clock.durations.last())
+                .map_or(last_duration, |own| i128::from(*own).saturating_mul(scale)),
         };
         let offset = u32::try_from(p - d)
             .map(i64::from)
@@ -2044,7 +2047,10 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
 /// timeline, then the media from its first presented instant to the end of
 /// its presentation. Left out when it would only restate the media. The start
 /// and the duration are rounded to the nearest tick of the movie, or
-/// `outward`, down and up, as FFmpeg does.
+/// `outward`, down and up, as FFmpeg does. When there is no empty edit and the
+/// second sample has a larger composition offset than the first, FFmpeg's
+/// duration is the rounded-up end less the rounded-up start of a presentation
+/// that starts at the smallest of the first four offsets.
 fn edits(
     timing: &Timing,
     media_duration: u64,
@@ -2079,11 +2085,27 @@ fn edits(
             rate: Edit::UNIT_RATE,
         });
     }
-    let mut scaled = presented.saturating_mul(i128::from(movie_timescale));
-    if outward {
-        scaled = scaled.saturating_add(i128::from(timescale / 2));
-    }
-    let duration = round_div(scaled, i128::from(timescale));
+    let duration = if outward {
+        let up = |t: i128| {
+            let den = i128::from(timescale.max(1));
+            (t.saturating_mul(i128::from(movie_timescale)) + den - 1) / den
+        };
+        let first = match timing.samples.as_slice() {
+            [(_, a), (_, b), ..] if b > a && empty == 0 => {
+                let four = timing.samples.iter().take(4);
+                four.map(|(_, offset)| i128::from((*offset).max(0)))
+                    .min()
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        };
+        up(presented.saturating_add(first)) - up(first)
+    } else {
+        round_div(
+            presented.saturating_mul(i128::from(movie_timescale)),
+            i128::from(timescale),
+        )
+    };
     list.push(Edit {
         duration: u64::try_from(duration).map_err(|_| overflow())?,
         media_time: i64::try_from(media_time).map_err(|_| overflow())?,
@@ -2689,6 +2711,35 @@ mod tests {
         assert_eq!(&track_language("de", None), b"und");
         assert_eq!(&track_language("de", Some("ger")), b"deu");
         assert_eq!(&track_language("fra-CA", Some("eng")), b"fra");
+    }
+
+    #[test]
+    fn outward_edit_lengths_round_as_ffmpeg_does() {
+        // (media ticks per second, frame, offsets in frames, frames, length):
+        // the lengths the pinned FFmpeg writes for these encodes.
+        for (timescale, frame, offsets, frames, length) in [
+            (12_800, 512, vec![2, 5, 2, 0, 1], 40, 1600),
+            (15_360, 512, vec![2, 4, 1, 1], 4, 133),
+            (15_360, 512, vec![2, 5, 2, 0, 1], 5, 167),
+            (15_360, 512, vec![2, 2, 4, 1, 1, 2], 121, 4034),
+            (19_200, 1888, vec![2, 3, 1, 5, 2, 0, 1], 41, 4031),
+            (12_288, 1504, vec![2, 3, 1, 2, 2, 2], 33, 4039),
+            (15_360, 512, vec![0, 0, 0, 0], 4, 134),
+        ] {
+            let media_time = offsets[0] * i64::from(frame);
+            let t = Timing {
+                samples: offsets
+                    .iter()
+                    .map(|o| (frame, o * i64::from(frame)))
+                    .collect(),
+                start_ns: 0,
+                media_time,
+                end: i128::from(media_time) + i128::from(frame) * frames,
+            };
+            let list = edits(&t, 1, timescale, 1000, true).unwrap();
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].duration, length, "{timescale} {frames}");
+        }
     }
 
     #[test]
