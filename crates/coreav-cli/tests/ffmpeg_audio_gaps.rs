@@ -113,6 +113,15 @@ fn fixture(name: &str) -> Fixture {
             ffmpeg(&dir, &[&copy[..], &[filter], &clean].concat());
         }
     }
+    // Each file starts with a packet of AAC priming, which overlaps the end of
+    // the one before it.
+    let list = "file base.mp4\n".repeat(3);
+    std::fs::write(dir.join("list.txt"), list).unwrap();
+    for output in ["joined.mp4", "joined.mkv"] {
+        let input = ["-f", "concat", "-i", "list.txt", "-map", "0"];
+        let clean = ["-c", "copy", "-map_metadata", "-1", "-bitexact", output];
+        ffmpeg(&dir, &[&input[..], &clean].concat());
+    }
     Fixture(dir)
 }
 
@@ -130,11 +139,15 @@ const TIMED: [(&str, &[&str]); 6] = [
 fn encoded_packets_start_when_ffmpegs_do() {
     let fixture = fixture("timed");
     let dir = &fixture.0;
-    for shape in ["plain", "gap", "overlap", "tail", "jitter", "missing"] {
+    for shape in [
+        "plain", "gap", "overlap", "tail", "jitter", "missing", "joined",
+    ] {
         for source in ["mp4", "mkv"] {
             for (output, options) in TIMED {
                 let input = format!("{shape}.{source}");
-                if source == "mkv" && options.contains(&"copy") {
+                // The video of the joined files starts late.
+                let encoded = options.contains(&"libx264");
+                if source == "mkv" && options.contains(&"copy") || shape == "joined" && encoded {
                     continue;
                 }
                 let case = format!("{input} to {output} {options:?}");
@@ -158,10 +171,10 @@ fn encoded_packets_start_when_ffmpegs_do() {
                 }
                 let off = ours.iter().zip(&wanted);
                 let off = off.filter(|(a, b)| (*a - *b).abs() > near).count();
-                let most = if ["overlap", "tail"].contains(&shape) {
-                    6
-                } else {
-                    1
+                let most = match shape {
+                    "overlap" | "tail" => 6,
+                    "joined" => 4,
+                    _ => 1,
                 };
                 assert!(off <= most, "{case}: {ours:?}\n{wanted:?}");
                 // Both programs decode as much of it as of FFmpeg's file, also
@@ -209,6 +222,14 @@ fn ogg_has_silence_in_gaps_and_cuts_overlaps() {
         );
         near(&shape("overlap"), -0.1);
         near(&shape("missing"), 0.0);
+        // Only the priming is left out, so the audio stays with the video.
+        // Joined MP4 files start with it too.
+        let priming = if source == "mp4" {
+            1024.0 / 48_000.0
+        } else {
+            0.0
+        };
+        near(&shape("joined"), 6.0 + priming);
         // Neither the priming nor times rounded to a millisecond, nor packets
         // three of them off, are gaps.
         assert_eq!(shape("jitter").len(), plain.len(), "{source}");
