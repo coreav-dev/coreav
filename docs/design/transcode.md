@@ -1249,6 +1249,10 @@ two packets. MP4, M4A, Matroska and WebM outputs do the same
   the time has caught up. Both programs decode every sample of such files.
 - In MP4 a sample lasts to the start of the next one. A Matroska block states
   what it plays.
+- What `CodecDelay` or an edit list leaves out at the start is a number of
+  samples. Packets that go back to the start are not left out a second time.
+- An MP4 file whose packets overlap at its very end can lose the last of them,
+  because its edit list ends before they do.
 - `-ss`, `-t` and `-to` beside an encode count time, not samples.
 
 **Ogg** cannot hold this. The position of a page must grow by exactly the

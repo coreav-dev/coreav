@@ -710,8 +710,12 @@ impl Output {
             self.late = true;
             return Ok(off);
         } else {
+            let mut to = to;
             if let Some(Piece::Media { from, .. }) = self.plan.front() {
-                let back = self.decoded.saturating_sub(to.max(*from)).min(self.at);
+                // What is left out at the start is a number of samples,
+                // whatever their times, so none is left out again.
+                to = to.max(self.decoded.min(*from));
+                let back = (self.decoded - to).min(self.at);
                 self.jump(-i64::try_from(back).unwrap_or(i64::MAX), sink)?;
             }
             self.decoded = to;
@@ -1256,8 +1260,10 @@ impl<'scope> Stream<'scope> {
                 ..trim
             };
             // After frames were cut, `decode_mp4` no longer stops by
-            // timestamps: a whole packet past `end` is dropped here.
-            if self.end.is_some_and(|end| self.position >= end) {
+            // timestamps: a whole packet past `end` is dropped here. Before
+            // that, a packet kept at its time can be past the end only there.
+            let counted = self.reframed || self.out.gaps == Gaps::Join;
+            if counted && self.end.is_some_and(|end| self.position >= end) {
                 Ok(())
             } else {
                 self.position = self

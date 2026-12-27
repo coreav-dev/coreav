@@ -188,6 +188,40 @@ fn encoded_packets_start_when_ffmpegs_do() {
     }
 }
 
+/// Every sample stays where the times go back, also behind the priming and in
+/// MP3 packets past the time that their number of samples makes.
+#[test]
+fn packets_whose_times_go_back_keep_their_samples() {
+    let fixture = fixture("back");
+    let dir = &fixture.0;
+    let mp3 = ["-i", "base.mp4", "-map", "0:a", "-c:a", "libmp3lame"];
+    ffmpeg(dir, &[&mp3[..], &["mp3.mkv"]].concat());
+    let back = "setts=ts=if(gte(N\\,50)\\,PTS-0.5/TB\\,PTS)";
+    for (source, filter, output) in [
+        ("base.mp4", "setts=ts=0", "zero.mkv"),
+        ("mp3.mkv", back, "back.mp4"),
+    ] {
+        let copy = ["-i", source, "-map", "0:a", "-c", "copy", "-bsf:a", filter];
+        let clean = ["-map_metadata", "-1", "-bitexact", output];
+        ffmpeg(dir, &[&copy[..], &clean].concat());
+    }
+    for (input, output) in [
+        ("zero.mkv", "webm"),
+        ("zero.mkv", "ogg"),
+        ("back.mp4", "webm"),
+        ("back.mp4", "m4a"),
+    ] {
+        let codec = if output == "m4a" { "aac" } else { "libopus" };
+        let args = ["ffmpeg", "-y", "-i", input, "-c:a", codec];
+        let output = format!("mine.{output}");
+        coreav(dir, &[&args[..], &[&output]].concat());
+        let samples = ffmpeg(dir, &["-i", &output, "-f", "s16le", "-"]).len() / 2;
+        // Three seconds, and what the MP3 encoder adds.
+        let added = samples.checked_sub(3 * 48_000);
+        assert!(added.is_some_and(|n| n <= 2304), "{input}: {samples}");
+    }
+}
+
 /// The positions of an Ogg page only grow by the samples of its packets
 /// (RFC 7845 section 4.1), so the time itself is kept, not the packets.
 #[test]

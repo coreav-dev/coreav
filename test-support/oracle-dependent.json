@@ -80,7 +80,8 @@
   "crates/coreav-cli/tests/ffmpeg_audio_gaps.rs": [
     "encoded_packets_start_when_ffmpegs_do",
     "mp3_files_join_the_packets",
-    "ogg_has_silence_in_gaps_and_cuts_overlaps"
+    "ogg_has_silence_in_gaps_and_cuts_overlaps",
+    "packets_whose_times_go_back_keep_their_samples"
   ],
   "crates/coreav-cli/tests/ffmpeg_audio_options.rs": [
     "aac_terminal_timing_matches_the_complete_oracle_boxes",

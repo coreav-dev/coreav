@@ -827,7 +827,8 @@ pub fn encode<S: Source>(
             | Error::Encode(coreav_decode::Error {
                 kind: ErrorKind::Limit,
                 ..
-            }),
+            })
+            | Error::NoAudioSamples,
         ) => true,
         Err(_) => false,
     };
