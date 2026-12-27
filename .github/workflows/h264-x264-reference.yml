@@ -58,7 +58,11 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ vars.COREAV_CORPUS_R2_BUCKET }}
-        run: '"$RUNNER_TEMP/venv/bin/python" -I ${{ startsWith(matrix.shard, 'T') && 'scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"' || format('bench/lab/runs.py prepare "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "{0}"', matrix.shard) }}'
+        run: |
+          case "${{ matrix.shard }}" in
+            T-*) "$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin" ;;
+            *) "$RUNNER_TEMP/venv/bin/python" -I bench/lab/runs.py prepare "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "${{ matrix.shard }}" ;;
+          esac
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
           toolchain: stable
