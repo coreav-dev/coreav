@@ -106,6 +106,7 @@
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
+    "a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it",
     "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "frame_and_time_limits_match_the_pinned_ffmpeg",
     "limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg",

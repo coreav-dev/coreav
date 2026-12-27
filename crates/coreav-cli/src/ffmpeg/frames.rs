@@ -599,9 +599,14 @@ pub(super) fn write(
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
     let mut decoder = opened.decoder;
+    let asked = |(w, h): &(u32, u32)| {
+        let size = command.encoding.size.as_deref();
+        size.is_some_and(|size| size == format!("{w}x{h}") || size == format!("{h}x{w}"))
+    };
     let mut run = Run {
         command,
         stream: &video.stream,
+        cut: super::cut(report, stream).filter(asked),
         encoder,
         pixel_aspect: video.pixel_aspect,
         quarter_turns: video.quarter_turns,
@@ -924,6 +929,8 @@ fn raw_rgb(command: &Command) -> Option<Rgb> {
 struct Run<'a> {
     command: &'a Command,
     stream: &'a coreav_decode::StreamConfig,
+    /// The size of an `-s` to which the frames are cut.
+    cut: Option<(u32, u32)>,
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
     quarter_turns: u8,
@@ -1021,6 +1028,15 @@ impl Run<'_> {
         frame.color =
             coreav_thumbnail::frame_color(self.stream.codec, frame.color, self.stream.color);
         let mut picture = frame.pixels.into_cpu().map_err(frame_error)?;
+        if let Some((width, height)) = self.cut {
+            let rect = coreav_frame::Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            };
+            picture = picture.crop(rect).map_err(frame_error)?;
+        }
         let turns = if self.command.noautorotate {
             0
         } else {
@@ -1573,6 +1589,7 @@ mod tests {
         let mut run = Run {
             command: &command,
             stream: &stream,
+            cut: None,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             quarter_turns: 0,
@@ -1620,6 +1637,7 @@ mod tests {
         let mut run = Run {
             command: &command,
             stream: &stream,
+            cut: None,
             encoder,
             pixel_aspect: None,
             quarter_turns,

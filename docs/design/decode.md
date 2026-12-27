@@ -290,9 +290,9 @@ A backend that trims what it returns must trim it the way the others do:
 FFmpeg honours a container that declares fewer samples than the bitstream
 codes (an MP4 whose sample entry is 854 wide for a stream cropped to
 864), so the native backend honours `StreamConfig.width` and
-`StreamConfig.height` where they are inside the coded picture and within
-one macroblock of it. Two backends of this boundary return the same
-picture for the same file.
+`StreamConfig.height` where both end in the same macroblock as the cropped
+picture (h264.md, "The container may trim the picture"). Two backends of this
+boundary return the same picture for the same file.
 
 ## The sandboxed worker
 

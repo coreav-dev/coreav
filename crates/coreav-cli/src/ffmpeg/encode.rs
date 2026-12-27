@@ -508,6 +508,12 @@ pub fn request(
                     .iter()
                     .any(|(_, codec)| *codec == Codec::Libx264)
             {
+                crop = job.cut.map(|(width, height)| Rect {
+                    x: 0,
+                    y: 0,
+                    width,
+                    height,
+                });
                 None
             } else {
                 Some(parsed)
@@ -1305,6 +1311,7 @@ mod tests {
             pcm: None,
             shape: None,
             frame_size: None,
+            cut: None,
             reordered: false,
             left_out_covers: Vec::new(),
             flv_tags: None,

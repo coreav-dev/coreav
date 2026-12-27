@@ -15,7 +15,9 @@ mod bounded;
 
 mod encoded_mp4;
 
-use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed};
+use std::path::Path;
+
+use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed, probe};
 
 /// Sources whose audio frames line up with the video's end at different
 /// points: 10 and 30 frames a second beside 48 and 44.1 kHz AAC, audio
@@ -362,14 +364,9 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
         );
     }
     // A container that states one row of macroblocks less than the stream.
-    let mut bytes = std::fs::read(dir.join("whole.mp4")).unwrap();
-    let entry = bytes.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
-    bytes[entry + 30..entry + 32].copy_from_slice(&144u16.to_be_bytes());
-    std::fs::write(dir.join("short.mp4"), bytes).unwrap();
-    // The decoder cuts the picture to it, so the stream's own size is not the
-    // output's.
+    state_height(dir, "whole.mp4", 144, "short.mp4");
     for output in ["out.yuv", "out.mp4", "out.m3u8"] {
-        for (size, code) in [("192x144", 0), ("192x152", 4), ("190x144", 4)] {
+        for (size, code) in [("192x144", 0), ("192x152", 0), ("190x144", 4)] {
             let result = native(dir, &[], "short.mp4", &["-s", size], output);
             assert_eq!(
                 result.status.code(),
@@ -377,5 +374,72 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
                 "{output} {size}: {result:?}"
             );
         }
+    }
+    // The reported size is the container's, but half a picture is not cut off.
+    let flat = "color=s=192x16:r=25:d=0.4";
+    let source = ["-f", "lavfi", "-i", flat, "-c:v", "libx264", "flat.mp4"];
+    ffmpeg(&source, dir);
+    state_height(dir, "flat.mp4", 8, "half.mp4");
+    ffmpeg(&["-i", "half.mp4", "-c", "copy", "half.mkv"], dir);
+    let result = native(dir, &[], "half.mkv", &["-s", "192x8"], "out.mp4");
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+}
+
+/// Copies the MP4 file `from` with another height in its sample entry.
+fn state_height(dir: &Path, from: &str, height: u16, to: &str) {
+    let mut bytes = std::fs::read(dir.join(from)).unwrap();
+    let entry = bytes.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+    bytes[entry + 30..entry + 32].copy_from_slice(&height.to_be_bytes());
+    std::fs::write(dir.join(to), bytes).unwrap();
+}
+
+/// The container's size is the picture's only where it ends in the same
+/// macroblocks as the stream's: 146 lines of 152 do, 144 do not. An `-s` that
+/// repeats it still gives that size.
+#[test]
+fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
+    let fixture = Fixture::new("encode-container-size");
+    let dir = &fixture.0;
+    let input = "testsrc2=s=192x152:r=25:d=0.2,setsar=4/3";
+    let source = ["-f", "lavfi", "-i", input, "-pix_fmt", "yuv420p"];
+    ffmpeg(
+        &[&source[..], &["-c:v", "libx264", "whole.mp4"]].concat(),
+        dir,
+    );
+    let shown = |file: &str| {
+        let entries = "stream=width,height,display_aspect_ratio";
+        probe(dir, &["-show_entries", entries, "-of", "csv=p=0", file])
+    };
+    for height in [144, 146] {
+        state_height(dir, "whole.mp4", height, "in.mp4");
+        for output in ["mp4", "mkv", "yuv"] {
+            let options = [
+                "-c:v",
+                if output == "yuv" {
+                    "rawvideo"
+                } else {
+                    "libx264"
+                },
+            ];
+            let (ours, theirs) = (format!("ours.{output}"), format!("theirs.{output}"));
+            let result = native(dir, &[], "in.mp4", &options, &ours);
+            assert!(result.status.success(), "{height} {output}: {result:?}");
+            ffmpeg(&[&["-i", "in.mp4"], &options[..], &[&theirs]].concat(), dir);
+            if output == "yuv" {
+                let read = |file| std::fs::read(dir.join(file)).unwrap();
+                assert!(read(ours) == read(theirs), "{height}");
+            } else {
+                assert_eq!(shown(&ours), shown(&theirs), "{height} {output}");
+            }
+        }
+        let size = format!("192x{height}");
+        let result = native(dir, &[], "in.mp4", &["-s", &size], "sized.mp4");
+        assert!(result.status.success(), "{size}: {result:?}");
+        let stated = shown("sized.mp4");
+        assert!(stated.starts_with(&format!("192,{height},")), "{stated}");
+        let result = native(dir, &[], "in.mp4", &["-s", &size], "sized.yuv");
+        assert!(result.status.success(), "raw {size}: {result:?}");
+        let bytes = std::fs::metadata(dir.join("sized.yuv")).unwrap().len();
+        assert_eq!(bytes, 5 * 192 * u64::from(height) * 3 / 2, "raw {size}");
     }
 }

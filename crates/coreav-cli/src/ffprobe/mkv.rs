@@ -2225,7 +2225,7 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                     }
                     let (sw, sh) = (dw.saturating_mul(h), dh.saturating_mul(w));
                     let shape = if size == (w, h) {
-                        ratio(dw, dh)
+                        displayed((1, 1), (dw, dh))
                     } else {
                         displayed(size, (sw, sh))
                     };
@@ -2233,10 +2233,7 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 }
                 (None, Some((sw, sh))) => {
                     let (sw, sh) = (u64::from(sw), u64::from(sh));
-                    (
-                        ratio(sw, sh),
-                        ratio(sw.saturating_mul(size.0), sh.saturating_mul(size.1)),
-                    )
+                    (ratio(sw, sh), displayed(size, (sw, sh)))
                 }
                 (None, None) => (None, None),
             }
@@ -4152,6 +4149,37 @@ mod tests {
                 _ => None,
             };
             assert_eq!(shown, expected, "{display:?} {unit} {sar:?}");
+        }
+    }
+
+    /// The pinned `ffprobe` prints these ratios for the same display sizes.
+    #[test]
+    fn a_long_pixel_shape_has_a_display_ratio_of_short_terms() {
+        for (display, expected) in [
+            ((31_233_598_704, 17_261_287_428), "1021970:564793"),
+            ((1_707_665_179, 17_076_653), "100:1"),
+            ((1_920_000, 1_080_000), "16:9"),
+        ] {
+            let data = summary_fixture(b"V_MPEG4/ISO/AVC", 1, &[], &[]);
+            let mut source = Reads {
+                data: &data,
+                read: &Cell::new(0),
+            };
+            let mut segment =
+                coreav_mkv::probe_with_metadata(&mut source, &Limits::default(), &Allowlist::any())
+                    .unwrap();
+            let video = segment.tracks[0].video.as_mut().unwrap();
+            (video.display_width, video.display_height) = (Some(display.0), Some(display.1));
+            let info = Info::new(&segment, &segment.tracks[0], &Early::default(), Some(0));
+            let mut entries = Entries::new();
+            video_entries(&mut entries, &segment.tracks[0], &info, &mut Vec::new());
+            let ratio = entries
+                .iter()
+                .find(|(key, _)| *key == "display_aspect_ratio");
+            assert!(
+                matches!(ratio, Some((_, Value::Str(ratio))) if ratio == expected),
+                "{display:?}: {ratio:?}"
+            );
         }
     }
 
