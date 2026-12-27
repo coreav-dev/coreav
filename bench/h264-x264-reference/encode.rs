@@ -64,6 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bytes.extend_from_slice(&[0, 0, 0, 1]);
                 bytes.extend_from_slice(&nal);
             }
+            if env::var_os("EXP_FIX").is_some() {
+                continue;
+            }
             let at = usize::try_from(unit.presentation)? * size;
             recon
                 .get_mut(at..at + size)

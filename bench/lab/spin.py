@@ -4,7 +4,7 @@ from pathlib import Path
 
 bins, work, out = map(Path, sys.argv[1:4])
 CELLS = {'A': (640, 480), 'B': (368, 800), 'C': (480, 416), 'D': (640, 368), 'E': (640, 368)}
-ARMS = {k: (k, None) for k in ('base', 'ctl', 'avx', 'all')}
+ARMS = {'base': ('base', None), 'drv': ('base', '1'), 'rec': ('rec', '1')}
 MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
     't1': (1, 1, 0, (22, 28), tuple(ARMS), 24),
     't0': (0, 1, 0, (22, 28), tuple(ARMS), 16),
