@@ -1485,7 +1485,8 @@ fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
                 .unwrap();
             // The pinned FFmpeg for arm64 leaves the last column black at an
             // odd width and an even height.
-            let last = usize::from(cfg!(target_arch = "aarch64") && width % 2 != 0);
+            let last =
+                usize::from(cfg!(target_arch = "aarch64") && width % 2 != 0 && height % 2 == 0);
             let stride = width as usize * 3;
             for (a, b) in native.chunks(stride).zip(reference.chunks(stride)) {
                 let seen = stride - 3 * last;
