@@ -477,6 +477,46 @@ fn damaged_slice_data_is_never_native_success() {
 }
 
 #[test]
+fn a_stream_number_with_a_sign_is_left_to_ffmpeg() {
+    let files = Files::new("sign");
+    let source = files.source();
+    let video = files.make("video.mp4", &["-i", &source, "-an", "-c", "copy"]);
+    let fallback = test_oracle::require().ffmpeg();
+    let copy = files.0.join("copy.mkv").to_str().unwrap().to_owned();
+    let encode = files.0.join("encode.mp4").to_str().unwrap().to_owned();
+    let raw = ["-pix_fmt", "yuv420p", "-f", "rawvideo", "-"];
+    let outputs: [&[&str]; 4] = [
+        &["-f", "null", "-"],
+        &["-c", "copy", &copy],
+        &["-c:v", "libx264", &encode],
+        &raw,
+    ];
+    for output in outputs {
+        for (map, sound) in [
+            ("0:0", true),
+            ("0:v:0", true),
+            ("0:00", true),
+            ("0:+0", false),
+            ("0:v:+0", false),
+            ("0:-0", false),
+            ("0:08", false),
+        ] {
+            let args = [&["-y", "-i", &video, "-map", map], output].concat();
+            let alone = run(native(), &args);
+            let expected = if sound { 0 } else { 4 };
+            assert_eq!(alone.status.code(), Some(expected), "{args:?}: {alone:?}");
+            let (ours, theirs) = (run(coreav(fallback), &args), run(ffmpeg(), &args));
+            assert_eq!(theirs.status.success(), sound, "{args:?}: {theirs:?}");
+            assert_eq!(
+                ours.status.code(),
+                theirs.status.code(),
+                "{args:?}: {ours:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn options_and_values_end_as_in_ffmpeg() {
     let files = Files::new("options");
     let source = files.source();

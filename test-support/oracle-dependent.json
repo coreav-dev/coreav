@@ -285,6 +285,7 @@
     "a_box_with_an_impossible_value_is_left_to_ffmpeg",
     "a_clean_input_is_decoded_natively",
     "a_damaged_input_is_left_to_ffmpeg",
+    "a_stream_number_with_a_sign_is_left_to_ffmpeg",
     "damage_that_ffmpeg_finds_is_never_native_success",
     "damaged_slice_data_is_never_native_success",
     "options_and_values_end_as_in_ffmpeg",

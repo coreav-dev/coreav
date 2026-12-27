@@ -651,7 +651,7 @@ fn codec_option(name: &str) -> Option<Result<Spec, Refusal>> {
 
 /// `N`, `TYPE` or `TYPE:N`.
 fn parse_spec(text: &str) -> Option<Spec> {
-    if let Ok(n) = text.parse::<usize>() {
+    if let Some(n) = stream_index(text) {
         return Some(Spec::Index(n));
     }
     let (kind, index) = text
@@ -668,9 +668,18 @@ fn parse_spec(text: &str) -> Option<Spec> {
     };
     let index = match index {
         None => None,
-        Some(n) => Some(n.parse::<usize>().ok()?),
+        Some(n) => Some(stream_index(n)?),
     };
     Some(Spec::Kind(kind, index))
+}
+
+/// The number of a stream, in digits alone. `ffmpeg` takes no sign, and reads
+/// digits after a zero as an octal number.
+fn stream_index(text: &str) -> Option<usize> {
+    let octal = text.len() > 1 && text.starts_with('0');
+    let digits = text.bytes().all(|b| b.is_ascii_digit());
+    let index = text.parse::<usize>().ok().filter(|_| digits)?;
+    (!octal || index < 8).then_some(index)
 }
 
 /// `[-]0[:SPEC]`, with `m:language[:VALUE]` among the specifiers.
