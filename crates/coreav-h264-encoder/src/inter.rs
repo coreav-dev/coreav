@@ -48,7 +48,7 @@ pub(super) struct Inter {
 }
 
 impl Inter {
-    fn new(layout: Layout) -> Result<Self> {
+    pub(super) fn new(layout: Layout) -> Result<Self> {
         let mut inter = Self {
             layout,
             parts: [Part::default(); 16],

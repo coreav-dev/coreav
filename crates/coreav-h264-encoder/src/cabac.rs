@@ -1803,6 +1803,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rates_of_8x8_blocks_add_up_their_bins_in_adapted_states() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut contexts = Contexts::new(28, 1).unwrap();
+        for round in 0..2000 {
+            let last = next() % 64;
+            let share = 1 + next() % 8;
+            let levels: [i32; 64] = std::array::from_fn(|i| {
+                let r = next();
+                let size = if r >> 8 & 31 == 0 {
+                    r >> 16
+                } else {
+                    1 + (r >> 16) % 3
+                };
+                if i as u32 > last || r % 8 >= share {
+                    0
+                } else {
+                    size as i32 * if r >> 7 & 1 == 0 { 1 } else { -1 }
+                }
+            });
+            let mut bins = contexts.estimate();
+            eight_bins(&mut bins, &levels);
+            let want = bins.rate;
+            let mut whole = contexts.estimate();
+            whole.eight(&levels);
+            assert_eq!(whole.rate, want, "{round}");
+            Residual(&mut contexts).eight(&levels);
+            contexts.refresh();
+        }
+    }
+
     /// The encoder of clause 9.3.4 as its flowcharts state it, one output
     /// bit at a time.
     struct Flowchart {

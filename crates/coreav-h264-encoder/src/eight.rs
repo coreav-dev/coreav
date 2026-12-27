@@ -290,3 +290,130 @@ impl Decision<'_> {
         Ok((before, rate))
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::motion::Layout;
+
+    /// The outcomes that a choice between the transforms can have.
+    #[derive(Debug, Default)]
+    struct Outcomes {
+        kept: usize,
+        eight: usize,
+        emptied: usize,
+    }
+
+    #[test]
+    fn a_chosen_transform_leaves_the_rate_cost_and_samples_of_its_levels() {
+        let mut seed = 0x6a09_e667u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut seen = Outcomes::default();
+        let mut eight = Eight::new();
+        let csources = [Tile::empty(), Tile::empty()];
+        for round in 0..4000 {
+            let qp = [10, 16, 22, 28, 34, 40][round % 6];
+            let quant = t::Quant::of(qp).unwrap();
+            let contexts = cabac::Contexts::new(qp, 1).unwrap();
+            let (mut source, mut predicted) = (Tile::empty(), Tile::empty());
+            let step = 1 << (qp / 6);
+            let sizes: [i32; 4] = std::array::from_fn(|_| (next() % (3 * step + 2)) as i32);
+            let (across, down) = ((next() % 8) as i32, (next() % 8) as i32);
+            for y in 0..16 {
+                for x in 0..16 {
+                    let at = Tile::at(x, y);
+                    let wave = ((x as i32 * across + y as i32 * down) % 16 - 8).abs() - 4;
+                    let noise = (next() % 3) as i32 - 1;
+                    predicted.0[at] = 128;
+                    source.0[at] =
+                        (128 + wave * sizes[y / 8 * 2 + x / 8] / 4 + noise).clamp(0, 255) as u8;
+                }
+            }
+            let decision = Decision {
+                source: &source,
+                csources: &csources,
+                context: MbContext {
+                    top: None,
+                    left: None,
+                    p_slice: true,
+                    b_slice: false,
+                    active: [1, 0],
+                    eight: true,
+                },
+                contexts: &contexts,
+                qp,
+                compact: false,
+                shifted: false,
+                pending_skip: 0,
+            };
+            let mut luma = Luma::empty();
+            luma.tile = predicted.clone();
+            for k in 0..16 {
+                let (x, y) = xy(k);
+                luma.levels[k] = luma.tile.code(&source, x, y, quant).unwrap();
+            }
+            let chroma = Chroma {
+                mode: 0,
+                levels: [[[0; 16]; 4]; 2],
+                dc: [[0; 4]; 2],
+                tiles: csources.clone(),
+            };
+            let small = round % 8 == 7;
+            let layout = if small {
+                Layout::Sub([0, 1, 0, 0])
+            } else {
+                Layout::Whole
+            };
+            let inter = inter::Inter::new(layout).unwrap();
+            let before = decision.candidate(luma, chroma, Some(inter), 0).unwrap();
+            let mut after = before.clone();
+            decision.eight(&mut after, &predicted, &mut eight).unwrap();
+
+            if after.key == before.key {
+                assert!(!after.luma.eight);
+                assert_eq!(after.luma.levels, before.luma.levels);
+                seen.kept += 1;
+                continue;
+            }
+            assert!(!small, "{round}");
+            let coded = patterns(&after.luma, &after.chroma, false);
+            assert_eq!(after.luma.eight, coded.0 != 0, "{round}");
+            assert_eq!(after.state.cabac.patterns(), coded);
+            let (rate, _) = decision
+                .rate(&after.luma, &after.chroma, after.inter.as_ref(), coded)
+                .unwrap();
+            assert_eq!(after.key.rate, rate, "{round}");
+            let error = decision.luma_error(&after.luma).unwrap();
+            assert_eq!(after.key.cost, decision.cost(error, rate).unwrap());
+            let mut tile = predicted.clone();
+            for b in 0..4 {
+                let mut placed = [0; 64];
+                for (&level, &p) in gather(&after.luma.levels, b)
+                    .unwrap()
+                    .iter()
+                    .zip(&*t8::SCAN)
+                {
+                    placed[p] = level;
+                }
+                let residual = t8::Quant::of(qp).unwrap().residual(&placed).unwrap();
+                tile.add8(b % 2 * 8, b / 2 * 8, &residual).unwrap();
+            }
+            assert!(tile.0 == after.luma.tile.0, "{round}");
+            if coded.0 == 0 {
+                seen.emptied += 1;
+            } else {
+                seen.eight += 1;
+            }
+        }
+        assert!(
+            seen.kept > 100 && seen.eight > 100 && seen.emptied > 0,
+            "{seen:?}"
+        );
+    }
+}
