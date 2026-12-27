@@ -508,12 +508,6 @@ pub fn request(
                     .iter()
                     .any(|(_, codec)| *codec == Codec::Libx264)
             {
-                crop = job.cut.map(|(width, height)| Rect {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                });
                 None
             } else {
                 Some(parsed)
@@ -546,6 +540,7 @@ pub fn request(
         constraints,
         scale,
         crop,
+        asked_size: job.asked_size,
         no_audio: audio.is_empty(),
         audio_streams: Some(audio.clone()),
         left_out_covers: left_out_covers.clone(),
@@ -1311,7 +1306,7 @@ mod tests {
             pcm: None,
             shape: None,
             frame_size: None,
-            cut: None,
+            asked_size: None,
             reordered: false,
             left_out_covers: Vec::new(),
             flv_tags: None,

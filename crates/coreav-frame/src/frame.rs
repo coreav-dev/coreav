@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::{ColorInfo, FrameError, Picture, PixelFormat};
+use crate::{ColorInfo, FrameError, Picture, PixelFormat, Rect};
 
 /// A decoded frame: when it is presented, how its colours are described,
 /// and its pixels.
@@ -57,6 +57,32 @@ impl Frame {
             Pixels::Cuda(p) => p.format,
             Pixels::Shared(p) => p.format,
         }
+    }
+
+    /// Leaves out the right columns that the picture has more than the first
+    /// number, and the bottom rows that it has more than the second: up to 15,
+    /// and less than half of the picture. A direction with more, or with none,
+    /// stays whole.
+    pub fn trim(self, (width, height): (u32, u32)) -> Result<Self, FrameError> {
+        let whole = (self.width(), self.height());
+        let kept = |wanted: u32, whole: u32| match whole.checked_sub(wanted) {
+            Some(more) if more < 16 && more < wanted => wanted,
+            _ => whole,
+        };
+        let (width, height) = (kept(width, whole.0), kept(height, whole.1));
+        if (width, height) == whole {
+            return Ok(self);
+        }
+        let picture = self.pixels.into_cpu()?.crop(Rect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        })?;
+        Ok(Self {
+            pixels: Pixels::Cpu(picture),
+            ..self
+        })
     }
 
     /// The pixels in CPU memory: borrowed when they are there, copied from
@@ -228,5 +254,42 @@ pub trait SharedMemory: Send + Sync {
     #[cfg(unix)]
     fn write_to_pipe(&self, _pipe: std::os::fd::BorrowedFd<'_>) -> std::io::Result<bool> {
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::Chroma;
+
+    #[test]
+    fn a_frame_is_trimmed_in_each_direction_on_its_own() {
+        for chroma in [Chroma::Mono, Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
+            for depth in [8, 10] {
+                let format = PixelFormat::Yuv { chroma, depth };
+                for (whole, wanted, kept) in [
+                    ((192, 152), (192, 152), (192, 152)),
+                    ((192, 152), (192, 144), (192, 144)),
+                    ((192, 152), (177, 137), (177, 137)),
+                    ((192, 152), (176, 144), (192, 144)),
+                    ((192, 152), (180, 136), (180, 152)),
+                    ((192, 152), (180, 160), (180, 152)),
+                    ((16, 16), (8, 9), (16, 9)),
+                    ((16, 16), (0, 1), (16, 16)),
+                ] {
+                    let picture = Picture::zeroed(whole.0, whole.1, format).unwrap();
+                    let frame = Frame {
+                        pts: Some(7),
+                        color: ColorInfo::default(),
+                        pixels: Pixels::Cpu(picture),
+                    };
+                    let frame = frame.trim(wanted).unwrap();
+                    let size = (frame.width(), frame.height());
+                    assert_eq!((size, frame.format()), (kept, format), "{wanted:?}");
+                    assert_eq!(frame.pts, Some(7));
+                }
+            }
+        }
     }
 }

@@ -1670,7 +1670,7 @@ fn video_entries(st: &coreav_mpegts::Stream, head: &Head, facts: &Facts, e: &mut
                 u64::from(w).checked_mul(a)?,
                 u64::from(h).checked_mul(b)?,
             )?;
-            ratio(n, d)
+            Some(format!("{n}:{d}"))
         })
         .map_or(Value::Na, s),
     ));

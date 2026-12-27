@@ -250,8 +250,8 @@ pub struct TranscodeJob {
     pub shape: Option<(u32, u32)>,
     /// The size of an `-s` that is taken only if the frames decode to it.
     pub frame_size: Option<(u32, u32)>,
-    /// The size of an `-s` to which the frames are cut.
-    pub cut: Option<(u32, u32)>,
+    /// The size of an `-s` that repeats the source's.
+    pub asked_size: Option<(u32, u32)>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -1922,7 +1922,7 @@ fn transcode_job(
         ));
     }
     let mut frame_size = None;
-    let mut cut_to = None;
+    let mut asked_size = None;
     if command.muxer == Muxer::Mp4
         && !command
             .codecs
@@ -1934,7 +1934,7 @@ fn transcode_job(
             .split_once('x')
             .and_then(|(width, height)| width.parse().ok().zip(height.parse().ok()));
         match sizes(report, *video).position(|stated| Some(stated) == asked) {
-            Some(0) => cut_to = cut(report, *video),
+            Some(0) => asked_size = asked,
             Some(_) => frame_size = asked,
             None => {
                 return Err(Refusal::NotNative(NotNative::option(
@@ -2101,7 +2101,7 @@ fn transcode_job(
             .find(|(i, _)| i == video)
             .and_then(|(_, stream)| shape(stream)),
         frame_size,
-        cut: cut_to,
+        asked_size,
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),
@@ -2124,28 +2124,6 @@ fn sizes(report: &Report, index: usize) -> impl Iterator<Item = (u32, u32)> + '_
     let other = report.other_sizes.iter().filter(move |(i, _)| *i == index);
     let shown = report.streams.get(index).and_then(picture);
     other.map(|(_, size)| *size).chain(shown)
-}
-
-/// The size to which an `-s` that repeats the container's cuts an H.264
-/// picture: where that is less than 16 pixels smaller than the stream's, and
-/// the decoder leaves the picture whole. An `-s` without a scaler could not
-/// give the size otherwise.
-fn cut(report: &Report, index: usize) -> Option<(u32, u32)> {
-    let stream = report.streams.get(index)?;
-    let h264 = |(name, value): &(&str, Value)| {
-        *name == "codec_name" && matches!(value, Value::Str(codec) if codec == "h264")
-    };
-    let stated = sizes(report, index).next()?;
-    let whole = picture(stream)?;
-    let near = |stated: u32, whole: u32| {
-        stated <= whole && whole - stated < 16 && u64::from(stated) * 2 > u64::from(whole)
-    };
-    (cfg!(feature = "native-h264")
-        && stream.entries.iter().any(h264)
-        && stated != whole
-        && near(stated.0, whole.0)
-        && near(stated.1, whole.1))
-    .then_some(stated)
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.

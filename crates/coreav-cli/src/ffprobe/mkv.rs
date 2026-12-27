@@ -2143,7 +2143,7 @@ fn displayed((w, h): (u64, u64), (sw, sh): (u64, u64)) -> Option<String> {
         w.saturating_mul(sw / divisor),
         h.saturating_mul(sh / divisor),
     )?;
-    ratio(n, d)
+    Some(format!("{n}:{d}"))
 }
 
 fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Vec<SideData>) {
@@ -4159,6 +4159,7 @@ mod tests {
             ((31_233_598_704, 17_261_287_428), "1021970:564793"),
             ((1_707_665_179, 17_076_653), "100:1"),
             ((1_920_000, 1_080_000), "16:9"),
+            ((1, 2_097_153), "0:1"),
         ] {
             let data = summary_fixture(b"V_MPEG4/ISO/AVC", 1, &[], &[]);
             let mut source = Reads {
@@ -4181,6 +4182,24 @@ mod tests {
                 "{display:?}: {ratio:?}"
             );
         }
+        // The display size says nothing, and the pixels are square.
+        let data = summary_fixture(b"V_AV1", 1, &[], &[]);
+        let mut source = Reads {
+            data: &data,
+            read: &Cell::new(0),
+        };
+        let mut segment =
+            coreav_mkv::probe_with_metadata(&mut source, &Limits::default(), &Allowlist::any())
+                .unwrap();
+        let video = segment.tracks[0].video.as_mut().unwrap();
+        video.display_unit = 4;
+        (video.pixel_width, video.pixel_height) = (Some(2_097_153), Some(1));
+        let info = Info::new(&segment, &segment.tracks[0], &Early::default(), Some(0));
+        let mut entries = Entries::new();
+        video_entries(&mut entries, &segment.tracks[0], &info, &mut Vec::new());
+        assert!(entries.iter().any(|(key, value)| {
+            *key == "display_aspect_ratio" && matches!(value, Value::Str(r) if r == "1048576:1")
+        }));
     }
 
     #[test]

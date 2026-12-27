@@ -443,3 +443,71 @@ fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
         assert_eq!(bytes, 5 * 192 * u64::from(height) * 3 / 2, "raw {size}");
     }
 }
+
+/// An H.264 stream whose headers state several sizes: an avcC record with one
+/// size and keyframes with the same and another one, or none of the record's.
+fn joined(dir: &Path, sizes: &[&str], to: &str) {
+    let mut stream = Vec::new();
+    for size in sizes {
+        let input = format!("testsrc2=s={size}:r=25:d=0.24");
+        let source = ["-f", "lavfi", "-i", &input, "-pix_fmt", "yuv420p"];
+        let codec = ["-c:v", "libx264", "-bf", "0", "-x264-params"];
+        let headers = ["repeat-headers=1", "part.h264"];
+        ffmpeg(&[&source[..], &codec, &headers].concat(), dir);
+        stream.extend(std::fs::read(dir.join("part.h264")).unwrap());
+    }
+    std::fs::write(dir.join("joined.h264"), stream).unwrap();
+    ffmpeg(&["-r", "25", "-i", "joined.h264", "-c", "copy", to], dir);
+}
+
+/// FFmpeg scales the later pictures to the first one's size. Without a scaler,
+/// all are cut to the container's.
+#[test]
+fn pictures_of_several_sizes_are_cut_to_the_container_size() {
+    let fixture = Fixture::new("encode-several-sizes");
+    let dir = &fixture.0;
+    for sizes in [["192x150", "192x144"], ["192x144", "192x150"]] {
+        joined(dir, &sizes, "joined.mp4");
+        state_height(dir, "joined.mp4", 144, "in.mp4");
+        for (codec, output) in [
+            ("libx264", "out.mp4"),
+            ("libx264", "out.m3u8"),
+            ("libx264", "out.mkv"),
+            ("libx264", "out.flv"),
+            ("ffv1", "out.mkv"),
+            ("png", "out%d.png"),
+        ] {
+            let result = native(dir, &[], "in.mp4", &["-an", "-c:v", codec], output);
+            assert!(result.status.success(), "{codec} {output}: {result:?}");
+            let output = output.replace("%d", "1");
+            let entries = ["-show_entries", "stream=width,height", "-of", "csv=p=0"];
+            let size = probe(dir, &[&entries[..], &[&output]].concat());
+            let size = size.lines().next().unwrap();
+            assert_eq!(size, "192,144", "{sizes:?} {codec} {output}");
+        }
+    }
+}
+
+/// The record states 150 lines and the pictures have 166: cutting them to the
+/// 144 of the container and of `-s` would drop more than padding.
+#[test]
+fn raw_video_is_cut_only_if_the_decoded_picture_is_near_the_size_asked_for() {
+    let fixture = Fixture::new("raw-other-record");
+    let dir = &fixture.0;
+    let record = |bytes: &[u8]| {
+        let at = bytes.windows(4).position(|kind| kind == b"avcC").unwrap();
+        let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap());
+        at..at - 4 + size as usize
+    };
+    joined(dir, &["192x150"], "other.mp4");
+    joined(dir, &["192x166"], "whole.mp4");
+    state_height(dir, "whole.mp4", 144, "in.mp4");
+    let other = std::fs::read(dir.join("other.mp4")).unwrap();
+    let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+    let place = record(&bytes);
+    bytes[place].copy_from_slice(&other[record(&other)]);
+    std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+    let result = native(dir, &[], "in.mp4", &["-s", "192x144"], "out.yuv");
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert!(!dir.join("out.yuv").exists());
+}
