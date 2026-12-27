@@ -1195,50 +1195,6 @@ fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_o
     }
 }
 
-#[cfg(feature = "native-h264")]
-#[test]
-fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
-    let Some((ffmpeg, _)) = tools() else {
-        return;
-    };
-    let dir = scratch("repeated-size");
-    let source = |size: &str, crop: &str, output: &Path| {
-        run(Command::new(&ffmpeg)
-            .args(["-v", "error", "-f", "lavfi", "-i"])
-            .arg(format!("color=s={size}:r=25:d=0.4"))
-            .args(["-c:v", "libx264", "-bf", "0", "-x264-params", crop])
-            .arg(output));
-    };
-    let cropped = dir.join("cropped.mp4");
-    source("192x160", "crop-rect=0,0,14,14", &cropped);
-    let whole = dir.join("whole.mp4");
-    source("192x152", "crop-rect=0,0,0,0", &whole);
-    let uncropped = dir.join("uncropped.mkv");
-    run(Command::new(&ffmpeg)
-        .args(["-v", "error", "-i"])
-        .arg(&whole)
-        .args(["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=0"])
-        .arg(&uncropped));
-    for (input, size, taken) in [
-        (&cropped, "192x160", true),
-        (&cropped, "178x146", true),
-        (&cropped, "190x160", false),
-        (&uncropped, "192x160", true),
-        (&uncropped, "192x152", true),
-        (&uncropped, "190x152", false),
-    ] {
-        let output = dir.join(format!("{size}.mp4"));
-        let _ = std::fs::remove_file(&output);
-        let result = core(input, &output, &["-s", size], &ffmpeg, false);
-        let name = format!("{} {size}: {result:?}", input.display());
-        assert_eq!(
-            result.status.code(),
-            Some(if taken { 0 } else { 4 }),
-            "{name}"
-        );
-    }
-}
-
 #[test]
 fn explicit_formats_and_audio_only_extension_select_the_container() {
     let Some((ffmpeg, ffprobe)) = tools() else {

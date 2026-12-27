@@ -1241,10 +1241,10 @@ pub fn plan(
     }
     if command.muxer.frames() {
         let unscaled = |size: &String| {
-            (selected.iter().filter_map(|i| streams.get(*i))).any(|stream| {
-                let (width, height) = (int(stream, "width"), int(stream, "height"));
-                *size == format!("{width}x{height}") || *size == format!("{height}x{width}")
-            })
+            selected
+                .iter()
+                .flat_map(|i| sizes(report, *i))
+                .any(|(w, h)| *size == format!("{w}x{h}") || *size == format!("{h}x{w}"))
         };
         let size = (command.encoding.size.clone())
             .filter(|size| command.muxer != Muxer::Rawvideo || !unscaled(size));
@@ -1923,15 +1923,9 @@ fn transcode_job(
             .iter()
             .any(|(_, codec)| *codec == Codec::Libx264)
         && let Some(size) = command.encoding.size.as_deref()
-        && !output.iter().any(|(index, stream)| {
-            index == video
-                && size.split_once('x').is_some_and(|(width, height)| {
-                    let size = width.parse::<u32>().ok().zip(height.parse::<u32>().ok());
-                    size.is_some_and(|size| {
-                        picture(stream) == Some(size)
-                            || report.other_sizes.contains(&(*index, size))
-                    })
-                })
+        && !size.split_once('x').is_some_and(|(width, height)| {
+            let size = width.parse::<u32>().ok().zip(height.parse::<u32>().ok());
+            size.is_some_and(|size| sizes(report, *video).any(|stated| stated == size))
         })
     {
         return Err(Refusal::NotNative(NotNative::option(
@@ -2108,6 +2102,14 @@ fn transcode_job(
 fn picture(video: &Stream) -> Option<(u32, u32)> {
     let side = |name| u32::try_from(int(video, name)).ok().filter(|n| *n > 0);
     side("width").zip(side("height"))
+}
+
+/// The sizes that a stream's picture has by its container and by itself. An
+/// `-s` that repeats one of them changes nothing.
+fn sizes(report: &Report, index: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
+    let other = report.other_sizes.iter().filter(move |(i, _)| *i == index);
+    let shown = report.streams.get(index).and_then(picture);
+    shown.into_iter().chain(other.map(|(_, size)| *size))
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.

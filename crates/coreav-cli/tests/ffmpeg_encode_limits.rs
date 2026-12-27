@@ -325,3 +325,49 @@ fn unlimited_encodes_keep_their_decode_times() {
     let result = native(dir, &[], "slow.mp4", &["-an"], "out.mp4");
     assert!(result.status.success(), "{result:?}");
 }
+
+/// `-s` changes nothing where it repeats the size of the container or of the
+/// stream. The Matroska stream leaves out its cropping, as some encoders do.
+#[test]
+fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
+    let fixture = Fixture::new("encode-repeated-size");
+    let dir = &fixture.0;
+    for (size, crop, file) in [
+        ("192x160", "crop-rect=0,0,14,14", "cropped.mp4"),
+        ("192x152", "crop-rect=0,0,0,0", "whole.mp4"),
+    ] {
+        let input = format!("color=s={size}:r=25:d=0.4");
+        let source = ["-f", "lavfi", "-i", &input, "-c:v", "libx264", "-bf", "0"];
+        ffmpeg(&[&source[..], &["-x264-params", crop, file]].concat(), dir);
+    }
+    let bare = ["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=0"];
+    ffmpeg(
+        &[&["-i", "whole.mp4"], &bare[..], &["uncropped.mkv"]].concat(),
+        dir,
+    );
+    for (source, size, code) in [
+        ("cropped.mp4", "192x160", 0),
+        ("cropped.mp4", "178x146", 0),
+        ("cropped.mp4", "190x160", 4),
+        ("uncropped.mkv", "192x160", 0),
+        ("uncropped.mkv", "192x152", 0),
+        ("uncropped.mkv", "190x152", 4),
+    ] {
+        let result = native(dir, &[], source, &["-s", size], "out.mp4");
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{source} {size}: {result:?}"
+        );
+    }
+    // A container that states one row of macroblocks less than the stream.
+    let mut bytes = std::fs::read(dir.join("whole.mp4")).unwrap();
+    let entry = bytes.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+    bytes[entry + 30..entry + 32].copy_from_slice(&144u16.to_be_bytes());
+    std::fs::write(dir.join("short.mp4"), bytes).unwrap();
+    for (size, code) in [("192x144", 0), ("190x144", 4)] {
+        let options = ["-s", size, "-f", "rawvideo"];
+        let result = native(dir, &[], "short.mp4", &options, "out.yuv");
+        assert_eq!(result.status.code(), Some(code), "raw {size}: {result:?}");
+    }
+}

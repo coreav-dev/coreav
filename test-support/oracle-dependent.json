@@ -98,6 +98,7 @@
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
+    "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "frame_and_time_limits_match_the_pinned_ffmpeg",
     "limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg",
     "limits_on_a_source_without_an_edit_list_write_the_edit_ffmpeg_writes",
@@ -220,7 +221,6 @@
     "a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does",
     "a_subtitle_before_zero_does_not_move_the_copied_video",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
-    "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",
     "bitmap_subtitles_follow_the_oracles_automatic_and_explicit_selection",
