@@ -39,6 +39,8 @@ struct Stream {
     idr_frame_num: u32,
     idr_reference: u8,
     second_first_mb: u32,
+    /// pic_parameter_set_id of the second slice of the IDR picture.
+    second_set: u32,
     /// frame_num, and what the marking of each P picture holds.
     pictures: Vec<(u32, Vec<[u32; 3]>)>,
     /// Whether these are B pictures instead.
@@ -78,6 +80,7 @@ impl Stream {
             idr_frame_num: 0,
             idr_reference: 3,
             second_first_mb: 1,
+            second_set: 0,
             pictures: vec![(1, vec![]), (2, vec![]), (3, vec![])],
             bipredicted: false,
             modification: Some([0, 0]),
@@ -115,9 +118,9 @@ impl Stream {
         nal(SPS, &[w.finish(), self.after_sps.clone()].concat())
     }
 
-    fn pps(&self) -> Vec<u8> {
+    fn pps(&self, id: u32) -> Vec<u8> {
         let mut w = Writer::default();
-        w.ue(0)
+        w.ue(id)
             .ue(0)
             .flag(self.cabac)
             .flag(false)
@@ -135,15 +138,17 @@ impl Stream {
     }
 
     fn record(&self) -> Vec<u8> {
-        let (sps, pps) = (self.sps(), self.pps());
+        let (sps, first, second) = (self.sps(), self.pps(0), self.pps(1));
         let length = |unit: &[u8]| (unit.len() as u16).to_be_bytes();
         [
             &[1, sps[1], sps[2], sps[3], 0xff, 0xe1][..],
             &length(&sps),
             &sps,
-            &[1],
-            &length(&pps),
-            &pps,
+            &[2],
+            &length(&first),
+            &first,
+            &length(&second),
+            &second,
         ]
         .concat()
     }
@@ -161,9 +166,9 @@ impl Stream {
 
     fn idr(&self) -> Vec<Vec<u8>> {
         let header = self.idr_reference << 5 | 5;
-        let slice = |first_mb: u32| {
+        let slice = |first_mb: u32, set: u32| {
             let mut w = Writer::default();
-            w.ue(first_mb).ue(self.idr_type).ue(0);
+            w.ue(first_mb).ue(self.idr_type).ue(set);
             w.u(4, self.idr_frame_num);
             if !self.frames {
                 w.flag(false); // field_pic_flag
@@ -184,8 +189,8 @@ impl Stream {
         vec![
             nal(9, &self.delimiter),
             nal(6, &self.sei),
-            slice(0),
-            slice(self.second_first_mb),
+            slice(0, 0),
+            slice(self.second_first_mb, self.second_set),
         ]
     }
 
@@ -321,6 +326,9 @@ fn slice_headers_hold_only_what_the_specification_allows() {
     });
     check("a slice that starts again at 0", false, |s| {
         s.second_first_mb = 0
+    });
+    check("slices with two parameter sets", false, |s| {
+        s.second_set = 1
     });
     check("a slice past the picture", false, |s| s.second_first_mb = 2);
     check("cabac_alignment_one_bit", false, |s| s.alignment = false);

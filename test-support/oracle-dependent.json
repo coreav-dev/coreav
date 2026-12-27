@@ -304,6 +304,7 @@
     "a_changed_bit_outside_the_media_data_is_never_native_success_alone",
     "a_clean_input_is_decoded_natively",
     "a_damaged_input_is_left_to_ffmpeg",
+    "a_mono_stream_whose_box_keeps_the_default_of_two_channels_is_clean",
     "a_stream_number_with_a_sign_is_left_to_ffmpeg",
     "damage_that_ffmpeg_finds_is_never_native_success",
     "damaged_slice_data_is_never_native_success",
