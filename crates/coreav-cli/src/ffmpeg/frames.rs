@@ -742,8 +742,13 @@ pub(super) fn write(
         pacer.keep_early();
     }
     let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
+    let mut left_out = BTreeMap::new();
+    for packet in video.packets.iter().take(first).filter(|p| p.presented) {
+        *left_out.entry(packet.pts).or_default() += 1;
+    }
     let choice = Choice {
         times,
+        left_out,
         believed: Believed::new(video.container, &video.packets, first, skipped, delay),
         pacer,
         limit: command.frames.limit,
@@ -842,7 +847,7 @@ pub(super) fn write(
                 pts: Some(packet.pts),
                 dts: packet.dts,
                 keyframe: packet.keyframe,
-                discard: !packet.presented || index < first,
+                discard: !packet.presented,
             })
             .map_err(decode_error)?;
         pending.sent(data.len());
@@ -1038,6 +1043,9 @@ struct Placed {
 #[derive(Clone)]
 struct Choice {
     times: FrameTimes,
+    /// How many frames of each timestamp come from before the keyframe that
+    /// the seek starts at. A damaged offset can give one a later time.
+    left_out: BTreeMap<i64, u64>,
     believed: Believed,
     pacer: Pacer,
     limit: Option<u64>,
@@ -1054,6 +1062,10 @@ impl Choice {
     /// How often to write the frame placed before the one of `pts` again,
     /// and then that one. `None` leaves it out.
     fn place(&mut self, pts: i64) -> Result<Option<Writes>, Stop> {
+        if let Some(count) = self.left_out.get_mut(&pts).filter(|count| **count > 0) {
+            *count -= 1;
+            return Ok(None);
+        }
         let Some(times) = self.times.get_mut(&pts) else {
             return Ok(None);
         };
@@ -1813,6 +1825,7 @@ mod tests {
             quarter_turns: 0,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+                left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer,
                 limit: None,
@@ -1860,6 +1873,7 @@ mod tests {
             quarter_turns,
             choice: Choice {
                 times: BTreeMap::new(),
+                left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
                 limit: None,

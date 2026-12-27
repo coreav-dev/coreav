@@ -148,6 +148,7 @@
     "a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg",
     "a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does",
     "a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg",
+    "a_late_seek_does_not_wait_for_the_frames_it_leaves_out",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",

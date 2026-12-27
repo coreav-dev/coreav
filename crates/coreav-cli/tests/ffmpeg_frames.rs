@@ -2415,6 +2415,29 @@ fn a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames() {
     }
 }
 
+/// The frames left out are still taken from the decoder. Waiting for them in
+/// vain costs 5 seconds for every 64 packets.
+#[test]
+fn a_late_seek_does_not_wait_for_the_frames_it_leaves_out() {
+    let Some(f) = fixture("late-seek") else {
+        return;
+    };
+    let input = f.dir.join("long.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=12")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+            .args(["-threads", "1", "-movflags"])
+            .arg("frag_keyframe+empty_moov+default_base_moof")
+            .arg(&input),
+    );
+    let started = std::time::Instant::now();
+    same_raw_frames(&f, &input, &["-ss", "10.96"], &[]);
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(10), "{taken:?}");
+}
+
 /// FFmpeg also seeks for a time of 0, which can be a later keyframe's.
 #[test]
 fn a_seek_to_0_starts_at_the_pinned_ffmpegs_keyframe() {
