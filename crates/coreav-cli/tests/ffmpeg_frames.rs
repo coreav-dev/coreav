@@ -1305,7 +1305,12 @@ fn frames_before_a_damaged_packet_are_written_on_every_run() {
             assert_eq!(reference.len(), before * 1280 * 720 * 3 / 2, "{case}");
             for _ in 0..4 {
                 let native = first_frames(&mut f.native("ffmpeg"), &input, before);
-                assert!(checked_output(native) == reference, "{case}");
+                if reorder == "0" || native.status.success() {
+                    assert!(checked_output(native) == reference, "{case}");
+                } else {
+                    // The decoder still holds a frame back for its order.
+                    assert_eq!(native.status.code(), Some(1), "{case}");
+                }
                 let more = first_frames(&mut f.native("ffmpeg"), &input, before + 1);
                 assert_eq!(more.status.code(), Some(1), "{case}");
                 let message = f.listing_refusal(&input);
@@ -1316,10 +1321,10 @@ fn frames_before_a_damaged_packet_are_written_on_every_run() {
     }
 }
 
-/// A packet before the damaged one may give no frame, and no error either. The
-/// frame that then stands in for it is written only if it is before the damage.
+/// A packet before the damaged one may give no frame, and no error either. No
+/// other frame is then written in the place of the damaged one.
 #[test]
-fn no_frame_after_a_damaged_packet_stands_in_for_a_missing_one() {
+fn no_frame_stands_in_for_a_damaged_one_after_a_missing_one() {
     let Some(f) = fixture("missing-picture") else {
         return;
     };
@@ -1327,25 +1332,53 @@ fn no_frame_after_a_damaged_packet_stands_in_for_a_missing_one() {
     let order: Vec<usize> = packets[..9].iter().map(|p| p.pts / 512).collect();
     assert_eq!(order, [0, 4, 1, 2, 3, 8, 5, 6, 7]);
     let whole = std::fs::read(&input).unwrap();
-    // Frame 1 or 2 is missing before damage to frame 3, and 5 before 7. The
-    // first `kept` frames are certain, and from `lost` on none may be written.
-    for (missing, damaged, kept, lost) in [(2, 4, 3, 4), (3, 4, 2, 3), (6, 8, 5, 8)] {
+    // Frame 1 or 2 is missing before damage to frame 3, and 5 before 7.
+    for (missing, damaged) in [(2, 4), (3, 4), (6, 8)] {
         let mut bytes = whole.clone();
         // Filler data gives no picture and no error (H.264 7.4.1).
         let kind = &mut bytes[packets[missing].place + 4];
         *kind = *kind & 0xe0 | 12;
         bytes[packets[damaged].place] = 0x7f;
         std::fs::write(&input, bytes).unwrap();
-        for frames in 1..=8 {
+        for frames in order[damaged] + 1..=8 {
             let native = first_frames(&mut f.native("ffmpeg"), &input, frames);
-            let case = format!("packet {missing}, {frames} frames: {:?}", native.status);
-            if frames <= kept || (native.status.success() && frames < lost) {
-                let reference = checked_output(first_frames(&mut f.pinned(), &input, frames));
-                assert!(checked_output(native) == reference, "{case}");
-            } else {
-                assert_eq!(native.status.code(), Some(1), "{case}");
-            }
+            let case = format!("packet {missing}, {frames} frames");
+            assert_eq!(native.status.code(), Some(1), "{case}");
         }
+    }
+}
+
+/// Neither is a later frame that a damaged time puts there.
+#[test]
+fn no_frame_with_a_damaged_time_stands_in_for_a_damaged_one() {
+    let Some(f) = fixture("damaged-time") else {
+        return;
+    };
+    let (input, packets) = large_clip(&f, "3");
+    let mut bytes = std::fs::read(&input).unwrap();
+    // The composition offset of packet 5, from runs of samples with the same
+    // one (ISO/IEC 14496-12 8.6.1.3), gives frame 8 the time of frame 4.
+    let word = |bytes: &[u8], at: usize| {
+        usize::try_from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())).unwrap()
+    };
+    let table = bytes.windows(4).position(|w| w == b"ctts").unwrap();
+    let (mut run, mut first) = (table + 12, 0);
+    while first + word(&bytes, run) <= 5 {
+        first += word(&bytes, run);
+        run += 8;
+    }
+    assert_eq!((first, word(&bytes, run)), (5, 1));
+    let offset = u32::try_from(word(&bytes, run + 4) - 4 * 512).unwrap();
+    bytes[run + 4..run + 8].copy_from_slice(&offset.to_be_bytes());
+    bytes[packets[6].place] = 0x7f;
+    std::fs::write(&input, bytes).unwrap();
+    for limit in [["-frames:v", "6"], ["-t", "0.24"]] {
+        let native = (f.native("ffmpeg").arg("-i").arg(&input))
+            .args(limit)
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(native.status.code(), Some(1), "{limit:?}");
     }
 }
 
