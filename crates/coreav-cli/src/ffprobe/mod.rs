@@ -125,6 +125,15 @@ impl Stream {
             .or(Some(real))
     }
 
+    /// The `track_ID` of a stream in MP4 or MOV.
+    #[cfg(feature = "thumbnail")]
+    pub fn track_id(&self) -> Option<u32> {
+        self.entries.iter().find_map(|(key, value)| match value {
+            Value::Str(id) if *key == "id" => u32::from_str_radix(id.strip_prefix("0x")?, 16).ok(),
+            _ => None,
+        })
+    }
+
     /// `start_pts`, when known.
     #[cfg(feature = "thumbnail")]
     pub fn start_pts(&self) -> Option<i64> {

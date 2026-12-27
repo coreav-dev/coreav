@@ -1,8 +1,12 @@
 //! Segment index (`sidx`, ISO/IEC 14496-12 8.16.3), read by probe when it
 //! comes before the first movie fragment.
 
+use std::ops::Range;
+
 use crate::bytes::Bytes;
-use crate::{Error, FourCc};
+use crate::header::{read_header, read_payload};
+use crate::tables::Work;
+use crate::{Error, FourCc, LimitKind, Limits, Rational, Source};
 
 /// One reference of a segment index: a subsegment of media, or another
 /// segment index.
@@ -135,9 +139,82 @@ pub(crate) fn parse_sidx_with_planning(
     })
 }
 
+/// Media that a segment index gives a time for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedRange {
+    /// Its bytes in the file.
+    pub bytes: Range<u64>,
+    /// Its earliest presentation time in seconds, as the index states it.
+    pub time: Rational,
+}
+
+/// The fragments of track `track_id` that the pinned `ffmpeg` finds by the
+/// times of a segment index, in file order (`docs/design/frame-output.md`,
+/// "Where an input seek starts"). It trusts an index whose last reference
+/// ends where the file does, or where a closing `mfra` box starts, and then
+/// reads no fragment to look for its times, except the first of the file.
+pub fn indexed_ranges<S: Source>(
+    source: &mut S,
+    track_id: u32,
+    limits: &Limits,
+) -> Result<Vec<IndexedRange>, Error> {
+    let len = source.len()?;
+    let mut work = Work::new(limits);
+    let mut indexes: Vec<SegmentIndex> = Vec::new();
+    let (mut found, mut complete, mut media) = (false, false, false);
+    let mut at = 0u64;
+    while at < len {
+        let header = read_header(source, at, len)?;
+        work.add(1)?;
+        match &header.kind.0 {
+            b"moof" if complete => break,
+            b"moof" => indexes.clear(),
+            b"mdat" if !found => return Ok(Vec::new()),
+            b"mdat" => media = true,
+            b"sidx" => {
+                let payload =
+                    read_payload(source, &header, limits.max_box_bytes, LimitKind::BoxBytes)?;
+                let start = header.payload_offset();
+                let index = parse_sidx_with_planning(&payload, start, header.end(), len, None)?;
+                work.add(index.references.len() as u64)?;
+                found = true;
+                if let Some(last) = index.references.last() {
+                    let end = last.offset.saturating_add(last.size.into());
+                    complete |= end == len || {
+                        let next = read_header(source, end, len)?;
+                        next.kind == FourCc(*b"mfra") && next.end() == len
+                    };
+                }
+                indexes.push(index);
+            }
+            _ => {}
+        }
+        at = header.end();
+    }
+    let mut ranges = Vec::new();
+    let own = |index: &&SegmentIndex| {
+        index.reference_id == track_id && !index.references.iter().any(|r| r.is_index)
+    };
+    for index in indexes.iter().filter(own) {
+        let mut ticks = i128::from(index.earliest_presentation_time);
+        for reference in &index.references {
+            let end = reference.offset.saturating_add(reference.size.into());
+            let bytes = reference.offset..end;
+            let time = Rational::new(ticks, index.timescale.into());
+            let time = time.ok_or(Error::Overflow { offset: at })?;
+            if media || !bytes.contains(&at) {
+                ranges.push(IndexedRange { bytes, time });
+            }
+            ticks = ticks.saturating_add(reference.duration.into());
+        }
+    }
+    Ok(ranges)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SliceSource;
 
     #[test]
     fn index_references_are_charged_before_their_allocation() {
@@ -250,5 +327,66 @@ mod tests {
         let mut payload = sidx_v1(0, 0, &[]);
         payload[8..12].copy_from_slice(&[0; 4]);
         assert!(parse_sidx(&payload, 0, 100, 1000).is_err());
+    }
+
+    /// A box around `payload`.
+    fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(payload.len() + 8).unwrap();
+        [&size.to_be_bytes(), &kind[..], payload].concat()
+    }
+
+    /// An index of track 7 with a tick of 1/90000 second, right before the
+    /// media it refers to.
+    fn indexed(time: u64, words: &[u32]) -> Vec<u8> {
+        let refs: Vec<_> = words.iter().map(|word| (*word, 90_000)).collect();
+        let mut payload = sidx_v1(0, u16::try_from(refs.len()).unwrap(), &refs);
+        payload[12..20].copy_from_slice(&time.to_be_bytes());
+        boxed(b"sidx", &payload)
+    }
+
+    #[test]
+    fn an_index_up_to_the_end_of_the_file_gives_times() {
+        let fragment = [boxed(b"moof", &[0; 4]), boxed(b"mdat", &[0; 12])].concat();
+        let start = [boxed(b"ftyp", &[0; 8]), boxed(b"moov", &[0; 8])].concat();
+        let ranges = |parts: &[&[u8]], track| {
+            let file = [&[&start[..]], parts].concat().concat();
+            let found = indexed_ranges(&mut SliceSource::new(&file), track, &Limits::default());
+            let found = found.unwrap().into_iter();
+            found
+                .map(|r| {
+                    (
+                        r.bytes.start,
+                        r.bytes.end,
+                        r.time.num / i128::from(r.time.den),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let mfra = boxed(b"mfra", &[0; 4]);
+        let free = boxed(b"free", &[0; 4]);
+        // One index: FFmpeg has read the first fragment itself.
+        let three = [&fragment[..]; 3].concat();
+        let whole = indexed(180_000, &[32; 3]);
+        let at = (start.len() + whole.len()) as u64;
+        let late = vec![(at + 32, at + 64, 3), (at + 64, at + 96, 4)];
+        assert_eq!(ranges(&[&whole, &three], 7), late);
+        assert_eq!(ranges(&[&whole, &three, &mfra], 7), late);
+        assert_eq!(ranges(&[&whole, &three], 1), []);
+        assert_eq!(ranges(&[&whole, &three, &free], 7), []);
+        assert_eq!(ranges(&[&whole, &three, &mfra, &free], 7), []);
+        assert_eq!(ranges(&[&indexed(0, &[32, 32]), &three], 7), []);
+        let nested = indexed(0, &[32, 0x8000_0020, 32]);
+        assert_eq!(ranges(&[&nested, &three], 7), []);
+        // One for each fragment: only the last ends where the file does.
+        let (one, two) = (indexed(0, &[32]), indexed(90_000, &[32]));
+        let at = (start.len() + one.len() + 32 + two.len()) as u64;
+        let each = [&one[..], &fragment, &two, &fragment];
+        assert_eq!(ranges(&each, 7), [(at, at + 32, 1)]);
+        assert_eq!(ranges(&each[1..], 7), []);
+        for end in 0..three.len() {
+            let file = [&start[..], &whole, &three[..end]].concat();
+            let cut = indexed_ranges(&mut SliceSource::new(&file), 7, &Limits::default());
+            assert!(cut.is_err(), "{end}");
+        }
     }
 }

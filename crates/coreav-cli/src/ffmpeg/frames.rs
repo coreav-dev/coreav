@@ -10,7 +10,7 @@ use coreav_decode::{BackendKind, ConfigKind, Frame, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
-use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
+use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
@@ -303,8 +303,15 @@ struct Believed {
 }
 
 impl Believed {
-    /// The `skipped` packets after the first give no frame.
-    fn new(container: Container, packets: &[StreamPacket], skipped: usize, delay: usize) -> Self {
+    /// Decoding starts at packet `first`. The `skipped` packets after the
+    /// file's first give no frame.
+    fn new(
+        container: Container,
+        packets: &[StreamPacket],
+        first: usize,
+        skipped: usize,
+        delay: usize,
+    ) -> Self {
         if container == Container::Matroska {
             return Self::default();
         }
@@ -312,8 +319,11 @@ impl Believed {
         // frame's timestamp.
         let late = packets.iter().filter_map(|p| p.dts?.checked_sub(p.pts));
         let shift = late.max().unwrap_or(0).max(0);
-        let rest = packets.iter().skip(1).skip(skipped);
-        let decoded: Vec<_> = packets.iter().take(1).chain(rest).collect();
+        let from = shown_from(packets, first);
+        let decoded: Vec<_> = (packets.iter().enumerate().skip(first))
+            .filter(|(index, p)| p.pts >= from && !(1..=skipped).contains(index))
+            .map(|(_, packet)| packet)
+            .collect();
         let presented = decoded.iter().enumerate().filter(|(_, p)| p.presented);
         let decode_times = presented
             .map(|(index, _)| {
@@ -696,7 +706,16 @@ pub(super) fn write(
     let start = decoded_start(report, &video);
     let start_pts = report.streams.get(stream).and_then(Stream::start_pts);
     let delay = report.streams.get(stream).and_then(reordering).unwrap_or(0);
-    let times = checked(frame_times(
+    let track = report.streams.get(stream).and_then(Stream::track_id);
+    let indexed = match track.filter(|_| command.input_seek.is_some()) {
+        // Reading the packets has reported what is wrong with the file.
+        Some(track) => coreav_isobmff::indexed_ranges(&mut source, track, &options.isobmff_limits)
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let first = first_decoded(command.input_seek, &video, start, delay > 0, &indexed);
+    let first = checked(first)?;
+    let mut times = checked(frame_times(
         &video,
         start,
         start_pts,
@@ -705,6 +724,7 @@ pub(super) fn write(
         each_once,
     ))?
     .ok_or_else(|| unsupported("a video without known presentation times"))?;
+    times = times.split_off(&shown_from(&video.packets, first));
     let (input, output) = checked(windows(command, video.time_base))?;
     let span = checked(output_span(command))?;
     let mut pacer = checked(Pacer::new(
@@ -724,7 +744,7 @@ pub(super) fn write(
     let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
     let choice = Choice {
         times,
-        believed: Believed::new(video.container, &video.packets, skipped, delay),
+        believed: Believed::new(video.container, &video.packets, first, skipped, delay),
         pacer,
         limit: command.frames.limit,
         count: 0,
@@ -733,7 +753,6 @@ pub(super) fn write(
     if command.muxer != Muxer::Image2 {
         // Without the window, which would read far more than is looked at.
         let mut file = source.into_inner();
-        let first = checked(first_decoded(command.input_seek, &video, start, delay > 0))?;
         check_starts(command, &video, &mut file, choice.clone(), first)?;
         source = BufferedSource::new(file);
     }
@@ -823,7 +842,7 @@ pub(super) fn write(
                 pts: Some(packet.pts),
                 dts: packet.dts,
                 keyframe: packet.keyframe,
-                discard: !packet.presented,
+                discard: !packet.presented || index < first,
             })
             .map_err(decode_error)?;
         pending.sent(data.len());
@@ -857,7 +876,7 @@ pub(super) fn write(
     drop(decoder);
     run.finish()?;
     if command.muxer != Muxer::Image2 {
-        if command.muxer == Muxer::Yuv4mpeg && run.choice.count == 0 {
+        if command.muxer == Muxer::Yuv4mpeg && run.continuous.is_none() {
             return Err(unsupported("YUV4MPEG output without a selected frame"));
         }
         let output = match run.continuous.take() {
@@ -875,16 +894,26 @@ pub(super) fn write(
     Ok(summary)
 }
 
+/// The first timestamp that FFmpeg writes when it starts at packet `first`.
+/// It gives no frame shown before that one: packets before it aren't read, and
+/// those after it reference pictures that weren't.
+fn shown_from(packets: &[StreamPacket], first: usize) -> i64 {
+    let start = packets.get(first).filter(|_| first > 0);
+    start.map_or(i64::MIN, |packet| packet.pts)
+}
+
 /// The sync sample at which FFmpeg starts to decode for `-ss` before `-i`,
 /// which counts from the file's start (`docs/design/frame-output.md`,
-/// "Where an input seek starts").
+/// "Where an input seek starts"). FFmpeg finds the `indexed` parts of the file
+/// by the times of a segment index.
 fn first_decoded(
     seek: Option<Rational>,
     video: &VideoStream,
     file_start: Rational,
     reordered: bool,
+    indexed: &[IndexedRange],
 ) -> Option<usize> {
-    let Some(seek) = seek.filter(|seek| seek.num > 0) else {
+    let Some(seek) = seek else {
         return Some(0);
     };
     let micros = |time| ticks(time, Rational::new(1, 1_000_000)?);
@@ -901,13 +930,25 @@ fn first_decoded(
         let mut packets = video.packets.iter();
         Some((edit, packets.find(|p| p.presented && p.pts >= edit.start)?))
     });
-    let shift = match shown {
+    let (shift, index_shift) = match shown {
         Some((edit, packet)) => {
             let time = ticks(packet.time?.checked_add(file_start)?, video.time_base)?;
             let since = i128::from(packet.pts).checked_sub(edit.start.into())?;
-            time.checked_sub(since)?.checked_sub(packet.dts?.into())?
+            let decoded = i128::from(packet.dts?);
+            (
+                time.checked_sub(since)?.checked_sub(decoded)?,
+                i128::from(edit.start).checked_sub(decoded)?,
+            )
         }
-        None => 0,
+        None => (0, 0),
+    };
+    let found = |packet: &StreamPacket| {
+        let range = indexed.iter().find(|r| r.bytes.contains(&packet.offset));
+        range.is_none_or(|range| {
+            let time = ticks(range.time, video.time_base);
+            time.and_then(|time| time.checked_add(index_shift))
+                .is_some_and(|time| time <= target)
+        })
     };
     let reached = |packet: &StreamPacket| {
         let time = if matroska {
@@ -916,7 +957,7 @@ fn first_decoded(
             packet.dts
         };
         let time = time.and_then(|time| i128::from(time).checked_add(shift));
-        packet.keyframe && time.is_some_and(|time| time <= target)
+        packet.keyframe && time.is_some_and(|time| time <= target) && found(packet)
     };
     Some(video.packets.iter().rposition(reached).unwrap_or(0))
 }
@@ -925,10 +966,9 @@ fn first_decoded(
 /// already show that the conversion or the output can't follow: pictures of
 /// several sizes or pixel formats, and for raw RGB a matrix that FFmpeg
 /// doesn't convert, a turn or mirror that the coded data asks for, parameter
-/// sets that disagree, or a seek past which FFmpeg writes fewer frames. FFmpeg
-/// scales and converts every picture as the first one it decodes, of packet
-/// `first`, also when `-ss` leaves that one out. After a change it counts a
-/// `-t` before `-i` anew.
+/// sets that disagree. FFmpeg scales and converts every picture as the first
+/// one it decodes, of packet `first`, also when `-ss` leaves that one out. After
+/// a change it counts a `-t` before `-i` anew.
 fn check_starts<S: Source>(
     command: &Command,
     video: &VideoStream,
@@ -942,13 +982,6 @@ fn check_starts<S: Source>(
     let counts = |packet: &StreamPacket| packet.presented && packet.pts <= placed.last;
     let end = video.packets.iter().rposition(counts).map_or(0, |i| i + 1);
     let colours = raw_rgb(command).is_some();
-    // The first frame written is shown before the one FFmpeg starts at.
-    let left_out = |packet: &StreamPacket| first > 0 && placed.first < packet.pts;
-    if colours && video.packets.get(first).is_some_and(left_out) {
-        return Err(unsupported(
-            "raw RGB from before the keyframe that the seek starts at",
-        ));
-    }
     let disagrees = || unsupported("raw RGB from video whose parameter sets disagree");
     let mut now = video.configured_start();
     if colours && now.disagrees {
@@ -1154,7 +1187,17 @@ impl Run<'_> {
         }
         let times = checked(self.choice.pacer.finish())?;
         let written = self.write_last(times);
-        self.kept_from_ffmpeg(written)
+        self.kept_from_ffmpeg(written)?;
+        // A frame shown too briefly to be written still gives the header.
+        if self.command.muxer == Muxer::Yuv4mpeg && self.choice.count == 0 {
+            if let Some(Last::Decoded(frame)) = self.last.take() {
+                self.encode(frame)?;
+                let mut output = Continuous::open(self.command)?;
+                output.write(self.header.take().unwrap_or_default().as_bytes())?;
+                self.continuous = Some(output);
+            }
+        }
+        Ok(())
     }
 
     /// Writes the last frame `times` times. It is converted and encoded
@@ -1695,7 +1738,7 @@ mod tests {
                 presented: true,
             })
             .collect();
-        let mut believed = Believed::new(Container::Mp4, &packets, skipped, delay);
+        let mut believed = Believed::new(Container::Mp4, &packets, 0, skipped, delay);
         let rest = packets.iter().skip(1).skip(skipped);
         let mut shown: Vec<_> = packets.iter().take(1).chain(rest).map(|p| p.pts).collect();
         if delay > 0 {
@@ -1713,6 +1756,31 @@ mod tests {
         // Decode times later than their frames count from before 0.
         let repeated = [(0, 0), (3, 0), (1, 1), (0, 2), (2, 3), (4, 4)];
         assert_eq!(believed(&repeated, 0, 2), [0, 0, 1, 2, 3, 4]);
+    }
+
+    /// Frames before the packet that decoding starts at, by place or by
+    /// time, give nothing and count for nothing.
+    #[test]
+    fn decode_times_count_from_where_decoding_starts() {
+        let times = [(9, 0), (2, 1), (6, 2), (5, 3), (9, 4), (8, 5)];
+        let packets = times.map(|(pts, dts)| StreamPacket {
+            offset: 0,
+            size: 0,
+            pts,
+            time: None,
+            dts: Some(dts),
+            duration: None,
+            keyframe: false,
+            presented: true,
+        });
+        let shown = |first| {
+            let from = shown_from(&packets, first);
+            let mut believed = Believed::new(Container::Mp4, &packets, first, 0, 0);
+            let after = packets.iter().skip(first).filter(|p| p.pts >= from);
+            after.map(|p| believed.take(p.pts)).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(0), [9, 1, 2, 3, 4, 5]);
+        assert_eq!(shown(2), [6, 9, 5]);
     }
 
     #[test]

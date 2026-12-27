@@ -151,6 +151,11 @@
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
+    "a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe",
+    "a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames",
+    "a_seek_reads_the_time_of_a_segment_index_from_the_start_of_the_edit",
+    "a_seek_to_0_starts_at_the_pinned_ffmpegs_keyframe",
+    "a_seek_writes_no_frame_shown_before_its_keyframe",
     "a_short_fragmented_file_keeps_a_lower_rate_as_the_pinned_ffmpeg_does",
     "a_slow_stated_matroska_rate_is_not_believed",
     "a_start_between_two_frames_rounds_as_in_the_pinned_ffmpeg",
@@ -173,7 +178,6 @@
     "matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg",
     "matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames",
     "raw_colours_are_the_png_pixels_for_every_matrix_and_range",
-    "raw_colours_from_before_the_keyframe_of_a_seek_are_left_to_the_fallback",
     "raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn",
     "raw_colours_leave_other_matrices_to_the_fallback",
     "raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback",
@@ -191,7 +195,8 @@
     "very_short_windows_choose_the_pinned_ffmpegs_frames",
     "vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does",
     "y4m_refuses_autorotation_that_would_misstate_chroma_siting",
-    "y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does"
+    "y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does",
+    "yuv4mpeg_without_a_frame_in_time_has_the_pinned_ffmpegs_header"
   ],
   "crates/coreav-cli/tests/ffmpeg_gop.rs": [
     "a_concat_list_from_a_pipe_reaches_the_fallback_unread",
