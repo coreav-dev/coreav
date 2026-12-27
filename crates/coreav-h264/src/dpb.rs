@@ -453,7 +453,7 @@ fn modify(
         let found = match m.idc {
             0 | 1 => {
                 // picNumLXNoWrap and picNumLX (Equations 8-34 to 8-37).
-                // A difference beyond MaxPicNum names no picture.
+                // A stream may hold any difference, so the numbers wrap.
                 let d = (m.value as i32).wrapping_add(1);
                 let mut no_wrap = match m.idc {
                     0 => pred.wrapping_sub(d),

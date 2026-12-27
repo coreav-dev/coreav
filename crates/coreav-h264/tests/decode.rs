@@ -1340,22 +1340,15 @@ fn the_largest_picture_number_difference_names_no_picture() {
                 decoder.decode_nal(unit).unwrap();
             }
         }
-        // Emulation prevention (clause 7.4.1), for the zeros of the number.
-        let mut payload = Vec::new();
-        for byte in slice.finish() {
-            if byte <= 3 && payload.ends_with(&[0, 0]) {
-                payload.push(3);
-            }
-            payload.push(byte);
-        }
-        let slice = nal(1, 1, payload);
+        let slice = nal(1, 1, emulated(slice.finish()));
         let found: Vec<_> = annex_b(&slice)
             .map(|unit| decoder.decode_nal(unit).map_err(|e| e.to_string()))
             .collect();
         let ended = decoder.flush().map_err(|e| e.to_string());
         (found, ended, decoder.take_pictures().len())
     };
-    for largest in [i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX - 2] {
+    let most = i32::MAX as u32;
+    for largest in [most - 1, most, most + 1, u32::MAX - 2] {
         for idc in [0, 1] {
             let list = |difference| decode(Some([idc, difference]), None);
             assert_eq!(list(largest), list(9), "{idc} {largest}");
@@ -1366,4 +1359,67 @@ fn the_largest_picture_number_difference_names_no_picture() {
             "{largest}"
         );
     }
+}
+
+#[test]
+fn a_picture_order_count_far_below_zero_is_reset() {
+    // Order counts of type 1, whose bottom field is one below the largest
+    // negative delta_pic_order_cnt[1] (clause 8.2.1.2), and marking
+    // operation 5, which subtracts it.
+    let mut set = Writer::default();
+    set.u(8, 66).u(8, 0xc0).u(8, 10).ue(0).ue(0).ue(1);
+    set.flag(false).se(0).se(-1).ue(0); // offset_for_top_to_bottom_field -1
+    set.ue(1).flag(false).ue(0).ue(0);
+    set.flag(true).flag(true).flag(false).flag(false);
+    let mut pictures = Writer::default();
+    pictures.ue(0).ue(0).flag(false).flag(true); // both order count deltas
+    pictures.ue(0).ue(0).ue(0).flag(false).u(2, 0);
+    pictures.se(0).se(0).se(0);
+    pictures.flag(false).flag(false).flag(false);
+    let picture = |idr: bool, bottom: i32| {
+        let mut slice = Writer::default();
+        slice.ue(0).ue(7).ue(0).u(4, u32::from(!idr));
+        if idr {
+            slice.ue(0);
+        }
+        slice.se(0).se(bottom);
+        if idr {
+            slice.flag(false).flag(false);
+        } else {
+            slice.flag(true).ue(5).ue(0);
+        }
+        slice.se(0).ue(25);
+        slice.align_zero();
+        slice.bytes(&pcm_samples(0));
+        nal(
+            if idr { 3 } else { 2 },
+            if idr { 5 } else { 1 },
+            emulated(slice.finish()),
+        )
+    };
+    let mut decoder = Decoder::new(Limits::default());
+    for unit in [
+        nal(3, 7, set.finish()),
+        nal(3, 8, pictures.finish()),
+        picture(true, 0),
+        picture(false, -i32::MAX),
+    ] {
+        for unit in annex_b(&unit) {
+            decoder.decode_nal(unit).unwrap();
+        }
+    }
+    decoder.flush().unwrap();
+    assert_eq!(decoder.take_pictures().len(), 2);
+}
+
+/// Emulation prevention (clause 7.4.1).
+fn emulated(bytes: Vec<u8>) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for byte in bytes {
+        if byte <= 3 && payload.ends_with(&[0, 0]) {
+            payload.push(3);
+        }
+        payload.push(byte);
+    }
+    payload
 }
