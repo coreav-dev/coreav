@@ -2993,7 +2993,9 @@ fn listed_first((due, offset): (i128, u64), (best_due, best): (i128, u64)) -> bo
 /// and on crafted edit lists. `first` leaves out tracks with negative
 /// composition offsets, whose presentation times `ffprobe` moves: they keep
 /// their start. A file with any other track, such as PCM, G.711, text, chapters
-/// or a time code, keeps its spans, because each kind has rules of its own.
+/// or a time code, keeps its spans, because each kind has rules of its own. So
+/// does one with an index that is malformed or over a limit, because nothing
+/// else needs the indexes after the first fragment.
 fn printed_spans<S: Source>(
     movie: &Movie,
     spans: &[Span],
@@ -3021,7 +3023,11 @@ fn printed_spans<S: Source>(
     let whole: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
     let mut opened = whole.clone();
     if !movie.segment_indexes.is_empty() {
-        let indexed = indexed_durations(movie, source, limits)?;
+        let indexed = match indexed_durations(movie, source, limits) {
+            Ok(indexed) => indexed,
+            Err(error @ coreav_isobmff::Error::Io(_)) => return Err(error),
+            Err(_) => return Ok([spans.to_vec(), spans.to_vec()]),
+        };
         for (whole, indexed) in opened.iter_mut().zip(indexed) {
             *whole = whole.map(|whole| indexed.map_or(whole, |end| whole.min(end)));
         }
@@ -3057,10 +3063,7 @@ fn indexed_durations<S: Source>(
     limits: &Limits,
 ) -> Result<Vec<Option<i64>>, coreav_isobmff::Error> {
     let none = vec![None; movie.tracks.len()];
-    let found = match movie.read_segment_indexes(&mut *source, limits) {
-        Ok(found) => found,
-        Err(error) => return quiet(error).map(|()| none),
-    };
+    let found = movie.read_segment_indexes(&mut *source, limits)?;
     let Some(last_fragment) = found.fragments.last() else {
         return Ok(none);
     };

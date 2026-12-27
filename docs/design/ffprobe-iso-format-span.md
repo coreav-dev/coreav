@@ -66,6 +66,7 @@ These rules were found on 460 files with edit lists changed by hand, about 4,200
 - The index of a video with reordered frames can end past every sample, and `ffprobe` then prints that end. CoreAV prints the length of the samples ([KD-FF9-FIXTURE-SIDX-DURATION](../known-divergences-ffprobe9.md#kd-ff9-fixture-sidx-duration)).
 - `ffprobe` moves the presentation times of a fragmented track with negative composition offsets, such as `-movflags cmaf` writes, later by the largest of them. ISO/IEC 14496-12 8.6.1.3 adds the offset to the decode time and nothing else, so CoreAV doesn't.
 - A file that also has any other track, such as PCM, G.711, text, chapters or a time code, keeps all its times as the edit lists give them. `ffprobe` has further rules for each of these tracks, and new times for the video alone made some format durations wrong that were right.
+- A file with a malformed index after its first fragment, or one over a limit on box size, work or memory, keeps all its times too. Nothing else needs those indexes, so such a file can still be probed, copied and encoded.
 - In a file whose first segment is missing, `ffprobe` starts AAC at the time of the first fragment. CoreAV starts it near 0, where the edit list says.
 - With `-movflags frag_every_frame`, some samples have a duration of 0, and `ffprobe` takes the time from the next fragment's `tfdt`. CoreAV adds up the durations and prints a shorter one.
 - With `-read_intervals`, the fragments that `ffprobe` reads depend on the interval. CoreAV prints the durations it prints without packets.

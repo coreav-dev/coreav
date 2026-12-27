@@ -784,6 +784,37 @@ fn segment_indexes_after_the_first_fragment_are_read_on_request() {
             offset,
         }) if offset == fragments[2]
     ));
+    for (limits, exceeded) in [
+        (
+            Limits {
+                max_sample_work: 8,
+                ..limits
+            },
+            LimitKind::SampleWork,
+        ),
+        (
+            Limits {
+                max_retained_bytes: 23,
+                ..limits
+            },
+            LimitKind::RetainedBytes,
+        ),
+    ] {
+        let refused = movie.read_segment_indexes(SliceSource::new(&data), &limits);
+        assert!(
+            matches!(refused, Err(Error::LimitExceeded { limit, .. }) if limit == exceeded),
+            "{refused:?}"
+        );
+    }
+    let enough = Limits {
+        max_retained_bytes: 24,
+        ..limits
+    };
+    assert!(
+        movie
+            .read_segment_indexes(SliceSource::new(&data), &enough)
+            .is_ok()
+    );
 
     let first = build(&Layout {
         sidx: Some(1),

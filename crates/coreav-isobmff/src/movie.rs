@@ -958,8 +958,8 @@ impl Movie {
 
     /// Reads the segment indexes (`sidx`) of the whole file, also those that
     /// probe leaves out because they follow the first fragment. Fragment
-    /// count, box size and work are bounded by `limits`; a truncated or
-    /// malformed box is an error.
+    /// count, box size, work and the references kept are bounded by `limits`;
+    /// a truncated or malformed box is an error.
     pub fn read_segment_indexes<S: Source>(
         &self,
         mut source: S,
@@ -969,17 +969,28 @@ impl Movie {
         let mut found = crate::FileIndexes::default();
         crate::planning::reserve_exact(planning, &mut found.last, self.tracks.len(), 0)?;
         found.last.extend(self.tracks.iter().map(|_| None));
+        let bytes = |index: &SegmentIndex| (index.references.len() as u64).saturating_mul(24);
+        let mut retained = 0_u64;
         let mut keep = |at: u64, index: SegmentIndex| {
             let track = self
                 .tracks
                 .iter()
                 .position(|t| t.track_id == index.reference_id);
             if let Some(last) = track.and_then(|i| found.last.get_mut(i)) {
+                let before = last.as_ref().map_or(0, |(_, index)| bytes(index));
+                retained = retained.saturating_add(bytes(&index)) - before;
+                if retained > limits.max_retained_bytes {
+                    return Err(Error::LimitExceeded {
+                        limit: LimitKind::RetainedBytes,
+                        offset: at,
+                    });
+                }
                 *last = Some((at, index));
             }
+            Ok(())
         };
         for index in &self.segment_indexes {
-            keep(0, index.clone());
+            keep(0, index.clone())?;
         }
         let mut work = Work::new(limits);
         let mut next = self.first_fragment;
@@ -997,6 +1008,8 @@ impl Movie {
                 crate::planning::reserve(planning, &mut found.fragments, 1, at)?;
                 found.fragments.push(at);
             } else if header.kind == FourCc(*b"sidx") {
+                // Room for the references, 12 bytes each, before any is read.
+                work.add(header.payload_len() / 12)?;
                 let payload = crate::header::read_payload_with_planning(
                     &mut source,
                     &header,
@@ -1011,7 +1024,7 @@ impl Movie {
                     self.file_len,
                     planning,
                 )?;
-                keep(at, index);
+                keep(at, index)?;
             }
             next = Some(header.end());
         }

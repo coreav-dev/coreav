@@ -554,6 +554,39 @@ fn an_index_that_ends_early_does_not_shorten_a_fragmented_cut() {
     assert_ne!(durations(), indexed);
 }
 
+/// Only the printed times follow a later index, so one that can't be read
+/// leaves those of the edit list and doesn't make the file unreadable.
+#[test]
+fn an_unreadable_index_stops_neither_ffprobe_nor_a_copy() {
+    let dir = FixtureDir::new("unreadable");
+    let video = ["-g", "12", "-bf", "0", "-x264-params", "scenecut=0"];
+    long_clip(&dir.0, "straight.mp4", &video, "aac");
+    let cut = fragmented_cut(&dir.0, "straight.mp4", ["0.017", "2", "dash+delay_moov"]);
+    let whole = std::fs::read(&cut).unwrap();
+    // Larger than a box may be, and without a time scale.
+    for (length, timescale) in [(32 + (1 << 20), 1), (32, 0)] {
+        let mut index = vec![0; length];
+        let size = u32::try_from(length).unwrap();
+        let kind = u32::from_be_bytes(*b"sidx");
+        for (at, word) in [(0, size), (4, kind), (12, 1), (16, timescale)] {
+            index[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        std::fs::write(&cut, [&whole[..], &index].concat()).unwrap();
+        let printed = run(&cut, "csv=p=0", "format=start_time");
+        assert_eq!(printed.stdout, b"0.000000\n", "{length}");
+        let copied = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-y", "-i"])
+            .arg(&cut)
+            .args(["-c", "copy"])
+            .arg(dir.0.join("copy.mp4"))
+            .env("COREAV_FALLBACK", dir.0.join("must-not-run"))
+            .output()
+            .unwrap();
+        let message = String::from_utf8_lossy(&copied.stderr);
+        assert!(copied.status.success(), "{length}: {message}");
+    }
+}
+
 /// `ffprobe` ends these past every sample (`KD-FF9-FIXTURE-SIDX-DURATION`).
 #[test]
 fn an_index_past_the_samples_does_not_lengthen_a_fragmented_cut() {
