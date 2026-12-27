@@ -1109,7 +1109,7 @@ fn plan(track: &Track) -> Result<Plan, &'static str> {
                 .and_then(|a| a.sample_rate())
                 .filter(|r| *r > 0 && *r <= 65_535)
                 .ok_or("AAC sample rate is not an integer up to 65535 Hz")?;
-            (rate, aac_frame_length(track))
+            (rate, aac_frame_length(track.codec_private.as_deref()))
         }
         // VP8 in MP4 (the binding's `vp08`) does not play in Safari, while
         // the WebM plays in Chrome, Firefox and Safari.
@@ -2673,11 +2673,11 @@ fn aac_config(track: &Track) -> Option<Vec<u8>> {
 
 /// The AAC frame length in samples: 960 when the `AudioSpecificConfig` of
 /// an object type 1 to 4 sets `frameLengthFlag`, else 1,024.
-fn aac_frame_length(track: &Track) -> u64 {
+pub(crate) fn aac_frame_length(private: Option<&[u8]>) -> u64 {
     // audioObjectType (5 bits), samplingFrequencyIndex (4), then
     // channelConfiguration (4) and frameLengthFlag; an escaped object type
     // or an explicit frequency moves the flag, and those keep 1,024.
-    let Some(&[a, b, ..]) = track.codec_private.as_deref() else {
+    let Some(&[a, b, ..]) = private else {
         return 1024;
     };
     let object_type = a >> 3;

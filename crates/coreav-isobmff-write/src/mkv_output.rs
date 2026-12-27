@@ -651,7 +651,8 @@ fn whole_end(headers: &[Track], packets: &[Packet]) -> Result<Option<u64>, Error
     let mut end = 0;
     for packet in packets {
         let header = headers.get(packet.track).ok_or_else(overflow)?;
-        let Some(duration) = packet.duration_ns.or(header.default_duration_ns) else {
+        let stated = packet.duration_ns.or(header.default_duration_ns);
+        let Some(duration) = stated.or_else(|| aac_frame_ns(header)) else {
             return Ok(None);
         };
         let whole = |ns: Option<i64>| ns.ok_or_else(overflow).and_then(milliseconds);
@@ -663,6 +664,19 @@ fn whole_end(headers: &[Track], packets: &[Packet]) -> Result<Option<u64>, Error
         end = end.max(start.checked_add(shown).ok_or_else(overflow)?);
     }
     Ok(u64::try_from(end).ok())
+}
+
+/// How long a frame of an AAC track lasts, from its configuration.
+fn aac_frame_ns(header: &Track) -> Option<u64> {
+    let Media::Audio { sample_rate, .. } = header.media else {
+        return None;
+    };
+    if header.codec != coreav_mkv::write::CodecId::Aac {
+        return None;
+    }
+    crate::matroska::aac_frame_length(Some(&header.private))
+        .checked_mul(1_000_000_000)?
+        .checked_div(u64::from(sample_rate))
 }
 
 /// The source's tags, chapters and flags as the pinned FFmpeg copies them, and

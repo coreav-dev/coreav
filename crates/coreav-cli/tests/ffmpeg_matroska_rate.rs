@@ -153,6 +153,27 @@ fn times_that_are_not_even_match_ffmpeg() {
     }
 }
 
+/// mkvmerge and HandBrake state no duration for AAC packets.
+#[test]
+fn sound_without_a_duration_still_gives_the_length() {
+    let fixture = Fixture::new("matroska-length");
+    let dir = &fixture.0;
+    source(dir, "stated.mkv", "24", 24, &[], &[]);
+    let mut file = std::fs::read(dir.join("stated.mkv")).unwrap();
+    // DefaultDuration (RFC 9559 5.1.4.1.13) of 4 bytes becomes a Void element.
+    let mut found: Vec<_> = (0..file.len())
+        .filter(|at| file[*at..].starts_with(&[0x23, 0xE3, 0x83, 0x84]))
+        .collect();
+    let sound = found.pop().unwrap();
+    assert_eq!(found.len(), 1);
+    file[sound..sound + 4].copy_from_slice(&[0xEC, 0x86, 0, 0]);
+    std::fs::write(dir.join("unstated.mkv"), file).unwrap();
+    compare(dir, &[], "unstated.mkv", &["-c:a", "copy"]);
+    let length = |file| probe(dir, &["-show_entries", "format=duration", file]);
+    assert_eq!(length("native.mkv"), length("oracle.mkv"));
+    assert!(!length("native.mkv").contains("N/A"));
+}
+
 #[test]
 fn seeks_limits_and_rates_match_ffmpeg() {
     let fixture = Fixture::new("matroska-window");

@@ -180,6 +180,8 @@ Audio from an MP4 file has the length that the file declares, also when its last
 
 ### Seek and trim an encode
 
+A libx264 encode of one Matroska or WebM file to MP4 or Matroska keeps the frame rate, frame count and frame times that FFmpeg gives it, also with `-ss`, `-t`, `-to`, `-r` and `-frames:v`. The rest of this section is about MP4 sources.
+
 When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with `-t`, before or after `-i`, or an output `-frames:v`.
 
 ```sh

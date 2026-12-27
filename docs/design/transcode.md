@@ -1707,6 +1707,50 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
+### Matroska sources at FFmpeg's rate
+
+Matroska stores times in milliseconds, so the frames of a 24, 30 or
+30000/1001 frames a second film are not evenly spaced. FFmpeg finds the
+stream's rate and gives every frame of the output a number at that rate.
+`coreav ffmpeg` does the same for a libx264 encode of one Matroska or WebM
+file to MP4 or Matroska, with the rate of frame output ("Constant output
+rate" in [`frame-output.md`](frame-output.md)):
+
+- The rate is `-r`, or the one the source's times, frame duration and H.264
+  headers give.
+- A frame takes the free number nearest its time, counted from the start of
+  the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
+  the source stays a gap. A frame more than 0.6 frames too early for the next
+  number is left out. Only with `-r` is a frame written again to fill numbers.
+- A frame lasts as many numbers as its duration comes to, less what it was
+  too early for its number.
+- The output's clock is the rate itself. In MP4 the rate's numerator is
+  doubled until it reaches 10,000, and in Matroska each time is rounded to a
+  millisecond once, so times do not drift from the sound.
+- With B-frames, a gap comes later in the decode times by as many frames as
+  the encoder reorders.
+
+`TranscodeOptions::numbered` carries the numbers, and `FrameClock` gives the
+rate and the frames' durations to the writers.
+
+Some sources keep the rules for MP4 sources: `-fps_mode passthrough`, a file
+whose rate is not known, two frames with one time, and an H.264 stream whose
+headers state another rate than the one found. A video of unknown rate that
+does not start at time 0 is refused.
+
+A failed libx264 encode of one Matroska file goes to the fallback, because
+frames that were refused before are now decoded. An output to Matroska of more
+packets than the writer's index holds (262,144, video and sound together) goes
+there before the video is encoded.
+
+Differences from the pinned FFmpeg that remain:
+
+- FFmpeg drops the only frame of some one-frame files whose times are far from
+  the file's start. CoreAV keeps it.
+- A Matroska output of one or two frames can be read back with another rate.
+- With B-frames and a gap among the first four frames, an MP4 edit can be
+  1 ms longer or shorter.
+
 ### Seeks and output limits
 
 `-ss S`, before or after `-i`, starts an MP4 encode where the pinned FFmpeg
@@ -1721,7 +1765,8 @@ starts it:
   and `-ss 0.24` presents it at 0.1 s. Before `-i` the distance is taken
   from S rounded to a tick, after it from S itself, so the two can differ
   when S is within a tick of halfway between frames. Video whose frames are
-  not evenly spaced has no such interval and is refused.
+  not evenly spaced has no such interval and is refused. A Matroska source's
+  frames are numbered instead, as described in the next section.
 - The audio starts at the sample nearest S, at time 0.
 
 `Replacement::own_timeline` writes the edit list from these times instead of
@@ -1915,7 +1960,8 @@ output, before the encoder starts:
   180°, also with `-s`), except a matrix that translates or projects,
   which is refused either way, as is a Matroska track with a projection
   or a pose other than zero.
-- **Constant rate.** Without `-fps_mode passthrough`, FFmpeg writes MP4 at
+- **Constant rate.** Of a source in MP4 or MOV: without
+  `-fps_mode passthrough`, FFmpeg writes MP4 at
   a constant rate and duplicates or drops frames to keep it (`vfr.mp4`:
   33 frames in, 50 out). A source whose presented frames are not evenly
   spaced (one interval above zero between every two, in the track's time
@@ -1924,7 +1970,9 @@ output, before the encoder starts:
   frame: FFmpeg repeats the first frame to fill the start, `edit_list.mp4`
   50 frames in, 51 out), is refused without it; otherwise the two give the same
   frames (B9's Q2 pairs every frame with FFmpeg's output of the same
-  command, and fails when the counts differ).
+  command, and fails when the counts differ). Frames of a Matroska source
+  are numbered at FFmpeg's rate instead ("Matroska sources at FFmpeg's
+  rate", below).
 - **Times in decode order.** A source whose frames are reordered
   (`has_b_frames` above 0) but whose container gives no composition
   offsets: FFmpeg derives other times for its frames ("Times in decode
