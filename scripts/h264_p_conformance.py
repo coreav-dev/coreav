@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -192,7 +193,12 @@ def te(r, active):
     return bounded(value, 0, active - 1, 'ref_idx_l0')
 
 
-def parameter_sets(sps, pps, width, height, reorder=0, eight=False):
+# How the slices of each picture parameter set are coded in a sequence that may
+# use the 8x8 transform: with CABAC, and with that transform.
+SETS = {0: (True, True), 1: (False, False), 2: (True, False), 3: (False, True)}
+
+
+def parameter_sets(sps, pps, width, height, reorder=0, eight=False, deblocking=True):
     r = rbsp(sps)
     g1.require((r.u(8), r.u(8), r.u(8)), (100, 0, 51) if eight else (77, 0x40, 51), 'profile constraints level')
     g1.require(r.ue(), 0, 'seq_parameter_set_id')
@@ -220,32 +226,35 @@ def parameter_sets(sps, pps, width, height, reorder=0, eight=False):
         g1.require((r.u(1), *(r.ue() for _ in range(6))), (1, 0, 0, 13, 11, reorder, reference_frames(reorder)),
                    'reorder and buffering restriction')
     r.finish()
-    g1.require(sorted(pps), [0, 1], 'CABAC and CAVLC picture parameter sets')
+    g1.require(sorted(pps), [0, 1, 2, 3] if eight else [0, 1], 'picture parameter sets')
     for pps_id, nal in pps.items():
         r = rbsp(nal)
+        entropy, transform = SETS[pps_id] if eight else (pps_id == 0, False)
         g1.require([r.ue(), r.ue(), r.u(1), r.u(1), r.ue(), r.ue(), r.ue(), r.u(1), r.u(2)],
-                   [pps_id, 0, int(pps_id == 0)] + [0] * 6, 'PPS coding tools')
+                   [pps_id, 0, int(entropy)] + [0] * 6, 'PPS coding tools')
         g1.require([r.se() for _ in range(3)], [0] * 3, 'QP offsets')
-        g1.require([r.u(1) for _ in range(3)], [1, 1, 0], 'PPS flags')
-        if eight:
+        g1.require([r.u(1) for _ in range(3)], [int(pps_id != 2 or not deblocking), 1, 0], 'PPS flags')
+        if transform:
             g1.require((r.u(1), r.u(1), r.se()), (1, 0, 0), 'transform_8x8_mode_flag without scaling matrices')
         r.finish()
 
 
 def access_units(nals):
     """Each access unit as ('I', 'P', 'B' or 'R', {pic_parameter_set_id: PPS},
-    SPS or None, slice): an IDR access unit carries the sequence and both
+    SPS or None, slice): an IDR access unit carries the sequence and all
     picture parameter sets before its slice, another only its slice."""
     units, at = [], 0
     while at < len(nals):
         kind = {0x67: 'I', 0x61: 'P', 0x01: 'B', 0x41: 'R'}.get(nals[at][0])
         if kind is None:
             raise ValueError(f'NAL headers: unexpected {nals[at][0]:#x} starting an access unit')
-        count = 4 if kind == 'I' else 1
+        count = 1
+        if kind == 'I':
+            count = 2 + sum(1 for _ in itertools.takewhile(lambda n: n[0] == 0x68, nals[at + 1:]))
         group = nals[at:at + count]
         at += count
         if kind == 'I':
-            g1.require([n[0] for n in group], [0x67, 0x68, 0x68, 0x65], 'NAL headers')
+            g1.require([n[0] for n in group], [0x67, *[0x68] * (len(group) - 2), 0x65], 'NAL headers')
         sets = {}
         for nal in group[1:-1]:
             pps_id = rbsp(nal).ue()
@@ -430,7 +439,7 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         bounded(len(sps or b'') + sum(map(len, sets.values())) + len(slice_nal) + 3 * words, 1, 1000000,
                 'access unit NAL bytes')
         if position == 0:
-            parameter_sets(sps, sets, width, height, reorder, eight)
+            parameter_sets(sps, sets, width, height, reorder, eight, deblocking)
             parameters = (sps, dict(sets))
         if idr:
             g1.require(sps, parameters[0], 'identical sequence parameter bytes')
@@ -440,7 +449,8 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         pps_id = r.ue()
         if pps_id not in parameters[1]:
             raise ValueError('slice refers to an unknown picture parameter set')
-        entropy = 'CABAC' if pps_id == 0 else 'CAVLC'
+        with_cabac, transform = SETS[pps_id] if eight else (pps_id == 0, False)
+        entropy = 'CABAC' if with_cabac else 'CAVLC'
         if words and entropy == 'CAVLC':
             raise ValueError('cabac_zero_word in a CAVLC slice')
         g1.require(r.u(4), frame_num, 'frame_num')
@@ -487,16 +497,17 @@ def inspect(data, width, height, qp, frames, deblocking=False, interval=20, *, p
         else:
             selected_qp = picture_qps[frame]
         g1.require(r.se(), selected_qp - 26, 'fixed slice QP' if picture_qps is None else 'CRF slice QP')
-        g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
-        if deblocking:
-            g1.require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
-        picture = Picture(width, height, vlc, previous, eight)
+        if pps_id != 2 or not deblocking:
+            g1.require(r.ue(), 0 if deblocking else 1, 'deblocking control')
+            if deblocking:
+                g1.require((r.se(), r.se()), (0, 0), 'zero deblocking offsets')
+        picture = Picture(width, height, vlc, previous, transform)
         total = picture.mbw * picture.mbh
         if entropy == 'CABAC':
             while r.at % 8:
                 g1.require(r.u(1), 1, 'cabac_alignment_one_bit')
             data = bytes(r.data[r.at // 8:])
-            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b, active, eight)
+            reader = cabac.Slice(data, tables, selected_qp, not idr, picture.mbw, picture.mbh, b, active, transform)
             reader.macroblocks(lambda count, mode, bits, subtypes: picture.admit(count, mode, bits, subtypes))
             picture.references = reader.references
             picture.sizes = reader.sizes

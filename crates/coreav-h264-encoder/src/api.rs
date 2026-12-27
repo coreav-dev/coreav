@@ -1339,8 +1339,11 @@ impl Encoder {
     /// P picture, then `held`, the pictures before it in output order, as B
     /// pictures predicted from the reference picture before them and from
     /// `anchor`. Sequence state changes only when every picture is coded. A
-    /// group past a size limit is coded once more for size, but without `whole`
-    /// only when its caller cannot code shorter groups instead.
+    /// group past a size limit is coded once more without the 8x8 transform,
+    /// which can cost a few bytes, and then for size, but without `whole` for
+    /// size only when its caller cannot code shorter groups instead. An IDR
+    /// picture that then fits but for the parameter sets that the transform
+    /// adds is quantized coarser.
     fn group(
         &mut self,
         anchor: Picture<'_>,
@@ -1366,9 +1369,10 @@ impl Encoder {
         let offset = look.kept.unwrap_or(0);
         let last = whole || !self.divides(held.len(), Error::Limit);
         let coarser = self.coarser && !idr && look.kept.is_none();
-        let mut code = |offset, compact| {
+        let eight = self.sizes_transform();
+        let mut code = |offset, compact, eight| {
             self.code(
-                (anchor, offset, compact),
+                (anchor, offset, compact, eight),
                 look,
                 index,
                 held,
@@ -1376,11 +1380,33 @@ impl Encoder {
                 middle,
             )
         };
-        let mut coded = code(offset, false);
+        let mut coded = code(offset, false, eight);
+        if eight && matches!(coded, Err(error) if too_large(error)) {
+            coded = code(offset, false, false);
+        }
         if last && matches!(coded, Err(error) if too_large(error)) {
-            coded = code(offset, true);
+            coded = code(offset, true, false);
             if coarser && matches!(coded, Err(error) if too_large(error)) {
-                coded = code(crate::rate::OUTER_QP_OFFSET, true);
+                coded = code(crate::rate::OUTER_QP_OFFSET, true, false);
+            }
+        }
+        if idr && eight && matches!(coded, Err(error) if too_large(error)) {
+            let limit = self.limits.access_unit_bytes;
+            self.limits.access_unit_bytes = limit.saturating_add(TRANSFORM_SET_BYTES);
+            let fits = [false, true].into_iter().any(|compact| {
+                let job = (anchor, 0, compact, false);
+                self.code(job, look, index, held, None, middle).is_ok()
+            });
+            self.limits.access_unit_bytes = limit;
+            if fits {
+                coded = self.code(
+                    (anchor, crate::rate::OUTER_QP_OFFSET, true, false),
+                    look,
+                    index,
+                    held,
+                    store.as_mut(),
+                    middle,
+                );
             }
         }
         match coded {
@@ -1424,11 +1450,11 @@ impl Encoder {
     /// picture on its other side. A P picture is quantized `offset` coarser
     /// and B pictures at least as much. With `compact`, intra macroblocks are
     /// decided for size, and an I picture keeps the QP it has in a sequence
-    /// of I pictures alone.
+    /// of I pictures alone. With `eight`, macroblocks may use the 8x8 transform.
     #[allow(clippy::type_complexity)]
     fn code(
         &mut self,
-        (anchor, offset, compact): (Picture<'_>, i8, bool),
+        (anchor, offset, compact, eight): (Picture<'_>, i8, bool, bool),
         look: &Held,
         index: u64,
         held: &[Held],
@@ -1522,7 +1548,7 @@ impl Encoder {
             )?,
             compact,
             brightness,
-            eight: self.sizes_transform(),
+            eight,
         };
         let hints = if !idr && self.reorders() != 0 {
             Some(self.hints(&look.lowres, &look.forward, &[])?)
@@ -1605,7 +1631,7 @@ impl Encoder {
                         )?,
                         compact,
                         brightness,
-                        eight: self.sizes_transform(),
+                        eight,
                     })
                 };
             let input = self.view(centre)?;
@@ -1739,7 +1765,7 @@ impl Encoder {
                         )?,
                         compact,
                         brightness,
-                        eight: self.sizes_transform(),
+                        eight,
                     },
                     refs,
                     distances: [1; REFERENCES],
@@ -1825,14 +1851,19 @@ impl Encoder {
         bytes: &mut u64,
     ) -> Result<AccessUnit> {
         let mut nals = Vec::new();
-        nals.try_reserve_exact(4).map_err(|_| Error::Allocation)?;
+        nals.try_reserve_exact(6).map_err(|_| Error::Allocation)?;
         if idr {
             let mut sps = Bits::new(self.limits.access_unit_bytes);
             syntax::sps(&mut sps, self)?;
             nals.push(sps.nal(0x67)?);
-            for set in [true, false] {
+            let sets: &[_] = if self.sizes_transform() {
+                &[(true, true), (false, false), (true, false), (false, true)]
+            } else {
+                &[(true, false), (false, false)]
+            };
+            for (cabac, eight) in sets {
                 let mut pps = Bits::new(self.limits.access_unit_bytes);
-                syntax::pps(&mut pps, set, self.sizes_transform())?;
+                syntax::pps(&mut pps, self, *cabac, *eight)?;
                 nals.push(pps.nal(0x68)?);
             }
         }
@@ -1867,6 +1898,10 @@ fn check_number(number: u8, older: &[(Arc<codec::Reference>, u64)]) {
         assert!(older.iter().all(|(store, _)| store.number != number));
     }
 }
+
+/// More bytes than the parameter sets of a sequence that may use the 8x8
+/// transform take beyond those of one that may not.
+const TRANSFORM_SET_BYTES: usize = 12;
 
 /// Whether a group failed because a picture or macroblock of it is too large.
 fn too_large(error: Error) -> bool {

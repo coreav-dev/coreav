@@ -166,7 +166,7 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
             let mut stream = Vec::new();
             for frame in 0..64 {
                 let au = encoder.encode_one(picture).unwrap();
-                assert_eq!(au.nals.len(), if frame % 32 == 0 { 4 } else { 1 });
+                assert_eq!(au.nals.len(), if frame % 32 == 0 { 6 } else { 1 });
                 if frame % 32 == 0 {
                     let mut r = nal_reader(&au.nals[0]);
                     assert_eq!(r.u(24), 0x640033);
@@ -689,6 +689,11 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
                 start.elapsed() < std::time::Duration::from_secs(1),
                 "cap {cap}"
             );
+            if gop != Gop::AllIntra && (least.saturating_sub(12)..least).contains(&cap) {
+                // Coded without the transform's parameter sets, it would fit.
+                assert!(result.is_ok_and(|size| size <= cap), "cap {cap}");
+                continue;
+            }
             assert_eq!(
                 result,
                 if cap < least {
@@ -1089,9 +1094,9 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
         if !idr {
             assert_eq!(&reader.bytes[reader.at / 8..], [0xcc, 0x80]);
         }
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
         if idr {
-            let sets = [au.nals[0].clone(), au.nals[1].clone(), au.nals[2].clone()];
+            let sets = au.nals[..5].to_vec();
             if let Some(previous) = &parameters {
                 assert_eq!(&sets, previous);
             } else {
@@ -1686,16 +1691,16 @@ fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
                 let mut pps = nal_reader(nal);
                 let id = pps.ue();
                 assert_eq!(pps.ue(), 0);
-                assert_eq!(pps.bit() == 0, id == 1);
+                assert_eq!(pps.bit() == 0, id % 2 == 1);
                 id
             })
             .collect();
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
-        assert_eq!(sets, if idr { vec![0, 1] } else { vec![] });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
+        assert_eq!(sets, if idr { vec![0, 1, 2, 3] } else { vec![] });
         let mut slice = nal_reader(au.nals.last().unwrap());
         slice.ue();
         slice.ue();
-        assert_eq!(slice.ue(), u32::from(!cabac));
+        assert_eq!(slice.ue(), if cabac { 0 } else { 3 });
         nals.extend(au.nals);
         expected.push(au.reconstruction);
     }
@@ -1899,11 +1904,11 @@ fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_code
                     .iter()
                     .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
                     .collect();
-                let pps = u32::from(cavlc);
+                let pps = 3 * u32::from(cavlc);
                 assert_eq!(headers, [(0, (7, pps)), (2, (5, pps)), (1, (6, pps))]);
                 if cavlc {
                     let mut syntax = nal_reader(units[2].nals.last().unwrap());
-                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
+                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 3]);
                     syntax.u(4 + syntax::POC_LSB_BITS);
                     assert_eq!(syntax.u(4), 0b1000);
                     syntax.ue();
@@ -2003,7 +2008,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
         .iter()
         .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
         .collect();
-    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 1))]);
+    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 3))]);
     assert!(units[1..].iter().all(|unit| unit.nals.len() == 1));
     let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
     let mut expected: Vec<_> = units.iter().collect();

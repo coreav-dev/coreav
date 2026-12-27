@@ -39,7 +39,7 @@ def nal(header, bits):
     return b'\0\0\0\1' + bytes([header]) + escaped
 
 
-def parameters(width=16, height=16, idr=True, reorder=False, eight=True, **changes):
+def parameters(width=16, height=16, idr=True, reorder=False, eight=True, enabled=False, **changes):
     """Parameter sets of the High profile, or of the Main profile without `eight`."""
     fields = dict(profile=100 if eight else 77, constraints=0 if eight else 0x40, level=51, framebits=0, poc=2,
                   refs=1, full=0, colour=1, cabac=(1, 0), constrained=1,
@@ -63,9 +63,10 @@ def parameters(width=16, height=16, idr=True, reorder=False, eight=True, **chang
     if not idr:
         return b''
     sets = b''
-    for pps_id in (0, 1):
-        pps = ue(pps_id) + ue(0) + u(f['cabac'][pps_id], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
-        sets += nal(0x68, pps + '1' + u(f['constrained'], 1) + '0' + ('10' + se(0) if eight else ''))
+    for pps_id in range(4 if eight else 2):
+        pps = ue(pps_id) + ue(0) + u(f['cabac'][pps_id % 2], 1) + '0' + ue(0) * 3 + '000' + se(0) * 3
+        pps += '0' if pps_id == 2 and enabled else '1'
+        sets += nal(0x68, pps + u(f['constrained'], 1) + '0' + ('10' + se(0) if eight and pps_id in (0, 3) else ''))
     return nal(0x67, sps) + sets
 
 
@@ -106,12 +107,13 @@ def payload(items):
 
 
 def slice_nal(frame, body, interval=20, qp=28, enabled=False, reorder=False, b=False, reference=False, release=False,
-              active=1, **changes):
-    """One slice, `qp` being the QP of a P or B picture; an I picture that
-    others are predicted from is I_QP_OFFSET from it."""
+              active=1, eight=None, **changes):
+    """One CAVLC slice, `qp` being the QP of a P or B picture; an I picture
+    that others are predicted from is I_QP_OFFSET from it."""
     idr = frame % interval == 0
     qp = max(10, qp + p.I_QP_OFFSET) if idr and interval > 1 else qp
-    f = dict(slice_type=6 if b else 7 if idr else 5, pps=1, number=frame % interval % 16,
+    pps = 3 if (interval > 1 if eight is None else eight) else 1
+    f = dict(slice_type=6 if b else 7 if idr else 5, pps=pps, number=frame % interval % 16,
              id=frame // interval % 2, marking=0, override=0, modification=0,
              delta=qp - 26, idc=0 if enabled else 1, alpha=0, beta=0, poc=2 * (frame % interval) % (1 << p.POC_LSB_BITS))
     f.update(changes)
@@ -145,8 +147,9 @@ def stream(pictures, width=16, height=16, interval=20, qp=28, enabled=False, reo
         depth = p.reorders(interval, p.B_PICTURES) if reorder else 0
         held = 0 if idr else held
         body = ''.join(items) if idr else payload(items)
-        result.extend(parameters(width, height, idr, depth, interval > 1 if eight is None else eight)
-                      + slice_nal(frame, body, interval, qp, enabled, reorder, active=max(1, min(p.REFERENCES, held))))
+        result.extend(parameters(width, height, idr, depth, interval > 1 if eight is None else eight, enabled)
+                      + slice_nal(frame, body, interval, qp, enabled, reorder,
+                                  active=max(1, min(p.REFERENCES, held)), eight=eight))
         held = min(held + 1, p.reference_frames(depth) if depth else 1)
     return bytes(result)
 
@@ -454,7 +457,7 @@ class Syntax(unittest.TestCase):
         for data, interval in ((parameters() + slice_nal(0, intra(), interval=1), 1), (main + slice_nal(0, intra()), 20)):
             with self.assertRaisesRegex(ValueError, 'profile constraints level'):
                 p.inspect(data, 16, 16, 28, 1, interval=interval)
-        unknown = base + slice_nal(1, payload([inter()]), pps=2)
+        unknown = base + slice_nal(1, payload([inter()]), pps=4)
         with self.assertRaisesRegex(ValueError, 'unknown picture parameter set'):
             p.inspect(unknown, 16, 16, 28, 2)
         for bad in (base[:-1], base + b'\0', base + b'\0\0\0\1', base * 2,
@@ -468,15 +471,18 @@ class Syntax(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 p.inspect(parameters() + slice_nal(0, intra(), enabled=True, **change), 16, 16, 28, 1, True)
         nals = p.g1.units(base)
-        for indices in ((1, 0, 2, 3), (0, 1, 3, 2), (0, 1, 3)):
+        for indices in ((1, 0, 2, 3, 4, 5), (0, 1, 2, 3, 5, 4), (0, 1, 2, 3, 4)):
             data = b''.join(b'\0\0\0\1' + nals[i] for i in indices)
             with self.assertRaisesRegex(ValueError, 'NAL headers'):
                 p.inspect(data, 16, 16, 28, 1)
-        data = b''.join(b'\0\0\0\1' + nals[i] for i in (0, 1, 1, 3))
+        data = b''.join(b'\0\0\0\1' + nals[i] for i in (0, 1, 1, 3, 4, 5))
         with self.assertRaisesRegex(ValueError, 'repeated picture parameter set'):
             p.inspect(data, 16, 16, 28, 1)
+        data = b''.join(b'\0\0\0\1' + nals[i] for i in (0, 1, 2, 5))
+        with self.assertRaisesRegex(ValueError, 'picture parameter sets'):
+            p.inspect(data, 16, 16, 28, 1)
         for header in (0x01, 0x41, 0x66, 0xe5):
-            data = parameters() + b'\0\0\0\1' + bytes([header]) + nals[3][1:]
+            data = parameters() + b'\0\0\0\1' + bytes([header]) + nals[5][1:]
             with self.subTest(header=header), self.assertRaisesRegex(ValueError, 'NAL headers'):
                 p.inspect(data, 16, 16, 28, 1)
         for raw in (b'\x61\0\0\x03\x04\x80', b'\x61\0\0\x03', b'\x61\0\0\x01\x80'):
@@ -571,6 +577,12 @@ class Residuals(unittest.TestCase):
         missing = inter(cbp=2, residual=luma, eight=None)
         with self.assertRaises(ValueError):
             p.inspect(stream([[intra()], [missing]]), 16, 16, 28, 2)
+        first = stream([[intra()]])
+        for bits, pps in ((missing, 1), (inter(cbp=2, residual=luma), 3)):
+            data = first + slice_nal(1, payload([bits]), pps=pps)
+            self.assertEqual(p.inspect(data, 16, 16, 28, 2)[1]['transform_8x8'], 0)
+        with self.assertRaises(ValueError):
+            p.inspect(first + slice_nal(1, payload([inter(cbp=2, residual=luma)]), pps=1), 16, 16, 28, 2)
         intra8 = ue(5) + '1' + '1' * 16 + ue(0) + ue(3)
         with self.assertRaisesRegex(ValueError, 'transform_size_8x8_flag of an I_4x4 macroblock'):
             p.inspect(stream([[intra()], [intra8]]), 16, 16, 28, 2)

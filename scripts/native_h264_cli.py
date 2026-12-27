@@ -311,14 +311,14 @@ def coded_pictures(units):
 
 
 def cavlc_slices(stream):
-    """The slices of an Annex B stream that refer to the CAVLC picture
-    parameter set, 1."""
+    """The slices of an Annex B stream that refer to a CAVLC picture
+    parameter set, 1 or 3."""
     count = 0
     for unit in annexb_units(stream):
         if unit[0] & 31 in (1, 5):
             r = syntax.rbsp(syntax.cabac.strip_zero_words(unit)[0])
             r.ue(), r.ue()
-            count += r.ue() == 1
+            count += r.ue() in (1, 3)
     return count
 
 
