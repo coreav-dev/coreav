@@ -224,6 +224,10 @@ fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
     ))
 }
 
+/// How much earlier FFmpeg looks for a keyframe in a Matroska file whose
+/// video has reordered frames, in microseconds: three frames at 23 a second.
+const SEEK_EARLIER: i128 = 3_000_000 / 23;
+
 type FrameTimes = BTreeMap<i64, VecDeque<FrameTime>>;
 
 /// When a frame is shown, in ticks from the input's start.
@@ -562,7 +566,8 @@ pub(super) fn write(
     if command.muxer != Muxer::Image2 {
         // Without the window, which would read far more than is looked at.
         let mut file = source.into_inner();
-        check_starts(command, &video, &mut file, choice.clone())?;
+        let first = checked(first_decoded(command.input_seek, &video, start, delay > 0))?;
+        check_starts(command, &video, &mut file, choice.clone(), first)?;
         source = BufferedSource::new(file);
     }
     let this = std::env::current_exe().ok();
@@ -676,44 +681,115 @@ pub(super) fn write(
     Ok(summary)
 }
 
+/// The sync sample at which FFmpeg starts to decode for `-ss` before `-i`,
+/// which counts from the file's start (`docs/design/frame-output.md`,
+/// "Where an input seek starts").
+fn first_decoded(
+    seek: Option<Rational>,
+    video: &VideoStream,
+    file_start: Rational,
+    reordered: bool,
+) -> Option<usize> {
+    let Some(seek) = seek.filter(|seek| seek.num > 0) else {
+        return Some(0);
+    };
+    let micros = |time| ticks(time, Rational::new(1, 1_000_000)?);
+    let matroska = video.container == Container::Matroska;
+    let earlier = if matroska && reordered {
+        SEEK_EARLIER
+    } else {
+        0
+    };
+    let target = (micros(seek)?.checked_add(micros(file_start)?)?).checked_sub(earlier)?;
+    let target = ticks(Rational::new(target, 1_000_000)?, video.time_base)?;
+    // FFmpeg counts an edit's decode times from its first shown sample.
+    let shown = video.presentation.as_ref().and_then(|edit| {
+        let mut packets = video.packets.iter();
+        Some((edit, packets.find(|p| p.presented && p.pts >= edit.start)?))
+    });
+    let shift = match shown {
+        Some((edit, packet)) => {
+            let time = ticks(packet.time?.checked_add(file_start)?, video.time_base)?;
+            let since = i128::from(packet.pts).checked_sub(edit.start.into())?;
+            time.checked_sub(since)?.checked_sub(packet.dts?.into())?
+        }
+        None => 0,
+    };
+    let reached = |packet: &StreamPacket| {
+        let time = if matroska {
+            Some(packet.pts)
+        } else {
+            packet.dts
+        };
+        let time = time.and_then(|time| i128::from(time).checked_add(shift));
+        packet.keyframe && time.is_some_and(|time| time <= target)
+    };
+    Some(video.packets.iter().rposition(reached).unwrap_or(0))
+}
+
 /// Refuses, before any output, what the first bytes of the sync samples
 /// already show that the conversion or the output can't follow: pictures of
-/// several sizes, and for raw RGB a turn or a mirror that the coded data asks
-/// for. FFmpeg scales every picture to the size of the first one it decodes,
-/// also when `-ss` leaves that one out.
+/// several sizes or pixel formats, and for raw RGB a matrix that FFmpeg
+/// doesn't convert, or a turn or mirror that the coded data asks for. FFmpeg
+/// scales and converts every picture as the first one it decodes, of packet
+/// `first`, also when `-ss` leaves that one out. After a change it counts a
+/// `-t` before `-i` anew.
 fn check_starts<S: Source>(
     command: &Command,
     video: &VideoStream,
     source: &mut S,
     choice: Choice,
+    first: usize,
 ) -> Result<(), Stop> {
-    let Some(last) = choice.last(video)? else {
+    let Some(placed) = choice.placed(video)? else {
         return Ok(());
     };
-    let counts = |packet: &StreamPacket| packet.presented && packet.pts <= last;
+    let counts = |packet: &StreamPacket| packet.presented && packet.pts <= placed.last;
     let end = video.packets.iter().rposition(counts).map_or(0, |i| i + 1);
-    let colours = raw_rgb(command).is_some() && !command.noautorotate;
-    let mut size = video.configured_size();
-    let mut first = None;
-    for (index, packet) in video.packets.iter().enumerate().take(end) {
+    let colours = raw_rgb(command).is_some();
+    let mut now = video.configured_start();
+    let (mut size, mut format) = (None, None);
+    for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if packet.keyframe {
             // Decoding reaches a sample that can't be read, and reports it.
             let Ok(start) = video.read_start(source, index) else {
                 return Ok(());
             };
-            if colours && start.turned {
+            if colours && start.turned && !command.noautorotate {
                 return Err(unsupported("raw RGB from video that states its own turn"));
             }
-            size = start.size.or(size);
-        }
-        if size.is_some() && counts(packet) {
-            if first.is_some_and(|first| first != size) {
-                return Err(unsupported("raw video whose size changes"));
+            now.size = start.size.or(now.size);
+            now.format = start.format.or(now.format);
+            now.color = start.color.or(now.color);
+            let converted = (now.format.zip(now.color))
+                .is_none_or(|(format, color)| converted_by_ffmpeg(format, &color));
+            if colours && !converted {
+                return Err(unsupported("raw RGB from this colour matrix"));
             }
-            first = Some(size);
+        }
+        if !counts(packet) {
+            continue;
+        }
+        let changed = changes(&mut size, now.size) | changes(&mut format, now.format);
+        if changed && (packet.pts >= placed.first || placed.input_ended) {
+            return Err(unsupported("raw video whose size or pixel format changes"));
         }
     }
     Ok(())
+}
+
+/// Whether `now` is known and differs from the `first` one that was.
+fn changes<T: Copy + PartialEq>(first: &mut Option<T>, now: Option<T>) -> bool {
+    now.is_some_and(|now| *first.get_or_insert(now) != now)
+}
+
+/// The frames from the first to the last that a [`Choice`] places, by their
+/// timestamps.
+struct Placed {
+    first: i64,
+    last: i64,
+    /// The `-t` or `-to` before `-i` left out a frame after them.
+    input_ended: bool,
 }
 
 /// Which decoded frames the output holds, and how often.
@@ -762,15 +838,15 @@ impl Choice {
         }))
     }
 
-    /// The timestamp of the last frame that is placed, if every packet that
-    /// is presented gives its frame.
-    fn last(mut self, video: &VideoStream) -> Result<Option<i64>, Stop> {
+    /// The frames that are placed, if every packet that is presented gives
+    /// its frame.
+    fn placed(mut self, video: &VideoStream) -> Result<Option<Placed>, Stop> {
         let mut shown: Vec<i64> = (video.packets.iter())
             .filter(|p| p.presented)
             .map(|p| p.pts)
             .collect();
         shown.sort_unstable();
-        let mut last = None;
+        let mut range = None;
         for pts in shown {
             if self.complete() {
                 break;
@@ -778,10 +854,15 @@ impl Choice {
             if let Some(writes) = self.place(pts)? {
                 let count = writes.previous.saturating_add(writes.current);
                 self.count = self.count.saturating_add(count);
-                last = Some(pts);
+                let (first, _) = range.unwrap_or((pts, pts));
+                range = Some((first, pts));
             }
         }
-        Ok(last)
+        Ok(range.map(|(first, last)| Placed {
+            first,
+            last,
+            input_ended: self.pacer.input_ended(),
+        }))
     }
 }
 
@@ -946,7 +1027,7 @@ impl Run<'_> {
                         ..
                     }
                 );
-                if raw_rgb.is_some() && !mono && !converted_by_ffmpeg(&picture, &frame.color) {
+                if raw_rgb.is_some() && !converted_by_ffmpeg(picture.format(), &frame.color) {
                     return Err(unsupported("raw RGB from this colour matrix"));
                 }
                 // FFmpeg keeps grey samples as they are, in any stated range.
@@ -1137,16 +1218,18 @@ enum Rgb {
 }
 
 /// Whether FFmpeg converts these planes to RGB with the matrix they state.
-/// It refuses YCgCo and the matrices of ITU-T H.273 above 9.
-fn converted_by_ffmpeg(picture: &Picture, color: &ColorInfo) -> bool {
-    let whole = matches!(
-        picture.format(),
-        PixelFormat::Gbr { .. }
-            | PixelFormat::Yuv {
-                chroma: Chroma::Cs444,
-                ..
-            }
-    );
+/// It refuses YCgCo and the matrices of ITU-T H.273 above 9, and needs none
+/// for grey samples.
+fn converted_by_ffmpeg(format: PixelFormat, color: &ColorInfo) -> bool {
+    let whole = match format {
+        PixelFormat::Yuv {
+            chroma: Chroma::Mono,
+            ..
+        } => return true,
+        PixelFormat::Yuv { chroma, .. } => chroma == Chroma::Cs444,
+        PixelFormat::Gbr { .. } => true,
+        _ => false,
+    };
     match color.matrix {
         // The planes are green, blue and red, which FFmpeg copies.
         Some(0) => whole && color.full_range == Some(true),
@@ -1557,7 +1640,7 @@ mod tests {
                 full_range,
                 ..ColorInfo::default()
             };
-            converted_by_ffmpeg(&Picture::zeroed(4, 4, format).unwrap(), &color)
+            converted_by_ffmpeg(format, &color)
         };
         let planar = |chroma| PixelFormat::Yuv { chroma, depth: 8 };
         for format in [PixelFormat::Gbr { depth: 8 }, planar(Chroma::Cs444)] {

@@ -33,6 +33,8 @@ pub(super) struct Window {
 struct Trim {
     window: Window,
     first: Option<i128>,
+    /// A frame came after the duration.
+    ended: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +49,7 @@ impl Trim {
         Self {
             window,
             first: None,
+            ended: false,
         }
     }
 
@@ -58,6 +61,7 @@ impl Trim {
         let first = *self.first.get_or_insert(time);
         let since = time.checked_sub(first)?;
         if self.window.duration.is_some_and(|d| since >= d) {
+            self.ended = true;
             return Some(Trimmed::After);
         }
         Some(Trimmed::At(time))
@@ -165,6 +169,11 @@ impl Pacer {
     /// Whether no later frame changes the output.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// Whether a frame came after the `-t` or `-to` before `-i`.
+    pub fn input_ended(&self) -> bool {
+        self.input.ended
     }
 
     /// Takes the next frame in presentation order. The outer `None` is an

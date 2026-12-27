@@ -8,8 +8,12 @@
 //! in samples. Every read is bounded by the bytes given; a parameter set
 //! that cannot be read gives `None`, never an error.
 
-use crate::bitstream::{leb128, profile_tier_level, uvlc, with_parameter_set_rbsp};
+use crate::bitstream::{
+    Samples, Signal, av1_sequence_signal, avc_sps_signal, chroma_format, hevc_sps_signal, leb128,
+    profile_tier_level, uvlc, with_parameter_set_rbsp,
+};
 use crate::bytes::{Bits, be_u16_at};
+use crate::codec::Color;
 
 /// A picture size in luma samples.
 pub type Size = (u32, u32);
@@ -91,13 +95,62 @@ fn displayed(full: u64, unit: u64, near: u32, far: u32, valid: bool) -> Option<u
         .filter(|size| *size > 0)
 }
 
-/// What a sequence parameter set says about the picture size: the coded
-/// size, the crop units of its chroma format and the conformance crop
+/// What a sequence parameter set says about the pictures: how they are
+/// stored, the coded size, the crop units of its chroma format and the conformance crop
 /// (left, right, top, bottom).
 struct Geometry {
+    samples: Option<Samples>,
     size: (u64, u64),
     unit: (u64, u64),
     crop: (u32, u32, u32, u32),
+}
+
+/// The samples of a `chroma_format_idc` and a `bit_depth_luma_minus8`.
+fn samples(chroma_format_idc: u32, more_bits: u32) -> Option<Samples> {
+    Some(Samples {
+        chroma_format: u8::try_from(chroma_format_idc).ok()?,
+        depth: u8::try_from(more_bits.checked_add(8)?).ok()?,
+    })
+}
+
+/// The pictures of a sequence, as far as its header can be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sequence {
+    pub(crate) size: Option<Size>,
+    pub(crate) samples: Option<Samples>,
+    pub(crate) color: Option<Color>,
+}
+
+impl Sequence {
+    fn new(geometry: Option<Geometry>, signal: Option<Signal>) -> Self {
+        Self {
+            size: geometry.as_ref().and_then(Geometry::display),
+            samples: geometry.and_then(|geometry| geometry.samples),
+            color: signal.map(Signal::color),
+        }
+    }
+}
+
+/// [`Sequence`] of the first sequence parameter set in an `avcC` or `hvcC`
+/// record, or the sequence header in an `av1C` record.
+pub(crate) fn configured_sequence(kind: &[u8; 4], record: &[u8]) -> Option<Sequence> {
+    match kind {
+        b"avcC" => first_parameter_set(record, 5, 0x1f, 6).map(avc_sequence),
+        b"hvcC" => hvcc_first_sps(record).map(hevc_sequence),
+        b"av1C" => crate::bitstream::av1_sequence_header(record).map(av1_stored),
+        _ => None,
+    }
+}
+
+/// How an AV1 sequence header OBU payload says that pictures are stored; a
+/// key frame states the size.
+pub(crate) fn av1_stored(payload: &[u8]) -> Sequence {
+    let stored = av1_sequence_signal(payload);
+    Sequence {
+        size: None,
+        samples: stored.and_then(|(_, samples)| samples),
+        color: stored.map(|(signal, _)| signal.color()),
+    }
 }
 
 impl Geometry {
@@ -134,6 +187,11 @@ pub(crate) fn avc_sps_display_size(nal: &[u8]) -> Option<Size> {
     avc_sps_geometry(nal)?.display()
 }
 
+/// What an H.264 sequence parameter set NAL unit says about its pictures.
+pub(crate) fn avc_sequence(nal: &[u8]) -> Sequence {
+    Sequence::new(avc_sps_geometry(nal), avc_sps_signal(nal))
+}
+
 fn avc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
     if nal.first()? & 0x1f != 7 {
         return None;
@@ -146,6 +204,7 @@ fn avc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
             return None;
         }
         let mut chroma_array_type = 1u32;
+        let mut samples = samples(1, 0);
         if matches!(
             profile_idc,
             100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
@@ -159,7 +218,7 @@ fn avc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
                 // separate_colour_plane_flag
                 chroma_array_type = 0;
             }
-            bits.ue()?;
+            samples = self::samples(chroma_format_idc, bits.ue()?);
             bits.ue()?;
             bits.skip(1)?;
             if bits.flag()? {
@@ -228,6 +287,7 @@ fn avc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
             (sub_width, sub_height.checked_mul(field_factor)?)
         };
         Some(Geometry {
+            samples,
             size: (width, height),
             unit: (unit_x, unit_y),
             crop,
@@ -246,6 +306,12 @@ pub(crate) fn hevc_sps_size(nal: &[u8]) -> Option<Size> {
 /// size less the whole conformance window ([`Geometry::display`]).
 pub(crate) fn hevc_sps_display_size(nal: &[u8]) -> Option<Size> {
     hevc_sps_geometry(nal)?.display()
+}
+
+/// What an HEVC sequence parameter set NAL unit says about its pictures.
+pub(crate) fn hevc_sequence(nal: &[u8]) -> Sequence {
+    let signal = (nal.get(2..)).and_then(|sps| with_parameter_set_rbsp(sps, hevc_sps_signal));
+    Sequence::new(hevc_sps_geometry(nal), signal)
 }
 
 fn hevc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
@@ -281,6 +347,9 @@ fn hevc_sps_geometry(nal: &[u8]) -> Option<Geometry> {
         };
         let (unit_x, unit_y) = chroma_subsampling(chroma_array_type);
         Some(Geometry {
+            samples: bits
+                .ue()
+                .and_then(|depth| samples(chroma_format_idc, depth)),
             size: (width, height),
             unit: (unit_x, unit_y),
             crop: window,
@@ -464,21 +533,46 @@ pub(crate) enum Vp9Size {
     Earlier,
 }
 
-/// `color_config()` (VP9 6.2.2): what it takes, for its length.
-fn vp9_color_config(bits: &mut Bits<'_>, profile: u32) -> Option<()> {
-    if profile >= 2 {
-        bits.skip(1)?;
-    }
+/// `color_config()` (VP9 6.2.2): how the pictures are stored, `Some(None)`
+/// for 4:4:0.
+fn vp9_color_config(bits: &mut Bits<'_>, profile: u32) -> Option<Option<Samples>> {
+    let depth = match profile {
+        0 | 1 => 8,
+        _ if bits.flag()? => 12,
+        _ => 10,
+    };
     let color_space = bits.bits(3)?;
+    let mut format = Some(if color_space == 7 { 3 } else { 1 });
     if color_space != 7 {
         bits.skip(1)?;
         if profile == 1 || profile == 3 {
-            bits.skip(3)?;
+            format = chroma_format(bits.flag()?, bits.flag()?);
+            bits.skip(1)?;
         }
     } else if profile == 1 || profile == 3 {
         bits.skip(1)?;
     }
-    Some(())
+    Some(format.map(|chroma_format| Samples {
+        chroma_format,
+        depth,
+    }))
+}
+
+/// How a VP9 key frame's header says that its pictures are stored.
+pub(crate) fn vp9_samples(frame: &[u8]) -> Option<Samples> {
+    let mut bits = Bits::new(frame);
+    let marker = bits.bits(2)?;
+    let profile = bits.bits(1)? | (bits.bits(1)? << 1);
+    if profile == 3 {
+        bits.skip(1)?;
+    }
+    // show_existing_frame and frame_type, both 0 for a key frame.
+    if marker != 2 || bits.bits(2)? != 0 {
+        return None;
+    }
+    // show_frame, error_resilient_mode and the sync code.
+    bits.skip(2 + 24)?;
+    vp9_color_config(&mut bits, profile)?
 }
 
 /// `frame_size()` (VP9 6.2.5).

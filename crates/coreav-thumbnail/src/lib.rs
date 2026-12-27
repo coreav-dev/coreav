@@ -67,6 +67,7 @@ pub use image::{BuiltinEncoder, ImageEncoder, ImageFormat};
 pub use png::encode as encode_png;
 pub use png::encode_with_aspect as encode_png_with_aspect;
 use select::{Choice, Sample};
+pub use starts::Start;
 
 /// Largest side of a thumbnail.
 pub const MAX_SIDE: u32 = 16_384;

@@ -74,6 +74,23 @@ pub(crate) fn applied_with_planning(
     Ok(applied_record(codec, described, keyframe, container))
 }
 
+/// The colour that decoding applies from a later sync sample on, which
+/// starts with `head` and holds the parameter set of `described`; `None`
+/// when it states none. `applied` is the stream's.
+pub(crate) fn keyframe_color(
+    codec: Codec,
+    described: Option<coreav_isobmff::Color>,
+    head: &[u8],
+    applied: ColorInfo,
+) -> Option<ColorInfo> {
+    let stated = match codec {
+        Codec::Vp9 => vp9(head).is_some(),
+        Codec::ProRes => prores(head).is_some(),
+        _ => described.is_some(),
+    };
+    stated.then(|| applied_record(codec, described.map(record_color), head, applied))
+}
+
 fn applied_record(
     codec: Codec,
     described: Option<ColorInfo>,
