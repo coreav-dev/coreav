@@ -111,8 +111,8 @@ pub(super) fn description(
             field_order: 2,
             display: match aspect.filter(|aspect| *aspect != (0, 0)) {
                 Some((a, b)) if a != b => Display::Pixels(
-                    width.checked_mul(a).ok_or_else(overflow)?.into(),
-                    height.checked_mul(b).ok_or_else(overflow)?.into(),
+                    u64::from(width) * u64::from(a),
+                    u64::from(height) * u64::from(b),
                 ),
                 _ => Display::Encoded,
             },
@@ -357,6 +357,17 @@ mod tests {
             Media::Video { colour, .. } => colour,
             _ => panic!("video replacement"),
         }
+    }
+
+    #[test]
+    fn a_replaced_track_states_a_long_pixel_shape() {
+        let config = [1, 66, 0, 30, 255, 224, 0];
+        let shape = Some((101_407_788, 75_707_401));
+        let bytes = crate::mux::avc1_sample_entry(308, 228, &config, shape, None).unwrap();
+        let Media::Video { display, .. } = entry(&bytes, false).unwrap().media else {
+            panic!("video replacement");
+        };
+        assert_eq!(display, Display::Pixels(31_233_598_704, 17_261_287_428));
     }
 
     #[test]
