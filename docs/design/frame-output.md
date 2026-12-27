@@ -80,7 +80,7 @@ CoreAV evaluates the matrix equations of ITU-T H.273 and rounds each value to th
 | SMPTE 240M | full | 2 | 0.59 to 0.65 | 2 | 0.08 to 0.47 |
 | FCC | full | 2 | 0.59 to 0.65 | 1 | 0.08 to 0.38 |
 
-Against the same equations in 64-bit floating point, CoreAV's values were at most 1 apart, and equal in at least 99.8% of the bytes of every clip. Monochrome video gives FFmpeg's bytes.
+Against the same equations in 64-bit floating point, CoreAV's values were at most 1 apart, and equal in at least 99.8% of the bytes of every clip. Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
 
 Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg interpolates chroma instead of repeating it, and so does CoreAV ("Chroma" in `docs/design/thumbnails.md`); the largest difference there is 4. At an odd width and an even height, the pinned FFmpeg for macOS arm64 leaves the last column of 4:2:0 and 4:2:2 pictures black. CoreAV writes that column, as FFmpeg does on Linux.
 

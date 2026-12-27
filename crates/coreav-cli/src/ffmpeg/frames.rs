@@ -833,12 +833,24 @@ impl Run<'_> {
                 if picture.format().depth() > 8 {
                     return Err(unsupported("high-bit-depth colour image conversion"));
                 }
+                let mono = matches!(
+                    picture.format(),
+                    PixelFormat::Yuv {
+                        chroma: Chroma::Mono,
+                        ..
+                    }
+                );
+                // FFmpeg keeps grey samples as they are, in any stated range.
+                let kept = ColorInfo {
+                    full_range: Some(true),
+                    ..ColorInfo::default()
+                };
                 picture
                     .resize_to_rgb(
                         picture.width(),
                         picture.height(),
                         Filter::Bicubic,
-                        &frame.color,
+                        if mono { &kept } else { &frame.color },
                         ChromaUpsampling::FfmpegCompatible,
                     )
                     .map_err(frame_error)?
@@ -1351,15 +1363,47 @@ mod tests {
         assert_eq!(run.count, 3);
     }
 
-    #[test]
+    /// What `args` writes for one decoded picture of limited range.
     #[allow(clippy::unwrap_used)]
-    fn raw_colours_of_4_2_2_video_are_converted_before_a_turn() {
-        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+    fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         let command = crate::ffmpeg::args::parse(&args).unwrap();
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
         let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
         let rate = Rational::from_int(5);
+        let mut run = Run {
+            command: &command,
+            stream: &stream,
+            encoder,
+            pixel_aspect: None,
+            quarter_turns,
+            times: BTreeMap::new(),
+            believed: Believed::default(),
+            pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
+            rate,
+            count: 0,
+            last: None,
+            header: None,
+            shape: None,
+            input_shape: None,
+            continuous: None,
+            #[cfg(feature = "input-capture")]
+            capture: None,
+        };
+        let frame = Frame {
+            pts: Some(0),
+            color: ColorInfo {
+                full_range: Some(false),
+                ..ColorInfo::default()
+            },
+            pixels: pixels.clone().into(),
+        };
+        run.encode(frame).ok().unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn raw_colours_of_4_2_2_video_are_converted_before_a_turn() {
         let format = PixelFormat::Yuv {
             chroma: Chroma::Cs422,
             depth: 8,
@@ -1370,37 +1414,57 @@ mod tests {
                 *value = u8::try_from(60 + (plane * 31 + y * 17 + x * x * 5) % 130).unwrap();
             }
         }
-        let written = |quarter_turns| {
-            let mut run = Run {
-                command: &command,
-                stream: &stream,
-                encoder: VideoEncoder::Rawvideo,
-                pixel_aspect: None,
-                quarter_turns,
-                times: BTreeMap::new(),
-                believed: Believed::default(),
-                pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
-                rate,
-                count: 0,
-                last: None,
-                header: None,
-                shape: None,
-                input_shape: None,
-                continuous: None,
-                #[cfg(feature = "input-capture")]
-                capture: None,
-            };
-            let frame = Frame {
-                pts: Some(0),
-                color: ColorInfo::default(),
-                pixels: pixels.clone().into(),
-            };
-            match run.encode(frame) {
-                Ok(Encoded::Raw(picture)) => picture,
-                _ => panic!("no raw picture"),
+        let raw = |quarter_turns| {
+            let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+            match written(args, VideoEncoder::Rawvideo, quarter_turns, &pixels) {
+                Encoded::Raw(picture) => picture,
+                Encoded::Bytes(_) => panic!("no raw picture"),
             }
         };
-        assert!(written(1) == written(0).rotate(1).unwrap());
+        assert!(raw(1) == raw(0).rotate(1).unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn grey_samples_are_kept_in_colours_as_in_png_files() {
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Mono,
+            depth: 8,
+        };
+        let mut grey = Picture::zeroed(256, 2, format).unwrap();
+        let mut colours = Picture::zeroed(256, 2, PixelFormat::Rgb24).unwrap();
+        for y in 0..2 {
+            for (value, sample) in (0..=255).zip(grey.row_mut(0, y).unwrap()) {
+                *sample = value;
+            }
+            for (value, pixel) in (0..=255).zip(colours.row_mut(0, y).unwrap().chunks_mut(3)) {
+                pixel.fill(value);
+            }
+        }
+        let mut packed = Vec::new();
+        colours.write_packed(&mut packed).unwrap();
+        let bytes = |args, encoder| match written(args, encoder, 0, &grey) {
+            Encoded::Bytes(bytes) => bytes,
+            Encoded::Raw(picture) => {
+                let mut bytes = Vec::new();
+                picture.write_packed(&mut bytes).unwrap();
+                bytes
+            }
+        };
+        for args in [
+            "-i input.mp4 -f rawvideo -pix_fmt rgb24 -",
+            "-i input.mp4 -f rawvideo -pix_fmt bgr24 -",
+        ] {
+            assert!(bytes(args, VideoEncoder::Rawvideo) == packed, "{args}");
+        }
+        assert!(
+            bytes("-i input.mp4 out%d.bmp", VideoEncoder::Bmp)
+                == coreav_thumbnail::encode_bmp(&colours).unwrap()
+        );
+        assert!(
+            bytes("-i input.mp4 out%d.png", VideoEncoder::Png)
+                == coreav_thumbnail::encode_png(&grey).unwrap()
+        );
     }
 
     #[test]
