@@ -127,6 +127,9 @@ pub struct Request {
     pub start: Option<coreav_transcode::OutputStart>,
     /// Where the output ends, before the source's end.
     pub limit: Option<coreav_transcode::OutputLimit>,
+    /// The rate and places of the frames of a Matroska source, instead of
+    /// their own times; only `coreav ffmpeg` asks.
+    pub numbered: Option<coreav_transcode::Numbered>,
     /// Optional metadata bitrate for MP4-sourced copied AAC, MP3 and Opus.
     /// `None` preserves metadata rather than normalizing from the source clock.
     pub copied_audio_bit_rate: Option<coreav_isobmff_write::CopiedAudioBitRate>,
@@ -263,6 +266,7 @@ pub fn make<S: Source>(
         aac_mp4_tail: request.aac_mp4_tail,
         start: request.start,
         limit: request.limit,
+        numbered: request.numbered.clone(),
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
         x264: request.x264.clone(),

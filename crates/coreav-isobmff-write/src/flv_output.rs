@@ -483,6 +483,7 @@ mod tests {
                 samples: &samples,
                 last_duration,
                 own_timeline: None,
+                clock: None,
                 data: Sevens(bytes),
             }),
             audio: None,

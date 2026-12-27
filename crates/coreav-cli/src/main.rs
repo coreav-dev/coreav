@@ -1232,6 +1232,7 @@ fn run_transcode(
         aac_mp4_tail: false,
         start: None,
         limit: None,
+        numbered: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,

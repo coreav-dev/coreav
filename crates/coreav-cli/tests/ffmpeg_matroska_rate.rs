@@ -1,0 +1,185 @@
+//! An H.264 encode of a Matroska file gives every frame the time the pinned
+//! FFmpeg gives it, at the rate FFmpeg works out for the file.
+#![cfg(all(
+    feature = "native-h264",
+    feature = "aac",
+    any(target_os = "linux", target_os = "macos")
+))]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+#[path = "../../../test-support/oracle.rs"]
+mod test_oracle;
+
+#[path = "support/bounded.rs"]
+mod bounded;
+
+#[allow(dead_code)]
+mod encoded_mp4;
+
+use std::path::Path;
+
+use encoded_mp4::{Fixture, ffmpeg, native, probe};
+
+/// The length of an AAC frame at 48 kHz, in seconds.
+const AUDIO_FRAME: f64 = 1024.0 / 48_000.0;
+
+/// `frames` frames at `rate` beside a tone, as `file`. `before` are options
+/// of the tone's input, and `coded` those of the output.
+fn source(dir: &Path, file: &str, rate: &str, frames: u32, before: &[&str], coded: &[&str]) {
+    let video = format!("testsrc2=size=64x48:rate={rate}");
+    let (num, den) = rate.split_once('/').unwrap_or((rate, "1"));
+    let (num, den): (f64, f64) = (num.parse().unwrap(), den.parse().unwrap());
+    let seconds = f64::from(frames) * den / num;
+    let tone = format!("sine=frequency=440:sample_rate=48000:duration={seconds}");
+    let frames = frames.to_string();
+    let inputs = [&["-f", "lavfi", "-i", &video], before].concat();
+    let tone = ["-f", "lavfi", "-i", &tone];
+    let codecs = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"];
+    let ends = ["-aac_pns", "0", "-frames:v", &frames];
+    ffmpeg(
+        &[&inputs, &tone[..], &codecs, &ends, coded, &[file]].concat(),
+        dir,
+    );
+}
+
+/// What `ffprobe` prints of an output's video and of its length, the decoded
+/// pictures, and the times of its audio packets.
+fn observed(dir: &Path, output: &str) -> (String, String, Vec<f64>) {
+    let stream = "stream=r_frame_rate,avg_frame_rate,start_time,duration,nb_frames";
+    let shown = format!("format=start_time:{stream}:packet=pts_time,dts_time,duration_time,flags");
+    let video = ["-select_streams", "v", "-show_entries", &shown];
+    let video = probe(dir, &[&video[..], &["-of", "csv", output]].concat());
+    let decoded = ["-select_streams", "v", "-show_entries", "frame=pts_time"];
+    let decoded = probe(dir, &[&decoded[..], &["-of", "csv", output]].concat());
+    let audio = ["-select_streams", "a", "-show_entries", "packet=pts_time"];
+    let audio = probe(dir, &[&audio[..], &["-of", "csv=p=0", output]].concat());
+    let times = audio
+        .lines()
+        .filter_map(|l| l.trim_matches(',').parse().ok());
+    (video, decoded, times.collect())
+}
+
+/// Encodes `file` with both programs to MP4 and Matroska and compares them.
+fn compare(dir: &Path, input: &[&str], file: &str, options: &[&str]) {
+    for kind in ["mp4", "mkv"] {
+        let case = format!("{input:?} {file} {options:?} to {kind}");
+        let options = [&["-c:v", "libx264"], options].concat();
+        let (ours, theirs) = (format!("native.{kind}"), format!("oracle.{kind}"));
+        let _ = std::fs::remove_file(dir.join(&ours));
+        let result = native(dir, input, file, &options, &ours);
+        assert!(result.status.success(), "{case}: {result:?}");
+        ffmpeg(&[input, &["-i", file], &options, &[&theirs]].concat(), dir);
+        let (ours, theirs) = (observed(dir, &ours), observed(dir, &theirs));
+        assert_eq!(ours.0, theirs.0, "{case}");
+        assert_eq!(ours.1, theirs.1, "{case}");
+        assert_eq!(ours.2.is_empty(), theirs.2.is_empty(), "{case}");
+        for (a, b) in [
+            (ours.2.first(), theirs.2.first()),
+            (ours.2.last(), theirs.2.last()),
+        ] {
+            if let (Some(a), Some(b)) = (a, b) {
+                assert!((a - b).abs() <= AUDIO_FRAME + 0.001, "{case}: {a} {b}");
+            }
+        }
+    }
+}
+
+/// Matroska rounds the times of these rates to milliseconds, so its frames
+/// are not evenly spaced.
+#[test]
+fn constant_rates_keep_the_rate_and_times_of_ffmpeg() {
+    let fixture = Fixture::new("matroska-rate");
+    let dir = &fixture.0;
+    for (name, rate) in [
+        ("film", "24"),
+        ("ntsc-film", "24000/1001"),
+        ("ntsc", "30000/1001"),
+        ("thirty", "30"),
+        ("sixty", "60"),
+        ("ten", "10"),
+    ] {
+        let file = format!("{name}.mkv");
+        source(dir, &file, rate, 40, &[], &[]);
+        for audio in [&["-an"][..], &["-c:a", "copy"], &["-c:a", "aac"]] {
+            compare(dir, &[], &file, audio);
+        }
+    }
+}
+
+#[test]
+fn the_shortest_files_keep_every_frame() {
+    let fixture = Fixture::new("matroska-short");
+    let dir = &fixture.0;
+    for frames in 1..=3 {
+        for rate in ["24000/1001", "30"] {
+            source(dir, "short.mkv", rate, frames, &[], &["-bf", "0"]);
+            compare(dir, &[], "short.mkv", &["-an"]);
+        }
+    }
+    // The sound starts last, and FFmpeg takes its start for the file's.
+    let late = ["-itsoffset", "0.01"];
+    source(dir, "late-sound.mkv", "30", 5, &late, &["-bf", "0"]);
+    compare(dir, &[], "late-sound.mkv", &["-an"]);
+}
+
+/// A copy from MP4 can state a frame duration that the frames do not have,
+/// and a file can start late or leave out frames.
+#[test]
+fn times_that_are_not_even_match_ffmpeg() {
+    let fixture = Fixture::new("matroska-uneven");
+    let dir = &fixture.0;
+    source(dir, "short-last.mp4", "10", 20, &[], &[]);
+    let trimmed = ["-i", "short-last.mp4", "-c", "copy", "-t", "1.55"];
+    ffmpeg(&[&trimmed[..], &["stated.mkv"]].concat(), dir);
+    let late = ["-output_ts_offset", "1.5"];
+    source(dir, "late.mkv", "30000/1001", 40, &[], &late);
+    let gap = [
+        "-vf",
+        "select=not(between(n\\,9\\,14)+eq(n\\,44))",
+        "-fps_mode",
+        "vfr",
+    ];
+    source(dir, "gap.mkv", "25", 40, &[], &gap);
+    for file in ["stated.mkv", "late.mkv", "gap.mkv"] {
+        for audio in [&["-an"][..], &["-c:a", "copy"]] {
+            compare(dir, &[], file, audio);
+        }
+    }
+}
+
+#[test]
+fn seeks_limits_and_rates_match_ffmpeg() {
+    let fixture = Fixture::new("matroska-window");
+    let dir = &fixture.0;
+    source(dir, "film.mkv", "24000/1001", 60, &[], &[]);
+    source(
+        dir,
+        "thirty.mkv",
+        "30",
+        60,
+        &[],
+        &["-output_ts_offset", "0.7"],
+    );
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["-ss", "0.35"], &[]),
+        (&[], &["-ss", "0.35"]),
+        (&[], &["-t", "0.7"]),
+        (&[], &["-to", "0.7"]),
+        (&["-to", "0.7"], &[]),
+        (&["-ss", "0.35", "-t", "0.5"], &[]),
+        (&["-ss", "0.35"], &["-t", "0.5"]),
+        (&[], &["-ss", "0.35", "-to", "0.9"]),
+        (&[], &["-frames:v", "3"]),
+        (&[], &["-r", "25"]),
+        (&[], &["-r", "60"]),
+        (&[], &["-r", "12"]),
+        (&["-ss", "0.35"], &["-r", "12"]),
+    ];
+    for file in ["film.mkv", "thirty.mkv"] {
+        for (input, output) in cases {
+            compare(dir, input, file, &[*output, &["-an"]].concat());
+        }
+    }
+    compare(dir, &["-ss", "0.35"], "film.mkv", &["-c:a", "aac"]);
+    compare(dir, &[], "film.mkv", &["-t", "0.7", "-c:a", "aac"]);
+}

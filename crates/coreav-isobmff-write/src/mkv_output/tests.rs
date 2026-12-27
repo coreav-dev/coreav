@@ -78,6 +78,7 @@ impl Fixture {
                 samples: &self.samples,
                 last_duration: self.last_duration,
                 own_timeline: None,
+                clock: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,

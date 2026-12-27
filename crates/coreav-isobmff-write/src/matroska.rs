@@ -714,6 +714,9 @@ fn remux<S: Source, R: Source, W: Write>(
             clock.finish(&segment)?;
         }
     }
+    let origin_ns = (replacement.as_ref())
+        .and_then(|r| r.clock)
+        .map_or(0, |clock| i128::from(clock.origin_ns));
     // A stream that turned out to have a problem, no samples or no
     // parameter sets cannot be written.
     let mut kept = Vec::new();
@@ -724,6 +727,9 @@ fn remux<S: Source, R: Source, W: Write>(
         match (plan.replaced, &replacement, &audio) {
             (Some(Replaced::Video), Some(r), _) => {
                 plan.entry = r.sample_entry.to_vec();
+                if let Some(clock) = r.clock {
+                    plan.timescale = rate_timescale(clock.num);
+                }
                 plan.timing = Some(replaced_timing(&segment, plan.timescale, r)?);
                 kept.push(plan);
                 continue;
@@ -758,7 +764,9 @@ fn remux<S: Source, R: Source, W: Write>(
             None
         };
         if reason.is_none() {
-            match sample_entry(track, &plan).and_then(|entry| Ok((entry, timing(track, &plan)?))) {
+            match sample_entry(track, &plan)
+                .and_then(|entry| Ok((entry, timing(track, &plan, origin_ns)?)))
+            {
                 Ok((entry, times)) => {
                     plan.entry = entry;
                     plan.timing = Some(times);
@@ -805,10 +813,12 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     }
 
-    let movie_timescale = match &audio {
-        Some(a) => crate::remux::lcm(video_timescale(&segment), a.timescale)
+    let clock = replacement.as_ref().and_then(|r| r.clock);
+    let movie_timescale = match (&audio, clock) {
+        (_, Some(clock)) => rate_movie_timescale(clock.num, &kept),
+        (Some(a), None) => crate::remux::lcm(video_timescale(&segment), a.timescale)
             .unwrap_or(video_timescale(&segment)),
-        None => video_timescale(&segment),
+        (None, None) => video_timescale(&segment),
     };
     let mut muxer = Muxer::new(
         FileType {
@@ -919,7 +929,13 @@ fn remux<S: Source, R: Source, W: Write>(
             }
             None => muxer.set_edits(
                 id,
-                edits(timing, media_duration, plan.timescale, movie_timescale)?,
+                edits(
+                    timing,
+                    media_duration,
+                    plan.timescale,
+                    movie_timescale,
+                    replaced.is_some_and(|r| r.clock.is_some()),
+                )?,
             )?,
         }
         tracks.push(MatroskaRemuxTrack {
@@ -1270,13 +1286,23 @@ fn replaced_timing<R>(
     replacement: &Replacement<'_, R>,
 ) -> Result<Timing, MatroskaRemuxError> {
     let bad = |reason| MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason });
-    let scale = i128::from(segment.timestamp_scale);
+    let scale = match replacement.clock {
+        None => i128::from(segment.timestamp_scale),
+        Some(clock) => i128::from(timescale / clock.num.max(1)),
+    };
     let to_ticks = |v: i64| -> Result<i128, MatroskaRemuxError> {
-        let ns = i128::from(v).saturating_mul(scale);
+        let scaled = i128::from(v).saturating_mul(scale);
+        let ns = match replacement.clock {
+            None => scaled,
+            Some(_) => scaled.saturating_mul(1_000_000_000) / i128::from(timescale),
+        };
         if ns.unsigned_abs() > u128::from(MAX_TIME_NS) {
             return Err(bad("a time beyond the range this remux keeps (146 years)"));
         }
-        Ok(ticks(ns, timescale))
+        Ok(match replacement.clock {
+            None => ticks(ns, timescale),
+            Some(_) => scaled,
+        })
     };
     let samples = replacement.samples;
     let mut times: Vec<(i128, i128)> = Vec::new();
@@ -1299,11 +1325,11 @@ fn replaced_timing<R>(
         }
         times.push((dts, pts));
     }
-    let last_duration = ticks(
-        i128::from(replacement.last_duration).saturating_mul(scale),
-        timescale,
-    )
-    .max(1);
+    let last_duration = i128::from(replacement.last_duration).saturating_mul(scale);
+    let last_duration = match replacement.clock {
+        None => ticks(last_duration, timescale).max(1),
+        Some(_) => last_duration,
+    };
     let u32_of = |v: i128| u32::try_from(v).map_err(|_| bad("a sample lasts too long for MP4"));
     let mut out = Vec::with_capacity(times.len());
     for (i, (d, p)) in times.iter().enumerate() {
@@ -1353,6 +1379,30 @@ fn video_timescale(segment: &Segment) -> u32 {
     } else {
         FALLBACK_TIMESCALE
     }
+}
+
+/// The media timescale of frames at a rate of numerator `num`: it doubled
+/// until it reaches 10,000, as FFmpeg does.
+fn rate_timescale(num: u32) -> u32 {
+    let mut timescale = num.max(1);
+    while timescale < 10_000 {
+        timescale *= 2;
+    }
+    timescale
+}
+
+/// The movie timescale beside frames at a rate of numerator `num`: as FFmpeg
+/// has it, the least common multiple of that and the audio's timescales, and
+/// at least 1,000.
+fn rate_movie_timescale(num: u32, plans: &[Plan]) -> u32 {
+    let audio = plans.iter().filter(|plan| plan.media == Media::Audio);
+    audio
+        .fold(num, |all, plan| {
+            crate::remux::lcm(all, plan.timescale)
+                .filter(|all| i32::try_from(*all).is_ok())
+                .unwrap_or(all)
+        })
+        .max(1_000)
 }
 
 /// The first pass: every packet once, keeping a record per kept sample.
@@ -1795,9 +1845,11 @@ fn ticks(ns: i128, timescale: u32) -> i128 {
 
 /// The output times of a stream; a stream of which nothing would be
 /// presented (all priming, trimming or before time 0) cannot be written,
-/// because an empty edit list would present all of it.
-fn timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError> {
-    let timing = stream_timing(track, plan)?;
+/// because an empty edit list would present all of it. The output starts at the
+/// segment's time `origin_ns`.
+fn timing(track: &Track, plan: &Plan, origin_ns: i128) -> Result<Timing, MatroskaRemuxError> {
+    let mut timing = stream_timing(track, plan)?;
+    timing.start_ns -= origin_ns;
     let mut first = i128::from(timing.media_time);
     if timing.start_ns < 0 {
         first += ticks(-timing.start_ns, plan.timescale);
@@ -1990,12 +2042,15 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
 
 /// The edit list: an empty edit up to the track's start on the segment's
 /// timeline, then the media from its first presented instant to the end of
-/// its presentation. Left out when it would only restate the media.
+/// its presentation. Left out when it would only restate the media. The start
+/// and the duration are rounded to the nearest tick of the movie, or
+/// `outward`, down and up, as FFmpeg does.
 fn edits(
     timing: &Timing,
     media_duration: u64,
     timescale: u32,
     movie_timescale: u32,
+    outward: bool,
 ) -> Result<Vec<Edit>, coreav_isobmff::Error> {
     let overflow = || coreav_isobmff::Error::Overflow { offset: 0 };
     let mut media_time = i128::from(timing.media_time);
@@ -2011,7 +2066,12 @@ fn edits(
         return Ok(Vec::new());
     }
     let mut list = Vec::new();
-    let empty = ticks(start, movie_timescale);
+    let empty = if outward {
+        // `start_ns` is rounded itself.
+        (start + 1).saturating_mul(i128::from(movie_timescale)) / 1_000_000_000
+    } else {
+        ticks(start, movie_timescale)
+    };
     if empty > 0 {
         list.push(Edit {
             duration: u64::try_from(empty).map_err(|_| overflow())?,
@@ -2019,10 +2079,11 @@ fn edits(
             rate: Edit::UNIT_RATE,
         });
     }
-    let duration = round_div(
-        presented.saturating_mul(i128::from(movie_timescale)),
-        i128::from(timescale),
-    );
+    let mut scaled = presented.saturating_mul(i128::from(movie_timescale));
+    if outward {
+        scaled = scaled.saturating_add(i128::from(timescale / 2));
+    }
+    let duration = round_div(scaled, i128::from(timescale));
     list.push(Edit {
         duration: u64::try_from(duration).map_err(|_| overflow())?,
         media_time: i64::try_from(media_time).map_err(|_| overflow())?,
@@ -2611,6 +2672,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_frame_rate_gives_the_timescales_ffmpeg_writes() {
+        let rates = [24, 25, 30, 24_000, 9_999, u32::MAX];
+        let scales = [12_288, 12_800, 15_360, 24_000, 19_998, u32::MAX];
+        assert_eq!(rates.map(rate_timescale), scales);
+        assert_eq!(rate_movie_timescale(24, &[]), 1_000);
+        assert_eq!(rate_movie_timescale(24_000, &[]), 24_000);
+    }
+
+    #[test]
     fn languages() {
         assert_eq!(&language("ger"), b"deu");
         assert_eq!(&language("eng"), b"eng");
@@ -2631,7 +2701,7 @@ mod tests {
             media_time: 2,
             end: 102,
         };
-        let e = edits(&t, 100, 1000, 1000).unwrap();
+        let e = edits(&t, 100, 1000, 1000, false).unwrap();
         assert_eq!(
             e,
             vec![Edit {
@@ -2648,7 +2718,7 @@ mod tests {
             media_time: 312,
             end: 48_000 - 120,
         };
-        let e = edits(&t, 48_000, 48_000, 1000).unwrap();
+        let e = edits(&t, 48_000, 48_000, 1000, false).unwrap();
         assert_eq!(
             e[0],
             Edit {
@@ -2666,7 +2736,7 @@ mod tests {
             media_time: 0,
             end: 100,
         };
-        assert!(edits(&t, 100, 1000, 1000).unwrap().is_empty());
+        assert!(edits(&t, 100, 1000, 1000, false).unwrap().is_empty());
         // Padding at the end alone needs an edit.
         let t = Timing {
             samples: Vec::new(),
@@ -2674,7 +2744,7 @@ mod tests {
             media_time: 0,
             end: 90,
         };
-        assert_eq!(edits(&t, 100, 1000, 1000).unwrap()[0].duration, 90);
+        assert_eq!(edits(&t, 100, 1000, 1000, false).unwrap()[0].duration, 90);
         // Starting before time 0 skips into the media.
         let t = Timing {
             samples: Vec::new(),
@@ -2682,7 +2752,7 @@ mod tests {
             media_time: 0,
             end: 1000,
         };
-        assert_eq!(edits(&t, 1000, 1000, 1000).unwrap()[0].media_time, 7);
+        assert_eq!(edits(&t, 1000, 1000, 1000, false).unwrap()[0].media_time, 7);
     }
 
     #[test]

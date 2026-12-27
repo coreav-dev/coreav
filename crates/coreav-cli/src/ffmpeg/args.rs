@@ -1786,11 +1786,12 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     || matches!((later, spec), (Spec::Kind(a, None), Spec::Kind(b, _)) if a == b)
             })
         });
-    let encoded_limit = command.muxer == Muxer::Mp4
+    let encoded_limit = matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
         && !copied
         && command.frames
             == (FrameOptions {
                 limit: command.frames.limit,
+                rate: command.frames.rate,
                 ..FrameOptions::default()
             });
     if !command.muxer.frames() && command.frames != FrameOptions::default() && !encoded_limit {

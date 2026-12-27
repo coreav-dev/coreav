@@ -52,8 +52,8 @@ pub use audio::{AudioSummary, OpusAudio};
 pub use coreav_frame::PixelFormat;
 pub use pcm::{PcmAudio, PcmWriter};
 pub use pipeline::{
-    AudioMode, Error, OutputLimit, OutputStart, Remuxed, SourceKind, Summary, TranscodeOptions,
-    VideoSummary, transcode,
+    AudioMode, Error, Numbered, OutputLimit, OutputStart, Place, Remuxed, SourceKind, Summary,
+    TranscodeOptions, VideoSummary, transcode,
 };
 pub use scale::{Scale, Side, parse_scale};
 

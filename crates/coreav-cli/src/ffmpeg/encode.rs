@@ -23,8 +23,8 @@ use super::args::{AudioEncoder, Codec, Command, Encoding};
 use super::{NotNative, Refusal, Stop, TranscodeJob};
 use crate::error::Failure;
 use crate::fallback::Reason;
-use crate::ffprobe::Stream;
 use crate::ffprobe::model::{Unit, Value};
+use crate::ffprobe::{Report, Stream};
 use crate::output::{self, WriteFailure};
 use crate::strict_safe::{Encoder, StrictSafe};
 use crate::transcode::{self, Request};
@@ -555,20 +555,8 @@ pub fn request(
                 seconds.map(|s| coreav_transcode::OutputStart::Output(whole_micros(s)))
             }
         },
-        limit: match (
-            command.frames.limit,
-            command.duration,
-            command.input_duration,
-        ) {
-            (Some(frames), _, _) => Some(coreav_transcode::OutputLimit::Frames(frames)),
-            (None, Some(seconds), _) => Some(coreav_transcode::OutputLimit::Duration(
-                whole_micros(seconds),
-            )),
-            (None, None, Some(seconds)) => Some(coreav_transcode::OutputLimit::InputDuration(
-                whole_micros(seconds),
-            )),
-            (None, None, None) => None,
-        },
+        limit: limit(command).ok_or(Refusal::not_native("a time CoreAV cannot represent"))?,
+        numbered: None,
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
                 .as_deref()
@@ -590,6 +578,31 @@ pub fn request(
         threads,
         timeout: super::ENCODE_LIMIT.as_secs(),
         strict_safe,
+    })
+}
+
+/// Where the output ends before its source; the outer `None` is an overflow.
+fn limit(command: &Command) -> Option<Option<coreav_transcode::OutputLimit>> {
+    use coreav_transcode::OutputLimit;
+    if let Some(frames) = command.frames.limit {
+        return Some(Some(OutputLimit::Frames(frames)));
+    }
+    let before = |seek: Option<Rational>, until: Option<Rational>| match until {
+        Some(until) => {
+            let from = seek.map_or(Rational::from_int(0), whole_micros);
+            let less = Rational::new(from.num.checked_neg()?, from.den)?;
+            Some(Some(whole_micros(until).checked_add(less)?))
+        }
+        None => Some(None),
+    };
+    let until = before(command.seek, command.until)?;
+    let input_until = before(command.input_seek, command.input_until)?;
+    let duration = command.duration.map(whole_micros).or(until);
+    let input_duration = command.input_duration.map(whole_micros).or(input_until);
+    Some(match (duration, input_duration) {
+        (Some(seconds), _) => Some(OutputLimit::Duration(seconds)),
+        (None, Some(seconds)) => Some(OutputLimit::InputDuration(seconds)),
+        (None, None) => None,
     })
 }
 
@@ -816,11 +829,12 @@ fn evenly_spaced(mut pts: Vec<i64>) -> bool {
 /// and, for Matroska output, copied audio the writer cannot map.
 pub(super) fn check_source(
     command: &Command,
+    report: &Report,
     video: usize,
     audio: &[usize],
     reordered: bool,
     input: &Path,
-) -> Result<(), Stop> {
+) -> Result<Option<coreav_transcode::Numbered>, Stop> {
     // The Matroska writer refuses an unmappable copied audio description
     // only while writing, which is after the video encoder has run. Ask it
     // first, and keep that refusal: the same error, before any encoder.
@@ -838,7 +852,7 @@ pub(super) fn check_source(
         &ThumbnailOptions::at(Rational::from_int(0)),
     ) else {
         // The pipeline reads the stream the same way, and reports its error.
-        return Ok(());
+        return Ok(None);
     };
     if stream.stream_index != video {
         return Err(Refusal::not_native(
@@ -882,6 +896,29 @@ pub(super) fn check_source(
         )
         .into());
     }
+    let numbered = super::frames::numbered(command, report, &stream);
+    if numbered.is_some() {
+        return Ok(numbered);
+    }
+    let placed = [command.input_until, command.until, command.frames.rate];
+    if stream.container == coreav_thumbnail::Container::Matroska
+        && (placed.iter().any(Option::is_some)
+            || command.input_seek.or(command.seek).is_some()
+            || command.input_duration.or(command.duration).is_some()
+            || command.frames.limit.is_some())
+    {
+        return Err(Refusal::not_native(
+            "a seek, a limit or -r on a Matroska video of unknown rate, or one that leaves no frame",
+        )
+        .into());
+    }
+    let late = report.streams.get(video).and_then(Stream::start_pts);
+    if !command.encoding.passthrough && late.is_some_and(|start| start != 0) {
+        return Err(Refusal::not_native(
+            "a video of unknown rate that does not start at time 0, without -fps_mode passthrough",
+        )
+        .into());
+    }
     let presented = stream
         .packets
         .iter()
@@ -895,7 +932,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or
@@ -903,16 +940,17 @@ pub(super) fn check_source(
 /// (`audio_encoder`), or decodes it to PCM (`pcm`).
 pub fn write(
     command: &Command,
+    report: &Report,
     job: &TranscodeJob,
     encoder: Encoder,
     strict_safe: StrictSafe,
 ) -> Result<serde_json::Value, Stop> {
     write_inner(
         command,
+        report,
         job,
         encoder,
         strict_safe,
-        None,
         None,
         #[cfg(feature = "native-h264-encoder")]
         None,
@@ -921,15 +959,16 @@ pub fn write(
 
 pub(super) fn write_inner(
     command: &Command,
+    report: &Report,
     job: &TranscodeJob,
     encoder: Encoder,
     strict_safe: StrictSafe,
-    audio: Option<&Stream>,
     capture: Option<&Path>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<super::native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
     let started = Instant::now();
     let mut request = request(command, job, encoder, strict_safe)?;
+    let audio = (job.audio.first()).and_then(|&stream| report.streams.get(stream));
     if let (Some(opus), Some(source)) = (request.opus.as_mut(), audio) {
         opus.options = opus_options(command, source)?;
     }
@@ -964,7 +1003,7 @@ pub(super) fn write_inner(
     } else {
         &job.audio[..]
     };
-    check_source(command, job.video, copied, job.reordered, input)?;
+    let numbered = check_source(command, report, job.video, copied, job.reordered, input)?;
     let this = std::env::current_exe()
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
@@ -975,6 +1014,7 @@ pub(super) fn write_inner(
             .as_ref()
             .map(|plan| super::raw_audio::spool(command, plan, &path))
             .transpose()?,
+        numbered,
         ..request
     };
     let write = |out: &mut dyn std::io::Write| {
@@ -1280,7 +1320,7 @@ mod tests {
         std::fs::write(&path, av_movie_with(audio_entry(b"sowt"), false)).unwrap();
         let args = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "copy", "out.mkv"].map(String::from);
         let command = super::super::args::parse(&args).unwrap();
-        let checked = check_source(&command, 0, &[1], false, &path);
+        let checked = check_source(&command, &Report::default(), 0, &[1], false, &path);
         match checked {
             Err(Stop::Refused(Refusal::NotNative(refusal))) => {
                 assert!(
@@ -1291,7 +1331,7 @@ mod tests {
                     refusal.message
                 );
             }
-            Ok(()) => panic!("expected a refusal before encode"),
+            Ok(_) => panic!("expected a refusal before encode"),
             Err(_) => panic!("expected the writer's mapping refusal"),
         }
         std::fs::remove_dir_all(&dir).unwrap();

@@ -208,6 +208,47 @@ pub fn copied_audio<S: Source>(source: &mut S, streams: &[usize]) -> Result<(), 
     }
 }
 
+/// Refuses, before an encoder starts, an output of more packets than
+/// [`write_output`] takes: those it copies of `options`' streams, and
+/// `encoded` more. Its other failures stay its own.
+pub fn packets_fit<S: Source>(
+    source: &mut S,
+    options: &OutputOptions<'_>,
+    encoded: usize,
+    limits: &Limits,
+    mkv_limits: &coreav_mkv::Limits,
+) -> Result<(), Error> {
+    let mut total = encoded;
+    charge(total, mkv_limits)?;
+    let mut metadata = MetadataBudget {
+        used: 0,
+        limit: mkv_limits.max_retained_bytes,
+    };
+    let copied = if options.streams.as_ref().is_some_and(Vec::is_empty) {
+        Ok(Vec::new())
+    } else if options.matroska_source {
+        source::matroska(source, options, mkv_limits, &[], &mut total, &mut metadata)
+    } else {
+        let options = source::IsoOptions {
+            output: options,
+            preserve_opus_edit: false,
+        };
+        source::isobmff(
+            source,
+            options,
+            limits,
+            mkv_limits,
+            &[],
+            &mut total,
+            &mut metadata,
+        )
+    };
+    match copied {
+        Err(error @ Error::LimitExceeded { .. }) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Plans selected tracks and replacements, then streams their payloads to
 /// the output. Media stays in its original source or encoder spool.
 pub fn write_output<S: Source, R: Source, W: Write>(
@@ -336,6 +377,14 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         if let Some(v) = &replacements.video
             && v.stream_index == t.index
         {
+            if let Some(clock) = v.clock {
+                if !options.matroska_source {
+                    return Err(unsupported(
+                        "a replacement with a frame rate in an MP4 source",
+                    ));
+                }
+                t.time_base = Rational::new(1, u64::from(clock.num)).ok_or_else(overflow)?;
+            }
             let mut offset = 0u64;
             for (sample, duration) in replace::durations(v.samples, v.last_duration) {
                 let pts = t.presentation_ns(sample.presentation_time)?;
@@ -370,8 +419,18 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     ));
                 }
                 t.header.default_duration_ns = Some(cadence.default_duration_ns);
+                let longer = v.clock.is_some_and(|clock| clock.den != v.last_duration);
+                let last = presented.last().copied().filter(|_| longer);
                 for packet in &mut t.packets {
-                    packet.packet.duration_ns = None;
+                    packet.packet.duration_ns = match packet.packet.duration_ns {
+                        Some(ns) if last == Some(packet.packet.pts_ns) => Some(
+                            u64::try_from(milliseconds(
+                                i64::try_from(ns).map_err(|_| overflow())?,
+                            )?)
+                            .map_err(|_| overflow())?,
+                        ),
+                        _ => None,
+                    };
                 }
             } else {
                 cadence(t);
@@ -510,7 +569,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         }
     }
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
-    let (metadata, left_out) = options.metadata.as_ref().map_or_else(
+    let (mut metadata, left_out) = options.metadata.as_ref().map_or_else(
         || Ok(Default::default()),
         |source| {
             let doc_type = options.doc_type;
@@ -524,6 +583,13 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             )
         },
     )?;
+    if replacements
+        .video
+        .as_ref()
+        .is_some_and(|v| v.clock.is_some())
+    {
+        metadata.duration_ns = whole_end(&headers, &packets)?;
+    }
     let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
         &packets,
@@ -576,6 +642,27 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         tracks: summaries,
         left_out,
     })
+}
+
+/// The end of the last packet as FFmpeg counts it: from block times, which
+/// include the codec's delay, and durations without padding, each rounded to a
+/// millisecond.
+fn whole_end(headers: &[Track], packets: &[Packet]) -> Result<Option<u64>, Error> {
+    let mut end = 0;
+    for packet in packets {
+        let header = headers.get(packet.track).ok_or_else(overflow)?;
+        let Some(duration) = packet.duration_ns.or(header.default_duration_ns) else {
+            return Ok(None);
+        };
+        let whole = |ns: Option<i64>| ns.ok_or_else(overflow).and_then(milliseconds);
+        let delay = i64::try_from(header.codec_delay_ns).ok();
+        let start = whole(delay.and_then(|delay| packet.pts_ns.checked_add(delay)))?;
+        let padding = packet.discard_padding_ns.unwrap_or(0).max(0);
+        let shown = i64::try_from(duration).ok();
+        let shown = whole(shown.and_then(|duration| duration.checked_sub(padding)))?;
+        end = end.max(start.checked_add(shown).ok_or_else(overflow)?);
+    }
+    Ok(u64::try_from(end).ok())
 }
 
 /// The source's tags, chapters and flags as the pinned FFmpeg copies them, and

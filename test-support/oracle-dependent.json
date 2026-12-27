@@ -606,5 +606,11 @@
     "flac_names_and_writes_the_oracles_layouts",
     "raw_samples_of_two_other_speakers_stay_native",
     "speakers_stated_in_mp4_count"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_matroska_rate.rs": [
+    "constant_rates_keep_the_rate_and_times_of_ffmpeg",
+    "seeks_limits_and_rates_match_ffmpeg",
+    "the_shortest_files_keep_every_frame",
+    "times_that_are_not_even_match_ffmpeg"
   ]
 }

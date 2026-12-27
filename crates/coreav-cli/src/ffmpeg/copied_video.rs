@@ -446,7 +446,10 @@ fn encode_and_copy(
         let encoder = super::encode::encoder(job, strict_safe)?;
         let request = super::encode::request(command, job, encoder, strict_safe)?;
         let input = Path::new(&command.input);
-        super::encode::check_source(command, job.video, &[], job.reordered, input)?;
+        let report = reports
+            .get(video.input)
+            .ok_or_else(|| Refusal::not_native("an input that was not read"))?;
+        super::encode::check_source(command, report, job.video, &[], job.reordered, input)?;
         // The encode keeps the clock of its source, or a multiple of it.
         let other = probe(open(video.input)?)?;
         options.movie_timescale = Some(common_timescale(movie.timescale, other.timescale)?);
