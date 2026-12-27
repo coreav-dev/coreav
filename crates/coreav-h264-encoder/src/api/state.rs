@@ -612,11 +612,14 @@ fn choosing_the_transform_size_refuses_no_macroblock_that_fits_without_it() {
                     .collect()
             })
             .collect();
-        for main in [true, false] {
+        let [without, with] = [true, false].map(|main| {
             crate::tests::MAIN_PROFILE.set(main);
             let nals = coded(&frames, settings_of(32, 32, qp, 250), 1_000_000, |_| ());
-            assert_eq!(decoded_pictures(&nals.unwrap()).len(), 2, "{seed} {main}");
-        }
+            decoded_pictures(&nals.unwrap())
+        });
+        assert_eq!(with.len(), 2, "{seed}");
+        // It is coded as without the transform, not coarser or for size.
+        assert!(with[0] == without[0], "{seed}");
     }
 }
 

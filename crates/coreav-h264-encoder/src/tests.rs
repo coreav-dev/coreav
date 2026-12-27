@@ -1335,6 +1335,15 @@ fn thread_counts_preserve_streams_reconstruction_and_sequence_rollback() {
     }
 }
 
+fn xorshift_bytes(mut state: u32) -> impl Iterator<Item = u8> {
+    std::iter::repeat_with(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 24) as u8
+    })
+}
+
 fn slice_qp(nal: &[u8]) -> u8 {
     let mut r = nal_reader(nal);
     r.ue();
@@ -2055,7 +2064,10 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
-    for kind in [0, 4] {
+    // Where macroblocks choose their transform size, a group past a limit is
+    // coded coarser before it fails.
+    for (kind, main, share) in [(0, true, 1), (4, true, 1), (0, false, 4), (4, false, 4)] {
+        MAIN_PROFILE.set(main);
         let frames: Vec<_> = (0..8)
             .map(|t| moving_frame(kind, width, height, t))
             .collect();
@@ -2074,7 +2086,7 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
                 None => encoder.finish(),
             };
             for coded in 0..units.len() {
-                let allowed = total + units[..coded].iter().map(size).sum::<u64>();
+                let allowed = total + units[..coded].iter().map(size).sum::<u64>() / share;
                 let motion = encoder.previous_motion.clone();
                 encoder.limits.total_bytes = allowed;
                 assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
@@ -2102,7 +2114,53 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
 }
 
 #[test]
+fn a_picture_after_pictures_with_the_8x8_transform_fits_where_it_fits_after_others() {
+    let (width, height) = (48, 48);
+    let mut larger = 0;
+    for case in 0..256 {
+        let mut s = settings(width, height, [10, 14, 20, 26][case % 4]);
+        s.gop = Gop::Fixed { idr_interval: 250 };
+        s.deblocking = Deblocking::Disabled;
+        let mut frames: Vec<_> = (0..2 + case % 3)
+            .map(|t| moving_frame([0, 2, 5, 3][case / 4 % 4], width, height, t))
+            .collect();
+        let noisy = frames.last_mut().unwrap();
+        for (sample, noise) in noisy.iter_mut().zip(xorshift_bytes(case as u32 + 1)) {
+            *sample = sample.saturating_add(noise % (8 + case as u8 % 64));
+        }
+        let encode = |cap: usize| -> Result<Vec<AccessUnit>> {
+            let limits = Limits {
+                access_unit_bytes: cap,
+                ..Limits::default()
+            };
+            let mut encoder = Encoder::with_threads(s, limits, 1)?;
+            let mut units = Vec::new();
+            for raw in &frames {
+                units.extend(encoder.encode(raw_picture(raw, width, height))?);
+            }
+            units.extend(encoder.finish()?);
+            Ok(units)
+        };
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+        let largest = |units: &[AccessUnit]| units.iter().map(size).max().unwrap();
+        MAIN_PROFILE.set(true);
+        let without = encode(1_000_000);
+        MAIN_PROFILE.set(false);
+        let Ok(without) = without else {
+            continue;
+        };
+        let cap = largest(&without);
+        larger += usize::from(largest(&encode(1_000_000).unwrap()) > cap);
+        let units = encode(cap).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(largest(&units) <= cap, "{case}");
+    }
+    assert!(larger > 10, "{larger}");
+}
+
+#[test]
 fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
+    // Without a choice of transform size, no coarser attempt follows the first.
+    MAIN_PROFILE.set(true);
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
@@ -2827,30 +2885,34 @@ fn a_failed_split_of_a_waiting_run_changes_no_sequence_state() {
         Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
         None => encoder.finish(),
     };
-    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
-    let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
-    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
-    let (mut total, mut splits) = (0, 0);
-    for t in 0..=frames.len() {
-        let expected = call(&mut control, t).unwrap();
-        if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
-            splits += 1;
+    for (main, share) in [(true, 1), (false, 4)] {
+        MAIN_PROFILE.set(main);
+        let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+        let (mut total, mut splits) = (0, 0);
+        for t in 0..=frames.len() {
+            let expected = call(&mut control, t).unwrap();
+            if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
+                splits += 1;
+            }
+            for coded in 0..expected.len() {
+                encoder.limits.total_bytes =
+                    total + expected[..coded].iter().map(size).sum::<u64>() / share;
+                assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
+                encoder.limits.total_bytes = Limits::default().total_bytes;
+            }
+            let units = call(&mut encoder, t).unwrap();
+            assert_eq!(units.len(), expected.len());
+            for (a, b) in units.iter().zip(&expected) {
+                assert_eq!(a.nals, b.nals);
+                assert_eq!(a.reconstruction, b.reconstruction);
+                assert_eq!(a.presentation, b.presentation);
+                total += size(a);
+            }
         }
-        for coded in 0..expected.len() {
-            encoder.limits.total_bytes = total + expected[..coded].iter().map(size).sum::<u64>();
-            assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
-            encoder.limits.total_bytes = Limits::default().total_bytes;
-        }
-        let units = call(&mut encoder, t).unwrap();
-        assert_eq!(units.len(), expected.len());
-        for (a, b) in units.iter().zip(&expected) {
-            assert_eq!(a.nals, b.nals);
-            assert_eq!(a.reconstruction, b.reconstruction);
-            assert_eq!(a.presentation, b.presentation);
-            total += size(a);
-        }
+        assert!(splits > 0);
     }
-    assert!(splits > 0);
 }
 
 #[test]
