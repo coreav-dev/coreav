@@ -935,29 +935,35 @@ An inter macroblock whose partitions are all 8x8 or larger now chooses between t
 - With `transform_8x8_mode_flag` set, every I_NxN macroblock and every inter macroblock with luma levels that could use the transform carries one more flag. That bit can push a macroblock past the 3,200 bits of clause A.3.1, or a picture past the caller's access-unit cap, although both fit without the transform. A group that passes a limit is therefore coded again without the transform before anything else is tried, with picture parameter sets that do not allow it, and the attempts for size keep it off.
 - Such a picture can still be a little larger than in a Main stream, because its reference pictures were coded with the transform. When no grouping fits, the call therefore runs once more with the coarser retry that kept flashes brought: a P picture and its B pictures take the QP offset of 6, and if that is not enough, as for an outer B picture, which always has it, another 3. Only pictures that would otherwise be refused get coarser. This also codes pictures that a Main stream refuses.
 - A sequence that may use the transform carries four picture parameter sets: 0 (CABAC) and 3 (CAVLC) allow the transform, 1 (CAVLC) and 2 (CABAC) do not. A picture coded without the transform is never larger than in a Main stream with the same reference pictures: with set 1 the slice header has the same length, and set 2 leaves out the deblocking syntax, which is worth more than the longer set number. Without deblocking, set 2 has to name it and costs two bits.
-- The parameter sets share the access unit of an IDR picture and are about 9 bytes longer than in a Main stream. An IDR picture that would fit but for them is quantized 6 steps coarser, which costs quality in that picture but refuses nothing at the default cap. With caps below 100 bytes, or from QP 48, where little or nothing coarser exists, such a picture can be refused. The largest 1920x1080 picture found at QP 51, black and white noise, takes 892,000 bytes, below the default cap.
+- The parameter sets share the access unit of an IDR picture and are about 9 bytes longer than in a Main stream. An IDR picture that would fit but for them is quantized 6 steps coarser, which costs quality in that picture but refuses nothing at the default cap. With caps of up to little more than 100 bytes, or from QP 47, where little or nothing coarser exists, such a picture can be refused. The largest 1920x1080 picture found at QP 51, black and white noise, takes 892,000 bytes, below the default cap.
 
 BD-rate against main, weighted over the planes, at QP 22, 28, 34 and 40, percent:
 
 | IDR interval | A | B | C | D | E | Mean |
 |---:|---:|---:|---:|---:|---:|---:|
-| 250 | +0.05 | 0.00 | −2.15 | −1.89 | −3.02 | −1.40 |
-| 32 | +0.04 | 0.00 | −1.02 | −1.45 | −2.84 | −1.05 |
+| 250 | +0.08 | +0.12 | −2.03 | −1.87 | −3.02 | −1.34 |
+| 32 | +0.10 | +0.13 | −0.85 | −1.42 | −2.83 | −0.97 |
 
-No plane loses more than 0.5%. Encoding time against main, geometric mean over the five inputs at QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at the default thread count:
+The largest loss of a single plane is 0.13% (Y of B at 32). The longer parameter sets cost 16 bytes per IDR picture with start codes, 0.06 and 0.08 points of the means. Against x264 medium with PSNR tuning, at one thread, the weighted mean is +0.7% at 250 and +2.8% at 32.
+
+Encoding time against main, whole calls, mean over the five inputs at QP 22 and 28, in three runs of the reference workflow with five calls per arm and cell:
 
 | IDR interval | Host | One thread | Default threads |
 |---:|---|---:|---:|
-| 250 | EPYC 9V45 | 1.013 | 1.020 |
-| 250 | EPYC 9V45, a second job | 1.000 | 1.010 |
-| 32 | EPYC 9V74 | 1.015 | 1.020 |
-| 32 | EPYC 9V45 | 1.010 | 1.019 |
+| 250 | Xeon 8573C | 1.014 | 1.016 |
+| 250 | Xeon 8573C | 1.016 | 1.019 |
+| 250 | EPYC 9V45 | 1.026 | 1.031 |
+| 32 | EPYC 7763 | 1.015 | 1.012 |
+| 32 | Xeon 8573C | 1.019 | 1.017 |
+| 32 | EPYC 9V45 | 1.016 | 1.028 |
 
-Instructions rise 0.9% at an interval of 250 and one thread: 0.4% on A and B, 0.7% on C, 1.1% on D and 1.8% on E. The time goes to the inputs that gain: E takes 0.3 to 3.8% longer.
+The twelve figures range from +1.2% to +3.1%, with a mean of +1.9%. The third run is the only one with the retries for pictures past a size limit. A longer lab run compared main, the encoder before those retries and the encoder with them in the same eight jobs, on five kinds of host, with 30 calls per arm and cell at one thread and 24 at the default thread count. With the retries the encoder takes 1.4 to 1.6% longer than main at one thread and 1.0 to 2.1% at the default thread count, and as long as without them (−0.3 to +1.0%). The higher figures of the third run are therefore most likely its host, whose repeated calls of main differ by up to 33% in one cell; this is not proven.
 
-Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.8% on average over a kind. The kinds that lose on average are fades of a still picture at an interval of 32 (+0.9%), scrolling text (+0.6% and +0.5%), flashes (+0.1% and +0.6%) and typed text (+0.4% and +0.3%), and clips that change in chroma alone lose up to 0.2%; the worst single clip loses 3.3%.
+Instructions at one thread rise 1.0% at an interval of 250 and 0.9% at 32. The time goes to the inputs that gain: in the lab run E takes 0.8 to 3.5% longer, 2.2% on average, and A and B 0.8%.
 
-Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against main, before the AVX2 transform:
+Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.5% on average over a kind. The kinds that lose most on average are fades of a still picture at an interval of 32 (+1.9%), chroma-only changes of flat areas (+0.6% at 250 and +1.0% at 32), flashes (+0.4% and +0.9%), scrolling text (+0.7% and +0.6%) and typed text (+0.6% and +0.5%); the worst single clip loses 4.4%. The clips are small, so the longer parameter sets weigh more in them than in the inputs.
+
+Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against main, before the AVX2 transform and the added parameter sets:
 
 | Variant | 250 | 32 | Instructions |
 |---|---:|---:|---:|
