@@ -126,6 +126,16 @@ impl Decision<'_> {
         let weight = i128::from(t::rate_weight(self.qp)?);
         let more = i128::from(self.cost(1, 0)?) * error - self.priced(gains)?
             + weight * (i128::from(rate) - i128::from(candidate.key.rate));
+        {
+            let four = &candidate.luma.levels;
+            let blocks = four.iter().filter(|b| b.iter().any(|&l| l != 0)).count();
+            let count = four.iter().flatten().filter(|&&l| l != 0).count();
+            let sum: u32 = four.iter().flatten().map(|l| l.unsigned_abs()).sum();
+            let quads = four.chunks(4).filter(|q| q.iter().flatten().any(|&l| l != 0)).count();
+            let single = four.chunks(4).filter(|q| q.iter().filter(|b| b.iter().any(|&l| l != 0)).count() == 1).count();
+            let count8 = levels.iter().flatten().filter(|&&l| l != 0).count();
+            println!("{} {} {blocks} {count} {sum} {quads} {single} {count8} {} {} {} {} {}", self.qp, u8::from(self.context.b_slice), more / weight, candidate.key.rate, rate, i128::from(self.cost(1, 0)?) * error / weight, self.priced(gains)? / weight);
+        }
         if more >= 0 {
             return Ok(());
         }
