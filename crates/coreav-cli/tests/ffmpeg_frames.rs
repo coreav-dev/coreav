@@ -2010,6 +2010,19 @@ fn raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback() {
             run(&[&timed[..], &["-c", "copy", &name]].concat());
             inputs.push(f.dir.join(name));
         }
+        if id == 1 {
+            // Both parameter sets in the decoder's configuration alone.
+            let codes = second.windows(4).enumerate();
+            let mut codes = codes.filter(|(_, code)| code[..3] == [0, 0, 1]);
+            let picture = codes.find(|(_, code)| !matches!(code[3] & 0x1f, 7 | 8));
+            let sets = &second[..picture.unwrap().0];
+            let both = [sets, &first, &second].concat();
+            std::fs::write(f.dir.join("both.h264"), both).unwrap();
+            let timed = ["-fflags", "+genpts", "-r", "5", "-i", "both.h264"];
+            let strip = ["-c", "copy", "-bsf:v", "filter_units=remove_types=7|8"];
+            run(&[&timed[..], &strip, &["record.mp4"]].concat());
+            inputs.push(f.dir.join("record.mp4"));
+        }
     }
     for input in inputs {
         f.input = input;

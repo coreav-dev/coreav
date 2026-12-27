@@ -326,7 +326,7 @@ mod tests {
             disagrees: true,
             ..SampleStart::default()
         };
-        for sets in [&[&small[..], &large][..], &[&large, &small, &small]] {
+        for sets in [&[&small[..], &large][..], &[&small, &small, &large]] {
             assert_eq!((record(sets), sample(sets)), (nothing, nothing));
         }
         let twice = [&small[..], &small];
