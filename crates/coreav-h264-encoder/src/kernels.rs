@@ -203,6 +203,34 @@ pub(crate) fn average_rows_scalar(
     Ok(())
 }
 
+/// Moves the bytes of each word of `columns` down by one and puts the rounded
+/// mean of its 4x4 block of the four `rows` in the top byte. A row holds four
+/// samples for each word.
+pub(crate) fn quarter_row(rows: [&[u8]; 4], columns: &mut [u32]) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd.quarter_row(rows, columns).ok_or(Error::Internal);
+    }
+    quarter_row_scalar(rows, columns)
+}
+
+pub(crate) fn quarter_row_scalar(rows: [&[u8]; 4], columns: &mut [u32]) -> Result<()> {
+    let samples = columns.len().checked_mul(4).ok_or(Error::Internal)?;
+    if rows.iter().any(|row| row.len() != samples) {
+        return Err(Error::Internal);
+    }
+    let [a, b, c, d] = rows.map(|row| row.chunks_exact(4));
+    for (column, (((a, b), c), d)) in columns.iter_mut().zip(a.zip(b).zip(c).zip(d)) {
+        let sum: u32 = [a, b, c, d]
+            .into_iter()
+            .flatten()
+            .map(|&v| u32::from(v))
+            .sum();
+        *column = *column >> 8 | ((sum + 8) / 16) << 24;
+    }
+    Ok(())
+}
+
 /// The `width` by `width` areas at `at` of both planes, for widths 4, 8
 /// and 16 and a stride of at least the width.
 fn square<'a>(
