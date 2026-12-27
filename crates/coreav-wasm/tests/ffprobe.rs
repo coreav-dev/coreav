@@ -129,6 +129,32 @@ fn ffprobe_ends_as_the_command_on_damaged_files() {
 }
 
 #[test]
+fn ffprobe_shows_one_size_of_a_picture_that_the_file_states_twice() {
+    // A parameter set of 320x240 (Rec. ITU-T H.264 7.3.2.1).
+    let config = [
+        1, 66, 0, 30, 255, 225, 0, 8, 103, 66, 0, 30, 244, 10, 15, 200, 1, 0, 4, 104, 206, 60, 128,
+    ];
+    let video = common::visual_entry(b"avc1", &common::bx(b"avcC", &config));
+    let same = common::av_movie_of(video, common::aac_entry(), false);
+    let mut other = same.clone();
+    let entry = other.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+    assert_eq!(other[entry..entry + 4], *b"avc1");
+    other[entry + 28..entry + 32].copy_from_slice(&[0x13, 0x57, 0x14, 0x23]);
+    let keys = |text: &str| {
+        let document: Value = serde_json::from_str(text).unwrap();
+        let video = document["streams"][0].as_object().unwrap().clone();
+        video.keys().cloned().collect::<Vec<_>>()
+    };
+    let [same, other] = [same, other].map(|file| document("ffprobe", &file, "").unwrap());
+    let document: Value = serde_json::from_str(&other).unwrap();
+    assert_eq!(document["streams"][0]["width"], 320);
+    assert_eq!(keys(&other), keys(&same));
+    for stated in ["other_sizes", "4951", "5155"] {
+        assert!(!other.contains(stated), "{stated} in {other}");
+    }
+}
+
+#[test]
 fn ffprobe_names_the_input_dash_by_default() {
     for (kind, bytes) in files() {
         let got = document("ffprobe", &bytes, "").ok().unwrap();

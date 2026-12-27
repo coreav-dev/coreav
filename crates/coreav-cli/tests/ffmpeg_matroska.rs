@@ -1076,6 +1076,24 @@ fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_o
             [actual, expected].map(|json| serde_json::from_slice::<Value>(&json).unwrap());
         assert_eq!(actual["streams"], expected["streams"], "{}", file.display());
     };
+    let names = |probe: &mut Command, file: &Path| {
+        let json = run(probe
+            .args([
+                "-v",
+                "error",
+                "-show_format",
+                "-show_streams",
+                "-of",
+                "json",
+            ])
+            .arg(file)
+            .env("COREAV_FALLBACK", "off"));
+        let document: Value = serde_json::from_slice(&json).unwrap();
+        [&document["format"], &document["streams"][0]].map(|section| {
+            let section = section.as_object().unwrap();
+            section.keys().cloned().collect::<Vec<_>>()
+        })
+    };
     let stated = |file: &Path| {
         let bytes = std::fs::read(file).unwrap();
         let segment = coreav_mkv::probe(
@@ -1155,6 +1173,11 @@ fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_o
             let input = dir.join(&name);
             std::fs::write(&input, bytes).unwrap();
             reported(&input);
+            if name.starts_with("crop") && name.ends_with(".mp4") {
+                let mut coreav = Command::new(env!("CARGO_BIN_EXE_coreav"));
+                let actual = names(coreav.arg("ffprobe"), &input);
+                assert_eq!(actual, names(&mut Command::new(&ffprobe), &input), "{name}");
+            }
             let actual = dir.join(format!("{name}-actual.mkv"));
             let expected = dir.join(format!("{name}-expected.mkv"));
             success(core(&input, &actual, &["-c", "copy"], &ffmpeg, true));

@@ -573,6 +573,12 @@ pub fn aac_entry() -> Vec<u8> {
 /// `av_movie` with a given audio sample entry and, optionally, `minf`
 /// placed before `hdlr` in every `mdia`.
 pub fn av_movie_with(audio: Vec<u8>, minf_first: bool) -> Vec<u8> {
+    let video = visual_entry(b"avc1", &bx(b"avcC", &[1, 100, 0, 30, 0xff, 0xe0, 0]));
+    av_movie_of(video, audio, minf_first)
+}
+
+/// The same with this video sample entry.
+pub fn av_movie_of(video: Vec<u8>, audio: Vec<u8>, minf_first: bool) -> Vec<u8> {
     let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isom");
     // Four 100-byte video samples, each one IDR slice NAL unit (4-byte
     // length; first_mb_in_slice 0, slice_type 7): the track has no sync
@@ -588,7 +594,6 @@ pub fn av_movie_with(audio: Vec<u8>, minf_first: bool) -> Vec<u8> {
     let video_at = (ftyp.len() + 8) as u32;
     let mut mvhd = u32s(&[0, 0, MOVIE_TIMESCALE, 160]);
     mvhd.extend_from_slice(&mvhd_rest());
-    let video = visual_entry(b"avc1", &bx(b"avcC", &[1, 100, 0, 30, 0xff, 0xe0, 0]));
     let moov = bx(
         b"moov",
         &cat(&[
