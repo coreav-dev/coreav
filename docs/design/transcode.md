@@ -1769,9 +1769,9 @@ Against the pinned FFmpeg, on eight sources at 320x240 and one at 1920x1080,
 converted samples differ by at most 1. x264 can choose other picture types
 for such frames. Given CoreAV's converted frames, the pinned FFmpeg gives
 the same packets and pictures, except with `-b:v`. There the packets have
-the same times and the pictures differ, because x264's rate control counts
-the parameter sets that CoreAV has it write into the stream. FFmpeg gives
-the same pictures as CoreAV when it writes a plain H.264 stream.
+the same times and the pictures differ. One cause is that x264's rate
+control counts the parameter sets that CoreAV has it write into the stream;
+an FFmpeg encode to a plain H.264 stream also differs from one to MP4.
 
 **Clocks.** The media clock is the rate's numerator, doubled until it is at
 least 10,000, and the movie clock is the numerator, but at least 1,000, as
