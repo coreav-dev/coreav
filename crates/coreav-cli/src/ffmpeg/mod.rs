@@ -339,8 +339,10 @@ encoded to AAC, which may come from another MP4/MOV input.
 Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs:
   -f image2: one image, a %d or %0Nd sequence, or -update 1
   -frames:v / -vframes: limit the frames written
-  -f rawvideo: packed frames to a file or standard output (-)
-  -pix_fmt: the decoded format for raw output, without conversion
+  -f rawvideo: packed frames to a file or standard output
+    (-, pipe: or pipe:1)
+  -pix_fmt: the decoded format for raw output, or rgb24 or bgr24
+  -s: the size the picture already has, for raw output
   -r after -i: select frames without duplicating them
 AVI audio encodes with -c:a pcm_s16le or pcm_u8. MP3 (-c:a libmp3lame)
 needs the opt-in transcode feature and an external encoder; strict-safe
@@ -1236,8 +1238,17 @@ pub fn plan(
         }
     }
     if command.muxer.frames() {
+        let unscaled = |size: &String| {
+            (selected.iter().filter_map(|i| streams.get(*i))).any(|stream| {
+                let (width, height) = (int(stream, "width"), int(stream, "height"));
+                *size == format!("{width}x{height}") || *size == format!("{height}x{width}")
+            })
+        };
+        let size = (command.encoding.size.clone())
+            .filter(|size| command.muxer != Muxer::Rawvideo || !unscaled(size));
         if (args::Encoding {
             pixel_format: None,
+            size,
             threads: None,
             ..command.encoding.clone()
         }) != args::Encoding::default()

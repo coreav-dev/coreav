@@ -244,6 +244,7 @@ mod tests {
             stream,
             pixel_aspect: None,
             quarter_turns: 0,
+            otherwise_shown: false,
             time_base: Rational::from_int(1),
             presentation: None,
             packets,

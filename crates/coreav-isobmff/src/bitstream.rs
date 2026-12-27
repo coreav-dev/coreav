@@ -51,6 +51,16 @@ pub(crate) struct Signal {
     pub(crate) colour: Option<(u8, u8, u8)>,
 }
 
+/// How the pictures of a sequence are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Samples {
+    /// `chroma_format_idc` of ITU-T H.264 and H.265: 0 for monochrome, then
+    /// 4:2:0, 4:2:2 and 4:4:4.
+    pub chroma_format: u8,
+    /// Bits of a luma sample.
+    pub depth: u8,
+}
+
 /// `video_full_range_flag` of the first sequence parameter set in an
 /// `hvcC` record (ISO/IEC 14496-15 8.3.3; ITU-T H.265 7.3.2.2 and E.2.1).
 pub(crate) fn hevc_full_range(hvcc: &[u8]) -> Option<bool> {
@@ -111,7 +121,7 @@ fn scaling_list_data(bits: &mut Bits<'_>) -> Option<()> {
     Some(())
 }
 
-fn hevc_sps_signal(sps: &[u8]) -> Option<Signal> {
+pub(crate) fn hevc_sps_signal(sps: &[u8]) -> Option<Signal> {
     let mut bits = Bits::new(sps);
     bits.skip(4)?;
     let max_sub_layers_minus1 = bits.bits(3)?;
@@ -252,34 +262,41 @@ fn video_signal_type(bits: &mut Bits<'_>) -> Option<Signal> {
 /// record (ITU-T H.264 7.3.2.1.1 and E.1.1); fields it does not store are
 /// unknown, and `None` means it cannot be read.
 pub(crate) fn avc_signal(avcc: &[u8]) -> Option<Signal> {
-    with_avc_sps(avcc, |bits| {
-        to_max_num_ref_frames(bits)?;
-        bits.ue()?;
+    with_avc_sps(avcc, to_avc_signal)
+}
+
+/// [`avc_signal`] of a sequence parameter set NAL unit.
+pub(crate) fn avc_sps_signal(nal: &[u8]) -> Option<Signal> {
+    with_parameter_set_rbsp(nal.get(1..)?, |sps| to_avc_signal(&mut Bits::new(sps)))
+}
+
+fn to_avc_signal(bits: &mut Bits<'_>) -> Option<Signal> {
+    to_max_num_ref_frames(bits)?;
+    bits.ue()?;
+    bits.skip(1)?;
+    bits.ue()?;
+    bits.ue()?;
+    if !bits.flag()? {
         bits.skip(1)?;
-        bits.ue()?;
-        bits.ue()?;
-        if !bits.flag()? {
-            bits.skip(1)?;
+    }
+    bits.skip(1)?;
+    if bits.flag()? {
+        for _ in 0..4 {
+            bits.ue()?;
         }
+    }
+    if !bits.flag()? {
+        // No VUI: the signal type is not stored.
+        return Some(Signal::default());
+    }
+    // vui_parameters (E.1.1): aspect ratio, overscan, then the signal type.
+    if bits.flag()? && bits.bits(8)? == 255 {
+        bits.skip(32)?;
+    }
+    if bits.flag()? {
         bits.skip(1)?;
-        if bits.flag()? {
-            for _ in 0..4 {
-                bits.ue()?;
-            }
-        }
-        if !bits.flag()? {
-            // No VUI: the signal type is not stored.
-            return Some(Signal::default());
-        }
-        // vui_parameters (E.1.1): aspect ratio, overscan, then the signal type.
-        if bits.flag()? && bits.bits(8)? == 255 {
-            bits.skip(32)?;
-        }
-        if bits.flag()? {
-            bits.skip(1)?;
-        }
-        video_signal_type(bits)
-    })
+    }
+    video_signal_type(bits)
 }
 
 /// The clock of a sequence parameter set (ITU-T H.264 E.2.1).
@@ -702,7 +719,7 @@ pub(crate) fn av1_sequence_profile(av1c: &[u8]) -> Option<(u8, u8, bool)> {
 }
 
 /// The payload of the first sequence header OBU in an `av1C` record.
-fn av1_sequence_header(av1c: &[u8]) -> Option<&[u8]> {
+pub(crate) fn av1_sequence_header(av1c: &[u8]) -> Option<&[u8]> {
     let mut at = 4usize;
     while at < av1c.len() {
         let header = *av1c.get(at)?;
@@ -747,7 +764,7 @@ pub(crate) fn av1_full_range(av1c: &[u8]) -> Option<bool> {
 
 /// The color configuration of the sequence header OBU in an `av1C` record.
 pub(crate) fn av1_signal(av1c: &[u8]) -> Option<Signal> {
-    av1_sequence_signal(av1_sequence_header(av1c)?)
+    av1_sequence_signal(av1_sequence_header(av1c)?).map(|(signal, _)| signal)
 }
 
 pub(crate) fn uvlc(bits: &mut Bits<'_>) -> Option<()> {
@@ -761,7 +778,9 @@ pub(crate) fn uvlc(bits: &mut Bits<'_>) -> Option<()> {
     bits.skip(zeros)
 }
 
-fn av1_sequence_signal(payload: &[u8]) -> Option<Signal> {
+/// The color configuration of a sequence header OBU payload (AV1
+/// specification 5.5.2), and its samples when they are not 4:4:0.
+pub(crate) fn av1_sequence_signal(payload: &[u8]) -> Option<(Signal, Option<Samples>)> {
     let mut bits = Bits::new(payload);
     let profile = bits.bits(3)?;
     bits.skip(1)?;
@@ -821,9 +840,11 @@ fn av1_sequence_signal(payload: &[u8]) -> Option<Signal> {
     bits.skip(3)?;
     // color_config (5.5.2)
     let high_bitdepth = bits.flag()?;
-    if profile == 2 && high_bitdepth {
-        bits.skip(1)?;
-    }
+    let depth = match (profile, high_bitdepth) {
+        (_, false) => 8,
+        (2, true) if bits.flag()? => 12,
+        (_, true) => 10,
+    };
     let mono = if profile == 1 { false } else { bits.flag()? };
     let described = bits.flag()?;
     let (primaries, transfer, matrix) = if described {
@@ -840,15 +861,40 @@ fn av1_sequence_signal(payload: &[u8]) -> Option<Signal> {
     } else {
         None
     };
-    let full_range = if !mono && primaries == 1 && transfer == 13 && matrix == 0 {
-        true
+    let stored_rgb = !mono && primaries == 1 && transfer == 13 && matrix == 0;
+    let full_range = if stored_rgb { true } else { bits.flag()? };
+    let format = if mono {
+        Some(0)
+    } else if stored_rgb || profile == 1 {
+        Some(3)
+    } else if profile == 2 && depth == 12 {
+        let x = bits.flag()?;
+        chroma_format(x, x && bits.flag()?)
     } else {
-        bits.flag()?
+        Some(if profile == 0 { 1 } else { 2 })
     };
-    Some(Signal {
+    let signal = Signal {
         full_range: Some(full_range),
         colour,
-    })
+    };
+    Some((
+        signal,
+        format.map(|chroma_format| Samples {
+            chroma_format,
+            depth,
+        }),
+    ))
+}
+
+/// The chroma format of `subsampling_x` and `subsampling_y`; `None` for
+/// 4:4:0.
+pub(crate) fn chroma_format(x: bool, y: bool) -> Option<u8> {
+    match (x, y) {
+        (true, true) => Some(1),
+        (true, false) => Some(2),
+        (false, false) => Some(3),
+        (false, true) => None,
+    }
 }
 
 #[cfg(test)]
