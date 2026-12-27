@@ -1,5 +1,5 @@
 use super::{Error, Media, Track, ns_u, overflow, unsupported};
-use coreav_mkv::write::{CodecId, Flags};
+use coreav_mkv::write::{CodecId, Display, Flags};
 
 pub(super) fn iso_codec(codec: coreav_isobmff::Codec) -> Result<CodecId, Error> {
     use coreav_isobmff::Codec;
@@ -39,6 +39,44 @@ pub(super) fn codec_id(id: &str) -> Result<CodecId, Error> {
     })
 }
 
+/// How a copied picture is shown whose pixels have this shape.
+pub(super) fn shown(shape: Option<(u32, u32)>, (width, height): (u32, u32)) -> Display {
+    let Some((h, v)) = shape.filter(|(h, v)| *h > 0 && *v > 0) else {
+        return Display::Unknown;
+    };
+    if h == v {
+        return Display::Encoded;
+    }
+    let (w, h) = (
+        u64::from(width) * u64::from(h),
+        u64::from(height) * u64::from(v),
+    );
+    let (mut divisor, mut rest) = (w, h);
+    while rest != 0 {
+        (divisor, rest) = (rest, divisor % rest);
+    }
+    let divisor = divisor.max(1);
+    Display::Ratio(w / divisor, h / divisor)
+}
+
+/// The same in pixels, the only unit that WebM has: the encoded height, and
+/// the width that goes with it to the nearest pixel, as FFmpeg writes it.
+pub(super) fn in_pixels(display: Display, (width, height): (u32, u32)) -> Display {
+    match display {
+        Display::Ratio(w, h) if h > 0 => {
+            let (w, h, height) = (u128::from(w), u128::from(h), u128::from(height));
+            let shown = u64::try_from((2 * height * w + h) / (2 * h)).unwrap_or(u64::MAX);
+            if shown == u64::from(width) {
+                Display::Encoded
+            } else {
+                Display::Pixels(shown.max(1), height as u64)
+            }
+        }
+        Display::Unknown => Display::Encoded,
+        display => display,
+    }
+}
+
 pub(super) fn description(
     codec: CodecId,
     size: Option<(u32, u32)>,
@@ -55,15 +93,14 @@ pub(super) fn description(
             colour: coreav_isobmff::Color::default(),
             interlaced: 0,
             field_order: 2,
-            display: aspect
-                .filter(|(a, b)| a != b)
-                .map(|(a, b)| {
-                    Ok::<_, Error>((
-                        width.checked_mul(a).ok_or_else(overflow)?,
-                        height.checked_mul(b).ok_or_else(overflow)?,
-                    ))
-                })
-                .transpose()?,
+            display: match aspect.filter(|aspect| *aspect != (0, 0)) {
+                Some((a, b)) if a != b => Display::Pixels(
+                    width.checked_mul(a).ok_or_else(overflow)?.into(),
+                    height.checked_mul(b).ok_or_else(overflow)?.into(),
+                ),
+                None if matches!(codec, CodecId::H264 | CodecId::Hevc) => Display::Unknown,
+                _ => Display::Encoded,
+            },
         }
     } else {
         Media::Audio {

@@ -705,6 +705,89 @@ fn video_tracks(extra: &[Vec<u8>]) -> Vec<u8> {
     mkv::file("matroska", &children)
 }
 
+/// `DisplayWidth`, `DisplayHeight` and `DisplayUnit` of the only track.
+fn display(segment: &coreav_mkv::Segment) -> (Option<u64>, Option<u64>, u64) {
+    let video = segment.tracks[0].video.as_ref().unwrap();
+    (
+        video.display_width,
+        video.display_height,
+        video.display_unit,
+    )
+}
+
+#[test]
+fn a_copy_states_the_pixel_shape_of_its_source() {
+    let input = video_tracks(&[Vec::new()]);
+    let square = (None, None, 0);
+    for (shape, matroska, webm) in [
+        (None, (None, None, 4), square),
+        (Some((0, 1)), (None, None, 4), square),
+        (Some((3, 3)), square, square),
+        (Some((4, 3)), (Some(4), Some(3), 3), (Some(21), Some(16), 0)),
+        (
+            Some((33, 32)),
+            (Some(33), Some(32), 3),
+            (Some(17), Some(16), 0),
+        ),
+        (Some((100, 99)), (Some(100), Some(99), 3), square),
+        (
+            Some((1, 2000)),
+            (Some(1), Some(2000), 3),
+            (Some(1), Some(16), 0),
+        ),
+    ] {
+        for (doc_type, expected) in [(DocType::Matroska, matroska), (DocType::Webm, webm)] {
+            let metadata = SourceMetadata {
+                streams: vec![SourceStream {
+                    shape,
+                    ..SourceStream::default()
+                }],
+                ..SourceMetadata::default()
+            };
+            let (segment, _) = copied_into(doc_type, &input, true, &[0], metadata);
+            assert_eq!(display(&segment), expected, "{shape:?} {doc_type:?}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_without_metadata_keeps_the_display_unit() {
+    for (stated, expected) in [
+        (vec![], (None, None, 0)),
+        (vec![(0x54B0, 24), (0x54BA, 16)], (Some(24), Some(16), 0)),
+        (
+            vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 3)],
+            (Some(16), Some(9), 3),
+        ),
+        (vec![(0x54B2, 4)], (None, None, 4)),
+    ] {
+        let mut video = vec![mkv::uint(0xB0, 16), mkv::uint(0xBA, 16)];
+        video.extend(stated.iter().map(|&(id, value)| mkv::uint(id, value)));
+        let track = mkv::el(
+            mkv::TRACK_ENTRY,
+            &mkv::cat(&[
+                mkv::uint(0xD7, 1),
+                mkv::uint(0x73C5, 1000),
+                mkv::uint(0x83, 1),
+                mkv::string(0x86, "V_VP9"),
+                mkv::el(0xE0, &mkv::cat(&video)),
+            ]),
+        );
+        let children = [
+            mkv::info(None),
+            mkv::el(mkv::TRACKS, &track),
+            mkv::cluster(0, &[mkv::simple_block(1, 0, true, &[1, 2, 3])]),
+        ];
+        let input = mkv::file("matroska", &children);
+        let options = OutputOptions {
+            matroska_source: true,
+            ..options()
+        };
+        let copy = copy_with(&input, &options).unwrap();
+        assert_eq!(display(&probe(&copy)), expected, "{stated:?}");
+    }
+}
+
 #[test]
 fn an_origin_moves_the_packets_by_whole_ticks_of_the_source() {
     for (scale, micros, first) in [
@@ -887,6 +970,7 @@ fn a_copy_keeps_the_flags_and_names_a_default_among_several() {
                 .map(|flags| SourceStream {
                     flags,
                     tags: Vec::new(),
+                    shape: None,
                 })
                 .to_vec(),
             ..SourceMetadata::default()
@@ -1026,6 +1110,7 @@ fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
                 commentary: true,
             },
             tags: owned(&[("mood", "M")]),
+            shape: None,
         }],
         chapters: (1..=20).map(chapter).collect(),
     };

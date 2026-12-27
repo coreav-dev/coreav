@@ -8,8 +8,8 @@
 
 use coreav_counting_alloc::{CountingAllocator, measure, report};
 use coreav_mkv::write::{
-    Chapter, CodecId, Flags, Media, Metadata, Options, Packet, Tag, Target, Track, duration_tag,
-    plan, plan_with_metadata, source_tags,
+    Chapter, CodecId, Display, Flags, Media, Metadata, Options, Packet, Tag, Target, Track,
+    duration_tag, plan, plan_with_metadata, source_tags,
 };
 use coreav_mkv::{
     Allowlist, DocType, Error, IndexSource, Limits, SliceSource, probe, probe_with_metadata,
@@ -29,7 +29,7 @@ fn video(codec: CodecId) -> Track {
         media: Media::Video {
             width: 64,
             height: 48,
-            display: Some((80, 48)),
+            display: Display::Pixels(80, 48),
             colour: coreav_isobmff::Color::default(),
             interlaced: 0,
             field_order: 2,
@@ -291,6 +291,42 @@ fn video_scan_declarations_round_trip_and_invalid_values_are_refused() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn webm_states_a_display_size_in_pixels_only() {
+    for (shown, stated, webm) in [
+        (Display::Encoded, (None, None, 0), true),
+        (Display::Pixels(80, 48), (Some(80), Some(48), 0), true),
+        (Display::Ratio(5, 3), (Some(5), Some(3), 3), false),
+        (Display::Unknown, (None, None, 4), false),
+    ] {
+        let mut track = video(CodecId::Vp9);
+        if let Media::Video { display, .. } = &mut track.media {
+            *display = shown;
+        }
+        let tracks = [track];
+        let packets = [packet(0, 0, true)];
+        let data = output(&tracks, &packets, Options::default());
+        let segment = probe(
+            SliceSource::new(&data),
+            &Limits::default(),
+            &Allowlist::any(),
+        )
+        .unwrap();
+        let v = segment.tracks[0].video.as_ref().unwrap();
+        assert_eq!(
+            (v.display_width, v.display_height, v.display_unit),
+            stated,
+            "{shown:?}"
+        );
+        let options = Options {
+            doc_type: DocType::Webm,
+            ..Options::default()
+        };
+        let planned = plan(&tracks, &packets, options, &Limits::default());
+        assert_eq!(planned.is_ok(), webm, "{shown:?}");
     }
 }
 

@@ -8,7 +8,8 @@ mod tests;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag, source_tags,
+    Chapter, Display, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag,
+    source_tags,
 };
 use coreav_mkv::{DocType, Error};
 use std::collections::{BTreeSet, VecDeque};
@@ -62,6 +63,9 @@ pub struct SourceStream {
     pub tags: Tags,
     /// What it is for.
     pub flags: Flags,
+    /// The width and height of a pixel in relation to each other, or nothing
+    /// where neither the container nor the stream says.
+    pub shape: Option<(u32, u32)>,
 }
 
 /// One chapter of a source.
@@ -463,7 +467,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             heads.insert((key(s)?, index));
         }
     }
-    let summaries = tracks
+    let summaries: Vec<_> = tracks
         .iter()
         .map(|t| OutputTrack {
             stream_index: t.index,
@@ -474,6 +478,24 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, prefixes): (Vec<_>, Vec<_>) =
         tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
+    for (header, track) in headers.iter_mut().zip(&summaries) {
+        let source = options.metadata.filter(|_| !track.replaced);
+        let source = source.and_then(|source| source.streams.get(track.stream_index));
+        if let Media::Video {
+            width,
+            height,
+            display,
+            ..
+        } = &mut header.media
+        {
+            if let Some(source) = source {
+                *display = config::shown(source.shape, (*width, *height));
+            }
+            if options.doc_type == DocType::Webm {
+                *display = config::in_pixels(*display, (*width, *height));
+            }
+        }
+    }
     let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
     let (metadata, left_out) = options.metadata.as_ref().map_or_else(
         || Ok(Default::default()),

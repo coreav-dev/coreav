@@ -1,6 +1,6 @@
 use super::codec::{self, invalid};
 use super::ebml::{element, header, id_bytes, sint, uint, write};
-use super::{Chapter, Media, Metadata, Options, Packet, Tag, Target, Track, WriteLimits};
+use super::{Chapter, Display, Media, Metadata, Options, Packet, Tag, Target, Track, WriteLimits};
 use crate::{DocType, Error, LimitKind, ids};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -443,9 +443,14 @@ fn track_entries(
                 if field_order != 2 {
                     media.extend(uint(ids::FIELD_ORDER, u64::from(field_order))?);
                 }
-                if let Some((w, h)) = display {
-                    media.extend(uint(ids::DISPLAY_WIDTH, u64::from(w))?);
-                    media.extend(uint(ids::DISPLAY_HEIGHT, u64::from(h))?);
+                if let Display::Pixels(w, h) | Display::Ratio(w, h) = display {
+                    media.extend(uint(ids::DISPLAY_WIDTH, w)?);
+                    media.extend(uint(ids::DISPLAY_HEIGHT, h)?);
+                }
+                match display {
+                    Display::Encoded | Display::Pixels(..) => {}
+                    Display::Ratio(..) => media.extend(uint(ids::DISPLAY_UNIT, 3)?),
+                    Display::Unknown => media.extend(uint(ids::DISPLAY_UNIT, 4)?),
                 }
                 let mut colors = Vec::new();
                 for (id, value) in [

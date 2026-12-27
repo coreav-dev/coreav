@@ -1,7 +1,7 @@
 use super::{
-    Data, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
-    Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks, overflow,
-    unsupported,
+    Data, Display, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
+    Rational, Source, Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks,
+    overflow, unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
@@ -361,16 +361,15 @@ pub(super) fn matroska<S: Source>(
                     colour: t.colour,
                     interlaced: u8::try_from(v.interlaced).map_err(|_| overflow())?,
                     field_order: u8::try_from(v.field_order).map_err(|_| overflow())?,
-                    display: v
-                        .display_width
-                        .zip(v.display_height)
-                        .map(|(w, h)| {
-                            Ok::<_, Error>((
-                                u32::try_from(w).map_err(|_| overflow())?,
-                                u32::try_from(h).map_err(|_| overflow())?,
-                            ))
-                        })
-                        .transpose()?,
+                    display: match (v.display_unit, v.display_width, v.display_height) {
+                        (0, None, None) => Display::Encoded,
+                        (0, w, h) => Display::Pixels(
+                            w.or(v.pixel_width).unwrap_or(0),
+                            h.or(v.pixel_height).unwrap_or(0),
+                        ),
+                        (1..=3, Some(w), Some(h)) => Display::Ratio(w, h),
+                        _ => Display::Unknown,
+                    },
                 }
             }
             (_, Some(a)) => {

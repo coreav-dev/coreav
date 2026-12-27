@@ -207,7 +207,7 @@ reading of the programs' help:
   lossless: 79 dB, with `trellis=1 fast_pskip=1` in the stream's settings
   where a lossless encode has 0. With `setsar` the frames state the ratio, the
   stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and lossless
-  encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
+  8-bit encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
   ratios) only lossless ones differ between the two. `coreav transcode` passes
   no ratio to FFmpeg: the Matroska stream makes FFmpeg take square pixels, so
   the H.264 stream says 1:1 and only the output file states the ratio. For
@@ -419,8 +419,8 @@ same rule (`decode.md`, "The FFmpeg fallback").
   unstated or invalid source ratio stays unstated by the pipeline.
   `coreav ffmpeg` takes the ratio that `coreav ffprobe` reports, so a ratio
   that only the source's video stream states is kept too. Matroska output
-  has no statement for an unknown ratio: its header then means square pixels,
-  where FFmpeg writes the display unit "unknown". The header also states a
+  states an unknown ratio with the display unit "unknown", as FFmpeg does
+  ([mkv-write.md](mkv-write.md)). The header also states a
   ratio so close to 1:1 that it moves the width by less than half a pixel,
   such as 712:711 after 320x180 is scaled to 316x178. FFmpeg rounds that away
   in the header and says square there, although its H.264 stream has 712:711.

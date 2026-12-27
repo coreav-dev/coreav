@@ -1003,6 +1003,60 @@ fn matroska_container_colour_survives_copy_without_changing_packets() {
 }
 
 #[test]
+fn a_copy_states_the_display_size_as_the_oracle_does() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("display-size");
+    let stated = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
+        let segment = coreav_mkv::probe(
+            coreav_mkv::SliceSource::new(&bytes),
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        )
+        .unwrap();
+        let video = segment.tracks[0].video.as_ref().unwrap();
+        (
+            video.display_width,
+            video.display_height,
+            video.display_unit,
+        )
+    };
+    for (codec, sources, outputs) in [
+        ("libx264", ["mkv", "mp4"], &["mkv"][..]),
+        ("libvpx-vp9", ["webm", "mp4"], &["mkv", "webm"]),
+    ] {
+        for (n, shape) in ["0", "1", "10/11", "4/3", "1/3"].into_iter().enumerate() {
+            for source in sources {
+                let input = dir.join(format!("{codec}-{n}.{source}"));
+                run(Command::new(&ffmpeg)
+                    .args(["-v", "error", "-f", "lavfi", "-i"])
+                    .arg("color=s=176x144:r=25:d=0.08")
+                    .args(["-vf", &format!("setsar={shape}"), "-c:v", codec])
+                    .arg(&input));
+                for output in outputs {
+                    let name = format!("{codec}-{n}-{source}");
+                    let actual = dir.join(format!("{name}-actual.{output}"));
+                    let expected = dir.join(format!("{name}-expected.{output}"));
+                    success(core(&input, &actual, &["-c", "copy"], &ffmpeg, true));
+                    run(Command::new(&ffmpeg)
+                        .args(["-v", "error", "-i"])
+                        .arg(&input)
+                        .args(["-c", "copy"])
+                        .arg(&expected));
+                    assert_eq!(
+                        stated(&actual),
+                        stated(&expected),
+                        "{name}.{output} {shape}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn explicit_formats_and_audio_only_extension_select_the_container() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         return;

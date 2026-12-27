@@ -1025,6 +1025,7 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
                 },
                 commentary: set("comment"),
             },
+            shape: shape(stream),
         }
     });
     SourceMetadata {
