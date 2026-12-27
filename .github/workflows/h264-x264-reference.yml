@@ -35,7 +35,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1]
+        gop: [default, "32"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -64,38 +65,34 @@ jobs:
           toolchain: stable
       - name: Build
         env:
-          ARMS: ${{ inputs.candidate }}
+          PR: ${{ inputs.candidate }}
+          BASE: ${{ inputs.baseline }}
         run: |
           set -euo pipefail
-          git worktree add -q "$RUNNER_TEMP/src" HEAD
-          for arm in $ARMS; do
-            name=${arm%%=*} sha=${arm##*=}
-            git fetch -q origin "$sha"
-            git -C "$RUNNER_TEMP/src" checkout -qf "$sha"
-            cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
-            (cd "$RUNNER_TEMP/src" && CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
-            cp "$RUNNER_TEMP/src/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name"
-          done
+          git fetch -q origin "$PR" "$BASE"
+          git worktree add -q "$RUNNER_TEMP/src" "$PR"
+          cd "$RUNNER_TEMP/src"
+          git show "$PR:bench/h264-x264-reference/encode.rs" > /tmp/new.rs
+          git show "$BASE:bench/h264-x264-reference/encode.rs" > /tmp/old.rs
+          sed 's/encoder = encoder.without_reconstruction();/{}/; s/let mut encoder/#[allow(unused_mut)] let mut encoder/' /tmp/new.rs > /tmp/plain.rs
+          build() {
+            git checkout -qf "$2"
+            mkdir -p crates/coreav-h264-encoder/examples
+            cp "$3" crates/coreav-h264-encoder/examples/x264_reference.rs
+            CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference
+            cp target/dist/examples/x264_reference "$RUNNER_TEMP/bin/native-$1"
+          }
+          build old-main "$BASE" /tmp/old.rs
+          build new-main "$BASE" /tmp/plain.rs
+          build old-pr "$PR" /tmp/old.rs
+          build new-pr "$PR" /tmp/new.rs
       - name: Lab
-        env:
-          SHARD: ${{ matrix.shard }}
-          ARMS: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/lab"
-          python3 -I bench/lab/spin.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab"
-          if [ "$SHARD" = 0 ]; then
-            sudo apt-get install -y --no-install-recommends valgrind
-            for cell in "A 640 480" "B 368 800" "C 480 416" "D 640 368" "E 640 368"; do set -- $cell
-              for name in base quarter counts both; do
-                valgrind --tool=callgrind --callgrind-out-file=/tmp/$name-$1.cg "$RUNNER_TEMP/bin/native-$name" $2 $3 28 30 "$RUNNER_TEMP/work/$1.yuv" /tmp/o /tmp/r 250 1 2>&1 | grep Collected | sed "s/^/$name $1 /" >> "$RUNNER_TEMP/lab/ir.txt"
-                callgrind_annotate --inclusive=no --auto=no --threshold=98 /tmp/$name-$1.cg > "$RUNNER_TEMP/lab/$name-$1.functions.txt"
-              done
-            done
-          fi
+          python3 -I bench/lab/basis.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" "${{ matrix.gop }}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: lab-${{ github.run_id }}-${{ matrix.shard }}
+          name: lab-${{ github.run_id }}-${{ matrix.gop }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/lab
           retention-days: 7
