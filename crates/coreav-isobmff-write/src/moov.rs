@@ -130,11 +130,10 @@ pub(crate) fn ftyp_minor(major: &[u8; 4], minor: u32, compatible: &[&[u8; 4]]) -
 pub(crate) fn write_head<W: Write>(
     out: &mut W,
     ftyp: Node<'_>,
-    mut movie: MovieBox<'_>,
-    mut tracks: Vec<TrackBox<'_>>,
+    movie: &MovieBox<'_>,
+    tracks: Vec<TrackBox<'_>>,
     ties: Ties,
 ) -> Result<(u64, u64), ExtractError> {
-    make_readable(&mut movie, &mut tracks);
     let data_bytes = tracks
         .iter()
         .try_fold(0u64, |sum, t| sum.checked_add(t.tables.data_bytes))
@@ -147,7 +146,7 @@ pub(crate) fn write_head<W: Write>(
         .iter()
         .map(|t| t.tables.sized_boxes(true))
         .collect::<Result<Vec<_>, _>>()?;
-    let wide = moov(&movie, &tracks, sized).len();
+    let wide = moov(movie, &tracks, sized).len();
     let narrow = wide
         .checked_sub(chunks.saturating_mul(4))
         .ok_or_else(overflow)?;
@@ -180,7 +179,7 @@ pub(crate) fn write_head<W: Write>(
         .zip(offsets)
         .map(|(t, offsets)| t.tables.boxes(offsets, co64))
         .collect::<Result<Vec<_>, _>>()?;
-    let moov = moov(&movie, &tracks, built);
+    let moov = moov(movie, &tracks, built);
     if moov.len() != moov_len {
         return Err(overflow().into());
     }
@@ -192,6 +191,25 @@ pub(crate) fn write_head<W: Write>(
     drop((ftyp, tracks));
     write_header(out, b"mdat", data_bytes)?;
     Ok((data_start, data_bytes))
+}
+
+/// [`write_head`] for a movie timescale that the writer chose: one that FFmpeg
+/// can read.
+pub(crate) fn write_readable_head<W: Write>(
+    out: &mut W,
+    ftyp: Node<'_>,
+    mut movie: MovieBox<'_>,
+    mut tracks: Vec<TrackBox<'_>>,
+    ties: Ties,
+) -> Result<(u64, u64), ExtractError> {
+    make_readable(&mut movie, &mut tracks);
+    write_head(out, ftyp, &movie, tracks, ties)
+}
+
+/// Whether a movie timescale can be one that [`make_readable`] halved. Its
+/// ticks last less than a nanosecond, and an edit in them can be one tick off.
+pub(crate) fn fine(movie_timescale: u32) -> bool {
+    (1 << 30..1 << 31).contains(&movie_timescale)
 }
 
 /// Halves a movie timescale above 31 bits: FFmpeg reads the field as a signed
@@ -209,14 +227,9 @@ fn make_readable(movie: &mut MovieBox<'_>, tracks: &mut [TrackBox<'_>]) {
         let ticks = (u128::from(ticks) * u128::from(to)).div_ceil(u128::from(from));
         u64::try_from(ticks).unwrap_or(u64::MAX)
     };
-    // All bits set mean an unknown duration (ISO/IEC 14496-12 8.2.2, 8.3.2).
-    let header = |ticks: u64| match ticks {
-        0xFFFF_FFFF | u64::MAX => ticks,
-        _ => scale(ticks),
-    };
-    movie.duration = header(movie.duration);
+    movie.duration = scale(movie.duration);
     for track in tracks {
-        track.duration = header(track.duration);
+        track.duration = scale(track.duration);
         let (mut exact, mut end) = (0u64, 0u64);
         for edit in track.edits.to_mut().iter_mut().filter(|e| e.duration != 0) {
             exact = exact.saturating_add(edit.duration);
@@ -239,7 +252,8 @@ pub(crate) enum Ties {
 
 /// The time at which a track with these edits starts to decode, in media
 /// ticks. A delay that ends between two ticks is refused, or with
-/// `round_delay` counts as the nearest one, as `ffmpeg` reads it.
+/// `round_delay` or less than a movie tick from one on a [`fine`] clock counts
+/// as the nearest one, as `ffmpeg` reads it.
 pub(crate) fn edited_decode_start(
     edits: &[EditEntry],
     media_timescale: u32,
@@ -259,7 +273,10 @@ pub(crate) fn edited_decode_start(
         return Err(unsupported("packet ordering needs unit-rate edits"));
     }
     let ticks = u128::from(delay) * u128::from(media_timescale);
-    if !round_delay && ticks % u128::from(movie_timescale) != 0 {
+    let after = ticks % u128::from(movie_timescale);
+    let off = after.min(u128::from(movie_timescale) - after);
+    let near = fine(movie_timescale) && off < u128::from(media_timescale);
+    if off != 0 && !round_delay && !near {
         return Err(unsupported("packet ordering needs an exact edit delay"));
     }
     let origin = i128::from(rescale(delay, movie_timescale, media_timescale)?)
@@ -603,6 +620,81 @@ pub(crate) fn overflow() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_movie_timescale_above_31_bits_is_halved() {
+        let tables = Tables::new(48_000, 1000);
+        let halved = |timescale, edits: &[(u64, i64)]| {
+            let duration = edits.iter().map(|e| e.0).sum();
+            let mut movie = MovieBox {
+                timescale,
+                created: 0,
+                modified: None,
+                duration,
+                extra: Vec::new(),
+            };
+            let edits = edits.iter().map(|(duration, media_time)| EditEntry {
+                duration: *duration,
+                media_time: *media_time,
+                rate: UNIT_RATE,
+            });
+            let mut tracks = [TrackBox {
+                track_id: 1,
+                media: Media::Audio,
+                handler_name: None,
+                header: TrackFlags::DEFAULT,
+                created: 0,
+                modified: None,
+                media_created: 0,
+                media_modified: None,
+                language: *b"und",
+                media_timescale: 48_000,
+                media_duration: 0,
+                duration,
+                edits: Cow::Owned(edits.collect()),
+                stsd: Vec::new(),
+                tables: &tables,
+                extra: Vec::new(),
+                stbl_extra: Vec::new(),
+            }];
+            make_readable(&mut movie, &mut tracks);
+            let [track] = tracks;
+            let edits = track.edits.iter().map(|e| (e.duration, e.media_time));
+            let durations = (movie.duration, track.duration);
+            (movie.timescale, durations, edits.collect::<Vec<_>>())
+        };
+        // Each ends where it did, or half a tick later; none adds up.
+        let edits = [(0, -1), (1_000_001, -1), (2_000_000_001, 0), (3, 9), (4, 2)];
+        let shown = vec![(0, -1), (500_001, -1), (1_000_000_000, 0), (2, 9), (2, 2)];
+        let wanted = (2_000_000_000, (1_000_500_005, 1_000_500_005), shown);
+        assert_eq!(halved(4_000_000_000, &edits), wanted);
+        // None of them gets a length of 0, which has another meaning.
+        let short = halved(1 << 31, &[(1, -1), (1, 0), (1, 5)]);
+        assert_eq!(short.2, [(1, -1), (1, 0), (1, 5)]);
+        let largest = i32::MAX as u32;
+        assert_eq!(halved(largest, &[(5, 0)]), (largest, (5, 5), vec![(5, 0)]));
+    }
+
+    #[test]
+    fn a_delay_a_tick_off_on_a_fine_clock_is_a_whole_one() {
+        let edit = |duration, media_time| EditEntry {
+            duration,
+            media_time,
+            rate: UNIT_RATE,
+        };
+        // 29,863 samples are 746,622,430.5 ticks of the finer clock.
+        let start = |delay, clock| {
+            let edits = [edit(delay, -1), edit(1000, 0)];
+            edited_decode_start(&edits, 44_100, clock, false).ok()
+        };
+        let clock = 1_102_566_150;
+        let exact = 29_863 * u64::from(clock) / 44_100;
+        assert_eq!(start(exact, clock), Some(29_863));
+        assert_eq!(start(exact + 1, clock), Some(29_863));
+        assert_eq!(start(exact + 3, clock), None);
+        assert_eq!(start(exact - 2, clock), None);
+        assert_eq!(start(29_863 * 100 + 1, 4_410_000), None);
+    }
 
     /// The order by definition: of every track's next chunk, the least time in
     /// seconds, then the tie rule, then the earlier track.

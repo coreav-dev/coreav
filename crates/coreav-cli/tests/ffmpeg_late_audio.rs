@@ -785,6 +785,17 @@ fn copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads() {
     let clocks = ["-video_track_timescale", "50003", "-movie_timescale"];
     let args = [&edge[..], &maps, &clocks, &["1000000", "edge.mp4"]].concat();
     ffmpeg(dir, &args);
+    // The sound starts at a whole sample, after an odd number of them.
+    let odd = [
+        "-i",
+        "plain.mp4",
+        "-itsoffset",
+        "0.700023",
+        "-i",
+        "plain.mp4",
+    ];
+    let args = [&odd[..], &maps, &clocks, &["44100", "odd.mp4"]].concat();
+    ffmpeg(dir, &args);
     let list = "file 'fine.mp4'\nfile 'fine.mp4'\n";
     std::fs::write(dir.join("list.txt"), list).unwrap();
     for (input, output) in [
@@ -793,6 +804,7 @@ fn copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads() {
         (&["-f", "concat", "-i", "list.txt"], &[]),
         (&["-i", "late.mp4"], &[]),
         (&["-i", "edge.mp4"], &["-to", "0.676785"]),
+        (&["-i", "odd.mp4"], &["-to", "1"]),
     ] {
         let copy = [input, output, &["-c", "copy"]].concat();
         let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
@@ -817,6 +829,9 @@ fn copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads() {
             assert!((mine - theirs).abs() < 0.0235, "{copy:?}: {mine} {theirs}");
         }
     }
+    // Its clock is half of the exact one, and it can still be copied.
+    let result = native(dir, &["-i", "mine.mp4", "-c", "copy", "again.mp4"]);
+    assert!(result.status.success(), "{result:?}");
 }
 
 #[test]

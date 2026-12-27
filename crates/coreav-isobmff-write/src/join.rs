@@ -24,7 +24,8 @@ use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::m4a::{audio_sample_entry, audio_sample_entry_with_config, unsupported};
 use crate::moov::{
     CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE,
-    edited_decode_start, ftyp, ftyp_minor, interleave, language, overflow, rescale, write_head,
+    edited_decode_start, ftyp, ftyp_minor, interleave, language, overflow, rescale,
+    write_readable_head,
 };
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
 use crate::tables::Tables;
@@ -432,7 +433,7 @@ pub fn join_mp4<S: Source, W: Write>(
         .map(|options| encoder_item(&options.muxer_encoder))
         .transpose()
         .map_err(JoinError::Output)?;
-    let (data_start, data_bytes) = write_head(
+    let (data_start, data_bytes) = write_readable_head(
         &mut out,
         file_type,
         MovieBox {

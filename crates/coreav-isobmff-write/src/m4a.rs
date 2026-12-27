@@ -213,7 +213,7 @@ fn extract<S: Source, W: Write>(
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]),
-        header.movie(&described),
+        &header.movie(&described),
         vec![header.track(entry, &tables, &described)],
         Ties::TrackOrder,
     )?;

@@ -9,7 +9,7 @@ use crate::cut::{CutPoints, latest_accepted};
 use crate::m4a::{audio_sample_entry, unsupported};
 use crate::moov::{
     EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, interleave, language,
-    overflow, rescale, write_head,
+    overflow, rescale, write_head, write_readable_head,
 };
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
 use crate::tables::Tables;
@@ -538,7 +538,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"isom", &[b"isom", b"mp42"]),
-        MovieBox {
+        &MovieBox {
             timescale: ta,
             created: movie.creation_time,
             modified: None,
@@ -813,7 +813,7 @@ pub(crate) fn write_cut_head<W: Write>(
         Codec::Av1 => vec![b"isom", b"mp42", b"av01"],
         _ => vec![b"isom", b"mp42"],
     };
-    let (data_start, data_bytes) = write_head(
+    let (data_start, data_bytes) = write_readable_head(
         out,
         ftyp(b"isom", &brands),
         MovieBox {

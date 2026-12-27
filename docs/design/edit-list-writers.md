@@ -800,9 +800,7 @@ entries.
 ### Decisions
 
 1. **The output's edit list is the source's entries.** Each entry keeps its
-   duration in movie ticks and its rate, except that a movie timescale above
-   31 bits is halved ([`remux.md`](remux.md), "Samples and timing"); a
-   media edit's media time moves by
+   duration in movie ticks and its rate; a media edit's media time moves by
    the source's first decode time, which output decode times leave at 0, as
    the simple model's one media edit already does; an empty edit stays −1.
    The output's movie duration is the entries' durations added up (ISO/IEC
