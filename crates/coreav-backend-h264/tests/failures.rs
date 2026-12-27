@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use coreav_backend_h264::{NativeH264, NativeOptions};
 use coreav_decode::{
-    Backend, Codec, CodecConfig, ConfigKind, Decoder, Error, Limits, Packet, StreamConfig,
+    Backend, Codec, CodecConfig, ConfigKind, Decoder, Error, ErrorKind, Limits, Packet,
+    StreamConfig,
 };
 use streams::*;
 
@@ -165,6 +166,30 @@ fn an_error_comes_after_the_frames_before_it_and_names_its_packet() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_frame_refused_at_the_end_names_no_packet() {
+    let (mb_w, mb_h) = (6, 5);
+    let (stream, first) = stream(mb_w, mb_h, 1);
+    let mut packets = vec![first];
+    packets.extend((1..4).map(|n| repeat(n, (mb_w * mb_h) as usize)));
+    // Two of the four frames, all held back for their order until the end.
+    let limits = Limits {
+        max_pending_bytes: 2 * u64::from(mb_w * mb_h) * 384,
+        ..Limits::default()
+    };
+    for threads in THREADS {
+        let backend = NativeH264::with_options(NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        });
+        let decoder = backend.open(&stream, &limits).unwrap();
+        let (frames, error) = decode(decoder, &packets, Duration::ZERO);
+        let error = error.unwrap();
+        assert_eq!((frames.len(), error.kind), (0, ErrorKind::Limit));
+        assert_eq!(error.packet, None, "{threads} threads");
     }
 }
 

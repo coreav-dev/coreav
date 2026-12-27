@@ -169,8 +169,9 @@ struct Lane {
     /// Packets read before `ffprobe`'s decoder returns the first frame.
     delay: u64,
     sent: u64,
-    /// The place in the listing's reading order of the last packets sent.
-    reads: VecDeque<u64>,
+    /// The place in the listing's reading order of the packets sent since
+    /// all were last waited for.
+    reads: Vec<u64>,
     /// Frames due so far, and frames decoded so far.
     due: u64,
     decoded_count: u64,
@@ -311,7 +312,7 @@ impl Frames {
                 time_base: report.time_bases.get(index).copied().unwrap_or((1, 1)),
                 delay,
                 sent: 0,
-                reads: VecDeque::new(),
+                reads: Vec::new(),
                 due: 0,
                 decoded_count: 0,
                 decoded: VecDeque::new(),
@@ -366,13 +367,15 @@ impl Frames {
             self.queue.push_back(Slot::Ready(Item::Packet(packet)));
         }
         if let Some(index) = lane_index {
+            // No failure can name a packet that has been waited for.
+            if (self.lanes.get(index)).is_some_and(|lane| lane.reads.len() >= MAX_QUEUED) {
+                self.settle()?;
+                self.lanes.iter_mut().for_each(|lane| lane.reads.clear());
+            }
             if let Some(lane) = self.lanes.get_mut(index) {
                 lane.decoder.facts(&data, &mut facts);
                 self.read += 1;
-                lane.reads.push_back(self.read);
-                if lane.reads.len() > MAX_QUEUED {
-                    lane.reads.pop_front();
-                }
+                lane.reads.push(self.read);
                 lane.sent += 1;
                 let sent = lane.decode(|decoder, out| decoder.send(&data, facts, out));
                 let due = lane.sent > lane.delay;
@@ -1290,5 +1293,90 @@ mod h264 {
             assert_eq!(p.crop_left, Some(48));
             assert!(!p.fields);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A decoder whose packet `bad` fails, which it tells only when waited
+    /// for.
+    struct Late {
+        bad: u64,
+        sent: u64,
+    }
+
+    impl FrameDecoder for Late {
+        fn send(&mut self, _: &[u8], _: Facts, _: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            self.sent += 1;
+            Ok(())
+        }
+
+        fn settle(&mut self, _: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            if self.sent <= self.bad {
+                return Ok(());
+            }
+            Err(Stopped {
+                packet: Some(self.bad),
+                why: "damaged".into(),
+            })
+        }
+
+        fn finish(&mut self, out: &mut VecDeque<Decoded>) -> Result<(), Stopped> {
+            self.settle(out)
+        }
+    }
+
+    #[test]
+    fn the_first_failure_read_is_named_however_many_packets_follow() {
+        let lane = |stream: usize| Lane {
+            stream,
+            decoder: Box::new(Late { bad: 0, sent: 0 }),
+            fixed: Fixed::Audio {
+                sample_fmt: Value::Na,
+                channels: Value::Na,
+                channel_layout: Value::Na,
+                rate: None,
+            },
+            time_base: (1, 1),
+            delay: 16,
+            sent: 0,
+            reads: Vec::new(),
+            due: 0,
+            decoded_count: 0,
+            decoded: VecDeque::new(),
+            carry: 0,
+            listed: 0,
+            last: [None; 2],
+            faults: [0; 2],
+            refusal: format!("stream {stream}"),
+        };
+        let mut frames = Frames {
+            lanes: vec![lane(0), lane(1)],
+            by_stream: vec![Some(0), Some(1)],
+            queue: VecDeque::new(),
+            show: true,
+            ended: false,
+            read: 0,
+            stopped: false,
+        };
+        let failure = [1]
+            .into_iter()
+            .chain(std::iter::repeat_n(0, 3 * MAX_QUEUED))
+            .find_map(|stream| {
+                let packet = Packet {
+                    stream,
+                    ..Packet::default()
+                };
+                frames.packet(packet, false).err()
+            });
+        let Some(Failure::Unsupported(message)) = failure else {
+            panic!("no refusal");
+        };
+        assert_eq!(
+            message,
+            "stream 1: CoreAV's decoder stopped at packet 1: damaged"
+        );
     }
 }

@@ -86,6 +86,10 @@ pub enum Warning {
     SliceEnd,
 }
 
+/// Errors held back for pictures still being decoded, beyond which the caller's
+/// thread waits for these.
+const MAX_HELD_ERRORS: usize = 64;
+
 /// Warnings a decoder keeps ([`Decoder::warnings`]).
 pub const MAX_WARNINGS: usize = 256;
 
@@ -352,7 +356,8 @@ impl<K: Kernels> Decoder<K> {
     ///   [`Decoder::decode_nal`], [`Decoder::end_access_unit`] or
     ///   [`Decoder::settle`] after every picture up to its own is decoded,
     ///   rather than by the call that sent the NAL unit, and only the
-    ///   first error in the data of a picture's slices is. Errors come in
+    ///   first error in the data of a picture's slices is, and of the NAL
+    ///   units with one mark after one slice. Errors come in
     ///   the order one thread finds them, and [`Decoder::error_mark`]
     ///   tells where each belongs. A picture released for output after one
     ///   that failed is not returned before that error is reported; a
@@ -611,6 +616,13 @@ impl<K: Kernels> Decoder<K> {
             self.fail(self.place(), self.mark, e);
         }
         self.retire(Wait::No);
+        // The worker of an unfinished picture waits for this thread.
+        while self.current.is_none()
+            && self.errors.len() > MAX_HELD_ERRORS
+            && !self.flights.is_empty()
+        {
+            self.retire(Wait::Oldest);
+        }
         let oldest = self.flights.front().map_or(u64::MAX, |f| f.seq);
         if self.errors.front().is_some_and(|(p, _, _)| p.seq < oldest) {
             return self.first_error();
@@ -640,9 +652,14 @@ impl<K: Kernels> Decoder<K> {
         }
     }
 
-    /// Keeps an error until its turn to be reported.
+    /// Keeps an error until its turn to be reported, but only the first of
+    /// one place and mark: any number of broken NAL units may follow a slice.
     fn fail(&mut self, place: Place, mark: u64, error: Error) {
         let at = self.errors.partition_point(|(p, _, _)| *p <= place);
+        let last = at.checked_sub(1).and_then(|last| self.errors.get(last));
+        if last.is_some_and(|(p, m, _)| (*p, *m) == (place, mark)) {
+            return;
+        }
         self.errors.insert(at, (place, mark, error));
     }
 
@@ -1969,6 +1986,39 @@ mod tests {
         }
     }
 
+    /// Held by the tests that set the delay of every worker.
+    static DELAYED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn errors_held_for_a_slow_worker_are_bounded() {
+        let (mb_w, mb_h) = (2, 2);
+        let macroblocks = (mb_w * mb_h) as usize;
+        let mut decoder = Decoder::new(Limits::default()).with_threads(4);
+        for (kind, payload) in [
+            (7, sps_with_max_refs(mb_w, mb_h, 1)),
+            (8, pps()),
+            (5, idr_pcm_slice(macroblocks, pcm_samples)),
+        ] {
+            let unit = nal(3, kind, payload);
+            decoder.decode_nal(annex_b(&unit).next().unwrap()).unwrap();
+        }
+        // The forbidden bit is set, in the packet of a picture that its worker
+        // can't finish yet, and then in packets of their own.
+        for _ in 0..10_000 {
+            let _ = decoder.decode_nal(&[0x80]);
+            assert!(decoder.errors.len() <= 1);
+        }
+        let _delayed = DELAYED.lock().unwrap();
+        crate::work::HOLD_MS.store(3, std::sync::atomic::Ordering::Relaxed);
+        for mark in 1..10_000 {
+            decoder.set_mark(mark);
+            let _ = decoder.decode_nal(&[0x80]);
+            let _ = decoder.end_access_unit();
+            assert!(decoder.errors.len() <= MAX_HELD_ERRORS + 1);
+        }
+        crate::work::HOLD_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[test]
     fn slow_workers_change_neither_the_pictures_nor_the_errors() {
         // Pictures 3 and 6 fail on a worker, 4 and 8 on the caller's thread,
@@ -1994,6 +2044,7 @@ mod tests {
         let marks: Vec<u64> = want.1.iter().map(|(mark, _)| *mark).collect();
         assert_eq!(marks, [3, 4, 6, 8]);
         assert!(want.0.len() > 10, "{} pictures", want.0.len());
+        let _delayed = DELAYED.lock().unwrap();
         crate::work::HOLD_MS.store(3, std::sync::atomic::Ordering::Relaxed);
         for threads in [2, 3, 8] {
             assert_eq!(decoded(&units, threads), want, "{threads} threads");

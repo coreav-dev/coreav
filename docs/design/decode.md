@@ -68,7 +68,8 @@ pub trait Decoder {
   that never receives gets an error rather than unbounded memory or a
   deadlock.
 - `settle` waits for the packets sent so far, for a backend that reads on
-  while its threads decode, and fails with the error of the first packet
+  while its threads decode (only the native H.264 one so far; the others
+  wait for nothing), and fails with the error of the first packet
   that failed once the frames before it are received. `settled_frame` is
   `settle` and then `receive_frame`. A caller that stops sending, at the
   end of the stream or because it could not read a packet, takes these

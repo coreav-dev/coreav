@@ -732,7 +732,14 @@ impl Decoder for NativeDecoder {
             let flushed = self.decoder.flush();
             self.note(flushed);
             let failures = std::mem::take(&mut self.failures);
-            let result = failures.into_values().next().map_or(Ok(()), Err);
+            let first = failures.into_iter().next();
+            let result = first.map_or(Ok(()), |((packet, _), mut error)| {
+                // A frame that the end released belongs to no packet sent.
+                if packet >= self.next_mark {
+                    error.packet = None;
+                }
+                Err(error)
+            });
             if self.one_idr && result.is_err() {
                 self.one_idr_failed = true;
                 self.ready.clear();

@@ -62,7 +62,8 @@ pub trait Decoder: Send {
     /// reads on while its threads decode: [`Decoder::receive_frame`] then
     /// returns every frame it would return with one thread. Fails with the
     /// error of the first packet that failed, once the frames before it
-    /// are received.
+    /// are received. By default this waits for nothing, and a decoder that
+    /// works in the background returns only what is ready.
     fn settle(&mut self) -> Result<(), Error> {
         Ok(())
     }
@@ -525,6 +526,11 @@ impl Decoder for Checked {
     }
 
     fn settle(&mut self) -> Result<(), Error> {
+        // The frames kept from a failed operation come before its error.
+        #[cfg(feature = "native-hevc-private")]
+        if (self.terminal.as_ref()).is_some_and(|terminal| !terminal.frames.is_empty()) {
+            return Ok(());
+        }
         self.call(|decoder, _| decoder.settle())
     }
 

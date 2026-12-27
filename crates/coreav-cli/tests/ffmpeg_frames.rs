@@ -1303,8 +1303,14 @@ fn frames_before_a_damaged_packet_are_written_on_every_run() {
             let case = format!("-bf {reorder}, packet {at}, header {header}");
             let reference = checked_output(first_frames(&mut f.pinned(), &input, before));
             assert_eq!(reference.len(), before * 1280 * 720 * 3 / 2, "{case}");
+            let mut first = None;
             for _ in 0..4 {
                 let native = first_frames(&mut f.native("ffmpeg"), &input, before);
+                assert_eq!(
+                    first.get_or_insert_with(|| native.clone()),
+                    &native,
+                    "{case}"
+                );
                 if reorder == "0" || native.status.success() {
                     assert!(checked_output(native) == reference, "{case}");
                 } else {

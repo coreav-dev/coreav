@@ -57,7 +57,10 @@ impl coreav_decode::Decoder for Decoder {
     }
 
     fn settle(&mut self) -> Result<(), Error> {
-        self.inner.settle()
+        let start = Instant::now();
+        let result = self.inner.settle();
+        self.elapsed += start.elapsed();
+        result
     }
 
     fn info(&self) -> &coreav_decode::DecoderInfo {
