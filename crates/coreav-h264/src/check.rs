@@ -390,6 +390,7 @@ impl HeaderCheck {
             let first = &picture.header;
             require(
                 header.first_mb > picture.last_mb
+                    && first.pps_id == header.pps_id
                     && first.idr == header.idr
                     && (first.nal_ref_idc == 0) == (header.nal_ref_idc == 0)
                     && first.frame_num == header.frame_num

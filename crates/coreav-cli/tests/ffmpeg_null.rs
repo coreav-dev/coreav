@@ -582,6 +582,7 @@ fn damaged_slice_data_is_never_native_success() {
         let args = ["-xerror", "-i", &path, "-f", "null", "-"];
         let ours = run(native(), &args);
         if ours.status.code() != Some(4) {
+            assert!(ours.status.success(), "byte {at}: {ours:?}");
             let theirs = run(ffmpeg(), &args);
             assert!(theirs.status.success(), "byte {at}: {ours:?} {theirs:?}");
         }
