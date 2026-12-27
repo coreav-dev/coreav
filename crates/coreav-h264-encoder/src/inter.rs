@@ -742,6 +742,8 @@ struct Probing<'a> {
     stride: usize,
     rates: cabac::MotionRates<'a>,
     weight: u64,
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    kernel: Option<(crate::simd::Avx2, crate::simd::Probes<'a>)>,
 }
 
 /// The best vectors of one search, as keys of [`Probed`], 0 where missing.
@@ -776,37 +778,49 @@ impl Best {
 
 /// Points of a search pattern in its step, four to a batch, each as the
 /// indices of its column and row in -2 to 2.
-type Batch = [(u8, u8); 4];
+type Batch = [[i32; 4]; 2];
 
 const HEXAGON: [Batch; 2] = [
-    [(4, 2), (0, 2), (3, 4), (1, 4)],
-    [(3, 0), (1, 0), (3, 0), (1, 0)],
+    [[2, -2, 1, -1], [0, 0, 2, 2]],
+    [[1, -1, 1, -1], [-2, -2, -2, -2]],
 ];
 /// The points of [`HEXAGON`] not scored before a move in quarter samples.
 const HEXAGON_NEXT: [((i32, i32), [Batch; 1]); 6] = [
-    ((8, 0), [[(4, 2), (3, 4), (3, 0), (4, 2)]]),
-    ((-8, 0), [[(0, 2), (1, 4), (1, 0), (0, 2)]]),
-    ((4, 8), [[(4, 2), (3, 4), (1, 4), (4, 2)]]),
-    ((-4, 8), [[(0, 2), (3, 4), (1, 4), (0, 2)]]),
-    ((4, -8), [[(4, 2), (3, 0), (1, 0), (4, 2)]]),
-    ((-4, -8), [[(0, 2), (3, 0), (1, 0), (0, 2)]]),
+    ((8, 0), [[[2, 1, 1, 2], [0, 2, -2, 0]]]),
+    ((-8, 0), [[[-2, -1, -1, -2], [0, 2, -2, 0]]]),
+    ((4, 8), [[[2, 1, -1, 2], [0, 2, 2, 0]]]),
+    ((-4, 8), [[[-2, 1, -1, -2], [0, 2, 2, 0]]]),
+    ((4, -8), [[[2, 1, -1, 2], [0, -2, -2, 0]]]),
+    ((-4, -8), [[[-2, 1, -1, -2], [0, -2, -2, 0]]]),
 ];
-const CROSS: [Batch; 1] = [[(3, 2), (1, 2), (2, 3), (2, 1)]];
+const CROSS: [Batch; 1] = [[[1, -1, 0, 0], [0, 0, 1, -1]]];
 const SQUARE: [Batch; 2] = [
-    [(3, 2), (1, 2), (2, 3), (2, 1)],
-    [(3, 3), (1, 3), (3, 1), (1, 1)],
+    [[1, -1, 0, 0], [0, 0, 1, -1]],
+    [[1, -1, 1, -1], [1, 1, -1, -1]],
 ];
 /// The points of [`SQUARE`] not scored before a move, by its row and column.
 const SQUARE_NEXT: [&[Batch]; 9] = [
-    &[[(1, 1), (2, 1), (3, 1), (1, 2)], [(1, 3); 4]],
-    &[[(1, 1), (2, 1), (3, 1), (2, 1)]],
-    &[[(1, 1), (2, 1), (3, 1), (3, 2)], [(3, 3); 4]],
-    &[[(1, 1), (1, 2), (1, 3), (1, 2)]],
+    &[
+        [[-1, 0, 1, -1], [-1, -1, -1, 0]],
+        [[-1, -1, -1, -1], [1, 1, 1, 1]],
+    ],
+    &[[[-1, 0, 1, 0], [-1, -1, -1, -1]]],
+    &[
+        [[-1, 0, 1, 1], [-1, -1, -1, 0]],
+        [[1, 1, 1, 1], [1, 1, 1, 1]],
+    ],
+    &[[[-1, -1, -1, -1], [-1, 0, 1, 0]]],
     &[],
-    &[[(3, 1), (3, 2), (3, 3), (3, 2)]],
-    &[[(1, 3), (2, 3), (3, 3), (1, 2)], [(1, 1); 4]],
-    &[[(1, 3), (2, 3), (3, 3), (2, 3)]],
-    &[[(1, 3), (2, 3), (3, 3), (3, 2)], [(3, 1); 4]],
+    &[[[1, 1, 1, 1], [-1, 0, 1, 0]]],
+    &[
+        [[-1, 0, 1, -1], [1, 1, 1, 0]],
+        [[-1, -1, -1, -1], [-1, -1, -1, -1]],
+    ],
+    &[[[-1, 0, 1, 0], [1, 1, 1, 1]]],
+    &[
+        [[-1, 0, 1, 1], [1, 1, 1, 0]],
+        [[1, 1, 1, 1], [-1, -1, -1, -1]],
+    ],
 ];
 
 impl Probing<'_> {
@@ -847,6 +861,20 @@ impl Probing<'_> {
         for held in mvs.chunks(4) {
             let first = *held.first().ok_or(Error::Internal)?;
             let mvs: [Mv; 4] = std::array::from_fn(|i| held.get(i).copied().unwrap_or(first));
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+            if let Some((simd, at)) = &self.kernel {
+                let keys = simd
+                    .probe(at, mvs.map(|mv| mv.x), mvs.map(|mv| mv.y))
+                    .ok_or(Error::Internal)?;
+                predicted.get_or_insert(keys[0]);
+                for (mv, key) in mvs.into_iter().zip(keys) {
+                    best.rank(key);
+                    if (mv.x | mv.y) & 3 == 0 {
+                        best.integer = best.integer.max(key);
+                    }
+                }
+                continue;
+            }
             let bits = mvs.map(|mv| {
                 let d = mv.difference(self.predictor).ok()?;
                 Some(self.rates.rate(d.x, d.y))
@@ -866,12 +894,34 @@ impl Probing<'_> {
     /// Scores the points of `batches` around `origin`, `step` quarter samples
     /// apart, and gives the best key.
     fn ring(&self, origin: Mv, step: i32, batches: &[Batch], best: &mut Best) -> Result<u64> {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some((simd, at)) = &self.kernel {
+            let mut most = 0;
+            for [columns, rows] in batches {
+                let keys = simd
+                    .probe(
+                        at,
+                        columns.map(|x| origin.x + x * step),
+                        rows.map(|y| origin.y + y * step),
+                    )
+                    .ok_or(Error::Internal)?;
+                for key in keys {
+                    best.rank(key);
+                    most = most.max(key);
+                }
+            }
+            return Ok(most);
+        }
         let mut most = 0;
         for batch in batches {
-            let mvs = batch.map(|(x, y)| Mv {
-                x: origin.x + (i32::from(x) - 2) * step,
-                y: origin.y + (i32::from(y) - 2) * step,
+            let [columns, rows] = *batch;
+            let mut mvs = columns.map(|x| Mv {
+                x: origin.x + x * step,
+                y: 0,
             });
+            for (mv, y) in mvs.iter_mut().zip(rows) {
+                mv.y = origin.y + y * step;
+            }
             let bits = mvs.map(|mv| {
                 let d = mv.difference(self.predictor).ok()?;
                 Some(self.rates.rate(d.x, d.y))
@@ -997,23 +1047,48 @@ impl Search<'_> {
 
     fn probing(&self, part: Part, predictor: Mv) -> Result<Probing<'_>> {
         let reference = self.reference()?;
+        let source = self
+            .decision
+            .source
+            .0
+            .get(Tile::at(part.x, part.y)..)
+            .ok_or(Error::Internal)?;
+        let offsets = reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y));
+        let increments = self.motion_increments(part);
+        let weight = self.motion_weight()?;
         Ok(Probing {
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+            kernel: match crate::kernels::arithmetic() {
+                Some(simd) => Some((
+                    simd,
+                    crate::simd::Probes {
+                        source,
+                        source_stride: STRIDE,
+                        planes: reference.luma_planes(),
+                        stride: reference.luma_stride(),
+                        shape: (part.width, part.height),
+                        starts: offsets.quarter,
+                        origin: offsets.origin,
+                        last: offsets.last,
+                        predictor: [predictor.x, predictor.y],
+                        rates: self
+                            .decision
+                            .contexts
+                            .motion_bytes(increments)
+                            .ok_or(Error::Internal)?,
+                        weight: weight as f64,
+                    },
+                )),
+                None => None,
+            },
             part,
             predictor,
-            source: self
-                .decision
-                .source
-                .0
-                .get(Tile::at(part.x, part.y)..)
-                .ok_or(Error::Internal)?,
-            offsets: reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y)),
+            source,
+            offsets,
             planes: reference.luma_planes(),
             stride: reference.luma_stride(),
-            rates: self
-                .decision
-                .contexts
-                .motion_rates(self.motion_increments(part)),
-            weight: self.motion_weight()?,
+            rates: self.decision.contexts.motion_rates(increments),
+            weight,
         })
     }
 

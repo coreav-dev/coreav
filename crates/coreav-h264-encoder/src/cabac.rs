@@ -278,6 +278,8 @@ pub(super) struct Contexts {
     /// The rate of each mvd_l0 component with each ctxIdxInc of its first
     /// bin, for absolute values up to the first that has a suffix.
     mvd: [[[u32; 10]; 3]; 2],
+    /// The low bytes of each row of `mvd`, and from 16 on the high bytes.
+    mvd_bytes: [[[u8; 32]; 3]; 2],
     /// The sum of the rates of significant_coeff_flag 0 with the context
     /// variables before each of [`FLAGS`], and with each, what a significant
     /// coefficient adds to that rate when it is not the last and when it is.
@@ -336,6 +338,7 @@ impl Contexts {
             states,
             rates: states.map(bin_rates),
             mvd: [[[0; 10]; 3]; 2],
+            mvd_bytes: [[[0; 32]; 3]; 2],
             zeros: [0; FLAGS + 1],
             flags: [[0; 2]; FLAGS],
             levels: [[[0; 15]; LevelState::COUNT]; 6],
@@ -355,6 +358,16 @@ impl Contexts {
             }
         }
         contexts.mvd = mvd;
+        for (rows, bytes) in mvd.iter().zip(&mut contexts.mvd_bytes) {
+            for (row, bytes) in rows.iter().zip(bytes) {
+                let (low, high) = bytes.split_at_mut(16);
+                for ((rate, low), high) in row.iter().zip(low).zip(high) {
+                    [*low, *high] = u16::try_from(*rate)
+                        .map_err(|_| Error::Internal)?
+                        .to_le_bytes();
+                }
+            }
+        }
         Ok(contexts)
     }
 
@@ -553,6 +566,11 @@ impl Contexts {
                 .get(component)
                 .and_then(|rows| rows.get(increments.get(component).copied()?))
         }))
+    }
+
+    pub(super) fn motion_bytes(&self, [x, y]: [usize; 2]) -> Option<[&[u8; 32]; 2]> {
+        let [a, b] = &self.mvd_bytes;
+        Some([a.get(x)?, b.get(y)?])
     }
 
     /// A sink that adapts these states to the residual bins coded into it,

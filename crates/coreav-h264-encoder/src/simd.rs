@@ -5,6 +5,10 @@ use std::arch::x86_64::*;
 #[path = "simd/transform.rs"]
 mod transform;
 
+#[path = "simd/probe.rs"]
+mod probe;
+pub(crate) use probe::Probes;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Avx2(());
 
