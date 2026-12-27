@@ -2757,11 +2757,12 @@ fn extradata_size(track: &Track) -> Option<usize> {
 /// audio and video, but whose packets `ffprobe` has not read when it states the
 /// streams: it reads until every audio and video track had a packet, and a
 /// video track without samples in the movie box 21 of them (41 in a time base
-/// coarser than 1/2,000 s). Chapters are never read as packets. Such a track
-/// takes the times of the format. Its start does not count for them, and its
-/// length does where it is less than one second longer. Found with files
-/// by `ffmpeg` in which the text is stored before and after each of these
-/// bounds. None where the fragments cannot be read.
+/// coarser than 1/2,000 s), but no further once it has 5,000,000 bytes of
+/// packets. Chapters are never read as packets. Such a track takes the times of
+/// the format. Its start does not count for them, and its length does where it
+/// is less than one second longer. Found with files by `ffmpeg` in which the
+/// text is stored before and after each of these bounds. None where the
+/// fragments cannot be read.
 fn unread_text<S: Source>(
     movie: &Movie,
     spans: &[(StreamKind, i64, Option<i64>, Option<i64>)],
@@ -2792,64 +2793,48 @@ fn unread_text<S: Source>(
     if !unread.iter().any(listed) {
         return unread;
     }
-    let mut dues = |track: &Track, after: &mut dyn FnMut(i128, u64) -> bool| {
-        let shift = shifts.get(track.index)?.as_ref().ok()?;
-        let mut budget = Budget::new(limits);
-        let packets = movie.packets(track.index, &mut *source, limits, &mut budget);
-        for packet in packets.ok()? {
-            let packet = packet.ok()?;
-            let due = listed_micros(Some(track), &packet, *shift);
-            if !after(due, packet.offset) {
-                break;
-            }
-        }
-        Some(())
-    };
     let mut wanted = vec![0u32; movie.tracks.len()];
-    let mut last = i128::MIN;
+    let mut packets = Vec::new();
     for (track, wanted) in movie.tracks.iter().zip(&mut wanted) {
-        let enough = match track.kind {
+        if chapter_data(movie, track) {
+            packets.push(VecDeque::new());
+            continue;
+        }
+        let Some(Ok(shift)) = shifts.get(track.index) else {
+            return Vec::new();
+        };
+        let mut budget = Budget::new(limits);
+        let Ok(read) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
+            return Vec::new();
+        };
+        let read = read.map(|packet| {
+            let packet = packet?;
+            let due = listed_micros(Some(track), &packet, *shift);
+            Ok(((due, packet.offset), u64::from(packet.size)))
+        });
+        let Ok::<_, coreav_isobmff::Error>(next) = read_ahead(media(track), read) else {
+            return Vec::new();
+        };
+        *wanted = match track.kind {
+            _ if next.is_empty() => 0,
             TrackKind::Video if track.sample_count > 0 => 1,
             TrackKind::Video if track.timescale < 2000 => 41,
             TrackKind::Video => 21,
             TrackKind::Audio => 1,
-            _ => continue,
+            _ => 0,
         };
-        let read = dues(track, &mut |due, _| {
-            *wanted += 1;
-            last = last.max(due);
-            *wanted < enough
-        });
-        if read.is_none() {
-            return Vec::new();
-        }
-        if (1..enough).contains(wanted) {
-            unread.retain(|i| !listed(i));
-            return unread;
-        }
-    }
-    // What is due more than a second later is not read before the last of them.
-    let last = last.saturating_add(1_000_000);
-    let mut packets = Vec::new();
-    for track in &movie.tracks {
-        let mut next = VecDeque::new();
-        if !chapter_data(movie, track) {
-            let read = dues(track, &mut |due, offset| {
-                next.push_back((due, offset));
-                due <= last
-            });
-            if read.is_none() {
-                return Vec::new();
-            }
-        }
         packets.push(next);
     }
-    while wanted.iter().any(|n| *n > 0) && unread.iter().any(listed) {
+    let mut bytes = 0u64;
+    while bytes < 5_000_000 && wanted.iter().any(|n| *n > 0) && unread.iter().any(listed) {
         let live = packets.iter().enumerate();
         let live = live.filter_map(|(i, next)| Some((i, *next.front()?)));
-        let Some((i, _)) = live.reduce(|a, b| if listed_first(b.1, a.1) { b } else { a }) else {
+        let Some((i, (_, size))) =
+            live.reduce(|a, b| if listed_first(b.1.0, a.1.0) { b } else { a })
+        else {
             break;
         };
+        bytes = bytes.saturating_add(size);
         unread.retain(|track| *track != i);
         packets.get_mut(i).and_then(VecDeque::pop_front);
         if let Some(n) = wanted.get_mut(i) {
@@ -2857,6 +2842,16 @@ fn unread_text<S: Source>(
         }
     }
     unread
+}
+
+/// The packets of a track that [`unread_text`] looks at. The file sets how many
+/// are due together, so that is a fixed number. At ordinary rates 256 audio or
+/// video packets last more than a second, and then other packets are due first.
+fn read_ahead<T, E>(
+    media: bool,
+    packets: impl Iterator<Item = Result<T, E>>,
+) -> Result<VecDeque<T>, E> {
+    packets.take(if media { 256 } else { 1 }).collect()
 }
 
 /// States `times`, a start and a duration in microseconds, in a stream.
@@ -4883,6 +4878,19 @@ mod avc_summary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_ahead_takes_a_fixed_number_of_packets() {
+        for (media, most) in [(true, 256), (false, 1)] {
+            let mut read = 0;
+            let packets = std::iter::repeat_with(|| {
+                read += 1;
+                assert!(read <= most, "{media}");
+                Ok::<_, ()>(read)
+            });
+            assert_eq!(super::read_ahead(media, packets).unwrap().len(), most);
+        }
+    }
 
     #[test]
     #[allow(clippy::indexing_slicing)]

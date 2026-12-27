@@ -304,6 +304,90 @@ fn text_in_fragments_sets_the_start_only_where_ffprobe_reads_it() {
     }
 }
 
+/// The start that `ffprobe` and `coreav ffprobe` state for a file.
+fn stated_starts(dir: &Path, file: &str) -> [String; 2] {
+    let args = ["-show_entries", "format=start_time"];
+    let theirs = &mut Command::new(test_oracle::require().ffprobe());
+    let mine = &mut Command::new(env!("CARGO_BIN_EXE_coreav"));
+    mine.arg("ffprobe");
+    [theirs, mine].map(|program| probe(program, dir, &args, file).trim().to_owned())
+}
+
+/// A video whose next packet is due more than a second after a text packet
+/// lets it be read, also where another video has had too few packets.
+#[test]
+fn text_behind_two_videos_in_fragments_can_set_the_start() {
+    let fixture = fixture("videos");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:02,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    let video = ["-itsoffset", "0.3", "-f", "lavfi", "-i"];
+    let input = [&video[..], &["testsrc2=s=64x48:r=30:d=2", "-i"]].concat();
+    let maps = ["text.srt", "-map", "0", "-map", "0", "-map", "1"];
+    let codecs = ["-c:s", "mov_text", "-c:v", "libx264", "-bf", "2"];
+    let flags = [
+        "-sc_threshold",
+        "0",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+    ];
+    for (pictures, start) in [("21", "0.066667"), ("25", "0.000000")] {
+        let args = [&input[..], &maps, &codecs, &flags].concat();
+        ffmpeg(dir, &[&args[..], &["-g", pictures, "source.mp4"]].concat());
+        assert_eq!(stated_starts(dir, "source.mp4"), [start; 2], "{pictures}");
+    }
+}
+
+/// `ffprobe` reads no further ahead than 5,000,000 bytes of packets.
+#[test]
+fn text_behind_many_bytes_in_fragments_does_not_set_the_start() {
+    let fixture = fixture("bytes");
+    let dir = &fixture.0;
+    let text = "1\n00:00:00,000 --> 00:00:01,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), text).unwrap();
+    // Noise, about 500,000 bytes a picture.
+    let noise = "color=gray:s=640x360:r=30:d=1,noise=alls=100:allf=t";
+    let input = ["-f", "lavfi", "-i", noise, "-i", "text.srt", "-map", "0"];
+    let codecs = ["-map", "1", "-c:s", "mov_text", "-c:v", "libx264"];
+    let video = ["-preset", "ultrafast", "-qp", "1", "-bf", "2"];
+    let flags = [
+        "-sc_threshold",
+        "0",
+        "-movflags",
+        "frag_keyframe+empty_moov",
+    ];
+    for (pictures, start) in [("9", "0.000000"), ("10", "0.066667")] {
+        let args = [&input[..], &codecs, &video, &flags].concat();
+        ffmpeg(dir, &[&args[..], &["-g", pictures, "source.mp4"]].concat());
+        let first = "stream=codec_type:packet=size";
+        let args = [
+            "-select_streams",
+            "v",
+            "-show_entries",
+            first,
+            "-read_intervals",
+        ];
+        let interval = format!("%+#{pictures}");
+        let oracle = &mut Command::new(test_oracle::require().ffprobe());
+        let sizes = probe(
+            oracle,
+            dir,
+            &[&args[..], &[&interval]].concat(),
+            "source.mp4",
+        );
+        let sizes = sizes
+            .lines()
+            .filter_map(|line| line.trim_end_matches(',').parse::<u64>().ok());
+        let bytes = sizes.sum::<u64>();
+        assert_eq!(
+            bytes > 5_000_000,
+            start != "0.000000",
+            "{pictures}: {bytes}"
+        );
+        assert_eq!(stated_starts(dir, "source.mp4"), [start; 2], "{pictures}");
+    }
+}
+
 /// The offset of the box `kind`, the `nth` one in the box at `parent`.
 fn child(bytes: &[u8], parent: usize, kind: &[u8; 4], nth: usize) -> usize {
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
