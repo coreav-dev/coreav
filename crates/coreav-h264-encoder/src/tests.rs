@@ -1411,6 +1411,46 @@ fn crf_activity_bands_offsets_clamps_and_quality_order() {
 }
 
 #[test]
+fn leaving_the_reconstruction_out_keeps_the_stream() {
+    let (width, height) = (64, 48);
+    let mut s = settings(width, height, 26);
+    s.gop = Gop::Fixed { idr_interval: 24 };
+    s.deblocking = Deblocking::Enabled;
+    for threads in [1, 3] {
+        let mut whole = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+        let mut bare = Encoder::with_threads(s, Limits::default(), threads)
+            .unwrap()
+            .without_reconstruction();
+        let mut order = Vec::new();
+        let mut check = |whole: Vec<AccessUnit>, bare: Vec<AccessUnit>| {
+            assert_eq!(whole.len(), bare.len());
+            for (whole, bare) in whole.iter().zip(&bare) {
+                assert_eq!(whole.nals, bare.nals);
+                assert_eq!(whole.presentation, bare.presentation);
+                assert_eq!(whole.reconstruction.len(), width * height * 3 / 2);
+                assert!(bare.reconstruction.is_empty());
+                order.push(whole.presentation);
+            }
+        };
+        for frame in 0..40 {
+            let light = if matches!(frame, 8 | 13 | 18) { 70 } else { 0 };
+            let raw: Vec<u8> = (0..width * height * 3 / 2)
+                .map(|at| ((at % width + frame) / 4 * 23 + at / width / 4 * 41) % 160 + light)
+                .map(|sample| sample as u8)
+                .collect();
+            let picture = raw_picture(&raw, width, height);
+            check(
+                whole.encode(picture).unwrap(),
+                bare.encode(picture).unwrap(),
+            );
+        }
+        check(whole.finish().unwrap(), bare.finish().unwrap());
+        assert_eq!(order.len(), 40);
+        assert!(!order.is_sorted(), "B pictures were coded");
+    }
+}
+
+#[test]
 fn crf_streams_preserve_worker_identity_and_failed_call_state() {
     p_only();
     for (width, height) in [(16, 80), (18, 34), (64, 80)] {

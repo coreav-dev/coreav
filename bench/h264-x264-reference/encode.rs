@@ -1,9 +1,17 @@
 #![doc = "Encode-only H.264 driver for the x264 reference comparison."]
 
 use coreav_h264_encoder::{
-    Colour, Deblocking, Encoder, Gop, Limits, Picture, Plane, RateMode, Settings,
+    AccessUnit, Colour, Deblocking, Encoder, Gop, Limits, Picture, Plane, RateMode, Settings,
 };
-use std::{env, fs, time::Instant};
+use std::{
+    env, fs,
+    io::{BufWriter, Read, Write},
+    time::Instant,
+};
+
+/// The RECON of a timed call: nothing reads the reconstruction, so the
+/// encoder does not return it.
+const UNREAD: &str = "/dev/null";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -25,11 +33,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     };
     let (w, h, n): (usize, usize, usize) = (width.parse()?, height.parse()?, frames.parse()?);
-    let raw = fs::read(input)?;
     let size = w * h * 3 / 2;
-    if raw.len() < size * n {
-        return Err("input holds fewer pictures than requested".into());
-    }
+    let checked = reconstruction != UNREAD;
     let settings = Settings {
         frame_rate: Default::default(),
         sample_aspect_ratio: Default::default(),
@@ -56,24 +61,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0 => Encoder::new(settings, limits)?,
         count => Encoder::with_threads(settings, limits, count)?,
     };
-    let mut bytes = Vec::new();
-    let mut recon = vec![0; size * n];
-    let mut write = |units: Vec<coreav_h264_encoder::AccessUnit>| -> Result<(), Box<dyn std::error::Error>> {
+    if !checked {
+        encoder = encoder.without_reconstruction();
+    }
+    let mut recon = vec![0; if checked { size * n } else { 0 }];
+    let start = Instant::now();
+    let mut raw = fs::File::open(input)?;
+    let mut bytes = BufWriter::new(fs::File::create(stream)?);
+    let mut write = |units: Vec<AccessUnit>| -> Result<(), Box<dyn std::error::Error>> {
         for unit in units {
             for nal in unit.nals {
-                bytes.extend_from_slice(&[0, 0, 0, 1]);
-                bytes.extend_from_slice(&nal);
+                bytes.write_all(&[0, 0, 0, 1])?;
+                bytes.write_all(&nal)?;
             }
-            let at = usize::try_from(unit.presentation)? * size;
-            recon
-                .get_mut(at..at + size)
-                .ok_or("presentation index out of range")?
-                .copy_from_slice(&unit.reconstruction);
+            if checked {
+                let at = usize::try_from(unit.presentation)? * size;
+                recon
+                    .get_mut(at..at + size)
+                    .ok_or("presentation index out of range")?
+                    .copy_from_slice(&unit.reconstruction);
+            }
         }
         Ok(())
     };
-    let start = Instant::now();
-    for frame in raw.chunks_exact(size).take(n) {
+    let mut frame = vec![0; size];
+    for _ in 0..n {
+        raw.read_exact(&mut frame)?;
         let (y, chroma) = frame.split_at(w * h);
         let (cb, cr) = chroma.split_at(w * h / 4);
         write(encoder.encode(Picture {
@@ -83,9 +96,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?)?;
     }
     write(encoder.finish()?)?;
+    bytes.flush()?;
     let seconds = start.elapsed().as_secs_f64();
-    fs::write(stream, &bytes)?;
-    fs::write(reconstruction, &recon)?;
+    if checked {
+        fs::write(reconstruction, &recon)?;
+    }
     println!("{seconds}");
     Ok(())
 }

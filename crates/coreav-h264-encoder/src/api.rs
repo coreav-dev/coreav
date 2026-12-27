@@ -301,7 +301,8 @@ pub struct AccessUnit {
     /// with picture parameter set 0, or CAVLC coded with set 1 when CABAC
     /// would exceed the 3,200-bit macroblock limit of clause A.3.1.
     pub nals: Vec<Vec<u8>>,
-    /// Tightly packed visible Y, then Cb, then Cr samples.
+    /// Tightly packed visible Y, then Cb, then Cr samples, or empty after
+    /// [`Encoder::without_reconstruction`].
     pub reconstruction: Vec<u8>,
     /// The picture's position in output order: the number of pictures
     /// passed to [`Encoder::encode`] before it.
@@ -423,6 +424,8 @@ pub struct Encoder {
     pub(crate) spare_coded: codec::Tables<codec::CodedMb>,
     pub(crate) previous_motion: Vec<crate::motion::MotionMb>,
     pub(crate) threads: usize,
+    /// Access units carry their reconstruction.
+    pub(crate) reconstructs: bool,
     next_idr_id: u32,
     next_frame_num: u8,
     held: Vec<Held>,
@@ -522,6 +525,7 @@ impl Encoder {
             spare_coded: codec::Tables::default(),
             previous_motion: Vec::new(),
             threads,
+            reconstructs: true,
             next_idr_id: 0,
             next_frame_num: 0,
             regrouped: false,
@@ -536,6 +540,14 @@ impl Encoder {
             stays: None,
             run: 1,
         })
+    }
+
+    /// Leaves [`AccessUnit::reconstruction`] empty, which saves copying every
+    /// picture. The stream is the same.
+    #[must_use]
+    pub fn without_reconstruction(mut self) -> Self {
+        self.reconstructs = false;
+        self
     }
 
     /// Takes one picture and returns the access units it completes, in

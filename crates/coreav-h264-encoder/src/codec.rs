@@ -2676,27 +2676,11 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
         .zip(candidates)
     {
         let slice = slice_of(picture)?;
-        let visible = e.settings.width * e.settings.height * 3 / 2;
-        let mut reconstruction = Vec::new();
-        reconstruction
-            .try_reserve_exact(visible)
-            .map_err(|_| Error::Allocation)?;
-        for (c, plane) in planes.iter().enumerate() {
-            let scale = if c == 0 { 1 } else { 2 };
-            let width = e.settings.width / scale;
-            let height = e.settings.height / scale;
-            if height > plane.height {
-                return Err(Error::Internal);
-            }
-            for y in 0..height {
-                reconstruction.extend_from_slice(
-                    plane
-                        .data
-                        .get(y * plane.width..y * plane.width + width)
-                        .ok_or(Error::Internal)?,
-                );
-            }
-        }
+        let reconstruction = if e.reconstructs {
+            visible(e, &planes)?
+        } else {
+            Vec::new()
+        };
         #[cfg(test)]
         let overflow = output.overflow || crate::tests::CAVLC.get();
         #[cfg(not(test))]
@@ -2717,6 +2701,31 @@ fn code(e: &Encoder, jobs: Vec<Job<'_>>, encoded: &mut Vec<EncodedPicture>) -> R
         });
     }
     finishing.and(decided).and(prepared)
+}
+
+/// The visible samples of `planes`, tightly packed.
+fn visible(e: &Encoder, planes: &[FramePlane; 3]) -> Result<Vec<u8>> {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(e.settings.width * e.settings.height * 3 / 2)
+        .map_err(|_| Error::Allocation)?;
+    for (c, plane) in planes.iter().enumerate() {
+        let scale = if c == 0 { 1 } else { 2 };
+        let width = e.settings.width / scale;
+        let height = e.settings.height / scale;
+        if height > plane.height {
+            return Err(Error::Internal);
+        }
+        for y in 0..height {
+            samples.extend_from_slice(
+                plane
+                    .data
+                    .get(y * plane.width..y * plane.width + width)
+                    .ok_or(Error::Internal)?,
+            );
+        }
+    }
+    Ok(samples)
 }
 
 #[cfg(test)]
