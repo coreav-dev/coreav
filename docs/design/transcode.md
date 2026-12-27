@@ -1251,12 +1251,12 @@ two packets. MP4, M4A, Matroska and WebM outputs do the same
   what it plays.
 - `-ss`, `-t` and `-to` beside an encode count time, not samples.
 
-**Ogg** cannot hold this. The position of a page grows by the samples its
-packets decode to, and a smaller step means lost packets (RFC 7845 section
-4.1). There the audio itself is kept within 20 ms of the source's times
-(`Gaps::Fill`): a longer gap becomes silence, and in an overlap the samples
-whose time has passed are left out. FFmpeg lets the position jump over a gap
-instead, which states packets that are not there.
+**Ogg** cannot hold this. The position of a page must grow by exactly the
+samples its packets hold (RFC 7845 section 4.1). There the audio itself is kept
+within 20 ms of the source's times (`Gaps::Fill`): a longer gap becomes silence,
+and in an overlap the samples whose time has passed are left out. FFmpeg lets
+the position jump instead. The section's own repair for lost packets, empty ones
+that ask for concealment, covers only multiples of 2.5 ms and no overlaps.
 
 In files joined by FFmpeg, the AAC priming of each file but the first overlaps
 the end of the one before it. FFmpeg's Ogg file keeps the priming, with
