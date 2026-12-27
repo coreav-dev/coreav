@@ -220,6 +220,26 @@ fn packets_whose_times_go_back_keep_their_samples() {
         let added = samples.checked_sub(3 * 48_000);
         assert!(added.is_some_and(|n| n <= 2304), "{input}: {samples}");
     }
+    // With the overlaps cut, nothing would be left after two seconds, where
+    // this file's edit starts.
+    let args = ["-i", "base.mp4", "-map", "0:a", "-c", "copy", "-bsf:a"];
+    let clean = [
+        "setts=ts=N",
+        "-map_metadata",
+        "-1",
+        "-bitexact",
+        "stuck.mp4",
+    ];
+    ffmpeg(dir, &[&args[..], &clean].concat());
+    let mut file = std::fs::read(dir.join("stuck.mp4")).unwrap();
+    let edit = file.windows(4).position(|name| name == b"elst").unwrap() + 12;
+    file[edit..edit + 4].copy_from_slice(&1000_u32.to_be_bytes());
+    file[edit + 4..edit + 8].copy_from_slice(&96_000_u32.to_be_bytes());
+    std::fs::write(dir.join("stuck.mp4"), file).unwrap();
+    let args = ["ffmpeg", "-y", "-i", "stuck.mp4", "-c:a", "libopus"];
+    coreav(dir, &[&args[..], &["mine.ogg"]].concat());
+    let samples = ffmpeg(dir, &["-i", "mine.ogg", "-f", "s16le", "-"]).len() / 2;
+    assert!((48_000..51_000).contains(&samples), "{samples}");
 }
 
 /// Overlapping packets hold more samples than their edit list is long. All of
@@ -231,8 +251,8 @@ fn a_decode_of_overlapping_packets_keeps_the_last_samples() {
     for (source, played) in [
         ("overlap.mkv", 144_000),
         ("tail.mkv", 144_000),
-        // Three times 142 packets, without the priming at the start.
-        ("joined.mkv", 3 * 142 * 1024 - 1024),
+        // Three times three seconds, and the priming at both joints.
+        ("joined.mkv", 3 * 144_000 + 2 * 1024),
     ] {
         for (output, codec) in [("m4a", "aac"), ("mp4", "aac"), ("mp4", "libmp3lame")] {
             let output = format!("mine.{output}");
@@ -305,6 +325,49 @@ fn ogg_has_silence_in_gaps_and_cuts_overlaps() {
     }
 }
 
+/// FFmpeg's `-use_wallclock_as_timestamps` gives the packets of one read from
+/// the network the same time, and the next read makes up for it.
+#[test]
+fn ogg_joins_packets_that_arrive_in_bursts() {
+    let fixture = fixture("bursts");
+    let dir = &fixture.0;
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:d=6", "-c:a"];
+    ffmpeg(dir, &[&sound[..], &["aac", "aac.mp4"]].concat());
+    let mp3 = ["libmp3lame", "-b:a", "128k", "mp3.mkv"];
+    ffmpeg(dir, &[&sound[..], &mp3].concat());
+    // A frame of 384 bytes has the time at which its last piece of 1,400 comes.
+    let pieces = "ceil((N+1)*384/1400)*1400/16000/TB";
+    for (source, times, output) in [
+        ("aac.mp4", "floor(N/8)*8*1024", "8.mkv"),
+        ("aac.mp4", "floor(N/3)*3*1024", "3.mkv"),
+        ("aac.mp4", "floor(N/2)*2*1024", "2.mkv"),
+        ("mp3.mkv", pieces, "pieces.mkv"),
+        ("mp3.mkv", pieces, "pieces.mp4"),
+    ] {
+        let filter = format!("setts=ts={times}");
+        let copy = ["-i", source, "-c", "copy", "-bsf:a", &filter];
+        let clean = ["-map_metadata", "-1", "-bitexact", output];
+        ffmpeg(dir, &[&copy[..], &clean].concat());
+        let encode = ["ffmpeg", "-y", "-i", output, "-c:a", "libopus", "out.ogg"];
+        coreav(dir, &encode);
+        let samples = ffmpeg(dir, &["-i", "out.ogg", "-f", "s16le", "-"]);
+        let samples: Vec<_> = samples
+            .chunks_exact(2)
+            .map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs())
+            .collect();
+        // Six seconds, and what the MP3 encoder adds.
+        let added = samples.len().checked_sub(6 * 48_000);
+        assert!(
+            added.is_some_and(|n| n <= 2304),
+            "{output}: {}",
+            samples.len()
+        );
+        let heard = &samples[2400..6 * 48_000 - 480];
+        let silent = heard.chunks(480).filter(|c| c.iter().all(|s| *s < 200));
+        assert_eq!(silent.count(), 0, "{output}");
+    }
+}
+
 #[test]
 fn mp3_files_join_the_packets() {
     let fixture = fixture("joined");
@@ -314,13 +377,9 @@ fn mp3_files_join_the_packets() {
         coreav(dir, &[&args[..], &["out.mp3"]].concat());
         std::fs::read(dir.join("out.mp3")).unwrap()
     };
-    // The edit list of overlap.mp4 ends before its last packets.
-    for (source, shapes) in [
-        ("mkv", &["gap", "overlap", "jitter"][..]),
-        ("mp4", &["gap", "jitter"]),
-    ] {
+    for source in ["mkv", "mp4"] {
         let plain = encoded(&format!("plain.{source}"));
-        for shape in shapes {
+        for shape in ["gap", "overlap", "jitter"] {
             let input = format!("{shape}.{source}");
             assert!(encoded(&input) == plain, "{input}");
         }

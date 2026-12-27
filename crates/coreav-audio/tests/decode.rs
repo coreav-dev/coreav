@@ -1403,10 +1403,16 @@ fn packets_off_their_place_are_joined_reported_or_filled() {
     let mut reported = blocks(&[1, 2, 3, 4, 5, 6]);
     reported.insert(3, (None, -1323));
     assert_eq!(runs(&overlap, Gaps::Report), reported);
-    // The fourth block ends at 50 ms, when 60 ms are written.
-    let mut filled = blocks(&[1, 2, 3, 5, 6]);
+    // Too short to tell whether the offset lasts.
+    assert_eq!(runs(&overlap, Gaps::Fill), blocks(&[1, 2, 3, 4, 5, 6]));
+    // After an overlap that lasts, the fourth block ends at 50 ms, when 60 ms
+    // are written.
+    let lasting: Vec<_> = (0..60)
+        .map(|n| n * 20 - if n < 3 { 0 } else { 30 })
+        .collect();
+    let mut filled = blocks(&(1..=60).filter(|v| *v != 4).collect::<Vec<_>>());
     filled[3].1 = BLOCK / 2;
-    assert_eq!(runs(&overlap, Gaps::Fill), filled);
+    assert_eq!(runs(&lasting, Gaps::Fill), filled);
 
     let mut reported = blocks(&[1, 2, 3]);
     reported.insert(1, (None, 221));
@@ -1541,5 +1547,60 @@ fn gaps_past_the_output_limit_and_broken_times_are_joined() {
     assert!(!summary.mostly_left_out);
     let (summary, sink) = decoded(&[0; 5], Gaps::Fill, u64::MAX);
     assert!(summary.mostly_left_out);
-    assert_eq!(sink.runs, [(Some(1), BLOCK), (Some(2), BLOCK)]);
+    assert_eq!(sink.runs.len(), 5);
+}
+
+/// Packets that arrive together share a time, and the next ones make up for
+/// it. Neither silence nor cuts belong between them.
+#[test]
+fn an_offset_that_does_not_last_is_joined() {
+    let all: Vec<_> = (1..=120).map(|value| (Some(value), BLOCK)).collect();
+    for burst in [2, 3, 8, 40] {
+        let times: Vec<_> = (0..120).map(|n| n / burst * burst * 20).collect();
+        assert_eq!(runs(&times, Gaps::Fill), all, "{burst}");
+    }
+    // Packets that come late, and the times that return after half a second.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 + if (30..55).contains(&n) { 60 } else { 0 })
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), all);
+    // After a second they are off their place: a cut, then silence.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 - if (30..90).contains(&n) { 60 } else { 0 })
+        .collect();
+    let mut kept: Vec<_> = (1..=120)
+        .filter(|value| !(31..=33).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    kept.insert(87, (Some(0), 3 * BLOCK));
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // In the middle of a burst, what is cut is the offset that lasts, not the
+    // packet's place in the burst.
+    let times: Vec<_> = (0..120)
+        .map(|n| n / 5 * 100 - if n >= 32 { 60 } else { 0 })
+        .collect();
+    let kept: Vec<_> = (1..=120)
+        .filter(|value| !(33..=35).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // The first packet of an overlap can be less late than the others.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 - [0, 40, 60][(n >= 30) as usize + (n > 30) as usize])
+        .collect();
+    let kept: Vec<_> = (1..=120)
+        .filter(|value| !(31..=33).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // A burst of more than two seconds is not made up for in time. It is
+    // joined because the cuts would leave out most of the sound, whatever
+    // silence comes after it.
+    let times: Vec<_> = (0..128).map(|n| if n < 120 { 0 } else { n * 20 }).collect();
+    let options = Options {
+        gaps: Gaps::Fill,
+        ..options(SampleFormat::S16)
+    };
+    let (summary, _) = at_times_with(&times, &options, &Limits::default(), Runs::default());
+    assert!(summary.mostly_left_out);
 }

@@ -58,6 +58,10 @@ const MAX_PRIMING_BYTES: usize = 256 << 10;
 /// largest frame of the codecs decoded (FLAC's 65,535).
 const MAX_CONCEALED: u64 = 1 << 16;
 
+/// Packets held back at most until it is known whether an offset lasts
+/// ([`Output::settle`]), for packets of very few samples.
+const MAX_HELD: usize = 1024;
+
 #[derive(Clone)]
 enum Decoder {
     Flac(FlacDecoder),
@@ -359,6 +363,18 @@ pub(crate) struct Trim {
     pub(crate) next: Option<u64>,
 }
 
+/// What to write of a decoded packet.
+#[derive(Clone, Copy)]
+struct Packet {
+    /// Samples per channel it decoded to.
+    frames: u64,
+    /// Samples to leave out at its start and end.
+    start: u64,
+    end: u64,
+    time: Option<Time>,
+    next: Option<u64>,
+}
+
 /// A packet's start.
 #[derive(Clone, Copy)]
 pub(crate) struct Time {
@@ -607,8 +623,18 @@ pub(crate) struct Output {
     /// Samples per channel the sink got.
     sent: u64,
     gaps: Gaps,
-    /// Whether samples were left out and the output is still behind.
+    /// With [`Gaps::Fill`]: packets held back until it is known whether they
+    /// stay off their place, and their samples per channel together.
+    held: VecDeque<(Packet, Option<Vec<u8>>)>,
+    held_frames: u64,
+    /// Samples per channel still to leave out for an overlap.
+    cut: u64,
+    /// Whether the last packet was cut, so that the next can still be late.
     late: bool,
+    /// How far behind the last packets are, in samples per channel.
+    unsettled: u64,
+    /// Samples per channel of the silence written for gaps.
+    filled: u64,
     /// Samples per channel left out for overlaps.
     left_out: u64,
     /// Samples per channel of the gaps too long to keep.
@@ -662,26 +688,143 @@ impl Output {
         let frames = trim.declared.map_or(frames, |declared| {
             declared.keeps(self.decoded, frames, rate)
         });
-        let late = match trim.time {
-            Some(time) => self.follow(time, sink)?,
-            None => 0,
+        let packet = Packet {
+            frames,
+            start: trim.start,
+            end: trim.end,
+            time: trim.time,
+            next: trim.next,
         };
-        self.left_out = self.left_out.saturating_add(late.min(frames));
-        // Joined packets keep the samples that run into the next packet's
-        // time, so the edit list, which ends by the times, ends after them.
-        if let (Gaps::Join, Some(time), Some(next)) = (self.gaps, trim.time, trim.next) {
-            let over = self.decoded.saturating_add(frames).saturating_sub(next);
-            if over > time.tick {
-                let first = match self.plan.front() {
-                    Some(Piece::Media { from, .. }) => *from,
-                    _ => 0,
-                };
-                let back = self.decoded.saturating_sub(over);
-                self.decoded = back.max(self.decoded.min(first));
+        if self.gaps != Gaps::Fill {
+            if let (Gaps::Report, Some(time)) = (self.gaps, trim.time) {
+                self.follow(time, sink)?;
             }
+            return self.play(packet, bytes, sink);
         }
-        let start = trim.start.saturating_add(late).min(frames);
-        let kept = frames.saturating_sub(start).saturating_sub(trim.end);
+        if self.held.is_empty() && self.off(&packet, self.decoded).is_none() {
+            return self.play(packet, bytes, sink);
+        }
+        self.held_frames = self.held_frames.saturating_add(frames);
+        self.held.push_back((packet, bytes.map(<[u8]>::to_vec)));
+        self.settle(false, sink)
+    }
+
+    /// How far from its time `packet` would start at sample `at`, when that
+    /// is more than a tick of the container's clock and, unless an overlap is
+    /// being cut, than 20 ms.
+    fn off(&self, packet: &Packet, at: u64) -> Option<i64> {
+        let time = packet.time?;
+        let near = match self.late {
+            true => 0,
+            false => u64::from(self.format.sample_rate) * 20 / 1000,
+        };
+        let to = time.at.saturating_sub(self.closed);
+        let off = i64::try_from(i128::from(to) - i128::from(at)).unwrap_or(i64::MAX);
+        (off.unsigned_abs() > near.max(time.tick)).then_some(off)
+    }
+
+    /// With [`Gaps::Fill`]: writes the packets held back whose place is known,
+    /// all of them at the end of the stream (`last`). Packets that arrive in
+    /// bursts share a time and are off their place until the next burst, so an
+    /// offset is corrected only when it lasts for a second of sound.
+    fn settle(&mut self, last: bool, sink: &mut dyn Sink) -> Result<(), Error> {
+        while let Some((front, _)) = self.held.front() {
+            let front = *front;
+            if self.cut == 0
+                && let Some(off) = self.off(&front, self.decoded)
+            {
+                // The least that the packets from here on are behind, so that
+                // an overlap in the middle of a burst is not cut twice.
+                let mut behind = off;
+                let mut at = self.decoded;
+                let mut returns = false;
+                for (packet, _) in &self.held {
+                    if packet.time.is_some() {
+                        let next = self.off(packet, at).unwrap_or(0);
+                        returns = next.signum() != off.signum();
+                        if returns {
+                            break;
+                        }
+                        behind = behind.max(next);
+                    }
+                    at = at.saturating_add(packet.frames);
+                }
+                let lasts = self.held_frames >= u64::from(self.format.sample_rate)
+                    || self.held.len() >= MAX_HELD;
+                if !returns && !lasts && !last {
+                    return Ok(());
+                }
+                if !returns && off > 0 {
+                    self.fill(off.unsigned_abs(), sink)?;
+                } else if !returns && !lasts {
+                    // Too few packets are left to tell, so they are joined.
+                    self.unsettled = off.unsigned_abs();
+                } else if !returns {
+                    let tick = front.time.map_or(0, |time| time.tick);
+                    let near = off.abs_diff(behind) <= tick;
+                    self.cut = if near { off } else { behind }.unsigned_abs();
+                }
+            }
+            self.late = self.cut > 0;
+            let Some((mut packet, bytes)) = self.held.pop_front() else {
+                return Ok(());
+            };
+            self.held_frames = self.held_frames.saturating_sub(packet.frames);
+            let cut = self.cut.min(packet.frames);
+            self.cut -= cut;
+            self.left_out = self.left_out.saturating_add(cut);
+            packet.start = packet.start.saturating_add(cut);
+            self.play(packet, bytes.as_deref(), sink)?;
+        }
+        Ok(())
+    }
+
+    /// Writes `samples` of silence, or closes a gap that would take the output
+    /// past `max_output_samples`.
+    fn fill(&mut self, samples: u64, sink: &mut dyn Sink) -> Result<(), Error> {
+        if self.fits(samples) {
+            self.filled = self.filled.saturating_add(samples);
+            self.emit(samples, 0, Samples::Silence, sink)
+        } else {
+            self.closed = self.closed.saturating_add(samples);
+            Ok(())
+        }
+    }
+
+    /// Whether the output can go on `samples` later.
+    fn fits(&self, samples: u64) -> bool {
+        self.at
+            .saturating_add(samples)
+            .saturating_mul(u64::from(self.output.channels))
+            <= self.limits.max_output_samples
+    }
+
+    /// Writes what `packet` keeps of its samples (`bytes`), or of silence.
+    fn play(
+        &mut self,
+        packet: Packet,
+        bytes: Option<&[u8]>,
+        sink: &mut dyn Sink,
+    ) -> Result<(), Error> {
+        let start = packet.start.min(packet.frames);
+        let kept = packet
+            .frames
+            .saturating_sub(start)
+            .saturating_sub(packet.end);
+        // An edit list ends by the packets' times, so samples that run into
+        // the next packet's time do not count towards its end.
+        let over = packet.time.map_or(0, |time| {
+            let over = match packet.next {
+                Some(next) => self
+                    .decoded
+                    .saturating_add(kept)
+                    .saturating_sub(next.saturating_sub(self.closed)),
+                None => self
+                    .decoded
+                    .saturating_sub(time.at.saturating_sub(self.closed)),
+            };
+            if over > time.tick { over } else { 0 }
+        });
         let bytes = bytes.map(|bytes| {
             let frame =
                 usize::from(self.output.channels).saturating_mul(self.output.format.bytes());
@@ -690,53 +833,38 @@ impl Output {
                 .saturating_mul(frame);
             bytes.get(offset..).unwrap_or_default()
         });
-        self.emit(kept, bytes.map_or(Samples::Silence, Samples::Decoded), sink)
+        self.emit(
+            kept,
+            over,
+            bytes.map_or(Samples::Silence, Samples::Decoded),
+            sink,
+        )
     }
 
-    /// Goes to the time a packet starts at ([`Gaps`]), and returns how many
-    /// of its first samples to leave out. A gap that would take the output
-    /// past `max_output_samples` is closed.
-    fn follow(&mut self, time: Time, sink: &mut dyn Sink) -> Result<u64, Error> {
-        let to = time.at.saturating_sub(self.closed);
+    /// With [`Gaps::Report`]: goes to the time a packet starts at. A gap that
+    /// would take the output past `max_output_samples` is closed.
+    fn follow(&mut self, time: Time, sink: &mut dyn Sink) -> Result<(), Error> {
+        let mut to = time.at.saturating_sub(self.closed);
         let off = to.abs_diff(self.decoded);
-        let kept = match self.gaps {
-            Gaps::Join => return Ok(0),
-            Gaps::Fill if !self.late => time
-                .tick
-                .max(u64::from(self.format.sample_rate) * 20 / 1000),
-            Gaps::Report | Gaps::Fill => time.tick,
-        };
-        self.late = false;
-        if off <= kept {
-            return Ok(0);
+        if off <= time.tick {
+            return Ok(());
         }
         if to > self.decoded {
-            let end = self.at.saturating_add(off);
-            let samples = end.saturating_mul(u64::from(self.output.channels));
-            if samples > self.limits.max_output_samples {
-                self.closed = self.closed.saturating_add(off);
-                return Ok(0);
+            if self.fits(off) {
+                return self.emit(off, 0, Samples::Missing, sink);
             }
-            let gap = match self.gaps {
-                Gaps::Fill => Samples::Silence,
-                Gaps::Join | Gaps::Report => Samples::Missing,
-            };
-            self.emit(off, gap, sink)?;
-        } else if self.gaps == Gaps::Fill {
-            self.late = true;
-            return Ok(off);
-        } else {
-            let mut to = to;
-            if let Some(Piece::Media { from, .. }) = self.plan.front() {
-                // What is left out at the start is a number of samples,
-                // whatever their times, so none is left out again.
-                to = to.max(self.decoded.min(*from));
-                let back = (self.decoded - to).min(self.at);
-                self.jump(-i64::try_from(back).unwrap_or(i64::MAX), sink)?;
-            }
-            self.decoded = to;
+            self.closed = self.closed.saturating_add(off);
+            return Ok(());
         }
-        Ok(0)
+        if let Some(Piece::Media { from, .. }) = self.plan.front() {
+            // What is left out at the start is a number of samples, whatever
+            // their times, so none is left out again.
+            to = to.max(self.decoded.min(*from));
+            let back = (self.decoded - to).min(self.at);
+            self.jump(-i64::try_from(back).unwrap_or(i64::MAX), sink)?;
+        }
+        self.decoded = to;
+        Ok(())
     }
 
     /// Moves the time of the next sample.
@@ -750,16 +878,19 @@ impl Output {
     }
 
     /// Writes what the timeline keeps of `frames` samples per channel.
-    /// Silence of the empty edits it reaches is written before or after.
+    /// Silence of the empty edits it reaches is written before or after. The
+    /// last `over` samples run past the packet's time.
     fn emit(
         &mut self,
         frames: u64,
+        over: u64,
         samples: Samples<'_>,
         sink: &mut dyn Sink,
     ) -> Result<(), Error> {
         let start = self.decoded;
         let end = start.saturating_add(frames);
         self.decoded = end;
+        let mut next = start;
         while let Some(&piece) = self.plan.front() {
             match piece {
                 Piece::Silence(samples) => {
@@ -767,8 +898,10 @@ impl Output {
                     self.plan.pop_front();
                 }
                 Piece::Media { from, to } => {
-                    let (first, last) = (start.max(from), end.min(to));
+                    let to = to.saturating_add(over);
+                    let (first, last) = (next.max(from), end.min(to));
                     if first < last {
+                        next = last;
                         let count = last - first;
                         let bytes = match samples {
                             Samples::Decoded(bytes) => Some(Some(bytes)),
@@ -1123,7 +1256,12 @@ impl<'scope> Stream<'scope> {
                 at: 0,
                 sent: 0,
                 gaps: options.gaps,
+                held: VecDeque::new(),
+                held_frames: 0,
+                cut: 0,
                 late: false,
+                unsettled: 0,
+                filled: 0,
                 left_out: 0,
                 closed: 0,
                 wanted: 0..u64::MAX,
@@ -1193,7 +1331,7 @@ impl<'scope> Stream<'scope> {
         let frame = self.worker.packet_frames().unwrap_or(0);
         self.out.packets += count;
         self.out
-            .emit(count.saturating_mul(frame), Samples::Silence, sink)
+            .emit(count.saturating_mul(frame), 0, Samples::Silence, sink)
     }
 
     /// Whether the last packet was left out because it needs a packet passed
@@ -1425,7 +1563,15 @@ impl<'scope> Stream<'scope> {
             }
         }
         let mut out = self.out;
+        out.settle(true, sink)?;
         out.close(sink)?;
+        let silence = out.silence.iter().map(|span| span.samples);
+        let silence = out.filled.saturating_add(silence.sum());
+        let late = out.left_out.saturating_add(out.unsettled);
+        let on_time = out
+            .written
+            .saturating_sub(silence)
+            .saturating_sub(out.unsettled);
         if out.concealed > 0 {
             out.warnings.push(Warning::Concealed {
                 packets: out.concealed,
@@ -1448,7 +1594,7 @@ impl<'scope> Stream<'scope> {
             output: out.output,
             packets: out.packets,
             samples: out.sent,
-            mostly_left_out: out.left_out > out.written,
+            mostly_left_out: late > on_time,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,

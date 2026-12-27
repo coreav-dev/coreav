@@ -174,6 +174,7 @@ pub enum Gaps {
     Report,
     /// Keeps the output within 20 ms of the packets' times: a longer gap is
     /// filled with silence, and samples whose time has passed are left out.
+    /// Packets off their place for less than a second are joined.
     Fill,
 }
 

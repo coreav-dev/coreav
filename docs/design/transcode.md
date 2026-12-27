@@ -1251,8 +1251,9 @@ two packets. MP4, M4A, Matroska and WebM outputs do the same
   what it plays.
 - What `CodecDelay` or an edit list leaves out at the start is a number of
   samples. Packets that go back to the start are not left out a second time.
-- An MP4 file whose packets overlap at its very end can lose the last of them,
-  because its edit list ends before they do.
+- An MP4 edit list ends by the packets' times. Samples that run into the next
+  packet's time do not count towards its end, so packets that overlap keep all
+  their samples, up to the last.
 - `-ss` and `-t` beside an encode count time, not samples. Where `-ss` falls
   in a gap, the packets have FFmpeg's times, but the edit list leaves out the
   encoder's priming before the first of them and ends the last one at the
@@ -1270,11 +1271,21 @@ the end of the one before it. FFmpeg's Ogg file keeps the priming, with
 positions that grow by less than its packets hold. Here only the priming is left
 out, so that every part starts with its video.
 
+Only an offset that lasts is corrected. A recording made with FFmpeg's
+`-use_wallclock_as_timestamps 1` gives all packets of one read from the network
+the same time, and the next read makes up for it. So while packets are off their
+place, they are held back until the times return, and are then joined with
+neither a cut nor silence. An offset that has not returned after one second of
+sound, or 1,024 packets, is corrected where it began. An overlap in the last
+second of a file is joined, and a gap there is filled. What is held back is
+decoded sound of at most one second and one packet: 384 kB for 48 kHz stereo in
+32-bit samples. Packets on their place are not held back.
+
 Silence counts toward `max_output_samples`, as decoded samples do. A gap that
 would pass the limit is closed. When the encode with silence fails on a limit
-that the encode without it keeps, or when more samples would be left out than
-written, the packets are joined, as they were before. No time in a file makes
-an encode fail.
+that the encode without it keeps, when it has no samples, or when more of the
+source's samples would be left out than written, the packets are joined, as they
+were before. No time in a file makes an encode fail.
 
 MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
 
