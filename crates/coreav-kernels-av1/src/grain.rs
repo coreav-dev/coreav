@@ -142,57 +142,97 @@ impl Random {
 /// A grain array, `w` samples wide and `h` high.
 struct Grain {
     w: usize,
-    h: usize,
-    data: Vec<i64>,
+    data: Vec<i16>,
 }
 
 impl Grain {
     /// White noise (section 7.18.3.3): `Round2` by `shift` of a Gaussian
     /// sequence entry per sample when `on`, drawn row by row, else 0.
     fn white_noise(w: usize, h: usize, on: bool, random: &mut Random, shift: u32) -> Self {
-        let data = (0..w * h)
-            .map(|_| {
-                let g = if on {
-                    GAUSSIAN_SEQUENCE
-                        .get(random.number(11))
-                        .map_or(0, |&g| i64::from(g))
-                } else {
-                    0
-                };
-                round2(g, shift)
-            })
-            .collect();
-        Grain { w, h, data }
+        let mut data = vec![0; w * h];
+        if on {
+            for g in &mut data {
+                let drawn = GAUSSIAN_SEQUENCE.get(random.number(11));
+                *g = round2(drawn.map_or(0, |&g| i64::from(g)), shift) as i16;
+            }
+        }
+        Grain { w, data }
     }
 
     fn empty() -> Self {
         Grain {
             w: 0,
-            h: 0,
             data: Vec::new(),
         }
     }
 
     /// The `n` samples from column `x` of row `y`.
-    fn row(&self, y: usize, x: usize, n: usize) -> &[i64] {
+    fn row(&self, y: usize, x: usize, n: usize) -> &[i16] {
         let at = y * self.w + x;
         self.data.get(at..at + n).unwrap_or_default()
     }
 
-    fn at(&self, y: usize, x: usize) -> i64 {
-        if x < self.w && y < self.h {
-            self.data.get(y * self.w + x).copied().unwrap_or(0)
-        } else {
-            0
+    /// The auto-regressive filter of section 7.18.3.3 in place: adds to each
+    /// sample but those of the first 3 rows and the 3 columns at each side
+    /// the ones before it, up to `lag` rows and columns away, weighed by
+    /// `coeffs`. `luma( y, sums )` adds the part of a row's sums that comes
+    /// from another plane.
+    fn filter(
+        &mut self,
+        coeffs: &[u8],
+        lag: usize,
+        shift: u32,
+        range: Range,
+        luma: impl Fn(usize, &mut [i32]),
+    ) {
+        let lag = lag.min(3);
+        let across = 2 * lag + 1;
+        let (above, before) = coeffs.split_at(coeffs.len().min(lag * across));
+        let w = self.w;
+        let mut sums: GrainSums = [0; 96];
+        for y in 3..self.data.len() / w.max(1) {
+            sums.fill(0);
+            let inside = sums.get_mut(..w - 6).unwrap_or_default();
+            luma(y, inside);
+            if lag > 0 {
+                for (row, weights) in (y - lag..y).zip(above.chunks_exact(across)) {
+                    let from = self.data.get(row * w + 3 - lag..).unwrap_or_default();
+                    add_weighed(&mut sums, w - 6, from, weights);
+                }
+            }
+            let sums = sums.get(..w - 6).unwrap_or_default();
+            let rest = self.data.get_mut(y * w..).unwrap_or_default();
+            for (x, &sum) in (3..).zip(sums) {
+                let near = rest.get(x - lag..x).unwrap_or_default();
+                let near = near.iter().zip(before);
+                let sum = sum + near.map(|(&g, &c)| weighed(g, c)).sum::<i32>();
+                if let Some(g) = rest.get_mut(x) {
+                    *g = range.clip(i32::from(*g) + ((sum + (1 << (shift - 1))) >> shift));
+                }
+            }
         }
     }
+}
 
-    fn set(&mut self, y: usize, x: usize, v: i64) {
-        if x < self.w
-            && y < self.h
-            && let Some(g) = self.data.get_mut(y * self.w + x)
-        {
-            *g = v;
+/// The sums of a row's samples, at most 76, and room for whole vectors.
+pub(crate) type GrainSums = [i32; 96];
+
+/// `grain` by the weight whose sum with 128 is `coeff`.
+fn weighed(grain: i16, coeff: u8) -> i32 {
+    i32::from(grain) * (i32::from(coeff) - 128)
+}
+
+/// Adds to each of the first `n` of `sums` as many samples of `from` as
+/// there are `coeffs`, weighed by them, from one sample after the last on.
+fn add_weighed(sums: &mut GrainSums, n: usize, from: &[i16], coeffs: &[u8]) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(avx2) = Avx2::detect() {
+        return avx2.add_weighed_grain(sums, n, from, coeffs);
+    }
+    for (k, &coeff) in coeffs.iter().enumerate() {
+        let from = from.get(k..).unwrap_or_default();
+        for (sum, &g) in sums.iter_mut().zip(from).take(n) {
+            *sum += weighed(g, coeff);
         }
     }
 }
@@ -200,13 +240,13 @@ impl Grain {
 /// `GrainMin` and `GrainMax`.
 #[derive(Clone, Copy)]
 struct Range {
-    min: i64,
-    max: i64,
+    min: i16,
+    max: i16,
 }
 
 impl Range {
-    fn clip(self, v: i64) -> i64 {
-        v.clamp(self.min, self.max)
+    fn clip(self, v: i32) -> i16 {
+        v.clamp(self.min.into(), self.max.into()) as i16
     }
 }
 
@@ -216,7 +256,7 @@ fn generate(g: &FilmGrain, f: &GrainFrame, bit_depth: BitDepth, range: Range) ->
     let seed = u32::from(g.grain_seed);
     let noise_shift = 12 - bit_depth.bits() + u32::from(g.grain_scale_shift);
     let ar_shift = u32::from(g.ar_coeff_shift_minus_6) + 6;
-    let lag = isize::from(g.ar_coeff_lag);
+    let lag = usize::from(g.ar_coeff_lag);
     let mut luma = Grain::white_noise(
         LUMA_W,
         LUMA_H,
@@ -224,26 +264,8 @@ fn generate(g: &FilmGrain, f: &GrainFrame, bit_depth: BitDepth, range: Range) ->
         &mut Random(seed),
         noise_shift,
     );
-    for y in 3..LUMA_H {
-        for x in 3..LUMA_W - 3 {
-            let mut s = 0;
-            let mut pos = 0;
-            for dy in -lag..=0 {
-                for dx in -lag..=lag {
-                    if dy == 0 && dx == 0 {
-                        break;
-                    }
-                    let c = g
-                        .ar_coeffs_y_plus_128
-                        .get(pos)
-                        .map_or(0, |&c| i64::from(c) - 128);
-                    s += luma.at(y.wrapping_add_signed(dy), x.wrapping_add_signed(dx)) * c;
-                    pos += 1;
-                }
-            }
-            luma.set(y, x, range.clip(luma.at(y, x) + round2(s, ar_shift)));
-        }
-    }
+    let coeffs = &g.ar_coeffs_y_plus_128;
+    luma.filter(coeffs, lag, ar_shift, range, |_, _| {});
     if f.mono_chrome {
         return [luma, Grain::empty(), Grain::empty()];
     }
@@ -265,45 +287,30 @@ fn generate(g: &FilmGrain, f: &GrainFrame, bit_depth: BitDepth, range: Range) ->
         &mut Random(seed ^ 0x49d8),
         noise_shift,
     );
-    for y in 3..chroma_h {
-        for x in 3..chroma_w - 3 {
-            let (mut s0, mut s1) = (0, 0);
-            let mut pos = 0;
-            for dy in -lag..=0 {
-                for dx in -lag..=lag {
-                    let c0 = g
-                        .ar_coeffs_cb_plus_128
-                        .get(pos)
-                        .map_or(0, |&c| i64::from(c) - 128);
-                    let c1 = g
-                        .ar_coeffs_cr_plus_128
-                        .get(pos)
-                        .map_or(0, |&c| i64::from(c) - 128);
-                    if dy == 0 && dx == 0 {
-                        if g.num_y_points > 0 {
-                            let luma_x = ((x - 3) << sub_x) + 3;
-                            let luma_y = ((y - 3) << sub_y) + 3;
-                            let mut sum = 0;
-                            for i in 0..=sub_y {
-                                for j in 0..=sub_x {
-                                    sum += luma.at(luma_y + i, luma_x + j);
-                                }
-                            }
-                            let avg = round2(sum, (sub_x + sub_y) as u32);
-                            s0 += avg * c0;
-                            s1 += avg * c1;
-                        }
-                        break;
-                    }
-                    let (ry, rx) = (y.wrapping_add_signed(dy), x.wrapping_add_signed(dx));
-                    s0 += cb.at(ry, rx) * c0;
-                    s1 += cr.at(ry, rx) * c1;
-                    pos += 1;
-                }
+    for (chroma, coeffs) in [
+        (&mut cb, &g.ar_coeffs_cb_plus_128),
+        (&mut cr, &g.ar_coeffs_cr_plus_128),
+    ] {
+        // The weight of the luma grain comes after those of the plane's own.
+        let of_luma = coeffs
+            .get(2 * lag * (lag + 1))
+            .map_or(0, |&c| i32::from(c) - 128);
+        chroma.filter(coeffs, lag, ar_shift, range, |y, sums| {
+            if g.num_y_points == 0 {
+                return;
             }
-            cb.set(y, x, range.clip(cb.at(y, x) + round2(s0, ar_shift)));
-            cr.set(y, x, range.clip(cr.at(y, x) + round2(s1, ar_shift)));
-        }
+            let first = luma.row(((y - 3) << sub_y) + 3, 3, LUMA_W - 3);
+            let second = luma.row(((y - 3) << sub_y) + 3 + sub_y, 3, LUMA_W - 3);
+            let steps = first.chunks(1 << sub_x).zip(second.chunks(1 << sub_x));
+            for (sum, (first, second)) in sums.iter_mut().zip(steps) {
+                let mut total: i32 = first.iter().map(|&g| i32::from(g)).sum();
+                if sub_y == 1 {
+                    total += second.iter().map(|&g| i32::from(g)).sum::<i32>();
+                }
+                let average = (total + ((1 << (sub_x + sub_y)) >> 1)) >> (sub_x + sub_y);
+                *sum += average * of_luma;
+            }
+        });
     }
     [luma, cb, cr]
 }
@@ -387,13 +394,13 @@ impl Stripe {
 
 /// `noise` where two blocks or stripes of it overlap: `old` and `new`
 /// weighted by `weights`.
-fn overlap(old: i16, new: i64, weights: (i64, i64), range: Range) -> i16 {
-    range.clip(round2(i64::from(old) * weights.0 + new * weights.1, 5)) as i16
+fn overlap(old: i16, new: i16, weights: (i32, i32), range: Range) -> i16 {
+    range.clip((i32::from(old) * weights.0 + i32::from(new) * weights.1 + 16) >> 5)
 }
 
 /// The weights of the 2 overlapping rows or columns of a plane that is not
 /// subsampled in that direction, or of the 1 of a plane that is.
-fn overlap_weights(subsampled: usize) -> &'static [(i64, i64)] {
+fn overlap_weights(subsampled: usize) -> &'static [(i32, i32)] {
     if subsampled == 0 {
         &[(27, 17), (17, 27)]
     } else {
@@ -535,11 +542,15 @@ impl Synthesis<'_> {
                     let new = grain.row(plane_offset_y + i, plane_offset_x, n);
                     let at = i * stripe.w + first;
                     let old = stripe.data.get_mut(at..at + n).unwrap_or_default();
-                    for (k, (old, &new)) in old.iter_mut().zip(new).enumerate() {
-                        *old = match overlapping.get(k) {
-                            Some(&weights) => overlap(*old, new, weights, self.range),
-                            None => new as i16,
-                        };
+                    let edge = overlapping.len().min(old.len()).min(new.len());
+                    let (old_edge, old) = old.split_at_mut(edge);
+                    let (new_edge, new) = new.split_at(edge);
+                    let edges = old_edge.iter_mut().zip(new_edge).zip(overlapping);
+                    for ((old, &new), &weights) in edges {
+                        *old = overlap(*old, new, weights, self.range);
+                    }
+                    if old.len() == new.len() {
+                        old.copy_from_slice(new);
                     }
                 }
             }
@@ -571,7 +582,7 @@ impl Synthesis<'_> {
         blended.extend(
             old.iter()
                 .zip(new)
-                .map(|(&old, &new)| overlap(old, i64::from(new), weights, self.range)),
+                .map(|(&old, &new)| overlap(old, new, weights, self.range)),
         );
         blended
     }
@@ -626,11 +637,13 @@ impl Synthesis<'_> {
                 averages.clear();
                 let row = luma.row_mut(0, y << sy, w);
                 if sx == 1 {
-                    averages.extend(row.chunks(2).map(|pair| {
-                        let first = pair.first().map_or(0, |p| p.get());
-                        let second = pair.get(1).map_or(first, |p| p.get());
-                        round2(first + second, 1) as u16
+                    let pairs = row.chunks_exact(2);
+                    let alone = pairs.remainder().iter().map(|p| p.get() as u16);
+                    averages.extend(pairs.map(|pair| match pair {
+                        [first, second] => round2(first.get() + second.get(), 1) as u16,
+                        _ => 0,
                     }));
+                    averages.extend(alone);
                 } else {
                     averages.extend(row.iter().map(|p| p.get() as u16));
                 }
@@ -708,10 +721,10 @@ pub fn film_grain<P: Pixel>(
             scaling_lut(&g.point_cr_value, &g.point_cr_scaling, g.num_cr_points)?,
         ]
     };
-    let center = 128i64 << (bit_depth.bits() - 8);
+    let center = 128i16 << (bit_depth.bits() - 8);
     let range = Range {
         min: -center,
-        max: (256i64 << (bit_depth.bits() - 8)) - 1 - center,
+        max: center - 1,
     };
     let synthesis = Synthesis {
         grain,
