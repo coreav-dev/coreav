@@ -33,7 +33,7 @@ use model::{Selection, Sid, Value};
 use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
-use writer::{Shown, Writer};
+use writer::{Shown, Style, Writer};
 
 pub use frames::Setup;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
@@ -473,6 +473,18 @@ pub fn probe_limited<'a, S: Source + 'a>(
     probe_with_purpose(source, size, name, force, limits, Purpose::Structured)
 }
 
+/// The report of [`probe_limited`], for a caller that lists no packets. The
+/// code that lists and decodes them is linked only with the others.
+pub fn probe_report<S: Source>(
+    source: &mut S,
+    size: u64,
+    name: &str,
+    limits: &coreav_isobmff::Limits,
+) -> Result<Report, Failure> {
+    let purpose = Purpose::Structured;
+    read(source, size, name, None, limits, purpose, Reach::Any).map(|(report, _)| report)
+}
+
 /// Probes and qualifies a complete input summary, including audio payload
 /// validation where header facts alone cannot establish diagnostic timing.
 pub fn probe_summary<'a, S: Source + 'a>(
@@ -551,19 +563,44 @@ fn probe_with_reach<'a, S: Source + 'a>(
     purpose: Purpose,
     reach: Reach,
 ) -> Result<Probed<'a>, Failure> {
-    let mut probed = read(source, size, name, force, limits, purpose, reach)?;
+    let (mut report, unopened) = read(source, size, name, force, limits, purpose, reach)?;
     // `ffprobe` scores only a format it had to recognise.
     if force.is_some() {
-        for (key, value) in &mut probed.report.format {
+        for (key, value) in &mut report.format {
             if *key == "probe_score" {
                 *value = Value::Int(0);
             }
         }
     }
-    Ok(probed)
+    let packets = unopened.open();
+    Ok(Probed { report, packets })
 }
 
-fn read<'a, S: Source + 'a>(
+/// What lists a file's packets, before anything is prepared for it.
+enum Unopened<S> {
+    Audio,
+    Iso(iso::IsoProbedPackets, S),
+    Matroska(mkv::MkvPackets<S>),
+    Mpegts(ts::TsPackets<S>),
+}
+
+impl<S: Source> Unopened<S> {
+    fn open<'a>(self) -> Box<dyn PacketSource + 'a>
+    where
+        S: 'a,
+    {
+        match self {
+            Self::Audio => Box::new(audio::HeaderOnly),
+            Self::Iso(listing, source) => iso::packets(listing, source),
+            Self::Matroska(packets) => Box::new(packets),
+            Self::Mpegts(packets) => Box::new(packets),
+        }
+    }
+}
+
+type Buffered<'a, S> = coreav_isobmff::BufferedSource<&'a mut S>;
+
+fn read<'a, S: Source>(
     source: &'a mut S,
     size: u64,
     name: &str,
@@ -571,10 +608,10 @@ fn read<'a, S: Source + 'a>(
     limits: &coreav_isobmff::Limits,
     purpose: Purpose,
     reach: Reach,
-) -> Result<Probed<'a>, Failure> {
+) -> Result<(Report, Unopened<Buffered<'a, S>>), Failure> {
     let mut buffered = coreav_isobmff::BufferedSource::new(source);
-    if let Some(probed) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
-        return Ok(probed);
+    if let Some(report) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
+        return Ok((report, Unopened::Audio));
     }
     let matroska = crate::matroska::detect_source(&mut buffered)?;
     let wanted = |c: args::Container| force.is_none_or(|f| f == c);
@@ -582,7 +619,8 @@ fn read<'a, S: Source + 'a>(
         if !wanted(args::Container::Matroska) {
             return Err(Failure::Library(coreav_isobmff::Error::NotIsobmff));
         }
-        return mkv::probe(buffered, size, name, limits::matroska(limits));
+        return mkv::probe(buffered, size, name, limits::matroska(limits))
+            .map(|(report, packets)| (report, Unopened::Matroska(packets)));
     }
     if wanted(args::Container::Isobmff) {
         match iso::probe(&mut buffered, size, name, limits, purpose) {
@@ -624,10 +662,7 @@ fn read<'a, S: Source + 'a>(
                     pictures,
                     limits: *limits,
                 };
-                return Ok(Probed {
-                    report,
-                    packets: iso::packets(listing, buffered),
-                });
+                return Ok((report, Unopened::Iso(listing, buffered)));
             }
             Err(other) => return Err(other),
         }
@@ -635,7 +670,10 @@ fn read<'a, S: Source + 'a>(
     if wanted(args::Container::Mpegts) {
         let limits = limits::mpegts(limits);
         match coreav_mpegts::detect(&mut buffered, &limits) {
-            Ok(_) => return ts::probe(buffered, size, name, limits),
+            Ok(_) => {
+                return ts::probe(buffered, size, name, limits)
+                    .map(|(report, packets)| (report, Unopened::Mpegts(packets)));
+            }
             Err(coreav_mpegts::Error::Io(kind)) => {
                 return Err(Failure::Mpegts(coreav_mpegts::Error::Io(kind)));
             }
@@ -681,8 +719,10 @@ fn selected(spec: Option<StreamSpec>, streams: &[Stream], index: usize) -> bool 
 }
 
 /// What reading the packets counted, per stream.
+#[derive(Default)]
 struct Counts {
     packets: Vec<Option<u64>>,
+    frames: Vec<Option<u64>>,
 }
 
 /// Where a packet falls against the read intervals.
@@ -732,15 +772,8 @@ pub fn emit(
     probed: &mut Probed<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    if probed.report.iso_names_supported == Some(false)
-        && [Sid::StreamTags, Sid::FormatTags].into_iter().any(|sid| {
-            options.selection.shown(sid) && options.selection.entry_ignoring_case(sid, "name")
-        })
-    {
-        return Err(Failure::Unsupported(
-            "names require complete ISO metadata and supported text encoding".to_owned(),
-        ));
-    }
+    let sel = &options.selection;
+    check_printable(sel, &probed.report)?;
     if !probed.packets.supports_listing()
         && (options.selection.shown(Sid::Packets)
             || options.selection.shown(Sid::Frames)
@@ -752,8 +785,47 @@ pub fn emit(
             "standalone audio packet and frame inspection is not supported".to_owned(),
         ));
     }
-    let sel = &options.selection;
-    let report = &probed.report;
+    let mut w = Writer::new(options.writer.clone(), options.style);
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
+    w.header(&mut buf, Sid::Root, None);
+    let counts = list(options, probed, &mut w, &mut buf, out)?;
+    let (report, spec) = (&probed.report, options.select_streams);
+    print_sections(&mut w, &mut buf, sel, report, spec, &counts);
+    w.footer(&mut buf);
+    flush(&mut buf, out)?;
+    out.flush().map_err(Failure::io)
+}
+
+/// [`emit`] of `-of json -show_format -show_streams`, which lists no packets.
+pub fn emit_json(report: &Report, out: &mut dyn Write) -> Result<(), Failure> {
+    let sel = Selection::format_and_streams();
+    check_printable(&sel, report)?;
+    let mut w = Writer::new(writer::Kind::Json { compact: false }, Style::default());
+    let mut buf = Vec::new();
+    w.header(&mut buf, Sid::Root, None);
+    print_sections(&mut w, &mut buf, &sel, report, None, &Counts::default());
+    w.footer(&mut buf);
+    flush(&mut buf, out)?;
+    out.flush().map_err(Failure::io)
+}
+
+fn flush(buf: &mut Vec<u8>, out: &mut dyn Write) -> Result<(), Failure> {
+    out.write_all(buf).map_err(Failure::io)?;
+    buf.clear();
+    Ok(())
+}
+
+/// Refuses what `sel` asks for that the report does not state.
+fn check_printable(sel: &Selection, report: &Report) -> Result<(), Failure> {
+    if report.iso_names_supported == Some(false)
+        && [Sid::StreamTags, Sid::FormatTags]
+            .into_iter()
+            .any(|sid| sel.shown(sid) && sel.entry_ignoring_case(sid, "name"))
+    {
+        return Err(Failure::Unsupported(
+            "names require complete ISO metadata and supported text encoding".to_owned(),
+        ));
+    }
     if sel.shown(Sid::Format)
         && sel.entry(Sid::Format, "nb_stream_groups")
         && report
@@ -771,22 +843,29 @@ pub fn emit(
                 .to_owned(),
         ));
     }
-    let mut w = Writer::new(options.writer.clone(), options.style);
-    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
-    let flush = |buf: &mut Vec<u8>, out: &mut dyn Write| -> Result<(), Failure> {
-        out.write_all(buf).map_err(Failure::io)?;
-        buf.clear();
-        Ok(())
-    };
+    Ok(())
+}
+
+/// Reads the packets and frames `options` asks for, prints those it lists
+/// and counts them.
+fn list(
+    options: &Options,
+    probed: &mut Probed<'_>,
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    out: &mut dyn Write,
+) -> Result<Counts, Failure> {
+    let sel = &options.selection;
+    let report = &probed.report;
     let n = report.streams.len();
     let mut counts = Counts {
         packets: vec![None; n],
+        frames: vec![None; n],
     };
     let mut frames = frames::Frames::plan(options, report)?;
     let show_packets = sel.shown(Sid::Packets);
     let show_frames = frames.is_some() && sel.shown(Sid::Frames);
     let counted = show_packets || options.count_packets;
-    w.header(&mut buf, Sid::Root, None);
     if counted || frames.is_some() {
         if counted {
             for (i, c) in counts.packets.iter_mut().enumerate() {
@@ -803,7 +882,7 @@ pub fn emit(
             (false, false) => None,
         };
         if let Some(sid) = list {
-            w.header(&mut buf, sid, None);
+            w.header(buf, sid, None);
         }
         let mut intervals = (!options.read_intervals.is_empty()).then(|| IntervalState {
             intervals: options.read_intervals.clone(),
@@ -815,8 +894,6 @@ pub fn emit(
         let spec = options.select_streams;
         let time_bases = &report.time_bases;
         let packets = &mut counts.packets;
-        let w_ref = &mut w;
-        let buf_ref = &mut buf;
         let frames_ref = &mut frames;
         let payloads = frames_ref
             .as_ref()
@@ -853,15 +930,15 @@ pub fn emit(
                         frames
                             .packet(packet, show_packets)
                             .map_err(|e| late(e, flushed))?;
-                        print_ready(w_ref, buf_ref, sel, report, frames);
+                        print_ready(w, buf, sel, report, frames);
                     }
                     None if show_packets => {
-                        print_packet(w_ref, buf_ref, sel, report, &packet, tb);
+                        print_packet(w, buf, sel, report, &packet, tb);
                     }
                     None => {}
                 }
-                if buf_ref.len() > hold {
-                    flush(buf_ref, &mut *out)?;
+                if buf.len() > hold {
+                    flush(buf, &mut *out)?;
                     flushed = true;
                 }
                 Ok(true)
@@ -870,32 +947,45 @@ pub fn emit(
         }
         if let Some(frames) = frames.as_mut() {
             frames.finish().map_err(|e| late(e, flushed))?;
-            print_ready(&mut w, &mut buf, sel, report, frames);
+            print_ready(w, buf, sel, report, frames);
         }
         if list.is_some() {
-            w.footer(&mut buf);
+            w.footer(buf);
         }
     }
-    let read_frames = match &frames {
-        Some(frames) if options.count_frames => frames.counts(n),
-        _ => vec![None; n],
+    if let Some(frames) = frames.filter(|_| options.count_frames) {
+        counts.frames = frames.counts(n);
+    }
+    Ok(counts)
+}
+
+fn print_sections(
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    sel: &Selection,
+    report: &Report,
+    spec: Option<StreamSpec>,
+    counts: &Counts,
+) {
+    let read = |index: usize| {
+        [&counts.packets, &counts.frames].map(|counts| counts.get(index).copied().flatten())
     };
     if sel.shown(Sid::Programs) {
-        w.header(&mut buf, Sid::Programs, None);
+        w.header(buf, Sid::Programs, None);
         for program in &report.programs {
-            w.header(&mut buf, Sid::Program, None);
-            entries(&mut w, &mut buf, sel, Sid::Program, &program.entries);
-            tags(&mut w, &mut buf, sel, Sid::ProgramTags, &program.tags);
+            w.header(buf, Sid::Program, None);
+            entries(w, buf, sel, Sid::Program, &program.entries);
+            tags(w, buf, sel, Sid::ProgramTags, &program.tags);
             if sel.shown(Sid::ProgramStreams) {
-                w.header(&mut buf, Sid::ProgramStreams, None);
+                w.header(buf, Sid::ProgramStreams, None);
                 for &index in &program.streams {
-                    if !selected(options.select_streams, &report.streams, index) {
+                    if !selected(spec, &report.streams, index) {
                         continue;
                     }
                     if let Some(stream) = report.streams.get(index) {
                         print_stream(
-                            &mut w,
-                            &mut buf,
+                            w,
+                            buf,
                             sel,
                             stream,
                             [
@@ -907,56 +997,50 @@ pub fn emit(
                             // under the streams' selection, as `ffprobe`
                             // does.
                             Some(Sid::StreamSideDataList),
-                            [
-                                counts.packets.get(index).copied().flatten(),
-                                read_frames.get(index).copied().flatten(),
-                            ],
+                            read(index),
                         );
                     }
                 }
-                w.footer(&mut buf);
+                w.footer(buf);
             }
-            w.footer(&mut buf);
+            w.footer(buf);
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::StreamGroups) {
-        w.header(&mut buf, Sid::StreamGroups, None);
-        w.footer(&mut buf);
+        w.header(buf, Sid::StreamGroups, None);
+        w.footer(buf);
     }
     if sel.shown(Sid::Streams) {
-        w.header(&mut buf, Sid::Streams, None);
+        w.header(buf, Sid::Streams, None);
         for (index, stream) in report.streams.iter().enumerate() {
-            if !selected(options.select_streams, &report.streams, index) {
+            if !selected(spec, &report.streams, index) {
                 continue;
             }
             print_stream(
-                &mut w,
-                &mut buf,
+                w,
+                buf,
                 sel,
                 stream,
                 [Sid::Stream, Sid::StreamDisposition, Sid::StreamTags],
                 Some(Sid::StreamSideDataList),
-                [
-                    counts.packets.get(index).copied().flatten(),
-                    read_frames.get(index).copied().flatten(),
-                ],
+                read(index),
             );
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::Chapters) {
-        w.header(&mut buf, Sid::Chapters, None);
+        w.header(buf, Sid::Chapters, None);
         for chapter in &report.chapters {
-            w.header(&mut buf, Sid::Chapter, None);
-            entries(&mut w, &mut buf, sel, Sid::Chapter, &chapter.entries);
-            print_tags(&mut w, &mut buf, sel, Sid::ChapterTags, chapter.all_tags());
-            w.footer(&mut buf);
+            w.header(buf, Sid::Chapter, None);
+            entries(w, buf, sel, Sid::Chapter, &chapter.entries);
+            print_tags(w, buf, sel, Sid::ChapterTags, chapter.all_tags());
+            w.footer(buf);
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::Format) {
-        w.header(&mut buf, Sid::Format, None);
+        w.header(buf, Sid::Format, None);
         let mut format = std::borrow::Cow::Borrowed(&report.format);
         if let Some(timing) = &report.iso_format_output {
             for (key, value) in format.to_mut() {
@@ -968,13 +1052,10 @@ pub fn emit(
                 };
             }
         }
-        entries(&mut w, &mut buf, sel, Sid::Format, &format);
-        tags(&mut w, &mut buf, sel, Sid::FormatTags, &report.format_tags);
-        w.footer(&mut buf);
+        entries(w, buf, sel, Sid::Format, &format);
+        tags(w, buf, sel, Sid::FormatTags, &report.format_tags);
+        w.footer(buf);
     }
-    w.footer(&mut buf);
-    flush(&mut buf, out)?;
-    out.flush().map_err(Failure::io)
 }
 
 /// Prints the error section `-show_error` asks for, in place of the

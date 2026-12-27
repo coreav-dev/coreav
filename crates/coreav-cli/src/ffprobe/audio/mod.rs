@@ -2,7 +2,7 @@ pub(crate) mod flac;
 pub(crate) mod wav;
 
 use super::args::Container;
-use super::{Packet, PacketSource, Probed, Purpose};
+use super::{Packet, PacketSource, Purpose, Report};
 use crate::error::Failure;
 use coreav_isobmff::{Error, LimitKind, Limits, Source};
 
@@ -13,7 +13,7 @@ pub(super) fn probe<S: Source>(
     force: Option<Container>,
     limits: &Limits,
     purpose: Purpose,
-) -> Result<Option<Probed<'static>>, Failure> {
+) -> Result<Option<Report>, Failure> {
     if force.is_some_and(|f| !matches!(f, Container::Wav | Container::Flac)) {
         return Ok(None);
     }
@@ -56,10 +56,7 @@ pub(super) fn probe<S: Source>(
         }
         return Ok(None);
     };
-    Ok(Some(Probed {
-        report,
-        packets: Box::new(HeaderOnly),
-    }))
+    Ok(Some(report))
 }
 
 fn id3_flac<S: Source>(
@@ -115,7 +112,7 @@ fn id3_flac<S: Source>(
     Ok(Some(start))
 }
 
-struct HeaderOnly;
+pub(super) struct HeaderOnly;
 
 impl PacketSource for HeaderOnly {
     fn supports_listing(&self) -> bool {
