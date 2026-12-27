@@ -609,7 +609,13 @@ impl<F: super::Delivery> super::Observer<'_, F> {
         let Some(identity) = self.activation else {
             return Ok(());
         };
-        if self.emit.row_sink().is_none() || self.pictures.limits.threads == 1 {
+        let outdated = self
+            .pictures
+            .frame
+            .scheduler
+            .rows()
+            .is_some_and(|rows| rows.plan.frame_bytes != frame_bytes);
+        if self.emit.row_sink().is_none() || self.pictures.limits.threads == 1 && !outdated {
             return Ok(());
         }
         if self

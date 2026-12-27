@@ -931,6 +931,50 @@ fn a_caller_that_keeps_reading_needs_no_more_memory_after_a_full_window() -> Res
 }
 
 #[test]
+fn one_thread_accepts_a_larger_coded_size_while_frames_are_held_back() -> Result<()> {
+    if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
+        return Ok(());
+    }
+    let small = units(include_bytes!("../tests/data/flat-16x16.hevc")).remove(0);
+    let grown = units(include_bytes!(
+        "../tests/data/flat-1024x1024-shown-16x16.hevc"
+    ))
+    .remove(0);
+    let mut planned = 0;
+    for max_memory_bytes in (16u64 << 20..96 << 20).step_by(4 << 20) {
+        let limits = Limits {
+            max_packet_bytes: 1 << 16,
+            max_pending_bytes: 1 << 20,
+            max_memory_bytes,
+            ..Limits::default()
+        };
+        let mut decoder = native_with_limits_for_test(&limits, 2)?;
+        let mut frames = 0;
+        for pts in 0..2 {
+            decoder.send_packet(&packet(&small, Some(pts), false))?;
+            frames += usize::from(decoder.receive_frame()?.is_some());
+        }
+        let core = decoder.decoder.take().ok_or("no decoder")?;
+        if core.has_native_rows() {
+            assert!(frames < 2, "{max_memory_bytes}");
+            planned += 1;
+        }
+        decoder.decoder = Some(core.with_threads(1));
+        decoder
+            .send_packet(&packet(&grown, Some(2), false))
+            .map_err(|error| format!("{max_memory_bytes}: {error}"))?;
+        decoder.send_eof()?;
+        while let Some(frame) = decoder.receive_frame()? {
+            assert_eq!((frame.width(), frame.height()), (16, 16));
+            frames += 1;
+        }
+        assert_eq!(frames, 3, "{max_memory_bytes}");
+    }
+    assert!(planned > 0);
+    Ok(())
+}
+
+#[test]
 fn later_envelope_refusal_keeps_old_outputs_and_never_emits_the_refused_picture() -> Result<()> {
     if std::thread::available_parallelism().map_or(1, usize::from) < 2 {
         return Ok(());
