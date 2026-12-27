@@ -73,7 +73,6 @@ jobs:
             git fetch -q origin "$sha"
             git -C "$RUNNER_TEMP/src" checkout -qf "$sha"
             cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
-            export RUSTFLAGS=; case "$name" in v3) export RUSTFLAGS="-C target-cpu=x86-64-v3";; bmi) export RUSTFLAGS="-C target-feature=+bmi1,+bmi2,+lzcnt,+popcnt";; avx) export RUSTFLAGS="-C target-feature=+avx2";; esac
             (cd "$RUNNER_TEMP/src" && CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
             cp "$RUNNER_TEMP/src/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name"
           done
@@ -88,7 +87,7 @@ jobs:
           if [ "$SHARD" = 0 ]; then
             sudo apt-get install -y --no-install-recommends valgrind
             for cell in "A 640 480" "B 368 800" "C 480 416" "D 640 368" "E 640 368"; do set -- $cell
-              for name in base avx all; do
+              for name in base quarter counts both; do
                 valgrind --tool=callgrind --callgrind-out-file=/tmp/$name-$1.cg "$RUNNER_TEMP/bin/native-$name" $2 $3 28 30 "$RUNNER_TEMP/work/$1.yuv" /tmp/o /tmp/r 250 1 2>&1 | grep Collected | sed "s/^/$name $1 /" >> "$RUNNER_TEMP/lab/ir.txt"
                 callgrind_annotate --inclusive=no --auto=no --threshold=98 /tmp/$name-$1.cg > "$RUNNER_TEMP/lab/$name-$1.functions.txt"
               done

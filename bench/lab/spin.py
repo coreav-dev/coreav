@@ -4,7 +4,7 @@ from pathlib import Path
 
 bins, work, out = map(Path, sys.argv[1:4])
 CELLS = {'A': (640, 480), 'B': (368, 800), 'C': (480, 416), 'D': (640, 368), 'E': (640, 368)}
-ARMS = {k: (k, None) for k in ('base', 'ctl', 'avx', 'all')}
+ARMS = {k: (k, None) for k in ('base', 'quarter', 'counts', 'both')}
 MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
     't1': (1, 1, 0, (22, 28), tuple(ARMS), 24),
     't0': (0, 1, 0, (22, 28), tuple(ARMS), 16),
@@ -36,7 +36,7 @@ for r in range(24):
                     assert not any(p.returncode for p in ps)
                     for i in range(copies):
                         d = hashlib.sha256(Path(f'/tmp/o{i}.h264').read_bytes()).hexdigest()
-                        assert want.setdefault((label, q, arm), d) == d, (label, q, arm, mode)
+                        assert want.setdefault((label, q), d) == d, (label, q, arm, mode)
                     rows.write(json.dumps(dict(mode=mode, cell=f'{label}{q}', arm=arm, r=r, enc=sum(secs) / len(secs), wall=wall,
                                                cpu=after[2] + after[3] - before[2] - before[3])) + '\n')
         for p in busy:
