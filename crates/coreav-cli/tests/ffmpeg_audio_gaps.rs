@@ -222,6 +222,36 @@ fn packets_whose_times_go_back_keep_their_samples() {
     }
 }
 
+/// Overlapping packets hold more samples than their edit list is long. All of
+/// them are decoded, to the last.
+#[test]
+fn a_decode_of_overlapping_packets_keeps_the_last_samples() {
+    let fixture = fixture("read");
+    let dir = &fixture.0;
+    for (source, played) in [
+        ("overlap.mkv", 144_000),
+        ("tail.mkv", 144_000),
+        // Three times 142 packets, without the priming at the start.
+        ("joined.mkv", 3 * 142 * 1024 - 1024),
+    ] {
+        for (output, codec) in [("m4a", "aac"), ("mp4", "aac"), ("mp4", "libmp3lame")] {
+            let output = format!("mine.{output}");
+            let args = ["ffmpeg", "-y", "-i", source, "-vn", "-c:a", codec];
+            coreav(dir, &[&args[..], &[&output]].concat());
+            for file in [source, &output] {
+                let args = ["decode-audio", "--force", file, "mine.wav"];
+                coreav(dir, &args);
+                let samples = ffmpeg(dir, &["-i", "mine.wav", "-f", "s16le", "-"]);
+                let more = (samples.len() / 2).checked_sub(played);
+                let case = format!("{source} {codec} {file}: {} {played}", samples.len() / 2);
+                assert!(more.is_some_and(|n| n <= 1152), "{case}");
+                let end = samples.len() - 2 * 2048;
+                assert!(samples[end..].iter().any(|b| *b > 8 && *b < 248), "{case}");
+            }
+        }
+    }
+}
+
 /// The positions of an Ogg page only grow by the samples of its packets
 /// (RFC 7845 section 4.1), so the time itself is kept, not the packets.
 #[test]

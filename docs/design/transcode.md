@@ -1253,7 +1253,10 @@ two packets. MP4, M4A, Matroska and WebM outputs do the same
   samples. Packets that go back to the start are not left out a second time.
 - An MP4 file whose packets overlap at its very end can lose the last of them,
   because its edit list ends before they do.
-- `-ss`, `-t` and `-to` beside an encode count time, not samples.
+- `-ss` and `-t` beside an encode count time, not samples. Where `-ss` falls
+  in a gap, the packets have FFmpeg's times, but the edit list leaves out the
+  encoder's priming before the first of them and ends the last one at the
+  limit. FFmpeg plays both.
 
 **Ogg** cannot hold this. The position of a page must grow by exactly the
 samples its packets hold (RFC 7845 section 4.1). There the audio itself is kept

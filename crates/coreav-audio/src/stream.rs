@@ -354,6 +354,9 @@ pub(crate) struct Trim {
     pub(crate) declared: Option<Duration>,
     /// When the container says the packet starts.
     pub(crate) time: Option<Time>,
+    /// When the packet after it starts, in samples from the first packet's
+    /// start, where an edit list ends by these times.
+    pub(crate) next: Option<u64>,
 }
 
 /// A packet's start.
@@ -664,6 +667,19 @@ impl Output {
             None => 0,
         };
         self.left_out = self.left_out.saturating_add(late.min(frames));
+        // Joined packets keep the samples that run into the next packet's
+        // time, so the edit list, which ends by the times, ends after them.
+        if let (Gaps::Join, Some(time), Some(next)) = (self.gaps, trim.time, trim.next) {
+            let over = self.decoded.saturating_add(frames).saturating_sub(next);
+            if over > time.tick {
+                let first = match self.plan.front() {
+                    Some(Piece::Media { from, .. }) => *from,
+                    _ => 0,
+                };
+                let back = self.decoded.saturating_sub(over);
+                self.decoded = back.max(self.decoded.min(first));
+            }
+        }
         let start = trim.start.saturating_add(late).min(frames);
         let kept = frames.saturating_sub(start).saturating_sub(trim.end);
         let bytes = bytes.map(|bytes| {
@@ -1260,10 +1276,8 @@ impl<'scope> Stream<'scope> {
                 ..trim
             };
             // After frames were cut, `decode_mp4` no longer stops by
-            // timestamps: a whole packet past `end` is dropped here. Before
-            // that, a packet kept at its time can be past the end only there.
-            let counted = self.reframed || self.out.gaps == Gaps::Join;
-            if counted && self.end.is_some_and(|end| self.position >= end) {
+            // timestamps: a whole packet past `end` is dropped here.
+            if self.reframed && self.end.is_some_and(|end| self.position >= end) {
                 Ok(())
             } else {
                 self.position = self

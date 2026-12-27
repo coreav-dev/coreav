@@ -578,6 +578,11 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 at: samples(since(&packet), u128::from(rate), u128::from(timescale)),
                 tick: rate.div_ceil(timescale),
             }),
+            next: following
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|next| samples(since(next), u128::from(rate), u128::from(timescale))),
             ..Trim::default()
         };
         if trims && matches!(following, Ok(None)) && packet.duration != 0 {

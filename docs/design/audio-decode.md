@@ -92,7 +92,10 @@ on standard error, a temporary file renamed into place, `--force`.
   See [signed Matroska padding](matroska-audio-padding.md).
   By default timestamps do not otherwise move samples (`Gaps::Join`):
   gaps between packets are not filled, overlaps not cut, which is what
-  `ffmpeg -i IN OUT.wav` writes too. An encode asks for one of the other
+  `ffmpeg -i IN OUT.wav` writes too. An MP4 edit list ends by the packets'
+  times, so packets that overlap hold more samples than it is long: the
+  samples that run into the next packet's time do not count towards its
+  end. An encode asks for one of the other
   modes, so that its audio stays with the video: `Gaps::Report` tells the
   sink where the times jump, and `Gaps::Fill` writes silence and leaves
   samples out ([transcode.md](transcode.md), "Gaps between the source's
