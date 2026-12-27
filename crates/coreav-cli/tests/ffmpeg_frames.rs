@@ -2399,6 +2399,8 @@ fn a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames() {
     assert_eq!(runs.len(), 3);
     for (fragment, sample, ticks, seek) in [
         (0, 8, 10_240_u32, "1.2"),
+        // At the time of a frame that is written.
+        (0, 8, 13_312, "1.2"),
         (1, 8, 10_240, "2.1"),
         (1, 5, 0, "1.2"),
         (2, 5, 3_072, "2.1"),
