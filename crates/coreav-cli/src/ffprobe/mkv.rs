@@ -77,7 +77,7 @@ pub(super) mod video;
 use super::model::{Unit, Value, s, time};
 use super::names;
 use super::{Chapter, Entries, Packet, PacketSource, Report, SideData, Stream, StreamKind};
-use crate::compat::{gcd, ratio};
+use crate::compat::{bounded_ratio, gcd, narrows, ratio, wide};
 use crate::error::Failure;
 use crate::names as cnames;
 use coreav_isobmff::{Profile, Source};
@@ -708,6 +708,8 @@ fn params(track: &Track, early: &Early) -> (Option<video::Params>, Option<usize>
                     // At most 16 frames wait (H.265 A.4.2).
                     reorder: info.has_b_frames.filter(|n| *n <= 16),
                     sar: info.sar.ratio(),
+                    size: info.size,
+                    coded: info.coded_size,
                     ..video::Params::default()
                 })
             });
@@ -2123,15 +2125,27 @@ fn profile(track: &Track, info: &Info) -> Option<String> {
     }
 }
 
+/// The display aspect ratio of a picture whose pixels have this shape.
+fn displayed((w, h): (u64, u64), (sw, sh): (u64, u64)) -> Option<String> {
+    let divisor = gcd(sw, sh).max(1);
+    let (n, d) = bounded_ratio(
+        w.saturating_mul(sw / divisor),
+        h.saturating_mul(sh / divisor),
+    )?;
+    ratio(n, d)
+}
+
 fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Vec<SideData>) {
     let v = track.video.unwrap_or_default();
     let params = info.params;
-    let mut size = v.pixel_width.zip(v.pixel_height);
-    if track.codec == Codec::H264 {
-        if let Some((w, h)) = params.and_then(|p| p.size) {
-            size = Some((u64::from(w), u64::from(h)));
+    let stated = v.pixel_width.zip(v.pixel_height);
+    let set = params.and_then(|p| p.size).map(wide);
+    let size = match (stated, set) {
+        (Some(stated), Some(set)) if params.is_some_and(|p| p.corner) && narrows(stated, set) => {
+            Some(stated)
         }
-    }
+        _ => set.or(stated),
+    };
     let (w, h) = size.map_or((Value::Na, Value::Na), |(w, h)| (int(w), int(h)));
     e.push(("width", w.clone()));
     e.push(("height", h.clone()));
@@ -2143,6 +2157,8 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
         e.push(("coded_width", Value::Int(0)));
         e.push(("coded_height", Value::Int(0)));
     } else if decoder {
+        let coded = params.and_then(|p| p.coded).map(wide);
+        let (w, h) = coded.map_or((w, h), |(w, h)| (int(w), int(h)));
         e.push(("coded_width", w));
         e.push(("coded_height", h));
     }
@@ -2163,8 +2179,10 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
         "has_b_frames",
         info.delay.map_or(Value::Na, |d| Value::Int(i64::from(d))),
     ));
-    let (sar, dar) = match size {
-        Some((w, h)) => {
+    // The display size shapes the pixels of the picture that the container
+    // states, whatever the size of the one that the stream does.
+    let (sar, dar) = match stated.or(size).zip(size) {
+        Some(((w, h), size)) => {
             let shown = (
                 w.saturating_sub(v.crop[2]).saturating_sub(v.crop[3]),
                 h.saturating_sub(v.crop[0]).saturating_sub(v.crop[1]),
@@ -2177,7 +2195,7 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 1..=3 => size,
                 _ => None,
             };
-            let stated = or_shown(v.display_width, shown.0)
+            let display = or_shown(v.display_width, shown.0)
                 .zip(or_shown(v.display_height, shown.1))
                 .filter(|(dw, dh)| *dw > 0 && *dh > 0);
             let signalled = match track.codec {
@@ -2185,7 +2203,7 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                 Codec::Av1 => Some((1, 1)),
                 _ => (info.mpeg2.is_some() || info.mpeg4.is_some()).then_some((1, 1)),
             };
-            match (stated, signalled) {
+            match (display, signalled) {
                 (Some((mut dw, mut dh)), _) => {
                     // A frame packing two views declares the display size
                     // of one.
@@ -2194,16 +2212,19 @@ fn video_entries(e: &mut Entries, track: &Track, info: &Info, side_data: &mut Ve
                         2 | 3 => dh = dh.saturating_mul(2),
                         _ => {}
                     }
-                    (
-                        ratio(dw.saturating_mul(h), dh.saturating_mul(w)),
-                        ratio(dw, dh),
-                    )
+                    let (sw, sh) = (dw.saturating_mul(h), dh.saturating_mul(w));
+                    let shape = if size == (w, h) {
+                        ratio(dw, dh)
+                    } else {
+                        displayed(size, (sw, sh))
+                    };
+                    (ratio(sw, sh), shape)
                 }
                 (None, Some((sw, sh))) => {
                     let (sw, sh) = (u64::from(sw), u64::from(sh));
                     (
                         ratio(sw, sh),
-                        ratio(sw.saturating_mul(w), sh.saturating_mul(h)),
+                        ratio(sw.saturating_mul(size.0), sh.saturating_mul(size.1)),
                     )
                 }
                 (None, None) => (None, None),

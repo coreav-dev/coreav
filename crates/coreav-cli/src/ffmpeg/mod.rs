@@ -1025,6 +1025,7 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
                 },
                 commentary: set("comment"),
             },
+            size: picture(stream),
             shape: shape(stream),
         }
     });
@@ -2098,6 +2099,12 @@ fn transcode_job(
         flv_tags,
         pace: None,
     }))
+}
+
+/// The picture size as `ffprobe` gives it, from the stream or the container.
+fn picture(video: &Stream) -> Option<(u32, u32)> {
+    let side = |name| u32::try_from(int(video, name)).ok().filter(|n| *n > 0);
+    side("width").zip(side("height"))
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.

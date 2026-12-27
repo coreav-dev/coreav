@@ -24,6 +24,10 @@ pub struct Params {
     pub frame_mbs_only: bool,
     /// The picture size less the conformance crop.
     pub size: Option<(u32, u32)>,
+    /// The picture size before that crop (H.265).
+    pub coded: Option<(u32, u32)>,
+    /// Whether the crop keeps the top left corner (H.264).
+    pub corner: bool,
     /// `aspect_ratio_idc` resolved to a sample aspect ratio, when stored.
     pub sar: Option<(u32, u32)>,
     /// The VUI's `num_units_in_tick` and `time_scale` (H.264), when
@@ -350,6 +354,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
     let height_mbs = height_units.checked_mul(if p.frame_mbs_only { 1 } else { 2 })?;
     let mut width = width_mbs.checked_mul(16)?;
     let mut height = height_mbs.checked_mul(16)?;
+    p.corner = true;
     if bits.flag()? {
         let (l, r, t, b) = (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?);
         let (cx, cy) = match p.chroma_format {
@@ -358,6 +363,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
             _ => (1, 1),
         };
         let cy = cy * if p.frame_mbs_only { 1 } else { 2 };
+        p.corner = l == 0 && t == 0;
         width = width.checked_sub(l.checked_add(r)?.checked_mul(cx)?)?;
         height = height.checked_sub(t.checked_add(b)?.checked_mul(cy)?)?;
     }

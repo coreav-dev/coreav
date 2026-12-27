@@ -66,6 +66,9 @@ pub struct SourceStream {
     pub tags: Tags,
     /// What it is for.
     pub flags: Flags,
+    /// The size of the picture that the stream gives, where that is known. A
+    /// container can state another one.
+    pub size: Option<(u32, u32)>,
     /// The width and height of a pixel in relation to each other, or nothing
     /// where neither the container nor the stream says.
     pub shape: Option<(u64, u64)>,
@@ -495,6 +498,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         } = &mut header.media
         {
             if let Some(source) = source {
+                (*width, *height) = source.size.unwrap_or((*width, *height));
                 // A shape past 64 bits leaves what the container states.
                 *display = config::shown(source.shape, (*width, *height)).unwrap_or(*display);
             }

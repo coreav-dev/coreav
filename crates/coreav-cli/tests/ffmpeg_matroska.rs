@@ -1057,6 +1057,101 @@ fn a_copy_states_the_display_size_as_the_oracle_does() {
 }
 
 #[test]
+fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("stream-size");
+    let entries =
+        "stream=width,height,coded_width,coded_height,sample_aspect_ratio,display_aspect_ratio";
+    let args = ["-v", "error", "-show_entries", entries, "-of", "json"];
+    let reported = |file: &Path| {
+        let expected = run(Command::new(&ffprobe).args(args).arg(file));
+        let actual = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("ffprobe")
+            .args(args)
+            .arg(file)
+            .env("COREAV_FALLBACK", "off"));
+        let [actual, expected] =
+            [actual, expected].map(|json| serde_json::from_slice::<Value>(&json).unwrap());
+        assert_eq!(actual["streams"], expected["streams"], "{}", file.display());
+    };
+    let stated = |file: &Path| {
+        let bytes = std::fs::read(file).unwrap();
+        let segment = coreav_mkv::probe(
+            coreav_mkv::SliceSource::new(&bytes),
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        )
+        .unwrap();
+        let video = segment.tracks[0].video.as_ref().unwrap();
+        (
+            (video.pixel_width, video.pixel_height),
+            (video.display_width, video.display_height),
+            video.display_unit,
+        )
+    };
+    let crop = ["-x264-params", "crop-rect=0,0,14,14"];
+    let inner = ["-x264-params", "crop-rect=2,2,0,0"];
+    let hevc = ["-x265-params", "log-level=none"];
+    for (name, codec, options) in [
+        ("whole", "libx264", &[][..]),
+        ("crop", "libx264", &crop[..]),
+        ("inner", "libx264", &inner[..]),
+        ("hevc", "libx265", &hevc[..]),
+    ] {
+        let source = dir.join(format!("{name}.mp4"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("color=s=192x160:r=25:d=0.08")
+            .args(["-vf", "setsar=4/3", "-threads", "1", "-c:v", codec])
+            .args(options)
+            .arg(&source));
+        let mp4 = std::fs::read(&source).unwrap();
+        let entry = mp4.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+        let mkv = dir.join(format!("{name}.mkv"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&source)
+            .args(["-c", "copy"])
+            .arg(&mkv));
+        let mkv = std::fs::read(&mkv).unwrap();
+        // PixelWidth and PixelHeight, one byte each.
+        let pixels = mkv
+            .windows(6)
+            .position(|at| matches!(at, [0xB0, 0x81, _, 0xBA, 0x81, _]))
+            .unwrap();
+        let mut inputs = Vec::new();
+        for (width, height) in [(192u8, 160u8), (178, 145), (176, 160), (208, 176)] {
+            let mut bytes = mp4.clone();
+            bytes[entry + 28..entry + 32].copy_from_slice(&[0, width, 0, height]);
+            inputs.push((format!("{name}-{width}x{height}.mp4"), bytes));
+        }
+        for (width, height) in [(192, 160), (190, 160), (208, 176)] {
+            let mut bytes = mkv.clone();
+            bytes[pixels + 2] = width;
+            bytes[pixels + 5] = height;
+            inputs.push((format!("{name}-{width}x{height}.mkv"), bytes));
+        }
+        for (name, bytes) in inputs {
+            let input = dir.join(&name);
+            std::fs::write(&input, bytes).unwrap();
+            reported(&input);
+            let actual = dir.join(format!("{name}-actual.mkv"));
+            let expected = dir.join(format!("{name}-expected.mkv"));
+            success(core(&input, &actual, &["-c", "copy"], &ffmpeg, true));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&input)
+                .args(["-c", "copy"])
+                .arg(&expected));
+            assert_eq!(stated(&actual), stated(&expected), "{name}");
+            reported(&actual);
+        }
+    }
+}
+
+#[test]
 fn explicit_formats_and_audio_only_extension_select_the_container() {
     let Some((ffmpeg, ffprobe)) = tools() else {
         return;

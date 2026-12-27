@@ -752,12 +752,55 @@ fn a_copy_states_the_pixel_shape_of_its_source() {
 }
 
 #[test]
+fn a_copy_states_the_picture_size_that_the_stream_gives() {
+    let input = video_tracks(&[Vec::new()]);
+    for (size, stated, matroska, webm) in [
+        (
+            None,
+            (16, 16),
+            (Some(4), Some(3), 3),
+            (Some(21), Some(16), 0),
+        ),
+        (
+            Some((14, 12)),
+            (14, 12),
+            (Some(14), Some(9), 3),
+            (Some(19), Some(12), 0),
+        ),
+    ] {
+        for (doc_type, expected) in [(DocType::Matroska, matroska), (DocType::Webm, webm)] {
+            let metadata = SourceMetadata {
+                streams: vec![SourceStream {
+                    size,
+                    shape: Some((4, 3)),
+                    ..SourceStream::default()
+                }],
+                ..SourceMetadata::default()
+            };
+            let (segment, _) = copied_into(doc_type, &input, true, &[0], metadata);
+            let video = segment.tracks[0].video.as_ref().unwrap();
+            let pixels = (video.pixel_width.unwrap(), video.pixel_height.unwrap());
+            assert_eq!(pixels, stated, "{size:?} {doc_type:?}");
+            assert_eq!(display(&segment), expected, "{size:?} {doc_type:?}");
+        }
+    }
+}
+
+#[test]
 fn a_copy_without_metadata_keeps_the_display_unit() {
     for (stated, expected) in [
         (vec![], (None, None, 0)),
         (vec![(0x54B0, 24), (0x54BA, 16)], (Some(24), Some(16), 0)),
         (
             vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 3)],
+            (Some(16), Some(9), 3),
+        ),
+        (
+            vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 1)],
+            (Some(16), Some(9), 3),
+        ),
+        (
+            vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 2)],
             (Some(16), Some(9), 3),
         ),
         (vec![(0x54B2, 4)], (None, None, 4)),
@@ -970,8 +1013,7 @@ fn a_copy_keeps_the_flags_and_names_a_default_among_several() {
             streams: flags
                 .map(|flags| SourceStream {
                     flags,
-                    tags: Vec::new(),
-                    shape: None,
+                    ..SourceStream::default()
                 })
                 .to_vec(),
             ..SourceMetadata::default()
@@ -1111,7 +1153,7 @@ fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
                 commentary: true,
             },
             tags: owned(&[("mood", "M")]),
-            shape: None,
+            ..SourceStream::default()
         }],
         chapters: (1..=20).map(chapter).collect(),
     };
