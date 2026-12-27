@@ -66,7 +66,7 @@ pub(super) fn shown(shape: Option<(u64, u64)>, (width, height): (u32, u32)) -> O
 /// width past 64 bits stays a ratio, which the writer refuses.
 pub(super) fn in_pixels(display: Display, (width, height): (u32, u32)) -> Display {
     match display {
-        Display::Ratio(w, h) if h > 0 => {
+        Display::Ratio(w, h) | Display::Centimetres(w, h) | Display::Inches(w, h) if h > 0 => {
             let (w, h, height) = (u128::from(w), u128::from(h), u128::from(height));
             let Ok(shown) = u64::try_from((2 * height * w + h) / (2 * h)) else {
                 return display;

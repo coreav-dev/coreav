@@ -220,6 +220,7 @@
     "a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does",
     "a_subtitle_before_zero_does_not_move_the_copied_video",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
+    "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",
     "bitmap_subtitles_follow_the_oracles_automatic_and_explicit_selection",

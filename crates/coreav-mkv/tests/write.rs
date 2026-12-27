@@ -299,6 +299,8 @@ fn webm_states_a_display_size_in_pixels_only() {
     for (shown, stated, webm) in [
         (Display::Encoded, (None, None, 0), true),
         (Display::Pixels(80, 48), (Some(80), Some(48), 0), true),
+        (Display::Centimetres(5, 3), (Some(5), Some(3), 1), false),
+        (Display::Inches(5, 3), (Some(5), Some(3), 2), false),
         (Display::Ratio(5, 3), (Some(5), Some(3), 3), false),
         (Display::Unknown, (None, None, 4), false),
     ] {

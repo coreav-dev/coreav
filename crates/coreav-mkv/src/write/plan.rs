@@ -443,14 +443,20 @@ fn track_entries(
                 if field_order != 2 {
                     media.extend(uint(ids::FIELD_ORDER, u64::from(field_order))?);
                 }
-                if let Display::Pixels(w, h) | Display::Ratio(w, h) = display {
+                let (size, unit) = match display {
+                    Display::Encoded => (None, 0),
+                    Display::Pixels(w, h) => (Some((w, h)), 0),
+                    Display::Centimetres(w, h) => (Some((w, h)), 1),
+                    Display::Inches(w, h) => (Some((w, h)), 2),
+                    Display::Ratio(w, h) => (Some((w, h)), 3),
+                    Display::Unknown => (None, 4),
+                };
+                if let Some((w, h)) = size {
                     media.extend(uint(ids::DISPLAY_WIDTH, w)?);
                     media.extend(uint(ids::DISPLAY_HEIGHT, h)?);
                 }
-                match display {
-                    Display::Encoded | Display::Pixels(..) => {}
-                    Display::Ratio(..) => media.extend(uint(ids::DISPLAY_UNIT, 3)?),
-                    Display::Unknown => media.extend(uint(ids::DISPLAY_UNIT, 4)?),
+                if unit != 0 {
+                    media.extend(uint(ids::DISPLAY_UNIT, unit)?);
                 }
                 let mut colors = Vec::new();
                 for (id, value) in [

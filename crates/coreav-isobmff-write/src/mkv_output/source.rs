@@ -367,7 +367,9 @@ pub(super) fn matroska<S: Source>(
                             w.or(v.pixel_width).unwrap_or(0),
                             h.or(v.pixel_height).unwrap_or(0),
                         ),
-                        (1..=3, Some(w), Some(h)) => Display::Ratio(w, h),
+                        (1, Some(w), Some(h)) => Display::Centimetres(w, h),
+                        (2, Some(w), Some(h)) => Display::Inches(w, h),
+                        (3, Some(w), Some(h)) => Display::Ratio(w, h),
                         _ => Display::Unknown,
                     },
                 }

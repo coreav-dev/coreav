@@ -27,6 +27,10 @@ pub enum Display {
     Encoded,
     /// This width and height in pixels.
     Pixels(u64, u64),
+    /// This width and height in centimetres. Not permitted in WebM.
+    Centimetres(u64, u64),
+    /// This width and height in inches. Not permitted in WebM.
+    Inches(u64, u64),
     /// The ratio of this width to this height. Not permitted in WebM.
     Ratio(u64, u64),
     /// Unknown, so a player asks the stream. Not permitted in WebM.

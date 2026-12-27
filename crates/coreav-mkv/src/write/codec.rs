@@ -88,13 +88,17 @@ pub(super) fn validate(track: &Track, doc_type: DocType) -> Result<(), Error> {
             field_order,
         } => {
             let shown = match display {
-                Display::Pixels(w, h) | Display::Ratio(w, h) => w > 0 && h > 0,
+                Display::Pixels(w, h)
+                | Display::Centimetres(w, h)
+                | Display::Inches(w, h)
+                | Display::Ratio(w, h) => w > 0 && h > 0,
                 Display::Encoded | Display::Unknown => true,
             };
             if width == 0 || height == 0 || !shown {
                 return Err(invalid("video dimensions must be positive"));
             }
-            if doc_type == DocType::Webm && matches!(display, Display::Ratio(..) | Display::Unknown)
+            if doc_type == DocType::Webm
+                && !matches!(display, Display::Encoded | Display::Pixels(..))
             {
                 return Err(invalid("WebM states a display size in pixels only"));
             }

@@ -1926,8 +1926,11 @@ fn transcode_job(
         && !output.iter().any(|(index, stream)| {
             index == video
                 && size.split_once('x').is_some_and(|(width, height)| {
-                    width.parse::<i64>().ok() == Some(int(stream, "width"))
-                        && height.parse::<i64>().ok() == Some(int(stream, "height"))
+                    let size = width.parse::<u32>().ok().zip(height.parse::<u32>().ok());
+                    size.is_some_and(|size| {
+                        picture(stream) == Some(size)
+                            || report.other_sizes.contains(&(*index, size))
+                    })
                 })
         })
     {
@@ -4161,6 +4164,7 @@ mod tests {
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),
+            other_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             streams: vec![
@@ -4223,6 +4227,7 @@ mod tests {
             iso_names_supported: None,
             summary: Default::default(),
             summary_aspects: Vec::new(),
+            other_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             streams: vec![

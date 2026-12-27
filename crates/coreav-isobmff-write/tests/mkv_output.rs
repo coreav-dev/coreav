@@ -791,17 +791,18 @@ fn a_copy_without_metadata_keeps_the_display_unit() {
     for (stated, expected) in [
         (vec![], (None, None, 0)),
         (vec![(0x54B0, 24), (0x54BA, 16)], (Some(24), Some(16), 0)),
+        (vec![(0x54B0, 24)], (Some(24), Some(16), 0)),
         (
             vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 3)],
             (Some(16), Some(9), 3),
         ),
         (
             vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 1)],
-            (Some(16), Some(9), 3),
+            (Some(16), Some(9), 1),
         ),
         (
             vec![(0x54B0, 16), (0x54BA, 9), (0x54B2, 2)],
-            (Some(16), Some(9), 3),
+            (Some(16), Some(9), 2),
         ),
         (vec![(0x54B2, 4)], (None, None, 4)),
     ] {

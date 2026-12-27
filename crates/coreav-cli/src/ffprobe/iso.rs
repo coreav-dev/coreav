@@ -649,6 +649,14 @@ pub(super) fn probe<S: Source>(
             _ => super::SummaryAspect::Unverified,
         };
         report.summary_aspects.push(aspect);
+        if let (Codec::H264 | Codec::Hevc, Some(w), Some(h)) = (
+            track.description.codec,
+            track.description.width,
+            track.description.height,
+        ) {
+            let index = report.streams.len();
+            report.other_sizes.push((index, (w.into(), h.into())));
+        }
         let mut audio_header = Vec::new();
         if matches!(&track.description.fourcc.0, b"ac-3" | b"ec-3") {
             if let Some((offset, size)) = head.first {

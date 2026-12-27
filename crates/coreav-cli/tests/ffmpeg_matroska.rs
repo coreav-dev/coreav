@@ -1094,34 +1094,52 @@ fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_o
     let crop = ["-x264-params", "crop-rect=0,0,14,14"];
     let inner = ["-x264-params", "crop-rect=2,2,0,0"];
     let hevc = ["-x265-params", "log-level=none"];
-    for (name, codec, options) in [
-        ("whole", "libx264", &[][..]),
-        ("crop", "libx264", &crop[..]),
-        ("inner", "libx264", &inner[..]),
-        ("hevc", "libx265", &hevc[..]),
+    for (name, size, shape, codec, options) in [
+        ("whole", "192x160", "4/3", "libx264", &[][..]),
+        ("unstated", "192x160", "0", "libx264", &[][..]),
+        ("crop", "192x160", "4/3", "libx264", &crop[..]),
+        ("inner", "192x160", "4/3", "libx264", &inner[..]),
+        ("hevc", "190x158", "4/3", "libx265", &hevc[..]),
     ] {
         let source = dir.join(format!("{name}.mp4"));
         run(Command::new(&ffmpeg)
             .args(["-v", "error", "-f", "lavfi", "-i"])
-            .arg("color=s=192x160:r=25:d=0.08")
-            .args(["-vf", "setsar=4/3", "-threads", "1", "-c:v", codec])
+            .arg(format!("color=s={size}:r=25:d=0.08"))
+            .args(["-vf", &format!("setsar={shape}"), "-threads", "1"])
+            .args(["-c:v", codec])
             .args(options)
             .arg(&source));
         let mp4 = std::fs::read(&source).unwrap();
         let entry = mp4.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+        let mut inputs = Vec::new();
         let mkv = dir.join(format!("{name}.mkv"));
         run(Command::new(&ffmpeg)
             .args(["-v", "error", "-i"])
             .arg(&source)
             .args(["-c", "copy"])
             .arg(&mkv));
+        if name == "whole" {
+            // A stream that leaves out its cropping, as some encoders do.
+            let uncropped = dir.join("uncropped.mkv");
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("color=s=192x152:r=25:d=0.08")
+                .args(["-vf", "setsar=4/3", "-c:v", "libx264"])
+                .arg(dir.join("cropped.mp4")));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(dir.join("cropped.mp4"))
+                .args(["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=0"])
+                .arg(&uncropped));
+            let bytes = std::fs::read(&uncropped).unwrap();
+            inputs.push(("uncropped.mkv".to_owned(), bytes));
+        }
         let mkv = std::fs::read(&mkv).unwrap();
         // PixelWidth and PixelHeight, one byte each.
         let pixels = mkv
             .windows(6)
             .position(|at| matches!(at, [0xB0, 0x81, _, 0xBA, 0x81, _]))
             .unwrap();
-        let mut inputs = Vec::new();
         for (width, height) in [(192u8, 160u8), (178, 145), (176, 160), (208, 176)] {
             let mut bytes = mp4.clone();
             bytes[entry + 28..entry + 32].copy_from_slice(&[0, width, 0, height]);
@@ -1147,7 +1165,54 @@ fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_o
                 .arg(&expected));
             assert_eq!(stated(&actual), stated(&expected), "{name}");
             reported(&actual);
+            let again = dir.join(format!("{name}-again.mkv"));
+            success(core(&actual, &again, &["-c", "copy"], &ffmpeg, true));
+            assert_eq!(stated(&again), stated(&actual), "{name} copied twice");
         }
+    }
+}
+
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("repeated-size");
+    let source = |size: &str, crop: &str, output: &Path| {
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=s={size}:r=25:d=0.4"))
+            .args(["-c:v", "libx264", "-bf", "0", "-x264-params", crop])
+            .arg(output));
+    };
+    let cropped = dir.join("cropped.mp4");
+    source("192x160", "crop-rect=0,0,14,14", &cropped);
+    let whole = dir.join("whole.mp4");
+    source("192x152", "crop-rect=0,0,0,0", &whole);
+    let uncropped = dir.join("uncropped.mkv");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&whole)
+        .args(["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=0"])
+        .arg(&uncropped));
+    for (input, size, taken) in [
+        (&cropped, "192x160", true),
+        (&cropped, "178x146", true),
+        (&cropped, "190x160", false),
+        (&uncropped, "192x160", true),
+        (&uncropped, "192x152", true),
+        (&uncropped, "190x152", false),
+    ] {
+        let output = dir.join(format!("{size}.mp4"));
+        let _ = std::fs::remove_file(&output);
+        let result = core(input, &output, &["-s", size], &ffmpeg, false);
+        let name = format!("{} {size}: {result:?}", input.display());
+        assert_eq!(
+            result.status.code(),
+            Some(if taken { 0 } else { 4 }),
+            "{name}"
+        );
     }
 }
 

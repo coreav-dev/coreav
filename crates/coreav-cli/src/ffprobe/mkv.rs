@@ -1119,6 +1119,17 @@ fn report(
         report
             .streams
             .push(stream(&meta, track, info, index, timing, tb));
+        let other = match track.codec {
+            Codec::H264 => info.params.and_then(|p| p.size),
+            Codec::Hevc => track.video.and_then(|v| {
+                let (w, h) = v.pixel_width.zip(v.pixel_height)?;
+                u32::try_from(w).ok().zip(u32::try_from(h).ok())
+            }),
+            _ => None,
+        };
+        if let Some(size) = other {
+            report.other_sizes.push((index, size));
+        }
         report.summary_aspects.push(match track.codec {
             Codec::H264 => info
                 .params
