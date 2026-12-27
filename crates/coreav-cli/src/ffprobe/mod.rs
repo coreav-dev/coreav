@@ -387,7 +387,8 @@ pub struct Report {
     /// Where the file starts in microseconds for `ffmpeg`, when that isn't
     /// the start time above: after a cut of H.264 or H.265 in Matroska,
     /// beside Opus in Matroska whose track states another rate than 48 kHz,
-    /// and beside AC-3 in MP4 whose second packet comes late.
+    /// beside AC-3 in MP4 whose second packet comes late, and before 0 in
+    /// fragmented MP4 whose edit list starts inside a frame.
     pub decoded_start: Option<i64>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,

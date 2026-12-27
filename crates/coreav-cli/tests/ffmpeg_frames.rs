@@ -815,6 +815,59 @@ fn vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does() {
     same_raw_frames(&f, &input, &[], &["-frames:v", "7"]);
 }
 
+/// With `delay_moov` and in DASH files FFmpeg states a cut between two frames
+/// as an edit list that starts inside the first frame, and shows that frame.
+#[test]
+fn a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("fragmented-cut") else {
+        return;
+    };
+    let fragments = |flags| ["-movflags", flags];
+    let delayed = fragments("frag_keyframe+delay_moov");
+    let based = fragments("frag_keyframe+delay_moov+default_base_moof");
+    let cmaf = fragments("cmaf+delay_moov");
+    let timed = ["-frag_duration", "300000", "-movflags", "delay_moov"];
+    let dash = ["-f", "dash", "-single_file", "1"];
+    let formats: [(&str, &[&str]); 5] = [
+        ("delayed", &delayed),
+        ("based", &based),
+        ("cmaf", &cmaf),
+        ("timed", &timed),
+        ("dash", &dash),
+    ];
+    for (frames, start) in [("0", "0.0001"), ("0", "0.02"), ("2", "0.033")] {
+        let source = even_clip(&f, &format!("{start}.mp4"), &["-bf", frames]);
+        for (name, format) in formats {
+            let cut = f.dir.join(format!("{start}-{name}.mp4"));
+            let output = match name {
+                "dash" => f.dir.join(format!("{start}.mpd")),
+                _ => cut.clone(),
+            };
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-ss", start, "-i"])
+                    .arg(&source)
+                    .args(["-c", "copy", "-an"])
+                    .args(format)
+                    .arg(&output),
+            );
+            if name == "dash" {
+                let segments = f.dir.join(format!("{start}-stream0.mp4"));
+                std::fs::rename(segments, &cut).unwrap();
+            }
+            for (before, after) in [
+                (&[][..], &[][..]),
+                (&["-ss", "0.02"], &[]),
+                (&["-ss", "0.1"], &[]),
+                (&[], &["-ss", "0.02"]),
+                (&[], &["-t", "0.5"]),
+            ] {
+                same_raw_frames(&f, &cut, before, after);
+            }
+        }
+    }
+}
+
 /// The rate of a short fragmented track is guessed, but even times show it,
 /// so a lower output rate leaves frames out.
 #[test]
@@ -903,6 +956,49 @@ fn an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
         same_raw_frames(&f, &cut, &[], &[]);
         same_raw_frames(&f, &cut, &["-ss", "0.3"], &[]);
         same_raw_frames(&f, &cut, &[], &["-t", "0.7"]);
+    }
+}
+
+/// The pictures before the first keyframe shown can't be decoded, so the file
+/// doesn't start with them.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("fragmented-h265-cut") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=r=48000:duration=2"])
+            .args(["-c:v", "libx265", "-g", "20", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let sound = &["-map", "0"][..];
+    let mute = &["-map", "0:v"][..];
+    for (start, streams) in [
+        ("0.744", sound),
+        ("0.784", sound),
+        ("0.784", mute),
+        ("0.82", sound),
+        ("0.82", mute),
+    ] {
+        let cut = f.dir.join("cut.mp4");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(streams)
+                .args(["-c", "copy", "-movflags", "frag_keyframe+delay_moov"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &["-ss", "0.02"], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v", "-frames:v", "5"]);
     }
 }
 
