@@ -229,7 +229,7 @@ Step 9 changes neither output nor speed, so it is built as the first commit of t
 
 - `crates/coreav-tables-h264` holds the generated tables of clauses 9.2 and 9.3: the CAVLC codes, the CABAC context initialisation values, rangeTabLPS, the state transitions and the block-category offsets. The decoder uses it as its `tables` module; the encoder derives its packed CAVLC tables from it at compile time. `crates/coreav-tables-h264/tools/gen_tables.py` writes it from the specification.
 - The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
-- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. High profile comes with step 11's 8x8 transform.
+- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. The High profile comes with the [8x8 transform](#8x8-transform-of-inter-macroblocks).
 - Clause A.3.1 limits a `macroblock_layer` to 3,200 bits. A CABAC macroblock can exceed it where its CAVLC coding does not; the encoder then codes that whole picture with CAVLC through set 1. A picture whose CAVLC coding exceeds it is refused, as before.
 - Clause 7.4.2.10 bounds the bins of a slice by its bytes; `cabac_zero_word` completes a slice that would exceed it.
 - `AccessUnit::nals` is a `Vec<Vec<u8>>`, because the number of NALs depends on the picture.
@@ -325,7 +325,7 @@ Variants measured with the same harness, against main before the level refinemen
 | B_8x8 as well, each sub-macroblock direct, list 0, list 1 or both | −0.47% | 1.076 |
 | Two B pictures | −1.06% (A +1.93%, E +2.51%) | 1.050 |
 
-B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
+B_8x8 adds 0.04% for 4% more wall time and is not built. x264's `b8x8` switch, which [the later count of tools](#subpel-refinement) turns on and off, promises more than that because it also turns on 16x8 and 8x16 in B macroblocks, which this encoder already codes. At an interval of 250, x264 medium codes 16x8 or 8x16 in 0.4%, 0%, 0.3%, 5.5% and 13.5% of B macroblocks on A to E, and 8x8 in 0.3%, 0%, 0.1%, 1.0% and 2.7%. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
 
 ### Adaptive B pictures
 
@@ -644,7 +644,7 @@ A single offset does not suit every clip: some clips lose bits to the finer I pi
 | 0 where each of the next two pictures costs at least as much to predict as the I picture does by itself | −0.05 / −0.42 | 7 / 6 | +4.1 / +2.7 |
 | The same at 0.8 of that cost | −0.26 / −0.54 | 9 / 9 | +4.1 / +25.9 |
 | A random forest over the next three pictures' costs | +0.21 / −1.45 | 58 / 72 | +42.1 / +25.9 |
-| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | |
+| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | +42.1 / +25.9 |
 
 On A to E even the perfect choice averages only −0.10% and −0.18%, from B and E, and the U planes of B and E lose 2.4% and 3.9% at 250. Any such rule also has to see at least the picture after the I picture first, which adds a picture of delay.
 
@@ -920,7 +920,7 @@ One run timed the reference drivers of main and this change, the old and the new
 
 The copy costs the same for every picture of a size, so inputs that encode quickly gain most: 3 to 11% on B and 0.4 to 2% on E.
 
-Whole `coreav ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files.
+Whole `coreav --native-h264-encoder ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files. In the same run the command takes 1.11 to 1.22 times as long as the pinned FFmpeg with libx264 at one thread and 1.20 to 1.31 times at the default thread count, at the same CRF, at which the sizes and the quality differ.
 
 ## Comparison basis
 
