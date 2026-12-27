@@ -354,31 +354,34 @@ fn a_repeated_flash_refuses_no_picture_that_fits_without_it() {
 
 #[test]
 fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
-    for (sequence, settings, caps) in [
-        (".....#...#...##.....x.", (16, 32, 250), 1380..1580),
-        (".....#.#.#.#x...", (16, 32, 250), 1360..1580),
-        (".....#.#.#.xx...", (16, 32, 250), 1360..1700),
-        // Codes at the end only when n and x are not split before.
-        (
-            "..#...#...#.................nx..",
-            (10, 16, 250),
-            1370..1420,
-        ),
-        ("..#...#...#.................nx..", (16, 16, 250), 830..880),
-        // The last call codes x.
-        (".....#.#.#.#x", (16, 16, 250), 1340..1370),
-        // The lengths of runs differ after the IDR picture too.
-        ("......#...#...#...##....", (16, 16, 16), 1020..1320),
-    ] {
-        let step = (caps.len() / 5).max(10);
-        let mut both = 0;
-        for cap in caps.step_by(step) {
-            let [without, with] =
-                [true, false].map(|forget| codes(sequence, settings, cap, forget));
-            assert!(with || !without, "{sequence} {cap}");
-            both += usize::from(with && without);
+    for (main, late) in [(true, 1370..1420), (false, 1480..1530)] {
+        crate::tests::MAIN_PROFILE.set(main);
+        for (sequence, settings, caps) in [
+            (".....#...#...##.....x.", (16, 32, 250), 1380..1580),
+            (".....#.#.#.#x...", (16, 32, 250), 1360..1580),
+            (".....#.#.#.xx...", (16, 32, 250), 1360..1700),
+            // Codes at the end only when n and x are not split before.
+            (
+                "..#...#...#.................nx..",
+                (10, 16, 250),
+                late.clone(),
+            ),
+            ("..#...#...#.................nx..", (16, 16, 250), 830..880),
+            // The last call codes x.
+            (".....#.#.#.#x", (16, 16, 250), 1340..1370),
+            // The lengths of runs differ after the IDR picture too.
+            ("......#...#...#...##....", (16, 16, 16), 1020..1320),
+        ] {
+            let step = (caps.len() / 5).max(10);
+            let mut both = 0;
+            for cap in caps.step_by(step) {
+                let [without, with] =
+                    [true, false].map(|forget| codes(sequence, settings, cap, forget));
+                assert!(with || !without, "{sequence} {cap}");
+                both += usize::from(with && without);
+            }
+            assert!(both > 1, "{sequence} {both}");
         }
-        assert!(both > 1, "{sequence} {both}");
     }
 }
 

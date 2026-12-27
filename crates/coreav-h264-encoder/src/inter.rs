@@ -48,7 +48,7 @@ pub(super) struct Inter {
 }
 
 impl Inter {
-    fn new(layout: Layout) -> Result<Self> {
+    pub(super) fn new(layout: Layout) -> Result<Self> {
         let mut inter = Self {
             layout,
             parts: [Part::default(); 16],
@@ -224,6 +224,12 @@ impl Inter {
             }
         }
         Ok(())
+    }
+
+    /// Whether transform_size_8x8_flag may follow the coded block pattern:
+    /// no partition is smaller than 8x8 (clause 7.3.5).
+    pub(super) fn sizes_transform(&self) -> bool {
+        !matches!(self.layout, Layout::Sub(shapes) if shapes != [0; 4])
     }
 
     /// The first part of each macroblock partition, which holds the
@@ -1166,6 +1172,7 @@ impl Search<'_> {
         let changed = *base.parts.get(index).ok_or(Error::Internal)?;
         let mut prepared = Prepared {
             luma: Luma {
+                eight: false,
                 mode: None,
                 modes: [2; 16],
                 levels: [[0; 16]; 16],
@@ -1322,6 +1329,7 @@ impl Search<'_> {
                 assert!(area(known, 8) == area(fresh, 8));
             }
         }
+        luma.eight = false;
         luma.mode = None;
         luma.modes = [2; 16];
         luma.dc = [0; 16];
@@ -2500,6 +2508,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2573,6 +2582,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2637,6 +2647,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -2752,6 +2763,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2831,6 +2843,7 @@ mod tests {
                         p_slice: true,
                         b_slice: false,
                         active: [1, 0],
+                        eight: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -2904,6 +2917,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -2999,6 +3013,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -3096,6 +3111,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -3204,6 +3220,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -3281,6 +3298,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(28, 1).unwrap(),
                 qp: 28,
@@ -3348,6 +3366,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(22, 1).unwrap(),
             qp: 22,
@@ -3458,6 +3477,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                 qp,
@@ -3596,6 +3616,7 @@ mod tests {
                     p_slice: true,
                     b_slice: false,
                     active: [1, 0],
+                    eight: false,
                 },
                 contexts: &contexts,
                 qp,
@@ -3700,6 +3721,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -3925,6 +3947,7 @@ mod tests {
                                 p_slice: true,
                                 b_slice: false,
                                 active: [1, 0],
+                                eight: false,
                             },
                             contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                             qp,
@@ -4035,6 +4058,7 @@ mod tests {
                         p_slice: true,
                         b_slice: false,
                         active: [1, 0],
+                        eight: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -4172,6 +4196,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -4351,6 +4376,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -4438,6 +4464,7 @@ mod tests {
                         p_slice: true,
                         b_slice: false,
                         active: [1, 0],
+                        eight: false,
                     },
                     contexts: &cabac::Contexts::new(qp, 1).unwrap(),
                     qp,
@@ -4534,6 +4561,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(10, 1).unwrap(),
             qp: 10,
@@ -4668,6 +4696,7 @@ mod tests {
                         qp: 28,
                         compact,
                         brightness,
+                        eight: false,
                     },
                     refs: [&list, if b { &list } else { &[] }],
                     distances: [1; REFERENCES],
@@ -4744,6 +4773,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -4826,6 +4856,7 @@ mod tests {
             p_slice: true,
             b_slice: false,
             active: [1, 0],
+            eight: false,
         };
         for qp in [10, 16, 28, 40, 51] {
             let decision = Decision {
@@ -5072,6 +5103,7 @@ mod tests {
 
     #[test]
     fn explicit_syntax_fixtures_decode_every_partition_and_subpartition() {
+        crate::tests::main_profile();
         let export = std::env::var_os("H264_P_FIXTURE_DIR").map(std::path::PathBuf::from);
         if let Some(dir) = &export {
             std::fs::create_dir_all(dir).unwrap();
@@ -5122,6 +5154,7 @@ mod tests {
                         p_slice: true,
                         b_slice: false,
                         active: [1, 0],
+                        eight: false,
                     };
                     let decision = Decision {
                         source: &source,
@@ -5184,6 +5217,7 @@ mod tests {
                         qp,
                         compact: false,
                         brightness: Default::default(),
+                        eight: false,
                     };
                     syntax::slice(&mut header, &encoder, slice, true).unwrap();
                     let mut engine = cabac::Engine::new(qp, 1, 100_000).unwrap();
@@ -5348,6 +5382,7 @@ mod tests {
             p_slice: true,
             b_slice: false,
             active: [1, 0],
+            eight: false,
         };
         let csources = [scb, scr];
         let decision = Decision {
@@ -5440,6 +5475,7 @@ mod tests {
                 p_slice: true,
                 b_slice: false,
                 active: [1, 0],
+                eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
             qp: 28,
@@ -5517,8 +5553,10 @@ mod tests {
             p_slice: true,
             b_slice: false,
             active: [1, 0],
+            eight: false,
         };
         let luma = Luma {
+            eight: false,
             mode: None,
             modes: [2; 16],
             levels: [[0; 16]; 16],
@@ -5587,6 +5625,7 @@ mod tests {
             p_slice: true,
             b_slice: false,
             active: [1, 0],
+            eight: false,
         };
         let decision = Decision {
             source: &source,
@@ -5600,6 +5639,7 @@ mod tests {
         };
         let prediction = Inter::new(Layout::Whole).unwrap();
         let mut luma = Luma {
+            eight: false,
             mode: None,
             modes: [2; 16],
             levels: [[2047; 16]; 16],

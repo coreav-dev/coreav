@@ -32,6 +32,8 @@ mod syntax;
 #[cfg(feature = "full")]
 mod transform;
 #[cfg(feature = "full")]
+mod transform8;
+#[cfg(feature = "full")]
 mod vlc;
 #[cfg(feature = "full")]
 mod wavefront;

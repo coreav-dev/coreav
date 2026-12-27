@@ -7,10 +7,18 @@ use crate::{
 };
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
-    w.u(8, 77)?;
-    w.u(8, 0x40)?;
+    let high = e.sizes_transform();
+    w.u(8, if high { 100 } else { 77 })?;
+    w.u(8, if high { 0 } else { 0x40 })?;
     w.u(8, 51)?;
     w.ue(0)?;
+    if high {
+        w.ue(1)?;
+        w.ue(0)?;
+        w.ue(0)?;
+        w.flag(false)?;
+        w.flag(false)?;
+    }
     w.ue(0)?;
     let reorders = e.reorders() != 0;
     if reorders {
@@ -103,7 +111,8 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
 pub(crate) const POC_LSB_BITS: u32 = 5;
 const _: () = assert!(3 * (crate::api::B_PICTURES as u32 + 1) < 1 << (POC_LSB_BITS - 1));
 
-pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
+/// A picture parameter set, which allows the 8x8 transform when `eight`.
+pub(crate) fn pps(w: &mut Bits, cabac: bool, eight: bool) -> Result<()> {
     w.ue(pps_id(cabac))?;
     w.ue(0)?;
     w.flag(cabac)?;
@@ -118,7 +127,13 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.se(0)?;
     w.flag(true)?;
     w.flag(true)?;
-    w.flag(false)
+    w.flag(false)?;
+    if eight {
+        w.flag(true)?;
+        w.flag(false)?;
+        w.se(0)?;
+    }
+    Ok(())
 }
 
 /// How a P picture becomes the only long-term reference picture, with
@@ -166,6 +181,9 @@ pub(crate) struct Slice {
     /// pictures coded together, and [`Brightness::Shifted`] only where their
     /// reference picture shifts the way the one before it changed.
     pub(crate) brightness: Brightness,
+    /// Not part of the header: the picture parameter sets allow the 8x8
+    /// transform.
+    pub(crate) eight: bool,
 }
 
 impl Slice {

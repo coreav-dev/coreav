@@ -116,6 +116,7 @@ impl<'a> Neighbours<'a> {
             p_slice: !slice.idr,
             b_slice: slice.b,
             active: slice.active,
+            eight: slice.eight,
         }
     }
 }
@@ -197,6 +198,7 @@ pub(super) fn decide(
                 motions,
                 prediction,
                 scratch,
+                eight,
                 contexts,
                 initial,
             } = workspace;
@@ -269,6 +271,7 @@ pub(super) fn decide(
             let refined = candidate.refinable();
             if refined {
                 prediction.reset(candidate, &base, &cbases, available, sources.refs, (mx, my))?;
+                decision.eight(candidate, prediction.predicted(), eight)?;
                 decision.refine_levels(candidate, prediction, scratch)?;
             }
             let inter = candidate.inter.as_ref();
@@ -303,11 +306,19 @@ pub(super) fn decide(
             if e.settings.deblocking == Deblocking::Enabled {
                 candidate.nonzero =
                     deblock::nonzero(candidate.state.counts.first().ok_or(Error::Internal)?);
+                if candidate.luma.eight {
+                    candidate.nonzero = deblock::widened(candidate.nonzero);
+                }
                 candidate.edges = deblock::strengths(
                     candidate.deblocking_side(),
                     neighbours.left.map(Candidate::deblocking_side),
                     neighbours.top.map(Candidate::deblocking_side),
                 );
+                if candidate.luma.eight {
+                    for [_, second, _, fourth] in &mut candidate.edges {
+                        (*second, *fourth) = (0, 0);
+                    }
+                }
             }
             let decided = slots
                 .publish(e.spare_decisions.take()?)
@@ -373,6 +384,7 @@ mod tests {
                     qp: 28,
                     compact: false,
                     brightness: Default::default(),
+                    eight: false,
                 },
                 Sources {
                     refs: [&[], &[]],

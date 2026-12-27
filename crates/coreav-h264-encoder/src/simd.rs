@@ -152,6 +152,13 @@ impl Avx2 {
         crate::kernels::quarter_row_scalar([e, f, g, h], rest).ok()
     }
 
+    pub(crate) fn forward8(self, a: &[u8], b: &[u8], stride: usize) -> Option<[i32; 64]> {
+        let extent = stride.checked_mul(7)?.checked_add(8)?;
+        let a = a.get(..extent)?;
+        let b = b.get(..extent)?;
+        Some(unsafe { forward8(a, b, stride) })
+    }
+
     pub(crate) fn satd4(self, a: &[u8; 16], b: &[u8; 16]) -> u64 {
         unsafe { satd4(a, b) }
     }
@@ -212,6 +219,85 @@ unsafe fn quarter_row(rows: [&[u8]; 4], columns: &mut [u32]) {
             _mm256_storeu_si256(words, _mm256_or_si256(old, _mm256_slli_epi32::<24>(means)));
         }
     }
+}
+
+/// The transform of `transform8::forward_scalar`, eight 32-bit lanes at a
+/// time.
+#[target_feature(enable = "avx2")]
+unsafe fn forward8(a: &[u8], b: &[u8], stride: usize) -> [i32; 64] {
+    let row = |y: usize| {
+        let (a, b) = unsafe {
+            (
+                _mm_loadl_epi64(a.as_ptr().add(y * stride).cast()),
+                _mm_loadl_epi64(b.as_ptr().add(y * stride).cast()),
+            )
+        };
+        _mm256_sub_epi32(_mm256_cvtepu8_epi32(a), _mm256_cvtepu8_epi32(b))
+    };
+    let rows = [
+        row(0),
+        row(1),
+        row(2),
+        row(3),
+        row(4),
+        row(5),
+        row(6),
+        row(7),
+    ];
+    let rows = forward8_pass(transpose8(forward8_pass(rows)));
+    let mut out = [0i32; 64];
+    for (out, row) in out.chunks_exact_mut(8).zip(rows) {
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), row) };
+    }
+    out
+}
+
+/// One pass of [`forward8`] over eight columns.
+#[target_feature(enable = "avx2")]
+fn forward8_pass(rows: [__m256i; 8]) -> [__m256i; 8] {
+    let [x0, x1, x2, x3, x4, x5, x6, x7] = rows;
+    let add = |a, b| _mm256_add_epi32(a, b);
+    let sub = |a, b| _mm256_sub_epi32(a, b);
+    let twice = |a| _mm256_slli_epi32::<1>(a);
+    let four = |a| _mm256_slli_epi32::<2>(a);
+    let eight = |a| _mm256_slli_epi32::<3>(a);
+    let (s0, s1, s2, s3) = (add(x0, x7), add(x1, x6), add(x2, x5), add(x3, x4));
+    let (d0, d1, d2, d3) = (sub(x0, x7), sub(x1, x6), sub(x2, x5), sub(x3, x4));
+    let (a0, a1, a2, a3) = (add(s0, s3), add(s1, s2), sub(s0, s3), sub(s1, s2));
+    let three = |a| add(a, twice(a));
+    let ten = |a| add(eight(a), twice(a));
+    let (t0, t1, t2, t3) = (three(d0), three(d1), three(d2), three(d3));
+    [
+        eight(add(a0, a1)),
+        add(add(four(t0), ten(d1)), add(twice(t2), t3)),
+        add(eight(a2), four(a3)),
+        sub(ten(d0), add(add(t1, four(t2)), twice(t3))),
+        eight(sub(a0, a1)),
+        add(sub(twice(t0), four(t1)), add(t2, ten(d3))),
+        sub(four(a2), eight(a3)),
+        add(sub(t0, twice(t1)), sub(ten(d2), four(t3))),
+    ]
+}
+
+#[target_feature(enable = "avx2")]
+fn transpose8(rows: [__m256i; 8]) -> [__m256i; 8] {
+    let [a, b, c, d, e, f, g, h] = rows;
+    let pairs = |a, b| (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+    let ((a, b), (c, d), (e, f), (g, h)) = (pairs(a, b), pairs(c, d), pairs(e, f), pairs(g, h));
+    let quads = |a, b| (_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+    let ((a, b), (c, d), (e, f), (g, h)) = (quads(a, c), quads(b, d), quads(e, g), quads(f, h));
+    let low = |a, b| _mm256_permute2x128_si256::<0x20>(a, b);
+    let high = |a, b| _mm256_permute2x128_si256::<0x31>(a, b);
+    [
+        low(a, e),
+        low(b, f),
+        low(c, g),
+        low(d, h),
+        high(a, e),
+        high(b, f),
+        high(c, g),
+        high(d, h),
+    ]
 }
 
 /// The SATD of one 4x4 block with its 16 residuals in raster order, so
@@ -1021,6 +1107,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forward_transforms_stay_in_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x9b05_688c_2b3e_6c1f);
+        let (mut a, mut b) = (Fence::new(), Fence::new());
+        for (first, second) in [
+            (Some(0), Some(255)),
+            (Some(255), Some(0)),
+            (None, Some(0)),
+            (None, None),
+        ] {
+            for stride in (0..=24).chain([61, 400]) {
+                a.fill(|| first.unwrap_or_else(|| rng.next() as u8));
+                b.fill(|| second.unwrap_or_else(|| rng.next() as u8));
+                let extent = 7 * stride + 8;
+                for (a, b) in [
+                    (a.tail(extent), b.tail(extent)),
+                    (a.head(extent), b.head(extent)),
+                ] {
+                    let want = crate::transform8::forward_scalar(a, b, stride);
+                    assert_eq!(simd.forward8(a, b, stride), want.ok(), "{stride}");
+                    assert_eq!(simd.forward8(&a[1..], b, stride), None);
+                    assert_eq!(simd.forward8(a, &b[1..], stride), None);
+                }
+            }
+        }
+        assert_eq!(simd.forward8(&[0; 64], &[0; 64], usize::MAX), None);
     }
 
     #[test]
