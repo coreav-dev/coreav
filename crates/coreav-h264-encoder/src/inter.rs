@@ -1322,6 +1322,7 @@ impl Search<'_> {
                 assert!(area(known, 8) == area(fresh, 8));
             }
         }
+        luma.eight = false;
         luma.mode = None;
         luma.modes = [2; 16];
         luma.dc = [0; 16];

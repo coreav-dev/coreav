@@ -194,6 +194,10 @@ pub(super) struct Prediction {
 }
 
 impl Prediction {
+    pub(super) fn predicted(&self) -> &Tile {
+        &self.luma
+    }
+
     pub(super) fn empty() -> Self {
         Self {
             luma: Tile::empty(),

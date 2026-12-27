@@ -307,11 +307,12 @@ impl Contexts {
     /// rate tables.
     fn refresh(&mut self) {
         let stale = std::mem::take(&mut self.stale);
-        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
+        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 8];
+        ranges[7] = (399, 460);
         if stale & 0x20 != 0 {
             ranges[1] = (SIGNIFICANT, LEVEL);
         }
-        for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
+        for (cat, range) in ranges.iter_mut().skip(2).take(5).enumerate() {
             if stale >> cat & 1 != 0 {
                 let base = LEVEL + level_offset(cat);
                 *range = (base, base + if cat == 3 { 9 } else { 10 });
@@ -829,6 +830,7 @@ pub(crate) struct Mb {
     cbp: u8,
     chroma_mode: u8,
     coded: u32,
+    pub(super) eight: bool,
     /// The absolute mvd_l0 and mvd_l1 of each 4x4 block.
     mvd: [[[u16; 2]; 16]; 2],
     /// Bit 4 * list + k: the 8x8 block k predicts from `list` with a
@@ -923,6 +925,7 @@ pub(super) trait Syntax: Bins {
             cbp: cbpy | cbpc << 4,
             chroma_mode: if prediction.is_none() { chroma.mode } else { 0 },
             coded: 0,
+            eight: luma.eight,
             mvd: [[[0; 2]; 16]; 2],
             refs: 0,
         };
@@ -941,6 +944,9 @@ pub(super) trait Syntax: Bins {
                 };
                 self.intra_type(luma.mode, cbpy, cbpc, suffix, prefix);
                 if intra4 {
+                    if eight::on() {
+                        self.transform(n, false);
+                    }
                     let mut modes = [2; 16];
                     for k in 0..16 {
                         let (x, y) = xy(k);
@@ -958,6 +964,9 @@ pub(super) trait Syntax: Bins {
         if !intra16 {
             self.pattern(cbpy, cbpc, n);
         }
+        if cbpy != 0 && prediction.is_some_and(eight::open) {
+            self.transform(n, luma.eight);
+        }
         if intra16 || cbpy != 0 || cbpc != 0 {
             self.decision(QP_DELTA, false);
         }
@@ -974,6 +983,13 @@ pub(super) trait Syntax: Bins {
             }
             let (x, y) = xy(k);
             let p = y / 4 * 4 + x / 4;
+            if luma.eight {
+                if k % 4 == 0 {
+                    eight::bins(self, &eight::gather(&luma.levels, k / 4));
+                }
+                mb.coded |= 1 << p;
+                continue;
+            }
             let inc = self.block_increment(n, &mb, p, 4, 0);
             let scanned = t::scan(levels)?;
             let coded = if intra16 {
@@ -1016,6 +1032,11 @@ pub(super) trait Syntax: Bins {
         }
         self.check()?;
         Ok(mb)
+    }
+
+    fn transform(&mut self, n: Neighbours<'_>, eight: bool) {
+        let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| m.eight));
+        self.decision(399 + term(n.left) + term(n.top), eight);
     }
 
     /// prev_intra4x4_pred_mode_flag and rem_intra4x4_pred_mode.

@@ -270,6 +270,7 @@ pub(super) fn decide(
             if refined {
                 prediction.reset(candidate, &base, &cbases, available, sources.refs, (mx, my))?;
                 decision.refine_levels(candidate, prediction, scratch)?;
+                decision.eight(candidate, prediction.predicted())?;
             }
             let inter = candidate.inter.as_ref();
             if !inter.is_some_and(|i| i.skip) {
@@ -303,11 +304,24 @@ pub(super) fn decide(
             if e.settings.deblocking == Deblocking::Enabled {
                 candidate.nonzero =
                     deblock::nonzero(candidate.state.counts.first().ok_or(Error::Internal)?);
+                if candidate.luma.eight {
+                    for (b, mask) in [0x0033u16, 0x00cc, 0x3300, 0xcc00].into_iter().enumerate() {
+                        if candidate.state.cabac.patterns().0 >> b & 1 != 0 {
+                            candidate.nonzero |= mask;
+                        }
+                    }
+                }
                 candidate.edges = deblock::strengths(
                     candidate.deblocking_side(),
                     neighbours.left.map(Candidate::deblocking_side),
                     neighbours.top.map(Candidate::deblocking_side),
                 );
+                if candidate.luma.eight {
+                    for words in &mut candidate.edges {
+                        words[1] = 0;
+                        words[3] = 0;
+                    }
+                }
             }
             let decided = slots
                 .publish(e.spare_decisions.take()?)

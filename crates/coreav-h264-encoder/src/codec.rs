@@ -18,6 +18,11 @@ pub(crate) use frame::Reference;
 #[path = "cabac.rs"]
 mod cabac;
 use cabac::{Bins, Syntax};
+#[path = "eight.rs"]
+mod eight;
+pub(crate) fn eight_on() -> bool {
+    eight::on()
+}
 #[path = "frame.rs"]
 mod frame;
 #[path = "inter.rs"]
@@ -198,6 +203,7 @@ struct Neighbour {
 
 #[derive(Clone)]
 struct Luma {
+    eight: bool,
     mode: Option<u8>,
     modes: [u8; 16],
     levels: [[i32; 16]; 16],
@@ -591,6 +597,9 @@ fn macroblock(
             }))?;
     }
     if intra4 {
+        if eight::on() {
+            w.flag(false)?;
+        }
         let mut modes = [2; 16];
         for k in 0..16 {
             let (x, y) = xy(k);
@@ -610,6 +619,9 @@ fn macroblock(
             .position(|&p| p == pattern)
             .ok_or(Error::Internal)?;
         w.ue(code as u32)?;
+        if cbpy != 0 && prediction.is_some_and(eight::open) {
+            w.flag(luma.eight)?;
+        }
     }
     state.modes = if intra4 { Some(luma.modes) } else { None };
     if intra16 || cbpy != 0 || cbpc != 0 {
@@ -668,7 +680,7 @@ fn macroblock(
 const INTRA_HEADER_BOUND: usize = 9 + 16 * 4 + 5;
 
 /// The most CAVLC bits of coded_block_pattern and mb_qp_delta.
-const PATTERN_BOUND: usize = 11 + 1;
+const PATTERN_BOUND: usize = 11 + 1 + 1;
 
 /// The most CAVLC bits of a residual block without coefficients: its
 /// coeff_token (clause 9.2.1).
@@ -930,6 +942,7 @@ fn enabled(_: Shortcut) -> bool {
 impl Luma {
     fn empty() -> Self {
         Self {
+            eight: false,
             mode: None,
             modes: [2; 16],
             levels: [[0; 16]; 16],
@@ -946,6 +959,7 @@ impl Luma {
         mode: u8,
         qp: u8,
     ) -> Result<()> {
+        self.eight = false;
         self.mode = Some(mode);
         self.modes = [2; 16];
         self.tile.clone_from(base);
@@ -979,6 +993,7 @@ impl Luma {
         (top, left, contexts): (Option<&Neighbour>, Option<&Neighbour>, &cabac::Contexts),
         trials: Trials,
     ) -> Result<u64> {
+        self.eight = false;
         self.mode = None;
         self.modes = [2; 16];
         self.dc = [0; 16];

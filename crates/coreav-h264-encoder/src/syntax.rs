@@ -7,10 +7,18 @@ use crate::{
 };
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
-    w.u(8, 77)?;
-    w.u(8, 0x40)?;
+    let high = crate::codec::eight_on();
+    w.u(8, if high { 100 } else { 77 })?;
+    w.u(8, if high { 0 } else { 0x40 })?;
     w.u(8, 51)?;
     w.ue(0)?;
+    if high {
+        w.ue(1)?;
+        w.ue(0)?;
+        w.ue(0)?;
+        w.flag(false)?;
+        w.flag(false)?;
+    }
     w.ue(0)?;
     let reorders = e.reorders() != 0;
     if reorders {
@@ -118,7 +126,13 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.se(0)?;
     w.flag(true)?;
     w.flag(true)?;
-    w.flag(false)
+    w.flag(false)?;
+    if crate::codec::eight_on() {
+        w.flag(true)?;
+        w.flag(false)?;
+        w.se(0)?;
+    }
+    Ok(())
 }
 
 /// How a P picture becomes the only long-term reference picture, with
