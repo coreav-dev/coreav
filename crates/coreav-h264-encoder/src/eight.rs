@@ -14,10 +14,6 @@ const REFINED: usize = 2;
 const FEW: usize = 4;
 const DENSE: usize = 4;
 
-/// Bits that the 8x8 levels hardly ever save against the 4x4 ones, unless
-/// that is less than a quarter of the macroblock's.
-const SAVED: i128 = 64;
-
 /// What the trial of the 8x8 transform reuses from macroblock to macroblock.
 pub(super) struct Eight {
     luma: Luma,
@@ -135,10 +131,6 @@ impl Decision<'_> {
             - i128::from(self.luma_error(&candidate.luma)?);
         let weight = i128::from(t::rate_weight(self.qp)?);
         let worse = i128::from(self.cost(1, 0)?) * error - self.priced(gains)?;
-        if worse >= weight * i128::from(candidate.key.rate / 4).max(SAVED * i128::from(cabac::BIT))
-        {
-            return Ok(());
-        }
         luma.eight = true;
         luma.mode = None;
         let patterns = summarise(luma, &candidate.chroma, false).0;
