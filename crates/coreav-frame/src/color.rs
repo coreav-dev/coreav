@@ -84,10 +84,10 @@ impl ColorInfo {
 pub(crate) enum Matrix {
     /// R' = Y' + `cr_r`·Pr, G' = Y' − `cb_g`·Pb − `cr_g`·Pr, B' = Y' + `cb_b`·Pb.
     Kr {
-        cr_r: f32,
-        cb_g: f32,
-        cr_g: f32,
-        cb_b: f32,
+        cr_r: f64,
+        cb_g: f64,
+        cr_g: f64,
+        cb_b: f64,
     },
     /// YCgCo (H.273 matrix 8).
     YCgCo,
@@ -124,16 +124,16 @@ impl Matrix {
 /// range: Y' in 0 to 1 and Pb, Pr in −0.5 to 0.5.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Levels {
-    pub(crate) luma_offset: f32,
-    pub(crate) luma_scale: f32,
-    pub(crate) chroma_offset: f32,
-    pub(crate) chroma_scale: f32,
+    pub(crate) luma_offset: f64,
+    pub(crate) luma_scale: f64,
+    pub(crate) chroma_offset: f64,
+    pub(crate) chroma_scale: f64,
 }
 
 impl Levels {
     pub(crate) fn new(depth: u8, full_range: bool) -> Self {
-        let unit = f32::from(1u16 << (depth.clamp(8, 16) - 8));
-        let max = (2f32).powi(i32::from(depth.clamp(8, 16))) - 1.0;
+        let unit = f64::from(1u16 << (depth.clamp(8, 16) - 8));
+        let max = (2f64).powi(i32::from(depth.clamp(8, 16))) - 1.0;
         if full_range {
             Self {
                 luma_offset: 0.0,
@@ -152,10 +152,10 @@ impl Levels {
     }
 }
 
-/// Converts one pixel (samples at the source depth, as `f32`) to 8-bit
+/// Converts one pixel (samples at the source depth) to 8-bit
 /// R'G'B'.
 #[inline]
-pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f32, b: f32, c: f32) -> [u8; 3] {
+pub(crate) fn to_rgb8(matrix: Matrix, levels: Levels, a: f64, b: f64, c: f64) -> [u8; 3] {
     let (r, g, bl) = match matrix {
         Matrix::Kr {
             cr_r,
@@ -228,7 +228,7 @@ fn fill(
     step: usize,
     mid: f32,
     out: &mut [u8],
-    f: impl Fn(f32, f32, f32) -> [u8; 3],
+    f: impl Fn(f64, f64, f64) -> [u8; 3],
 ) {
     let pixels = luma.len().min(out.len() / 3);
     let chroma = pixels.div_ceil(step.max(1));
@@ -238,8 +238,8 @@ fn fill(
         let mut luma_pairs = luma.chunks_exact(2);
         for ((px, l), (b, c)) in (&mut pairs).zip(&mut luma_pairs).zip(cb.iter().zip(cr)) {
             if let ([l0, l1], (first, second)) = (l, px.split_at_mut(3)) {
-                first.copy_from_slice(&f(*l0, *b, *c));
-                second.copy_from_slice(&f(*l1, *b, *c));
+                first.copy_from_slice(&f(f64::from(*l0), f64::from(*b), f64::from(*c)));
+                second.copy_from_slice(&f(f64::from(*l1), f64::from(*b), f64::from(*c)));
             }
         }
         let last = pixels / 2;
@@ -247,12 +247,12 @@ fn fill(
             (luma_pairs.remainder().first(), cb.get(last), cr.get(last))
         {
             if let Some(px) = pairs.into_remainder().get_mut(..3) {
-                px.copy_from_slice(&f(*l, *b, *c));
+                px.copy_from_slice(&f(f64::from(*l), f64::from(*b), f64::from(*c)));
             }
         }
     } else if step == 1 && cb.len() >= pixels && cr.len() >= pixels {
         for ((px, l), (b, c)) in out.chunks_exact_mut(3).zip(luma).zip(cb.iter().zip(cr)) {
-            px.copy_from_slice(&f(*l, *b, *c));
+            px.copy_from_slice(&f(f64::from(*l), f64::from(*b), f64::from(*c)));
         }
     } else {
         let step = step.max(1);
@@ -261,16 +261,19 @@ fn fill(
                 cb.get(x / step).copied().unwrap_or(mid),
                 cr.get(x / step).copied().unwrap_or(mid),
             );
-            px.copy_from_slice(&f(*l, b, c));
+            px.copy_from_slice(&f(f64::from(*l), f64::from(b), f64::from(c)));
         }
     }
 }
 
-/// A nominal value (0 to 1) as an 8-bit value, rounded to nearest and
-/// clamped.
+/// A nominal value (0 to 1) as an 8-bit value, rounded to nearest, halves
+/// up, and clamped.
 #[inline]
-fn byte(value: f32) -> u8 {
-    let scaled = (value * 255.0 + 0.5).clamp(0.0, 255.0);
+fn byte(value: f64) -> u8 {
+    // An exact half can come out below it by a few units of 2^-46. Every
+    // other result from 8-bit samples is farther than this from a half.
+    const HALF: f64 = 0.5 + 1e-12;
+    let scaled = (value * 255.0 + HALF).clamp(0.0, 255.0);
     // In 0..=255 after the clamp; NaN becomes 0.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let out = scaled as u8;
@@ -301,6 +304,53 @@ mod tests {
             240.0,
         );
         assert_eq!(rgb709, [255, 24, 0]);
+    }
+
+    /// Every 8-bit sample triple, against the equations of ITU-T H.273 in
+    /// whole numbers.
+    #[test]
+    fn every_8_bit_colour_is_the_exact_value_rounded() {
+        // Kr and Kb in ten-thousandths.
+        let matrices = [
+            (1, 2126, 722),
+            (4, 3000, 1100),
+            (6, 2990, 1140),
+            (7, 2120, 870),
+            (9, 2627, 593),
+        ];
+        let rounded = |n: i64, d: i64| (2 * n + d).div_euclid(2 * d).clamp(0, 255);
+        let luma: Vec<f32> = (0..=255u8).map(f32::from).collect();
+        for ((code, kr, kb), full) in matrices.into_iter().flat_map(|m| [(m, false), (m, true)]) {
+            let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+            let kg = 10_000 - kr - kb;
+            let (offset, ys, cs) = if full { (0, 255, 255) } else { (16, 219, 224) };
+            let unit = ys * cs * 10_000;
+            for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
+                let mut row = [0u8; 768];
+                let chroma = (&[f32::from(cb); 256], &[f32::from(cr); 256]);
+                row_to_rgb8(
+                    matrix,
+                    levels,
+                    (&luma, chroma.0, chroma.1),
+                    1,
+                    128.0,
+                    &mut row,
+                );
+                let (pb, pr) = (i64::from(cb) - 128, i64::from(cr) - 128);
+                let red = 2 * (10_000 - kr) * pr * ys;
+                let blue = 2 * (10_000 - kb) * pb * ys;
+                for (y, pixel) in (0i64..).zip(row.chunks_exact(3)) {
+                    let grey = (y - offset) * cs * 10_000;
+                    let want = [
+                        rounded(255 * (grey + red), unit),
+                        rounded(255 * (grey * kg - kb * blue - kr * red), unit * kg),
+                        rounded(255 * (grey + blue), unit),
+                    ];
+                    let got = [pixel[0], pixel[1], pixel[2]].map(i64::from);
+                    assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");
+                }
+            }
+        }
     }
 
     #[test]
