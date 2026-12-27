@@ -377,15 +377,27 @@ fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
     summarise(luma, chroma, intra16).0
 }
 
-/// The number of coefficients of `blocks` under `mask` that are not 0.
-fn nonzero<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> usize {
-    let mut counts = [0u32; N];
-    for levels in blocks {
-        for ((count, &level), &mask) in counts.iter_mut().zip(levels).zip(mask) {
-            *count += u32::from(level & mask != 0);
-        }
+/// The number of coefficients of `blocks` that are not 0, without the first
+/// of each block when `skip`.
+fn nonzero<const N: usize>(blocks: &[[i32; N]], skip: bool) -> usize {
+    let count = |levels: &[i32]| levels.iter().map(|&l| u32::from(l != 0)).sum::<u32>();
+    let mut total = count(blocks.as_flattened());
+    if skip {
+        total -= blocks
+            .iter()
+            .map(|levels| count(levels.get(..1).unwrap_or_default()))
+            .sum::<u32>();
     }
-    counts.iter().sum::<u32>() as usize
+    total as usize
+}
+
+/// The bitwise or of the absolute values of the coefficients of `blocks`,
+/// which is at least the largest.
+fn wide<const N: usize>(blocks: &[[i32; N]]) -> u32 {
+    blocks
+        .as_flattened()
+        .iter()
+        .fold(0, |wide, level| wide | level.unsigned_abs())
 }
 
 /// The number of coefficients of `blocks` under `mask` that are not 0, and
@@ -414,7 +426,7 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
     let mut y = 0;
     let mut total = 0;
     for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
-        let count = nonzero(blocks, coded_mask(intra16));
+        let count = nonzero(blocks, intra16);
         if count != 0 {
             y |= 1 << group;
         }
@@ -424,10 +436,10 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
         if y != 0 {
             y = 15;
         }
-        total += nonzero(std::slice::from_ref(&luma.dc), &ALL);
+        total += nonzero(std::slice::from_ref(&luma.dc), false);
     }
-    let ac = nonzero(chroma.levels.as_flattened(), &AC);
-    let dc = nonzero(&chroma.dc, &ALL);
+    let ac = nonzero(chroma.levels.as_flattened(), true);
+    let dc = nonzero(&chroma.dc, false);
     let c = if ac != 0 {
         2
     } else if dc != 0 {
@@ -436,6 +448,17 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
         0
     };
     ((y, c), total + ac + dc)
+}
+
+/// The most CAVLC bits of the `nonzero` coded levels of a layer and of the
+/// syntax of its blocks beside an empty block's. A coefficient that is not
+/// coded can only raise it.
+fn whole_bound(luma: &Luma, chroma: &Chroma, nonzero: usize) -> usize {
+    let wide = wide(&luma.levels)
+        | wide(std::slice::from_ref(&luma.dc))
+        | wide(chroma.levels.as_flattened())
+        | wide(&chroma.dc);
+    nonzero.min(BLOCKS) * BLOCK_BOUND + nonzero * level_bound(wide)
 }
 
 /// The most CAVLC bits of the levels of a layer and of the syntax of its
@@ -674,6 +697,9 @@ const PATTERN_BOUND: usize = 11 + 1;
 /// coeff_token (clause 9.2.1).
 const EMPTY_BLOCK_BOUND: usize = 6;
 
+/// The residual blocks of a macroblock: luma and chroma DC, and 24 others.
+const BLOCKS: usize = 27;
+
 /// The most CAVLC bits that a residual block with coefficients adds to
 /// [`EMPTY_BLOCK_BOUND`] beside its levels: coeff_token, total_zeros and the
 /// run_before past three bits each (clause 9.2).
@@ -859,7 +885,7 @@ fn count_slot(counts: &mut [[u8; 16]; 3], index: usize) -> Option<&mut u8> {
 /// mb_qp_delta of a macroblock that is not skipped, and of its 27 residual
 /// blocks without coefficients.
 fn layer_bound(prediction: Option<&inter::Inter>, active: [u8; 2]) -> Result<usize> {
-    Ok(27 * EMPTY_BLOCK_BOUND
+    Ok(BLOCKS * EMPTY_BLOCK_BOUND
         + PATTERN_BOUND
         + match prediction {
             Some(inter) => {
@@ -873,13 +899,15 @@ fn layer_bound(prediction: Option<&inter::Inter>, active: [u8; 2]) -> Result<usi
 
 /// Checks that a macroblock layer, coded with CAVLC in the picture that a
 /// CABAC overflow falls back to, keeps to clause A.3.1's limit of 3,200
-/// bits and codes every level. A layer is bounded first by groups of its
-/// blocks, then block by block, and counted exactly only when both bounds
-/// pass the limit.
+/// bits and codes every level. `nonzero` of its coded coefficients are not 0.
+/// A layer is bounded first as a whole, then by groups of its blocks, then
+/// block by block, and counted exactly only when every bound passes the
+/// limit.
 fn admit(
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
+    nonzero: usize,
     context: MbContext<'_>,
 ) -> Result<()> {
     if prediction.is_some_and(|inter| inter.skip) {
@@ -888,7 +916,8 @@ fn admit(
     let intra16 = prediction.is_none() && luma.mode.is_some();
     let header = layer_bound(prediction, context.active)?;
     if enabled(Shortcut::Bounds)
-        && (header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
+        && (header + whole_bound(luma, chroma, nonzero) <= cabac::MAX_MACROBLOCK_BITS
+            || header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
             || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS)
     {
         return Ok(());
@@ -1734,21 +1763,31 @@ impl Decision<'_> {
             );
         }
         let inter = candidate.inter.as_ref();
+        let skip = inter.is_some_and(|i| i.skip);
+        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+        let summary = |luma: &Luma, chroma: &Chroma| {
+            if skip {
+                ((0, 0), 0)
+            } else {
+                summarise(luma, chroma, intra16)
+            }
+        };
         if !enabled(Shortcut::LateAdmission) {
-            admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
+            let (_, nonzero) = summary(&candidate.luma, &candidate.chroma);
+            admit(
+                &candidate.luma,
+                &candidate.chroma,
+                inter,
+                nonzero,
+                self.context,
+            )?;
         }
         let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
         if self.exceeds(distortion, ceiling)? {
             candidate.prune();
             return Ok(());
         }
-        let skip = inter.is_some_and(|i| i.skip);
-        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, nonzero) = if skip {
-            ((0, 0), 0)
-        } else {
-            summarise(&candidate.luma, &candidate.chroma, intra16)
-        };
+        let (patterns, nonzero) = summary(&candidate.luma, &candidate.chroma);
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
         {
@@ -1761,7 +1800,14 @@ impl Decision<'_> {
             candidate.prune();
             return Ok(());
         }
-        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
+        let state = admit(
+            &candidate.luma,
+            &candidate.chroma,
+            inter,
+            nonzero,
+            self.context,
+        )
+        .and_then(|()| {
             Ok(Neighbour {
                 motion: inter
                     .map(inter::Inter::motion)
