@@ -13,6 +13,8 @@
 mod common;
 #[path = "../../coreav-mkv/tests/common/mod.rs"]
 mod mkv;
+#[path = "../../coreav-cli/tests/common/standalone_audio.rs"]
+mod standalone_audio;
 #[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
 mod text_movie;
 #[path = "../../coreav-mpegts/tests/common/mod.rs"]
@@ -70,16 +72,18 @@ fn error_kind(result: Result<String, Failure>) -> String {
 /// the command line parsed, the file probed under the library's limits and
 /// the sections emitted.
 fn command_stdout(bytes: &[u8], name: &str) -> String {
+    command(bytes, name).ok().unwrap()
+}
+
+fn command(bytes: &[u8], name: &str) -> Result<String, Failure> {
     let command = COMMAND.map(str::to_owned);
     let options = ffprobe::args::parse(&command).unwrap();
     let mut source = BufferedSource::new(SliceSource::new(bytes));
     let mut probed =
-        ffprobe::probe_limited(&mut source, bytes.len() as u64, name, None, &edge_limits())
-            .ok()
-            .unwrap();
+        ffprobe::probe_limited(&mut source, bytes.len() as u64, name, None, &edge_limits())?;
     let mut out = Vec::new();
-    ffprobe::emit(&options, &mut probed, &mut out).ok().unwrap();
-    String::from_utf8(out).unwrap()
+    ffprobe::emit(&options, &mut probed, &mut out)?;
+    Ok(String::from_utf8(out).unwrap())
 }
 
 #[test]
@@ -93,6 +97,35 @@ fn ffprobe_prints_what_the_command_prints() {
         assert_eq!(value["format"]["filename"], name.as_str(), "{kind}");
         assert!(!value["streams"].as_array().unwrap().is_empty(), "{kind}");
     }
+}
+
+#[test]
+fn ffprobe_ends_as_the_command_on_damaged_files() {
+    let audio = [
+        ("wav", standalone_audio::wave()),
+        ("flac", standalone_audio::flac()),
+    ];
+    let (mut documents, mut errors) = (0, 0);
+    for (kind, bytes) in files().into_iter().chain(audio) {
+        let step = bytes.len() / 200 + 1;
+        for at in (0..=bytes.len()).step_by(step) {
+            let cut = bytes[..at].to_vec();
+            let mut changed = bytes.clone();
+            if let Some(byte) = changed.get_mut(at) {
+                *byte ^= 0x55;
+            }
+            for damaged in [cut, changed] {
+                let got = document("ffprobe", &damaged, "{}");
+                assert_eq!(got, command(&damaged, "-"), "{kind} at {at}");
+                *if got.is_ok() {
+                    &mut documents
+                } else {
+                    &mut errors
+                } += 1;
+            }
+        }
+    }
+    assert!(documents > 100 && errors > 100, "{documents} {errors}");
 }
 
 #[test]

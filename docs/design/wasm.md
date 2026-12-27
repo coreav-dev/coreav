@@ -44,7 +44,7 @@ Native probe, check and remux have MP4/MOV and Matroska/WebM paths. `ffprobe` al
 
 `probe` options are `allow`, `strict`, `limits`, `scanFragments` and `scanFrameSizes`. Fragment scanning is off by default. It accepts neither `format` nor `filename`. Its Matroska path uses the library's limits; its explicit limit overrides apply to MP4/MOV.
 
-`ffprobe` accepts `filename` and `limits`, with `filename` defaulting to `-`. Its limits reach each container. It does not accept arbitrary argv, packet/frame listings or another output format. Applications must use a label rather than a credential-bearing URL as the filename.
+`ffprobe` accepts `filename` and `limits`, with `filename` defaulting to `-`. Its limits reach each container. It does not accept arbitrary argv, packet/frame listings or another output format. It calls `ffprobe::probe_report` and `ffprobe::emit_json`, which leave the code that lists and decodes packets out of the module; `ffprobe::probe` and `ffprobe::emit` link it. Applications must use a label rather than a credential-bearing URL as the filename.
 
 Rust validates operation options. JS passes them through rather than duplicating Rust's field lists. Decimal times are passed as text. `probeText` and `ffprobeText` return the module's JSON unchanged. Their parsed variants use `JSON.parse`, which can round integers above 2^53. `CoreAVError.documentText` likewise preserves the original error text.
 
