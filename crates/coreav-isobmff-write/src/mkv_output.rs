@@ -375,7 +375,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 .ok_or_else(overflow)?;
             let mut time = 0u64;
             let mut offset = 0u64;
-            for sample in a.samples {
+            for (index, sample) in a.samples.iter().enumerate() {
                 if time >= end {
                     break;
                 }
@@ -389,15 +389,17 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 let padding = packet_end
                     .saturating_sub(end)
                     .min(u64::from(sample.duration));
+                let ticks = if index + 1 == a.samples.len() {
+                    sample.duration
+                } else {
+                    a.sample_ticks
+                };
                 charge_next(&mut total, mkv_limits)?;
                 t.packets.push(Stored {
                     packet: Packet {
                         track: 0,
                         pts_ns: output_pts(pts, t.header.codec_delay_ns)?,
-                        duration_ns: Some(ns_u(
-                            u64::from(sample.duration),
-                            u64::from(a.timescale),
-                        )?),
+                        duration_ns: Some(ns_u(u64::from(ticks), u64::from(a.timescale))?),
                         size: u64::from(sample.size),
                         keyframe: true,
                         invisible: false,

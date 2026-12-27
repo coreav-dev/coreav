@@ -1228,6 +1228,67 @@ Clusters are the packet writer's, so FFmpeg's can start one block earlier.
 field with the pinned FFmpeg's, except the writer's name, sizes, positions
 and bit rates, and the number of samples the pinned FFmpeg decodes.
 
+### Gaps between the source's packets
+
+A recording that lost packets, or whose clock drifts, has audio packets that
+do not start where the one before ends. FFmpeg adds no silence for them. It
+gives each encoded packet the time of the source, so that the gap falls between
+two packets. MP4, M4A, Matroska and WebM outputs do the same
+(`Gaps::Report`), from `coreav ffmpeg` and from `coreav transcode`:
+
+- The decoder says before which sample the time jumps, and by how much. A
+  shift no larger than one tick of the source's clock is rounding and is
+  ignored. The distance is measured from the first packet, so ignored shifts
+  do not add up.
+- An encoded packet takes the time of the first sample it plays. FFmpeg takes
+  that of the first sample it gave to the encoder for this packet, which comes
+  after it by the encoder's delay. The one packet across an edge can therefore
+  be on the other side of it.
+- Where the source's packets overlap by more than an encoded packet lasts,
+  packets start one tick apart in MP4, and at equal times in Matroska, until
+  the time has caught up. Both programs decode every sample of such files.
+- In MP4 a sample lasts to the start of the next one. A Matroska block states
+  what it plays.
+- What `CodecDelay` or an edit list leaves out at the start is a number of
+  samples. Packets that go back to the start are not left out a second time.
+- An MP4 edit list ends by the packets' times. Samples that run into the next
+  packet's time do not count towards its end, so packets that overlap keep all
+  their samples, up to the last.
+- `-ss` and `-t` beside an encode count time, not samples. Where `-ss` falls
+  in a gap, the packets have FFmpeg's times, but the edit list leaves out the
+  encoder's priming before the first of them and ends the last one at the
+  limit. FFmpeg plays both.
+
+**Ogg** cannot hold this. The position of a page must grow by exactly the
+samples its packets hold (RFC 7845 section 4.1). There the audio itself is kept
+within 20 ms of the source's times (`Gaps::Fill`): a longer gap becomes silence,
+and in an overlap the samples whose time has passed are left out. FFmpeg lets
+the position jump instead. The section's own repair for lost packets, empty ones
+that ask for concealment, covers only multiples of 2.5 ms and no overlaps.
+
+In files joined by FFmpeg, the AAC priming of each file but the first overlaps
+the end of the one before it. FFmpeg's Ogg file keeps the priming, with
+positions that grow by less than its packets hold. Here only the priming is left
+out, so that every part starts with its video.
+
+Only an offset that lasts is corrected. A recording made with FFmpeg's
+`-use_wallclock_as_timestamps 1` gives all packets of one read from the network
+the same time, and the next read makes up for it. So while packets are off their
+place, they are held back until the times return, and are then joined with
+neither a cut nor silence. An offset that has not returned after one second of
+sound, or 1,024 packets, is corrected where it began. An overlap in the last
+second of a file is joined, and a gap there is filled. What is held back is
+decoded sound of at most one second and one packet: 384 kB for 48 kHz stereo in
+32-bit samples. Packets on their place are not held back.
+
+Silence counts toward `max_output_samples`, as decoded samples do. A gap that
+would pass the limit is closed. When the encode with silence fails on a limit
+that the encode without it keeps, when it has no samples, or when more of the
+source's samples would be left out than written, the packets are joined, as they
+were before. No time in a file makes an encode fail.
+
+MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
+
 ### Source tags over 1 MiB
 
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.

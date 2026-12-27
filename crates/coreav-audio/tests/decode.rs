@@ -11,7 +11,8 @@
 )]
 
 use coreav_audio::{
-    Codec, Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, Sink, Warning, decode,
+    Codec, Error, Gaps, LimitKind, Limits, Options, OutputFormat, SampleFormat, Sink, Summary,
+    Warning, decode,
 };
 use coreav_isobmff::SliceSource;
 
@@ -158,6 +159,8 @@ struct Padding<'a> {
     delay: u64,
     laced: bool,
     duration: Option<u64>,
+    /// The blocks' times in ms; every 20 ms where empty.
+    times: &'a [i16],
 }
 
 fn matroska_with_padding(
@@ -204,7 +207,9 @@ fn matroska_with_padding(
                 block.push((frames.len() - 1) as u8);
                 block.extend(frames.concat());
             } else {
-                block[1..3].copy_from_slice(&((index as i16) * 20).to_be_bytes());
+                let time = padding.times.get(index).copied();
+                let time = time.unwrap_or(index as i16 * 20);
+                block[1..3].copy_from_slice(&time.to_be_bytes());
                 block[3] = 0;
                 block.extend_from_slice(frame);
             }
@@ -1293,4 +1298,309 @@ fn conversions_outside_the_supported_ones_are_refused() {
         matches!(result, Err(Error::LimitExceeded(LimitKind::OutputSamples))),
         "{result:?}"
     );
+}
+
+/// A sink that keeps runs of equal samples, and the jumps between them.
+#[derive(Default)]
+struct Runs {
+    /// A sample's value and how often it comes in a row; no value for a jump.
+    runs: Vec<(Option<i16>, i64)>,
+    wanted: Option<core::ops::Range<u64>>,
+}
+
+impl Sink for Runs {
+    fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
+        Ok(())
+    }
+    fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
+        for sample in samples.chunks_exact(2) {
+            let value = Some(i16::from_le_bytes([sample[0], sample[1]]));
+            match self.runs.last_mut() {
+                Some((last, count)) if *last == value => *count += 1,
+                _ => self.runs.push((value, 1)),
+            }
+        }
+        Ok(())
+    }
+    fn jump(&mut self, samples: i64) -> Result<(), Error> {
+        self.runs.push((None, samples));
+        Ok(())
+    }
+    fn wanted(&self) -> core::ops::Range<u64> {
+        self.wanted.clone().unwrap_or(0..u64::MAX)
+    }
+}
+
+/// The samples of a block of [`at_times`], which last 20 ms.
+const BLOCK: i64 = 882;
+
+/// Mono FLAC of 44.1 kHz with a block at each of these times in ms. Block n
+/// holds the value n + 1.
+fn at_times(times: &[i16]) -> Vec<u8> {
+    let frames: Vec<_> = (0..times.len() as u8)
+        .map(|n| constant_frame(n, BLOCK as u16, 1, 16, i64::from(n) + 1))
+        .collect();
+    let private = flac_private(44_100, 1, 16);
+    let padding = Padding {
+        times,
+        ..Padding::default()
+    };
+    matroska_with_padding("A_FLAC", &private, 44_100.0, 1, &frames, Some(padding))
+}
+
+/// Decodes [`at_times`] on one thread and on eight, which write the same.
+fn at_times_with(times: &[i16], options: &Options, limits: &Limits, sink: Runs) -> (Summary, Runs) {
+    let file = at_times(times);
+    let run = |threads| {
+        let options = Options {
+            threads,
+            ..options.clone()
+        };
+        let mut sink = Runs {
+            wanted: sink.wanted.clone(),
+            ..Runs::default()
+        };
+        let summary = decode(SliceSource::new(&file), &options, limits, &mut sink).unwrap();
+        (summary, sink)
+    };
+    let (summary, sink) = run(1);
+    assert_eq!(run(8).1.runs, sink.runs, "{times:?}");
+    (summary, sink)
+}
+
+fn runs(times: &[i16], gaps: Gaps) -> Vec<(Option<i16>, i64)> {
+    let options = Options {
+        gaps,
+        ..options(SampleFormat::S16)
+    };
+    at_times_with(times, &options, &Limits::default(), Runs::default())
+        .1
+        .runs
+}
+
+#[test]
+fn packets_off_their_place_are_joined_reported_or_filled() {
+    let blocks = |values: &[i16]| -> Vec<_> { values.iter().map(|v| (Some(*v), BLOCK)).collect() };
+    let gap = [0, 20, 40, 560, 580];
+    let overlap = [0, 20, 40, 30, 50, 70];
+    // 25 ms are off the place by 5 ms, less than silence is written for.
+    let small = [0, 25, 45];
+    // Matroska rounds times to a millisecond.
+    let rounded = [0, 21, 39, 60, 81];
+    for times in [&gap[..], &overlap, &small, &rounded] {
+        let values: Vec<_> = (1..=times.len() as i16).collect();
+        assert_eq!(runs(times, Gaps::Join), blocks(&values), "{times:?}");
+    }
+    assert_eq!(runs(&rounded, Gaps::Report), blocks(&[1, 2, 3, 4, 5]));
+    assert_eq!(runs(&rounded, Gaps::Fill), blocks(&[1, 2, 3, 4, 5]));
+
+    let mut reported = blocks(&[1, 2, 3, 4, 5]);
+    reported.insert(3, (None, 22_050));
+    assert_eq!(runs(&gap, Gaps::Report), reported);
+    reported[3].0 = Some(0);
+    assert_eq!(runs(&gap, Gaps::Fill), reported);
+
+    let mut reported = blocks(&[1, 2, 3, 4, 5, 6]);
+    reported.insert(3, (None, -1323));
+    assert_eq!(runs(&overlap, Gaps::Report), reported);
+    // Too short to tell whether the offset lasts.
+    assert_eq!(runs(&overlap, Gaps::Fill), blocks(&[1, 2, 3, 4, 5, 6]));
+    // After an overlap that lasts, the fourth block ends at 50 ms, when 60 ms
+    // are written.
+    let lasting: Vec<_> = (0..60)
+        .map(|n| n * 20 - if n < 3 { 0 } else { 30 })
+        .collect();
+    let mut filled = blocks(&(1..=60).filter(|v| *v != 4).collect::<Vec<_>>());
+    filled[3].1 = BLOCK / 2;
+    assert_eq!(runs(&lasting, Gaps::Fill), filled);
+
+    let mut reported = blocks(&[1, 2, 3]);
+    reported.insert(1, (None, 221));
+    assert_eq!(runs(&small, Gaps::Report), reported);
+    assert_eq!(runs(&small, Gaps::Fill), blocks(&[1, 2, 3]));
+}
+
+#[test]
+fn a_drift_is_corrected_before_it_is_heard() {
+    // Each block starts 21 ms after the one before it and lasts 20 ms.
+    let times: Vec<_> = (0..100).map(|n| n * 21).collect();
+    let written = |runs: &[(Option<i16>, i64)]| runs.iter().map(|(_, n)| n).sum::<i64>();
+    let end = (99 * 21 + 20) * 441 / 10;
+    let reported = runs(&times, Gaps::Report);
+    assert!((written(&reported) - end).abs() <= 45, "{reported:?}");
+    let filled = runs(&times, Gaps::Fill);
+    assert!((written(&filled) - end).abs() <= BLOCK, "{filled:?}");
+    assert!(filled.iter().filter(|(v, _)| *v == Some(0)).count() <= 5);
+}
+
+#[test]
+fn a_range_of_packets_with_a_gap_counts_the_gap() {
+    let decoded = |gaps, wanted| {
+        let options = Options {
+            gaps,
+            ..options(SampleFormat::S16)
+        };
+        let sink = Runs {
+            wanted: Some(wanted),
+            ..Runs::default()
+        };
+        let times = [0, 20, 40, 560, 580];
+        at_times_with(&times, &options, &Limits::default(), sink)
+    };
+    // From 30 ms to 570 ms, and from the middle of the gap.
+    for (wanted, last, before) in [(1323..25_137, 441, true), (12_000..25_137, 441, false)] {
+        let mut expected = vec![(Some(2), 441), (Some(3), BLOCK), (None, 22_050)];
+        if !before {
+            expected = vec![(None, 24_696 - 12_000)];
+        }
+        expected.push((Some(4), last));
+        let (summary, sink) = decoded(Gaps::Report, wanted.clone());
+        assert_eq!(sink.runs, expected);
+        let sent = expected.iter().filter(|(v, _)| v.is_some());
+        assert_eq!(summary.samples as i64, sent.map(|(_, n)| n).sum::<i64>());
+        let silent = expected.iter().map(|(v, n)| (v.or(Some(0)), *n));
+        assert_eq!(
+            decoded(Gaps::Fill, wanted).1.runs,
+            silent.collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_gap_is_scaled_to_the_output_rate() {
+    let decoded = |gaps| {
+        let options = Options {
+            gaps,
+            sample_rate: Some(48_000),
+            ..options(SampleFormat::S16)
+        };
+        let times = [0, 20, 40, 560, 580];
+        at_times_with(&times, &options, &Limits::default(), Runs::default()).1
+    };
+    let count = |sink: &Runs| sink.runs.iter().map(|(_, n)| n).sum::<i64>();
+    let reported = decoded(Gaps::Report);
+    let jumps: Vec<_> = reported.runs.iter().filter(|(v, _)| v.is_none()).collect();
+    assert_eq!(jumps, [&(None, 24_000)]);
+    let before = reported.runs.iter().take_while(|(v, _)| v.is_some());
+    assert_eq!(before.map(|(_, n)| n).sum::<i64>(), 2_880);
+    assert_eq!(count(&reported), 28_800);
+    assert_eq!(count(&decoded(Gaps::Fill)), 28_800);
+    assert_eq!(count(&decoded(Gaps::Join)), 4_800);
+}
+
+/// The second packet holds two frames, so the times after it are not those of
+/// the frames.
+#[test]
+fn packets_after_reframed_ones_are_joined() {
+    let frames = mp3_frames(5, 2, false, |_| true);
+    let packets = [
+        frames[0].clone(),
+        frames[1..3].concat(),
+        frames[3].clone(),
+        frames[4].clone(),
+    ];
+    let times = Padding {
+        times: &[0, 26, 52, 78],
+        ..Padding::default()
+    };
+    let file = matroska_with_padding("A_MPEG/L3", &[], 44_100.0, 1, &packets, Some(times));
+    for gaps in [Gaps::Report, Gaps::Fill] {
+        let options = Options {
+            gaps,
+            ..options(SampleFormat::S16)
+        };
+        let mut sink = Runs::default();
+        let source = SliceSource::new(&file);
+        let summary = decode(source, &options, &Limits::default(), &mut sink).unwrap();
+        assert_eq!(summary.samples, 5 * 1152);
+        assert!(sink.runs.iter().all(|(value, _)| value.is_some()));
+    }
+}
+
+/// A time far in the future does not write unlimited silence, and broken times
+/// are told apart from overlaps.
+#[test]
+fn gaps_past_the_output_limit_and_broken_times_are_joined() {
+    let decoded = |times: &[i16], gaps, max_output_samples| {
+        let options = Options {
+            gaps,
+            ..options(SampleFormat::S16)
+        };
+        let limits = Limits {
+            max_output_samples,
+            ..Limits::default()
+        };
+        at_times_with(times, &options, &limits, Runs::default())
+    };
+    // The second gap still fits.
+    let times = [0, 20, 30_000, 30_120];
+    for gaps in [Gaps::Report, Gaps::Fill] {
+        let (_, sink) = decoded(&times, gaps, 10_000);
+        let gap = (gaps == Gaps::Fill).then_some(0);
+        let expected = [Some(1), Some(2), Some(3), gap, Some(4)];
+        assert_eq!(
+            sink.runs,
+            expected.map(|v| (v, if v == gap { 4410 } else { BLOCK }))
+        );
+    }
+    let (summary, _) = decoded(&[0, 20, 10, 30, 50], Gaps::Fill, u64::MAX);
+    assert!(!summary.mostly_left_out);
+    let (summary, sink) = decoded(&[0; 5], Gaps::Fill, u64::MAX);
+    assert!(summary.mostly_left_out);
+    assert_eq!(sink.runs.len(), 5);
+}
+
+/// Packets that arrive together share a time, and the next ones make up for
+/// it. Neither silence nor cuts belong between them.
+#[test]
+fn an_offset_that_does_not_last_is_joined() {
+    let all: Vec<_> = (1..=120).map(|value| (Some(value), BLOCK)).collect();
+    for burst in [2, 3, 8, 40] {
+        let times: Vec<_> = (0..120).map(|n| n / burst * burst * 20).collect();
+        assert_eq!(runs(&times, Gaps::Fill), all, "{burst}");
+    }
+    // Packets that come late, and the times that return after half a second.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 + if (30..55).contains(&n) { 60 } else { 0 })
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), all);
+    // After a second they are off their place: a cut, then silence.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 - if (30..90).contains(&n) { 60 } else { 0 })
+        .collect();
+    let mut kept: Vec<_> = (1..=120)
+        .filter(|value| !(31..=33).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    kept.insert(87, (Some(0), 3 * BLOCK));
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // In the middle of a burst, what is cut is the offset that lasts, not the
+    // packet's place in the burst.
+    let times: Vec<_> = (0..120)
+        .map(|n| n / 5 * 100 - if n >= 32 { 60 } else { 0 })
+        .collect();
+    let kept: Vec<_> = (1..=120)
+        .filter(|value| !(33..=35).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // The first packet of an overlap can be less late than the others.
+    let times: Vec<_> = (0..120)
+        .map(|n| n * 20 - [0, 40, 60][(n >= 30) as usize + (n > 30) as usize])
+        .collect();
+    let kept: Vec<_> = (1..=120)
+        .filter(|value| !(31..=33).contains(value))
+        .map(|value| (Some(value), BLOCK))
+        .collect();
+    assert_eq!(runs(&times, Gaps::Fill), kept);
+    // A burst of more than two seconds is not made up for in time. It is
+    // joined because the cuts would leave out most of the sound, whatever
+    // silence comes after it.
+    let times: Vec<_> = (0..128).map(|n| if n < 120 { 0 } else { n * 20 }).collect();
+    let options = Options {
+        gaps: Gaps::Fill,
+        ..options(SampleFormat::S16)
+    };
+    let (summary, _) = at_times_with(&times, &options, &Limits::default(), Runs::default());
+    assert!(summary.mostly_left_out);
 }

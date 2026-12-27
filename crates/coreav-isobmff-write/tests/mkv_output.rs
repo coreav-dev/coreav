@@ -432,6 +432,7 @@ fn wholly_padded_replacement_packets_are_not_written() {
                 sample_entry: &entry,
                 timescale: 48_000,
                 samples: &samples,
+                sample_ticks: 1024,
                 start: 0,
                 priming: 0,
                 roll: 0,
@@ -450,6 +451,57 @@ fn wholly_padded_replacement_packets_are_not_written() {
         .unwrap();
     assert_eq!(packets.len(), 2);
     assert_eq!(packets[1].discard_padding, Some(10_666_667));
+}
+
+/// A block states what it plays, not the time to the next one.
+#[test]
+fn a_gap_between_replacement_packets_is_not_part_of_a_block() {
+    let input = movies::movie(&[movies::aac_audio(4, Vec::new())]);
+    let entry = coreav_isobmff_write::mux::audio_sample_entry(
+        coreav_isobmff::FourCc(*b"mp4a"),
+        1,
+        16,
+        48_000,
+        &[coreav_isobmff_write::mux::RawBox {
+            kind: coreav_isobmff::FourCc(*b"esds"),
+            payload: coreav_isobmff_write::mux::esds(&[0x11, 0x90]),
+        }],
+    )
+    .unwrap();
+    let samples = [1024, 48_000, 1024].map(|duration| AudioSample { size: 1, duration });
+    let mut output = Vec::new();
+    write_output(
+        SliceSource::new(&input),
+        &options(),
+        &Limits::default(),
+        &coreav_mkv::Limits::default(),
+        Replacements {
+            video: None,
+            audio: Some(AudioReplacement {
+                stream_index: 0,
+                sample_entry: &entry,
+                timescale: 48_000,
+                samples: &samples,
+                sample_ticks: 1024,
+                start: 0,
+                priming: 0,
+                roll: 0,
+                presented: 50_048,
+                aac_mp4_tail: true,
+                data: SliceSource::new(&[1, 2, 3]),
+            }),
+        },
+        &mut output,
+    )
+    .unwrap();
+    let segment = probe(&output);
+    let packets = segment
+        .packets(SliceSource::new(&output), &coreav_mkv::Limits::default())
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let times: Vec<_> = packets.iter().map(|p| (p.pts, p.block_duration)).collect();
+    let expected = [0, 21, 1021].map(|at| (Some(at), Some(21)));
+    assert_eq!(times, expected);
 }
 
 #[test]
@@ -472,6 +524,7 @@ fn a_pcm_replacement_is_refused_before_any_output() {
                     size: 4,
                     duration: 2,
                 }],
+                sample_ticks: 2,
                 start: 0,
                 priming: 0,
                 roll: 0,

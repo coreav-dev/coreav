@@ -843,7 +843,10 @@ fn execute<S: Source, W: Write>(
             &mut source,
             &encode,
             placement,
-            crate::audio::Timing::default(),
+            crate::audio::Timing {
+                gaps: coreav_audio::Gaps::Report,
+                ..Default::default()
+            },
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -1021,6 +1024,7 @@ fn execute<S: Source, W: Write>(
             sample_entry,
             timescale: encoded.timescale,
             samples: &encoded.samples,
+            sample_ticks: encoded.packet_samples,
             start: encoded.start,
             priming: u32::from(encoded.summary.pre_skip),
             presented: encoded.summary.samples,
