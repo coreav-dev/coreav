@@ -1448,6 +1448,29 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn stored_colours_are_copied_only_when_whole_and_of_full_range() {
+        let converted = |format, matrix, full_range| {
+            let color = ColorInfo {
+                matrix,
+                full_range,
+                ..ColorInfo::default()
+            };
+            converted_by_ffmpeg(&Picture::zeroed(4, 4, format).unwrap(), &color)
+        };
+        let planar = |chroma| PixelFormat::Yuv { chroma, depth: 8 };
+        for format in [PixelFormat::Gbr { depth: 8 }, planar(Chroma::Cs444)] {
+            assert!(converted(format, Some(0), Some(true)));
+            assert!(!converted(format, Some(0), Some(false)));
+            assert!(!converted(format, Some(0), None));
+        }
+        for chroma in [Chroma::Cs420, Chroma::Cs422] {
+            assert!(!converted(planar(chroma), Some(0), Some(true)));
+            assert!(converted(planar(chroma), None, None));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn grey_samples_are_kept_in_colours_as_in_png_files() {
         let format = PixelFormat::Yuv {
             chroma: Chroma::Mono,
