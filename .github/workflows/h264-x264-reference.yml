@@ -94,11 +94,12 @@ jobs:
                  cp "$RUNNER_TEMP/bin/native-ring" "$RUNNER_TEMP/bin/native-again"
                  cd "$RUNNER_TEMP/src" && rustup target add x86_64-unknown-linux-musl
                  for v in musl musl-sse musl-avx; do
-                   link=(); [ "$v" = musl ] || link=(-- -C "link-arg=/tmp/mem-${v#musl-}.o")
+                   link=(); [ "$v" = musl ] || { mkdir -p "/tmp/$v"; printf '#!/bin/sh\nexec /usr/bin/cc "%s" "$@"\n' "/tmp/mem-${v#musl-}.o" > "/tmp/$v/cc"; chmod +x "/tmp/$v/cc"; link=(-- -C "linker=/tmp/$v/cc"); }
                    CARGO_PROFILE_DIST_DEBUG=1 cargo rustc -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference --target x86_64-unknown-linux-musl "${link[@]}"
                    cp target/x86_64-unknown-linux-musl/dist/examples/x264_reference "$RUNNER_TEMP/bin/native-$v"
                    objdump -d "$RUNNER_TEMP/bin/native-$v" | awk '/^[0-9a-f]+ <mem(cpy|move|set)>:/{p=1} p&&/^$/{p=0} p' > "$RUNNER_TEMP/lab/$v.asm" || true
-                   echo "$v: string copies $(grep -c 'rep movs' "$RUNNER_TEMP/lab/$v.asm")"
+                   n=$(grep -c 'rep movs' "$RUNNER_TEMP/lab/$v.asm" || true); echo "$v: string copies $n, $(wc -l < "$RUNNER_TEMP/lab/$v.asm") lines"
+                   if [ "$v" = musl ]; then [ "$n" -gt 0 ]; else [ "$n" -eq 0 ]; fi
                  done
                  cd "$GITHUB_WORKSPACE"
                  LAB_ARMS="ring again musl musl-sse musl-avx" python3 -I bench/lab/spin.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" ${{ contains(matrix.shard, 'default') && '250' || '32' }} ;;
