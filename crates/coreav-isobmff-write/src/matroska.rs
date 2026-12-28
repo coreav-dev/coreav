@@ -1858,13 +1858,13 @@ fn timing(
     let mut timing = stream_timing(track, plan)?;
     if let Some(origin_ns) = origin_ns {
         timing.start_ns -= origin_ns;
-        // FFmpeg presents a stream whose first packet starts before time 0
-        // from time 0, also when more of it is priming.
-        let start = ticks(timing.start_ns, plan.timescale);
-        let priming = i128::from(timing.media_time);
-        if matches!(plan.media, Media::Audio) && start > 0 && start < priming {
-            timing.start_ns = 0;
-            timing.media_time = i64::try_from(priming - start).unwrap_or(i64::MAX);
+        // FFmpeg presents a sound track from its first packet, or from time 0
+        // where that starts earlier, also when the packet is priming.
+        if matches!(plan.media, Media::Audio) && timing.start_ns > 0 {
+            let shown = timing.start_ns.min(i128::from(track.codec_delay));
+            timing.start_ns -= shown;
+            let shown = i64::try_from(ticks(shown, plan.timescale)).unwrap_or(i64::MAX);
+            timing.media_time = timing.media_time.saturating_sub(shown);
         }
     }
     let mut first = i128::from(timing.media_time);

@@ -253,17 +253,26 @@ fn a_frame_limit_behind_a_pause_in_mp4_ends_the_sound_as_ffmpeg_does() {
 }
 
 /// A copy with `-ss` keeps the sound since the keyframe before it, and a
-/// second copy to Matroska states all of that as the track's delay.
+/// second copy to Matroska states all of that as the track's delay. The first
+/// packet then starts before time 0 or, when the cut is at a keyframe or
+/// between frames, after it.
 #[test]
-fn copied_sound_with_a_long_delay_starts_with_the_video() {
+fn copied_sound_with_a_long_delay_starts_at_its_first_packet() {
     let fixture = Fixture::new("matroska-delay");
     let dir = &fixture.0;
-    source(dir, "whole.mp4", "20", 60, &[], &["-g", "20"]);
-    for start in ["0.5", "1.4"] {
-        let cut = ["-ss", start, "-i", "whole.mp4", "-c", "copy", "cut.mp4"];
-        ffmpeg(&cut, dir);
-        ffmpeg(&["-i", "cut.mp4", "-c", "copy", "cut.mkv"], dir);
-        compare(dir, &[], "cut.mkv", &["-c:a", "copy"]);
+    let cuts = [
+        ("20", ["0.5", "1.4"]),
+        ("24", ["1.0", "1.3"]),
+        ("25", ["0.5", "1.3"]),
+    ];
+    for (rate, starts) in cuts {
+        source(dir, "whole.mp4", rate, 72, &[], &["-g", "25"]);
+        for start in starts {
+            let cut = ["-ss", start, "-i", "whole.mp4", "-c", "copy", "cut.mp4"];
+            ffmpeg(&cut, dir);
+            ffmpeg(&["-i", "cut.mp4", "-c", "copy", "cut.mkv"], dir);
+            compare_in(dir, &[], "cut.mkv", &["-c:a", "copy"], "mp4");
+        }
     }
 }
 

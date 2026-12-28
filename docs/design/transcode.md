@@ -1747,9 +1747,9 @@ before the pause goes on after it. This holds for MP4 sources too. Copied audio
 with a seek or limit is refused, as for MP4 sources.
 
 A copied sound track can state a delay (`CodecDelay`) that is longer than its
-first packet, as a copy with `-ss` to MP4 and then to Matroska does. Where the
-first packet starts before time 0, the MP4 output presents the sound from time
-0, as FFmpeg's does, and not from the end of the delay.
+first packet, as a copy with `-ss` to MP4 and then to Matroska does. The MP4
+output presents the sound from its first packet, or from time 0 where that
+packet starts earlier, as FFmpeg's does, and not from the end of the delay.
 
 A sound track without packets tells nothing of where the file starts. The last
 file of `-f segment` can have one.
@@ -1777,6 +1777,9 @@ Differences from the pinned FFmpeg that remain:
 - A Matroska output of one or two frames can be read back with another rate.
 - Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
   time that Matroska states, so its file can be up to one frame shorter.
+- Where a file ends in the middle of a copied sound packet, FFmpeg's Matroska
+  output can count the whole packet into its length. Where a file ends as the
+  sound pauses, FFmpeg's MP4 output can count the pause.
 - After `-ss` before `-i`, FFmpeg can lose the first second or so of the sound,
   in files cut by stream copy and in whole files. CoreAV keeps it.
 - With B-frames and a gap among the first four frames, an MP4 edit can be
