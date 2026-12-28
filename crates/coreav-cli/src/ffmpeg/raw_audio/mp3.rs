@@ -2,6 +2,7 @@ use super::super::args::{AudioEncoder, Codec, Command, Encoding};
 use super::super::{Refusal, Stop, args, encode};
 use super::{RawS16Format, SampleFrames, command_shape, effective_codec};
 use crate::error::Failure;
+use crate::interrupt;
 use crate::output::{self, WriteFailure};
 use crate::strict_safe::StrictSafe;
 use coreav_isobmff_write::ExtractError;
@@ -13,12 +14,14 @@ use std::io::Read;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
-/// How often a wait for the input looks whether the encode has stopped.
+/// How often a wait for the input looks whether the encode has stopped or a
+/// signal has asked for its end.
 const STOPPED_POLL: Duration = Duration::from_millis(50);
 
 /// Writes raw PCM as MP3 to standard output, each frame as soon as it is
 /// encoded. Everything that can refuse the command comes before the first
-/// read: a pipe cannot be read again for the fallback.
+/// read: a pipe cannot be read again for the fallback. SIGINT and SIGTERM end
+/// the input, and what came before them is written whole.
 pub fn write(
     command: &Command,
     format: RawS16Format,
@@ -91,9 +94,20 @@ pub fn write(
             Some(AudioEncoder::Libmp3lame),
         )
     })?;
+    let _armed = interrupt::arm().map_err(failed)?;
     let input = arriving(file, format).map_err(failed)?;
     let mut empty = true;
     let cut = loop {
+        if interrupt::requested() {
+            // One block waits in the channel, and one with the reader.
+            for _ in 0..2 {
+                if let Ok(Ok(Arrived::Samples(samples))) = input.recv_timeout(STOPPED_POLL) {
+                    encoder.write(&samples).map_err(terminal)?;
+                }
+            }
+            encoder.finish().map_err(terminal)?;
+            return Err(Stop::Interrupted);
+        }
         match input.recv_timeout(STOPPED_POLL) {
             Ok(Ok(Arrived::Samples(samples))) => {
                 empty = false;

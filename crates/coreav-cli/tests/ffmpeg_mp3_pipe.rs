@@ -12,6 +12,7 @@ mod test_oracle;
 
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
@@ -215,6 +216,38 @@ fn mp3_frames_arrive_while_the_input_is_still_open() {
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success(), "{result:?}");
     assert!(written == oracle(&args, &samples).stdout);
+}
+
+/// FFmpeg ends its input at the signal too, but only once the pipe gives more
+/// or ends.
+#[test]
+fn a_signal_ends_the_input_and_keeps_what_was_read() {
+    let samples = pcm(48_001);
+    let args = line("48000", "1", "pipe:0", &["-b:a", "128k"]);
+    let expected = oracle(&args, &samples).stdout;
+    // To the command alone, and to its group, as a terminal does.
+    for (signal, group) in [("INT", ""), ("INT", "-"), ("TERM", ""), ("TERM", "-")] {
+        let mut child = coreav(&args).process_group(0).spawn().unwrap();
+        let output = received(&mut child);
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&samples).unwrap();
+        let mut written = Vec::new();
+        while written.len() < 44 + 35 * 384 {
+            written.extend(output.recv_timeout(Duration::from_secs(60)).unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let target = format!("{group}{}", child.id());
+        let sent = Command::new("kill")
+            .args(["-s", signal, "--", &target])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        written.extend(output.iter().flatten());
+        let result = child.wait_with_output().unwrap();
+        drop(stdin);
+        assert_eq!(result.status.code(), Some(255), "{target}: {result:?}");
+        assert!(written == expected, "{target}: {}", written.len());
+    }
 }
 
 #[test]

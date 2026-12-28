@@ -1381,6 +1381,11 @@ its own (`audio::LiveMp3`) with no spool file:
   encoder program and its libmp3lame are all checked before the input is read,
   so the fallback gets the whole pipe. A failure after that ends the command
   with status 1.
+- *A signal ends the input.* After the first SIGINT or SIGTERM the PCM read so
+  far is encoded and written whole, and the command exits with 255, as
+  FFmpeg does. It stops at once also when the pipe is open and idle, where
+  FFmpeg waits for the next bytes or the end. A signal more than half a second
+  after the first has its default effect and ends the process.
 - *A limit on standing still, not on the time.* Whoever writes the input or
   reads the output sets the pace, and a live stream may never end, so the
   encode has no deadline. Instead, an encoder that takes no input and gives no output for an hour, the

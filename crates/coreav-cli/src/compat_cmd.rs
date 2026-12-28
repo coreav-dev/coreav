@@ -180,6 +180,7 @@ fn finish_ffmpeg(
             ExitCode::SUCCESS
         }
         Err(Stop::Refused(Refusal::Help)) => print_usage(ffmpeg::USAGE),
+        Err(Stop::Interrupted) => ExitCode::from(ffmpeg::EXIT_INTERRUPTED),
         Err(Stop::Failed(failure)) => {
             if matches!(
                 failure,
@@ -367,7 +368,7 @@ pub fn run_ffmpeg_captured(args: &[OsString], strict_safe: StrictSafe, target: &
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
         }
-        Err(Stop::Refused(_)) => {
+        Err(Stop::Refused(_) | Stop::Interrupted) => {
             message(
                 "ffmpeg",
                 "input capture requires a supported native AAC encode",

@@ -83,6 +83,9 @@ impl Refusal {
     }
 }
 
+/// The exit status of a command whose input a signal ended, FFmpeg's.
+pub const EXIT_INTERRUPTED: u8 = 255;
+
 /// Why a command stopped.
 pub enum Stop {
     /// It was refused before the input was read, or once its streams were.
@@ -90,6 +93,9 @@ pub enum Stop {
     /// The input was rejected or could not be read, or the output could not
     /// be written: exit 1, or 3 when `WriteFailure::is_io`.
     Failed(WriteFailure),
+    /// A signal ended the input, and the output holds what came before it:
+    /// exit 255.
+    Interrupted,
 }
 
 impl From<Refusal> for Stop {
