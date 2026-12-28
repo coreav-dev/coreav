@@ -307,6 +307,9 @@ pub struct EncoderSettings {
     /// frames. x264 is told it only with [`Constraints::ffmpeg_bitrate`] and
     /// a bit rate: beside frame times it takes 25 frames a second.
     pub even_rate: Option<FrameRate>,
+    /// The source's rate, for frames with [`Timing::Timestamps`] that keep
+    /// their own, uneven times. FFmpeg finds another one from the times.
+    pub uneven_rate: Option<FrameRate>,
     /// Constant rate or each frame's own time.
     pub timing: Timing,
     /// The colour description for the stream's VUI: H.273 code points and
@@ -368,6 +371,7 @@ impl EncoderSettings {
             format,
             frame_rate,
             even_rate: None,
+            uneven_rate: None,
             timing: Timing::Constant,
             color: ColorInfo::default(),
             sample_aspect: None,
@@ -1257,10 +1261,11 @@ impl<S: Sink> Encoder<S> {
                     settings.frame_rate.num,
                     settings.frame_rate.den,
                 );
-                let headers = (
-                    header(interval.and_then(|ticks| timescale.interval_ns(ticks))),
-                    header(frame_ns),
-                );
+                let source_ns = match settings.uneven_rate {
+                    Some(rate) => crate::rawmkv::frame_duration_ns(rate.num, rate.den),
+                    None => interval.and_then(|ticks| timescale.interval_ns(ticks)),
+                };
+                let headers = (header(source_ns), header(frame_ns));
                 Some(Blocks {
                     timescale,
                     headers: Some(headers),
@@ -2502,6 +2507,46 @@ mod tests {
             ..settings()
         };
         assert!(zero.validate().is_err());
+    }
+
+    #[test]
+    fn bit_rates_spent_as_ffmpeg_does_leave_the_parameter_sets_out() {
+        let with = |ffmpeg_bitrate, rate, even_rate| EncoderSettings {
+            timing: Timing::Timestamps {
+                num: 1,
+                den: 12_800,
+                interval: None,
+                timecodes: Some(PathBuf::from("times")),
+            },
+            constraints: Constraints {
+                ffmpeg_bitrate,
+                ..Constraints::default()
+            },
+            rate,
+            even_rate,
+            ..settings()
+        };
+        let film = Some(FrameRate { num: 24, den: 1 });
+        let has = |args: Result<Vec<String>, Error>, wanted: &str| {
+            args.unwrap().join(" ").contains(wanted)
+        };
+        let global = "-flags:v +global_header -bsf:v dump_extra=freq=keyframe -f h264";
+        for (rate, even_rate, input) in [
+            (RateControl::Bitrate(300), film, "--fps 24/1"),
+            (RateControl::Bitrate(300), None, "--tcfile-in times"),
+        ] {
+            let s = with(true, rate, even_rate);
+            assert!(has(x264_args(&s), input) && has(x264_args(&s), "--muxer mkv"));
+            assert!(has(ffmpeg_args(&s), global));
+        }
+        for s in [
+            with(true, RateControl::Crf(23.0), film),
+            with(false, RateControl::Bitrate(300), film),
+        ] {
+            assert!(has(x264_args(&s), "--tcfile-in times"));
+            assert!(has(x264_args(&s), "--muxer raw"));
+            assert!(!has(ffmpeg_args(&s), "global_header"));
+        }
     }
 
     #[test]

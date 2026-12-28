@@ -2586,6 +2586,69 @@ fn ffmpeg_libx264_crop_matches_the_oracle() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Either encoder program spends `-b:v` as FFmpeg does, so the pictures are
+/// the same.
+#[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
+#[test]
+fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
+    let Some(tools) = tools() else { return };
+    let dir = dir("bit-rates");
+    let run = |command: &mut Command| {
+        bounded::output(command, None, std::time::Duration::from_secs(90)).unwrap()
+    };
+    let successful = |command: &mut Command| {
+        let output = run(command);
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        output.stdout
+    };
+    let pictures = |file: &Path| {
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-i"]).arg(file);
+        successful(command.args(["-map", "0:v", "-f", "framemd5", "-"]))
+    };
+    for (rate, options) in [
+        ("30000/1001", &["-b:v", "300k"][..]),
+        ("7.3", &["-b:v", "80k", "-threads", "1"]),
+        ("50", &["-b:v", "1500k", "-g", "20", "-preset", "fast"]),
+    ] {
+        let source = dir.join("source.mp4");
+        let filter = format!("testsrc2=size=320x240:rate={rate}:duration=3");
+        let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i", &filter]);
+        successful(command.args(coded).arg(&source));
+        let arguments = |command: &mut Command, output: &Path| {
+            command
+                .args(["-y", "-i"])
+                .arg(&source)
+                .args(["-c:v", "libx264"]);
+            command.args(options).arg(output);
+        };
+        let reference = dir.join("ffmpeg.mp4");
+        let mut command = Command::new(&tools.ffmpeg);
+        arguments(command.args(["-v", "error"]), &reference);
+        successful(&mut command);
+        let expected = pictures(&reference);
+        for encoder in [tools.x264.clone(), dir.join("no-x264-program")] {
+            let output = dir.join("coreav.mp4");
+            let mut command = Command::new(bin());
+            command
+                .arg("ffmpeg")
+                .env("COREAV_FFMPEG", &tools.ffmpeg)
+                .env("COREAV_X264", &encoder)
+                .env("COREAV_FALLBACK", NO_FALLBACK);
+            arguments(&mut command, &output);
+            successful(&mut command);
+            assert!(
+                pictures(&output) == expected,
+                "{rate} {options:?} with {}",
+                encoder.display()
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// An `-s` with the size that the container states cuts the frames of an encode
 /// to it, in every pixel format that a decoder of the build gives. An odd size
 /// leaves the frames of another decoder than the native one whole. Raw video

@@ -38,6 +38,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "x264mkv"
+path = "fuzz_targets/x264mkv.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "scale"
 path = "fuzz_targets/scale.rs"
 test = false

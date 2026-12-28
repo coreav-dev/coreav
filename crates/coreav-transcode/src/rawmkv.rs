@@ -23,10 +23,12 @@
 //! (12,800 frames a second at 1/12,800), and libx264 then encoded the frame
 //! 7 dB below `ffmpeg -c:v libx264` on the source. A stream of more frames
 //! names the rate when the frames are evenly spaced and their times are
-//! rounded: FFmpeg took such times at 7.3 frames a second for 175/12. Other
-//! streams name none: FFmpeg times the frames by a rate it is told, which
-//! changed the encode of frames at irregular times (all checked as a black
-//! box).
+//! rounded: FFmpeg took such times at 7.3 frames a second for 175/12. So
+//! does a stream of unevenly spaced frames that come from a Matroska source
+//! and have numbers at its rate
+//! ([`crate::encoder::EncoderSettings::uneven_rate`]). Other streams name
+//! none: FFmpeg times the frames by a rate it is told, which changed the
+//! encode of frames at irregular times (all checked as a black box).
 
 use coreav_frame::{Chroma, PixelFormat};
 use coreav_isobmff::Rational;

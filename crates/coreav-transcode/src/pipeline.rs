@@ -2588,14 +2588,12 @@ impl Run<'_> {
         };
         let (num, den) = time_base_terms(self.video.time_base)?;
         let rate = self.options.rate_of(self.video.stream_index);
+        let interval = self.presented.interval();
         let settings = EncoderSettings {
             timing: Timing::Timestamps {
                 num,
                 den,
-                interval: self
-                    .presented
-                    .interval()
-                    .and_then(|ticks| u64::try_from(ticks).ok()),
+                interval: interval.and_then(|ticks| u64::try_from(ticks).ok()),
                 timecodes: self.timecodes.clone(),
             },
             color,
@@ -2613,6 +2611,7 @@ impl Run<'_> {
                         && matches!(self.options.rate, RateControl::Bitrate(_))
                         && self.presented.follows(*rate, self.video.time_base)
             }),
+            uneven_rate: rate.filter(|_| self.options.numbered.is_some() && interval.is_none()),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]

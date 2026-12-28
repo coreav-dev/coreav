@@ -196,6 +196,7 @@
   "crates/coreav-cli/tests/ffmpeg_gop.rs": [
     "a_concat_list_from_a_pipe_reaches_the_fallback_unread",
     "an_existing_output_kept_by_n_ends_as_ffmpeg_does",
+    "bit_rates_are_spent_as_the_pinned_ffmpeg_does",
     "encodes_that_fail_after_reading_reach_the_fallback",
     "gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does",
     "gop_lengths_leave_inputs_that_only_ffmpeg_reads_to_the_fallback",
@@ -541,6 +542,7 @@
     "ffmpeg_audio_only_refusals_do_not_publish_output",
     "ffmpeg_audio_only_refuses_unpreserved_source_properties",
     "ffmpeg_avi_mp3_keeps_the_previous_complete_file_bytes",
+    "ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures",
     "ffmpeg_cuts_every_pixel_format_to_the_container_size",
     "ffmpeg_default_codecs_match_the_oracle",
     "ffmpeg_default_video_encoder_applies_options",
