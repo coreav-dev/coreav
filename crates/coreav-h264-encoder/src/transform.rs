@@ -89,6 +89,14 @@ impl Forward {
     pub(crate) fn coefficients(&self) -> &[i32; 16] {
         &self.0
     }
+
+    pub(crate) const ZERO: Self = Self([0; 16]);
+
+    /// The coefficients of four blocks, to write.
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    pub(crate) fn rows(blocks: &mut [Self; 4]) -> [&mut [i32; 16]; 4] {
+        blocks.each_mut().map(|block| &mut block.0)
+    }
 }
 
 /// The largest sum of coefficient magnitudes for which every intermediate
@@ -366,9 +374,34 @@ pub(crate) fn forward(
     forward_scalar(source, predicted, at, stride)
 }
 
+/// The forward core transforms of four 4x4 blocks into `out`: the band 16
+/// samples wide at `at` (`W` 16), or the 8 by 8 area there (`W` 8) in raster
+/// order.
+#[inline]
+pub(crate) fn forward_four<const W: usize>(
+    source: &[u8],
+    predicted: &[u8],
+    at: usize,
+    stride: usize,
+    out: &mut [Forward; 4],
+) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = crate::kernels::arithmetic() {
+        return simd
+            .forward_four::<W>(source, predicted, at, stride, out)
+            .ok_or(Error::Internal);
+    }
+    for (b, block) in out.iter_mut().enumerate() {
+        let offset = at + b / (W / 4) * 4 * stride + b % (W / 4) * 4;
+        *block = forward_scalar(source, predicted, offset, stride)?;
+    }
+    Ok(())
+}
+
 /// The forward core transforms of the 4x4 blocks of the `W` by `W` area
 /// at `at` (`W` 8 or 16, with `N` its number of blocks), in raster order of
 /// the blocks.
+#[allow(dead_code)]
 pub(crate) fn forward_blocks<const W: usize, const N: usize>(
     source: &[u8],
     predicted: &[u8],
@@ -385,6 +418,7 @@ pub(crate) fn forward_blocks<const W: usize, const N: usize>(
     forward_blocks_scalar::<W, N>(source, predicted, at, stride)
 }
 
+#[allow(dead_code)]
 pub(crate) fn forward_blocks_scalar<const W: usize, const N: usize>(
     source: &[u8],
     predicted: &[u8],
