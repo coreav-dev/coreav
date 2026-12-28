@@ -92,6 +92,7 @@ def is_copy(name):
 
 streams, result = {}, {}
 sites = collections.defaultdict(set)
+spots = collections.defaultdict(collections.Counter)
 
 
 def stream(label, q, arm, path):
@@ -142,6 +143,8 @@ for threads in (1, 0):
                     for (name, address), (back, site) in samples('/tmp/p.data'):
                         f = symbol(name, address) if name and address is not None else str(name)
                         leaf[f] += 1
+                        if name and address is not None and Path(name).name == binary.name:
+                            spots[f'{arm} t{threads} {label}{q}'][address] += 1
                         if is_copy(f):
                             own = back and Path(back).name == binary.name and site is not None
                             if own:
@@ -163,5 +166,24 @@ for arm, binary in (('glibc', 'native-copy'), ('musl', 'native-musl'), ('musl-co
         lines.setdefault(arm, {})[int(head, 16) + 1] = [f'{Path(rest[i + 1].split(" ")[0]).name} {rest[i]}' for i in range(0, len(rest) - 1, 2)][:8]
     lines[arm + ' function'] = {a: symbol(str(bins / binary), a - 1) for a in wanted}
 (out / 'lines.json').write_text(json.dumps(lines))
+own = {}
+for arm in ('glibc', 'musl'):
+    binary = str(bins / ('native-copy' if arm == 'glibc' else 'native-musl'))
+    wanted = sorted({a for k, v in spots.items() if k.startswith(arm) for a in v})
+    text = subprocess.run(['addr2line', '-afiC', '-e', binary], input='\n'.join(map(hex, wanted)), capture_output=True, text=True).stdout
+    chains = {}
+    for chunk in re.split(r'^(?=0x)', text, flags=re.M)[1:]:
+        head, *rest = chunk.splitlines()
+        chains[int(head, 16)] = [f'{rest[i + 1].split(" ")[0]} {rest[i]}' for i in range(0, len(rest) - 1, 2)]
+    for k, v in spots.items():
+        if k.startswith(arm):
+            rows = collections.Counter()
+            for a, n in v.items():
+                chain = chains.get(a, [])
+                crate = [i for i, c in enumerate(chain) if '/crates/' in c.split(' ')[0]]
+                near = chain[crate[0]] if crate else (chain or ['?'])[0]
+                rows[symbol(binary, a), Path(near.split(' ')[0]).name, ' <- '.join(Path(chain[i].split(' ')[0]).name for i in crate[1:4]), chain[0].split(' ', 1)[1] if chain and crate and crate[0] else ''] += n
+            own[k] = [[*a, n] for a, n in rows.most_common(3000)]
+(out / 'spots.json').write_text(json.dumps(own))
 (out / 'streams.json').write_text(json.dumps(streams))
 print('streams identical in every arm', {k: len(next(iter(v.values()))) for k, v in streams.items()})
