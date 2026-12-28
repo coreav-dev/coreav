@@ -493,6 +493,48 @@ fn encodes_match_the_pinned_ffmpeg() {
     }
 }
 
+/// FFmpeg gives HLS a constant frame rate, unlike MP4: the frames of a Matroska
+/// file are written again in its gaps and before a late start.
+#[cfg(feature = "native-h264")]
+#[test]
+fn encodes_of_matroska_files_fill_their_gaps() {
+    let files = Files::new("gaps");
+    let picture = "testsrc2=size=96x64:rate=30000/1001:duration=3";
+    let gaps = "select='not(eq(mod(n,7),3))*not(between(n,20,45))'";
+    let made = ["-f", "lavfi", "-i", picture, "-c:v", "libx264"];
+    let even = files.make("even.mkv", &made);
+    let gaps = files.make(
+        "gaps.mkv",
+        &[&made[..], &["-vf", gaps, "-fps_mode", "vfr"]].concat(),
+    );
+    let sound = ["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=3"];
+    let late = [
+        "-itsoffset",
+        "0.5",
+        "-i",
+        &gaps,
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+    ];
+    let late = files.make(
+        "late.mkv",
+        &[&sound[..], &late, &["-map", "1", "-map", "0"]].concat(),
+    );
+    for (name, source, frames) in [
+        ("even", &even, 90),
+        ("gaps", &gaps, 90),
+        ("late", &late, 105),
+    ] {
+        let options = ["-an", "-threads", "1", "-hls_time", "1", "-g", "30"];
+        let [ours, theirs] = files.both(name, source, &options);
+        let video = segments(&ours);
+        assert!(video == segments(&theirs), "{name}");
+        assert_eq!(video.concat().len(), frames, "{name}");
+    }
+}
+
 /// The ratio in an MP4 file's `pasp` box and the display size in the header
 /// of its only track.
 #[cfg(feature = "native-h264")]

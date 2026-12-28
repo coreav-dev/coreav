@@ -1762,8 +1762,8 @@ rate" in [`frame-output.md`](frame-output.md)):
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
-  next free number is left out. Only with `-r` is a frame written again to fill
-  numbers.
+  next free number is left out. Only with `-r` and for HLS output is a frame
+  written again to fill numbers.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is

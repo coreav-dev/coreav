@@ -591,7 +591,11 @@ pub(super) fn numbered(
         .map(|(index, packet)| (packet.pts, index))
         .collect();
     shown.sort_unstable();
-    let most = MAX_REPEATED.saturating_add(u64::try_from(shown.len()).ok()?);
+    let constant = command.frames.rate.is_some() || command.encoding.exact_rate;
+    let most = match command.frames.rate {
+        Some(_) => MAX_REPEATED.saturating_add(u64::try_from(shown.len()).ok()?),
+        None => u64::MAX,
+    };
     let mut places = Places {
         frames: vec![None; video.packets.len()],
         left: command.frames.limit.unwrap_or(u64::MAX).min(most),
@@ -606,7 +610,7 @@ pub(super) fn numbered(
         let [time] = times.get(&pts)?.as_slices().0 else {
             return None;
         };
-        if command.frames.rate.is_none() {
+        if !constant {
             if let Some((number, lasts)) = pacer.number(time.start, time.duration)? {
                 places.write(index, number, lasts, 1)?;
             }
