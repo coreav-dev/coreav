@@ -463,7 +463,7 @@ jobs:
       # and in one with CoreAV's own H.264 decoder alone. The pinned FFmpeg
       # only makes the source.
       - run: |
-          cargo test -p coreav-cli --features ffmpeg-fallback --test strict_safe --test strict_safe_limit
+          cargo test -p coreav-cli --features ffmpeg-fallback --test strict_safe --test strict_safe_limit --test exec
           cargo test -p coreav-cli --features dav1d,ffmpeg-fallback --test strict_safe --test strict_safe_limit
           cargo test -p coreav-cli --features native-h264 --test strict_safe --test strict_safe_limit
           cargo test -p coreav-cli --features native-h264,native-vp9 --test ffmpeg_frames
@@ -2694,6 +2694,8 @@ jobs:
       - run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
       - name: Test AV1 frame ownership and worker protocol
         run: cargo test -p coreav-transcode --features svt-av1,input-capture --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
+      - name: Test the AV1 entry and its report in the command
+        run: cargo test -p coreav-cli --features svt-av1,input-capture --test svt_av1_entry --test transcode_v2 --locked
       - name: Build the opt-in sandboxed AV1 CLI
         env:
           SVT_AV1_PREFIX: ${{ runner.temp }}/svt-av1
