@@ -9,7 +9,7 @@ use coreav_decode::{Backend, Frame, Packet};
 use coreav_frame::{ColorInfo, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
 use coreav_mkv::write::{
-    CodecId, Display, Media, Options as WriteOptions, Packet as OutputPacket, Track,
+    CodecId, Display, Media, Options as WriteOptions, PACKET_CHARGE, Packet as OutputPacket, Track,
 };
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
@@ -183,10 +183,8 @@ fn expected(
     if count == 0 {
         return Err(Error::Unsupported("no presented video frames"));
     }
-    let estimate = checked(count.checked_mul(
-        std::mem::size_of::<Expected>() + std::mem::size_of::<OutputPacket>() + 8 + 512,
-    ))?;
-    if estimate as u64 > budget {
+    let retained = std::mem::size_of::<Expected>() + std::mem::size_of::<OutputPacket>() + 8;
+    if checked((count as u64).checked_mul(retained as u64 + PACKET_CHARGE))? > budget {
         return Err(Error::Limit);
     }
     let mut values: Vec<Expected> = reserve(count)?;
@@ -533,8 +531,7 @@ pub fn transcode<S: Source, W: Write>(
     let mut writer_limits = options.source.matroska_limits;
     writer_limits.max_index_bytes =
         checked(writer_limits.max_index_bytes.checked_sub(retained as u64))?;
-    if checked((count as u64).checked_mul(coreav_mkv::write::PACKET_CHARGE))?
-        > writer_limits.max_index_bytes
+    if checked((count as u64).checked_mul(PACKET_CHARGE))? > writer_limits.max_index_bytes
         || count as u64 > writer_limits.max_block_work
     {
         return Err(Error::Limit);
@@ -685,8 +682,8 @@ mod tests {
     #[test]
     fn timeline_keeps_nonuniform_times_and_does_not_invent_a_final_duration() {
         let packets = [packet(120, None), packet(0, None), packet(40, Some(80))];
-        let per = std::mem::size_of::<Expected>() + std::mem::size_of::<OutputPacket>() + 8 + 512;
-        let budget = (per * packets.len()) as u64;
+        let per = std::mem::size_of::<Expected>() + std::mem::size_of::<OutputPacket>() + 8;
+        let budget = (per as u64 + PACKET_CHARGE) * packets.len() as u64;
         let values = expected(&packets, Rational::new(1, 1000).unwrap(), budget).unwrap();
         assert_eq!(
             values.iter().map(|v| v.pts).collect::<Vec<_>>(),

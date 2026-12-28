@@ -20,6 +20,7 @@ use coreav_isobmff_write::{
     AudioChoice, ClipOptions, HeaderMetadata, Replacements, SplitAt, SplitOptions, TrackChoice,
     VideoChoice, clip_mp4, extract_audio, split_mp4,
 };
+use coreav_mkv::write::{self, CodecId, Display, Flags, Media, Options, Packet, plan};
 use std::io::{self, Write};
 
 #[global_allocator]
@@ -269,6 +270,58 @@ fn matroska(tracks: &[Track], fragments: u64) -> [Measured; 2] {
     let mut source = SliceSource::new(&first);
     let mkv = copy(&mut source, true, &mut Sink::default());
     [(packets, iso), (packets, mkv)]
+}
+
+/// The layout is dearest where each packet is a keyframe with a cluster and a
+/// seek point of its own, late times and a track number of two bytes.
+#[test]
+fn the_dearest_matroska_layout_stays_within_its_charge() {
+    let track = write::Track {
+        codec: CodecId::Vp8,
+        private: Vec::new(),
+        media: Media::Video {
+            width: 16,
+            height: 16,
+            colour: Default::default(),
+            interlaced: 0,
+            field_order: 0,
+            display: Display::Encoded,
+        },
+        default_duration_ns: None,
+        codec_delay_ns: 0,
+        seek_pre_roll_ns: 0,
+        language: "und".into(),
+        name: None,
+        flags: Flags::default(),
+    };
+    let tracks = vec![track; 200];
+    for (timestamp_scale_ns, start) in [(1_000_000, 9_000_000_000_000_000_000), (1, 1 << 62)] {
+        for count in [65_537, 131_073, 161_400] {
+            let packets: Vec<_> = (0..count)
+                .map(|i| Packet {
+                    track: i.min(tracks.len() - 1),
+                    pts_ns: start + i as i64 * 1_000_000,
+                    duration_ns: Some(1_000_000),
+                    size: 1,
+                    keyframe: true,
+                    invisible: false,
+                    discard_padding_ns: None,
+                })
+                .collect();
+            let options = Options {
+                timestamp_scale_ns,
+                ..Options::default()
+            };
+            let limits = coreav_mkv::Limits::default();
+            let (made, counters) = measure(|| plan(&tracks, &packets, options, &limits));
+            made.unwrap();
+            let held = size_of::<Packet>() + size_of::<u64>();
+            let each = counters.peak_bytes.div_ceil(count as u64) + held as u64;
+            println!("scale {timestamp_scale_ns}: {count} packets, {each} bytes each");
+            assert!(counters.calls() > 0, "measured nothing");
+            assert!(each <= coreav_mkv::write::PACKET_CHARGE, "{counters}");
+        }
+    }
 }
 
 /// The writer counts [`coreav_mkv::write::PACKET_CHARGE`] bytes a packet

@@ -1686,10 +1686,11 @@ fn coreav_ffmpeg_hands_aac_lines_it_does_not_take_on() {
     }
 }
 
-/// The writer holds its list of packets in 256 MiB, at 256 bytes each.
+/// The writer holds its lists of packets in 256 MiB, at 256 bytes a packet and
+/// 320 a track.
 #[test]
 fn a_matroska_copy_of_too_many_packets_runs_ffmpeg() {
-    let most = 1 << 20;
+    let most = (1 << 20) - 2;
     let dir = stand_in().to_str().unwrap();
     let work = tmp("matroska-packets");
     let tracks = mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP8", 16, 16, &[]));

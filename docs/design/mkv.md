@@ -221,7 +221,7 @@ public function for that (`describe_config_record`,
 | `max_element_bytes` | 1 MiB | one element read into memory, and one block's header and lacing |
 | `max_retained_bytes` | 16 MiB | codec private data and strings kept in the result |
 | `max_large_tag_bytes` | 0 | `Tag`, `Info` and `TrackEntry` elements over `max_element_bytes`, all together; past it a `Tag` is left out and the others are errors |
-| `max_index_bytes` | 256 MiB | seek points kept by `index`; in a Matroska output, 256 bytes a packet, so 1,048,576 packets |
+| `max_index_bytes` | 256 MiB | seek points kept by `index`; in a Matroska output, 256 bytes a packet and 320 a track, so 1,048,574 packets of one track |
 | `max_packet_bytes` | 128 MiB | one frame |
 | `max_block_work` | 2^26 | element headers visited per packet iteration or cluster scan |
 | `max_tracks` | 1,024 | tracks in one segment |

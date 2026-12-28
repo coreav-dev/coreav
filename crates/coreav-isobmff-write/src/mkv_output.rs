@@ -175,6 +175,44 @@ struct InputTrack {
     data: Data,
 }
 
+/// What a track counts against `max_index_bytes` beside its packets: the
+/// smallest list a `Vec` reserves for them.
+const LIST_CHARGE: u64 = 4 * size_of::<Stored>() as u64;
+
+/// The packets and tracks held, counted against `max_index_bytes` before
+/// they are.
+#[derive(Default)]
+struct Held {
+    packets: usize,
+    tracks: usize,
+}
+
+impl Held {
+    fn track(&mut self, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        self.tracks = self.tracks.checked_add(1).ok_or_else(overflow)?;
+        self.fits(limits)
+    }
+
+    fn packets(&mut self, count: usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        self.packets = self.packets.checked_add(count).ok_or_else(overflow)?;
+        self.fits(limits)
+    }
+
+    fn fits(&self, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        let (packets, tracks) = (self.packets as u64, self.tracks as u64);
+        let bytes = packets
+            .saturating_mul(PACKET_CHARGE)
+            .saturating_add(tracks.saturating_mul(LIST_CHARGE));
+        if packets > limits.max_block_work || bytes > limits.max_index_bytes {
+            return Err(Error::LimitExceeded {
+                limit: coreav_mkv::LimitKind::IndexBytes,
+                offset: 0,
+            });
+        }
+        Ok(())
+    }
+}
+
 struct MetadataBudget {
     used: u64,
     limit: u64,
@@ -220,16 +258,19 @@ pub fn copied_audio<S: Source>(source: &mut S, streams: &[usize]) -> Result<(), 
 
 /// Refuses, before an encoder starts, an output of more packets than
 /// [`write_output`] takes: those it copies of `options`' streams, and
-/// `encoded` more. Its other failures stay its own.
+/// one track of each count in `encoded`. Its other failures stay its own.
 pub fn packets_fit<S: Source>(
     source: &mut S,
     options: &OutputOptions<'_>,
-    encoded: usize,
+    encoded: &[usize],
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
 ) -> Result<(), Error> {
-    let mut total = encoded;
-    charge(total, mkv_limits)?;
+    let mut held = Held::default();
+    for packets in encoded {
+        held.track(mkv_limits)?;
+        held.packets(*packets, mkv_limits)?;
+    }
     let mut metadata = MetadataBudget {
         used: 0,
         limit: mkv_limits.max_retained_bytes,
@@ -237,7 +278,7 @@ pub fn packets_fit<S: Source>(
     let copied = if options.streams.as_ref().is_some_and(Vec::is_empty) {
         Ok(Vec::new())
     } else if options.matroska_source {
-        source::matroska(source, options, mkv_limits, &[], &mut total, &mut metadata)
+        source::matroska(source, options, mkv_limits, &[], &mut held, &mut metadata)
     } else {
         let options = source::IsoOptions {
             output: options,
@@ -249,7 +290,7 @@ pub fn packets_fit<S: Source>(
             limits,
             mkv_limits,
             &[],
-            &mut total,
+            &mut held,
             &mut metadata,
         )
     };
@@ -351,14 +392,14 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         metadata.track(a.sample_entry.len(), 3, 0, 0)?;
         replacement_headers.push((a.stream_index, config::entry(a.sample_entry, true)?));
     }
-    let mut total = 0usize;
+    let mut held = Held::default();
     let mut tracks = if options.matroska_source {
         source::matroska(
             &mut source,
             options,
             mkv_limits,
             &replacement_headers,
-            &mut total,
+            &mut held,
             &mut metadata,
         )?
     } else {
@@ -371,7 +412,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             limits,
             mkv_limits,
             &replacement_headers,
-            &mut total,
+            &mut held,
             &mut metadata,
         )?
     };
@@ -398,7 +439,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             let mut offset = 0u64;
             for (sample, duration) in replace::durations(v.samples, v.last_duration) {
                 let pts = t.presentation_ns(sample.presentation_time)?;
-                charge_next(&mut total, mkv_limits)?;
+                held.packets(1, mkv_limits)?;
                 t.packets.push(Stored {
                     packet: Packet {
                         track: 0,
@@ -474,7 +515,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 } else {
                     a.sample_ticks
                 };
-                charge_next(&mut total, mkv_limits)?;
+                held.packets(1, mkv_limits)?;
                 t.packets.push(Stored {
                     packet: Packet {
                         track: 0,
@@ -539,8 +580,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             heads.insert((key(s)?, index));
         }
     }
-    let mut packets = Vec::with_capacity(total);
-    let mut offsets = Vec::with_capacity(total);
+    let mut packets = Vec::with_capacity(held.packets);
+    let mut offsets = Vec::with_capacity(held.packets);
     while let Some((_, index)) = heads.pop_first() {
         let queue = queues.get_mut(index).ok_or_else(overflow)?;
         let next = queue.next().ok_or_else(overflow)?;
@@ -1106,22 +1147,6 @@ fn iso(error: coreav_isobmff::Error) -> Error {
         coreav_isobmff::Error::Unsupported { reason } => unsupported(reason),
         other => other.into(),
     }
-}
-fn charge(count: usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
-    if count as u64 > limits.max_block_work
-        || (count as u64).saturating_mul(PACKET_CHARGE) > limits.max_index_bytes
-    {
-        Err(Error::LimitExceeded {
-            limit: coreav_mkv::LimitKind::IndexBytes,
-            offset: 0,
-        })
-    } else {
-        Ok(())
-    }
-}
-fn charge_next(total: &mut usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
-    *total = total.checked_add(1).ok_or_else(overflow)?;
-    charge(*total, limits)
 }
 
 #[cfg(test)]

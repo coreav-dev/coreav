@@ -1593,7 +1593,13 @@ fn an_output_of_too_many_packets_is_refused_before_it_is_encoded() {
             ..options()
         };
         let mut source = SliceSource::new(&audio);
-        packets_fit(&mut source, &options, encoded, &Limits::default(), &limits)
+        packets_fit(
+            &mut source,
+            &options,
+            &[encoded],
+            &Limits::default(),
+            &limits,
+        )
     };
     assert!(fits(vec![0], 2).is_ok());
     assert!(fits(Vec::new(), 6).is_ok());
