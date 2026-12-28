@@ -1709,7 +1709,7 @@ options retain their existing gates.
 
 ### Matroska sources at FFmpeg's rate
 
-Matroska stores times in milliseconds, so the frames of a 24, 30 or
+Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
 30000/1001 frames a second film are not evenly spaced. FFmpeg finds the
 stream's rate and gives every frame of the output a number at that rate.
 `coreav ffmpeg` does the same for a libx264 encode of one Matroska or WebM
@@ -1720,27 +1720,45 @@ rate" in [`frame-output.md`](frame-output.md)):
   headers give.
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
-  the source stays a gap. A frame more than 0.6 frames too early for the next
-  number is left out. Only with `-r` is a frame written again to fill numbers.
+  the source stays a gap. A frame that ends more than 0.6 frames before the
+  next free number is left out. Only with `-r` is a frame written again to fill
+  numbers.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
-  doubled until it reaches 10,000, and in Matroska each time is rounded to a
-  millisecond once, so times do not drift from the sound.
+  doubled until it reaches 10,000. The Matroska output counts in milliseconds,
+  the format's default, and each time is rounded to one once, so times do not
+  drift from the sound.
 - With B-frames, a gap comes later in the decode times by as many frames as
   the encoder reorders.
 
 `TranscodeOptions::numbered` carries the numbers, and `FrameClock` gives the
 rate and the frames' durations to the writers.
 
-The length of a Matroska output is the end of its last packet. A copied AAC
-packet without a duration counts as one AAC frame. The opt-in native H.264
-encoder gets the same numbers, and leaves `-r` to the external one.
+The length of a Matroska output is the end of its last packet. Where a copied
+AAC, Opus, Vorbis or FLAC packet states no duration, its first bytes and the
+track's configuration tell it. The opt-in native H.264 encoder gets the same
+numbers, and leaves `-r` to the external one.
+
+With `-frames:v`, encoded AAC ends with a whole encoder frame. Such frames
+count the samples the encoder gets, so behind a pause in the sound they start
+at other times than whole frames from the start would, and a frame begun
+before the pause goes on after it. Copied audio with a seek or limit is
+refused, as for MP4 sources.
+
+A sound track without packets tells nothing of where the file starts. The last
+file of `-f segment` can have one.
 
 Some sources keep the rules for MP4 sources: `-fps_mode passthrough`, a file
 whose rate is not known, two frames with one time, and an H.264 stream whose
-headers state another rate than the one found. A video of unknown rate that
-does not start at time 0 is refused.
+headers state another rate than the one found. So does a file with video
+frames before time 0, as `-avoid_negative_ts disabled` writes: FFmpeg loses
+their times and works out others. A video of unknown rate that does not start at
+time 0 is refused.
+
+FFmpeg declares a Matroska sound track that gets no packet, because the sound
+is shorter than one encoder frame or its source track is empty. The writer has
+no such track, so these commands are refused too.
 
 A failed libx264 encode of one Matroska file goes to the fallback, because
 frames that were refused before are now decoded. An output to Matroska of more
@@ -1752,6 +1770,10 @@ Differences from the pinned FFmpeg that remain:
 - FFmpeg drops the only frame of some one-frame files whose times are far from
   the file's start. CoreAV keeps it.
 - A Matroska output of one or two frames can be read back with another rate.
+- Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
+  time that Matroska states, so its file can be up to one frame shorter.
+- After `-ss` before `-i`, FFmpeg can lose the first second or so of the sound,
+  in files cut by stream copy and in whole files. CoreAV keeps it.
 - With B-frames and a gap among the first four frames, an MP4 edit can be
   1 ms longer or shorter.
 
