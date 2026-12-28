@@ -34,6 +34,7 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
         || encoding.level.is_some()
         || encoding.filter.is_some()
         || encoding.size.is_some()
+        || command.frames.rate.is_some()
         || encoding
             .pixel_format
             .as_deref()

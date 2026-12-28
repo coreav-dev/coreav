@@ -240,11 +240,12 @@ struct FrameTime {
     shown: Rational,
 }
 
-/// Whether FFmpeg finds no start time in the file and so counts times from
-/// 0: a Matroska file of one H.264 stream with fewer than eight packets, or,
-/// when frames are reordered, too few to fill the decoder's delay.
+/// Whether FFmpeg finds no start time of the video and so counts times from
+/// where the other streams start, or from 0: an H.264 stream in Matroska with
+/// fewer than eight packets, or, when frames are reordered, too few to fill
+/// the decoder's delay.
 fn start_unknown(report: &Report, video: &VideoStream) -> bool {
-    let [stream] = report.streams.as_slice() else {
+    let Some(stream) = report.streams.get(video.stream_index) else {
         return false;
     };
     let known_from = match reordering(stream).unwrap_or(0) {
@@ -254,6 +255,23 @@ fn start_unknown(report: &Report, video: &VideoStream) -> bool {
     video.container == Container::Matroska
         && video.stream.codec == coreav_decode::Codec::H264
         && video.packets.len() < known_from
+}
+
+/// Where the file starts for FFmpeg, in seconds.
+fn decoded_start(report: &Report, video: &VideoStream) -> Rational {
+    if start_unknown(report, video) {
+        let others = report.streams.iter().enumerate();
+        return others
+            .filter(|(index, _)| *index != video.stream_index && !report.unstarted.contains(index))
+            .filter_map(|(_, stream)| super::entry_micros(&stream.entries, "start_time"))
+            .min()
+            .and_then(|us| Rational::new(us, 1_000_000))
+            .unwrap_or(Rational::from_int(0));
+    }
+    report
+        .decoded_start
+        .and_then(|us| Rational::new(us.into(), 1_000_000))
+        .unwrap_or_else(|| input_start(report))
 }
 
 /// Whether FFmpeg splits the packets into frames, which loses the durations
@@ -477,6 +495,146 @@ fn frame_times(
     Some(Some(times))
 }
 
+/// The most frames that an encode writes again to keep `-r`.
+#[cfg(feature = "transcode")]
+const MAX_REPEATED: u64 = 1_000_000;
+
+/// The places of a video's frames in an encode.
+#[cfg(feature = "transcode")]
+struct Places {
+    /// By packet.
+    frames: Vec<Option<coreav_transcode::Place>>,
+    /// How many more frames the output takes.
+    left: u64,
+}
+
+#[cfg(feature = "transcode")]
+impl Places {
+    /// Writes the frame of packet `index` that many `times` from `number` on.
+    fn write(&mut self, index: usize, number: i128, lasts: i128, times: u64) -> Option<()> {
+        let times = times.min(self.left);
+        self.left = self.left.checked_sub(times)?;
+        let times = u32::try_from(times).ok()?;
+        match self.frames.get_mut(index)? {
+            _ if times == 0 => {}
+            Some(place) => place.times = place.times.checked_add(times)?,
+            place => {
+                *place = Some(coreav_transcode::Place {
+                    number: u32::try_from(number).ok()?,
+                    lasts: u32::try_from(lasts).ok()?,
+                    times,
+                });
+            }
+        }
+        Some(())
+    }
+
+    /// Whether every sample's duration fits the 32 bits that MP4 has for it.
+    fn fit(&self, rate: coreav_transcode::encoder::FrameRate) -> bool {
+        // The writer's timescale is less than twice this many times the rate's.
+        let scale = 20_000_u64.div_ceil(u64::from(rate.num).max(1));
+        let longest = u64::from(u32::MAX) / u64::from(rate.den).max(1) / scale;
+        let mut places: Vec<_> = self.frames.iter().flatten().collect();
+        places.sort_unstable_by_key(|place| place.number);
+        places.windows(2).all(|pair| match pair {
+            [a, b] => u64::from(b.number.abs_diff(a.number)) <= longest,
+            _ => true,
+        }) && places.iter().all(|place| u64::from(place.lasts) <= longest)
+    }
+}
+
+/// The rate at which FFmpeg encodes the frames of a Matroska file, and the
+/// output frame that each becomes. `None` when the rate is not known, no
+/// frame is left, or a number is out of range, and where the frames' own times
+/// are kept.
+#[cfg(feature = "transcode")]
+pub(super) fn numbered(
+    command: &Command,
+    report: &Report,
+    video: &VideoStream,
+) -> Option<coreav_transcode::Numbered> {
+    if video.container != Container::Matroska
+        || command.encoding.passthrough
+        || !video.warnings.is_empty()
+        // FFmpeg loses the times of such frames and works out others.
+        || video.packets.iter().any(|packet| packet.pts < 0)
+    {
+        return None;
+    }
+    let stream = report.streams.get(video.stream_index);
+    let stated = stated_rate(video);
+    let listed = stream
+        .filter(|_| !report.guessed_rates.contains(&video.stream_index))
+        .and_then(|stream| stream.decoded_rate(stated));
+    let source_rate = match listed {
+        Some((num, den)) => Rational::new(i128::from(num), den)?,
+        // Where the stated rate is another one, FFmpeg's guess can be either.
+        None => times_rate(video).ok()?.filter(|rate| {
+            stated.is_none_or(|(num, den)| Rational::new(i128::from(num), den) == Some(*rate))
+        })?,
+    };
+    let rate = command.frames.rate.unwrap_or(source_rate);
+    let terms = coreav_transcode::encoder::FrameRate {
+        num: u32::try_from(rate.num).ok()?,
+        den: u32::try_from(rate.den).ok()?,
+    };
+    let start = decoded_start(report, video);
+    let start_pts = stream.and_then(Stream::start_pts);
+    let times = frame_times(video, start, start_pts, source_rate, stated, false)??;
+    let (input, output) = windows(command, video.time_base)?;
+    let span = output_span(command)?;
+    let alone = report.streams.len() == 1;
+    let mut pacer = Pacer::new(video.time_base, rate, input, output, span, alone)?;
+    pacer.keep_early();
+    let mut shown: Vec<_> = (video.packets.iter().enumerate())
+        .filter(|(_, packet)| packet.presented)
+        .map(|(index, packet)| (packet.pts, index))
+        .collect();
+    shown.sort_unstable();
+    let most = MAX_REPEATED.saturating_add(u64::try_from(shown.len()).ok()?);
+    let mut places = Places {
+        frames: vec![None; video.packets.len()],
+        left: command.frames.limit.unwrap_or(u64::MAX).min(most),
+    };
+    let mut before = None;
+    for (pts, index) in shown {
+        if places.left == 0 || pacer.done() {
+            break;
+        }
+        // Which of two frames of one time FFmpeg takes for the first is not
+        // known.
+        let [time] = times.get(&pts)?.as_slices().0 else {
+            return None;
+        };
+        if command.frames.rate.is_none() {
+            if let Some((number, lasts)) = pacer.number(time.start, time.duration)? {
+                places.write(index, number, lasts, 1)?;
+            }
+        } else if let Some(writes) = pacer.take(time.start, time.duration)? {
+            // The first frame also stands for the time before it.
+            let previous = before.unwrap_or(index);
+            places.write(previous, writes.number, 1, writes.previous)?;
+            let number = writes.number.checked_add(writes.previous.into())?;
+            places.write(index, number, 1, writes.current)?;
+            before = Some(index);
+        }
+    }
+    if let Some(last) = before {
+        let number = pacer.next_number();
+        places.write(last, number, 1, pacer.finish()?)?;
+    }
+    if places.left == 0 && command.frames.limit.is_none_or(|limit| limit > most) {
+        return None;
+    }
+    let micros = ticks(start, Rational::new(1, 1_000_000)?)?;
+    let any = places.frames.iter().any(Option::is_some);
+    (any && places.fit(terms)).then_some(coreav_transcode::Numbered {
+        rate: terms,
+        origin_us: i64::try_from(micros).ok()?,
+        frames: places.frames,
+    })
+}
+
 pub(super) fn write(
     command: &Command,
     stream: usize,
@@ -535,14 +693,7 @@ pub(super) fn write(
             "frame-rate selection with a delayed video start",
         ));
     }
-    let start = if start_unknown(report, &video) {
-        Rational::from_int(0)
-    } else {
-        report
-            .decoded_start
-            .and_then(|us| Rational::new(us.into(), 1_000_000))
-            .unwrap_or_else(|| input_start(report))
-    };
+    let start = decoded_start(report, &video);
     let start_pts = report.streams.get(stream).and_then(Stream::start_pts);
     let delay = report.streams.get(stream).and_then(reordering).unwrap_or(0);
     let times = checked(frame_times(
@@ -566,6 +717,9 @@ pub(super) fn write(
     ))?;
     if each_once {
         pacer.write_each_once();
+    }
+    if video.container == Container::Matroska {
+        pacer.keep_early();
     }
     let skipped = skipped_leading(&video, &mut source, options.decode_limits.max_packet_bytes);
     let choice = Choice {
@@ -888,6 +1042,7 @@ impl Choice {
         let previous = if self.any { writes.previous } else { 0 };
         self.any = true;
         Ok(Some(Writes {
+            number: writes.number,
             previous,
             current: (writes.previous.saturating_sub(previous)).saturating_add(writes.current),
         }))

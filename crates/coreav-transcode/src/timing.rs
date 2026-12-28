@@ -87,6 +87,54 @@ pub fn sample_times_reordered(
     last_duration: u64,
     reorder: Option<u32>,
 ) -> Result<Vec<SampleTime>, Error> {
+    let pts = presentation_times(presented, order)?;
+    // The largest reorder lead; 0 for an empty list.
+    let delta = presented
+        .iter()
+        .zip(&pts)
+        .map(|(t, p)| i128::from(*t) - i128::from(*p))
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let declared = reorder
+        .and_then(|r| usize::try_from(r).ok())
+        .and_then(|r| Some(i128::from(*presented.get(r)?) - i128::from(*presented.first()?)))
+        .unwrap_or(0);
+    let delta = delta.max(declared);
+    let decode = presented.iter().map(|time| i128::from(*time) - delta);
+    samples(&decode.collect::<Vec<_>>(), &pts, last_duration)
+}
+
+/// [`sample_times`] as the pinned FFmpeg has them for libx264's output: sample
+/// `k` is decoded when the frame `reorder` places before it in presentation
+/// order is shown, and the first `reorder` samples as far before the first
+/// frame as they are before the one at `reorder`. Unlike [`sample_times`], a
+/// gap between frames then comes `reorder` samples later in the decode times.
+/// A stream too short for that, or that reorders more, gets
+/// [`sample_times_reordered`]'s.
+pub fn sample_times_delayed(
+    presented: &[i64],
+    order: &[u64],
+    last_duration: u64,
+    reorder: u32,
+) -> Result<Vec<SampleTime>, Error> {
+    let pts = presentation_times(presented, order)?;
+    let delay = usize::try_from(reorder).unwrap_or(usize::MAX);
+    if let (Some(first), Some(shown)) = (presented.first(), presented.get(delay)) {
+        let lead = i128::from(*shown) - i128::from(*first);
+        let before = presented.iter().take(delay);
+        let before = before.map(|time| i128::from(*time) - lead);
+        let rest = presented.iter().map(|time| i128::from(*time));
+        let decode: Vec<_> = before.chain(rest).take(presented.len()).collect();
+        if decode.iter().zip(&pts).all(|(d, p)| *d <= i128::from(*p)) {
+            return samples(&decode, &pts, last_duration);
+        }
+    }
+    sample_times_reordered(presented, order, last_duration, Some(reorder))
+}
+
+/// The presentation time of each picture in decode order.
+fn presentation_times(presented: &[i64], order: &[u64]) -> Result<Vec<i64>, Error> {
     if presented.len() != order.len() {
         return Err(Error::LengthMismatch);
     }
@@ -108,26 +156,16 @@ pub fn sample_times_reordered(
             .ok_or(Error::NotAPermutation)?;
         pts.push(*time);
     }
-    // The largest reorder lead; 0 for an empty list.
-    let delta = presented
-        .iter()
-        .zip(&pts)
-        .map(|(t, p)| i128::from(*t) - i128::from(*p))
-        .max()
-        .unwrap_or(0)
-        .max(0);
-    let declared = reorder
-        .and_then(|r| usize::try_from(r).ok())
-        .and_then(|r| Some(i128::from(*presented.get(r)?) - i128::from(*presented.first()?)))
-        .unwrap_or(0);
-    let delta = delta.max(declared);
-    let mut out = Vec::with_capacity(presented.len());
-    for (k, (&time, &pts)) in presented.iter().zip(&pts).enumerate() {
-        let dts = i128::from(time) - delta;
-        let duration = match presented.get(k + 1) {
-            Some(&next) => {
-                u64::try_from(i128::from(next) - i128::from(time)).map_err(|_| Error::Overflow)?
-            }
+    Ok(pts)
+}
+
+/// The samples of these decode times, which increase and are never past the
+/// presentation times.
+fn samples(decode: &[i128], pts: &[i64], last_duration: u64) -> Result<Vec<SampleTime>, Error> {
+    let mut out = Vec::with_capacity(decode.len());
+    for (k, (&dts, &pts)) in decode.iter().zip(pts).enumerate() {
+        let duration = match decode.get(k + 1) {
+            Some(&next) => u64::try_from(next - dts).map_err(|_| Error::Overflow)?,
             None => last_duration,
         };
         out.push(SampleTime {
@@ -187,6 +225,28 @@ mod tests {
         assert_eq!(pts, [100, 200, 140, 160]);
         assert_eq!(offsets, [40, 100, 20, 0]);
         assert_eq!(durations, [40, 20, 40, 40]);
+    }
+
+    #[test]
+    fn a_gap_comes_later_in_delayed_decode_times() {
+        // Frames 40 apart, with a gap of 120 before the last.
+        let presented = [0, 40, 80, 120, 240];
+        let order = [0, 2, 1, 4, 3];
+        let decode = |times: Vec<SampleTime>| times.iter().map(|t| t.dts).collect::<Vec<_>>();
+        let times = sample_times_delayed(&presented, &order, 40, 1).unwrap();
+        assert_eq!(times.last().unwrap().duration, 40);
+        assert_eq!(decode(times), [-40, 0, 40, 80, 120]);
+        let moved = sample_times(&presented, &order, 40).unwrap();
+        assert_eq!(decode(moved), [-120, -80, -40, 0, 120]);
+        // More reordering than declared, and a stream too short for a delay.
+        let order = [4, 0, 1, 2, 3];
+        let expected = sample_times(&presented, &order, 40);
+        assert_eq!(sample_times_delayed(&presented, &order, 40, 0), expected);
+        let expected = sample_times(&presented[..2], &[0, 1], 40);
+        assert_eq!(
+            sample_times_delayed(&presented[..2], &[0, 1], 40, 2),
+            expected
+        );
     }
 
     #[test]

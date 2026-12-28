@@ -81,9 +81,28 @@ pub struct Replacement<'a, R> {
     /// source's edit list does not move them, and no presentation time may
     /// be negative.
     pub own_timeline: Option<OwnEnd>,
+    /// `Some` when the sample times and [`Self::last_duration`] are counted
+    /// in frames of a constant rate instead of the source's units (Matroska
+    /// sources only).
+    pub clock: Option<FrameClock<'a>>,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,
+}
+
+/// A clock of `num / den` frames a second: its times are in units of
+/// `1 / num` seconds, and each is a multiple of `den`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameClock<'a> {
+    /// The frame rate's numerator, above 0.
+    pub num: u32,
+    /// The frame rate's denominator, above 0.
+    pub den: u32,
+    /// How long the frame of each of [`Replacement::samples`] lasts, above 0.
+    pub durations: &'a [u32],
+    /// The source's time at the clock's 0, in nanoseconds. The output starts
+    /// there: the times of its copied streams count from it.
+    pub origin_ns: i64,
 }
 
 /// Where the presentation of a [`Replacement::own_timeline`] ends.
@@ -157,6 +176,19 @@ pub(crate) fn validate<R: Source>(
             limit: LimitKind::BoxBytes,
             offset: 0,
         });
+    }
+    if replacement
+        .clock
+        .is_some_and(|clock| clock.num == 0 || clock.den == 0)
+    {
+        return Err(unsupported("a replacement with a frame rate of 0"));
+    }
+    if replacement.clock.is_some_and(|clock| {
+        clock.durations.len() != replacement.samples.len() || clock.durations.contains(&0)
+    }) {
+        return Err(unsupported(
+            "a replacement without the duration of every frame",
+        ));
     }
     let kind = entry
         .get(4..8)

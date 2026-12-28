@@ -316,6 +316,12 @@ fn remux<S: Source, R: Source, W: Write>(
         mut audio,
     } = replacements;
     let replaced_codec = match replacement.as_mut() {
+        Some(r) if r.clock.is_some() => {
+            return Err(Error::Unsupported {
+                reason: "a replacement with a frame rate in an MP4 source",
+            }
+            .into());
+        }
         Some(r) => Some(validate(r, limits)?),
         None => None,
     };

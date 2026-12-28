@@ -557,8 +557,8 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, or
-/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
+/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, of
+/// an H.264 encode of a Matroska source, or of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
 /// time limit, and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
@@ -614,11 +614,21 @@ fn left_to_ffmpeg(
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
+    if failure.is_strict_safe() {
+        return None;
+    }
+    if read.is_some_and(|reports| encodes_matroska(command, reports)) {
+        return Some(if failure.is_timeout() {
+            "an encode of a Matroska source that takes over an hour"
+        } else {
+            "an encode of a Matroska source that fails"
+        });
+    }
     let handed = command.realtime
         || command.encoding.constrains()
         || command.muxer == Muxer::Flv
         || command.hls.is_some();
-    if !handed || failure.is_strict_safe() {
+    if !handed {
         return None;
     }
     Some(if read.is_none() {
@@ -627,6 +637,27 @@ fn left_to_ffmpeg(
         "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
         "-re, -g, a profile, a level, or FLV or HLS output that fails"
+    })
+}
+
+/// Whether `command` encodes the video of one Matroska file to H.264 in MP4 or
+/// Matroska.
+fn encodes_matroska(command: &Command, reports: &[Report]) -> bool {
+    let [report] = reports else {
+        return false;
+    };
+    if format_name(report) != Some("matroska,webm")
+        || !matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
+    {
+        return false;
+    }
+    let (streams, ranges) = input_streams(reports);
+    select_sources(command, &streams, &ranges).is_ok_and(|selected| {
+        let output: Vec<(usize, &Stream)> = selected
+            .iter()
+            .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+            .collect();
+        codecs(command, &output).contains(&Some(Codec::Libx264))
     })
 }
 
@@ -962,13 +993,10 @@ fn plan_and_write(
         let encoder = encode::encoder(transcode, strict_safe)?;
         return encode::write_inner(
             &command,
+            report,
             transcode,
             encoder,
             strict_safe,
-            transcode
-                .audio
-                .first()
-                .and_then(|&stream| report.streams.get(stream)),
             capture,
             #[cfg(feature = "native-h264-encoder")]
             attempt,
@@ -1222,7 +1250,10 @@ pub fn plan(
 ) -> Result<Job, Refusal> {
     if command.frames.limit.is_some()
         && !command.muxer.frames()
-        && format_name(report) != Some("mov,mp4,m4a,3gp,3g2,mj2")
+        && !matches!(
+            format_name(report),
+            Some("mov,mp4,m4a,3gp,3g2,mj2" | "matroska,webm")
+        )
     {
         return Err(Refusal::not_native(
             "image and raw-video options on another output",
@@ -1412,7 +1443,7 @@ pub fn plan(
         .filter_map(|i| streams.get(*i).map(|s| (*i, s)))
         .collect();
     let decided = codecs(command, &output);
-    if command.frames.limit.is_some()
+    if (command.frames.limit.is_some() || command.frames.rate.is_some())
         && !command.muxer.frames()
         && (!decided.contains(&Some(Codec::Libx264)) || decided.contains(&Some(Codec::Ffv1)))
     {
@@ -2042,8 +2073,14 @@ fn transcode_job(
             "H.264 video in WebM (WebM permits VP8, VP9 or AV1)",
         ));
     }
-    if command.input_until.is_some() || command.until.is_some() {
+    let matroska = container == Container::Matroska;
+    if (command.input_until.is_some() || command.until.is_some()) && !matroska {
         return Err(Refusal::not_native("-to while encoding"));
+    }
+    if command.frames.rate.is_some() && (!matroska || command.encoding.passthrough) {
+        return Err(Refusal::not_native(
+            "-r while encoding from another source than Matroska",
+        ));
     }
     if command.input_seek.is_some() && command.seek.is_some() {
         return Err(Refusal::not_native(
@@ -2066,6 +2103,7 @@ fn transcode_job(
         ));
     }
     if !command.encoding.passthrough
+        && !matroska
         && output
             .iter()
             .any(|(i, s)| i == video && int(s, "start_pts") != 0)
@@ -2150,7 +2188,10 @@ fn transcode_job(
             ));
         }
     };
-    if (command.input_seek.is_some() || command.seek.is_some()) && !starts_at_zero(report) {
+    if (command.input_seek.is_some() || command.seek.is_some())
+        && !matroska
+        && !starts_at_zero(report)
+    {
         return Err(Refusal::not_native(
             "seeking while encoding in an input that does not start at time 0",
         ));
@@ -2224,8 +2265,8 @@ fn shape<T: std::str::FromStr>(video: &Stream) -> Option<(T, T)> {
 }
 
 /// The refusals of an encode that `-ss` starts late, or `-frames:v` or `-t`
-/// ends early, where it would not start or end as `ffmpeg` does: outside
-/// MP4 output from an ISO source, beside audio other than one aac encode or,
+/// ends early, where it would not start or end as `ffmpeg` does: from an ISO
+/// source to other than MP4, beside audio other than one aac encode or,
 /// without a frame limit, one libmp3lame encode, with more than one limit,
 /// with an input `-t` beside an output `-ss`, with `-fps_mode passthrough`,
 /// with a seek before the start, or with a limit that keeps nothing.
@@ -2238,19 +2279,17 @@ fn limit_admission(
     let refuse = |why: &'static str| Err(Refusal::not_native(why));
     let limits = [
         command.frames.limit.is_some(),
-        command.duration.is_some(),
-        command.input_duration.is_some(),
+        command.duration.is_some() || command.until.is_some(),
+        command.input_duration.is_some() || command.input_until.is_some(),
     ];
     if limits.iter().filter(|given| **given).count() > 1 {
         return refuse("more than one of -frames:v, -t and an input -t while encoding");
     }
-    if command.input_duration.is_some() && command.seek.is_some() {
+    if limits[2] && command.seek.is_some() {
         return refuse("an input -t beside an output -ss while encoding");
     }
-    if command.muxer != Muxer::Mp4 || container != Container::Isobmff {
-        return refuse(
-            "a seek, frame limit or time limit on an encode other than MP4 from an MP4 source",
-        );
+    if command.muxer != Muxer::Mp4 && container != Container::Matroska {
+        return refuse("a seek, frame limit or time limit on an encode from MP4 to Matroska");
     }
     if command.encoding.passthrough {
         return refuse("a seek, frame limit or time limit with -fps_mode passthrough");
@@ -3952,9 +3991,43 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_h264_encode_of_a_matroska_source_goes_to_ffmpeg() {
+        use coreav_decode::{Error, ErrorKind};
+        let report = |format: &str| Report {
+            streams: [StreamKind::Video, StreamKind::Audio].map(assumed).into(),
+            format: vec![("format_name", Value::Str(format.to_owned()))],
+            ..Report::default()
+        };
+        for (line, format, expected) in [
+            ("-i in -c:v libx264 out.mp4", "matroska,webm", true),
+            (
+                "-i in -c:v libx264 -c:a copy out.mkv",
+                "matroska,webm",
+                true,
+            ),
+            ("-i in out.mp4", "matroska,webm", true),
+            ("-i in -c:v copy -c:a aac out.mp4", "matroska,webm", false),
+            (
+                "-i in -c:v libx264 out.mp4",
+                "mov,mp4,m4a,3gp,3g2,mj2",
+                false,
+            ),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words).ok().unwrap();
+            for kind in [ErrorKind::Timeout, ErrorKind::Limit] {
+                let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "")));
+                let reason = left_to_ffmpeg(&command, Some(&[report(format)]), &failure);
+                assert_eq!(reason.is_some(), expected, "{line} {format} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
     fn input_seek_preflight_refuses_unpreserved_context() {
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
@@ -4068,6 +4141,7 @@ mod tests {
     fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
@@ -4167,6 +4241,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Audio,
@@ -4264,6 +4339,7 @@ mod tests {
         };
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,
@@ -4328,6 +4404,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,

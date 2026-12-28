@@ -944,6 +944,7 @@ impl Output {
         self.at = self.at.saturating_add_signed(samples);
         if wanted != 0 {
             sink.jump(wanted)?;
+            self.wanted = sink.wanted();
         }
         Ok(())
     }

@@ -28,6 +28,7 @@ mod meta;
 mod packets;
 mod planning;
 mod reader;
+pub mod samples;
 mod scan;
 mod schema;
 mod segment;
