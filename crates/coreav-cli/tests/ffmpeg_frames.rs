@@ -1605,7 +1605,7 @@ fn a_window_that_ends_by_its_start_writes_nothing_as_in_the_pinned_ffmpeg() {
                             .args(output)
                             .output()
                             .unwrap();
-                        assert_eq!(std::fs::read(&kept).unwrap(), b"kept", "{command:?}");
+                        assert!(std::fs::read(&kept).unwrap() == b"kept", "{command:?}");
                         ended
                     };
                     let reference = run(&mut Command::new(f.oracle.ffmpeg()));
