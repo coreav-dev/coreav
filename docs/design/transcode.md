@@ -1881,7 +1881,15 @@ Differences from the pinned FFmpeg that remain:
 
 - FFmpeg drops the only frame of some one-frame files whose times are far from
   the file's start. CoreAV keeps it.
-- A Matroska output of one or two frames can be read back with another rate.
+- Where a file has only one or two frames and its sound starts after them,
+  FFmpeg can take the start of the sound for the start of the file and write
+  no video. CoreAV writes the frames.
+- A Matroska output of one or two frames can be read back with another rate, and
+  so with another duration of its first frame. The sources found state 5 frames
+  a second.
+- FFmpeg writes the length of each stream of a Matroska output as a `DURATION`
+  tag. CoreAV doesn't. The packets, their times and the length of the file are
+  the same.
 - Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
   time that Matroska states, so its file can be up to one frame shorter.
 - Where a file ends in the middle of a copied sound packet, FFmpeg's Matroska
