@@ -4572,6 +4572,12 @@ fn cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         };
         run(&ffprobe_bin, &args).lines().map(read).collect()
     };
+    let list = |file: &str| {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"chpl")?;
+        let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap());
+        Some(bytes[at..at + size as usize - 4].to_vec())
+    };
     // The options, how far before the requested start the cut starts, and
     // how many chapters it has.
     for (input, options, lead, count) in [
@@ -4599,6 +4605,10 @@ fn cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         assert_eq!(mine.len(), count, "{case}: {mine:?}");
         if lead < 0.9 {
             assert_eq!(theirs.len(), count, "{case}: {theirs:?}");
+        }
+        // FFmpeg's list of a late file can be a microsecond off its track.
+        if lead == 0.0 && input != "late.mp4" {
+            assert_eq!(list("mine.mp4"), list("theirs.mp4"), "{case}");
         }
         for (n, (a, b)) in mine.iter().zip(&theirs).enumerate() {
             let near = |a: f64, b: f64| (a - b).abs() < 1e-4;
@@ -4659,6 +4669,10 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
             "-i av.mp4 -i {list}.txt {copy} {options} {output}"
         ));
     }
+    // Its chapters end before its video and audio start.
+    make(&format!(
+        "-itsoffset 3 -i av.mp4 -i whole.txt {copy} -copyts late.mp4"
+    ));
 
     let shown = |file: &str| {
         let entries = "stream=codec_type,codec_tag_string,time_base,start_time,duration,nb_frames:\
@@ -4699,18 +4713,36 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
             3,
         ),
         ("both.mp4", format!("{video} -c:a aac -t 1"), "mp4", 2),
+        ("both.mp4", format!("-map 0 {video} -c:a copy"), "mp4", 3),
+        ("late.mp4", "-c:v copy -c:a aac".into(), "mp4", 0),
         ("av.mp4", format!("{video} -c:a copy"), "mp4", 0),
         ("av.mp4", "-vn".into(), "mp3", 0),
     ] {
         let case = format!("-v error -y -i {input} {options}");
         let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
-        make(&format!("-y -i {input} {options} {theirs}"));
+        // FFmpeg counts the clock of a mapped chapter track too.
+        let reference = options.replace("-map 0", "-map 0 -dn");
+        make(&format!("-y -i {input} {reference} {theirs}"));
         run(bin().as_ref(), &format!("ffmpeg {case} {mine}"));
         let expected = shown(&theirs);
         assert_eq!(shown(&mine), expected, "{case}");
         let chapters = expected.iter().filter(|line| line.starts_with("chapter|"));
         assert_eq!(chapters.count(), count, "{case}: {expected:?}");
         assert_eq!(list(&mine), list(&theirs), "{case}");
+    }
+    // FFmpeg writes chapters into Ogg as tags, which CoreAV does not.
+    if cfg!(feature = "libopus") {
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-i", "both.mp4", "-vn", "-map_metadata", "-1"])
+            .args(["-c:a", "libopus", "out.ogg"])
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(4), "{result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains("chapters on an audio-only"), "{stderr}");
+        assert!(!dir.join("out.ogg").exists());
     }
 }
 

@@ -119,7 +119,11 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
     }
     super::non_pcm_audio_options(command, &output, &decided)?;
     let chapters = super::inputs_chapters(reports);
-    let chapters = super::encoded_chapters(command, chapters.list, &output);
+    let nero_list = chapters.nero_list;
+    let mut chapters = super::encoded_chapters(command, chapters.list, &output);
+    // The list of a late source goes even where all its chapters end before
+    // the start.
+    chapters.nero_list |= nero_list;
     if reports
         .iter()
         .any(|report| input_start(report).num < 0 || copy_origin(report).num < 0)

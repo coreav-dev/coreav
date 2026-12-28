@@ -194,7 +194,7 @@ pub enum Job {
         /// The timecode tracks to write, from an MP4 or MOV input.
         timecodes: Vec<StreamTimecode>,
         /// The chapters to write.
-        chapters: Vec<Chapter>,
+        chapters: Chapters,
         /// The input is Matroska or WebM.
         matroska: bool,
     },
@@ -1912,13 +1912,19 @@ pub fn plan(
     } else {
         Vec::new()
     };
+    let matroska = container == Container::Matroska;
+    let chapters = mp4_chapters(report, origin.unwrap_or(Rational::from_int(0)));
     Ok(Job::Remux {
         origin,
         left_out_covers: left_out_covers(report, &selected),
         timecodes,
-        chapters: mp4_chapters(report, origin.unwrap_or(Rational::from_int(0))),
+        chapters: Chapters {
+            // The list of an MP4 source that starts at 0 is copied as it is.
+            nero_list: matroska || origin.is_some(),
+            ..chapters.into_iter().collect()
+        },
         streams: tracks,
-        matroska: container == Container::Matroska,
+        matroska,
     })
 }
 
@@ -3231,9 +3237,10 @@ fn inputs_chapters(reports: &[Report]) -> Chapters {
         return Chapters::default();
     };
     let origin = copy_origin(report);
+    let first = reports.first().is_some_and(|r| std::ptr::eq(r, report));
     Chapters {
         // The first input's list is copied as it is stored, from its time 0.
-        nero_list: origin.num != 0,
+        nero_list: origin.num != 0 || !first,
         ..mp4_chapters(report, origin).into_iter().collect()
     }
 }
@@ -3435,7 +3442,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         return Ok(Job::Remux {
             left_out_covers: left_out_covers(first, &first_streams),
             timecodes: timecodes(reports, mapped.into_iter()),
-            chapters: chapters.list,
+            chapters,
             streams: first_streams,
             matroska: false,
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
@@ -3879,11 +3886,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 on_unsupported: OnUnsupported::Fail,
                 left_out_covers: left_out_covers.clone(),
                 timecodes: timecodes.clone(),
-                chapters: Chapters {
-                    // The source's list is copied as it is stored.
-                    nero_list: origin.is_some(),
-                    ..chapters.iter().cloned().collect()
-                },
+                chapters: chapters.clone(),
                 ..RemuxOptions::default()
             };
             crate::remux::run(input, &options, &allowlist, out)
@@ -3899,10 +3902,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
                 drop_video: false,
-                chapters: Chapters {
-                    nero_list: true,
-                    ..chapters.iter().cloned().collect()
-                },
+                chapters: chapters.clone(),
                 ffmpeg_brands: true,
             };
             coreav_isobmff_write::remux_matroska_compatible(
@@ -4133,6 +4133,21 @@ mod tests {
         assert_eq!(read, Some((u64::MAX, 71_428_571, 285_714_286)));
         assert_eq!(times("1/1000", -1, 5), None);
         assert_eq!(times("1/1000", 5, 4), None);
+    }
+
+    /// A Matroska tag of a chapter can name its title in capitals.
+    #[test]
+    fn a_chapter_s_title_is_found_in_any_case() {
+        for name in ["title", "TITLE"] {
+            let chapter = SourceChapter {
+                id: 0,
+                start_ns: 0,
+                end_ns: 1,
+                tags: vec![(name.to_owned(), "a".to_owned())],
+                shared_tags: Default::default(),
+            };
+            assert_eq!(mp4_chapter(&chapter).title.as_deref(), Some("a"));
+        }
     }
 
     /// The start of a stream and of its file can round to different

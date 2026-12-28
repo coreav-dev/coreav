@@ -1058,7 +1058,7 @@ pub(crate) mod tests {
         let second = 1_000_000_000;
         let chapter = |n: u64| SourceChapter {
             id: n,
-            start_ns: n * second,
+            start_ns: n * second + 500_000,
             end_ns: (n + 1) * second + 499_999,
             tags: vec![("title".into(), format!("T{n}\0cut"))],
             shared_tags: None,
@@ -1070,9 +1070,9 @@ pub(crate) mod tests {
         let two = metadata(&info, &[], &[chapter(0), chapter(1)]).unwrap();
         let frames = [
             &b"CTOC\0\0\0\x0e\0\0toc\0\x03\x02ch0\0ch1\0"[..],
-            b"CHAP\0\0\0\x22\0\0ch0\0\0\0\0\0\0\0\x03\xe8\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"CHAP\0\0\0\x22\0\0ch0\0\0\0\0\x01\0\0\x03\xe8\xff\xff\xff\xff\xff\xff\xff\xff",
             b"TIT2\0\0\0\x04\0\0\x03T0\0",
-            b"CHAP\0\0\0\x22\0\0ch1\0\0\0\x03\xe8\0\0\x07\xd0\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"CHAP\0\0\0\x22\0\0ch1\0\0\0\x03\xe9\0\0\x07\xd0\xff\xff\xff\xff\xff\xff\xff\xff",
             b"TIT2\0\0\0\x04\0\0\x03T1\0",
             &[0; 10],
         ]
@@ -1083,7 +1083,7 @@ pub(crate) mod tests {
             .fold(0, |size, b| size << 7 | usize::from(*b));
         assert_eq!(size + 10, two.len());
 
-        for (chapters, tables) in [(255, 1), (256, 0)] {
+        for (chapters, tables) in [(255, 1), (256, 0), (300, 0)] {
             let listed: Vec<_> = (0..chapters).map(chapter).collect();
             let many = metadata(&info, &[], &listed).unwrap();
             assert_eq!(count(&many, b"CTOC"), tables);

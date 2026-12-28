@@ -785,6 +785,12 @@ fn copies_from_several_inputs_keep_the_chapters_of_the_first_with_any() {
         assert!(shown.status.success());
         String::from_utf8(shown.stdout).unwrap()
     };
+    let nero_list = |name: &str| {
+        let bytes = std::fs::read(inputs.path(name)).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"chpl")?;
+        let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap());
+        Some(bytes[at..at + size as usize - 4].to_vec())
+    };
     let every = ["-map", "0", "-map", "1", "-c", "copy"];
     let later = ["-map", "1:v", "-map", "1:a", "-c", "copy"];
     let mixed = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
@@ -802,6 +808,12 @@ fn copies_from_several_inputs_keep_the_chapters_of_the_first_with_any() {
             inputs.written(&names, options, "mine.mp4");
             let mine = chapters("mine.mp4");
             assert_eq!(mine, chapters("theirs.mp4"), "{names:?} {options:?}");
+            // The list of a first input that starts at 0 is copied as it is.
+            if names[0] == "none.mp4" || names[0] == "late.mp4" {
+                let list = nero_list("mine.mp4");
+                assert!(list.is_some(), "{names:?} {options:?}");
+                assert_eq!(list, nero_list("theirs.mp4"), "{names:?} {options:?}");
+            }
             for title in titles {
                 assert!(mine.contains(title), "{names:?} {options:?}: {mine}");
             }
