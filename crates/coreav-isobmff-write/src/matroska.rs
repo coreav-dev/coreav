@@ -1959,17 +1959,16 @@ fn stream_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxErro
 /// Audio times: each frame lasts what it decodes to (see [`Record::frame`]),
 /// unless the next frame's time is more than half a frame away
 /// from where this one ends (a pause, a lost frame, timestamps that do not
-/// follow the frames): then it lasts up to that time, rounded to the
-/// codec's quantum, at least one quantum, as Matroska's times are the
-/// presentation. Where the next frame starts earlier, as at a join of two
-/// recordings, a codec whose quantum is its frame has no whole one to give:
-/// the frame then lasts exactly up to that time, at least one tick. Frames
-/// whose duration is unknown last up to the next
-/// frame's time, rounded the same way.
+/// follow the frames, a join of two recordings that overlap): then it lasts
+/// up to that time, at least one tick, as Matroska's times are the
+/// presentation; for Opus in steps of 2.5 ms, at least one. Frames whose
+/// duration is unknown last up to the next frame's time in the same way.
 fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError> {
     let bad = |reason| MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason });
     let ts = plan.timescale;
     let q = i128::from(plan.quantum.max(1));
+    // An Opus packet lasts a multiple of 2.5 ms (RFC 6716 2.1.4).
+    let step = if plan.codec == Codec::Opus { q } else { 1 };
     let n = plan.samples.len();
     // Targets in media ticks of each frame's block time (before
     // CodecDelay); frames without one are spread evenly up to the next
@@ -2024,18 +2023,14 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
     let mut total = 0i128;
     for (k, record) in plan.samples.iter().enumerate() {
         let frame = (record.frame > 0).then(|| i128::from(record.frame));
-        let to_next = |next: i128| round_div(next - time, q).max(1) * q;
+        let to_next = |next: i128| round_div(next - time, step).max(1) * step;
         let duration = match (frame, targets.get(k + 1)) {
             (Some(f), Some(&next))
                 if !record.stated
                     && timed.get(k + 1) == Some(&true)
                     && (next - (time + f)).abs() * 2 > f =>
             {
-                if next < time + f && q >= f {
-                    (next - time).max(1)
-                } else {
-                    to_next(next)
-                }
+                to_next(next)
             }
             (Some(f), _) => f,
             (None, Some(&next)) => to_next(next),
