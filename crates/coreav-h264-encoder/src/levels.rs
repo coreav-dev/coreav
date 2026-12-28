@@ -766,8 +766,7 @@ impl Decision<'_> {
             position.index(),
         )? {
             Block::Raster { levels, skip } => {
-                let scanned = t::scan(levels)?;
-                estimate.coefficients(category, scanned.get(skip..).ok_or(Error::Internal)?);
+                estimate.packed_block(category, levels, kernels::pack(levels), skip);
             }
             Block::ChromaDc(levels) => estimate.coefficients(category, levels),
         }

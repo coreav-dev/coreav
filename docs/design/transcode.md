@@ -1765,7 +1765,7 @@ things differ between an FFmpeg encode to a file and the encoder commands of
   frames a second got a third of FFmpeg's bytes.
 
 `Constraints::ffmpeg_bitrate`, which every libx264 encode of `coreav ffmpeg`
-sets, changes the commands for `RateControl::Bitrate` only:
+sets, changes the commands for `RateControl::Bitrate`:
 
 - x264 writes Matroska (`--muxer mkv`), where the parameter sets stand in the
   track's `CodecPrivate`. `x264mkv::Reader` turns the output into the Annex B
@@ -1778,7 +1778,8 @@ sets, changes the commands for `RateControl::Bitrate` only:
 - With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
   written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
   libx264 never sets it. The reader clears the bit and keeps every other one;
-  an SPS that cannot be read is an encoder error.
+  an SPS that cannot be read is an encoder error. Encodes of raw RGB always
+  give x264 a rate, so x264 writes Matroska for them with every rate control.
 - FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
@@ -1828,8 +1829,8 @@ rate" in [`frame-output.md`](frame-output.md)):
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
-  next free number is left out. Only with `-r` is a frame written again to fill
-  numbers.
+  next free number is left out. Only with `-r` and for HLS output is a frame
+  written again to fill numbers.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
@@ -1881,7 +1882,15 @@ Differences from the pinned FFmpeg that remain:
 
 - FFmpeg drops the only frame of some one-frame files whose times are far from
   the file's start. CoreAV keeps it.
-- A Matroska output of one or two frames can be read back with another rate.
+- Where a file has only one or two frames and its sound starts after them,
+  FFmpeg can take the start of the sound for the start of the file and write
+  no video. CoreAV writes the frames.
+- A Matroska output of one or two frames can be read back with another rate, and
+  so with another duration of its first frame. The sources found state 5 frames
+  a second.
+- FFmpeg writes the length of each stream of a Matroska output as a `DURATION`
+  tag. CoreAV doesn't. The packets, their times and the length of the file are
+  the same.
 - Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
   time that Matroska states, so its file can be up to one frame shorter.
 - Where a file ends in the middle of a copied sound packet, FFmpeg's Matroska

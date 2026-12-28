@@ -3365,7 +3365,12 @@ mod tests {
 
     #[test]
     fn batched_probes_match_one_probe_at_a_time() {
-        let (width, height) = (48, 48);
+        compare_batched_probes((48, 48), (1, 1));
+        // The columns and rows of the picture and of the macroblock differ.
+        compare_batched_probes((48, 32), (2, 0));
+    }
+
+    fn compare_batched_probes((width, height): (usize, usize), (mx, my): (usize, usize)) {
         let mut reference = [
             FramePlane::new(width, height).unwrap(),
             FramePlane::new(width / 2, height / 2).unwrap(),
@@ -3412,8 +3417,8 @@ mod tests {
             list: 0,
             decision: &decision,
             border: Border::default(),
-            mx: 1,
-            my: 1,
+            mx,
+            my,
             previous: 0,
             colocated: None,
             hint: None,
@@ -3469,6 +3474,28 @@ mod tests {
                         kernels: None,
                         ..search.probing(part, predictor).unwrap()
                     };
+                    // Planes that end after one block, so that the kernel
+                    // refuses every batch.
+                    let planes = &scalar.planes[..(part.height - 1) * scalar.stride + part.width];
+                    let refused = Probing {
+                        kernels: crate::simd::Avx2::detect().map(|simd| {
+                            simd.probes(crate::simd::Area {
+                                source: scalar.source,
+                                source_stride: STRIDE,
+                                planes,
+                                stride: scalar.stride,
+                                shape: (part.width, part.height),
+                                starts: scalar.offsets.quarter,
+                                origin: scalar.offsets.origin,
+                                last: scalar.offsets.last,
+                                predictor: [predictor.x, predictor.y],
+                                rates: scalar.rates.rows().unwrap(),
+                                weight: scalar.weight,
+                            })
+                            .unwrap()
+                        }),
+                        ..search.probing(part, predictor).unwrap()
+                    };
                     for reach in [40, 9000] {
                         let mut mv = || Mv {
                             x: (next() % (2 * reach)) as i32 - reach as i32,
@@ -3476,14 +3503,22 @@ mod tests {
                         };
                         let mvs = [mv(), mv(), mv(), mv()];
                         assert_eq!(vector.keys(mvs), scalar.keys(mvs));
+                        assert_eq!(refused.keys(mvs), scalar.keys(mvs));
+                        if let Some(kernels) = &refused.kernels {
+                            assert_eq!(
+                                kernels.keys([mvs.map(|mv| mv.x), mvs.map(|mv| mv.y)]),
+                                None
+                            );
+                        }
                         let (origin, mut a, mut b) = (mv(), Best::default(), Best::default());
+                        let mut c = Best::default();
                         for step in [1, 2, 4] {
                             for batches in [&HEXAGON[..], &CROSS, &SQUARE] {
-                                assert_eq!(
-                                    vector.ring(origin, step, batches, &mut a),
-                                    scalar.ring(origin, step, batches, &mut b)
-                                );
+                                let want = scalar.ring(origin, step, batches, &mut b);
+                                assert_eq!(vector.ring(origin, step, batches, &mut a), want);
                                 assert_eq!(a.ranked, b.ranked);
+                                assert_eq!(refused.ring(origin, step, batches, &mut c), want);
+                                assert_eq!(c.ranked, b.ranked);
                             }
                         }
                     }

@@ -178,14 +178,7 @@ impl Files {
                 object.as_object_mut().unwrap().remove(*name);
             }
             if let Some(tags) = object.get_mut("tags").and_then(Value::as_object_mut) {
-                for name in [
-                    "encoder",
-                    "major_brand",
-                    "minor_version",
-                    "compatible_brands",
-                ] {
-                    tags.remove(name);
-                }
+                tags.remove("encoder");
             }
         };
         let list = |document: &mut Value, name: &str| -> Vec<Value> {

@@ -231,8 +231,9 @@ pub struct Encoding {
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
     pub passthrough: bool,
-    /// Not an option: whether FFmpeg as the encoder program times the frames
-    /// by the source's rate.
+    /// Not an option: whether the output has the source's constant rate, as
+    /// FFmpeg gives HLS. FFmpeg as the encoder program then times the frames
+    /// by it, and frames of a Matroska source are written again in its gaps.
     pub exact_rate: bool,
 }
 

@@ -520,7 +520,8 @@ fn frame_times(
     Some(Some(times))
 }
 
-/// The most frames that an encode writes again to keep `-r`.
+/// The most frames that an encode with a constant rate writes beyond those of
+/// the source.
 #[cfg(feature = "transcode")]
 const MAX_REPEATED: u64 = 1_000_000;
 
@@ -535,6 +536,48 @@ struct Places {
 
 #[cfg(feature = "transcode")]
 impl Places {
+    /// The places of the frames `shown`, each a packet's index, its time and
+    /// its duration, with up to `repeats` frames more where the source has
+    /// none, or with its gaps left open. `None` when they take more.
+    fn of(
+        pacer: &mut Pacer,
+        shown: impl ExactSizeIterator<Item = Option<(usize, i128, i128)>>,
+        packets: usize,
+        limit: Option<u64>,
+        repeats: Option<u64>,
+    ) -> Option<Self> {
+        let most = repeats.map_or(u64::MAX, |most| most.saturating_add(shown.len() as u64));
+        let left = limit.unwrap_or(u64::MAX).min(most.saturating_add(1));
+        let mut places = Self {
+            frames: vec![None; packets],
+            left,
+        };
+        let mut before = None;
+        for frame in shown {
+            if places.left == 0 || pacer.done() {
+                break;
+            }
+            let (index, start, duration) = frame?;
+            if repeats.is_none() {
+                if let Some((number, lasts)) = pacer.number(start, duration)? {
+                    places.write(index, number, lasts, 1)?;
+                }
+            } else if let Some(writes) = pacer.take(start, duration)? {
+                // The first frame also stands for the time before it.
+                let previous = before.unwrap_or(index);
+                places.write(previous, writes.number, 1, writes.previous)?;
+                let number = writes.number.checked_add(writes.previous.into())?;
+                places.write(index, number, 1, writes.current)?;
+                before = Some(index);
+            }
+        }
+        if let Some(last) = before {
+            let number = pacer.next_number();
+            places.write(last, number, 1, pacer.finish()?)?;
+        }
+        (left.checked_sub(places.left)? <= most).then_some(places)
+    }
+
     /// Writes the frame of packet `index` that many `times` from `number` on.
     fn write(&mut self, index: usize, number: i128, lasts: i128, times: u64) -> Option<()> {
         let times = times.min(self.left);
@@ -578,6 +621,24 @@ pub(super) fn numbered(
     report: &Report,
     video: &VideoStream,
 ) -> Option<coreav_transcode::Numbered> {
+    let filled = || placed(command, report, video, Some(MAX_REPEATED));
+    if command.frames.rate.is_some() {
+        return filled();
+    }
+    // An output that would need more leaves its gaps open.
+    let filled = command.encoding.exact_rate.then(filled).flatten();
+    filled.or_else(|| placed(command, report, video, None))
+}
+
+/// [`numbered`], with up to `repeats` frames written again where the source
+/// has none, or with its gaps left open.
+#[cfg(feature = "transcode")]
+fn placed(
+    command: &Command,
+    report: &Report,
+    video: &VideoStream,
+    repeats: Option<u64>,
+) -> Option<coreav_transcode::Numbered> {
     if video.container != Container::Matroska
         || command.encoding.passthrough
         || !video.warnings.is_empty()
@@ -617,39 +678,18 @@ pub(super) fn numbered(
         .map(|(index, packet)| (packet.pts, index))
         .collect();
     shown.sort_unstable();
-    let most = MAX_REPEATED.saturating_add(u64::try_from(shown.len()).ok()?);
-    let mut places = Places {
-        frames: vec![None; video.packets.len()],
-        left: command.frames.limit.unwrap_or(u64::MAX).min(most),
-    };
-    let mut before = None;
-    for (pts, index) in shown {
-        if places.left == 0 || pacer.done() {
-            break;
-        }
+    let shown = shown.into_iter().map(|(pts, index)| {
         // Which of two frames of one time FFmpeg takes for the first is not
         // known.
         let [time] = times.get(&pts)?.as_slices().0 else {
             return None;
         };
-        if command.frames.rate.is_none() {
-            if let Some((number, lasts)) = pacer.number(time.start, time.duration)? {
-                places.write(index, number, lasts, 1)?;
-            }
-        } else if let Some(writes) = pacer.take(time.start, time.duration)? {
-            // The first frame also stands for the time before it.
-            let previous = before.unwrap_or(index);
-            places.write(previous, writes.number, 1, writes.previous)?;
-            let number = writes.number.checked_add(writes.previous.into())?;
-            places.write(index, number, 1, writes.current)?;
-            before = Some(index);
-        }
-    }
-    if let Some(last) = before {
-        let number = pacer.next_number();
-        places.write(last, number, 1, pacer.finish()?)?;
-    }
-    if places.left == 0 && command.frames.limit.is_none_or(|limit| limit > most) {
+        Some((index, time.start, time.duration))
+    });
+    let packets = video.packets.len();
+    let places = Places::of(&mut pacer, shown, packets, command.frames.limit, repeats)?;
+    // FFmpeg leaves such a frame out, and `-r` does as it does.
+    if pacer.skipped() && command.frames.rate.is_none() {
         return None;
     }
     let micros = ticks(start, Rational::new(1, 1_000_000)?)?;
@@ -1903,6 +1943,40 @@ mod tests {
         assert!(limits.max_decoded_bytes >= minute);
         assert_eq!(limits.max_frame_bytes, one_thumbnail.max_frame_bytes);
         assert_eq!(limits.max_pending_bytes, one_thumbnail.max_pending_bytes);
+    }
+
+    /// How many frames an encode at 25 fps writes for ten source frames, a gap
+    /// of `gap` frames after the fifth, and whether one of them is left out.
+    #[cfg(feature = "transcode")]
+    #[allow(clippy::unwrap_used)]
+    fn filled(gap: i128, limit: Option<u64>) -> (Option<u64>, bool) {
+        let (time_base, rate) = (Rational::new(1, 25).unwrap(), Rational::from_int(25));
+        let window = Window::default();
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        let shown = (0..10_i128).map(|n| {
+            let start = if n < 5 { n } else { n + gap };
+            Some((usize::try_from(n).unwrap(), start, 1))
+        });
+        let shown = shown.collect::<Vec<_>>().into_iter();
+        let places = Places::of(&mut pacer, shown, 10, limit, Some(MAX_REPEATED));
+        let written = places.map(|places| {
+            let places = places.frames.iter().flatten();
+            places.map(|place| u64::from(place.times)).sum()
+        });
+        (written, pacer.skipped())
+    }
+
+    #[test]
+    #[cfg(feature = "transcode")]
+    fn a_million_frames_fill_a_gap_and_one_more_does_not() {
+        assert_eq!(filled(1_000_000, None), (Some(1_000_010), false));
+        assert_eq!(filled(1_000_001, None), (None, false));
+        // `-frames:v` ends the output before it takes too many.
+        assert_eq!(filled(1_000_001, Some(20)), (Some(20), false));
+        assert_eq!(filled(1_000_001, Some(1_000_010)), (Some(1_000_010), false));
+        assert_eq!(filled(1_000_001, Some(1_000_011)), (None, false));
+        // FFmpeg leaves the frames after such a gap out.
+        assert_eq!(filled(3_250_000, None), (Some(5), true));
     }
 
     #[test]

@@ -105,6 +105,8 @@ pub(super) struct Pacer {
     end: Option<i128>,
     any: bool,
     done: bool,
+    /// A source frame asked for more than [`MAX_REPEATS`].
+    skipped: bool,
     each_once: bool,
     /// [`Writes::previous`] of the last three frames.
     repeated: [u64; 3],
@@ -157,6 +159,7 @@ impl Pacer {
             end,
             any: false,
             done: false,
+            skipped: false,
             each_once: false,
             repeated: [0; 3],
         })
@@ -181,6 +184,13 @@ impl Pacer {
     /// Whether no later frame changes the output.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// Whether a frame was left out because it asked for too many output
+    /// frames.
+    #[cfg(feature = "transcode")]
+    pub fn skipped(&self) -> bool {
+        self.skipped
     }
 
     /// The number of the next output frame.
@@ -234,6 +244,7 @@ impl Pacer {
         }
         if total > MAX_REPEATS {
             (total, previous) = (0, 0);
+            self.skipped = true;
         }
         let previous = u64::try_from(previous.min(total)).ok()?;
         let [a, b, _] = self.repeated;
