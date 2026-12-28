@@ -2175,8 +2175,8 @@ fn shape<T: std::str::FromStr>(video: &Stream) -> Option<(T, T)> {
 }
 
 /// The refusals of an encode that `-ss` starts late, or `-frames:v` or `-t`
-/// ends early, where it would not start or end as `ffmpeg` does: outside
-/// MP4 output from an ISO source, beside audio other than one aac encode or,
+/// ends early, where it would not start or end as `ffmpeg` does: from an ISO
+/// source to other than MP4, beside audio other than one aac encode or,
 /// without a frame limit, one libmp3lame encode, with more than one limit,
 /// with an input `-t` beside an output `-ss`, with `-fps_mode passthrough`,
 /// with a seek before the start, or with a limit that keeps nothing.
@@ -3932,6 +3932,7 @@ mod tests {
     fn input_seek_preflight_refuses_unpreserved_context() {
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
@@ -4045,6 +4046,7 @@ mod tests {
     fn ordinary_copy_origin_plans_iso_audio_and_video() {
         let mut report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Video,
@@ -4144,6 +4146,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             streams: vec![Stream {
                 kind: StreamKind::Audio,
@@ -4241,6 +4244,7 @@ mod tests {
         };
         let report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,
@@ -4305,6 +4309,7 @@ mod tests {
         use crate::ffprobe::model::Unit;
         let mut report = Report {
             guessed_rates: Vec::new(),
+            unstarted: Vec::new(),
             decoded_start: None,
             tags_incomplete: false,
             chapters_incomplete: false,

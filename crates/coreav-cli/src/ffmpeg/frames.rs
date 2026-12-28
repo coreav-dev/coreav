@@ -262,7 +262,7 @@ fn decoded_start(report: &Report, video: &VideoStream) -> Rational {
     if start_unknown(report, video) {
         let others = report.streams.iter().enumerate();
         return others
-            .filter(|(index, _)| *index != video.stream_index)
+            .filter(|(index, _)| *index != video.stream_index && !report.unstarted.contains(index))
             .filter_map(|(_, stream)| super::entry_micros(&stream.entries, "start_time"))
             .min()
             .and_then(|us| Rational::new(us, 1_000_000))
@@ -556,6 +556,8 @@ pub(super) fn numbered(
     if video.container != Container::Matroska
         || command.encoding.passthrough
         || !video.warnings.is_empty()
+        // FFmpeg loses the times of such frames and works out others.
+        || video.packets.iter().any(|packet| packet.pts < 0)
     {
         return None;
     }

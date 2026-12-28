@@ -969,8 +969,9 @@ fn execute<S: Source, W: Write>(
             output,
             options.max_spool_bytes,
         ) {
-            // FFmpeg leaves the audio track out of such a part.
-            Err(Error::NoAudioSamples) if part => None,
+            // FFmpeg leaves the audio track out of such a part in MP4, and
+            // writes one without packets in Matroska.
+            Err(Error::NoAudioSamples) if part && options.matroska_output.is_none() => None,
             encoded => Some(encoded?),
         },
         (None, _) => None,

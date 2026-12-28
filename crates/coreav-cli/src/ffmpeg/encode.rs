@@ -1004,6 +1004,9 @@ pub(super) fn write_inner(
         &job.audio[..]
     };
     let numbered = check_source(command, report, job.video, copied, job.reordered, input)?;
+    if numbered.is_some() && job.audio.iter().any(|a| report.unstarted.contains(a)) {
+        return Err(Refusal::not_native("a sound track without packets").into());
+    }
     let this = std::env::current_exe()
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);

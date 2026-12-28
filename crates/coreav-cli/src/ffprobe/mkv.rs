@@ -1116,6 +1116,9 @@ fn report(
         if track.kind == TrackKind::Video && (slow || !info.rates.declared) {
             report.guessed_rates.push(report.streams.len());
         }
+        if start.is_none() {
+            report.unstarted.push(report.streams.len());
+        }
         report
             .streams
             .push(stream(&meta, track, info, index, timing, tb));
