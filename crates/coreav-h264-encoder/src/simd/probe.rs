@@ -156,7 +156,7 @@ unsafe fn ring<const W: usize>(
         for key in store_keys(unsafe { keys::<W>(at, x, y) }?) {
             second = if key < first {
                 second.max(key)
-            } else if key > first {
+            } else if key >= first {
                 first
             } else {
                 second
