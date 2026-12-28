@@ -32,6 +32,78 @@ const B_PAIRS: [(u8, u8); 9] = [
     (motion::BI, motion::BI),
 ];
 
+/// A vector as [`Inter`] keeps it. The level's vectors and their differences
+/// fit 16 bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Short([i16; 2]);
+
+impl Short {
+    const ZERO: Self = Self([0; 2]);
+
+    #[inline]
+    fn of(mv: Mv) -> Self {
+        debug_assert!(i16::try_from(mv.x).is_ok() && i16::try_from(mv.y).is_ok());
+        Self([mv.x as i16, mv.y as i16])
+    }
+
+    #[inline]
+    fn mv(self) -> Mv {
+        let [x, y] = self.0;
+        Mv {
+            x: x.into(),
+            y: y.into(),
+        }
+    }
+}
+
+/// A [`Part`] as [`Inter`] keeps it, a quarter of its size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    at: [u8; 2],
+    size: [u8; 2],
+    mv: Short,
+    back: Short,
+    lists: u8,
+    refs: [u8; 2],
+}
+
+impl Kept {
+    const NONE: Self = Self {
+        at: [0; 2],
+        size: [0; 2],
+        mv: Short::ZERO,
+        back: Short::ZERO,
+        lists: motion::L0,
+        refs: [0; 2],
+    };
+
+    #[inline]
+    fn of(part: Part) -> Self {
+        Self {
+            at: [part.x as u8, part.y as u8],
+            size: [part.width as u8, part.height as u8],
+            mv: Short::of(part.mv),
+            back: Short::of(part.back),
+            lists: part.lists,
+            refs: part.refs,
+        }
+    }
+
+    #[inline]
+    fn part(&self) -> Part {
+        Part {
+            x: self.at[0].into(),
+            y: self.at[1].into(),
+            width: self.size[0].into(),
+            height: self.size[1].into(),
+            mv: self.mv.mv(),
+            back: self.back.mv(),
+            lists: self.lists,
+            refs: self.refs,
+        }
+    }
+}
+
 /// The prediction of an inter macroblock. In a B slice it is B_Skip or
 /// B_Direct_16x16 (`direct`, with the motion of each 8x8 quadrant derived),
 /// or one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0,
@@ -39,9 +111,9 @@ const B_PAIRS: [(u8, u8); 9] = [
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Inter {
     pub(super) layout: Layout,
-    pub(super) parts: [Part; 16],
+    parts: [Kept; 16],
     pub(super) len: usize,
-    differences: [[Mv; 16]; 2],
+    differences: [[Short; 16]; 2],
     pub(super) skip: bool,
     pub(super) b: bool,
     pub(super) direct: bool,
@@ -51,15 +123,33 @@ impl Inter {
     pub(super) fn new(layout: Layout) -> Result<Self> {
         let mut inter = Self {
             layout,
-            parts: [Part::default(); 16],
+            parts: [Kept::NONE; 16],
             len: 0,
-            differences: [[Mv::default(); 16]; 2],
+            differences: [[Short::ZERO; 16]; 2],
             skip: false,
             b: false,
             direct: false,
         };
-        inter.len = layout.parts(&mut inter.parts)?;
+        let parts = &mut inter.parts;
+        inter.len = layout.place(|index, part| {
+            *parts.get_mut(index).ok_or(Error::Internal)? = Kept::of(part);
+            Ok(())
+        })?;
         Ok(inter)
+    }
+
+    /// The partitions.
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = Part> {
+        self.parts.iter().take(self.len).map(|part| part.part())
+    }
+
+    fn first(&self) -> Part {
+        self.parts[0].part()
+    }
+
+    fn set_first(&mut self, mv: Mv) {
+        self.parts[0].mv = Short::of(mv);
     }
 
     /// A B slice macroblock of `layout` (16x16, 16x8 or 8x16) whose
@@ -76,14 +166,14 @@ impl Inter {
         for (part, &(lists, mv, back)) in inter.parts.iter_mut().zip(motion) {
             part.lists = lists;
             part.mv = if lists & motion::L0 != 0 {
-                mv
+                Short::of(mv)
             } else {
-                Mv::default()
+                Short::ZERO
             };
             part.back = if lists & motion::L1 != 0 {
-                back
+                Short::of(back)
             } else {
-                Mv::default()
+                Short::ZERO
             };
         }
         Ok(inter)
@@ -97,8 +187,8 @@ impl Inter {
         inter.skip = skip;
         for (part, &(lists, mv, back)) in inter.parts.iter_mut().zip(&direct.quadrants) {
             part.lists = lists;
-            part.mv = mv;
-            part.back = back;
+            part.mv = Short::of(mv);
+            part.back = Short::of(back);
         }
         Ok(inter)
     }
@@ -115,16 +205,20 @@ impl Inter {
             let mut grid = [None; 16];
             let differences = self.differences.get_mut(list).ok_or(Error::Internal)?;
             for (part, difference) in self.parts.iter().zip(differences.iter_mut()).take(self.len) {
+                let part = part.part();
                 let used = part.lists >> list & 1 != 0;
                 *difference = if used {
-                    part.vector(list)
-                        .difference(border.predictor(&grid, *part, self.layout)?)?
+                    Short::of(part.vector(list).difference(border.predictor(
+                        &grid,
+                        part,
+                        self.layout,
+                    )?)?)
                 } else {
-                    Mv::default()
+                    Short::ZERO
                 };
                 motion::occupy(
                     &mut grid,
-                    *part,
+                    part,
                     used.then(|| (part.vector(list), part.reference(list))),
                 )?;
             }
@@ -137,7 +231,7 @@ impl Inter {
             intra: false,
             ..MotionMb::default()
         };
-        for part in self.parts.iter().take(self.len) {
+        for part in self.iter() {
             for y in (part.y..part.y + part.height).step_by(4) {
                 for x in (part.x..part.x + part.width).step_by(4) {
                     let block = y / 4 * 4 + x / 4;
@@ -159,9 +253,13 @@ impl Inter {
     }
 
     /// The motion vector differences of `list`, by partition.
-    pub(super) fn differences(&self, list: usize) -> &[Mv; 16] {
-        const NONE: [Mv; 16] = [Mv { x: 0, y: 0 }; 16];
-        self.differences.get(list).unwrap_or(&NONE)
+    #[inline]
+    pub(super) fn differences(&self, list: usize) -> impl Iterator<Item = Mv> {
+        self.differences
+            .get(list)
+            .into_iter()
+            .flatten()
+            .map(|difference| difference.mv())
     }
 
     /// The motion vectors that clause A.3.1 counts for the limit on two
@@ -234,11 +332,9 @@ impl Inter {
 
     /// The first part of each macroblock partition, which holds the
     /// partition's reference indices.
-    pub(super) fn partitions(&self) -> impl Iterator<Item = &Part> {
+    pub(super) fn partitions(&self) -> impl Iterator<Item = Part> {
         let sub = matches!(self.layout, Layout::Sub(_));
-        self.parts
-            .iter()
-            .take(self.len)
+        self.iter()
             .filter(move |part| !sub || (part.x % 8 == 0 && part.y % 8 == 0))
     }
 
@@ -252,7 +348,7 @@ impl Inter {
                 self.reference_indices(w, list, active)?;
             }
             for list in 0..2 {
-                for (part, d) in self.parts.iter().zip(self.differences(list)).take(self.len) {
+                for (part, d) in self.iter().zip(self.differences(list)) {
                     if part.lists >> list & 1 != 0 {
                         d.write(w)?;
                     }
@@ -267,7 +363,7 @@ impl Inter {
             }
         }
         self.reference_indices(w, 0, active[0])?;
-        for &d in self.differences(0).iter().take(self.len) {
+        for d in self.differences(0).take(self.len) {
             d.write(w)?;
         }
         Ok(())
@@ -298,10 +394,8 @@ struct Known<'a> {
 }
 
 impl Inter {
-    fn covering(&self, at: Part) -> Option<&Part> {
-        self.parts
-            .iter()
-            .take(self.len)
+    fn covering(&self, at: Part) -> Option<Part> {
+        self.iter()
             .find(|p| (p.x..p.x + p.width).contains(&at.x) && (p.y..p.y + p.height).contains(&at.y))
     }
 }
@@ -380,18 +474,17 @@ pub(super) fn predict_inter(
                     .iter()
                     .all(|p| (p.lists, p.mv, p.back) == (first.lists, first.mv, first.back)) =>
         {
-            whole = [Part {
-                x: 0,
-                y: 0,
-                width: 16,
-                height: 16,
+            whole = [Kept {
+                at: [0; 2],
+                size: [16; 2],
                 ..*first
             }];
             &whole[..]
         }
         _ => parts,
     };
-    for &part in parts {
+    for part in parts {
+        let part = part.part();
         if let Some(luma) = luma.as_deref_mut() {
             predict(refs, luma, part, mx, my, 0)?;
         }
@@ -1665,8 +1758,8 @@ impl Search<'_> {
                 continue;
             }
             for part in merged.parts.iter_mut().take(merged.len) {
-                let block = part.y / 4 * 4 + part.x / 4;
-                part.mv = *motion.vectors.get(block).ok_or(Error::Internal)?;
+                let block = usize::from(part.at[1] / 4 * 4 + part.at[0] / 4);
+                part.mv = Short::of(*motion.vectors.get(block).ok_or(Error::Internal)?);
                 part.refs[0] = *motion.refs[0].get(block).ok_or(Error::Internal)?;
             }
             let other = merged.motion()?;
@@ -1715,7 +1808,9 @@ impl Search<'_> {
         let mut satd = 0;
         let mut luma = Tile::empty();
         let pictures = self.lists.first().copied().unwrap_or(&[]);
-        for part in inter.parts.iter_mut().take(inter.len) {
+        for kept in inter.parts.iter_mut().take(inter.len) {
+            let mut place = kept.part();
+            let part = &mut place;
             let [a, b, c] = self.border.neighbour_vectors(&grid, *part)?;
             let colocated = self
                 .colocated
@@ -1762,6 +1857,7 @@ impl Search<'_> {
             part.mv = mv;
             part.refs[0] = index;
             motion::commit(&mut grid, *part)?;
+            *kept = Kept::of(place);
         }
         let bits = self.coalesce(&mut inter)?;
         let cost = satd + self.motion_cost(bits)?;
@@ -1822,7 +1918,7 @@ impl Search<'_> {
             if mv.valid() {
                 let mut skip = Inter::new(Layout::Whole)?;
                 skip.skip = true;
-                skip.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
+                skip.set_first(mv);
                 let (luma, chroma) = &mut motions.skip;
                 predict_inter(
                     self.refs(),
@@ -1846,7 +1942,7 @@ impl Search<'_> {
                             return Ok(IntraScope::None);
                         }
                         let mut inter = Inter::new(Layout::Whole)?;
-                        inter.parts.first_mut().ok_or(Error::Internal)?.mv = mv;
+                        inter.set_first(mv);
                         coded = Some(mv);
                         match self.evaluate(slots.trial(), &inter, None, known) {
                             Ok(()) => {
@@ -1925,10 +2021,8 @@ impl Search<'_> {
                 .any(|old: &&Plan| old.inter == plan.inter);
             let coded_whole = plan.inter.layout == Layout::Whole
                 && coded.is_some_and(|mv| {
-                    plan.inter
-                        .parts
-                        .first()
-                        .is_some_and(|part| part.mv == mv && part.refs[0] == 0)
+                    let part = plan.inter.first();
+                    part.mv == mv && part.refs[0] == 0
                 });
             if !duplicate && !coded_whole {
                 *finalists.get_mut(chosen).ok_or(Error::Internal)? = Some(plan);
@@ -2128,7 +2222,9 @@ impl Search<'_> {
         let mut satd = 0;
         let mut luma = Tile::empty();
         let mut predicted = [Tile::empty(), Tile::empty(), Tile::empty()];
-        for part in inter.parts.iter_mut().take(inter.len) {
+        for kept in inter.parts.iter_mut().take(inter.len) {
+            let mut place = kept.part();
+            let part = &mut place;
             let block = part.y / 4 * 4 + part.x / 4;
             let quadrant = part.y / 8 * 2 + part.x / 8;
             let mut found = [(0, 0, Mv::default()); 2];
@@ -2199,6 +2295,7 @@ impl Search<'_> {
             }
             rank += cost;
             satd += part_satd;
+            *kept = Kept::of(place);
         }
         let [first, second, ..] = inter.parts;
         if (first.lists, first.mv, first.back) == (second.lists, second.mv, second.back) {

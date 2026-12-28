@@ -1432,12 +1432,7 @@ pub(super) trait Syntax: Bins {
         n: Neighbours<'_>,
         mb: &mut Mb,
     ) -> Result<()> {
-        for (part, difference) in inter
-            .parts
-            .iter()
-            .zip(inter.differences(list))
-            .take(inter.len)
-        {
+        for (part, difference) in inter.iter().zip(inter.differences(list)) {
             if part.lists >> list & 1 == 0 {
                 continue;
             }
