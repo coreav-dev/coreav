@@ -31,7 +31,9 @@ mod null;
 #[cfg(feature = "thumbnail")]
 mod pacing;
 mod pcm;
-mod raw_audio;
+pub(crate) mod raw_audio;
+#[cfg(feature = "transcode")]
+mod raw_video;
 mod several;
 mod ts;
 
@@ -87,6 +89,9 @@ impl Refusal {
     }
 }
 
+/// The exit status of a command whose input a signal ended, FFmpeg's.
+pub const EXIT_INTERRUPTED: u8 = 255;
+
 /// Why a command stopped.
 pub enum Stop {
     /// It was refused before the input was read, or once its streams were.
@@ -94,6 +99,12 @@ pub enum Stop {
     /// The input was rejected or could not be read, or the output could not
     /// be written: exit 1, or 3 when `WriteFailure::is_io`.
     Failed(WriteFailure),
+    /// It was refused once these bytes, all there were, had been read from
+    /// standard input.
+    Consumed(NotNative, Vec<u8>),
+    /// A signal ended the input, and the output holds what came before it:
+    /// exit 255.
+    Interrupted,
 }
 
 impl From<Refusal> for Stop {
@@ -311,6 +322,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
     mono/stereo channels; other metadata requires -map_metadata -1
   -f s16le -ar RATE -ac CHANNELS before -i: mono/stereo raw S16 input,
     including streaming stdin without a whole-input spool
+  -f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] before -i: packed RGB frames
+    from a file or stdin, encoded with libx264 and -pix_fmt yuv420p to .mp4
   -threads 0..16 or auto before -i: audio decoder workers
   raw audio requires registered decoder eligibility; channel conversion,
     rate conversion and packing require exact registrations
@@ -587,6 +600,10 @@ fn left_to_ffmpeg(
     read: Option<&[Report]>,
     failure: &WriteFailure,
 ) -> Option<&'static str> {
+    // The fallback would find the pipe already read.
+    if args::stdin(&command.input) && matches!(command.demuxer, Some(Demuxer::RawVideo(_))) {
+        return None;
+    }
     if failure.is_damage() && encodes_video(command, read) {
         return Some("an encode of a damaged source");
     }
@@ -688,6 +705,18 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    if let Some(Demuxer::RawVideo(video)) = command.demuxer {
+        if capture.is_some() || image_capture.is_some() || spooled.is_some() {
+            return Err(Refusal::not_native("raw video input that is captured or stored").into());
+        }
+        #[cfg(feature = "transcode")]
+        return raw_video::write(&command, video, strict_safe);
+        #[cfg(not(feature = "transcode"))]
+        {
+            let _ = video;
+            return Err(Refusal::not_native("raw video input in a build without encoding").into());
+        }
+    }
     if command.null {
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("-f null with a captured or stored input").into());
@@ -774,6 +803,10 @@ fn plan_and_write(
             };
         }
         Some(Demuxer::Concat { safe }) => (Some(list(&input, safe)?), None),
+        // Taken above.
+        Some(Demuxer::RawVideo(_)) => {
+            return Err(Refusal::not_native("raw video input here").into());
+        }
         Some(Demuxer::Isobmff) => (None, Some(crate::ffprobe::args::Container::Isobmff)),
         Some(Demuxer::Matroska) => (None, Some(crate::ffprobe::args::Container::Matroska)),
         None => (None, None),

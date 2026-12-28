@@ -34,6 +34,7 @@ mod frame;
 mod ops;
 mod picture;
 mod resample;
+mod rgb;
 
 pub use color::{ChromaLocation, ColorInfo};
 pub use error::FrameError;
