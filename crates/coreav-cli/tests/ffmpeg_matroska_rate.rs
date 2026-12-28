@@ -301,6 +301,45 @@ fn copied_sound_of_joined_files_stays_beside_the_video() {
     }
 }
 
+/// One packet that is early, a pause and an overlap move the packets that they
+/// move in the source, and no other.
+#[test]
+fn copied_sound_comes_back_to_its_times_as_in_ffmpeg() {
+    let fixture = Fixture::new("matroska-early");
+    let dir = &fixture.0;
+    let encode = ["-c:v", "libx264", "-c:a", "copy"];
+    for (codec, rate, options) in [
+        ("aac", 48_000.0, &encode[..]),
+        ("aac", 8_000.0, &encode),
+        ("ac3", 48_000.0, &["-c", "copy"]),
+    ] {
+        let hertz = format!("{rate}");
+        let sound = ["-bf", "0", "-c:a", codec, "-ar", &hertz];
+        source(dir, "whole.mkv", "25", 150, &[], &sound);
+        let frame = if codec == "ac3" { 1536.0 } else { 1024.0 } / rate;
+        for (packets, frames) in [("eq", -0.6), ("gte", -0.7), ("gte", 1.6)] {
+            let moved = format!("setts=ts=PTS+{packets}(N\\,20)*{}/TB", frames * frame);
+            let moved = ["-c", "copy", "-bsf:a", &moved, "moved.mkv"];
+            ffmpeg(&[&["-i", "whole.mkv"][..], &moved].concat(), dir);
+            let result = native(dir, &[], "moved.mkv", options, "native.mp4");
+            assert!(result.status.success(), "{result:?}");
+            ffmpeg(
+                &[&["-i", "moved.mkv"][..], options, &["oracle.mp4"]].concat(),
+                dir,
+            );
+            let sound = |output| observed(dir, output).2;
+            let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
+            assert_eq!(ours.len(), theirs.len());
+            for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+                assert!(
+                    (a - b).abs() <= 0.002,
+                    "{codec} {rate} {packets} {frames}, packet {n}: {a} {b}"
+                );
+            }
+        }
+    }
+}
+
 /// The last file of a split can have a sound track without packets, which
 /// tells nothing of where the file starts.
 #[test]
