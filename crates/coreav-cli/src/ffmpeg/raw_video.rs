@@ -2,7 +2,7 @@
 //! (`docs/design/transcode.md`, "Raw RGB input").
 
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -170,7 +170,9 @@ impl Read for Live {
             use rustix::event::{PollFd, PollFlags, poll};
             let mut ready = [PollFd::new(&self.0, PollFlags::IN)];
             match poll(&mut ready, Some(&WAIT)) {
-                Ok(0) if !interrupt::requested() => return Err(ErrorKind::WouldBlock.into()),
+                Ok(0) if !interrupt::requested() => {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
                 Ok(_) => {}
                 // Also EINTR: the signal may not be recorded yet.
                 Err(errno) => return Err(errno.into()),
