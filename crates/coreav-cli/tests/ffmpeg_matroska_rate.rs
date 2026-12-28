@@ -59,29 +59,53 @@ fn observed(dir: &Path, output: &str) -> (String, String, Vec<f64>) {
     (video, decoded, times.collect())
 }
 
+/// The length that `ffprobe` prints of a file.
+fn length(dir: &Path, file: &str) -> f64 {
+    let shown = ["-show_entries", "format=duration", "-of", "csv=p=0", file];
+    probe(dir, &shown).trim().parse().unwrap()
+}
+
 /// Encodes `file` with both programs to MP4 and Matroska and compares them.
 fn compare(dir: &Path, input: &[&str], file: &str, options: &[&str]) {
     for kind in ["mp4", "mkv"] {
-        let case = format!("{input:?} {file} {options:?} to {kind}");
-        let options = [&["-c:v", "libx264"], options].concat();
-        let (ours, theirs) = (format!("native.{kind}"), format!("oracle.{kind}"));
-        let _ = std::fs::remove_file(dir.join(&ours));
-        let result = native(dir, input, file, &options, &ours);
-        assert!(result.status.success(), "{case}: {result:?}");
-        ffmpeg(&[input, &["-i", file], &options, &[&theirs]].concat(), dir);
-        let (ours, theirs) = (observed(dir, &ours), observed(dir, &theirs));
-        assert_eq!(ours.0, theirs.0, "{case}");
-        assert_eq!(ours.1, theirs.1, "{case}");
-        assert_eq!(ours.2.is_empty(), theirs.2.is_empty(), "{case}");
-        for (a, b) in [
-            (ours.2.first(), theirs.2.first()),
-            (ours.2.last(), theirs.2.last()),
-        ] {
-            if let (Some(a), Some(b)) = (a, b) {
-                assert!((a - b).abs() <= AUDIO_FRAME + 0.001, "{case}: {a} {b}");
-            }
+        compare_in(dir, input, file, options, kind);
+    }
+}
+
+fn compare_in(dir: &Path, input: &[&str], file: &str, options: &[&str], kind: &str) {
+    let case = format!("{input:?} {file} {options:?} to {kind}");
+    let options = [&["-c:v", "libx264"], options].concat();
+    let (ours, theirs) = (format!("native.{kind}"), format!("oracle.{kind}"));
+    let _ = std::fs::remove_file(dir.join(&ours));
+    let result = native(dir, input, file, &options, &ours);
+    assert!(result.status.success(), "{case}: {result:?}");
+    ffmpeg(&[input, &["-i", file], &options, &[&theirs]].concat(), dir);
+    let lengths = (length(dir, &ours), length(dir, &theirs));
+    // Copied sound keeps its last frame whole in MP4, where FFmpeg cuts
+    // it to the time that Matroska states.
+    let whole = kind == "mp4" && options.ends_with(&["-c:a", "copy"]);
+    let most = if whole { AUDIO_FRAME } else { 0.0 };
+    assert!((lengths.0 - lengths.1).abs() <= most, "{case}: {lengths:?}");
+    let (ours, theirs) = (observed(dir, &ours), observed(dir, &theirs));
+    assert_eq!(ours.0, theirs.0, "{case}");
+    assert_eq!(ours.1, theirs.1, "{case}");
+    assert_eq!(ours.2.is_empty(), theirs.2.is_empty(), "{case}");
+    for (a, b) in [
+        (ours.2.first(), theirs.2.first()),
+        (ours.2.last(), theirs.2.last()),
+    ] {
+        if let (Some(a), Some(b)) = (a, b) {
+            assert!((a - b).abs() <= AUDIO_FRAME + 0.001, "{case}: {a} {b}");
         }
     }
+}
+
+/// Checks that an encode of `file` is left to FFmpeg.
+fn refused(dir: &Path, file: &str, options: &[&str], output: &str) {
+    let options = [&["-c:v", "libx264"], options].concat();
+    let result = native(dir, &[], file, &options, output);
+    assert_eq!(result.status.code(), Some(4), "{options:?}: {result:?}");
+    assert!(!dir.join(output).exists());
 }
 
 /// Matroska rounds the times of these rates to milliseconds, so its frames
@@ -179,9 +203,82 @@ fn sound_without_a_duration_still_gives_the_length() {
     file[sound..sound + 4].copy_from_slice(&[0xEC, 0x86, 0, 0]);
     std::fs::write(dir.join("unstated.mkv"), file).unwrap();
     compare(dir, &[], "unstated.mkv", &["-c:a", "copy"]);
-    let length = |file| probe(dir, &["-show_entries", "format=duration", file]);
-    assert_eq!(length("native.mkv"), length("oracle.mkv"));
-    assert!(!length("native.mkv").contains("N/A"));
+    // The last sound packet of a cut states no duration either.
+    for codec in ["libopus", "libvorbis", "flac"] {
+        for rate in ["25", "30"] {
+            let sound = ["-c:a", codec, "-ac", "2"];
+            source(dir, "whole.mkv", rate, 60, &[], &sound);
+            let cut = ["-i", "whole.mkv", "-c", "copy", "-t", "0.8", "cut.mkv"];
+            ffmpeg(&cut, dir);
+            compare_in(dir, &[], "cut.mkv", &["-c:a", "copy"], "mkv");
+        }
+    }
+}
+
+/// FFmpeg's encoder frames count the samples they get, so behind a pause in
+/// the sound they do not lie at whole frames from the start.
+#[test]
+fn a_frame_limit_ends_the_sound_at_a_whole_frame_behind_a_pause() {
+    let fixture = Fixture::new("matroska-pause");
+    let dir = &fixture.0;
+    let fragmented = ["-movflags", "+frag_keyframe+empty_moov"];
+    source(dir, "whole.mp4", "20", 60, &[], &fragmented);
+    let cut = ["-i", "whole.mp4", "-c", "copy", "-t", "2.79", "cut.mkv"];
+    ffmpeg(&cut, dir);
+    let pause = ["-af", "aselect=not(between(t\\,0.452\\,1.055))"];
+    let pause = [&pause[..], &["-c:a", "libmp3lame"]].concat();
+    source(dir, "pause.mkv", "30", 60, &[], &pause);
+    for frames in ["1", "3", "5"] {
+        compare(dir, &[], "cut.mkv", &["-frames:v", frames, "-c:a", "aac"]);
+    }
+    // The first ends inside the pause.
+    for frames in ["31", "40"] {
+        compare(dir, &[], "pause.mkv", &["-frames:v", frames, "-c:a", "aac"]);
+    }
+}
+
+/// The last file of a split can have a sound track without packets, which
+/// tells nothing of where the file starts.
+#[test]
+fn a_sound_track_without_packets_does_not_set_the_start() {
+    let fixture = Fixture::new("matroska-segment");
+    let dir = &fixture.0;
+    let split = ["-f", "segment", "-segment_time", "1", "-g", "30"];
+    let split = [&["-c:a", "libopus", "-af", "atrim=end=1.5"], &split[..]].concat();
+    source(dir, "part%d.mkv", "30", 63, &[], &split);
+    for options in [&["-an"][..], &["-an", "-r", "30", "-t", "2.05"]] {
+        compare(dir, &[], "part2.mkv", options);
+    }
+}
+
+/// FFmpeg loses the times of video frames before 0 and works out others.
+#[test]
+fn video_before_the_start_goes_to_ffmpeg() {
+    let fixture = Fixture::new("matroska-negative");
+    let dir = &fixture.0;
+    source(dir, "whole.mp4", "24", 48, &[], &["-bf", "3"]);
+    let cut = ["-ss", "0.7", "-i", "whole.mp4", "-c", "copy"];
+    let kept = ["-avoid_negative_ts", "disabled", "cut.mkv"];
+    ffmpeg(&[&cut[..], &kept].concat(), dir);
+    refused(dir, "cut.mkv", &["-an"], "native.mp4");
+}
+
+/// FFmpeg declares a Matroska sound track that gets no packet.
+#[test]
+fn sound_too_short_for_a_packet_goes_to_ffmpeg() {
+    let fixture = Fixture::new("matroska-no-sound");
+    let dir = &fixture.0;
+    source(dir, "low.mkv", "50", 20, &[], &["-ar", "11025"]);
+    let one = ["-frames:v", "1", "-c:a", "aac"];
+    refused(dir, "low.mkv", &one, "native.mkv");
+    // Its MP4 has no such track.
+    let options = [&["-c:v", "libx264"][..], &one].concat();
+    let result = native(dir, &[], "low.mkv", &options, "native.mp4");
+    assert!(result.status.success(), "{result:?}");
+    let split = ["-f", "segment", "-segment_time", "1", "-g", "30"];
+    let split = [&["-af", "atrim=end=1.5"], &split[..]].concat();
+    source(dir, "part%d.mkv", "30", 63, &[], &split);
+    refused(dir, "part2.mkv", &["-r", "30", "-c:a", "aac"], "part2.mp4");
 }
 
 #[test]
