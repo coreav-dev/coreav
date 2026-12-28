@@ -676,6 +676,177 @@ fn aac_from_a_legacy_codec_id_with_laced_frames() {
     assert!(esds.windows(2).any(|w| w == [0x12, 0x10]), "{esds:02x?}");
 }
 
+/// The sample durations of AAC at `rate` whose frames start at `times`, in
+/// milliseconds, with the AudioSpecificConfig `config`.
+fn aac_durations(rate: f64, config: &[u8], times: &[i64]) -> Vec<u32> {
+    aac_durations_at(1_000_000, rate, config, times)
+}
+
+/// The same with `times` in steps of `scale` nanoseconds.
+fn aac_durations_at(scale: u64, rate: f64, config: &[u8], times: &[i64]) -> Vec<u32> {
+    let clusters = times.chunks(500).map(|times| {
+        let start = times.iter().min().unwrap();
+        let blocks: Vec<_> = (0..times.len())
+            .map(|n| simple_block(1, (times[n] - start) as i16, true, &frame(n, 12)))
+            .collect();
+        cluster(*start as u64, &blocks)
+    });
+    let config = el(CODEC_PRIVATE, config);
+    let track = entry(1, 2, "A_AAC", &audio_el(rate, 2), &config);
+    let mut children = vec![info_scale(scale), tracks(&[track])];
+    children.extend(clusters);
+    let output = remux(&file("matroska", &children)).1;
+    let out = coreav_isobmff::probe(
+        SliceSource::new(&output),
+        &coreav_isobmff::Limits::default(),
+        &coreav_isobmff::Allowlist::default(),
+    )
+    .unwrap();
+    let packets = mp4_packets(&output, &out, 0);
+    packets.iter().map(|p| p.duration).collect()
+}
+
+/// A part of a join begins before the last frame of the part before it ends.
+/// The frame then lasts up to that time, and the sound after it keeps its
+/// times, as it does after a pause. AAC frames last 32 ms at 32 kHz, and those
+/// of HE-AAC, whose track states the 16 kHz of its core, 64 ms.
+#[test]
+fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
+    for (rate, config, f) in [
+        (32_000.0, &[0x12, 0x90][..], 32),
+        (16_000.0, &[0x2C, 0x0A, 0x88, 0x00][..], 64),
+    ] {
+        let tick = 1024 / i32::try_from(f).unwrap();
+        // The durations of 40 frames, of which those from the sixth on start
+        // `moved` milliseconds late, less what a frame decodes to.
+        let after = |moved: i64| -> Vec<i32> {
+            let times: Vec<_> = (0..40)
+                .map(|n| n * f + if n > 4 { moved } else { 0 })
+                .collect();
+            let durations = aac_durations(rate, config, &times);
+            let durations = durations.iter().map(|d| i32::try_from(*d).unwrap());
+            durations.map(|d| d - 1024).collect()
+        };
+        // Up to 10 ms is jitter, and moves nothing.
+        for moved in [-9, 9] {
+            assert_eq!(after(moved), [0; 40]);
+        }
+        // The next 32 frames share a cut of less than a frame.
+        for moved in [-3 * f / 4, -11] {
+            let durations = after(moved);
+            let whole = i32::try_from(moved).unwrap() * tick;
+            assert_eq!(durations.iter().sum::<i32>(), whole, "{moved} ms");
+            for (n, part) in durations.into_iter().enumerate() {
+                let shares = (4..36).contains(&n);
+                let even = shares && (part - whole / 32).abs() <= 1;
+                assert!(
+                    even || !shares && part == 0,
+                    "{moved} ms, frame {n}: {part}"
+                );
+            }
+        }
+        // One takes a pause, and a cut of a frame and more, but lasts at least a
+        // tick.
+        for (moved, first) in [
+            (-f, [-1023, -1, 0]),
+            (11, [11 * tick, 0, 0]),
+            (3 * f / 4, [768, 0, 0]),
+            (13 * f / 4, [3328, 0, 0]),
+        ] {
+            let mut expected = [0; 40];
+            expected[4..7].copy_from_slice(&first);
+            assert_eq!(after(moved), expected, "{moved} ms");
+        }
+        // Two and a half frames back: the frames sent before that time last a
+        // tick each until the times catch up.
+        let durations = after(-5 * f / 2);
+        assert_eq!(durations[4..8], [-1023, -1023, -514, 0]);
+        assert_eq!(durations.iter().sum::<i32>(), -5 * 1024 / 2);
+        // One frame is early, and the next at its time again.
+        let mut times: Vec<_> = (0..40).map(|n| n * f).collect();
+        times[2] -= 3 * f / 4;
+        let durations = aac_durations(rate, config, &times);
+        assert_eq!(durations[..2], [1024, 1000]);
+        assert_eq!(durations.iter().sum::<u32>(), 40 * 1024);
+    }
+    // A single late frame is no pause, and a cut leaves the last frame whole.
+    let frame = |ms: i64| (0..40).map(move |n| n * 32 + if n == 20 { ms } else { 0 });
+    for late in [11, 20, 31, 70] {
+        let times: Vec<_> = frame(late).collect();
+        assert_eq!(
+            aac_durations(32_000.0, &[0x12, 0x90], &times),
+            [1024; 40],
+            "{late} ms"
+        );
+    }
+    for (cut, before) in [(24, 1000), (90, 1)] {
+        let times: Vec<_> = (0..40)
+            .map(|n| n * 32 - if n > 38 { cut } else { 0 })
+            .collect();
+        let durations = aac_durations(32_000.0, &[0x12, 0x90], &times);
+        assert_eq!(durations[38..], [before, 1024], "{cut} ms");
+    }
+    // Pauses of 24 and 15 ms: both stay as long as they are.
+    let times: Vec<_> = (0..40)
+        .map(|n| n * 32 + if n > 1 { 24 } else { 0 } + if n > 3 { 15 } else { 0 })
+        .collect();
+    let durations = aac_durations(32_000.0, &[0x12, 0x90], &times);
+    assert_eq!(durations.iter().sum::<u32>(), 40 * 1024 + 39 * 32);
+}
+
+/// Matroska rounds these times to milliseconds, which alone changes no
+/// duration. However many jumps there are, a frame lies less than a frame and
+/// 10 ms from its time, but for one whose time goes back behind the frame
+/// before it, and those after the last jump come within 10 ms.
+#[test]
+fn aac_times_do_not_drift_over_many_joins_and_pauses() {
+    const RATE: i64 = 44_100;
+    let config = [0x12, 0x10];
+    let rounded = |ticks: i64| (ticks * 1000 + RATE / 2) / RATE;
+    let even: Vec<_> = (0..5000).map(|n| rounded(n * 1024)).collect();
+    let durations = aac_durations(RATE as f64, &config, &even);
+    assert!(durations.iter().all(|d| *d == 1024));
+
+    // In steps of 10 ms rounding moves the times by more.
+    let coarse: Vec<_> = (0..500)
+        .map(|n| (n * 1024 * 100 + 24_000) / 48_000)
+        .collect();
+    let durations = aac_durations_at(10_000_000, 48_000.0, &[0x11, 0x90], &coarse);
+    assert!(durations.iter().all(|d| *d == 1024));
+
+    // One pause of 12 ms, just over half a frame.
+    let paused = even[..100].iter().enumerate();
+    let paused: Vec<_> = paused
+        .map(|(n, t)| t + if n > 7 { 12 } else { 0 })
+        .collect();
+    let durations = aac_durations(RATE as f64, &config, &paused);
+    let changed: Vec<_> = durations.iter().filter(|d| **d != 1024).collect();
+    assert_eq!(changed.len(), 1);
+    assert!((1530..=1580).contains(changed[0]), "{changed:?}");
+
+    let mut ticks = 0;
+    let mut times = Vec::new();
+    for jump in 0..2000 {
+        for _ in 0..5 {
+            times.push(rounded(ticks));
+            ticks += 1024;
+        }
+        // Overlaps of up to one and a half frames and pauses of up to three.
+        let size = jump * 7919 % 1536;
+        ticks += if jump % 2 == 0 { -size } else { 2 * size };
+    }
+    times.extend((0..40).map(|n| rounded(ticks + n * 1024)));
+    let durations = aac_durations(RATE as f64, &config, &times);
+    let mut at = 0;
+    for (n, (duration, time)) in durations.iter().zip(&times).enumerate() {
+        let off = at - time * RATE / 1000;
+        let back = n > 0 && *time <= times[n - 1];
+        let most = if n + 1 < times.len() { 1024 + 443 } else { 443 };
+        assert!(back || off.abs() <= most, "frame {n} is {off} samples off");
+        at += i64::from(*duration);
+    }
+}
+
 #[test]
 fn streams_mp4_cannot_carry_are_dropped_with_a_reason() {
     let source = file(
