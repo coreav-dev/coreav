@@ -6,6 +6,7 @@ use crate::{
     bits::{Bits, Rate, Sink},
     cavlc::{self, Block, Cost},
     deblock,
+    kernels::{self, Packed},
     motion::{self, Border, MotionMb, Mv},
     syntax, transform as t,
     vlc::{INTER_CBP, INTRA_CBP},
@@ -394,60 +395,41 @@ fn coded_mask(skip: bool) -> &'static [i32; 16] {
 }
 
 fn patterns(luma: &Luma, chroma: &Chroma, intra16: bool) -> (u8, u8) {
-    summarise(luma, chroma, intra16).0
+    summarise(&pack(luma, chroma, intra16), luma, chroma, intra16).0
 }
 
-/// The number of coefficients of `blocks` under `mask` that are not 0.
-fn nonzero<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> usize {
-    let mut counts = [0u32; N];
-    for levels in blocks {
-        for ((count, &level), &mask) in counts.iter_mut().zip(levels).zip(mask) {
-            *count += u32::from(level & mask != 0);
-        }
-    }
-    counts.iter().sum::<u32>() as usize
+/// The 4x4 blocks of a layer, with the DC of those whose DC is coded apart
+/// as 0.
+fn pack(luma: &Luma, chroma: &Chroma, intra16: bool) -> Packed {
+    kernels::pack_macroblock(&luma.levels, &chroma.levels, intra16)
 }
 
-/// The number of coefficients of `blocks` under `mask` that are not 0, and
-/// the bitwise or of their absolute values, which is at least the largest.
-fn masked<const N: usize>(blocks: &[[i32; N]], mask: &[i32; 16]) -> (usize, u32) {
-    let mut counts = [0u32; N];
-    let mut wides = [0u32; N];
-    for levels in blocks {
-        for (((count, wide), &level), &mask) in
-            counts.iter_mut().zip(&mut wides).zip(levels).zip(mask)
-        {
-            let level = level & mask;
-            *count += u32::from(level != 0);
-            *wide |= level.unsigned_abs();
-        }
-    }
-    (
-        counts.iter().sum::<u32>() as usize,
-        wides.iter().fold(0, |wide, &lane| wide | lane),
-    )
+/// The number of `levels` that are not 0, and the bitwise or of their
+/// absolute values, which is at least the largest.
+fn extent(levels: &[i32]) -> (usize, u32) {
+    let (count, wide) = levels.iter().fold((0u32, 0), |(count, wide), &level| {
+        (count + u32::from(level != 0), wide | level.unsigned_abs())
+    });
+    (count as usize, wide)
 }
 
-/// The coded block pattern of a layer, and the number of its coded
-/// coefficients that are not 0.
-fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
+/// The coded block pattern of a layer and the number of its coded
+/// coefficients that are not 0, with its 4x4 blocks `packed`.
+fn summarise(packed: &Packed, luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
+    let [a, b, c, d, cb, cr] = packed.groups().map(|(count, _)| count);
     let mut y = 0;
-    let mut total = 0;
-    for (group, blocks) in luma.levels.chunks_exact(4).enumerate() {
-        let count = nonzero(blocks, coded_mask(intra16));
-        if count != 0 {
-            y |= 1 << group;
-        }
-        total += count;
+    for (group, count) in [a, b, c, d].into_iter().enumerate() {
+        y |= u8::from(count != 0) << group;
     }
+    let mut total = a + b + c + d;
     if intra16 {
         if y != 0 {
             y = 15;
         }
-        total += nonzero(std::slice::from_ref(&luma.dc), &ALL);
+        total += extent(&luma.dc).0;
     }
-    let ac = nonzero(chroma.levels.as_flattened(), &AC);
-    let dc = nonzero(&chroma.dc, &ALL);
+    let ac = cb + cr;
+    let dc = extent(chroma.dc.as_flattened()).0;
     let c = if ac != 0 {
         2
     } else if dc != 0 {
@@ -460,20 +442,23 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
 
 /// The most CAVLC bits of the levels of a layer and of the syntax of its
 /// blocks beside an empty block's, bounded by groups of blocks: each 8x8
-/// luma block, the luma DC, the chroma DC and the chroma AC.
-fn grouped_bound(luma: &Luma, chroma: &Chroma, intra16: bool) -> usize {
+/// luma block, the luma DC, the chroma DC and the AC of each chroma plane.
+/// None if a group of the `packed` blocks has too large a level to tell.
+fn grouped_bound(packed: &Packed, luma: &Luma, chroma: &Chroma, intra16: bool) -> Option<usize> {
     let bound = |(count, wide): (usize, u32), blocks: usize| {
         count.min(blocks) * BLOCK_BOUND + count * level_bound(wide)
     };
-    let mut total = luma
-        .levels
-        .chunks_exact(4)
-        .map(|blocks| bound(masked(blocks, coded_mask(intra16)), 4))
-        .sum::<usize>();
+    let mut total = bound(extent(chroma.dc.as_flattened()), 2);
     if intra16 {
-        total += bound(masked(std::slice::from_ref(&luma.dc), &ALL), 1);
+        total += bound(extent(&luma.dc), 1);
     }
-    total + bound(masked(chroma.levels.as_flattened(), &AC), 8) + bound(masked(&chroma.dc, &ALL), 2)
+    for (count, wide) in packed.groups() {
+        if wide == 255 {
+            return None;
+        }
+        total += bound((count, wide.into()), 4);
+    }
+    Some(total)
 }
 
 trait LayerSink: Sink {
@@ -908,6 +893,7 @@ fn layer_bound(prediction: Option<&inter::Inter>, active: [u8; 2]) -> Result<usi
 /// blocks, then block by block, and counted exactly only when both bounds
 /// pass the limit.
 fn admit(
+    packed: &Packed,
     luma: &Luma,
     chroma: &Chroma,
     prediction: Option<&inter::Inter>,
@@ -917,9 +903,12 @@ fn admit(
         return Ok(());
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
+    #[cfg(test)]
+    assert_eq!(packed.coded, pack(luma, chroma, intra16).coded);
     let header = layer_bound(prediction, context.active)?;
     if enabled(Shortcut::Bounds)
-        && (header + grouped_bound(luma, chroma, intra16) <= cabac::MAX_MACROBLOCK_BITS
+        && (grouped_bound(packed, luma, chroma, intra16)
+            .is_some_and(|bound| header + bound <= cabac::MAX_MACROBLOCK_BITS)
             || header + Residuals::new(luma, chroma, intra16)?.bound <= cabac::MAX_MACROBLOCK_BITS)
     {
         return Ok(());
@@ -1770,20 +1759,24 @@ impl Decision<'_> {
             );
         }
         let inter = candidate.inter.as_ref();
+        let skip = inter.is_some_and(|i| i.skip);
+        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+        let (luma, chroma) = (&candidate.luma, &candidate.chroma);
         if !enabled(Shortcut::LateAdmission) {
-            admit(&candidate.luma, &candidate.chroma, inter, self.context)?;
+            let packed = pack(luma, chroma, intra16);
+            admit(&packed, luma, chroma, inter, self.context)?;
         }
         let ceiling = ceiling.filter(|_| enabled(Shortcut::Pruning));
         if self.exceeds(distortion, ceiling)? {
             candidate.prune();
             return Ok(());
         }
-        let skip = inter.is_some_and(|i| i.skip);
-        let intra16 = inter.is_none() && candidate.luma.mode.is_some();
-        let (patterns, nonzero) = if skip {
-            ((0, 0), 0)
+        let (packed, (patterns, nonzero)) = if skip {
+            (Packed::EMPTY, ((0, 0), 0))
         } else {
-            summarise(&candidate.luma, &candidate.chroma, intra16)
+            let packed = pack(luma, chroma, intra16);
+            let summary = summarise(&packed, luma, chroma, intra16);
+            (packed, summary)
         };
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
@@ -1791,13 +1784,16 @@ impl Decision<'_> {
             candidate.prune();
             return Ok(());
         }
-        let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
+        let mut estimate = self.contexts.estimate();
+        estimate.packed = Some(&packed);
+        let mb = self.walk(&mut estimate, luma, chroma, inter, patterns)?;
+        let rate = estimate.rate;
         let cost = self.cost(distortion, rate)?;
         if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
             candidate.prune();
             return Ok(());
         }
-        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
+        let state = admit(&packed, luma, chroma, inter, self.context).and_then(|()| {
             Ok(Neighbour {
                 motion: inter
                     .map(inter::Inter::motion)
@@ -2788,7 +2784,7 @@ mod tests {
         /// than the best candidate.
         pub(super) fn assert_loses(&self, luma: &Luma, chroma: &Chroma, ceiling: Option<Ceiling>) {
             DROPPED.with(|count| count.set(count.get() + 1));
-            let patterns = summarise(luma, chroma, luma.mode.is_some()).0;
+            let patterns = patterns(luma, chroma, luma.mode.is_some());
             let (rate, _) = self.rate(luma, chroma, None, patterns).unwrap();
             let cost = self.cost(self.reference_error(luma, chroma), rate).unwrap();
             assert!(cost > ceiling.unwrap().best);
@@ -2803,6 +2799,65 @@ mod tests {
         pub(super) static PRUNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static REFUSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static OVERFLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn packed_blocks_tell_the_patterns_counts_and_bound_of_a_layer() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut seen = [0; 3];
+        for round in 0..4000 {
+            let (share, wide) = ([0, 1, 4, 12][round % 4], [2, 8, 300, 5000][round / 4 % 4]);
+            let mut fill = |levels: &mut [i32]| {
+                if next() % 3 != 0 {
+                    for level in levels {
+                        if next() % 16 < share {
+                            *level = (next() % (2 * wide + 1)) as i32 - wide as i32;
+                        }
+                    }
+                }
+            };
+            let (mut luma, mut chroma) = (Luma::empty(), Chroma::empty());
+            luma.levels.iter_mut().for_each(|levels| fill(levels));
+            fill(&mut luma.dc);
+            chroma.dc.iter_mut().for_each(|levels| fill(levels));
+            let blocks = chroma.levels.as_flattened_mut();
+            blocks.iter_mut().for_each(|levels| fill(levels));
+            for intra16 in [false, true] {
+                let packed = pack(&luma, &chroma, intra16);
+                let residuals = Residuals::new(&luma, &chroma, intra16).unwrap();
+                let count = residuals
+                    .totals
+                    .iter()
+                    .map(|&total| usize::from(total))
+                    .sum();
+                assert_eq!(
+                    summarise(&packed, &luma, &chroma, intra16),
+                    (active_patterns(residuals.active, intra16), count),
+                    "{round}"
+                );
+                let skip = usize::from(intra16);
+                let largest = luma.levels.iter().map(|levels| &levels[skip..]);
+                let largest = largest.chain(chroma.levels.as_flattened().iter().map(|l| &l[1..]));
+                let largest = largest.flatten().map(|level| level.unsigned_abs()).max();
+                match grouped_bound(&packed, &luma, &chroma, intra16) {
+                    Some(bound) => {
+                        assert!(largest < Some(255) && bound >= residuals.bound, "{round}");
+                        seen[usize::from(bound > residuals.bound)] += 1;
+                    }
+                    None => {
+                        assert!(largest >= Some(128), "{round}");
+                        seen[2] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 100), "{seen:?}");
     }
 
     #[test]

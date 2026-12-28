@@ -47,7 +47,57 @@ fuzz_target!(|data: &[u8]| {
     probes(data);
     quarter(data);
     forward8(data);
+    pack(data);
 });
+
+/// The packed levels of a macroblock against their definition.
+fn pack(data: &[u8]) {
+    let byte = |i: usize| data.get(i).copied().unwrap_or(0);
+    let level = |i: usize| {
+        let at = 2 + i * 5 % data.len().max(1);
+        let word = i32::from_le_bytes([byte(at), byte(at + 1), byte(at + 2), byte(at + 3)]);
+        match byte(at + 4) % 4 {
+            0 => 0,
+            1 => word,
+            2 => word >> 16,
+            _ => word >> 23,
+        }
+    };
+    let blocks: [[i32; 16]; 24] =
+        std::array::from_fn(|b| std::array::from_fn(|i| level(b * 16 + i)));
+    let separate_dc = byte(0) & 1 == 1;
+    let want = |levels: &[i32; 16], dc: bool| {
+        let magnitudes: [u8; 16] = std::array::from_fn(|i| {
+            let level = levels[transform::SCAN[i]].unsigned_abs().min(255) as u8;
+            if dc && i == 0 { 0 } else { level }
+        });
+        let coded = (0..16)
+            .filter(|&i| magnitudes[i] != 0)
+            .fold(0u16, |coded, i| coded | 1 << i);
+        (magnitudes, coded)
+    };
+    for levels in &blocks {
+        assert_eq!(kernels::pack(levels), want(levels, false));
+        assert_eq!(kernels::pack_scalar(levels), want(levels, false));
+    }
+    let luma: &[[i32; 16]; 16] = blocks.first_chunk().unwrap();
+    let chroma = std::array::from_fn(|c| std::array::from_fn(|b| blocks[16 + 4 * c + b]));
+    for packed in [
+        kernels::pack_macroblock(luma, &chroma, separate_dc),
+        kernels::pack_macroblock_scalar(luma, &chroma, separate_dc),
+    ] {
+        for (b, levels) in blocks.iter().enumerate() {
+            let (magnitudes, coded) = want(levels, separate_dc || b >= 16);
+            assert_eq!(packed.block(b), Some((magnitudes, coded)));
+        }
+        for (b, (count, wide)) in packed.groups().into_iter().enumerate() {
+            let group = &packed.magnitudes[4 * b..4 * b + 4];
+            let levels = group.as_flattened();
+            assert_eq!(count, levels.iter().filter(|&&level| level != 0).count());
+            assert_eq!(wide, levels.iter().fold(0, |wide, &level| wide | level));
+        }
+    }
+}
 
 /// The search kernels against the key of each vector: the complement of its
 /// score, its rate and the vector, 0 outside the range of the level.
