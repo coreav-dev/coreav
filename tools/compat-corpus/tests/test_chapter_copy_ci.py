@@ -1,4 +1,5 @@
 from fractions import Fraction
+import functools
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,18 @@ class GeneratedRecords(unittest.TestCase):
             with self.subTest(job=record['job']):
                 self.assertEqual(flac_concat_ci.current_oracle(record, self.tools), [])
                 self.assertTrue(copy_check.oracle(record, self.tools))
+
+    def test_a_mapped_chapter_track_is_no_missing_stream(self):
+        maps = ['-map', '0', '-map', '-0:s', '-c', 'copy']
+        mapped = {**self.records[0], 'args': ['-i', 'INPUT', *maps, 'OUTPUT']}
+        mapped['detail'] = {'streams': [{'stream_index': n} for n in (0, 1)]}
+        select = functools.partial(flac_concat_ci.current_selection, self.tools['ffprobe'])
+        self.assertTrue(copy_check.selection(mapped, self.tools['ffmpeg']))
+        self.assertIsNone(select(mapped, self.tools['ffmpeg']))
+        for wrong in ([0], [1, 0], []):
+            with self.subTest(streams=wrong):
+                listed = {'streams': [{'stream_index': n} for n in wrong]}
+                self.assertTrue(select({**mapped, 'detail': listed}, self.tools['ffmpeg']))
 
     def test_a_copy_without_the_chapters_fails(self):
         for record in self.records:

@@ -46,6 +46,20 @@ def applies(record, tools):
     return ('-map_metadata', '-1') not in zip(args, args[1:]) and bool(chapters(tools['ffprobe'], record['source']))
 
 
+def selection(record, tools, registered):
+    """The registered check of the selected streams. Where a map selects the
+    source's chapter track, the output has a new one instead, which the summary
+    does not list: every other stream must be the one ffmpeg selects."""
+    difference = registered(record, tools['ffmpeg'])
+    if difference in (None, 'ffmpeg fails') or not applies(record, tools):
+        return difference
+    data = [s for s in copy_check.streams(tools['ffprobe'], record['source']) or [] if s.get('codec_type') == 'data']
+    if not data or any(s.get('codec_tag_string') not in ('text', 'tx3g') for s in data):
+        return difference
+    at = record['args'].index('OUTPUT')
+    return registered({**record, 'args': [*record['args'][:at], '-dn', *record['args'][at:]]}, tools['ffmpeg'])
+
+
 def tracks(ffprobe, path):
     """The text tracks as ffprobe prints them, but for what ffmpeg writes otherwise."""
     import remux_check

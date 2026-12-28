@@ -61,7 +61,6 @@
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
     "cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
-    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "first_input_only_maps_reuse_ordinary_copy_timing",
     "leading_negative_maps_preserve_destinations_and_match_pinned_fallback",
     "mapped_inputs_agree_with_the_pinned_ffmpeg",
@@ -102,6 +101,9 @@
     "ignored_copy_bitrates_match_the_native_default",
     "matroska_copy_bitrate_keeps_complete_native_files",
     "nonidentity_and_copy_audio_options_preserve_destinations"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",
