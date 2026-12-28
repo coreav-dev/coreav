@@ -731,8 +731,8 @@ fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
         for moved in [-9, 9] {
             assert_eq!(after(moved), [0; 40]);
         }
-        // The next 32 frames share less than a frame.
-        for moved in [-3 * f / 4, -11, 11, 3 * f / 4] {
+        // The next 32 frames share a cut of less than a frame.
+        for moved in [-3 * f / 4, -11] {
             let durations = after(moved);
             let whole = i32::try_from(moved).unwrap() * tick;
             assert_eq!(durations.iter().sum::<i32>(), whole, "{moved} ms");
@@ -745,8 +745,14 @@ fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
                 );
             }
         }
-        // One takes a frame and more, and lasts at least a tick.
-        for (moved, first) in [(-f, [-1023, -1, 0]), (13 * f / 4, [3328, 0, 0])] {
+        // One takes a pause, and a cut of a frame and more, but lasts at least a
+        // tick.
+        for (moved, first) in [
+            (-f, [-1023, -1, 0]),
+            (11, [11 * tick, 0, 0]),
+            (3 * f / 4, [768, 0, 0]),
+            (13 * f / 4, [3328, 0, 0]),
+        ] {
             let mut expected = [0; 40];
             expected[4..7].copy_from_slice(&first);
             assert_eq!(after(moved), expected, "{moved} ms");
@@ -798,11 +804,8 @@ fn aac_times_do_not_drift_over_many_joins_and_pauses() {
         .collect();
     let durations = aac_durations(RATE as f64, &config, &paused);
     let changed: Vec<_> = durations.iter().filter(|d| **d != 1024).collect();
-    assert_eq!(changed.len(), 32);
-    assert!(
-        changed.iter().all(|d| (1039..=1042).contains(*d)),
-        "{changed:?}"
-    );
+    assert_eq!(changed.len(), 1);
+    assert!((1530..=1580).contains(changed[0]), "{changed:?}");
 
     let mut ticks = 0;
     let mut times = Vec::new();

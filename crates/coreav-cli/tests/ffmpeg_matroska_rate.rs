@@ -278,7 +278,7 @@ fn copied_sound_with_a_long_delay_starts_at_its_first_packet() {
 
 /// The sound of each part of a join begins before the last packet of the part
 /// before it ends, so a copy that keeps every packet whole gets later with
-/// each part.
+/// each part. Here the packets after a join share the cut.
 #[test]
 fn copied_sound_of_joined_files_stays_beside_the_video() {
     let fixture = Fixture::new("matroska-join");
@@ -297,12 +297,14 @@ fn copied_sound_of_joined_files_stays_beside_the_video() {
     let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
     assert_eq!(ours.len(), theirs.len());
     for (a, b) in ours.iter().zip(&theirs) {
-        assert!((a - b).abs() <= AUDIO_FRAME / 2.0 + 0.001, "{a} {b}");
+        assert!((a - b).abs() <= AUDIO_FRAME + 0.001, "{a} {b}");
     }
+    let end = ours.last().unwrap() - theirs.last().unwrap();
+    assert!(end.abs() <= 0.011, "{end}");
 }
 
 /// One packet that is early, a pause and an overlap move the packets that they
-/// move in the source, and no other. The 32 packets after a jump of less than
+/// move in the source, and no other. The 32 packets after a cut of less than
 /// one share it.
 #[test]
 fn copied_sound_comes_back_to_its_times_as_in_ffmpeg() {
@@ -332,7 +334,7 @@ fn copied_sound_comes_back_to_its_times_as_in_ffmpeg() {
             let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
             assert_eq!(ours.len(), theirs.len());
             for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
-                let sharing = frames.abs() < 1.0 && (20..52).contains(&n);
+                let sharing = (-1.0..0.0).contains(&frames) && (20..52).contains(&n);
                 assert!(
                     (a - b).abs() <= if sharing { frame } else { 0.002 },
                     "{codec} {rate} {packets} {frames}, packet {n}: {a} {b}"
