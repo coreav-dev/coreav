@@ -150,15 +150,19 @@ sources. No sample is decoded or re-encoded.
   recording, a lost frame, times that do not follow the frames), unless the
   frame states its own count (an Apple Lossless packet's): then the frame
   lasts up to that time, at least one sample; for Opus in steps of 2.5 ms, at
-  least one. The tolerance is half a frame for Opus and FLAC. For AAC, Apple
-  Lossless, AC-3 and E-AC-3 it is two steps of `TimestampScale`, at least 2 ms
-  and at most half a frame: rounding to that scale moves two times by at most
-  one step against each other. A frame can so last less than it decodes to,
-  where the next one starts before its end, as at a join of two recordings.
-  Whole frames there would leave the rest of the sound later at each join.
-  Each output time therefore stays within the tolerance of the source's,
-  except after the source's times go backwards: frames then last one sample
-  (Opus one step) each until the source's times catch up.
+  least one. The tolerance is half a frame, and at most 10 ms for AAC, Apple
+  Lossless, AC-3 and E-AC-3. Smaller differences are rounding and jitter:
+  mkvmerge writes the times of even frames up to 2.3 ms off, and times taken
+  from a clock vary by more. Following them would give uneven frames, as in
+  FFmpeg's files. A frame can so last less than it decodes to, where the next
+  one starts before its end, as at a join of two recordings. Whole frames
+  there would leave the rest of the sound later at each join. For these four
+  codecs the next 32 frames share a difference of less than one frame evenly,
+  because AVFoundation plays clicks where frames are cut by more than about
+  3%. A larger difference is made up for at once. Each output time therefore
+  stays within the tolerance of the source's, except while frames share a
+  difference and after the source's times go backwards: frames then last one
+  sample (Opus one step) each until the source's times catch up.
   Frames without a timestamp (later frames of a lace without
   `DefaultDuration`) last what they decode to, and only the source's own
   times can move a frame; a frame whose duration is unknown

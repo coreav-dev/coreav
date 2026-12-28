@@ -716,52 +716,65 @@ fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
         (32_000.0, &[0x12, 0x90][..], 32),
         (16_000.0, &[0x2C, 0x0A, 0x88, 0x00][..], 64),
     ] {
-        let durations = |times: &[i64]| aac_durations(rate, config, times);
-        let part = f / 4;
-        assert_eq!(
-            durations(&[0, f, f + part, 2 * f + part, 3 * f + part]),
-            [1024, 256, 1024, 1024, 1024]
-        );
-        assert_eq!(
-            durations(&[0, f, f, 2 * f, 3 * f]),
-            [1024, 1, 1024, 1024, 1024]
-        );
+        let tick = 1024 / i32::try_from(f).unwrap();
+        // The durations of 40 frames, of which those from the sixth on start
+        // `moved` milliseconds late, less what a frame decodes to.
+        let after = |moved: i64| -> Vec<i32> {
+            let times: Vec<_> = (0..40)
+                .map(|n| n * f + if n > 4 { moved } else { 0 })
+                .collect();
+            let durations = aac_durations(rate, config, &times);
+            let durations = durations.iter().map(|d| i32::try_from(*d).unwrap());
+            durations.map(|d| d - 1024).collect()
+        };
+        // Up to 10 ms is jitter, and moves nothing.
+        for moved in [-9, 9] {
+            assert_eq!(after(moved), [0; 40]);
+        }
+        // The next 32 frames share less than a frame.
+        for moved in [-3 * f / 4, -11, 11, 3 * f / 4] {
+            let durations = after(moved);
+            let whole = i32::try_from(moved).unwrap() * tick;
+            assert_eq!(durations.iter().sum::<i32>(), whole, "{moved} ms");
+            for (n, part) in durations.into_iter().enumerate() {
+                let shares = (4..36).contains(&n);
+                let even = shares && (part - whole / 32).abs() <= 1;
+                assert!(
+                    even || !shares && part == 0,
+                    "{moved} ms, frame {n}: {part}"
+                );
+            }
+        }
+        // One takes a frame and more, and lasts at least a tick.
+        for (moved, first) in [(-f, [-1023, -1, 0]), (13 * f / 4, [3328, 0, 0])] {
+            let mut expected = [0; 40];
+            expected[4..7].copy_from_slice(&first);
+            assert_eq!(after(moved), expected, "{moved} ms");
+        }
         // Two and a half frames back: the frames sent before that time last a
         // tick each until the times catch up.
-        let back = 5 * f / 2;
-        let times = (0..10).map(|n| n * f - if n > 3 { back } else { 0 });
-        assert_eq!(
-            durations(&times.collect::<Vec<_>>()),
-            [1024, 1024, 1024, 1, 1, 510, 1024, 1024, 1024, 1024]
-        );
-        assert_eq!(
-            durations(&[0, f, 5 * f + part, 6 * f + part]),
-            [1024, 4352, 1024, 1024]
-        );
+        let durations = after(-5 * f / 2);
+        assert_eq!(durations[4..8], [-1023, -1023, -514, 0]);
+        assert_eq!(durations.iter().sum::<i32>(), -5 * 1024 / 2);
         // One frame is early, and the next at its time again.
-        assert_eq!(
-            durations(&[0, f, f + part, 3 * f, 4 * f]),
-            [1024, 256, 1792, 1024, 1024]
-        );
-        // Two pauses in a row, the second of less than half a frame.
-        assert_eq!(
-            durations(&[0, f, 2 * f + 3 * part, 3 * f + 3 * part, 4 * f + 4 * part]),
-            [1024, 1792, 1024, 1280, 1024]
-        );
-        // Up to 2 ms is what rounding can do, and moves nothing.
-        assert_eq!(durations(&[0, f, 2 * f - 2, 3 * f + 2]), [1024; 4]);
+        let mut times: Vec<_> = (0..40).map(|n| n * f).collect();
+        times[2] -= 3 * f / 4;
+        let durations = aac_durations(rate, config, &times);
+        assert_eq!(durations[..2], [1024, 1000]);
+        assert_eq!(durations.iter().sum::<u32>(), 40 * 1024);
     }
     // Pauses of 24 and 15 ms: both stay as long as they are.
-    assert_eq!(
-        aac_durations(32_000.0, &[0x12, 0x90], &[0, 32, 88, 120, 167, 199, 231]),
-        [1024, 1792, 1024, 1504, 1024, 1024, 1024]
-    );
+    let times: Vec<_> = (0..40)
+        .map(|n| n * 32 + if n > 1 { 24 } else { 0 } + if n > 3 { 15 } else { 0 })
+        .collect();
+    let durations = aac_durations(32_000.0, &[0x12, 0x90], &times);
+    assert_eq!(durations.iter().sum::<u32>(), 40 * 1024 + 39 * 32);
 }
 
 /// Matroska rounds these times to milliseconds, which alone changes no
-/// duration: each frame but the last before a jump lasts 1,024 samples. A
-/// frame lies within 2 ms of its time however many jumps there are, but for one
-/// whose time goes back behind the frame before it.
+/// duration. However many jumps there are, a frame lies less than a frame and
+/// 10 ms from its time, but for one whose time goes back behind the frame
+/// before it, and those after the last jump come within 10 ms.
 #[test]
 fn aac_times_do_not_drift_over_many_joins_and_pauses() {
     const RATE: i64 = 44_100;
@@ -785,8 +798,11 @@ fn aac_times_do_not_drift_over_many_joins_and_pauses() {
         .collect();
     let durations = aac_durations(RATE as f64, &config, &paused);
     let changed: Vec<_> = durations.iter().filter(|d| **d != 1024).collect();
-    assert_eq!(changed.len(), 1);
-    assert!((1530..=1580).contains(changed[0]), "{changed:?}");
+    assert_eq!(changed.len(), 32);
+    assert!(
+        changed.iter().all(|d| (1039..=1042).contains(*d)),
+        "{changed:?}"
+    );
 
     let mut ticks = 0;
     let mut times = Vec::new();
@@ -799,12 +815,14 @@ fn aac_times_do_not_drift_over_many_joins_and_pauses() {
         let size = jump * 7919 % 1536;
         ticks += if jump % 2 == 0 { -size } else { 2 * size };
     }
+    times.extend((0..40).map(|n| rounded(ticks + n * 1024)));
     let durations = aac_durations(RATE as f64, &config, &times);
     let mut at = 0;
     for (n, (duration, time)) in durations.iter().zip(&times).enumerate() {
         let off = at - time * RATE / 1000;
         let back = n > 0 && *time <= times[n - 1];
-        assert!(back || off.abs() <= 90, "frame {n} is {off} samples off");
+        let most = if n + 1 < times.len() { 1024 + 443 } else { 443 };
+        assert!(back || off.abs() <= most, "frame {n} is {off} samples off");
         at += i64::from(*duration);
     }
 }
