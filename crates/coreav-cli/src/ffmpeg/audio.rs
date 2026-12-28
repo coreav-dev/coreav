@@ -72,6 +72,7 @@ pub(super) fn plan(
         ));
     }
     super::whole_chapters(std::slice::from_ref(report))?;
+    super::audio_kept_late(command, std::slice::from_ref(report))?;
     if matches!(command.map_metadata, MapMetadata::Stream(_)) {
         return Err(Refusal::not_native(
             "metadata from a selected stream on an audio-only encode",

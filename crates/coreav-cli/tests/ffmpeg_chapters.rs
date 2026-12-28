@@ -259,41 +259,49 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Chapters never decide that a command is native: one that goes to FFmpeg for
-/// a file without them does for the same file with them.
+/// Chapters change neither which program runs a command, nor where its output
+/// starts, nor a packet of its picture or sound. The one exception is a late
+/// MP4 file with edit lists and without fragments: FFmpeg counts the start of
+/// its chapter track, so a copy keeps the late start.
 #[test]
-fn what_goes_to_ffmpeg_without_chapters_goes_there_with_them() {
+fn chapters_change_neither_the_program_nor_the_media() {
     let pin = test_oracle::require();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("refused-chapters-{}", std::process::id()));
+        .join(format!("with-and-without-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let audio_inputs = include_str!("../../../scripts/oracle-audio-args.txt");
-    let make = |args: &str| {
-        let result = Command::new(pin.ffmpeg())
-            .args(["-nostdin", "-v", "error"])
+    let run = |program: &Path, args: &str| {
+        Command::new(program)
             .args(args.split_whitespace())
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(result.status.success(), "{args}: {result:?}");
-    };
-    // The reason why a command is not native.
-    let refusal = |input: &str, options: &str, output: &str| {
-        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
-            .args(["ffmpeg", "-v", "error", "-y", "-i", input])
-            .args(options.split_whitespace())
-            .arg(output)
             .current_dir(&dir)
             .env("COREAV_FALLBACK", "off")
             .env("COREAV_FFMPEG", pin.ffmpeg())
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let ffmpeg = |args: &str| {
+        let result = run(pin.ffmpeg(), &format!("-nostdin -v error {args}"));
+        assert!(result.status.success(), "{args}: {result:?}");
+    };
+    // The reason why a command is not native.
+    let refusal = |args: &str| {
+        let coreav = Path::new(env!("CARGO_BIN_EXE_coreav"));
+        let result = run(coreav, &format!("ffmpeg -v error -y {args}"));
         let stderr = String::from_utf8(result.stderr).unwrap();
         match result.status.code() {
             Some(0) => None,
             Some(4) => Some(stderr.lines().next().unwrap().to_owned()),
-            _ => panic!("{input} {options}: {stderr}"),
+            _ => panic!("{args}: {stderr}"),
         }
+    };
+    // What ffprobe lists of the picture and the sound.
+    let media = |entries: &str, file: &str| {
+        let args = format!("-v error -show_data_hash md5 -show_entries {entries} -of csv=p=0");
+        let result = run(pin.ffprobe(), &format!("{args} {file}"));
+        assert!(result.status.success(), "{file}: {result:?}");
+        let listed = String::from_utf8(result.stdout).unwrap();
+        let lines = listed.lines().filter(|line| !line.starts_with("data"));
+        lines.map(str::to_owned).collect::<Vec<_>>()
     };
     std::fs::write(
         dir.join("list.txt"),
@@ -301,53 +309,92 @@ fn what_goes_to_ffmpeg_without_chapters_goes_there_with_them() {
          [CHAPTER]\nTIMEBASE=1/1000\nSTART=600\nEND=1500\ntitle=two\n",
     )
     .unwrap();
-    make(&format!(
+    ffmpeg(&format!(
         "-f lavfi {audio_inputs} -i testsrc2=size=64x48:rate=25:duration=2 \
          -f lavfi {audio_inputs} -i sine=frequency=440:sample_rate=48000:duration=2 \
          -c:v libx264 -g 25 -threads:v 1 -pix_fmt yuv420p -c:a aac both.mp4"
     ));
-    make("-i both.mp4 -an -c copy video.mp4");
+    ffmpeg("-i both.mp4 -an -c copy video.mp4");
+    ffmpeg("-i video.mp4 -c:v libx264 -g 25 -bf 0 -threads:v 1 in_order.mp4");
     let mut refused = Vec::new();
-    for source in ["both", "video"] {
+    let mut kept_late = 0;
+    for source in ["both", "video", "in_order"] {
         for start in ["0", "0.7"] {
-            for (flags, output) in [
-                ("", "mkv"),
-                ("", "mp4"),
-                ("-movflags frag_keyframe", "mp4"),
-                ("-movflags frag_keyframe+empty_moov", "mp4"),
-                ("-movflags frag_keyframe+empty_moov+delay_moov", "mp4"),
-                (
-                    "-movflags frag_keyframe+empty_moov+default_base_moof",
-                    "mp4",
-                ),
+            for (layout, flags) in [
+                ("Matroska", ""),
+                ("one edit list", ""),
+                ("an edit list from inside a frame", ""),
+                ("no edit list", "-use_editlist 0"),
+                ("hybrid", "-movflags hybrid_fragmented"),
+                ("fragments", "-movflags frag_keyframe"),
+                ("fragments", "-movflags frag_keyframe+empty_moov"),
+                ("fragments", "-movflags frag_keyframe+empty_moov+delay_moov"),
+                ("fragments", "-movflags cmaf"),
             ] {
+                let ext = if layout == "Matroska" { "mkv" } else { "mp4" };
                 let input = format!("-itsoffset {start} -i {source}.mp4");
                 let options = format!("-map 0 -c copy -copyts {flags} -y");
-                make(&format!("{input} {options} without.{output}"));
-                make(&format!(
-                    "{input} -i list.txt {options} -map_chapters 1 with.{output}"
+                ffmpeg(&format!("{input} {options} without.{ext}"));
+                ffmpeg(&format!(
+                    "{input} -i list.txt {options} -map_chapters 1 with.{ext}"
                 ));
+                if layout == "an edit list from inside a frame" {
+                    start_inside_a_frame(&dir.join("without.mp4"));
+                    start_inside_a_frame(&dir.join("with.mp4"));
+                }
+                // Where ffprobe says that the chapter track starts, copies start.
+                if layout != "fragments" {
+                    let entries = "stream=start_time,duration:format=start_time,duration";
+                    let args = format!("-v error -show_entries {entries} -of csv=p=0 with.{ext}");
+                    let coreav = Path::new(env!("CARGO_BIN_EXE_coreav"));
+                    let ours = run(coreav, &format!("ffprobe {args}")).stdout;
+                    let theirs = run(pin.ffprobe(), &args).stdout;
+                    assert_eq!(
+                        String::from_utf8(ours).unwrap(),
+                        String::from_utf8(theirs).unwrap(),
+                        "{source} from {start} s, {layout}"
+                    );
+                }
+                let late = start == "0.7" && layout.contains("edit list") && flags.is_empty();
                 for (command, to) in [
                     ("-c copy", "mp4"),
-                    ("-map 0:v -c copy", "mp4"),
                     ("-map 0 -c copy", "mp4"),
                     ("-t 1 -c copy", "mp4"),
                     ("-ss 1 -c copy", "mp4"),
                     ("-i both.mp4 -map 0:v -map 1:a -c copy", "mp4"),
                     ("-c:v copy -c:a aac", "mp4"),
                     ("-c:v libx264 -an", "mp4"),
-                    ("-map 0:a? -c:a aac", "m4a"),
+                    ("-map 0:a -c:a aac", "m4a"),
+                    ("-map 0:a", "mp3"),
                 ] {
-                    if source == "video" && to == "m4a" {
+                    if source != "both" && command.starts_with("-map 0:a") {
                         continue;
                     }
-                    let [without, with] = ["without", "with"].map(|name| {
-                        refusal(&format!("{name}.{output}"), command, &format!("out.{to}"))
-                    });
-                    let case = format!("{source} from {start} s, {flags} {output}: {command}");
+                    let case = format!("{source} from {start} s, {layout} {flags}: {command}");
+                    let [without, with] = ["without", "with"]
+                        .map(|name| refusal(&format!("-i {name}.{ext} {command} {name}_out.{to}")));
+                    let sound = source == "both" && command.contains("aac");
                     if let Some(reason) = without {
                         assert!(with.is_some(), "{case}: {reason}");
                         refused.push(reason);
+                    } else if late && sound {
+                        assert!(with.unwrap().contains("than its chapter track"), "{case}");
+                    } else if late && to != "mp3" {
+                        assert_eq!(with, None, "{case}");
+                        if !command.starts_with("-t") && !command.starts_with("-ss") {
+                            ffmpeg(&format!("-i with.{ext} {command} -y theirs.{to}"));
+                            let entries = "stream=codec_type,start_time";
+                            let [ours, theirs] = ["with_out", "theirs"]
+                                .map(|name| media(entries, &format!("{name}.{to}")));
+                            assert_eq!(ours, theirs, "{case}");
+                            kept_late += 1;
+                        }
+                    } else {
+                        assert_eq!(with, None, "{case}");
+                        let entries = "packet=codec_type,pts_time,dts_time,size,data_hash";
+                        let [without, with] = ["without", "with"]
+                            .map(|name| media(entries, &format!("{name}_out.{to}")));
+                        assert_eq!(with, without, "{case}");
                     }
                 }
             }
@@ -359,5 +406,17 @@ fn what_goes_to_ffmpeg_without_chapters_goes_there_with_them() {
     ] {
         assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
     }
+    assert!(kept_late > 0);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Moves the start of the first track's last edit into a frame.
+fn start_inside_a_frame(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
+    let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let media_time = at + 12 + 12 * (word(at + 8) as usize - 1) + 4;
+    let moved = word(media_time) + 100;
+    bytes[media_time..media_time + 4].copy_from_slice(&moved.to_be_bytes());
+    std::fs::write(path, bytes).unwrap();
 }

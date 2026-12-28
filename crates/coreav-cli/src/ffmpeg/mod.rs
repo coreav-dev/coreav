@@ -1170,6 +1170,24 @@ fn missing_chapters(report: &Report) -> Option<&'static str> {
     report.chapters_incomplete.then_some(warning)
 }
 
+/// Refuses audio encoded into MP4 or M4A from an input that its chapter track
+/// keeps late: `ffmpeg` counts the start of a chapter track with an edit list,
+/// so the whole input starts where that track does and its later sound and
+/// pictures are not moved to 0. A copy of such an input keeps the late start as
+/// `ffmpeg`'s does, the only one that starts elsewhere than without chapters.
+/// `ffmpeg` starts encoded audio earlier there, by the encoder's priming.
+fn audio_kept_late(command: &Command, reports: &[Report]) -> Result<(), Refusal> {
+    let kept = |report: &Report| {
+        report.streams.iter().any(is_chapter_track) && input_start(report) != copy_origin(report)
+    };
+    if command.muxer != Muxer::Mp3 && with_chapters(reports).is_some_and(kept) {
+        return Err(Refusal::not_native(
+            "encoded audio of an input that starts later than its chapter track",
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses to write only some of the chapters of `reports`.
 fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
     match with_chapters(reports).and_then(missing_chapters) {

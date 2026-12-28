@@ -38,7 +38,11 @@ every video stream without samples in the movie box had 21, or 41 in a time
 base coarser than 1/2,000 s. Chapters are never read as packets, so a chapter
 track of such a movie never has a start. A stream without one does not
 contribute a start, is printed with the start and duration of the format, and
-extends the duration only where its own is less than one second longer. A
+extends the duration only where its own is less than one second longer. In a
+movie without `mvex` the same holds for a chapter track without an edit list;
+one with an edit list starts where that says. Files with the iTunes gapless tag
+keep the track's own start: `ffprobe` then states a start of 0 for the audio
+too, and CoreAV states the priming. A
 control with 20 pictures before the subtitle gives a start of 0 s, and one with
 21 the start of the video. At 1,500 ticks per second the counts are 40 and 41.
 It also stops once it has read 5,000,000 bytes of packets: a subtitle after
