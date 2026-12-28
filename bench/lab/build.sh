@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Lab only. build.sh ARM OUT: the release's Linux x86-64 binaries. ARM: musl (as released), mem (musl with bench/lab/mem.c), gnu.
+# Lab only. build.sh ARM OUT: the release's Linux x86-64 binaries. ARM: musl (as released), mem (musl with bench/lab/mem.c), big (the same with string instructions from 16 KiB), gnu.
 set -euo pipefail
 arm=$1 out=$2 T=x86_64-unknown-linux-musl
 mkdir -p "$out"
@@ -13,15 +13,21 @@ if [ "$arm" = gnu ]; then
     cp target/dist/coreav "$out/gnu-${f%%:*}"
   done
 else
-  if [ "$arm" = mem ]; then
-    gcc -O2 -c -fno-builtin -fno-tree-loop-distribute-patterns -fPIC bench/lab/mem.c -o /tmp/mem.o
-    gcc -O0 -fno-builtin bench/lab/mem_test.c /tmp/mem.o -o /tmp/mem_test && /tmp/mem_test
+  if [ "$arm" = mem ] || [ "$arm" = big ]; then
+    C=(gcc -O2 -c -fno-builtin -fno-tree-loop-distribute-patterns -fPIC)
+    for test in "" -DBIG=33 -DBIG=256; do
+      "${C[@]}" $test bench/lab/mem.c -o /tmp/mem.o
+      gcc -O0 -fno-builtin bench/lab/mem_test.c /tmp/mem.o -o /tmp/mem_test && /tmp/mem_test
+    done
+    big=(); [ "$arm" = mem ] || big=(-DBIG=16384)
+    "${C[@]}" "${big[@]}" bench/lab/mem.c -o /tmp/mem.o
     mkdir -p /tmp/memld
     printf '#!/bin/sh\nexec /usr/bin/cc /tmp/mem.o "$@"\n' > /tmp/memld/cc
     chmod +x /tmp/memld/cc
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/tmp/memld/cc
   fi
-  for b in full default; do
+  builds="full default"; [ "$arm" != big ] || builds=full
+  for b in $builds; do
     packages/cli/scripts/platform.sh linux-x64 $T $b
     [ $b = full ] && d=full || d=npm
     cp packages/cli/$d/linux-x64/bin/coreav "$out/$arm-$b"

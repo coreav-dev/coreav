@@ -19,6 +19,7 @@ ff "${noise[@]}" -c:a libopus -b:a 64k "$O/long-opus.webm"
 ff -i "$O/long-aac.mp4" -t 1200 -c copy "$O/short-aac.mp4"
 ff -i "$O/long-opus.webm" -t 1200 -c copy "$O/short-opus.webm"
 ff "${noise[@]}" -t 1200 -c:a flac "$O/flac.mp4"
-ff "${hd[@]}" -c:v libx264 -preset veryfast -crf 14 -g 60 /tmp/v.mp4
+ff "${hd[@]},noise=alls=14:allf=t" -c:v libx264 -preset veryfast -b:v 40M -g 60 /tmp/v.mp4
+ff -i "$O/long-aac.mp4" -t 3600 -c copy "$O/hour-aac.mp4"
 ff -stream_loop 11 -i /tmp/v.mp4 -i "$O/long-aac.mp4" -map 0:v -map 1:a -c copy -shortest "$O/big.mp4"
 for f in "$O"/*; do echo "$(stat -c %s "$f") $(sha256sum < "$f" | cut -c1-16) ${f##*/}"; done | tee "$O/inputs.txt"
