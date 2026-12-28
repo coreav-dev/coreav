@@ -363,6 +363,21 @@ pub(crate) struct Trim {
     pub(crate) next: Option<u64>,
 }
 
+/// Corrections closer together than this can cancel out
+/// ([`Output::comes_back`]), in seconds.
+const CORRECTED_TOGETHER: u64 = 10;
+
+/// Corrections of the output with [`Gaps::Fill`], close together.
+#[derive(Clone, Copy, Default)]
+struct Corrected {
+    /// The sample of the first one.
+    from: u64,
+    /// Samples per channel written as silence, less those left out.
+    by: i64,
+    /// Whether one of them cut a burst.
+    burst: bool,
+}
+
 /// What to write of a decoded packet.
 #[derive(Clone, Copy)]
 struct Packet {
@@ -637,6 +652,10 @@ pub(crate) struct Output {
     filled: u64,
     /// Samples per channel left out for overlaps.
     left_out: u64,
+    corrected: Corrected,
+    /// Whether sound came in a burst at the start, or one that the times later
+    /// make up for.
+    burst: bool,
     /// Samples per channel of the gaps too long to keep.
     closed: u64,
     /// The samples per channel of the output the sink wants.
@@ -701,6 +720,7 @@ impl Output {
             }
             return self.play(packet, bytes, sink);
         }
+        self.burst |= self.comes_back(&packet);
         if self.held.is_empty() && self.off(&packet, self.decoded).is_none() {
             return self.play(packet, bytes, sink);
         }
@@ -729,6 +749,38 @@ impl Output {
         (off.unsigned_abs() > near.max(time.tick)).then_some(off)
     }
 
+    /// Whether `packet` is where it would be without the last corrections, one
+    /// of them for a burst.
+    fn comes_back(&self, packet: &Packet) -> bool {
+        let Corrected { from, by, burst } = self.corrected;
+        let rate = u64::from(self.format.sample_rate);
+        let at = self
+            .decoded
+            .saturating_add(self.held_frames)
+            .saturating_sub(self.cut);
+        let old = at.saturating_sub(from) > rate.saturating_mul(CORRECTED_TOGETHER);
+        let Some(time) = packet.time.filter(|_| burst && !old) else {
+            return false;
+        };
+        let to = i128::from(time.at.saturating_sub(self.closed));
+        let off = to - i128::from(at) + i128::from(by);
+        off.unsigned_abs() <= u128::from(by.unsigned_abs() / 4)
+    }
+
+    /// Adds a correction of `by` samples to those close before it; `burst` when
+    /// it cuts one.
+    fn correct(&mut self, by: i64, burst: bool) {
+        let last = u64::from(self.format.sample_rate).saturating_mul(CORRECTED_TOGETHER);
+        if self.corrected.by == 0 || self.decoded.saturating_sub(self.corrected.from) > last {
+            self.corrected = Corrected {
+                from: self.decoded,
+                ..Corrected::default()
+            };
+        }
+        self.corrected.by = self.corrected.by.saturating_add(by);
+        self.corrected.burst |= burst;
+    }
+
     /// With [`Gaps::Fill`]: writes the packets held back whose place is known,
     /// all of them at the end of the stream (`last`). Packets that arrive in
     /// bursts share a time and are off their place until the next burst, so an
@@ -744,6 +796,8 @@ impl Output {
                 let mut behind = off;
                 let mut at = self.decoded;
                 let mut returns = false;
+                // Whether the times grow by less than half of the sound.
+                let mut burst = false;
                 for (packet, _) in &self.held {
                     if packet.time.is_some() {
                         let next = self.off(packet, at).unwrap_or(0);
@@ -752,6 +806,8 @@ impl Output {
                             break;
                         }
                         behind = behind.max(next);
+                        let half = i64::try_from((at - self.decoded) / 2).unwrap_or(i64::MAX);
+                        burst = off.saturating_sub(next) > half;
                     }
                     at = at.saturating_add(packet.frames);
                 }
@@ -760,7 +816,14 @@ impl Output {
                 if !returns && !lasts && !last {
                     return Ok(());
                 }
+                burst &= lasts && !returns;
+                // Nothing makes up for the first segments of a live stream.
+                // Later, times that stand still are also how FFmpeg copies an
+                // overlap where two files are joined.
+                let start = u64::from(self.format.sample_rate) / 5;
+                self.burst |= burst && self.decoded <= start;
                 if !returns && off > 0 {
+                    self.correct(off, false);
                     self.fill(off.unsigned_abs(), sink)?;
                 } else if !returns && !lasts {
                     // Too few packets are left to tell, so they are joined.
@@ -768,7 +831,9 @@ impl Output {
                 } else if !returns {
                     let tick = front.time.map_or(0, |time| time.tick);
                     let near = off.abs_diff(behind) <= tick;
-                    self.cut = if near { off } else { behind }.unsigned_abs();
+                    let cut = if near { off } else { behind };
+                    self.correct(cut, burst);
+                    self.cut = cut.unsigned_abs();
                 }
             }
             self.late = self.cut > 0;
@@ -1269,6 +1334,8 @@ impl<'scope> Stream<'scope> {
                 unsettled: 0,
                 filled: 0,
                 left_out: 0,
+                corrected: Corrected::default(),
+                burst: false,
                 closed: 0,
                 wanted: 0..u64::MAX,
                 packets: 0,
@@ -1600,7 +1667,7 @@ impl<'scope> Stream<'scope> {
             output: out.output,
             packets: out.packets,
             samples: out.sent,
-            mostly_left_out: late > on_time,
+            uneven_times: out.burst || late > on_time,
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,

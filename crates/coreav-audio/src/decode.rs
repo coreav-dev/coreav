@@ -257,9 +257,13 @@ pub struct Summary {
     pub packets: u64,
     /// Samples written per channel, without the ones the sink did not want.
     pub samples: u64,
-    /// With [`Gaps::Fill`]: whether more samples were left out for overlaps
-    /// than written. The packets' times are then hardly right.
-    pub mostly_left_out: bool,
+    /// With [`Gaps::Fill`]: whether the packets' times say little about when
+    /// their samples play, so that joined packets lose less: more samples
+    /// were left out for overlaps than written, or a second of sound, or
+    /// 1,024 packets, came at times that grow by less than half of it, at
+    /// the start of the stream or within ten seconds of a gap or an overlap
+    /// that makes up for it.
+    pub uneven_times: bool,
     /// Where the presented media sits in the output: the silence written
     /// for empty edits (`docs/design/audio-decode.md`, "Edit lists").
     pub timeline: Timeline,
