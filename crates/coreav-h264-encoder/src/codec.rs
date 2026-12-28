@@ -57,7 +57,7 @@ macro_rules! knobs { ($($name:ident)*) => {
         LAB.get_or_init(|| Lab { $($name: std::env::var(concat!("EXP_", stringify!($name))).ok().and_then(|v| v.parse().ok()).unwrap_or(0)),* })
     }
 } }
-knobs!(F FB H W HB AG SQ KS RF L1 L2 L3 EB HP);
+knobs!(F FB H W HB AG SQ KS RF L1 L2 L3 EB HP TP TB TW DT IP IB IU I4 LB LC);
 
 type Ranked = [(u64, u8); 4];
 
@@ -1964,12 +1964,21 @@ impl Decision<'_> {
         let (IntraScope::Quick(Some(rank)), Some(best)) = (scope, best) else {
             return u64::MAX;
         };
-        if best.state.cabac.patterns().1 != 0 {
-            u64::MAX
-        } else if self.context.b_slice {
-            rank.saturating_mul(B_INTRA_INTER_MARGIN)
+        let or = |v: u64, d: u64| if v == 0 { d * 100 } else { v };
+        let margin = if self.context.b_slice {
+            or(lab().IB, B_INTRA_INTER_MARGIN)
         } else {
-            rank.saturating_mul(P_INTRA_INTER_MARGIN)
+            or(lab().IP, P_INTRA_INTER_MARGIN)
+        };
+        if best.state.cabac.patterns().1 != 0 && lab().IU == 0 {
+            u64::MAX
+        } else {
+            let margin = if best.state.cabac.patterns().1 != 0 {
+                margin * lab().IU / 100
+            } else {
+                margin
+            };
+            rank.saturating_mul(margin) / 100
         }
     }
 
@@ -2000,9 +2009,13 @@ impl Decision<'_> {
             .ok_or(Error::Internal)?
             .1;
         let trial = match scope {
-            IntraScope::Quick(rank) | IntraScope::Unlimited(rank) => {
-                rank.is_none_or(|rank| rank.saturating_mul(INTRA4_INTER_MARGIN) > luma.0)
-            }
+            IntraScope::Quick(rank) | IntraScope::Unlimited(rank) => rank.is_none_or(|rank| {
+                rank.saturating_mul(if lab().I4 == 0 {
+                    100 * INTRA4_INTER_MARGIN
+                } else {
+                    lab().I4
+                }) > luma.0 * 100
+            }),
             _ => false,
         };
         let four = if trial {

@@ -1976,17 +1976,27 @@ impl Search<'_> {
                         if quiet {
                             return Ok(IntraScope::None);
                         }
+                        let twin = match super::lab().TW {
+                            0 => true,
+                            1 => false,
+                            k => {
+                                luma.satd(self.decision.source, 0, 0, 16)?
+                                    <= (SPLIT_SATD * (k - 1)) << (self.decision.qp / 6)
+                            }
+                        };
                         let mut inter = Inter::new(Layout::Whole)?;
                         inter.set_first(mv);
-                        coded = Some(mv);
-                        match self.evaluate(slots.trial(), &inter, None, known) {
-                            Ok(()) => {
-                                settled = slots.trial().key.cost >= cost;
-                                slots.keep();
+                        coded = twin.then_some(mv);
+                        if twin {
+                            match self.evaluate(slots.trial(), &inter, None, known) {
+                                Ok(()) => {
+                                    settled = slots.trial().key.cost >= cost;
+                                    slots.keep();
+                                }
+                                Err(Error::Coefficient | Error::Syntax) => {}
+                                Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
+                                Err(e) => return Err(e),
                             }
-                            Err(Error::Coefficient | Error::Syntax) => {}
-                            Err(Error::MacroblockLimit) => *refusal = Error::MacroblockLimit,
-                            Err(e) => return Err(e),
                         }
                     }
                     Err(Error::Coefficient | Error::Syntax) => {}
@@ -2075,6 +2085,15 @@ impl Search<'_> {
                 chosen += 1;
             }
         }
+        let unsearched = if super::lab().TP > 0
+            && slots
+                .best()
+                .is_some_and(|best| best.inter.as_ref().is_some_and(|inter| inter.len == 1))
+        {
+            motions.skip.0.satd(self.decision.source, 0, 0, 16)?
+        } else {
+            u64::MAX >> 16
+        };
         let least = plans
             .iter()
             .flatten()
@@ -2082,6 +2101,9 @@ impl Search<'_> {
             .min()
             .unwrap_or(0);
         for (place, plan) in finalists.into_iter().flatten().enumerate() {
+            if super::lab().TP > 0 && plan.cost * super::lab().TP >= unsearched * 100 {
+                continue;
+            }
             let limit = super::lab().F;
             if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
                 continue;
@@ -2415,8 +2437,10 @@ impl Search<'_> {
                 if best.inter.as_ref().is_some_and(|i| i.skip) && self.quiet(best)? {
                     return Ok(IntraScope::None);
                 }
-                let direct = Inter::direct(&direct, false)?;
-                self.try_exact(slots, &direct, None, known, refusal)?;
+                if super::lab().DT == 0 {
+                    let direct = Inter::direct(&direct, false)?;
+                    self.try_exact(slots, &direct, None, known, refusal)?;
+                }
             }
         }
         let whole = Part {
@@ -2515,12 +2539,34 @@ impl Search<'_> {
             .map(|plan| plan.cost)
             .min()
             .unwrap_or(0);
+        let unsearched =
+            if (super::lab().TB > 0 || super::lab().DT > 0) && motion::admitted(self.previous, 8) {
+                motions.skip.0.satd(self.decision.source, 0, 0, 16)?
+            } else {
+                u64::MAX >> 16
+            };
+        if super::lab().DT > 0
+            && slots.best().is_some()
+            && unsearched * 100 <= least * super::lab().DT
+        {
+            let (luma, chroma) = &motions.skip;
+            let known = Known {
+                luma,
+                chroma: Some(chroma),
+                derived: false,
+            };
+            let inter = Inter::direct(&direct, false)?;
+            self.try_exact(slots, &inter, None, known, refusal)?;
+        }
         for (place, plan) in order
             .iter()
             .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
             .take(FINALISTS)
             .enumerate()
         {
+            if super::lab().TB > 0 && plan.cost * super::lab().TB >= unsearched * 100 {
+                continue;
+            }
             let limit = super::lab().FB;
             if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
                 continue;

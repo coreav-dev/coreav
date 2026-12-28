@@ -10,7 +10,7 @@ const REFINE_DC: bool = true;
 struct Coordinates(u32);
 
 impl Coordinates {
-    fn of(levels: &[i32; 16], separate_dc: bool) -> Self {
+    fn of(levels: &[i32; 16], separate_dc: bool, count: usize) -> Self {
         let mut wanted = levels.iter().enumerate().fold(0u32, |wanted, (p, level)| {
             let small =
                 level.unsigned_abs().wrapping_sub(1) < if super::lab().L2 == 1 { 1 } else { 2 };
@@ -24,9 +24,9 @@ impl Coordinates {
             wanted = 0;
         }
         let coordinates = if super::lab().L1 == 1 {
-            1
+            count.min(1)
         } else {
-            AC_COORDINATES
+            count
         };
         let mut kept = 0;
         let mut found = 0;
@@ -1107,6 +1107,11 @@ impl Decision<'_> {
                 let coordinates = Coordinates::of(
                     candidate.luma.levels.get(k).ok_or(Error::Internal)?,
                     separate_dc,
+                    if super::lab().LB == 1 && self.context.b_slice {
+                        1
+                    } else {
+                        AC_COORDINATES
+                    },
                 );
                 if coordinates.is_empty() {
                     continue;
@@ -1178,6 +1183,11 @@ impl Decision<'_> {
                             .and_then(|blocks| blocks.get(k))
                             .ok_or(Error::Internal)?,
                         true,
+                        if super::lab().LC > 0 {
+                            super::lab().LC as usize - 1
+                        } else {
+                            AC_COORDINATES
+                        },
                     );
                     if coordinates.is_empty() {
                         continue;
@@ -1247,7 +1257,7 @@ mod tests {
                     })
                     .take(AC_COORDINATES)
                     .collect();
-                let coordinates = Coordinates::of(&levels, separate_dc);
+                let coordinates = Coordinates::of(&levels, separate_dc, AC_COORDINATES);
                 assert_eq!(coordinates.is_empty(), expected.is_empty());
                 assert_eq!(coordinates.collect::<Vec<_>>(), expected, "{levels:?}");
             }
