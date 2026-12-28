@@ -241,7 +241,7 @@ unsafe fn keys<const W: usize>(at: &Probes<'_>, x: __m128i, y: __m128i) -> Optio
         furthest = furthest.max(*first).max(*second);
         averaged |= a.start != b.start;
     }
-    if furthest > limit {
+    if furthest > limit + 1 {
         return None;
     }
     let sads = unsafe {
