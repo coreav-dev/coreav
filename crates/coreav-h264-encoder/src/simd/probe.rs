@@ -275,7 +275,7 @@ unsafe fn keys<const W: usize>(at: &Probes<'_>, x: __m128i, y: __m128i) -> Optio
     // 32 bits converts to the least integer.
     let past = _mm_srli_epi32::<FIELD>(_mm_or_si128(
         _mm_or_si128(rate, _mm_or_si128(a_prefix, b_prefix)),
-        _mm_add_epi32(score, _mm_set1_epi32(1)),
+        score,
     ));
     if _mm_testz_si128(past, valid) == 0 {
         return None;
