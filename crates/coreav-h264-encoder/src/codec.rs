@@ -115,13 +115,14 @@ impl Tile {
     fn forward(&self, source: &Self, x: usize, y: usize) -> Result<t::Forward> {
         t::forward(&source.0, &self.0, Self::at(x, y), STRIDE)
     }
-    /// The transforms of the 16 luma blocks, by `y / 4 * 4 + x / 4`.
-    fn forward_luma(&self, source: &Self) -> Result<[t::Forward; 16]> {
-        t::forward_blocks::<16, 16>(&source.0, &self.0, ORIGIN, STRIDE)
+    /// The transforms of the four luma blocks from row `4 * band` on, by
+    /// `x / 4`.
+    fn forward_band(&self, source: &Self, band: usize, out: &mut [t::Forward; 4]) -> Result<()> {
+        t::forward_four::<16>(&source.0, &self.0, Self::at(0, 4 * band), STRIDE, out)
     }
     /// The transforms of the four chroma blocks, by `y / 4 * 2 + x / 4`.
-    fn forward_chroma(&self, source: &Self) -> Result<[t::Forward; 4]> {
-        t::forward_blocks::<8, 4>(&source.0, &self.0, ORIGIN, STRIDE)
+    fn forward_chroma(&self, source: &Self, out: &mut [t::Forward; 4]) -> Result<()> {
+        t::forward_four::<8>(&source.0, &self.0, ORIGIN, STRIDE, out)
     }
     /// Codes every luma block of an inter prediction as [`Tile::code`] does,
     /// into `out` by block index `k`.
@@ -131,12 +132,14 @@ impl Tile {
         quant: &t::Quant,
         out: &mut [[i32; 16]; 16],
     ) -> Result<()> {
-        let blocks = self.forward_luma(source)?;
-        for (k, levels) in out.iter_mut().enumerate() {
-            let (x, y) = xy(k);
-            let block = blocks.get(y / 4 * 4 + x / 4).ok_or(Error::Internal)?;
-            *levels = quant.levels(block, false);
-            self.reconstruct(x, y, levels, quant, None)?;
+        let mut blocks = [t::Forward::ZERO; 4];
+        for band in 0..4 {
+            self.forward_band(source, band, &mut blocks)?;
+            for (x, block) in blocks.iter().enumerate() {
+                let levels = out.get_mut(order(x, band)).ok_or(Error::Internal)?;
+                *levels = quant.levels(block, false);
+                self.reconstruct(4 * x, 4 * band, levels, quant, None)?;
+            }
         }
         Ok(())
     }
@@ -972,13 +975,14 @@ impl Luma {
         self.tile.prediction(0, 0, 16, a, mode)?;
         let quant = t::Quant::intra(qp)?;
         let mut sums = [0; 16];
-        let blocks = self.tile.forward_luma(source)?;
-        for (k, levels) in self.levels.iter_mut().enumerate() {
-            let (x, y) = xy(k);
-            let p = y / 4 * 4 + x / 4;
-            let coefficients = blocks.get(p).ok_or(Error::Internal)?;
-            *sums.get_mut(p).ok_or(Error::Internal)? = coefficients.dc();
-            *levels = quant.levels(coefficients, true);
+        let mut blocks = [t::Forward::ZERO; 4];
+        for (band, sums) in sums.chunks_exact_mut(4).enumerate() {
+            self.tile.forward_band(source, band, &mut blocks)?;
+            for (x, (sum, block)) in sums.iter_mut().zip(&blocks).enumerate() {
+                *sum = block.dc();
+                *self.levels.get_mut(order(x, band)).ok_or(Error::Internal)? =
+                    quant.levels(block, true);
+            }
         }
         let (levels, dc) = t::luma_dc(sums, qp)?;
         self.dc = levels;
@@ -1173,6 +1177,7 @@ impl Chroma {
 
     fn code(&mut self, source: &[Tile; 2], qp: u8, quant: &t::Quant) -> Result<()> {
         let mut sums = [[0; 4]; 2];
+        let mut blocks = [t::Forward::ZERO; 4];
         for (((tile, original), sums), levels) in self
             .tiles
             .iter()
@@ -1180,7 +1185,7 @@ impl Chroma {
             .zip(&mut sums)
             .zip(&mut self.levels)
         {
-            let blocks = tile.forward_chroma(original)?;
+            tile.forward_chroma(original, &mut blocks)?;
             for ((sum, levels), coefficients) in sums.iter_mut().zip(levels).zip(&blocks) {
                 *sum = coefficients.dc();
                 *levels = quant.levels(coefficients, true);

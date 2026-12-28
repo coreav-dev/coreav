@@ -1775,16 +1775,23 @@ impl Search<'_> {
 
     fn quiet(&self, skip: &Candidate) -> Result<bool> {
         let quant = t::Quant::of(self.decision.qp)?;
-        for block in &skip.luma.tile.forward_luma(self.decision.source)? {
-            if !quant.zero(block, false) {
-                return Ok(false);
+        let mut blocks = [t::Forward::ZERO; 4];
+        for band in 0..4 {
+            skip.luma
+                .tile
+                .forward_band(self.decision.source, band, &mut blocks)?;
+            for block in &blocks {
+                if !quant.zero(block, false) {
+                    return Ok(false);
+                }
             }
         }
         let qp = t::chroma_qp(self.decision.qp);
         let quant = t::Quant::chroma_inter(qp)?;
         for (tile, source) in skip.chroma.tiles.iter().zip(self.decision.csources) {
             let mut sums = [0; 4];
-            for (sum, block) in sums.iter_mut().zip(&tile.forward_chroma(source)?) {
+            tile.forward_chroma(source, &mut blocks)?;
+            for (sum, block) in sums.iter_mut().zip(&blocks) {
                 *sum = block.dc();
                 if !quant.zero(block, true) {
                     return Ok(false);
