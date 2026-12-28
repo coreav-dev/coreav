@@ -170,7 +170,7 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 
 | Interval | Host | One thread | Control | Default threads | Control |
 |---|---|---:|---:|---:|---:|
-| 250 | EPYC 7763 | 0.973 | 1.000 | 0.982 | 1.000 |
+| 250 | EPYC 7763 | 0.974 | 0.999 | 0.982 | 1.000 |
 | 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.001 |
 | 250 | Xeon 8573C | 0.973 | 1.002 | 0.982 | 1.000 |
 | 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.002 |
@@ -179,4 +179,4 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 | 32 | EPYC 9V45 | 0.949 | 0.987 | 0.971 | 0.994 |
 | 32 | EPYC 9V74 | 0.975 | 1.001 | 0.978 | 0.999 |
 
-Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 240 streams are the same.
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 120 streams are the same.
