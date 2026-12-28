@@ -13,6 +13,8 @@ use coreav_mkv::write::{
 };
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
+use crate::encoder::PixelShape;
+
 /// Source admission and independent resource limits for one encode.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -22,6 +24,10 @@ pub struct Options {
     pub progressive: bool,
     /// A required decoded format, without conversion.
     pub pixel_format: Option<PixelFormat>,
+    /// The pixel shape that the FFV1 stream and the Matroska header state.
+    /// [`PixelShape::File`] takes the one of the source's container and says
+    /// nothing without one; `Stream(None)` states it as unknown.
+    pub shape: PixelShape,
     /// Limits for sample coding and its returned packet.
     pub encoder: coreav_ffv1::Limits,
     /// Maximum size of the temporary encoded-packet file.
@@ -34,6 +40,7 @@ impl Default for Options {
             source: ThumbnailOptions::at(Rational::from_int(0)),
             progressive: false,
             pixel_format: None,
+            shape: PixelShape::File,
             encoder: coreav_ffv1::Limits::default(),
             max_spool_bytes: crate::pipeline::MAX_SPOOL_BYTES,
         }
@@ -259,30 +266,24 @@ fn colour(stream: ColorInfo, frame: ColorInfo) -> Result<ColorInfo, &'static str
     Ok(colour)
 }
 
-fn display(
-    width: u32,
-    height: u32,
-    aspect: Option<(u32, u32)>,
-) -> Result<Option<(u32, u32)>, Error> {
-    let Some((mut n, mut d)) = aspect else {
-        return Ok(None);
+fn display(width: u32, height: u32, aspect: Option<(u32, u32)>) -> Result<Display, Error> {
+    let Some((n, d)) = aspect else {
+        return Ok(Display::Encoded);
     };
     if n == 0 || d == 0 {
         return Err(Error::Unsupported("zero sample aspect ratio"));
+    }
+    if n == d {
+        return Ok(Display::Encoded);
     }
     let (mut a, mut b) = (n, d);
     while b != 0 {
         (a, b) = (b, a % b);
     }
-    n /= a;
-    d /= a;
-    if n == d {
-        return Ok(None);
-    }
-    Ok(Some((
-        checked(width.checked_mul(n))?,
-        checked(height.checked_mul(d))?,
-    )))
+    Ok(Display::Pixels(
+        u64::from(width) * u64::from(n / a),
+        u64::from(height) * u64::from(d / a),
+    ))
 }
 
 struct Run<'a> {
@@ -376,10 +377,11 @@ impl Run<'_> {
                 media: Media::Video {
                     width: shape.0,
                     height: shape.1,
-                    display: display(shape.0, shape.1, self.aspect)?
-                        .map_or(Display::Encoded, |(w, h)| {
-                            Display::Pixels(u64::from(w), u64::from(h))
-                        }),
+                    display: if self.options.shape == PixelShape::Stream(None) {
+                        Display::Unknown
+                    } else {
+                        display(shape.0, shape.1, self.aspect)?
+                    },
                     colour: Color {
                         primaries: colour.primaries.map(u16::from),
                         transfer: colour.transfer.map(u16::from),
@@ -497,15 +499,18 @@ pub fn transcode<S: Source, W: Write>(
             ));
         }
     }
-    let aspect = video
-        .pixel_aspect
-        .map(|(n, d)| {
-            Ok((
-                u32::try_from(n).map_err(|_| Error::Limit)?,
-                u32::try_from(d).map_err(|_| Error::Limit)?,
-            ))
-        })
-        .transpose()?;
+    let aspect = match options.shape {
+        PixelShape::Stream(shape) => shape,
+        PixelShape::File => video
+            .pixel_aspect
+            .map(|(n, d)| {
+                Ok((
+                    u32::try_from(n).map_err(|_| Error::Limit)?,
+                    u32::try_from(d).map_err(|_| Error::Limit)?,
+                ))
+            })
+            .transpose()?,
+    };
     let count = expected.len();
     let mut packets: Vec<OutputPacket> = reserve(count)?;
     let offsets: Vec<u64> = reserve(count)?;
@@ -918,10 +923,21 @@ mod tests {
     }
 
     #[test]
-    fn display_preserves_the_exact_ratio_and_refuses_overflow() {
-        assert_eq!(display(720, 480, Some((4, 3))).unwrap(), Some((2880, 1440)));
-        assert_eq!(display(720, 480, Some((2, 2))).unwrap(), None);
-        assert!(display(720, 480, Some((u32::MAX, 1))).is_err());
+    fn display_preserves_the_exact_ratio() {
+        assert_eq!(
+            display(720, 480, Some((4, 3))).unwrap(),
+            Display::Pixels(2880, 1440)
+        );
+        assert_eq!(
+            display(720, 480, Some((8, 6))).unwrap(),
+            Display::Pixels(2880, 1440)
+        );
+        assert_eq!(display(720, 480, Some((2, 2))).unwrap(), Display::Encoded);
+        assert_eq!(display(720, 480, None).unwrap(), Display::Encoded);
+        assert_eq!(
+            display(720, 480, Some((u32::MAX, 1))).unwrap(),
+            Display::Pixels(720 * u64::from(u32::MAX), 480)
+        );
         assert!(display(720, 480, Some((0, 1))).is_err());
     }
 }
