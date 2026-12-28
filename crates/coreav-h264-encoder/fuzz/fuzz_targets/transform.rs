@@ -32,8 +32,8 @@ fuzz_target!(|data: &[u8]| {
         transform::forward(a, b, at, stride).map(|v| *v.coefficients()),
         scalar.as_ref().map(|v| *v.coefficients()).map_err(|e| *e)
     );
-    blocks::<8, 4>(&byte, a, b, at);
-    blocks::<16, 16>(&byte, a, b, at);
+    blocks::<8>(&byte, a, b, at);
+    blocks::<16>(&byte, a, b, at);
     let qp = byte(4) % 52;
     let separate_dc = byte(5) % 2 != 0;
     let Ok(quant) = transform::Quant::of(qp) else {
@@ -111,14 +111,9 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(actual, expected);
 });
 
-fn blocks<const W: usize, const N: usize>(
-    byte: &dyn Fn(usize) -> u8,
-    a: &[u8],
-    b: &[u8],
-    at: usize,
-) {
+fn blocks<const W: usize>(byte: &dyn Fn(usize) -> u8, a: &[u8], b: &[u8], at: usize) {
     let stride = usize::from(byte(1) % 40);
-    let extent = at + (W - 1) * stride + W;
+    let extent = at + (64 / W - 1) * stride + W;
     let source: Vec<_> = (0..extent)
         .map(|i| a.get(i % a.len().max(1)).copied().unwrap_or(0) ^ byte(i % 7))
         .collect();
@@ -131,18 +126,21 @@ fn blocks<const W: usize, const N: usize>(
     let predicted = predicted
         .get(..extent.saturating_sub(usize::from(byte(3) % 2)))
         .unwrap_or_default();
-    let values = |blocks: [transform::Forward; N]| blocks.map(|v| *v.coefficients());
+    let run = |four: &dyn Fn(&mut [transform::Forward; 4]) -> Option<()>| {
+        let mut out = [transform::Forward::ZERO; 4];
+        four(&mut out).map(|()| out.map(|v| *v.coefficients()))
+    };
     let scalar =
-        transform::forward_blocks_scalar::<W, N>(source, predicted, at, stride).map(values);
+        run(&|out| transform::forward_four_scalar::<W>(source, predicted, at, stride, out).ok());
     assert_eq!(
-        transform::forward_blocks::<W, N>(source, predicted, at, stride).map(values),
+        run(&|out| transform::forward_four::<W>(source, predicted, at, stride, out).ok()),
         scalar
     );
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(simd) = simd::Avx2::detect() {
         assert_eq!(
-            simd.forward_blocks::<W, N>(source, predicted, at, stride),
-            scalar.ok()
+            run(&|out| simd.forward_four::<W>(source, predicted, at, stride, out)),
+            scalar
         );
     }
 }
