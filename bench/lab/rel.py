@@ -10,7 +10,7 @@ shutil.rmtree(shm, ignore_errors=True)
 shm.mkdir()
 for f in inputs.iterdir():
     shutil.copy(f, shm / f.name)
-ARMS = {'musl': 'musl', 'again': 'again', 'mem': 'mem', 'gnu': 'gnu'}
+ARMS = {k: k for k in ('musl', 'again', 'mem', 'big', 'gnu')}
 for b in ('full', 'opt'):
     shutil.copy2(bins / f'musl-{b}', bins / f'again-{b}')
 for f in bins.iterdir():
@@ -24,7 +24,8 @@ CASES = {  # name: (build, arguments, output file or None for standard output, o
     'remux, large packets, MP4 to MP4': ('full', ['remux', I('big.mp4'), O('a.mp4')], 'a.mp4', 0),
     'copy, large packets, MP4 to MKV': ('full', ff('-i', I('big.mp4'), '-c', 'copy', O('a.mkv')), 'a.mkv', 0),
     'copy, large packets, MP4 to TS': ('full', ff('-i', I('big.mp4'), '-c', 'copy', O('a.ts')), 'a.ts', 0),
-    'copy, small packets, AAC MP4 to MKV': ('full', ff('-i', I('long-aac.mp4'), '-c', 'copy', O('b.mkv')), 'b.mkv', 0),
+    'copy, small packets, AAC MP4 to MKV, 1 h': ('full', ff('-i', I('hour-aac.mp4'), '-c', 'copy', O('b.mkv')), 'b.mkv', 0),
+    'copy, small packets, AAC MP4 to MKV, 20 min': ('full', ff('-i', I('short-aac.mp4'), '-c', 'copy', O('b.mkv')), 'b.mkv', 0),
     'copy, small packets, Opus WebM to MP4': ('full', ff('-i', I('long-opus.webm'), '-c', 'copy', O('b.mp4')), 'b.mp4', 0),
     'audio extraction': ('full', ff('-i', I('big.mp4'), '-vn', '-c:a', 'copy', O('c.m4a')), 'c.m4a', 0),
     'audio decode, AAC': ('full', ['decode-audio', I('short-aac.mp4'), O('d.wav')], 'd.wav', 0),

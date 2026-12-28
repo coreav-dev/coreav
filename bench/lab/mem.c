@@ -63,6 +63,18 @@ void *memmove(void *dst, const void *src, size_t n) {
         return dst;
     }
     if ((size_t)(d - s) >= n) {
+#ifdef BIG
+        if (n >= BIG && (size_t)(s - d) >= n) {
+            V first = LD(s), last = LD(s + n - W);
+            size_t skip = W - ((uintptr_t)d & (W - 1)), words = (n - skip) >> 3;
+            const unsigned char *from = s + skip;
+            unsigned char *to = d + skip;
+            __asm__ volatile("rep movsq" : "+D"(to), "+S"(from), "+c"(words) : : "memory");
+            ST(d, first);
+            ST(d + n - W, last);
+            return dst;
+        }
+#endif
         V t0 = LD(s + n - 4 * W), t1 = LD(s + n - 3 * W), t2 = LD(s + n - 2 * W), t3 = LD(s + n - W);
         unsigned char *end = d + n - 4 * W;
         unsigned char *p = d;
@@ -126,6 +138,17 @@ void *memset(void *dst, int c, size_t n) {
     }
     V v = SET(c);
     size_t i = 0;
+#ifdef BIG
+    if (n >= BIG) {
+        uint64_t word = 0x0101010101010101ull * (unsigned char)c;
+        size_t skip = W - ((uintptr_t)d & (W - 1)), words = (n - skip) >> 3;
+        unsigned char *to = d + skip;
+        ST(d, v);
+        __asm__ volatile("rep stosq" : "+D"(to), "+c"(words) : "a"(word) : "memory");
+        ST(d + n - W, v);
+        return dst;
+    }
+#endif
     for (; i + W < n; i += W)
         ST(d + i, v);
     ST(d + n - W, v);
