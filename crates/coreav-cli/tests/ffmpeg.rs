@@ -4560,7 +4560,7 @@ fn a_copy_without_the_chapters_of_a_track_over_the_limits_says_so() {
     let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
         .split_whitespace()
         .collect();
-    for (count, warned) in [(10_000, false), (10_001, true)] {
+    for (count, warned) in [(0, false), (10_000, false), (10_001, true)] {
         let mut list = String::from(";FFMETADATA1\n");
         for n in 0..count {
             let end = n + 1;
