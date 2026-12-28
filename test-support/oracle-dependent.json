@@ -262,6 +262,7 @@
     "a_lossless_encode_keeps_every_picture",
     "a_stopped_command_leaves_no_playlist_of_two_runs",
     "a_stream_states_the_pixel_shape_that_ffmpeg_finds",
+    "an_encode_leaves_gaps_open_that_take_too_many_frames",
     "an_hevc_stream_states_the_pixel_shape",
     "copies_match_the_pinned_ffmpeg",
     "each_segment_decodes_alone",

@@ -495,7 +495,7 @@ fn frame_times(
     Some(Some(times))
 }
 
-/// The most frames that an encode writes again to keep `-r`.
+/// The most frames that an encode writes again to keep a constant rate.
 #[cfg(feature = "transcode")]
 const MAX_REPEATED: u64 = 1_000_000;
 
@@ -553,6 +553,24 @@ pub(super) fn numbered(
     report: &Report,
     video: &VideoStream,
 ) -> Option<coreav_transcode::Numbered> {
+    let filled = || placed(command, report, video, Some(MAX_REPEATED));
+    if command.frames.rate.is_some() {
+        return filled();
+    }
+    // An output that would need more leaves its gaps open.
+    let filled = command.encoding.exact_rate.then(filled).flatten();
+    filled.or_else(|| placed(command, report, video, None))
+}
+
+/// [`numbered`], with up to `repeats` frames written again where the source
+/// has none, or with its gaps left open.
+#[cfg(feature = "transcode")]
+fn placed(
+    command: &Command,
+    report: &Report,
+    video: &VideoStream,
+    repeats: Option<u64>,
+) -> Option<coreav_transcode::Numbered> {
     if video.container != Container::Matroska
         || command.encoding.passthrough
         || !video.warnings.is_empty()
@@ -591,11 +609,7 @@ pub(super) fn numbered(
         .map(|(index, packet)| (packet.pts, index))
         .collect();
     shown.sort_unstable();
-    let constant = command.frames.rate.is_some() || command.encoding.exact_rate;
-    let most = match command.frames.rate {
-        Some(_) => MAX_REPEATED.saturating_add(u64::try_from(shown.len()).ok()?),
-        None => u64::MAX,
-    };
+    let most = repeats.map_or(u64::MAX, |most| most.saturating_add(shown.len() as u64));
     let mut places = Places {
         frames: vec![None; video.packets.len()],
         left: command.frames.limit.unwrap_or(u64::MAX).min(most),
@@ -610,7 +624,7 @@ pub(super) fn numbered(
         let [time] = times.get(&pts)?.as_slices().0 else {
             return None;
         };
-        if !constant {
+        if repeats.is_none() {
             if let Some((number, lasts)) = pacer.number(time.start, time.duration)? {
                 places.write(index, number, lasts, 1)?;
             }

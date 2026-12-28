@@ -500,7 +500,7 @@ fn encodes_match_the_pinned_ffmpeg() {
 fn encodes_of_matroska_files_fill_their_gaps() {
     let files = Files::new("gaps");
     let picture = "testsrc2=size=96x64:rate=30000/1001:duration=3";
-    let gaps = "select='not(eq(mod(n,7),3))*not(between(n,20,45))'";
+    let gaps = "select='not(eq(mod(n,7),3))*not(between(n,20,75))'";
     let made = ["-f", "lavfi", "-i", picture, "-c:v", "libx264"];
     let even = files.make("even.mkv", &made);
     let gaps = files.make(
@@ -522,17 +522,56 @@ fn encodes_of_matroska_files_fill_their_gaps() {
         "late.mkv",
         &[&sound[..], &late, &["-map", "1", "-map", "0"]].concat(),
     );
-    for (name, source, frames) in [
-        ("even", &even, 90),
-        ("gaps", &gaps, 90),
-        ("late", &late, 105),
+    // The second gap is longer than a segment.
+    for (name, source, sound, frames) in [
+        ("even", &even, &["-an"][..], 90),
+        ("gaps", &gaps, &["-an"], 90),
+        ("late", &late, &["-an"], 105),
+        ("copied", &late, &["-c:a", "copy"], 105),
+        ("sound", &late, &["-c:a", "aac"], 105),
     ] {
-        let options = ["-an", "-threads", "1", "-hls_time", "1", "-g", "30"];
-        let [ours, theirs] = files.both(name, source, &options);
-        let video = segments(&ours);
-        assert!(video == segments(&theirs), "{name}");
-        assert_eq!(video.concat().len(), frames, "{name}");
+        let options = ["-threads", "1", "-hls_time", "1", "-g", "30"];
+        let [ours, theirs] = files.both(name, source, &[&options, sound].concat());
+        let (ours, theirs) = (segments(&ours), segments(&theirs));
+        let of = |segments: &[Vec<Packet>], stream| {
+            let mut kept = segments.to_vec();
+            for packets in &mut kept {
+                packets.retain(|packet| packet.0 == stream);
+            }
+            kept
+        };
+        assert!(of(&ours, 0) == of(&theirs, 0), "{name}");
+        assert_eq!(of(&ours, 0).concat().len(), frames, "{name}");
+        // The sound stands within a millisecond of FFmpeg's place, as it does
+        // for a source without gaps.
+        for (ours, theirs) in of(&ours, 1).iter().zip(&of(&theirs, 1)) {
+            assert_eq!(ours.len(), theirs.len(), "{name}");
+            for (ours, theirs) in ours.iter().zip(theirs) {
+                let (ours, theirs) = (ours.1.as_u64().unwrap(), theirs.1.as_u64().unwrap());
+                assert!(ours.abs_diff(theirs) < 90, "{name}: {ours} {theirs}");
+            }
+        }
+        assert_eq!(of(&ours, 1).concat().is_empty(), sound == ["-an"]);
     }
+}
+
+/// Two gaps of 700,000 frames together pass the million frames that an output
+/// writes again at most, so both stay open.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_encode_leaves_gaps_open_that_take_too_many_frames() {
+    let files = Files::new("wide-gaps");
+    let picture = "testsrc2=size=16x16:rate=25:duration=0.6";
+    let gaps = "setpts='PTS+(gte(N,5)+gte(N,10))*28000/TB'";
+    let args = ["-f", "lavfi", "-i", picture, "-vf", gaps];
+    let coded = ["-fps_mode", "passthrough", "-c:v", "libx264"];
+    let source = files.make("wide.mkv", &[&args[..], &coded].concat());
+    let ours = files.output(coreav(), "ours", &source, &["-hls_list_size", "0"]);
+    let packets = segments(&ours).concat();
+    assert_eq!(packets.len(), 15);
+    let time = |packet: &Packet| packet.1.as_u64().unwrap();
+    let length = packets.iter().map(time).max().unwrap() - time(&packets[0]);
+    assert_eq!(length / 90_000, 56_000);
 }
 
 /// The ratio in an MP4 file's `pasp` box and the display size in the header
