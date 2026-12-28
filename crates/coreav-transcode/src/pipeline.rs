@@ -1001,11 +1001,13 @@ fn execute<S: Source, W: Write>(
             origin: Rational::from_int(0),
             unknown_shape: false,
         };
-        let encoded = audio.as_ref().map_or(0, |audio| audio.samples.len());
+        let encoded: Vec<_> = std::iter::once(presented.times.len())
+            .chain(audio.as_ref().map(|audio| audio.samples.len()))
+            .collect();
         coreav_isobmff_write::mkv_output::packets_fit(
             &mut source,
             &output,
-            presented.times.len().saturating_add(encoded),
+            &encoded,
             &options.isobmff_limits,
             &options.matroska_limits,
         )

@@ -1685,3 +1685,35 @@ fn coreav_ffmpeg_hands_aac_lines_it_does_not_take_on() {
         assert!(!output.exists());
     }
 }
+
+/// The writer holds its lists of packets in 256 MiB, at 256 bytes a packet and
+/// 320 a track.
+#[test]
+fn a_matroska_copy_of_too_many_packets_runs_ffmpeg() {
+    let most = (1 << 20) - 2;
+    let dir = stand_in().to_str().unwrap();
+    let work = tmp("matroska-packets");
+    let tracks = mkv::el(mkv::TRACKS, &mkv::video_track(1, "V_VP8", 16, 16, &[]));
+    let block = mkv::simple_block(1, 0, false, &[1]);
+    for (packets, code) in [(most, 0), (most + 1, 7)] {
+        let clusters: Vec<_> = (0..packets)
+            .step_by(1 << 12)
+            .map(|first| {
+                let count = (packets - first).min(1 << 12);
+                mkv::cluster(first as u64, &vec![block.clone(); count])
+            })
+            .collect();
+        let children = [vec![mkv::info(None), tracks.clone()], clusters].concat();
+        let (input, output) = (work.join("in.mkv"), work.join("out.mkv"));
+        std::fs::write(&input, mkv::file("matroska", &children)).unwrap();
+        let args = ["ffmpeg", "-y", "-i", input.to_str().unwrap(), "-c", "copy"];
+        let args = [&args[..], &[output.to_str().unwrap()]].concat();
+        let run = coreav(&args, &[], &[("COREAV_FALLBACK", dir)]);
+        assert_eq!(run.code, code, "{packets}: {}", run.stderr);
+        assert_eq!(
+            std::fs::remove_file(&output).is_ok(),
+            code == 0,
+            "{packets}"
+        );
+    }
+}

@@ -1,6 +1,9 @@
 use super::codec::{self, invalid};
 use super::ebml::{element, header, id_bytes, sint, uint, write};
-use super::{Chapter, Display, Media, Metadata, Options, Packet, Tag, Target, Track, WriteLimits};
+use super::{
+    Chapter, Display, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target, Track,
+    WriteLimits,
+};
 use crate::{DocType, Error, LimitKind, ids};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
@@ -8,7 +11,6 @@ use std::ops::Range;
 
 const CLUSTER_NS: i128 = 5_000_000_000;
 const CLUSTER_BYTES: u64 = 5 << 20;
-const PACKET_CHARGE: u64 = 512;
 
 struct Cluster {
     packets: Range<usize>,
@@ -189,6 +191,7 @@ pub fn plan_with_metadata<'a>(
         let end = i128::from(packet.pts_ns) + i128::from(duration.unwrap_or(0)) - padding.max(0);
         end_ns = end_ns.max(end);
     }
+    clusters.shrink_to_fit();
     if seen.contains(&false) {
         return Err(invalid("every output track must contain a packet"));
     }
