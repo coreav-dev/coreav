@@ -2719,6 +2719,73 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The source's rate is told only where it brings an encode closer to FFmpeg's.
+/// FFmpeg finds the rate of uneven frames itself, here another one than
+/// `coreav ffprobe` states. And with a first frame before the start, which
+/// FFmpeg leaves out, x264 keeps the times.
+#[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
+#[test]
+fn uneven_frames_are_told_a_rate_only_where_it_helps() {
+    let Some(tools) = tools() else { return };
+    let dir = dir("uneven-rates");
+    let successful = |command: &mut Command| {
+        let limit = std::time::Duration::from_secs(90);
+        let output = bounded::output(command, None, limit).unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        output.stdout
+    };
+    let encodes = |times: &str, frames: &str, options: &[&str], encoder: &Path| {
+        let (source, reference) = (dir.join("source.mp4"), dir.join("ffmpeg.mp4"));
+        let filter = format!("settb=1/90000,setpts='{times}'");
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+        command
+            .args(["testsrc2=size=322x182:rate=12.5"])
+            .args(["-frames:v", frames]);
+        command.args(["-vf", &filter, "-fps_mode", "passthrough"]);
+        command.args(["-enc_time_base", "1/90000"]);
+        command.args(["-video_track_timescale", "90000", "-pix_fmt", "yuv420p"]);
+        command.args(["-c:v", "libx264", "-preset", "veryfast", "-bf", "0"]);
+        successful(command.arg(&source));
+        let output = dir.join("coreav.mp4");
+        for (command, file) in [
+            (
+                Command::new(&tools.ffmpeg).args(["-v", "error"]),
+                &reference,
+            ),
+            (
+                Command::new(bin())
+                    .arg("ffmpeg")
+                    .env("COREAV_FFMPEG", &tools.ffmpeg)
+                    .env("COREAV_X264", encoder)
+                    .env("COREAV_FALLBACK", NO_FALLBACK),
+                &output,
+            ),
+        ] {
+            command.args(["-y", "-i"]).arg(&source);
+            command.args(["-fps_mode", "passthrough", "-c:v", "libx264"]);
+            successful(command.args(options).arg(file));
+        }
+        let facts = |file: &Path| {
+            let mut command = Command::new(&tools.ffmpeg);
+            command.args(["-v", "error", "-i"]).arg(file);
+            command.args(["-map", "0:v", "-fps_mode", "passthrough"]);
+            let pictures = successful(command.args(["-f", "framemd5", "-"]));
+            (header_fields(&tools, file), pictures)
+        };
+        (facts(&output), facts(&reference))
+    };
+    let early = "PTS-0.2*90000/12.5*eq(N,2)";
+    let options = ["-crf", "28", "-preset", "slow"];
+    let (found, expected) = encodes(early, "3", &options, &dir.join("no-x264-program"));
+    assert!(found == expected, "{:?} {:?}", found.0, expected.0);
+    let before = "PTS-0.2*90000/12.5*eq(N,0)";
+    let options = ["-crf", "18", "-preset", "superfast"];
+    let (found, expected) = encodes(before, "12", &options, &tools.x264);
+    assert_ne!(found.0, expected.0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// An `-s` with the size that the container states cuts the frames of an encode
 /// to it, in every pixel format that a decoder of the build gives. An odd size
 /// leaves the frames of another decoder than the native one whole. Raw video

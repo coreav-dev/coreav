@@ -1697,14 +1697,35 @@ impl Presented {
     }
 
     /// Whether every frame is presented within half a frame of its place at
-    /// a constant `rate`, as frames timed in milliseconds are.
+    /// a constant `rate`.
     fn follows(&self, rate: FrameRate, time_base: Rational) -> bool {
+        self.keeps_to(rate, time_base, |off, frame, _| off < frame)
+    }
+
+    /// Whether the frames are evenly spaced at `rate`, but for the rounding of
+    /// their times to ticks, such as milliseconds.
+    fn is_even(&self, rate: FrameRate, time_base: Rational) -> bool {
+        self.keeps_to(rate, time_base, |off, _, tick| off <= tick)
+    }
+
+    /// Whether `near` holds for every frame, given twice its distance from its
+    /// place at a constant `rate`, and the length of a frame and twice that of
+    /// a tick in the same unit.
+    fn keeps_to(
+        &self,
+        rate: FrameRate,
+        time_base: Rational,
+        near: impl Fn(i128, i128, i128) -> bool,
+    ) -> bool {
         let Some(first) = self.times.first().map(|time| i128::from(*time)) else {
             return false;
         };
         let seconds = i128::from(time_base.den).checked_mul(i128::from(rate.den));
         let frames = time_base.num.checked_mul(i128::from(rate.num));
         let (Some(den), Some(num)) = (seconds, frames) else {
+            return false;
+        };
+        let Some(tick) = num.checked_mul(2) else {
             return false;
         };
         frames != Some(0)
@@ -1715,7 +1736,7 @@ impl Presented {
                 place
                     .zip(at)
                     .and_then(|(place, at)| at.checked_sub(place)?.checked_abs()?.checked_mul(2))
-                    .is_some_and(|off| off < den)
+                    .is_some_and(|off| near(off, den, tick))
             })
     }
 }
@@ -2234,6 +2255,32 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// Whether the encoder is told `rate` with
+    /// [`crate::encoder::Constraints::ffmpeg_rates`]. Without a bit rate, uneven
+    /// frames keep their times where the rate can get the encode further from
+    /// FFmpeg's: in a clip so short that the rate `coreav ffprobe` states can
+    /// be another one than FFmpeg finds, and with x264 where the first frame
+    /// lies before the start, a frame that FFmpeg leaves out.
+    fn states(&self, rate: FrameRate) -> bool {
+        const SHORT: usize = 8;
+        let time_base = self.video.time_base;
+        if !self.presented.follows(rate, time_base) {
+            return false;
+        }
+        if matches!(self.options.rate, RateControl::Bitrate(_)) {
+            return true;
+        }
+        let start = self.video.presentation.map_or(0, |window| window.start);
+        // A seek or a limit has moved the times, and takes no such source.
+        let early = self.keep.is_none() && self.presented.times.first() < Some(&start);
+        let ffmpeg = matches!(
+            self.program,
+            H264Program::External(EncoderProgram::Ffmpeg(_))
+        );
+        (ffmpeg || !early)
+            && (self.presented.times.len() >= SHORT || self.presented.is_even(rate, time_base))
+    }
+
     fn finish(self) -> Result<CompletedVideo, Error> {
         let Some((encoder, settings)) = self.encoder else {
             return Err(unsupported("the decoder returned no presented frame"));
@@ -2611,9 +2658,7 @@ impl Run<'_> {
             min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
             even_rate: rate.filter(|rate| {
                 let constraints = self.options.constraints;
-                constraints.exact_rate
-                    || constraints.ffmpeg_rates
-                        && self.presented.follows(*rate, self.video.time_base)
+                constraints.exact_rate || constraints.ffmpeg_rates && self.states(*rate)
             }),
             uneven_rate: rate.filter(|_| self.options.numbered.is_some() && interval.is_none()),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)

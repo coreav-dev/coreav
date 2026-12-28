@@ -913,6 +913,41 @@ class NativeCli(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'no parameter sets'):
                 cli.rateless_sets('ffmpeg', 'now.mp4')
 
+    def test_matroska_elements_beside_the_coded_video(self):
+        def el(kind, *body):
+            body = b''.join(body)
+            return bytes.fromhex(kind) + bytes([0x40 | len(body) >> 8, len(body) & 255]) + body
+
+        def mkv_file(private=b'sets', coded=b'picture', sound=b'sound', block_time=b'\0\0', cue_time=b'\0',
+                     scale=b'\x0f\x42\x40', language=b'und', shift=0, seek_shift=0, tail=b''):
+            info = el('1549a966', el('2ad7b1', scale))
+            tracks = el('1654ae6b', el('ae', el('d7', b'\1'), el('83', b'\1'), el('22b59c', language),
+                                       el('63a2', private)), el('ae', el('d7', b'\2'), el('83', b'\2')))
+            cluster = el('1f43b675', el('e7', b'\0'), el('a3', b'\x81' + block_time + b'\x80' + coded),
+                         el('a0', el('a1', b'\x82\0\0\0' + sound)))
+
+            def seek(at):
+                return el('114d9b74', el('4dbb', el('53ab', bytes.fromhex('1c53bb6b')),
+                                         el('53ac', at.to_bytes(2, 'big'))))
+
+            before = len(seek(0)) + len(info) + len(tracks)
+            cues = el('1c53bb6b', el('bb', el('b3', cue_time), el('b7', el('f7', b'\1'),
+                                                                 el('f1', (before + shift).to_bytes(2, 'big')))))
+            return el('1a45dfa3', b'') + el('18538067', seek(before + len(cluster) + seek_shift), info, tracks,
+                                            cluster, cues) + tail
+
+        kept = mkv.without_coded_video(mkv_file())
+        self.assertEqual(mkv.without_coded_video(mkv_file(private=b'other sets', coded=b'another picture')), kept)
+        for change in (dict(sound=b'other'), dict(block_time=b'\0\1'), dict(cue_time=b'\1'),
+                       dict(scale=b'\x0f\x42\x41'), dict(language=b'eng')):
+            with self.subTest(change=change):
+                self.assertNotEqual(mkv.without_coded_video(mkv_file(**change)), kept)
+        for data in (mkv_file(shift=1), mkv_file(seek_shift=1), mkv.with_broken_index(mkv_file())):
+            with self.assertRaisesRegex(ValueError, 'position of another element'):
+                mkv.without_coded_video(data)
+        with self.assertRaises(ValueError):
+            mkv.without_coded_video(mkv_file(tail=el('ec', b'')))
+
     def test_matroska_display_size_and_unit(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body
@@ -959,6 +994,11 @@ class NativeCli(unittest.TestCase):
                                                         + box(b'stco', struct.pack('>III', 0, 1, offset + 30))))))
             return box(b'ftyp', b'isom') + box(b'moov', track + sound) + box(b'mdat', media + audio)
 
+        # An edit that only shifts the media leaves the structure, not the order.
+        shifted, longer = (mp4(edits=[(length, 512, 65536)]) for length in (100, 101))
+        self.assertEqual(cli.mp4_structure(shifted), cli.mp4_structure(longer))
+        self.assertNotEqual(cli.frame_order(shifted), cli.frame_order(longer))
+        self.assertNotEqual(cli.frame_order(mp4(composition=[0, 1])), cli.frame_order(mp4(composition=[1, 0])))
         original = cli.mp4_structure(mp4())
         self.assertEqual(cli.mp4_structure(mp4(config=record(sets=((b'\x68\xce', b'\x68\x4b\x01'),)),
                                                sizes=(11, 25), offset=52, media=b'other coded samples')), original)

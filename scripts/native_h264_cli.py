@@ -218,6 +218,19 @@ def mp4_structure(data):
     return tree(0, len(data), False)
 
 
+def frame_order(data):
+    """The edit lists and composition offsets of an MP4 file, which
+    `mp4_structure` leaves out or shortens."""
+    def found(start, end):
+        for kind, at, stop in track_boxes.boxes(data, start, end):
+            if kind in (b'elst', b'ctts'):
+                yield kind, bytes(data[at:stop])
+            elif kind == b'trak' or kind in MP4_CONTAINERS:
+                yield from found(at, stop)
+
+    return list(found(0, len(data)))
+
+
 def native_facts(ffprobe, path):
     """The MP4 structure and what ffprobe reports of a native file, both
     without what the coded H.264 samples decide."""
@@ -388,7 +401,7 @@ def coded_video(ffprobe, path):
                         *((stream, ('bit_rate',)) for stream in info['streams'])):
         for name in names:
             part.pop(name, None)
-    structure = mp4_structure(data) if Path(path).suffix == '.mp4' else (matroska.parts(data), matroska.display(data))
+    structure = mp4_structure(data) if Path(path).suffix == '.mp4' else matroska.without_coded_video(data)
     return coded, info, structure, rest
 
 
@@ -438,7 +451,9 @@ def retimed(ffmpeg, ffprobe, root, current, previous, options):
     the base left the encoder to find one from the times. The coded video is
     the pinned FFmpeg's, every byte of its header and packets, and the base's
     header is not. The parameter sets differ from the base's in `RATE_FIELDS`
-    alone. The rest is the base's, as for `respent`."""
+    alone. The rest is the base's, as for `respent`: in Matroska, every element
+    but the coded bytes, where a position may change with them if it points to
+    the same element, and in MP4 the edit lists and composition offsets too."""
     if '-b:v' in options or current.suffix not in ('.mp4', '.mkv'):
         return False
     oracle = root / f'retimed{current.suffix}'
@@ -446,12 +461,13 @@ def retimed(ffmpeg, ffprobe, root, current, previous, options):
 
     def facts(path):
         coded, info, structure, rest = coded_video(ffprobe, path)
+        order = frame_order(Path(path).read_bytes()) if path.suffix == '.mp4' else None
         for stream in info['streams']:
             if stream['codec_type'] == 'video':
                 rest -= stream.pop('extradata_size')
                 for name in ('extradata_hash', 'level', 'mime_codec_string'):
                     stream.pop(name, None)
-        return coded, (info, structure, rest)
+        return coded, (info, structure, order, rest)
 
     (coded, kept), (old, base), (wanted, _) = map(facts, (current, previous, oracle))
     return (coded == wanted and coded[0] != old[0] and kept == base
@@ -1114,6 +1130,13 @@ def verify(args):
             flagged.write_bytes(with_flipped_frame_rate_flag(tools.ffmpeg, current))
             same(retimed(tools.ffmpeg, tools.ffprobe, root, flagged, previous, options), False,
                  'one changed bit in the parameter sets')
+            if current.suffix == '.mkv':
+                flagged.write_bytes(matroska.with_broken_index(current.read_bytes()))
+                try:
+                    accepted = retimed(tools.ffmpeg, tools.ffprobe, root, flagged, previous, options)
+                except ValueError:
+                    accepted = False
+                same(accepted, False, 'an index that points nowhere')
         return found
 
     def native(command, group, label, clock=None):

@@ -1782,13 +1782,28 @@ sets, changes the commands:
   libx264 never sets it. The reader clears the bit and keeps every other one;
   an SPS that cannot be read is an encoder error.
 - FFmpeg gets the same rate (`-r` before the input), as for HLS.
+- Without `-b:v`, two kinds of source keep their times. One is a clip of fewer
+  than eight frames of which one is more than a tick from its place: FFmpeg can
+  find another rate for it than `coreav ffprobe`. The other, with the x264
+  program, is a source whose first frame lies before the start. FFmpeg leaves
+  that frame out and CoreAV encodes it, and with the rate the size of uneven
+  frames then got further from FFmpeg's.
 - With `-b:v`, FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
 The pictures and the fields of the SPS and PPS are then FFmpeg's for evenly
 spaced frames with either encoder program. The stream of the x264 program is 14
 or 15 bytes longer, by its settings text. With FFmpeg as the encoder the
-pictures also are for frames left out of an even grid.
+pictures also are for frames left out of an even grid. An evenly spaced source
+differs only where `coreav ffprobe` states another rate than FFmpeg finds, as
+for some MP4 files that count 7.3 frames a second in milliseconds.
+
+**Known limit:** with the x264 program, a clip of two or three frames at 213 or
+more frames a second can state a level further from FFmpeg's than without the
+rate. FFmpeg takes the average rate for it, which the length of the last frame
+makes much lower. Two frames 2 ms apart got level 3.2 where FFmpeg states 2.1
+and x264 alone 1.3. This was so for 21 of 1,189 random short clips; their
+pictures and sizes don't change.
 
 **Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
 random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
@@ -1805,10 +1820,9 @@ apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
 
 **Known limit:** the SPS of uneven frames can state another
 `num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
-other motion vector limits and another `constraint_set3_flag`. Of 120 such
-encodes with the x264 program, 12 have FFmpeg's parameter sets, 56 differ in
-the two timing fields only and 52 in the level. With FFmpeg as the encoder all
-120 are equal, but for other uneven sources the same fields can differ.
+other motion vector limits and another `constraint_set3_flag`. Without `-b:v`,
+84 of 165 such encodes with the x264 program have FFmpeg's parameter sets, and
+162 with FFmpeg as the encoder.
 
 The x264 program and the libx264 inside FFmpeg can also code a short stream
 differently from each other on some machines, although both are one version and
