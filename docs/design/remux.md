@@ -389,7 +389,15 @@ AC-3 decoder, so these entries are in the default build.
   `dby1` for AC-3 and E-AC-3, `iso2`, `avc1` for H.264 and `mp41`, without
   `Opus`, which the Opus mapping does not define as a brand), `mvhd`, `tkhd`,
   `mdhd`, `hdlr` (generic handler names), media headers, `dinf` and the sample
-  tables.
+  tables. Three kinds of copies by `coreav ffmpeg` do not list FFmpeg's brands:
+  - Copies of a `-f concat` list keep the list of the joining writer: `isom`,
+    `mp42` and `av01` for AV1, `isom` and `mp42` for HEVC and VP9, and for
+    H.264 FFmpeg's without the `dby1` of AC-3 and E-AC-3.
+  - Copies cut with `-ss` or `-t` keep the list of the clip writer: `isom` and
+    `mp42`, plus `avc1` for H.264 or `av01` for AV1. A cut with only AAC has
+    `isom` and `mp42`.
+  - Whole copies of Dolby Vision video keep the `dvcC` or `dvvC` box but do not
+    list `dby1`.
 - Everything else is dropped and reported with its path: top-level boxes
   other than `ftyp`, `moov`, `mdat`, fragments, their indexes and padding
   (for example `uuid` XMP, `meta`, `pnot`); `moov` children such as `iods`;
