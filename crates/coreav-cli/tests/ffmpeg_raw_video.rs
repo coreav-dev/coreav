@@ -12,10 +12,11 @@ mod bounded;
 #[allow(dead_code)]
 mod encoded_mp4;
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use encoded_mp4::{Fixture, ffmpeg, policy, probe, success};
 
@@ -224,12 +225,17 @@ fn what_is_not_native_gives_the_pinned_ffmpegs_file_and_status() {
     let plain = [&RGB[..], size, &ENCODE].concat();
     let bgr = ["-f", "rawvideo", "-pix_fmt", "bgr24"];
     let odd = ["-r", "10", "-s", "63x47", "-i", "-"];
-    let cases: [(Vec<&str>, usize, &str); 10] = [
+    let cases: [(Vec<&str>, usize, &str); 11] = [
         (plain.clone(), 5_000, "short.mp4"),
         (plain.clone(), 0, "empty.mp4"),
         (plain.clone(), input.len(), "other.h264"),
         ([&RGB[..], &odd, &ENCODE].concat(), input.len(), "odd.mp4"),
         ([&bgr[..], size, &ENCODE].concat(), input.len(), "bgr.mp4"),
+        (
+            [&plain[..], &["-f", "null"]].concat(),
+            input.len(),
+            "null.mp4",
+        ),
         (
             [&RGB[..], size, &["-c:v", "libx264"]].concat(),
             input.len(),
@@ -271,6 +277,79 @@ fn what_is_not_native_gives_the_pinned_ffmpegs_file_and_status() {
             std::fs::read(dir.join(name)).ok() == expected,
             "{args:?}: {run:?}"
         );
+    }
+}
+
+/// The writer of the pipe is still running, so only a command that reads
+/// nothing before it is refused ends. FFmpeg opens the encoder after reading
+/// more than one frame, so its own refusal of the last two needs the end.
+#[test]
+fn a_refused_command_does_not_wait_for_the_pipe() {
+    let fixture = Fixture::new("raw-video-open-pipe");
+    let dir = &fixture.0;
+    let input = frames(dir, 1);
+    let size = ["-r", "10", "-s", "64x48", "-i", "-"];
+    let encode = [&ENCODE[..], &["-threads", "1"]].concat();
+    let late = [&encode[..], &["-max_muxing_queue_size", "4294967295"]].concat();
+    for (options, output, waits) in [
+        (vec!["-vn", "-f", "s16le"], "-", false),
+        (vec!["-f", "f32le"], "-", false),
+        (late, "out.mp4", false),
+        (
+            [&encode[..], &["-profile:v", "high", "-crf", "0"]].concat(),
+            "out.mp4",
+            true,
+        ),
+        (
+            [&encode[..], &["-profile:v", "main", "-crf", "0.9"]].concat(),
+            "out.mp4",
+            true,
+        ),
+    ] {
+        let mut statuses = Vec::new();
+        for fallback in [None, Some(test_oracle::require().ffmpeg())] {
+            let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["ffmpeg", "-y", "-v", "error"])
+                .args([&RGB[..], &size, &options, &[output]].concat())
+                .current_dir(dir)
+                .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+                .env("COREAV_X264", dir.join("no-x264-program"))
+                .env(
+                    "COREAV_FALLBACK",
+                    fallback.unwrap_or(&dir.join("no-fallback")),
+                )
+                .env_remove("COREAV_FALLBACK_ACTIVE")
+                .env_remove("COREAV_STRICT_SAFE")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut pipe = child.stdin.take();
+            // Fails when the command has ended already.
+            let _ = pipe.as_mut().unwrap().write_all(&input);
+            if waits && fallback.is_some() {
+                pipe = None;
+            }
+            let end = Instant::now() + LIMIT;
+            let status = loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => break status.code(),
+                    None if Instant::now() > end => {
+                        child.kill().unwrap();
+                        child.wait().unwrap();
+                        break None;
+                    }
+                    None => std::thread::sleep(Duration::from_millis(10)),
+                }
+            };
+            drop(pipe);
+            statuses.push(status);
+            // FFmpeg can leave an empty file.
+            assert!(fallback.is_some() || !dir.join("out.mp4").exists());
+            let _ = std::fs::remove_file(dir.join("out.mp4"));
+        }
+        assert_eq!(statuses, [Some(4), Some(234)], "{options:?}");
     }
 }
 
@@ -333,7 +412,7 @@ fn an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback() {
         path
     };
     let encoder = script("encoder", "cat > /dev/null; exit 1");
-    let fallback = script("fallback", "echo ran > fallback-ran");
+    let fallback = script("ffmpeg", "echo ran > fallback-ran");
     // With `-g`, a failed encode of a file is run again by the fallback.
     let size = ["-r", "10", "-s", "64x48", "-i", "-"];
     let args = [&RGB[..], &size, &ENCODE, &["-g", "5"]].concat();

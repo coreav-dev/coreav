@@ -1280,7 +1280,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         .find_map(|(option, value)| (*option == "-f").then_some(*value).flatten());
     let raw = input_format == Some("s16le");
     let raw_frames = (input_format == Some("rawvideo"))
-        .then(|| raw_video(&input_options))
+        .then(|| raw_video(&input_options, &output_options))
         .transpose()?;
     let mut input_rate = None;
     let mut input_channels = None;
@@ -1920,9 +1920,51 @@ const RAW_VIDEO: [&str; 6] = [
     "-framerate",
 ];
 
+/// The output options that an encode of raw frames carries out, besides
+/// those that choose a codec.
+const RAW_VIDEO_OUTPUT: [&str; 14] = [
+    "-f",
+    "-pix_fmt",
+    "-crf",
+    "-b:v",
+    "-preset",
+    "-g",
+    "-profile:v",
+    "-level",
+    "-level:v",
+    "-threads",
+    "-movflags",
+    "-an",
+    "-sn",
+    "-dn",
+];
+
 /// The raw frames that the options before the input describe: `-r` goes
-/// before `-framerate`, and 25 frames a second are the default.
-fn raw_video(options: &[(&str, Option<&str>)]) -> Result<RawVideo, Refusal> {
+/// before `-framerate`, and 25 frames a second are the default. Every other
+/// option is refused here, because a pipe can be read only once.
+fn raw_video(
+    options: &[(&str, Option<&str>)],
+    output_options: &[(&str, Option<&str>)],
+) -> Result<RawVideo, Refusal> {
+    let taken = |option: &str| option == "-f" || RAW_VIDEO.contains(&option);
+    let carried =
+        |option: &str| RAW_VIDEO_OUTPUT.contains(&option) || codec_option(option).is_some();
+    let other = |(option, _): &&(&str, _)| !taken(option);
+    let left = |(option, _): &&(&str, _)| !carried(option);
+    if let Some((option, _)) = options.iter().find(other) {
+        return Err(not_native(
+            option,
+            None,
+            "it is not native before raw video input",
+        ));
+    }
+    if let Some((option, _)) = output_options.iter().find(left) {
+        return Err(not_native(
+            option,
+            None,
+            "it is not native after raw video input",
+        ));
+    }
     let last = |name: &str| {
         let mut given = options.iter().rev();
         given.find_map(|(option, value)| (*option == name).then_some(*value).flatten())
@@ -2137,6 +2179,9 @@ mod tests {
             ("-pix_fmt rgb24 -s 64x48 -r ntsc", None),
             ("-pix_fmt rgb24 -s 64x48 -r 23.9760", None),
             ("-pix_fmt rgb24 -s 64x48 -video_size 32x24", None),
+            ("-pix_fmt rgb24 -s 64x48 -ss 1", None),
+            ("-pix_fmt rgb24 -s 64x48 -fflags +genpts", None),
+            ("-pix_fmt rgb24 -s 64x48 -threads 2", None),
             ("-pix_fmt rgb24 -s vga", None),
             ("-pix_fmt rgb24 -s 64x", None),
             ("-pix_fmt rgb24", None),
@@ -2145,6 +2190,41 @@ mod tests {
         ] {
             let expected = expected.map(|rate| (64, 48, rate));
             assert_eq!(video(options), expected, "{options}");
+        }
+    }
+
+    #[test]
+    fn raw_video_takes_only_the_output_options_it_carries_out() {
+        let parsed = |options: &str| {
+            let input = "-f rawvideo -pix_fmt rgb24 -s 64x48 -i -";
+            parse(&args(&format!("{input} {options} out.mp4"))).is_ok()
+        };
+        for options in [
+            "-c:v libx264 -pix_fmt yuv420p -preset fast -crf 20 -g 5",
+            "-vcodec libx264 -b:v 1M -profile:v high -level 4 -threads 2",
+            "-f mp4 -movflags +faststart -an -sn -dn -level:v 4.1",
+        ] {
+            assert!(parsed(options), "{options}");
+        }
+        for options in [
+            "-vn",
+            "-max_muxing_queue_size 64",
+            "-map 0",
+            "-map_metadata -1",
+            "-vf hflip",
+            "-s 32x24",
+            "-r 10",
+            "-t 1",
+            "-ss 1",
+            "-frames:v 1",
+            "-q:v 2",
+            "-b:a 64k",
+            "-ac 2",
+            "-strict -2",
+            "-fps_mode passthrough",
+            "-bsf:v h264_mp4toannexb",
+        ] {
+            assert!(!parsed(options), "{options}");
         }
     }
 

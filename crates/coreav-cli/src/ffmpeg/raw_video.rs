@@ -8,7 +8,7 @@ use std::time::Duration;
 use coreav_transcode::encoder::FrameRate;
 use coreav_transcode::{RawVideo, read_frame};
 
-use super::args::{self, Codec, Command, Encoding, FrameOptions, MapMetadata, Muxer, Spec};
+use super::args::{self, Codec, Command, Muxer, Spec};
 use super::{Refusal, Stop, TranscodeJob, encode};
 use crate::error::Failure;
 use crate::fallback::NotNative;
@@ -21,7 +21,8 @@ use crate::transcode;
 /// read from it cannot be handed to FFmpeg.
 const LIMIT: Duration = Duration::from_secs(7 * 24 * 3_600);
 
-/// Refuses what the encode of raw frames does not take.
+/// Refuses what the encode of raw frames does not take of the options that
+/// [`args::parse`] lets through.
 fn admit(command: &Command) -> Result<(), Refusal> {
     let video = |spec: &Spec| {
         matches!(
@@ -29,7 +30,14 @@ fn admit(command: &Command) -> Result<(), Refusal> {
             Spec::All | Spec::Index(0) | Spec::Kind(Kind2::Video, None | Some(0))
         )
     };
-    if command.muxer != Muxer::Mp4 || command.hls.is_some() || args::stdout(&command.output) {
+    if !command.more_inputs.is_empty() {
+        return Err(Refusal::not_native("raw video input beside another input"));
+    }
+    if command.null
+        || command.muxer != Muxer::Mp4
+        || command.hls.is_some()
+        || args::stdout(&command.output)
+    {
         return Err(Refusal::not_native(
             "raw video input with other than an MP4 output",
         ));
@@ -46,43 +54,6 @@ fn admit(command: &Command) -> Result<(), Refusal> {
     if command.encoding.pixel_format.as_deref() != Some("yuv420p") {
         return Err(Refusal::not_native(
             "raw rgb24 input without -pix_fmt yuv420p after it (ffmpeg would encode 4:4:4)",
-        ));
-    }
-    let times = [
-        command.input_seek,
-        command.input_duration,
-        command.input_until,
-        command.seek,
-        command.duration,
-        command.until,
-    ];
-    let encoding = Encoding {
-        crf: None,
-        bitrate: None,
-        preset: None,
-        gop: None,
-        profile: None,
-        level: None,
-        threads: None,
-        pixel_format: None,
-        ..command.encoding.clone()
-    };
-    if !command.more_inputs.is_empty()
-        || times.iter().any(Option::is_some)
-        || encoding != Encoding::default()
-        || command.frames != FrameOptions::default()
-        || !command.maps.is_empty()
-        || command.map_metadata != MapMetadata::Default
-        || command.sample_rate.is_some()
-        || command.channels.is_some()
-        || command.no_video
-        || command.realtime
-        || command.experimental
-        || command.aac_filter
-        || command.annexb_filter
-    {
-        return Err(Refusal::not_native(
-            "raw video input with mapping, seeking, a limit, filters or audio options",
         ));
     }
     Ok(())

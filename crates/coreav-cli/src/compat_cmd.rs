@@ -114,7 +114,11 @@ fn run_ffmpeg_with(
         )
         && !matches!(
             command.demuxer,
-            Some(ffmpeg::args::Demuxer::S16le(_) | ffmpeg::args::Demuxer::Concat { .. })
+            Some(
+                ffmpeg::args::Demuxer::S16le(_)
+                    | ffmpeg::args::Demuxer::RawVideo(_)
+                    | ffmpeg::args::Demuxer::Concat { .. }
+            )
         )
     {
         match EncodedInput::read() {

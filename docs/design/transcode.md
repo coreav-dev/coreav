@@ -1766,8 +1766,12 @@ eight-row cubic down, the Keys kernel with a = -0.6 stretched over two rows:
 repeat the edge. Every sample is the exact value rounded to the nearest
 integer, halves up, so the encoder gets the same frames on every machine.
 Against the pinned FFmpeg, on eight sources at 320x240 and one at 1920x1080,
-converted samples differ by at most 1. x264 can choose other picture types
-for such frames. Given CoreAV's converted frames, the pinned FFmpeg gives
+converted samples differ by at most 1. x264 turns that into other decisions,
+so the decoded pictures are not FFmpeg's exactly. With the eight sources at
+CRF 18 and 23, single decoded samples differ by up to 78, and those of
+FFmpeg's Linux and macOS builds by up to 80 from each other. In a sweep of
+other options it is up to 87 at CRF 51 and up to 167 for noise at a low bit
+rate. x264 can also choose other picture types for such frames. Given CoreAV's converted frames, the pinned FFmpeg gives
 the same packets and pictures, except with `-b:v`. There the packets have
 the same times and the pictures differ. One cause is that x264's rate
 control counts the parameter sets that CoreAV has it write into the stream;
@@ -1791,10 +1795,13 @@ warning. An input of less than one frame goes to the fallback, with the
 bytes already read, because FFmpeg writes a file without video then.
 
 **Refusals.** What CoreAV does not take is refused before the first byte is
-read, so the fallback gets the whole pipe: other pixel formats, an odd size,
-an output other than an MP4 file, no `-pix_fmt yuv420p` (FFmpeg would encode
-4:4:4), filters, maps, seeks, limits and several inputs. After that a failure
-ends the command. The time limit is seven days instead of one hour, because
+read, so the fallback gets the whole pipe and does not wait for its end. The
+parser has a list of the options that this path carries out (`RAW_VIDEO` and
+`RAW_VIDEO_OUTPUT` in `ffmpeg/args.rs`) and refuses every other one. Also
+refused are other pixel formats, an odd size, an output other than an MP4
+file, no `-pix_fmt yuv420p` (FFmpeg would encode 4:4:4), several inputs, and
+a CRF below 1 with a profile: x264 encodes that without loss, which none of
+the profiles allows. After that a failure ends the command. The time limit is seven days instead of one hour, because
 a program can write to a pipe for as long as it runs.
 
 ### Seeks and output limits

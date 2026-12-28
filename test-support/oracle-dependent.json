@@ -389,6 +389,7 @@
     "a_bit_rate_and_a_preset_reach_the_encoder",
     "a_cut_last_frame_is_left_out_with_a_warning",
     "a_file_and_every_name_of_the_pipe_give_the_same_bytes",
+    "a_refused_command_does_not_wait_for_the_pipe",
     "an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback",
     "matroska_output_is_left_to_the_fallback",
     "raw_rgb_encodes_match_the_pinned_ffmpeg",

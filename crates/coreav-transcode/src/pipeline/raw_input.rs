@@ -74,6 +74,12 @@ impl RawVideo {
         settings
             .validate()
             .map_err(|e| Error::Unsupported(e.message))?;
+        // x264 encodes a CRF below 1 without loss.
+        if settings.constraints.profile.is_some()
+            && matches!(settings.rate, RateControl::Crf(crf) if crf < 1.0)
+        {
+            return Err(unsupported("a CRF below 1 with an H.264 profile"));
+        }
         Ok(settings)
     }
 
