@@ -28,11 +28,11 @@ def chapters(ffprobe, path):
 
 
 def applies(record, tools):
+    if (record.get('status') != 'written' or record.get('job') not in ('remux', 'extract-audio')
+            or record['source'].endswith(copy_check.MATROSKA)):
+        return False
     args = record['args']
-    return (record.get('status') == 'written' and record.get('job') in ('remux', 'extract-audio')
-            and not record['source'].endswith(copy_check.MATROSKA)
-            and ('-map_metadata', '-1') not in zip(args, args[1:])
-            and bool(chapters(tools['ffprobe'], record['source'])))
+    return ('-map_metadata', '-1') not in zip(args, args[1:]) and bool(chapters(tools['ffprobe'], record['source']))
 
 
 def tracks(ffprobe, path):
