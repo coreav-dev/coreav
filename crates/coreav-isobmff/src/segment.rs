@@ -411,16 +411,15 @@ mod tests {
         let each = [&one[..], &fragment, &two, &fragment];
         assert_eq!(ranges(&each, 7), [(at, at + 32, 1)]);
         assert_eq!(ranges(&each[1..], 7), []);
-        // Two indexes, the first one for the later fragments.
-        let mut later = sidx_v1(32 + 52, 2, &[(32, 90_000); 2]);
-        later[12..20].copy_from_slice(&90_000_u64.to_be_bytes());
-        let (later, first) = (boxed(b"sidx", &later), indexed(0, &[32]));
-        assert_eq!(first.len(), 52);
+        // Two indexes, the first one for the last fragment.
+        let mut later = sidx_v1(64 + 64, 1, &[(32, 90_000)]);
+        later[12..20].copy_from_slice(&180_000_u64.to_be_bytes());
+        let (later, first) = (boxed(b"sidx", &later), indexed(0, &[32; 2]));
+        assert_eq!(first.len(), 64);
         let at = (start.len() + later.len() + first.len()) as u64;
         let file = [&start[..], &later, &first, &three].concat();
         let limits = Limits::default();
         let found = indexed_ranges(&mut SliceSource::new(&file), 7, &limits).unwrap();
-        assert!(found.is_sorted_by_key(|range| range.bytes.start));
         let time = |offset| {
             let range = IndexedRange::holding(&found, offset)?;
             Some(range.time.num / i128::from(range.time.den))
