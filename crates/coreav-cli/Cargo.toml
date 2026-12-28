@@ -64,7 +64,7 @@ thumbnail-summary = ["dep:coreav-thumbnail"]
 # re-encoded to H.264 by an operator-provided x264 or ffmpeg, which this
 # program runs under the sandbox launcher `thumbnail` brings. A decoder
 # backend feature turns it on.
-transcode = ["thumbnail", "dep:coreav-transcode", "coreav-transcode/svt-av1"]
+transcode = ["thumbnail", "dep:coreav-transcode", "coreav-transcode/svt-av1", "dep:signal-hook"]
 svt-av1 = ["transcode"]
 svt-av1-native = ["svt-av1", "coreav-transcode/svt-av1-native", "dep:coreav-backend-svt-av1", "coreav-backend-svt-av1/native"]
 av1-measurement = ["svt-av1-native", "native-h264", "coreav-transcode/av1-measurement"]
@@ -128,6 +128,7 @@ sha2 = { version = "0.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs", "event"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"], optional = true }
 
 # The allocator of the static Linux binaries (docs/design/release.md,
 # "Allocator"); every other target keeps the system allocator.

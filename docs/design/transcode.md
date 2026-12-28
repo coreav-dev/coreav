@@ -1748,6 +1748,91 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
+### Raw RGB input
+
+`-f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] -i INPUT -c:v libx264
+-pix_fmt yuv420p OUT.mp4` encodes packed 8-bit R'G'B' frames from standard
+input or a file (`encode_raw` in `coreav-transcode`). No container holds
+them, so there is no probe and no decoder: each frame is read, converted and
+sent to the encoder, whose queue holds up to two more. The encoder program,
+its options, its sandbox and the spool are those of every other H.264
+encode; the MP4 file is written by `coreav_isobmff_write::mux`.
+
+**Conversion.** `Picture::to_yuv420p` computes limited-range BT.601, which
+FFmpeg takes for R'G'B' input too, in whole numbers. Luma is
+`16 + 219 Y' / 255`. Chroma is the mean of two pixels across and an
+eight-row cubic down, the Keys kernel with a = -0.6 stretched over two rows:
+`-9, -27, 77, 279, 279, 77, -27, -9`, each over 640. Rows past an edge
+repeat the edge. Every sample is the exact value rounded to the nearest
+integer, halves up, so the encoder gets the same frames on every machine.
+Against the pinned FFmpeg, converted samples of pictures at least 12 rows
+high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
+noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
+chroma is off by up to 3 at 10 rows, 6 at 8, 17 at 6, 22 at 4 and 112 at 2.
+The conversion runs on one thread and took 13.2 ms for a 1080p frame on a
+GitHub Actions runner.
+
+x264 turns such a difference into other decisions, so the decoded pictures
+are not FFmpeg's exactly. With the eight sources at CRF 18 and 23, single
+decoded samples differ by up to 78, and those of FFmpeg's Linux and macOS
+builds by up to 80 from each other. In a sweep of other options it is up to
+87 at CRF 51 and up to 167 for noise with `-b:v 300k`. x264 can also choose
+other picture types. Given CoreAV's converted frames, the pinned FFmpeg
+gives the same packets and pictures, except with `-b:v`. There the packets
+have the same times and the pictures differ. One cause is that x264's rate
+control counts the parameter sets that CoreAV has it write into the stream;
+an FFmpeg encode to a plain H.264 stream also differs from one to MP4.
+
+**Clocks.** The media clock is the rate's numerator, doubled until it is at
+least 10,000, and the movie clock is the numerator, but at least 1,000, as
+in FFmpeg's files. The track lasts as long as the frames, rounded up to the
+movie clock. The edit can be one tick shorter, as in FFmpeg's files, so that
+the last frame ends early: five frames at 30 a second can last 0.166016
+seconds. FFmpeg rounds up both ends of the edit, but moved later. When two
+or more pictures are decoded before the second one shown, they move by that
+picture's delay from decoding to display in a file whose decode times start
+at 0. Otherwise they don't move. This gave FFmpeg's length for 334
+different picture orders at 7, 11, 13 and 14 frames a second and for all 157
+encodes of a sweep of rates, sizes and options. The file states no pixel
+shape and no colour, as FFmpeg's does not.
+
+**The input's end.** Bytes after the last whole frame are left out with a
+warning. An input of less than one frame goes to the fallback, with the
+bytes already read, because FFmpeg writes a file without video then.
+
+**Refusals.** What CoreAV does not take is refused before the first byte is
+read, so the fallback gets the whole pipe and does not wait for its end. The
+parser has a list of the options that this path carries out (`RAW_VIDEO` and
+`RAW_VIDEO_OUTPUT` in `ffmpeg/args.rs`) and refuses every other one. Also
+refused are other pixel formats, an odd size, an output other than an MP4
+file, no `-pix_fmt yuv420p` (FFmpeg would encode 4:4:4), several inputs, and
+a CRF below 1 with a profile: x264 encodes that without loss, which none of
+the profiles allows.
+
+**After the first frame.** A failure ends the command with exit status 1,
+because the fallback would find the pipe already read. Reads wait for the
+pipe for 100 ms at a time and look in between whether the encoder has
+exited, so its failure is reported also while the writer is idle. The time
+limit is seven days instead of one hour, because a program can write to a
+pipe for as long as it runs.
+
+**Signals.** `interrupt::arm` is called just before the first read. The
+first SIGINT or SIGTERM then ends the input like the end of the pipe: whole
+frames are encoded, a part of one is left out, and the exit status is 255,
+as FFmpeg's. FFmpeg does this only when the writer writes or closes the
+pipe, CoreAV at once. A signal more than half a second later has its default
+effect: it ends the process, and the temporary files `.NAME.coreav-PID.part`
+and `.NAME.coreav-PID.spool` can stay beside the output. One within that time
+counts as the same request, because `timeout` of GNU coreutils sends two.
+Without a whole frame no file is written, where FFmpeg writes one without
+video. Once the command has returned, signals have their default effect, and
+the next one in the same process starts anew. The handler comes from the
+`signal-hook` crate, because this crate forbids `unsafe`. Other signals keep
+their effect.
+
+Outside Unix the launcher starts no encoder program, so raw input goes to the
+fallback there before the first byte is read.
+
 ### Seeks and output limits
 
 `-ss S`, before or after `-i`, starts an MP4 encode where the pinned FFmpeg

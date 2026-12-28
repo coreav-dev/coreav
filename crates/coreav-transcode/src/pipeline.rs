@@ -56,6 +56,9 @@ use crate::pcm::PcmAudio;
 use crate::scale::Scale;
 use crate::timing;
 
+mod raw_input;
+pub use raw_input::{RawSummary, RawVideo, encode_raw, read_frame};
+
 #[cfg(feature = "svt-av1")]
 mod av1_input;
 #[cfg(feature = "svt-av1")]
