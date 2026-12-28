@@ -3461,6 +3461,94 @@ mod tests {
     }
 
     #[test]
+    fn halves_from_different_lists_are_two_partitions_of_a_b_macroblock() {
+        let (width, height) = (64, 48);
+        let store = |phase: f64| {
+            let mut planes = [
+                FramePlane::new(width, height).unwrap(),
+                FramePlane::new(width / 2, height / 2).unwrap(),
+                FramePlane::new(width / 2, height / 2).unwrap(),
+            ];
+            for plane in &mut planes {
+                let width = plane.width;
+                for (p, sample) in plane.data.iter_mut().enumerate() {
+                    let (x, y) = ((p % width) as f64, (p / width) as f64);
+                    *sample = (128.0
+                        + 60.0 * (x * 0.31 + phase).sin()
+                        + 50.0 * (y * 0.23 - phase).cos()) as u8;
+                }
+            }
+            Reference::of(&planes)
+        };
+        let (past, future) = (store(0.0), store(2.0));
+        let lists: Refs<'_> = [&[&past], &[&future]];
+        let (mx, my) = (1, 1);
+        let mv = Mv { x: 8, y: 1 };
+        let back = Mv { x: -4, y: 6 };
+        for layout in [Layout::Horizontal, Layout::Vertical] {
+            for order in [[motion::L0, motion::L1], [motion::L1, motion::L0]] {
+                let want = Inter::b(layout, &order.map(|lists| (lists, mv, back))).unwrap();
+                let mut source = Tile::empty();
+                let mut csources = [Tile::empty(), Tile::empty()];
+                predict_inter(
+                    lists,
+                    &want,
+                    Some(&mut source),
+                    Some(&mut csources),
+                    (mx, my),
+                )
+                .unwrap();
+                let decision = Decision {
+                    source: &source,
+                    csources: &csources,
+                    context: MbContext {
+                        top: None,
+                        left: None,
+                        p_slice: false,
+                        b_slice: true,
+                        active: [1, 1],
+                        eight: false,
+                    },
+                    contexts: &cabac::Contexts::new(28, 1).unwrap(),
+                    qp: 28,
+                    compact: false,
+                    shifted: false,
+                    pending_skip: 0,
+                };
+                let search = Search {
+                    lists,
+                    index: 0,
+                    distances: [1; REFERENCES],
+                    list: 0,
+                    decision: &decision,
+                    border: Border::default(),
+                    mx,
+                    my,
+                    previous: 0,
+                    colocated: None,
+                    hint: None,
+                };
+                let plan = search
+                    .b_split(
+                        &[search.in_list(0).unwrap(), search.in_list(1).unwrap()],
+                        &mut Motions::new(),
+                        layout,
+                        [mv, back],
+                        &search.border.direct(None).unwrap(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert!(plan.inter.iter().eq(want.iter()));
+                assert_eq!(
+                    plan.luma.satd(&source, 0, 0, 16).unwrap(),
+                    0,
+                    "{layout:?} {order:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn diagonal_half_and_quarter_sample_motion_is_found_exactly() {
         let (width, height) = (64, 48);
         let mut reference = [
