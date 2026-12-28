@@ -33,6 +33,8 @@ pub mod fallback;
 pub mod ffmpeg;
 pub mod ffprobe;
 pub mod hls;
+#[cfg(feature = "transcode")]
+pub(crate) mod interrupt;
 pub mod join;
 pub mod matroska;
 pub mod mpegts;

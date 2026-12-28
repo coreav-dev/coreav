@@ -89,6 +89,9 @@ impl Refusal {
     }
 }
 
+/// The exit status of a command whose input a signal ended, FFmpeg's.
+pub const EXIT_INTERRUPTED: u8 = 255;
+
 /// Why a command stopped.
 pub enum Stop {
     /// It was refused before the input was read, or once its streams were.
@@ -99,6 +102,9 @@ pub enum Stop {
     /// It was refused once these bytes, all there were, had been read from
     /// standard input.
     Consumed(NotNative, Vec<u8>),
+    /// A signal ended the input, and the output holds what came before it:
+    /// exit 255.
+    Interrupted,
 }
 
 impl From<Refusal> for Stop {

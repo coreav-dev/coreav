@@ -175,6 +175,7 @@ fn finish_ffmpeg(
                 fallback_cmd::refuse(Tool::Ffmpeg, args, refusal, strict_safe)
             }
         }
+        Err(Stop::Interrupted) => ExitCode::from(ffmpeg::EXIT_INTERRUPTED),
         Err(Stop::Consumed(refusal, bytes)) => {
             let input = EncodedInput::create()
                 .and_then(|input| {
@@ -394,7 +395,7 @@ pub fn run_ffmpeg_captured(args: &[OsString], strict_safe: StrictSafe, target: &
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
         }
-        Err(Stop::Refused(_) | Stop::Consumed(..)) => {
+        Err(Stop::Refused(_) | Stop::Consumed(..) | Stop::Interrupted) => {
             message(
                 "ffmpeg",
                 "input capture requires a supported native AAC encode",

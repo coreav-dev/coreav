@@ -14,8 +14,8 @@ mod encoded_mp4;
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use encoded_mp4::{Fixture, ffmpeg, policy, probe, success};
@@ -280,9 +280,131 @@ fn what_is_not_native_gives_the_pinned_ffmpegs_file_and_status() {
     }
 }
 
+/// The exit status of a command that ends by itself.
+fn ended(child: &mut Child) -> Option<i32> {
+    let end = Instant::now() + LIMIT;
+    loop {
+        match child.try_wait().unwrap() {
+            Some(status) => return status.code(),
+            None if Instant::now() > end => {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+/// CoreAV encoding a pipe that gets `input` and stays open.
+fn live(dir: &Path, input: &[u8], encoder: &Path) -> (Child, ChildStdin) {
+    let size = ["-r", "10", "-s", "64x48", "-i", "-"];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y"])
+        .args([&RGB[..], &size, &ENCODE, &["out.mp4"]].concat())
+        .current_dir(dir)
+        .env("COREAV_FFMPEG", encoder)
+        .env("COREAV_X264", dir.join("no-x264-program"))
+        .env("COREAV_FALLBACK", dir.join("no-fallback"))
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(input).unwrap();
+    (child, pipe)
+}
+
+fn signal(child: &Child, name: &str) {
+    let process = child.id().to_string();
+    let sent = Command::new("kill").args([name, &process]).status();
+    assert!(sent.unwrap().success());
+}
+
+/// What a command left beside its output.
+fn temporaries(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.starts_with('.')).collect()
+}
+
+fn until(mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + LIMIT;
+    while !done() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The pinned FFmpeg writes the same file, but only once the writer goes on.
+#[test]
+fn a_signal_ends_a_stalled_pipe_with_a_whole_file() {
+    let fixture = Fixture::new("raw-video-signal");
+    let dir = &fixture.0;
+    let input = frames(dir, 4);
+    let size = ["-r", "10", "-s", "64x48", "-i", "-"];
+    let args = [&RGB[..], &size, &ENCODE, &["ffmpeg.mp4"]].concat();
+    success(reference(dir, &args, &input[..3 * FRAME]));
+    // `timeout` of GNU coreutils sends its signal twice.
+    for signals in [&["-INT"][..], &["-TERM"], &["-TERM", "-TERM"]] {
+        let cut = &input[..3 * FRAME + 100];
+        let (mut child, pipe) = live(dir, cut, test_oracle::require().ffmpeg());
+        // Reading has begun, and what the pipe holds is read before it ends.
+        until(|| !temporaries(dir).is_empty());
+        std::thread::sleep(Duration::from_millis(500));
+        signals.iter().for_each(|name| signal(&child, name));
+        assert_eq!(ended(&mut child), Some(255), "{signals:?}");
+        drop(pipe);
+        assert_eq!(fields(dir, "out.mp4"), fields(dir, "ffmpeg.mp4"));
+        assert_eq!(boxes(dir, "out.mp4"), boxes(dir, "ffmpeg.mp4"));
+        assert_eq!(temporaries(dir), [""; 0]);
+        std::fs::remove_file(dir.join("out.mp4")).unwrap();
+    }
+}
+
+fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
+    path
+}
+
+#[test]
+fn a_later_signal_ends_the_command_at_once_and_leaves_nothing() {
+    let fixture = Fixture::new("raw-video-two-signals");
+    let dir = &fixture.0;
+    let encoder = script(dir, "encoder", "cat > /dev/null; sleep 100");
+    let input = vec![0; 2 * FRAME];
+    std::fs::write(dir.join("out.mp4"), "kept").unwrap();
+    let (mut child, _pipe) = live(dir, &input, &encoder);
+    until(|| !temporaries(dir).is_empty());
+    signal(&child, "-INT");
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(child.try_wait().unwrap().is_none());
+    let sent = Instant::now();
+    signal(&child, "-INT");
+    assert_eq!(ended(&mut child), Some(255));
+    assert!(sent.elapsed() < Duration::from_secs(10));
+    assert_eq!(temporaries(dir), [""; 0]);
+    assert_eq!(std::fs::read(dir.join("out.mp4")).unwrap(), b"kept");
+}
+
+#[test]
+fn an_encoder_that_fails_is_reported_while_the_pipe_stalls() {
+    let fixture = Fixture::new("raw-video-stalled-failure");
+    let dir = &fixture.0;
+    let encoder = script(dir, "encoder", "exit 1");
+    let (mut child, pipe) = live(dir, &[0; FRAME], &encoder);
+    assert_eq!(ended(&mut child), Some(1));
+    drop(pipe);
+    assert_eq!(temporaries(dir), [""; 0]);
+}
+
 /// The writer of the pipe is still running, so only a command that reads
 /// nothing before it is refused ends. FFmpeg opens the encoder after reading
-/// more than one frame, so its own refusal of the last two needs the end.
+/// more than one frame, so only the end of the pipe shows its answer to some.
 #[test]
 fn a_refused_command_does_not_wait_for_the_pipe() {
     let fixture = Fixture::new("raw-video-open-pipe");
@@ -291,19 +413,22 @@ fn a_refused_command_does_not_wait_for_the_pipe() {
     let size = ["-r", "10", "-s", "64x48", "-i", "-"];
     let encode = [&ENCODE[..], &["-threads", "1"]].concat();
     let late = [&encode[..], &["-max_muxing_queue_size", "4294967295"]].concat();
-    for (options, output, waits) in [
-        (vec!["-vn", "-f", "s16le"], "-", false),
-        (vec!["-f", "f32le"], "-", false),
-        (late, "out.mp4", false),
+    for (options, output, waits, status) in [
+        (vec!["-vn", "-f", "s16le"], "-", false, 234),
+        (vec!["-f", "f32le"], "-", false, 234),
+        ([&encode[..], &["-f", "null"]].concat(), "-", true, 0),
+        (late, "out.mp4", false, 234),
         (
             [&encode[..], &["-profile:v", "high", "-crf", "0"]].concat(),
             "out.mp4",
             true,
+            234,
         ),
         (
             [&encode[..], &["-profile:v", "main", "-crf", "0.9"]].concat(),
             "out.mp4",
             true,
+            234,
         ),
     ] {
         let mut statuses = Vec::new();
@@ -331,25 +456,13 @@ fn a_refused_command_does_not_wait_for_the_pipe() {
             if waits && fallback.is_some() {
                 pipe = None;
             }
-            let end = Instant::now() + LIMIT;
-            let status = loop {
-                match child.try_wait().unwrap() {
-                    Some(status) => break status.code(),
-                    None if Instant::now() > end => {
-                        child.kill().unwrap();
-                        child.wait().unwrap();
-                        break None;
-                    }
-                    None => std::thread::sleep(Duration::from_millis(10)),
-                }
-            };
+            statuses.push(ended(&mut child));
             drop(pipe);
-            statuses.push(status);
             // FFmpeg can leave an empty file.
             assert!(fallback.is_some() || !dir.join("out.mp4").exists());
             let _ = std::fs::remove_file(dir.join("out.mp4"));
         }
-        assert_eq!(statuses, [Some(4), Some(234)], "{options:?}");
+        assert_eq!(statuses, [Some(4), Some(status)], "{options:?}");
     }
 }
 
@@ -405,14 +518,8 @@ fn an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback() {
     let fixture = Fixture::new("raw-video-failure");
     let dir = &fixture.0;
     let input = frames(dir, 4);
-    let script = |name: &str, text: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o755)).unwrap();
-        path
-    };
-    let encoder = script("encoder", "cat > /dev/null; exit 1");
-    let fallback = script("ffmpeg", "echo ran > fallback-ran");
+    let encoder = script(dir, "encoder", "cat > /dev/null; exit 1");
+    let fallback = script(dir, "ffmpeg", "echo ran > fallback-ran");
     // With `-g`, a failed encode of a file is run again by the fallback.
     let size = ["-r", "10", "-s", "64x48", "-i", "-"];
     let args = [&RGB[..], &size, &ENCODE, &["-g", "5"]].concat();

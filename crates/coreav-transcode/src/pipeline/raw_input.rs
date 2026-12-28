@@ -103,13 +103,20 @@ fn program(options: &TranscodeOptions) -> Result<EncoderProgram, Error> {
 }
 
 /// Fills `buffer` from `input` as far as the input goes, and returns how far.
-pub fn read_frame(input: &mut dyn Read, buffer: &mut [u8]) -> std::io::Result<usize> {
+/// `idle` runs whenever the input has nothing yet (`WouldBlock`); its error
+/// ends the wait.
+pub fn read_frame(
+    input: &mut dyn Read,
+    buffer: &mut [u8],
+    idle: &mut dyn FnMut() -> std::io::Result<()>,
+) -> std::io::Result<usize> {
     let mut filled = 0;
     while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
         match input.read(rest) {
             Ok(0) => break,
             Ok(count) => filled += count,
             Err(error) if error.kind() == IoKind::Interrupted => {}
+            Err(error) if error.kind() == IoKind::WouldBlock => idle()?,
             Err(error) => return Err(error),
         }
     }
@@ -165,8 +172,17 @@ pub fn encode_raw(
             return Err(timed_out());
         }
         frame = vec![0; frame_bytes];
-        let read = read_frame(input, &mut frame)
-            .map_err(|e| Error::Isobmff(coreav_isobmff::Error::Io(e.kind())))?;
+        let mut failed = None;
+        let read = read_frame(input, &mut frame, &mut || {
+            encoder.check().map_err(|error| {
+                failed = Some(error);
+                IoKind::Other.into()
+            })
+        });
+        if let Some(error) = failed {
+            return Err(Error::Encode(error));
+        }
+        let read = read.map_err(|e| Error::Isobmff(coreav_isobmff::Error::Io(e.kind())))?;
         if read < frame_bytes {
             break read;
         }

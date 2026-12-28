@@ -1,7 +1,8 @@
 //! Raw `rgb24` frames from a pipe or a file, encoded with `libx264`
 //! (`docs/design/transcode.md`, "Raw RGB input").
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use super::{Refusal, Stop, TranscodeJob, encode};
 use crate::error::Failure;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
+use crate::interrupt;
 use crate::output::{self, WriteFailure};
 use crate::strict_safe::StrictSafe;
 use crate::transcode;
@@ -33,11 +35,7 @@ fn admit(command: &Command) -> Result<(), Refusal> {
     if !command.more_inputs.is_empty() {
         return Err(Refusal::not_native("raw video input beside another input"));
     }
-    if command.null
-        || command.muxer != Muxer::Mp4
-        || command.hls.is_some()
-        || args::stdout(&command.output)
-    {
+    if command.null || command.muxer != Muxer::Mp4 || command.hls.is_some() {
         return Err(Refusal::not_native(
             "raw video input with other than an MP4 output",
         ));
@@ -104,14 +102,18 @@ pub(super) fn write(
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let read = |error| WriteFailure::Rejected(Failure::io(error));
-    let mut input: Box<dyn Read> = if piped {
-        Box::new(std::io::stdin().lock())
+    interrupt::arm(Some(path)).map_err(read)?;
+    let mut input = Live(if piped {
+        standard_input().map_err(read)?
     } else {
-        Box::new(std::fs::File::open(&command.input).map_err(read)?)
-    };
+        File::open(&command.input).map_err(read)?
+    });
     let mut first = vec![0; video.frame_bytes().unwrap_or_default()];
-    let size = read_frame(input.as_mut(), &mut first).map_err(read)?;
+    let size = read_frame(&mut input, &mut first, &mut || Ok(())).map_err(read)?;
     if size < first.len() {
+        if interrupt::requested() {
+            return Err(Stop::Interrupted);
+        }
         let refusal = NotNative::property(
             "raw video of less than one frame",
             "not supported by coreav ffmpeg: raw video of less than one frame",
@@ -123,7 +125,7 @@ pub(super) fn write(
         return Err(Stop::Consumed(refusal, first));
     }
     let written = output::to_file(path, placement, |out| {
-        transcode::make_raw(&request, &this, video, first, input.as_mut(), path, out)
+        transcode::make_raw(&request, &this, video, first, &mut input, path, out)
     });
     let summary = written.map_err(|failure| {
         if piped {
@@ -132,6 +134,9 @@ pub(super) fn write(
             Stop::from(failure)
         }
     })?;
+    if interrupt::requested() {
+        return Err(Stop::Interrupted);
+    }
     if summary.left_over > 0 && command.warnings {
         eprintln!(
             "coreav ffmpeg: warning: the last {} bytes of the input are not a whole frame and are left out",
@@ -145,4 +150,55 @@ pub(super) fn write(
         "height": video.height,
         "bytes": summary.bytes_written,
     }))
+}
+
+/// How long a read waits before it says that nothing has come yet.
+#[cfg(unix)]
+const WAIT: rustix::event::Timespec = rustix::event::Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+/// An input that ends at the first signal ([`interrupt`]). A read fails with
+/// `WouldBlock` when nothing comes for [`WAIT`].
+struct Live(File);
+
+impl Read for Live {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        {
+            use rustix::event::{PollFd, PollFlags, poll};
+            let mut ready = [PollFd::new(&self.0, PollFlags::IN)];
+            match poll(&mut ready, Some(&WAIT)) {
+                Ok(0) if !interrupt::requested() => return Err(ErrorKind::WouldBlock.into()),
+                Ok(_) => {}
+                // Also EINTR: the signal may not be recorded yet.
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+        if interrupt::requested() {
+            return Ok(0);
+        }
+        self.0.read(buffer)
+    }
+}
+
+/// Standard input without the buffer of [`std::io::stdin`], whose content a
+/// poll does not see.
+#[cfg(unix)]
+fn standard_input() -> std::io::Result<File> {
+    use std::os::fd::AsFd;
+    std::io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .map(File::from)
+}
+
+#[cfg(windows)]
+fn standard_input() -> std::io::Result<File> {
+    use std::os::windows::io::AsHandle;
+    std::io::stdin()
+        .as_handle()
+        .try_clone_to_owned()
+        .map(File::from)
 }
