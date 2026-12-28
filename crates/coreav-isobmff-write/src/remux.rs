@@ -9,6 +9,7 @@
 //! versions and language codes).
 
 use crate::audio;
+use crate::chapters::ChapterTrack;
 use crate::copy::Shared;
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale};
@@ -144,6 +145,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     let movie_timescale = options.movie_timescale;
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
+        chapters: Vec::new(),
         interleave_packets: options.interleave_packets,
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
@@ -292,6 +294,11 @@ fn remux<S: Source, R: Source, W: Write>(
         && (replacements.video.is_some() || replacements.audio.is_some())
     {
         return Err(unsupported("a timecode with replacements").into());
+    }
+    if !options.chapters.is_empty()
+        && (replacements.video.is_some() || replacements.audio.is_some())
+    {
+        return Err(unsupported("chapters with replacements").into());
     }
     if options.origin.is_some_and(|o| o.num <= 0) || origins.iter().any(|o| o.num < 0 || o.den == 0)
     {
@@ -996,6 +1003,22 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     drop(retained);
 
+    // `ffmpeg` writes the chapters before the timecodes.
+    let chapters = match ChapterTrack::new(&options.chapters, movie_timescale) {
+        Ok(Some(chapters)) => match chapters.add(&mut muxer, kept.len()) {
+            Ok(()) => Some(chapters),
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
+                while muxer.track_count() > kept.len() {
+                    muxer.pop_track();
+                }
+                None
+            }
+            Err(error) => return Err(error.into()),
+        },
+        Ok(None) | Err(Error::Overflow { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let first_timecode = muxer.track_count();
     let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
         if kept
@@ -1013,7 +1036,7 @@ fn remux<S: Source, R: Source, W: Write>(
             Ok(track) => timecodes.push((t.stream, track)),
             Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
                 timecodes.clear();
-                while muxer.track_count() > kept.len() {
+                while muxer.track_count() > first_timecode {
                     muxer.pop_track();
                 }
                 break;
@@ -1022,7 +1045,7 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     for (video, track) in timecodes {
-        crate::timecode::refer(&mut muxer, video, track)?;
+        muxer.refer(video, *b"tmcd", track)?;
     }
 
     let head = muxer.write_head(&mut out)?;
@@ -1081,9 +1104,14 @@ fn remux<S: Source, R: Source, W: Write>(
             });
         }
         let mut windows: Vec<CopyWindow> = shared.iter().map(|_| CopyWindow::new()).collect();
+        let mut chapter_samples = chapters.as_ref().map(ChapterTrack::cursor);
         muxer.for_each_chunk(|track, samples| -> Result<(), ExtractError> {
+            if let Some(chapters) = chapter_samples.as_mut().filter(|_| track == kept.len()) {
+                let next = chapters.next(samples).ok_or_else(overflow)?;
+                return Ok(out.write_all(next)?);
+            }
             if let Some(t) = track
-                .checked_sub(kept.len())
+                .checked_sub(first_timecode)
                 .and_then(|i| options.timecodes.get(i))
             {
                 out.write_all(&t.timecode.sample())?;
@@ -2087,7 +2115,7 @@ fn plan<'m, S: Source>(
     // size (`replaced_matrix`).
     let mut matrix = match media {
         TrackMedia::Video { matrix, .. } => matrix,
-        TrackMedia::Audio { .. } | TrackMedia::Timecode => track.matrix,
+        TrackMedia::Audio { .. } | TrackMedia::Timecode | TrackMedia::Chapters => track.matrix,
     };
     let mut language = track_language(track, trak);
     let (mut created, mut media_created) = (track.creation_time, track.media_creation_time);
@@ -2111,7 +2139,7 @@ fn plan<'m, S: Source>(
             width,
             height,
         },
-        other @ (TrackMedia::Audio { .. } | TrackMedia::Timecode) => other,
+        other @ (TrackMedia::Audio { .. } | TrackMedia::Timecode | TrackMedia::Chapters) => other,
     };
     // A replaced stream's edits are computed from the probe's model of the
     // source's (`ReplacedEdits`).

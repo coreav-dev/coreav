@@ -17,7 +17,7 @@ use coreav_isobmff::{
     SliceSource, Source, TrackKind, probe,
 };
 use coreav_isobmff_write::{
-    BoxDropReason, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
+    BoxDropReason, Chapter, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
     OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
     remux_mp4, sanitize_mp4,
 };
@@ -1557,6 +1557,148 @@ fn timecodes_that_do_not_fit_are_left_out() {
     }
     let source = build(&file(vec![long]));
     assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
+}
+
+/// The bytes of a chapter's sample: its title, which UTF-8 follows.
+fn chapter_sample(title: &str) -> Vec<u8> {
+    let length = u16::try_from(title.len()).unwrap().to_be_bytes();
+    let encoding = bx(b"encd", &u32s(&[0x100]));
+    cat(&[length.to_vec(), title.as_bytes().to_vec(), encoding])
+}
+
+#[test]
+fn chapters_become_a_text_track_before_the_timecodes() {
+    let source = build(&file(vec![video(50, 25), aac(90, false)]));
+    let timecode = StreamTimecode {
+        stream: 0,
+        timecode: Timecode::parse("10:00:00:12", coreav_isobmff::Rational::from_int(25)).unwrap(),
+    };
+    let within = |chapters: &[(u64, u64, &str)], timecodes: usize, limits: Limits| {
+        let options = RemuxOptions {
+            chapters: chapters
+                .iter()
+                .map(|(start, end, title)| Chapter {
+                    start_ns: start * 1_000,
+                    end_ns: end.saturating_mul(1_000),
+                    title: (*title).to_owned(),
+                })
+                .collect(),
+            timecodes: vec![timecode; timecodes],
+            ..RemuxOptions::default()
+        };
+        let (allowlist, mut output) = (Allowlist::default(), Vec::new());
+        let source = SliceSource::new(&source);
+        let summary = remux_mp4(source, &limits, &allowlist, &options, &mut output)?;
+        assert_eq!(summary.bytes_written, output.len() as u64);
+        Ok::<_, ExtractError>(output)
+    };
+    let copy = |chapters: &[(u64, u64, &str)], timecodes: usize, max_tracks: u32| {
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        within(chapters, timecodes, limits).unwrap()
+    };
+    let listed = Allowlist::new(&[
+        Codec::H264,
+        Codec::Aac,
+        Codec::QuickTimeText,
+        Codec::Timecode,
+    ]);
+    let parsed =
+        |output: &[u8]| probe(SliceSource::new(output), &Limits::default(), &listed).unwrap();
+    let plain = copy(&[], 0, 4);
+    let long = "\u{e9}".repeat(40_000);
+    let cut = "\u{e9}".repeat(32_767);
+    // The first starts at 0, a gap belongs to the chapter before it, one that
+    // starts too early has no length, and a title is cut between characters.
+    let chapters = [
+        (300_000, 900_000, "one"),
+        (1_200_001, 1_500_000, ""),
+        (1_100_000, 1_600_000, "early"),
+        (1_500_000, 1_800_001, &long),
+    ];
+    let expected = [
+        (0, 1_200_001, "one"),
+        (1_200_001, 0, ""),
+        (1_200_001, 299_999, "early"),
+        (1_500_000, 300_001, &cut),
+    ];
+    // In milliseconds, up to the end of the last one.
+    let whole = EditList::Simple {
+        empty: 0,
+        media_time: 0,
+        segment: 1_801,
+    };
+    for timecodes in [0, 1] {
+        let output = copy(&chapters, timecodes, 4);
+        let movie = parsed(&output);
+        assert_eq!(movie.tracks.len(), 3 + timecodes);
+        assert_eq!(movie.tracks[2].timescale, 1_000_000);
+        assert_eq!(movie.chapter_tracks, [3]);
+        assert_eq!(movie.tracks[2].edit_list, whole);
+        let samples = packets(&output, &movie, 2);
+        let read: Vec<_> = samples
+            .iter()
+            .map(|p| (p.dts, p.duration, bytes(&output, p)))
+            .collect();
+        let wanted = expected.map(|(at, duration, title)| (at, duration, chapter_sample(title)));
+        assert_eq!(read, wanted);
+        let reference = |kind: &[u8; 4], id: u32| bx(kind, &u32s(&[id]));
+        let chap = bx(b"tref", &reference(b"chap", 3));
+        let both = bx(
+            b"tref",
+            &cat(&[reference(b"chap", 3), reference(b"tmcd", 4)]),
+        );
+        let count = |what: &[u8]| output.windows(what.len()).filter(|w| *w == what).count();
+        assert_eq!((count(&chap), count(&both)), (2 - timecodes, timecodes));
+        let first = samples.iter().map(|p| p.offset).max().unwrap();
+        let before = parsed(&plain);
+        for track in 0..2 {
+            let (kept, same) = (
+                packets(&output, &movie, track),
+                packets(&plain, &before, track),
+            );
+            assert_eq!(kept.len(), same.len());
+            for (a, b) in kept.iter().zip(&same) {
+                assert!(a.offset > first);
+                assert_eq!((a.dts, a.cts, a.duration), (b.dts, b.cts, b.duration));
+                assert_eq!(bytes(&output, a), bytes(&plain, b));
+            }
+            assert_eq!(
+                movie.tracks[track].edit_list,
+                before.tracks[track].edit_list
+            );
+        }
+    }
+
+    // A sample longer than 32 bits in microseconds gets a coarser clock.
+    let hours = copy(
+        &[
+            (0, 7_200_000_000, "hours"),
+            (7_200_000_000, 7_200_000_001, ""),
+        ],
+        0,
+        4,
+    );
+    let movie = parsed(&hours);
+    assert_eq!(movie.tracks[2].timescale, 500_000);
+    assert_eq!(packets(&hours, &movie, 2)[0].duration, 3_600_000_000);
+
+    // What does not fit is left out, and the timecode does not depend on it.
+    assert!(copy(&chapters, 0, 2) == plain);
+    assert!(copy(&[(0, u64::MAX, "ever")], 0, 4) == plain);
+    assert!(copy(&[(0, 0, "never")], 0, 4) == plain);
+    assert!(copy(&chapters, 1, 3) == copy(&chapters, 0, 3));
+    assert!(copy(&[(0, u64::MAX, "ever")], 1, 4) == copy(&[], 1, 4));
+    let tables = |max_table_bytes: u64| Limits {
+        max_table_bytes,
+        ..Limits::default()
+    };
+    let least = (0..10_000).find(|bytes| within(&[], 0, tables(*bytes)).is_ok());
+    let many: Vec<_> = (0..2_000).map(|n| (n, n + 1, "x")).collect();
+    assert!(within(&many, 0, tables(least.unwrap())).unwrap() == plain);
+    assert_eq!(parsed(&copy(&many, 0, 4)).chapter_tracks, [3]);
 }
 
 #[test]

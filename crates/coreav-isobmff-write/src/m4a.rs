@@ -2,16 +2,17 @@
 //! (boxes), ISO/IEC 14496-14 (MP4 file format) and ISO/IEC 14496-3 (AAC).
 
 use crate::audio;
+use crate::chapters::ChapterTrack;
 use crate::copy::{COPY_BUFFER, ReadPlan, Window};
 use crate::moov::{
     EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, language, overflow,
     rescale, write_head,
 };
-use crate::mux::{RawBox, copied};
+use crate::mux::{RawBox, copied, refer};
 use crate::remux::{Exclude, Retained, tags_without};
 use crate::scan::Path;
 use crate::tables::Tables;
-use crate::{ExtractError, HeaderMetadata, Summary, TrackChoice};
+use crate::{Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice};
 use coreav_isobmff::{
     Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Parsed,
     Profile, Rational, Source, Track, TrackKind, parse_box_header, probe,
@@ -20,6 +21,9 @@ use std::io::Write;
 
 /// The output's only track.
 const TRACK_ID: u32 = 1;
+
+/// That of its chapters.
+const CHAPTERS_ID: u32 = 2;
 
 /// The most regions of pass 2's reads given to a source as advice: 65,536
 /// of 16 bytes, so that the list stays at 1 MiB whatever the sample tables
@@ -79,6 +83,7 @@ pub fn extract_audio<S: Source, W: Write>(
         choice,
         metadata,
         |_, _| Ok(()),
+        &[],
         out,
     )
 }
@@ -87,7 +92,10 @@ pub fn extract_audio<S: Source, W: Write>(
 /// the output: the track's leading empty edits are that much shorter, to the
 /// nearest tick of the movie timescale, and a track that starts before `origin`
 /// starts at 0. A Nero chapter list moves by the same time. An origin before 0
-/// is refused.
+/// is refused. `chapters`, whose times count from `origin`, become a text track
+/// beside the audio, as [`RemuxOptions::chapters`](crate::RemuxOptions::chapters)
+/// describes.
+#[allow(clippy::too_many_arguments)]
 pub fn extract_audio_from<S: Source, W: Write>(
     source: S,
     limits: &Limits,
@@ -95,6 +103,7 @@ pub fn extract_audio_from<S: Source, W: Write>(
     choice: TrackChoice,
     metadata: HeaderMetadata,
     origin: Rational,
+    chapters: &[Chapter],
     out: W,
 ) -> Result<Summary, ExtractError> {
     let start = |header: &mut Header, described: &mut Described<'_>| {
@@ -106,11 +115,14 @@ pub fn extract_audio_from<S: Source, W: Write>(
         }
         Ok(())
     };
-    extract(source, limits, allowlist, choice, metadata, start, out)
+    extract(
+        source, limits, allowlist, choice, metadata, start, chapters, out,
+    )
 }
 
 /// [`extract_audio`] with `adjust` applied to the output's header before it is
 /// written.
+#[allow(clippy::too_many_arguments)]
 fn extract<S: Source, W: Write>(
     source: S,
     limits: &Limits,
@@ -118,6 +130,7 @@ fn extract<S: Source, W: Write>(
     choice: TrackChoice,
     metadata: HeaderMetadata,
     adjust: impl FnOnce(&mut Header, &mut Described<'_>) -> Result<(), Error>,
+    chapters: &[Chapter],
     mut out: W,
 ) -> Result<Summary, ExtractError> {
     let mut source = source;
@@ -210,13 +223,29 @@ fn extract<S: Source, W: Write>(
         HeaderMetadata::Clear | HeaderMetadata::MediaTime => Described::default(),
     };
     adjust(&mut header, &mut described)?;
+    let left = limits.max_table_bytes.saturating_sub(tables.used());
+    let chapters = match ChapterTrack::with_tables(chapters, header.movie_timescale, left) {
+        Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => None,
+        chapters => chapters?,
+    };
+    if chapters.is_some() {
+        refer(&mut described.track, *b"chap", CHAPTERS_ID);
+    }
+    let audio = header.track(entry, &tables, &described);
+    let text = chapters
+        .as_ref()
+        .map(|(c, tables)| c.track_box(CHAPTERS_ID, tables));
+    header.movie_duration = text.as_ref().map_or(0, |t| t.duration).max(audio.duration);
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]),
         &header.movie(&described),
-        vec![header.track(entry, &tables, &described)],
+        std::iter::once(audio).chain(text).collect(),
         Ties::TrackOrder,
     )?;
+    if let Some((chapters, _)) = &chapters {
+        out.write_all(&chapters.data)?;
+    }
 
     // Pass 2: the same packets again, copied through one buffer that also
     // serves as a read window: a sample outside it refills it from the

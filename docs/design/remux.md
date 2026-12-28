@@ -97,6 +97,26 @@ The differences from FFmpeg:
 
 The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/timecode_copy_ci.py`).
 
+### Chapter tracks
+
+`RemuxOptions::chapters`, and the `chapters` of `extract_audio_from`, add one QuickTime text track after the copied streams and before the timecode tracks. The default is none, so native `coreav remux` and `coreav extract-audio` still leave out the source's track. `coreav ffmpeg -c copy` passes the chapters that `coreav ffprobe` lists for an MP4 or MOV input, whether a chapter track or only a Nero list (`chpl`) holds them. A Nero list has no end times, and many players read only one of the two forms. The list itself is still copied as stored.
+
+As FFmpeg does, the writer makes a new track from the times and titles instead of copying the source's bytes:
+
+- Each chapter with a title, even an empty one, is one sample of the QuickTime File Format's text media: a 16-bit length, the title in UTF-8, and an `encd` box that states UTF-8. A title is cut to 65,535 bytes, between two characters. The samples are stored before all others.
+- A sample lasts until the next one starts, so the track has no gaps. The first chapter starts at 0, and the time between two chapters belongs to the earlier one. Chapters from 0.3 to 0.9 s and from 1.2 s come out as 0 to 1.2 s and from 1.2 s. The last one ends where it ends in the source.
+- The `tref` box of every copied stream names the track (`chap`). The track is not enabled and starts at 0.
+
+The clock has 1,000,000 ticks per second, halved until the longest chapter's duration fits 32 bits. The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` lists at most the first 10,000 chapters of a track and 4 MiB of their titles, so the new track ends there too. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
+
+The differences from FFmpeg:
+
+- FFmpeg's clock is the movie's, which rounds a chapter at 1.333 s to 1.332969 s in a copy of a video with 12,800 ticks per second. Chapters of 90 minutes overflow it at 5,644,800 ticks per second.
+- The language is undetermined. FFmpeg leaves the field at 0, which readers take for English.
+- A cut (`-ss`, `-t`, `-to`), a copy of streams from several inputs and a copy from Matroska have no chapter track. With several inputs, one of them with chapters, the command goes to FFmpeg. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles.
+
+The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/chapter_copy_ci.py`).
+
 ## The shared writer (`mux`)
 
 `Muxer` writes an MP4 file whose samples are copied from elsewhere, in two

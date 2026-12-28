@@ -36,6 +36,7 @@
 
 mod audio;
 mod boxes;
+mod chapters;
 mod clip;
 mod copy;
 mod cut;
@@ -345,6 +346,22 @@ pub struct RemuxOptions {
     /// does not fit the limits beside the copied streams. Replacements are
     /// not accepted beside them.
     pub timecodes: Vec<StreamTimecode>,
+    /// Chapters to write as a text track after the others, in order of their
+    /// starts. The track is left out when it does not fit the limits beside
+    /// the copied streams. Replacements are not accepted beside it.
+    pub chapters: Vec<Chapter>,
+}
+
+/// A chapter to write into a copy. The first starts at 0 there, and one that
+/// ends before the next starts lasts until then.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chapter {
+    /// Start in nanoseconds.
+    pub start_ns: u64,
+    /// End in nanoseconds.
+    pub end_ns: u64,
+    /// The title, which can be empty. What does not fit 65,535 bytes is cut off.
+    pub title: String,
 }
 
 /// A timecode track to write for one video stream.

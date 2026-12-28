@@ -1151,6 +1151,7 @@ fn execute<S: Source, W: Write>(
                         metadata: Metadata::Copy,
                         left_out_covers: options.left_out_covers.clone(),
                         timecodes: Vec::new(),
+                        chapters: Vec::new(),
                     },
                     replacements,
                     out,
