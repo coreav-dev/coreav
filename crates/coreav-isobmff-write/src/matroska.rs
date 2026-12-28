@@ -716,7 +716,7 @@ fn remux<S: Source, R: Source, W: Write>(
     }
     let origin_ns = (replacement.as_ref())
         .and_then(|r| r.clock)
-        .map_or(0, |clock| i128::from(clock.origin_ns));
+        .map(|clock| i128::from(clock.origin_ns));
     // A stream that turned out to have a problem, no samples or no
     // parameter sets cannot be written.
     let mut kept = Vec::new();
@@ -1848,11 +1848,25 @@ fn ticks(ns: i128, timescale: u32) -> i128 {
 
 /// The output times of a stream; a stream of which nothing would be
 /// presented (all priming, trimming or before time 0) cannot be written,
-/// because an empty edit list would present all of it. The output starts at the
-/// segment's time `origin_ns`.
-fn timing(track: &Track, plan: &Plan, origin_ns: i128) -> Result<Timing, MatroskaRemuxError> {
+/// because an empty edit list would present all of it. Beside video on a clock
+/// of its own the output starts at the segment's time `origin_ns`.
+fn timing(
+    track: &Track,
+    plan: &Plan,
+    origin_ns: Option<i128>,
+) -> Result<Timing, MatroskaRemuxError> {
     let mut timing = stream_timing(track, plan)?;
-    timing.start_ns -= origin_ns;
+    if let Some(origin_ns) = origin_ns {
+        timing.start_ns -= origin_ns;
+        // FFmpeg presents a stream whose first packet starts before time 0
+        // from time 0, also when more of it is priming.
+        let start = ticks(timing.start_ns, plan.timescale);
+        let priming = i128::from(timing.media_time);
+        if matches!(plan.media, Media::Audio) && start > 0 && start < priming {
+            timing.start_ns = 0;
+            timing.media_time = i64::try_from(priming - start).unwrap_or(i64::MAX);
+        }
+    }
     let mut first = i128::from(timing.media_time);
     if timing.start_ns < 0 {
         first += ticks(-timing.start_ns, plan.timescale);

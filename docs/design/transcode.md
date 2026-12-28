@@ -1743,8 +1743,13 @@ numbers, and leaves `-r` to the external one.
 With `-frames:v`, encoded AAC ends with a whole encoder frame. Such frames
 count the samples the encoder gets, so behind a pause in the sound they start
 at other times than whole frames from the start would, and a frame begun
-before the pause goes on after it. Copied audio with a seek or limit is
-refused, as for MP4 sources.
+before the pause goes on after it. This holds for MP4 sources too. Copied audio
+with a seek or limit is refused, as for MP4 sources.
+
+A copied sound track can state a delay (`CodecDelay`) that is longer than its
+first packet, as a copy with `-ss` to MP4 and then to Matroska does. Where the
+first packet starts before time 0, the MP4 output presents the sound from time
+0, as FFmpeg's does, and not from the end of the delay.
 
 A sound track without packets tells nothing of where the file starts. The last
 file of `-f segment` can have one.

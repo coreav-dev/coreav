@@ -237,6 +237,36 @@ fn a_frame_limit_ends_the_sound_at_a_whole_frame_behind_a_pause() {
     }
 }
 
+/// The same holds for an MP4 source.
+#[test]
+fn a_frame_limit_behind_a_pause_in_mp4_ends_the_sound_as_ffmpeg_does() {
+    let fixture = Fixture::new("mp4-pause");
+    let dir = &fixture.0;
+    source(dir, "whole.mp4", "25", 75, &[], &["-bf", "0"]);
+    let moved = "setts=ts=if(gte(N\\,7)\\,PTS+0.5/TB\\,PTS)";
+    let moved = ["-c", "copy", "-bsf:a", moved, "gap.mp4"];
+    ffmpeg(&[&["-i", "whole.mp4"][..], &moved].concat(), dir);
+    let options = ["-frames:v", "24", "-c:a", "aac"];
+    compare_in(dir, &[], "gap.mp4", &options, "mp4");
+    let sound = |output| observed(dir, output).2;
+    assert_eq!(sound("native.mp4"), sound("oracle.mp4"));
+}
+
+/// A copy with `-ss` keeps the sound since the keyframe before it, and a
+/// second copy to Matroska states all of that as the track's delay.
+#[test]
+fn copied_sound_with_a_long_delay_starts_with_the_video() {
+    let fixture = Fixture::new("matroska-delay");
+    let dir = &fixture.0;
+    source(dir, "whole.mp4", "20", 60, &[], &["-g", "20"]);
+    for start in ["0.5", "1.4"] {
+        let cut = ["-ss", start, "-i", "whole.mp4", "-c", "copy", "cut.mp4"];
+        ffmpeg(&cut, dir);
+        ffmpeg(&["-i", "cut.mp4", "-c", "copy", "cut.mkv"], dir);
+        compare(dir, &[], "cut.mkv", &["-c:a", "copy"]);
+    }
+}
+
 /// The last file of a split can have a sound track without packets, which
 /// tells nothing of where the file starts.
 #[test]
