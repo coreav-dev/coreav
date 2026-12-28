@@ -319,9 +319,11 @@ def reshaped(ffmpeg, ffprobe, root, current, previous, options):
 
 
 def respent(ffmpeg, ffprobe, root, current, previous, options):
-    """Whether a `-b:v` encode has the pinned FFmpeg's pictures where the
-    base's has others, with the base's times, keyframes and stream facts."""
-    if '-b:v' not in options:
+    """Whether a `-b:v` encode to MP4 has the pinned FFmpeg's pictures, in
+    packets of the same sizes, where the base's has other pictures. The rest
+    is the base's: times, keyframes, stream facts, every box that the coded
+    samples do not decide, and to the byte the size of all but the packets."""
+    if '-b:v' not in options or current.suffix != '.mp4':
         return False
     oracle = root / f'respent{current.suffix}'
     run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
@@ -332,17 +334,23 @@ def respent(ffmpeg, ffprobe, root, current, previous, options):
         return [row for row in rows if not row.startswith(b'#')]
 
     def facts(path):
+        """The sizes of the packets, and what they do not decide."""
         info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
                                '-of', 'json', path]).stdout)
+        sizes = [int(packet['size']) for packet in info['packets']]
         for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
                             *((stream, ('bit_rate',)) for stream in info['streams']),
                             *((packet, ('size', 'pos')) for packet in info['packets'])):
             for name in names:
                 part.pop(name, None)
-        return info
+        data = Path(path).read_bytes()
+        return sizes, (info, mp4_structure(data), len(data) - sum(sizes))
 
     now, before, expected = map(pictures, (current, previous, oracle))
-    return bool(now) and now == expected != before and facts(current) == facts(previous)
+    if not now or now != expected or now == before:
+        return False
+    (sizes, kept), (_, base), (wanted, _) = map(facts, (current, previous, oracle))
+    return sizes == wanted and kept == base
 
 
 def rate_argument(command):

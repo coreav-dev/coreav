@@ -774,8 +774,17 @@ class NativeCli(unittest.TestCase):
                 self.assertFalse(accepts(**change))
 
     def test_a_bit_rate_excuses_only_the_pictures_of_ffmpeg(self):
-        def accepts(now=b'ours', oracle=b'ours', base=b'other', options=('-b:v', '100k'), **changed):
-            pictures = {'now.mp4': now, 'base.mp4': base, 'respent.mp4': oracle}
+        def box(kind, body=b''):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def mp4(size, moov=b'', tail=b'', padding=0):
+            return box(b'ftyp', b'isom') + box(b'moov', moov) + box(b'mdat', bytes(size + padding)) + tail
+
+        def accepts(now=b'ours', oracle=b'ours', base=b'other', options=('-b:v', '100k'), size=40, wanted=40,
+                    suffix='mp4', file=None, **changed):
+            names = [f'{name}.{suffix}' for name in ('now', 'base', 'respent')]
+            pictures = dict(zip(names, (now, base, oracle)))
+            sizes = dict(zip(names, (size, 90, wanted)))
 
             def run(argv, **_):
                 argv = [str(part) for part in argv]
@@ -784,24 +793,30 @@ class NativeCli(unittest.TestCase):
                     return mock.Mock(stdout=b'#header\n' + pictures[name])
                 if '-show_packets' in argv:
                     fields = dict(pts=0, flags='K__', level=11, start_time='0.0')
-                    if name == 'now.mp4':
+                    if name == names[0]:
                         fields.update(changed)
-                    packet = dict(pts=fields['pts'], flags=fields['flags'], size=name, pos=name)
+                    packet = dict(pts=fields['pts'], flags=fields['flags'], size=str(sizes[name]), pos=name)
                     return mock.Mock(stdout=cli.json.dumps(dict(
                         format=dict(filename=name, size=name, bit_rate=name, start_time=fields['start_time']),
                         streams=[dict(level=fields['level'], bit_rate=name)], packets=[packet])))
                 return None
 
-            with mock.patch.object(cli, 'run', side_effect=run):
-                root = pathlib.Path('root')
-                return cli.respent('ffmpeg', 'ffprobe', root, root / 'now.mp4', root / 'base.mp4',
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
+                root = pathlib.Path(directory)
+                for name in names:
+                    (root / name).write_bytes(mp4(sizes[name]))
+                if file is not None:
+                    (root / names[0]).write_bytes(file)
+                return cli.respent('ffmpeg', 'ffprobe', root, root / names[0], root / names[1],
                                    ['-i', 'in.mp4', '-c:v', 'libx264', *options])
 
         self.assertTrue(accepts())
         for change in (dict(oracle=b'third'), dict(base=b'ours'), dict(now=b'', oracle=b''),
                        dict(options=('-crf', '23')), dict(pts=1), dict(flags='___'), dict(level=12),
-                       dict(start_time='0.1')):
-            with self.subTest(change=change):
+                       dict(start_time='0.1'), dict(size=41), dict(suffix='mkv'),
+                       dict(file=mp4(40, tail=box(b'free', bytes(1 << 20)))), dict(file=mp4(40, tail=box(b'free'))),
+                       dict(file=mp4(40, moov=box(b'free'))), dict(file=mp4(40, padding=1))):
+            with self.subTest(change=str(change)[:80]):
                 self.assertFalse(accepts(**change))
 
     def test_matroska_display_size_and_unit(self):
