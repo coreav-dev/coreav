@@ -1637,6 +1637,21 @@ fn a_second_of_sound_at_one_time_is_a_burst() {
     } else {
         n * 20
     }));
+    // The silence of a longer stall does not count toward the ten seconds.
+    for stall in [440, 500, 1_500] {
+        let held = |n| (30..30 + stall).contains(&n);
+        let time = |n| if held(n) { 30 + stall } else { n } * 20;
+        assert!(uneven_in(stall + 40, &time), "{stall}");
+        // The sound between the stall and the burst does.
+        for (between, together) in [(400, true), (600, false)] {
+            let time = |n: i16| {
+                let from = 30 + between;
+                let back = (n.clamp(from, from + 120) - from) * i16::from(n >= from);
+                (n + 120 - back) * 20 * i16::from(n >= 30) + n * 20 * i16::from(n < 30)
+            };
+            assert_eq!(uneven_in(between + 200, &time), together, "{between}");
+        }
+    }
     // Less than a second of sound is not enough, at the start or the end.
     assert!(!uneven_in(40, &|n| n * 20 - (n - 8).max(0) * 11));
     assert!(!uneven(&|n| if n >= 118 { 2800 } else { n * 20 }));
@@ -1661,6 +1676,15 @@ fn a_second_of_sound_at_one_time_is_a_burst() {
     assert!(uneven(&joined(9, 119)));
     assert!(uneven_in(600, &joined(9, 550)));
     assert!(!uneven_in(600, &joined(9, 580)));
+    // The gap makes up for all but a quarter of the overlap.
+    let partly = |gap: i16| {
+        move |n: i16| {
+            let back = n.clamp(9, 64) - 9;
+            (n - back + if n >= 119 { gap } else { 0 }) * 20
+        }
+    };
+    assert!(uneven_in(200, &partly(45)));
+    assert!(!uneven_in(200, &partly(38)));
     // Overlaps and gaps, also a short time apart.
     assert!(!uneven(&|n| n * 20 - if n >= 30 { 400 } else { 0 }));
     assert!(!uneven(&|n| n * 20 + if n >= 30 { 400 } else { 0 }));

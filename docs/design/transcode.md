@@ -1289,8 +1289,9 @@ repeat sound and are cut. So such a second counts as a burst only
 
 - in the first fifth of a second of the stream, as the first segments of a live
   HLS stream, for which no later gap makes up, or
-- when the corrections of ten seconds cancel out to within a quarter: a longer
-  read and the pause after it, or a stall and what it held up.
+- when corrections with at most ten seconds of sound between them cancel out to
+  within a quarter: a longer read and the pause after it, or a stall and what it
+  held up, however long the stall.
 
 The file is then encoded again with all packets joined, real gaps and overlaps in
 it included. Nothing more is held back for this, but the encode takes up to twice

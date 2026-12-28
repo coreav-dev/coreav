@@ -363,14 +363,14 @@ pub(crate) struct Trim {
     pub(crate) next: Option<u64>,
 }
 
-/// Corrections closer together than this can cancel out
+/// Corrections with less sound than this between them can cancel out
 /// ([`Output::comes_back`]), in seconds.
 const CORRECTED_TOGETHER: u64 = 10;
 
 /// Corrections of the output with [`Gaps::Fill`], close together.
 #[derive(Clone, Copy, Default)]
 struct Corrected {
-    /// The sample of the first one.
+    /// The sample of the first one, moved past the silence written since.
     from: u64,
     /// Samples per channel written as silence, less those left out.
     by: i64,
@@ -855,6 +855,7 @@ impl Output {
     fn fill(&mut self, samples: u64, sink: &mut dyn Sink) -> Result<(), Error> {
         if self.fits(samples) {
             self.filled = self.filled.saturating_add(samples);
+            self.corrected.from = self.corrected.from.saturating_add(samples);
             self.emit(samples, 0, Samples::Silence, sink)
         } else {
             self.closed = self.closed.saturating_add(samples);

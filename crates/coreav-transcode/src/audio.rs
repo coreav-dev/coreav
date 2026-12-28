@@ -787,6 +787,12 @@ impl Source for EncodedMp4 {
     }
 }
 
+/// Whether an encode that took `took` can run once more, which takes about as
+/// long.
+fn time_for_another(took: Duration, time_left: Duration) -> bool {
+    took < time_left
+}
+
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
 /// tests) and is killed at `deadline`; its packets go to a spool file next
@@ -822,8 +828,7 @@ pub fn encode<S: Source>(
     let mut encoded = attempt(0, gaps);
     let time_left = deadline.saturating_duration_since(Instant::now());
     let join = match &encoded {
-        // A second encode takes about as long.
-        Ok(encoded) => encoded.uneven_times && started.elapsed() < time_left,
+        Ok(encoded) => encoded.uneven_times && time_for_another(started.elapsed(), time_left),
         // The silence in the gaps can be what passes a limit.
         Err(
             Error::Audio(coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples))
@@ -2540,6 +2545,14 @@ mod tests {
             assert_eq!(limited, passed, "{error:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_encode_runs_again_only_when_as_much_time_is_left() {
+        let seconds = Duration::from_secs;
+        assert!(time_for_another(seconds(1), seconds(2)));
+        assert!(!time_for_another(seconds(2), seconds(2)));
+        assert!(!time_for_another(seconds(2), Duration::ZERO));
     }
 
     /// Four or five packets of 960 samples after 312 of pre-skip. A packet
