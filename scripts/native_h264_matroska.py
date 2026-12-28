@@ -2,6 +2,7 @@
 from fractions import Fraction
 import hashlib
 
+import h264_g1_conformance as g1
 import track_boxes
 
 
@@ -53,6 +54,20 @@ def uint(data):
     return int.from_bytes(data, 'big')
 
 
+def avc_extension(sps):
+    """The bytes after the PPS list of an AVCDecoderConfigurationRecord
+    (ISO/IEC 14496-15 5.3.3.1): the chroma format and bit depths of `sps` and
+    no SPS extension, or nothing for the profiles without these fields."""
+    r = g1.rbsp(sps)
+    if r.u(24) >> 16 in (66, 77, 88):
+        return b''
+    r.ue()
+    chroma = r.ue()
+    if chroma == 3:
+        r.u(1)
+    return bytes([0xfc | chroma, 0xf8 | r.ue(), 0xf8 | r.ue(), 0])
+
+
 def avcc(data):
     require(len(data) >= 7 and data[0] == 1 and data[4] & 0xfc == 0xfc
             and data[5] & 0xe0 == 0xe0, 'CodecPrivate: invalid AVC configuration')
@@ -72,7 +87,7 @@ def avcc(data):
             nal, at = data[at:at + size], at + size
             require(nal[0] & 31 == kind, 'CodecPrivate: incorrect parameter type')
             parameters.append(nal)
-    require(at == len(data), 'CodecPrivate: trailing bytes')
+    require(bytes(data[at:]) == avc_extension(parameters[0]), 'CodecPrivate: trailing bytes')
     return length_size, parameters
 
 
@@ -142,6 +157,23 @@ def read(data):
     require(packets, 'video: missing packets')
     return dict(scale=scale, duration=duration, width=width, height=height,
                 dar=Fraction(dw, dh), private=private, parameters=parameters, packets=packets)
+
+
+def parts(data):
+    """The identifiers of the Segment's elements in order (RFC 9559 5.1)."""
+    return [kind for kind, _ in elements(one(list(elements(data)), 0x18538067, 'Segment'))]
+
+
+def display(data):
+    """The video's display width, height and unit (RFC 9559 5.1.4.1.28.12 to
+    14). A size that is not stated is the one in pixels."""
+    segment = list(elements(one(list(elements(data)), 0x18538067, 'Segment')))
+    tracks = [list(elements(body)) for kind, body in elements(one(segment, 0x1654ae6b, 'Tracks')) if kind == 0xae]
+    track, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
+    dimensions = list(elements(one(track, 0xe0, 'Video')))
+    width, height = (uint(one(dimensions, display, label, one(dimensions, pixels, label)))
+                     for display, pixels, label in ((0x54b0, 0xb0, 'width'), (0x54ba, 0xba, 'height')))
+    return width, height, uint(one(dimensions, 0x54b2, 'DisplayUnit', b'\0'))
 
 
 def without_tags(data):

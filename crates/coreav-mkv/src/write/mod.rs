@@ -18,17 +18,36 @@ pub use tags::{duration_tag, source_tags};
 
 use crate::{DocType, Limits};
 
+/// The size or the shape at which a picture is shown (RFC 9559
+/// 5.1.4.1.28.12 to 5.1.4.1.28.14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Display {
+    /// The encoded size, so the pixels are square. Nothing is written.
+    #[default]
+    Encoded,
+    /// This width and height in pixels.
+    Pixels(u64, u64),
+    /// This width and height in centimetres. Not permitted in WebM.
+    Centimetres(u64, u64),
+    /// This width and height in inches. Not permitted in WebM.
+    Inches(u64, u64),
+    /// The ratio of this width to this height. Not permitted in WebM.
+    Ratio(u64, u64),
+    /// Unknown, so a player asks the stream. Not permitted in WebM.
+    Unknown,
+}
+
 /// The parameters that differ between video and audio tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Media {
-    /// Pixel dimensions and optional display dimensions in pixels.
+    /// Pixel dimensions, and those at which the picture is shown.
     Video {
         /// Encoded width in pixels.
         width: u32,
         /// Encoded height in pixels.
         height: u32,
-        /// Display width and height in pixels, without changing encoded size.
-        display: Option<(u32, u32)>,
+        /// How the picture is shown, without changing the encoded size.
+        display: Display,
         /// Container colour primaries, transfer, matrix and range overrides.
         /// Unspecified fields are omitted, not inferred from codec bytes.
         colour: coreav_isobmff::Color,
@@ -67,8 +86,40 @@ pub struct Track {
     pub language: String,
     /// Optional UTF-8 track name.
     pub name: Option<String>,
+    /// What the track is for.
+    pub flags: Flags,
+}
+
+/// The flags of a track (RFC 9559 5.1.4.1.5 to 5.1.4.1.11). WebM has only the
+/// first two, and the others are not written there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Flags {
     /// Whether this track is selected by default.
     pub default: bool,
+    /// Shown even where the viewer did not ask for it.
+    pub forced: bool,
+    /// For viewers who hear badly.
+    pub hearing_impaired: bool,
+    /// For viewers who see badly.
+    pub visual_impaired: bool,
+    /// Whether it is in the content's original language, where that is known.
+    pub original: Option<bool>,
+    /// Commentary.
+    pub commentary: bool,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Self {
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            visual_impaired: false,
+            original: None,
+            commentary: false,
+        }
+    }
 }
 
 /// One packet, in the caller's storage order. Payloads are not retained.
@@ -114,18 +165,45 @@ impl Default for Options {
 pub struct Metadata {
     /// Segment title.
     pub title: Option<String>,
-    /// Tags of the whole file and of single tracks.
+    /// Tags of the whole file, of single tracks and of single chapters.
     pub tags: Vec<Tag>,
+    /// The chapters, all in one edition.
+    pub chapters: Vec<Chapter>,
     /// Segment Duration in nanoseconds, when it is not the greatest
     /// presentation end of the packets.
     pub duration_ns: Option<u64>,
 }
 
+/// One chapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    /// ChapterUID, not 0 and of no other chapter.
+    pub uid: u64,
+    /// Start in nanoseconds.
+    pub start_ns: u64,
+    /// End in nanoseconds, not before the start.
+    pub end_ns: u64,
+    /// UTF-8 title, in no stated language.
+    pub title: Option<String>,
+}
+
+/// What a tag is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    /// The whole file.
+    File,
+    /// The track at this position in the track slice.
+    Track(usize),
+    /// The chapter at this position in [`Metadata::chapters`]. WebM has no
+    /// such tags, and they are not written there.
+    Chapter(usize),
+}
+
 /// One UTF-8 tag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tag {
-    /// Zero-based position in the track slice, or the whole file.
-    pub track: Option<usize>,
+    /// What it is about.
+    pub target: Target,
     /// TagName, by convention in upper case.
     pub name: String,
     /// TagLanguage, an ISO 639-2 code; none is written for `None`.
@@ -138,3 +216,8 @@ pub struct Tag {
 /// tracks, retained track metadata, packet bytes, layout/index bytes and
 /// packet count (`max_block_work`).
 pub type WriteLimits = Limits;
+
+/// What each packet counts against `max_index_bytes`: the [`Packet`], the
+/// layout that [`plan`] makes of it, and what the caller keeps to find its
+/// payload.
+pub const PACKET_CHARGE: u64 = 256;

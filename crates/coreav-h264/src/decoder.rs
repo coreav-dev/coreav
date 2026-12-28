@@ -75,7 +75,20 @@ pub enum Warning {
     /// A picture could not be finished. The pictures that reference it may
     /// differ from what a complete stream would give.
     PictureIncomplete(Error),
+    /// The slices of a picture left out some of its macroblocks, which are
+    /// grey (clause 7.4.1.2 wants every macroblock in a slice).
+    MissingMacroblocks,
+    /// An intra macroblock predicts from samples that are not available to
+    /// it, which clauses 8.3.1.2, 8.3.2.2, 8.3.3 and 8.3.4 rule out.
+    IntraPrediction,
+    /// The macroblocks of a slice do not end at its rbsp_stop_one_bit
+    /// (clause 7.3.2.11), so some of them were read from the wrong bits.
+    SliceEnd,
 }
+
+/// Errors held back for pictures still being decoded, beyond which the caller's
+/// thread waits for these.
+const MAX_HELD_ERRORS: usize = 64;
 
 /// Warnings a decoder keeps ([`Decoder::warnings`]).
 pub const MAX_WARNINGS: usize = 256;
@@ -114,6 +127,21 @@ struct Flight {
     /// The picture's place in decoding order.
     seq: u64,
     worker: usize,
+    /// What [`Decoder::set_mark`] attached to the picture.
+    mark: u64,
+}
+
+/// Where decoding on one thread finds an error or a warning, in the order
+/// it finds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Place {
+    /// The newest picture started, in decoding order.
+    seq: u64,
+    /// The slices of that picture started, `u32::MAX` once it is finished.
+    slices: u32,
+    /// Found on the caller's thread, which reads on only after what is
+    /// found while the last of `slices` is decoded.
+    caller: bool,
 }
 
 /// What is known about the picture being decoded.
@@ -165,11 +193,17 @@ pub struct Decoder<K: Kernels = Auto> {
     /// The place in decoding order of the newest picture started.
     seq: u64,
     /// Pictures the output process has released, each with the newest
-    /// picture started when it was released: it is returned once every
-    /// picture up to that one is retired and its errors reported.
-    ready: VecDeque<(Arc<Picture>, u64)>,
-    /// Errors of retired pictures not yet reported, in decoding order.
-    errors: VecDeque<(u64, Error)>,
+    /// picture started when it was released, and the mark then set: it is
+    /// returned once every picture up to that one is retired and its
+    /// errors reported.
+    ready: VecDeque<(Arc<Picture>, u64, u64)>,
+    /// Errors not yet reported, in the order one thread finds them, each
+    /// with the mark of the NAL units it belongs to.
+    errors: VecDeque<(Place, u64, Error)>,
+    /// The mark of the last error reported ([`Decoder::error_mark`]).
+    error_mark: u64,
+    /// The first warning one thread finds ([`Decoder::first_warning`]).
+    first_warning: Option<(Place, u64, Warning)>,
     /// Sequence parameter sets, shared with the slices that use them.
     sps: Vec<Option<Arc<Sps>>>,
     /// Picture parameter sets are kept as their RBSP and resolved when a
@@ -251,6 +285,8 @@ impl<K: Kernels> Decoder<K> {
             seq: 0,
             ready: VecDeque::new(),
             errors: VecDeque::new(),
+            error_mark: 0,
+            first_warning: None,
             sps: vec![None; MAX_SPS],
             pps: vec![None; MAX_PPS],
             resolved: vec![None; MAX_PPS],
@@ -316,13 +352,17 @@ impl<K: Kernels> Decoder<K> {
     /// - [`Decoder::take_pictures`] returns a picture once it is decoded,
     ///   so a picture comes out up to `threads` pictures later than it
     ///   would on one thread; [`Decoder::flush`] waits for all of them.
-    /// - An error in a slice's data is reported by the first call to
-    ///   [`Decoder::decode_nal`] or [`Decoder::end_access_unit`] after its
-    ///   picture is decoded, rather than by the call that sent the slice,
-    ///   and only the first error of a picture is. A picture released for
-    ///   output after one that failed is not returned before that error
-    ///   is reported; a caller that carries on after errors receives the
-    ///   pictures one thread gives, in the same order.
+    /// - An error is reported by the first call to
+    ///   [`Decoder::decode_nal`], [`Decoder::end_access_unit`] or
+    ///   [`Decoder::settle`] after every picture up to its own is decoded,
+    ///   rather than by the call that sent the NAL unit, and only the
+    ///   first error in the data of a picture's slices is, and of the NAL
+    ///   units with one mark after one slice. Errors come in
+    ///   the order one thread finds them, and [`Decoder::error_mark`]
+    ///   tells where each belongs. A picture released for output after one
+    ///   that failed is not returned before that error is reported; a
+    ///   caller that carries on after errors receives the pictures one
+    ///   thread gives, in the same order.
     pub fn with_threads(mut self, threads: usize) -> Decoder<K> {
         self.threads = threads.clamp(1, self.limits.max_threads.max(1));
         self
@@ -476,6 +516,14 @@ impl<K: Kernels> Decoder<K> {
     /// is decoded, and this returns the pictures up to the first that is
     /// not, without waiting for it.
     pub fn take_pictures(&mut self) -> Vec<Arc<Picture>> {
+        let released = self.take_released();
+        released.into_iter().map(|(picture, _)| picture).collect()
+    }
+
+    /// [`Decoder::take_pictures`], each picture with the mark that was set
+    /// when the output order released it, which is where one thread
+    /// returns it.
+    pub fn take_released(&mut self) -> Vec<(Arc<Picture>, u64)> {
         if self.mode == Mode::OneIdr && self.one_idr != OneIdrState::Finished {
             return Vec::new();
         }
@@ -483,15 +531,22 @@ impl<K: Kernels> Decoder<K> {
         self.release_output();
         let cleared = self.cleared();
         let mut out = Vec::new();
-        while let Some((_, gate)) = self.ready.front() {
+        while let Some((_, gate, _)) = self.ready.front() {
             if *gate > cleared {
                 break;
             }
-            if let Some((picture, _)) = self.ready.pop_front() {
-                out.push(picture);
+            if let Some((picture, _, mark)) = self.ready.pop_front() {
+                out.push((picture, mark));
             }
         }
         out
+    }
+
+    /// The mark of the oldest picture still being decoded by a thread of
+    /// its own, if there is one: what the NAL units of an earlier mark
+    /// gave is known.
+    pub fn decoding(&self) -> Option<u64> {
+        self.flights.front().map(|flight| flight.mark)
     }
 
     /// The newest picture in decoding order such that it and every picture
@@ -504,16 +559,17 @@ impl<K: Kernels> Decoder<K> {
         let reported = self
             .errors
             .front()
-            .map_or(u64::MAX, |(seq, _)| seq.saturating_sub(1));
+            .map_or(u64::MAX, |(place, _, _)| place.seq.saturating_sub(1));
         decoded.min(reported)
     }
 
     /// Moves what the output process has released to the pictures waiting
     /// to be returned, each behind every picture started so far.
     fn release_output(&mut self) {
-        let gate = self.seq;
+        let (gate, mark) = (self.seq, self.mark);
+        let output = self.dpb.output.drain(..);
         self.ready
-            .extend(self.dpb.output.drain(..).map(|picture| (picture, gate)));
+            .extend(output.map(|picture| (picture, gate, mark)));
     }
 
     /// Retires the pictures the workers have finished, in decoding order:
@@ -526,15 +582,24 @@ impl<K: Kernels> Decoder<K> {
                 // Not a worker of this decoder: nothing will report the
                 // picture, which is as good as lost.
                 None => Some(Done {
-                    error: Some(Error::Geometry("a picture without a thread")),
+                    error: Some((u32::MAX, Error::Geometry("a picture without a thread"))),
+                    warning: None,
                 }),
             };
             let Some(done) = done else {
                 return;
             };
             if let Some(flight) = self.flights.pop_front() {
-                if let Some(e) = done.error {
-                    self.errors.push_back((flight.seq, e));
+                let place = |slices| Place {
+                    seq: flight.seq,
+                    slices,
+                    caller: false,
+                };
+                if let Some(warning) = done.warning {
+                    self.warn_at(place(u32::MAX), flight.mark, warning);
+                }
+                if let Some((slice, e)) = done.error {
+                    self.fail(place(slice), flight.mark, e);
                 }
             }
             if wait == Wait::Oldest {
@@ -544,15 +609,88 @@ impl<K: Kernels> Decoder<K> {
     }
 
     /// The result of a call, after the pictures finished since are
-    /// retired: an error of a retired picture is reported here if the
-    /// call itself succeeded.
+    /// retired: the first error not reported yet, its own or an earlier
+    /// one, once no picture that may fail before it is being decoded.
     fn report(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(e) = result {
+            self.fail(self.place(), self.mark, e);
+        }
         self.retire(Wait::No);
-        result?;
+        // The worker of an unfinished picture waits for this thread.
+        while self.current.is_none()
+            && self.errors.len() > MAX_HELD_ERRORS
+            && !self.flights.is_empty()
+        {
+            self.retire(Wait::Oldest);
+        }
+        let oldest = self.flights.front().map_or(u64::MAX, |f| f.seq);
+        if self.errors.front().is_some_and(|(p, _, _)| p.seq < oldest) {
+            return self.first_error();
+        }
+        Ok(())
+    }
+
+    /// Reports the first error not reported yet, if there is one.
+    fn first_error(&mut self) -> Result<()> {
         match self.errors.pop_front() {
-            Some((_, e)) => Err(e),
+            Some((_, mark, e)) => {
+                self.error_mark = mark;
+                Err(e)
+            }
             None => Ok(()),
         }
+    }
+
+    /// Where the caller's thread is.
+    fn place(&self) -> Place {
+        Place {
+            seq: self.seq,
+            slices: self.current.as_ref().map_or(u32::MAX, |current| {
+                u32::try_from(current.slices).unwrap_or(u32::MAX)
+            }),
+            caller: true,
+        }
+    }
+
+    /// Keeps an error until its turn to be reported, but only the first of
+    /// one place and mark: any number of broken NAL units may follow a slice.
+    fn fail(&mut self, place: Place, mark: u64, error: Error) {
+        let at = self.errors.partition_point(|(p, _, _)| *p <= place);
+        let last = at.checked_sub(1).and_then(|last| self.errors.get(last));
+        if last.is_some_and(|(p, m, _)| (*p, *m) == (place, mark)) {
+            return;
+        }
+        self.errors.insert(at, (place, mark, error));
+    }
+
+    /// Waits until every picture sent is decoded, and returns the first
+    /// error not reported yet: once this succeeds, the decoder has
+    /// returned every error of the NAL units sent, and
+    /// [`Decoder::take_pictures`] returns every picture released.
+    ///
+    /// For a caller that ends its access units
+    /// ([`Decoder::end_access_unit`]): in the middle of one, this waits
+    /// for nothing.
+    pub fn settle(&mut self) -> Result<()> {
+        if self.current.is_none() {
+            self.retire(Wait::All);
+        }
+        self.report(Ok(()))
+    }
+
+    /// The mark ([`Decoder::set_mark`]) of the NAL units that the last
+    /// error a call returned belongs to: with threads, an earlier one than
+    /// the call's.
+    pub fn error_mark(&self) -> u64 {
+        self.error_mark
+    }
+
+    /// The first warning one thread gives, with the mark of the NAL units
+    /// it belongs to. With threads it is known once no picture of that
+    /// mark or an earlier one is being decoded ([`Decoder::decoding`]);
+    /// [`Decoder::warnings`] lists warnings as they are found.
+    pub fn first_warning(&self) -> Option<(u64, Warning)> {
+        self.first_warning.map(|(_, mark, warning)| (mark, warning))
     }
 
     /// What went wrong without stopping the decoding: the first
@@ -568,8 +706,16 @@ impl<K: Kernels> Decoder<K> {
         self.warnings_dropped
     }
 
-    /// Keeps `warning`, or counts it once [`MAX_WARNINGS`] are kept.
+    /// [`Decoder::warn_at`] where the caller's thread is.
     fn warn(&mut self, warning: Warning) {
+        self.warn_at(self.place(), self.mark, warning);
+    }
+
+    /// Keeps `warning`, or counts it once [`MAX_WARNINGS`] are kept.
+    fn warn_at(&mut self, place: Place, mark: u64, warning: Warning) {
+        if self.first_warning.is_none_or(|(first, _, _)| place < first) {
+            self.first_warning = Some((place, mark, warning));
+        }
         if self.warnings.len() < MAX_WARNINGS {
             self.warnings.push(warning);
         } else {
@@ -625,11 +771,11 @@ impl<K: Kernels> Decoder<K> {
     /// an error finishing the last
     /// picture becomes a [`Warning::PictureIncomplete`], as it always has.
     /// With threads ([`Decoder::with_threads`]) it waits for every picture
-    /// to be decoded and returns the first error of a slice not reported
-    /// yet, so that a caller that stops at the first error stops here and
-    /// takes no picture released after the one that failed; any later
-    /// ones become warnings. A caller that carries on takes the pictures
-    /// one thread gives.
+    /// to be decoded and returns the first error not reported yet, so that
+    /// a caller that stops at the first error stops here and takes no
+    /// picture released after the one that failed; any later ones become
+    /// warnings. A caller that carries on takes the pictures one thread
+    /// gives.
     pub fn flush(&mut self) -> Result<()> {
         if self.mode == Mode::OneIdr {
             return self.one_idr_settled();
@@ -641,14 +787,11 @@ impl<K: Kernels> Decoder<K> {
         self.dpb.flush();
         self.release_output();
         self.retire(Wait::All);
-        let first = self.errors.pop_front();
-        while let Some((_, e)) = self.errors.pop_front() {
+        let first = self.first_error();
+        while let Some((_, _, e)) = self.errors.pop_front() {
             self.warn(Warning::PictureIncomplete(e));
         }
-        match first {
-            Some((_, e)) => Err(e),
-            None => Ok(()),
-        }
+        first
     }
 
     /// Forgets the slice a picture boundary is compared against, so that
@@ -1157,6 +1300,7 @@ impl<K: Kernels> Decoder<K> {
         self.flights.push_back(Flight {
             seq: self.seq,
             worker: i,
+            mark: self.mark,
         });
         Feed::Worker(i)
     }
@@ -1164,17 +1308,7 @@ impl<K: Kernels> Decoder<K> {
     /// How many pictures the decoded picture buffer holds (clause A.3.1 and
     /// Annex E.2.1), bounded by the caller's limits.
     fn dpb_size(&self, sps: &Sps, mbs: usize) -> usize {
-        // Level 1b is listed as level_idc 9 in Table A-1.
-        let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
-            9
-        } else {
-            sps.level_idc
-        };
-        let max_dpb_mbs = t::MAX_DPB_MBS
-            .iter()
-            .find(|(l, _)| *l == level)
-            .map_or(696_320, |(_, m)| *m as usize);
-        let max_frames = (max_dpb_mbs / mbs).min(16);
+        let max_frames = max_dpb_frames(sps, mbs);
         let mut size = max_frames;
         if let Some(buffering) = sps.vui.max_dec_frame_buffering {
             // max_dec_frame_buffering shall not exceed MaxDpbFrames.
@@ -1469,6 +1603,9 @@ impl<K: Kernels> Decoder<K> {
                 if self.mode == Mode::OneIdr && !work.complete() {
                     return Err(Error::OneIdr(crate::OneIdrError::IncompletePicture));
                 }
+                if let Some(warning) = work.warning() {
+                    self.warn(warning);
+                }
                 let (result, spare) = work.finish();
                 self.spare = spare;
                 result
@@ -1493,7 +1630,7 @@ impl<K: Kernels> Decoder<K> {
             // becomes 0 (clause 8.2.1); the picture has carried 0 since it
             // started (`start_picture`).
             let smallest = current.top.min(current.bottom);
-            top -= smallest;
+            top = top.wrapping_sub(smallest);
         }
         let mut mark = RefMark::Unused;
         let mut long_term_frame_idx = 0;
@@ -1688,6 +1825,21 @@ fn need(
         .saturating_add(DECODER_BYTES)
 }
 
+/// MaxDpbFrames for pictures of `mbs` macroblocks (clause A.3.1).
+pub(crate) fn max_dpb_frames(sps: &Sps, mbs: usize) -> usize {
+    // Level 1b is listed as level_idc 9 in Table A-1.
+    let level = if sps.level_idc == 11 && sps.constraint_set(3) && sps.profile_idc != 100 {
+        9
+    } else {
+        sps.level_idc
+    };
+    let max_dpb_mbs = t::MAX_DPB_MBS
+        .iter()
+        .find(|(l, _)| *l == level)
+        .map_or(696_320, |(_, m)| *m as usize);
+    (max_dpb_mbs / mbs).min(16)
+}
+
 /// How long [`Decoder::retire`] waits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Wait {
@@ -1802,6 +1954,103 @@ mod tests {
     use crate::annex_b;
     use crate::picture::NO_MOTION;
     use crate::test_streams::*;
+
+    type Decoded = (Vec<(u64, i32)>, Vec<(u64, Error)>);
+
+    /// What a caller that carries on after errors gets: the place in output
+    /// order of each picture and each error, with their marks.
+    fn decoded(units: &[Vec<u8>], threads: usize) -> Decoded {
+        let mut decoder = Decoder::new(Limits::default()).with_threads(threads);
+        let (mut pictures, mut errors) = (Vec::new(), Vec::new());
+        let mut note = |decoder: &mut Decoder, result: Result<()>| {
+            let failed = result.is_err();
+            errors.extend(result.err().map(|e| (decoder.error_mark(), e)));
+            let released = decoder.take_released().into_iter();
+            pictures.extend(released.map(|(picture, mark)| (mark, picture.poc())));
+            failed
+        };
+        for (mark, unit) in (0..).zip(units) {
+            decoder.set_mark(mark);
+            for nal in annex_b(unit) {
+                let result = decoder.decode_nal(nal);
+                note(&mut decoder, result);
+            }
+            let result = decoder.end_access_unit();
+            note(&mut decoder, result);
+        }
+        loop {
+            let result = decoder.settle();
+            if !note(&mut decoder, result) {
+                return (pictures, errors);
+            }
+        }
+    }
+
+    /// Held by the tests that set the delay of every worker.
+    static DELAYED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn errors_held_for_a_slow_worker_are_bounded() {
+        let (mb_w, mb_h) = (2, 2);
+        let macroblocks = (mb_w * mb_h) as usize;
+        let mut decoder = Decoder::new(Limits::default()).with_threads(4);
+        for (kind, payload) in [
+            (7, sps_with_max_refs(mb_w, mb_h, 1)),
+            (8, pps()),
+            (5, idr_pcm_slice(macroblocks, pcm_samples)),
+        ] {
+            let unit = nal(3, kind, payload);
+            decoder.decode_nal(annex_b(&unit).next().unwrap()).unwrap();
+        }
+        // The forbidden bit is set, in the packet of a picture that its worker
+        // can't finish yet, and then in packets of their own.
+        for _ in 0..10_000 {
+            let _ = decoder.decode_nal(&[0x80]);
+            assert!(decoder.errors.len() <= 1);
+        }
+        let _delayed = DELAYED.lock().unwrap();
+        crate::work::HOLD_MS.store(3, std::sync::atomic::Ordering::Relaxed);
+        for mark in 1..10_000 {
+            decoder.set_mark(mark);
+            let _ = decoder.decode_nal(&[0x80]);
+            let _ = decoder.end_access_unit();
+            assert!(decoder.errors.len() <= MAX_HELD_ERRORS + 1);
+        }
+        crate::work::HOLD_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn slow_workers_change_neither_the_pictures_nor_the_errors() {
+        // Pictures 3 and 6 fail on a worker, 4 and 8 on the caller's thread,
+        // which reaches them while every worker still has its picture.
+        let (mb_w, mb_h) = (2, 2);
+        let macroblocks = (mb_w * mb_h) as usize;
+        let mut units = vec![nal(3, 7, sps_with_max_refs(mb_w, mb_h, 1))];
+        units[0].extend(nal(3, 8, pps()));
+        units[0].extend(nal(3, 5, idr_pcm_slice(macroblocks, pcm_samples)));
+        for n in 1..40u32 {
+            let slice = match n {
+                3 | 6 => {
+                    let mut slice = non_idr_pcm_slice_ref(n % 16, 2 * n % 64, macroblocks, true);
+                    slice.truncate(400);
+                    slice
+                }
+                4 | 8 => vec![0; 4],
+                _ => skipped_p_slice_ref(n % 16, 2 * n % 64, macroblocks, true),
+            };
+            units.push(nal(2, 1, slice));
+        }
+        let want = decoded(&units, 1);
+        let marks: Vec<u64> = want.1.iter().map(|(mark, _)| *mark).collect();
+        assert_eq!(marks, [3, 4, 6, 8]);
+        assert!(want.0.len() > 10, "{} pictures", want.0.len());
+        let _delayed = DELAYED.lock().unwrap();
+        crate::work::HOLD_MS.store(3, std::sync::atomic::Ordering::Relaxed);
+        for threads in [2, 3, 8] {
+            assert_eq!(decoded(&units, threads), want, "{threads} threads");
+        }
+        crate::work::HOLD_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
 
     #[test]
     fn the_memory_budget_counts_the_slack_rows_of_a_picture_of_one_band() {

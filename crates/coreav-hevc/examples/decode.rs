@@ -227,6 +227,7 @@ mod tests {
                 }),
                 stats: IntraStats::default(),
                 inter: InterStats::default(),
+                owner: Default::default(),
             }
         }
     }

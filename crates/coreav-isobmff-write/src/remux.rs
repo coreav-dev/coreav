@@ -9,9 +9,10 @@
 //! versions and language codes).
 
 use crate::audio;
+use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::moov::UNITY;
-use crate::moov::{TRACK_ENABLED, TrackFlags, language, overflow, rescale};
+use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, visual_sample_entry,
@@ -144,6 +145,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     let movie_timescale = options.movie_timescale;
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
+        chapters: Vec::new(),
         interleave_packets: options.interleave_packets,
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
@@ -293,6 +295,11 @@ fn remux<S: Source, R: Source, W: Write>(
     {
         return Err(unsupported("a timecode with replacements").into());
     }
+    if !options.chapters.is_empty()
+        && (replacements.video.is_some() || replacements.audio.is_some())
+    {
+        return Err(unsupported("chapters with replacements").into());
+    }
     if options.origin.is_some_and(|o| o.num <= 0) || origins.iter().any(|o| o.num < 0 || o.den == 0)
     {
         return Err(unsupported("an origin that is not a positive time").into());
@@ -309,6 +316,12 @@ fn remux<S: Source, R: Source, W: Write>(
         mut audio,
     } = replacements;
     let replaced_codec = match replacement.as_mut() {
+        Some(r) if r.clock.is_some() => {
+            return Err(Error::Unsupported {
+                reason: "a replacement with a frame rate in an MP4 source",
+            }
+            .into());
+        }
         Some(r) => Some(validate(r, limits)?),
         None => None,
     };
@@ -787,6 +800,9 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("a movie timescale above 31 bits").into());
     }
     muxer.set_movie_timescale(movie_timescale)?;
+    if movie_timescale != clock {
+        muxer.readable_timescale();
+    }
     if !movie.has_fragments() {
         // The declared track durations, set in the source's movie ticks.
         for (index, k) in kept.iter().enumerate() {
@@ -993,6 +1009,23 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     drop(retained);
 
+    // `ffmpeg` writes the chapters before the timecodes.
+    let clock = chapters::clock(kept.iter().map(|k| k.track.timescale));
+    let chapters = match ChapterTrack::new(&options.chapters, clock, movie_timescale) {
+        Ok(Some(chapters)) => match chapters.add(&mut muxer, kept.len()) {
+            Ok(()) => Some(chapters),
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
+                while muxer.track_count() > kept.len() {
+                    muxer.pop_track();
+                }
+                None
+            }
+            Err(error) => return Err(error.into()),
+        },
+        Ok(None) | Err(Error::Overflow { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    let first_timecode = muxer.track_count();
     let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
         if kept
@@ -1010,7 +1043,7 @@ fn remux<S: Source, R: Source, W: Write>(
             Ok(track) => timecodes.push((t.stream, track)),
             Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
                 timecodes.clear();
-                while muxer.track_count() > kept.len() {
+                while muxer.track_count() > first_timecode {
                     muxer.pop_track();
                 }
                 break;
@@ -1019,7 +1052,7 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     for (video, track) in timecodes {
-        crate::timecode::refer(&mut muxer, video, track)?;
+        muxer.refer(video, *b"tmcd", track)?;
     }
 
     let head = muxer.write_head(&mut out)?;
@@ -1078,9 +1111,14 @@ fn remux<S: Source, R: Source, W: Write>(
             });
         }
         let mut windows: Vec<CopyWindow> = shared.iter().map(|_| CopyWindow::new()).collect();
+        let mut chapter_samples = chapters.as_ref().map(ChapterTrack::cursor);
         muxer.for_each_chunk(|track, samples| -> Result<(), ExtractError> {
+            if let Some(chapters) = chapter_samples.as_mut().filter(|_| track == kept.len()) {
+                let next = chapters.next(samples).ok_or_else(overflow)?;
+                return Ok(out.write_all(next)?);
+            }
             if let Some(t) = track
-                .checked_sub(kept.len())
+                .checked_sub(first_timecode)
                 .and_then(|i| options.timecodes.get(i))
             {
                 out.write_all(&t.timecode.sample())?;
@@ -2084,7 +2122,7 @@ fn plan<'m, S: Source>(
     // size (`replaced_matrix`).
     let mut matrix = match media {
         TrackMedia::Video { matrix, .. } => matrix,
-        TrackMedia::Audio { .. } | TrackMedia::Timecode => track.matrix,
+        TrackMedia::Audio { .. } | TrackMedia::Timecode | TrackMedia::Chapters => track.matrix,
     };
     let mut language = track_language(track, trak);
     let (mut created, mut media_created) = (track.creation_time, track.media_creation_time);
@@ -2108,7 +2146,7 @@ fn plan<'m, S: Source>(
             width,
             height,
         },
-        other @ (TrackMedia::Audio { .. } | TrackMedia::Timecode) => other,
+        other @ (TrackMedia::Audio { .. } | TrackMedia::Timecode | TrackMedia::Chapters) => other,
     };
     // A replaced stream's edits are computed from the probe's model of the
     // source's (`ReplacedEdits`).
@@ -2605,11 +2643,13 @@ fn list<S: Source>(
         let lower = u128::from(relative(lower)?) * movie_scale;
         let end = u128::from(relative(end)?) * movie_scale;
         let upper = end.div_ceil(scale) * scale;
-        if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
+        let slack = if fine(movie.timescale) { scale } else { 0 };
+        let shown = boundary + slack;
+        if shown < lower || (track.description.codec == Codec::Aac && shown == lower) {
             return Err(unsupported("an edit changes the copied media's presentation end").into());
         }
-        if boundary > upper {
-            if track.description.codec != Codec::Aac || end % scale != 0 {
+        if boundary > upper + slack {
+            if track.description.codec != Codec::Aac || (end % scale != 0 && slack == 0) {
                 return Err(unsupported("an edit extends beyond the copied media").into());
             }
             source_edits.last_mut().ok_or_else(overflow)?.duration =

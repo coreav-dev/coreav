@@ -107,7 +107,7 @@ struct Cli {
     /// refused (exit status 4).
     #[arg(long)]
     strict_safe: bool,
-    /// Prefer native Main-profile H.264 for eligible ffmpeg commands;
+    /// Prefer native H.264 for eligible ffmpeg commands;
     /// other commands keep the external encoder. Requires a decoder backend.
     #[cfg(feature = "native-h264-encoder")]
     #[arg(long)]
@@ -1211,8 +1211,10 @@ fn run_transcode(
         bitrate: args.bitrate,
         preset: args.preset.clone(),
         keyint: None,
+        constraints: coreav_transcode::encoder::Constraints::default(),
         scale,
         crop: None,
+        asked_size: None,
         no_audio: args.audio == "none",
         audio_streams: None,
         left_out_covers: Vec::new(),
@@ -1231,10 +1233,12 @@ fn run_transcode(
         aac_mp4_tail: false,
         start: None,
         limit: None,
+        numbered: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,
         pixel_format: None,
+        frame_size: None,
         one_size: false,
         encoder,
         x264: args.x264.clone(),
@@ -1560,6 +1564,8 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         unscaled_mix: false,
         skip_leading_silence: false,
         trim_last_packet: false,
+        strict: false,
+        gaps: coreav_audio::Gaps::Join,
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,
@@ -1670,6 +1676,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         metadata,
         left_out_covers: Vec::new(),
         timecodes: Vec::new(),
+        chapters: Vec::new(),
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

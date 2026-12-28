@@ -706,6 +706,24 @@ fn cuts_and_inner_empty_edits_follow_the_presentation_timeline() {
     }
 }
 
+/// Two edits that follow each other play what one does, also where the packets
+/// between them hold more samples than they last. The last packet ends with
+/// the edit.
+#[test]
+fn edits_that_meet_in_overlapping_packets_play_every_sample_once() {
+    let block = u32::from(BLOCK) - 100;
+    let length = 10 * u64::from(block);
+    let want = media(0, 10 * usize::from(BLOCK) - 100);
+    for cut in [0, 1, 50, 100, 150].map(|n| 5 * u64::from(block) + n) {
+        let edits = [(cut, 0), (length - cut, cut as i64)];
+        let file = mp4_at((RATE, block), 10, Some(&edits), RATE);
+        for threads in [1, 3] {
+            let (_, samples) = run(&file, threads, &Limits::default()).unwrap();
+            assert!(samples == want, "{cut}: {} samples", samples.len());
+        }
+    }
+}
+
 /// Resampled, the timeline's positions are the output's: each the first
 /// output sample at or after the stream's position.
 #[test]

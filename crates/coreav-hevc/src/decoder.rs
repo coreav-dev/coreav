@@ -57,7 +57,8 @@ impl Delivery for RowsOutput<'_> {
 /// Independent admission, live-memory and entropy-work limits for a complete stream.
 #[derive(Clone, Copy, Debug)]
 pub struct DecodeLimits {
-    /// Requested reconstruction workers, bounded to one through sixteen and available CPUs.
+    /// Requested reconstruction workers, bounded to one through sixteen and available CPUs. When
+    /// they cover every CPU, one more large picture may be decoded at once.
     pub threads: usize,
     /// Header admission, including the stream-wide coded-picture limit.
     pub headers: Limits,
@@ -106,6 +107,27 @@ pub struct DecodedPicture<'a> {
     pub stats: IntraStats,
     /// Effective inter prediction and boundary-strength work.
     pub inter: InterStats,
+    #[doc(hidden)]
+    pub owner: SampleOwner<'a>,
+}
+
+/// The decoder's hold on the samples of a [`DecodedPicture`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct SampleOwner<'a>(pub(crate) Option<&'a crate::reconstruction::RetainedPicture>);
+
+impl SampleOwner<'_> {
+    /// Whole Y, Cb and Cr planes of a picture held in bytes. They never change while a clone
+    /// exists.
+    pub fn share(&self) -> Option<[std::sync::Arc<Vec<u8>>; 3]> {
+        self.0?.share()
+    }
+}
+
+impl core::fmt::Debug for SampleOwner<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SampleOwner")
+    }
 }
 
 /// A callback-scoped reservation in the decoder's combined live-memory account.
@@ -134,6 +156,15 @@ impl OutputMemory<'_> {
         memory.charge(reserved)?;
         *self.reserved = reserved;
         Ok(())
+    }
+
+    /// Whether `bytes` more would fit beside everything charged now.
+    #[doc(hidden)]
+    pub fn fits(&self, bytes: usize) -> bool {
+        self.codec_bytes
+            .checked_add(*self.reserved)
+            .and_then(|used| used.checked_add(bytes))
+            .is_some_and(|used| used <= self.limit)
     }
 
     /// Releases external capacity after it is freed or transferred to the caller.
@@ -1181,10 +1212,15 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 .full(self.pictures.limits.threads)
             {
                 crate::thread_diagnostic!(barrier WindowFull);
+                let fence = self
+                    .pictures
+                    .frame
+                    .scheduler
+                    .full_fence(self.pictures.limits.threads);
                 self.pictures.frame.scheduler.drain(
                     &mut self.pictures.summary,
                     &mut self.pictures.stream_remaining,
-                    None,
+                    fence,
                 )?;
                 dpb.unshare();
             }
@@ -1419,6 +1455,7 @@ impl<F: Delivery> PictureObserver for Observer<'_, F> {
                 planes: picture.planes,
                 stats: picture.stats,
                 inter: samples.inter_stats(),
+                owner: SampleOwner(Some(samples)),
             },
             &mut memory,
         )?;

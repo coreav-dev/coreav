@@ -463,9 +463,11 @@ jobs:
       # and in one with CoreAV's own H.264 decoder alone. The pinned FFmpeg
       # only makes the source.
       - run: |
-          cargo test -p coreav-cli --features ffmpeg-fallback --test strict_safe --test strict_safe_limit
+          cargo test -p coreav-cli --features ffmpeg-fallback --test strict_safe --test strict_safe_limit --test exec
           cargo test -p coreav-cli --features dav1d,ffmpeg-fallback --test strict_safe --test strict_safe_limit
-          cargo test -p coreav-cli --features native-h264 --test strict_safe --test strict_safe_limit --test ffmpeg_frames
+          cargo test -p coreav-cli --features native-h264 --test strict_safe --test strict_safe_limit
+          cargo test -p coreav-cli --features native-h264,native-vp9 --test ffmpeg_frames
+          cargo test -p coreav-cli --features native-h264,native-hevc --test ffmpeg_frames -- h265_cut
           cargo test -p coreav-cli --features native-h264,libopus --test strict_safe
         env:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-encoders/ffmpeg
@@ -476,7 +478,7 @@ jobs:
       # The unit tests of what only a build with a decoder backend has
       # (`coreav ffmpeg`'s encode, `coreav transcode`), which
       # `cargo test --workspace` does not build.
-      - run: cargo test -p coreav-cli --features ffmpeg-fallback --lib
+      - run: cargo test -p coreav-cli --features ffmpeg-fallback --lib --bins
       # The AAC LC pipeline and command, with the opt-in feature
       # (docs/design/audio-decode.md, "AAC-LC").
       - run: |
@@ -600,6 +602,16 @@ jobs:
           cargo test --locked -p coreav-cli --features native-h264 --test ffmpeg_video_quality -- --nocapture --color never --test-threads=1 2>&1 | tee "$RUNNER_TEMP/video-quality-macos.log"
           grep -F 'test h264_video_quality_is_ignored ... ok' "$RUNNER_TEMP/video-quality-macos.log"
           grep -F 'test video_quality_refusals_preserve_destinations ... ok' "$RUNNER_TEMP/video-quality-macos.log"
+      - name: Raw RGB input and its signals on macOS
+        if: env.COREAV_FFMPEG != '' && env.COREAV_FFPROBE != ''
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_X264: ${{ runner.temp }}/coreav-test-oracle/x264
+        run: |
+          set -o pipefail
+          cargo test --locked -p coreav-cli --features native-h264 --test ffmpeg_raw_video -- --color never 2>&1 | tee "$RUNNER_TEMP/raw-rgb-macos.log"
+          grep -F 'test raw_rgb_encodes_match_the_pinned_ffmpeg ... ok' "$RUNNER_TEMP/raw-rgb-macos.log"
+          grep -F 'test a_signal_ends_a_stalled_pipe_with_a_whole_file ... ok' "$RUNNER_TEMP/raw-rgb-macos.log"
       - run: cargo test -p coreav-cli --features ffmpeg-fallback --test docs_site --test transcode_selection
       - run: |
           cargo test --release -p coreav-isobmff --test hostile -- --ignored
@@ -1303,7 +1315,9 @@ jobs:
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_copy_check.py
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_flac_concat_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_late_copy_ci.py -v
+          COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_clip_range_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_timecode_copy_ci.py -v
+          COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_chapter_copy_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_enabled_copy_ci.py -v
       - name: Preserve the writers' reports
         if: always()
@@ -1460,17 +1474,17 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_gop --test ffmpeg_mp3_mp4 --test ffmpeg_mp3_pipe --test ffmpeg_several_outputs \
-            --test ffmpeg_pcm_mp4_video --target-dir target/fallback
+            --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_gop --test ffmpeg_matroska_rate --test ffmpeg_mp3_mp4 --test ffmpeg_mp3_pipe --test ffmpeg_several_outputs \
+            --test ffmpeg_pcm_mp4_video --test ffmpeg_hls --test ffmpeg_null --test ffmpeg_raw_video --target-dir target/fallback
       - name: Identity audio options run without whole-command fallback
         env:
           COREAV_REQUIRE_FFMPEG: '1'
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --test ffmpeg_late_audio --test ffmpeg_inputs \
+            --test ffmpeg_audio_options --test ffmpeg_audio_gaps --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
-            --test ffmpeg_copied_video --test ffmpeg_flv \
+            --test ffmpeg_copied_video --test ffmpeg_flv --test ffmpeg_matroska --test ffmpeg_pcm_mp4 --test fallback \
             --target-dir target/fallback
       - name: The native Opus encoder takes its commands and no others
         env:
@@ -2680,6 +2694,8 @@ jobs:
       - run: scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/coreav-oracle-bin"
       - name: Test AV1 frame ownership and worker protocol
         run: cargo test -p coreav-transcode --features svt-av1,input-capture --lib --test av1 --test av1_timeline --test av1_process --test contracts --locked
+      - name: Test the AV1 entry and its report in the command
+        run: cargo test -p coreav-cli --features svt-av1,input-capture --test svt_av1_entry --test transcode_v2 --locked
       - name: Build the opt-in sandboxed AV1 CLI
         env:
           SVT_AV1_PREFIX: ${{ runner.temp }}/svt-av1

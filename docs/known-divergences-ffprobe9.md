@@ -31,6 +31,19 @@ A movie box with two breaks that rule. CoreAV recovers by reading each box with 
 
 `each_quicktime_metadata_box_has_its_own_keys` in [`ffprobe_iso_tags.rs`](../crates/coreav-cli/tests/ffprobe_iso_tags.rs) binds both answers. With one metadata box, or two with the same numbered key table, they are equal.
 
+## Later Core Audio layout tags and labels
+
+The `chan` box of a QuickTime file states a Core Audio layout tag, or a channel label for each channel. Apple defines both in Core Audio Types, such as [`kAudioChannelLayoutTag_WAVE_5_1_B`](https://developer.apple.com/documentation/coreaudiotypes/kaudiochannellayouttag_wave_5_1_b), tag 187 for six channels: left, right, center, LFE, and the rear pair. `coreav ffprobe` prints `5.1` for PCM with that tag. The pinned FFmpeg 9.0.2 knows no tag after 182 and prints `unknown`.
+
+CoreAV names these tags, where FFmpeg prints `unknown`:
+
+- 183 to 189, 192 to 203, 205, 210 and 212 to 219. macOS states the same channels for each of them.
+- Not 204, 206 to 209 and 211, which have a channel that no speaker name of FFmpeg stands for, nor the ambisonic tags 190 and 191. Both programs print `unknown`.
+
+It also names the labels 49 and 51 to 59: the top middle, top rear, side surround and bottom channels. FFmpeg prints `UNK` for each. Where a file labels its channels 49 and 2, CoreAV prints `2 channels (TSL+FR)` and FFmpeg `2 channels (UNK+FR)`. Where every label is one that FFmpeg doesn't know, it prints `unknown`.
+
+`later_core_audio_tags_and_labels_name_apples_speakers` in [`pcm_speakers.rs`](../crates/coreav-cli/tests/pcm_speakers.rs) binds both answers for all of them.
+
 ## AV1 codec-string colour and chroma
 
 The [AV1 ISOBMFF binding section 5](https://aomediacodec.github.io/av1-isobmff/#codecsparam)

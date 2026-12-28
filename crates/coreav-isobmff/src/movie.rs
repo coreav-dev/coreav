@@ -556,6 +556,11 @@ impl Track {
     }
 }
 
+/// `seconds` in whole microseconds, rounded to the nearest.
+fn micros(seconds: Rational) -> Option<i128> {
+    Rational::new(seconds.num.checked_mul(1_000_000)?, seconds.den).map(Rational::round)
+}
+
 fn is_av(kind: TrackKind) -> bool {
     matches!(kind, TrackKind::Video | TrackKind::Audio)
 }
@@ -890,14 +895,21 @@ impl Movie {
     }
 
     /// The format start as `ffprobe` reports it, in whole microseconds: the
-    /// start of the span of [`Movie::ffprobe_format_duration_micros`].
+    /// earliest start of an audio or video stream, or of the other streams
+    /// where that is less than one second earlier.
     pub fn ffprobe_format_start_micros(&self) -> Option<i128> {
-        self.ffprobe_format_bounds_micros().map(|(first, _)| first)
+        let spans = self.presentation_spans();
+        let earliest = |av: bool| {
+            let starts = spans.iter().filter(|span| is_av(span.kind) == av);
+            starts.filter_map(|span| micros(span.start)).min()
+        };
+        match (earliest(true), earliest(false)) {
+            (Some(av), Some(other)) if other > av.saturating_sub(1_000_000) => Some(av.min(other)),
+            (av, other) => av.or(other),
+        }
     }
 
     fn ffprobe_format_bounds_micros(&self) -> Option<(i128, i128)> {
-        let us =
-            |r: Rational| Rational::new(r.num.checked_mul(1_000_000)?, r.den).map(Rational::round);
         let mut bounds = Vec::new();
         for span in self.presentation_spans() {
             let scale = u64::from(span.timescale.max(1));
@@ -909,7 +921,8 @@ impl Movie {
                 .and_then(|negated| span.end.checked_add(negated))
                 .and_then(|d| Rational::new(d.num.checked_mul(i128::from(scale))?, d.den))
                 .and_then(|ticks| Rational::new(ticks.round(), scale));
-            let (Some(start), Some(duration)) = (us(span.start), duration.and_then(us)) else {
+            let (Some(start), Some(duration)) = (micros(span.start), duration.and_then(micros))
+            else {
                 continue;
             };
             bounds.push((start, start.saturating_add(duration), is_av(span.kind)));
@@ -943,13 +956,101 @@ impl Movie {
         longest
     }
 
+    /// Reads the segment indexes (`sidx`) of the whole file, also those that
+    /// probe leaves out because they follow the first fragment. Fragment
+    /// count, box size, work and the references kept are bounded by `limits`;
+    /// a truncated or malformed box is an error.
+    pub fn read_segment_indexes<S: Source>(
+        &self,
+        mut source: S,
+        limits: &Limits,
+    ) -> Result<crate::FileIndexes, Error> {
+        let planning = self.planning.as_ref();
+        let mut found = crate::FileIndexes::default();
+        crate::planning::reserve_exact(planning, &mut found.last, self.tracks.len(), 0)?;
+        found.last.extend(self.tracks.iter().map(|_| None));
+        let bytes = |index: &SegmentIndex| (index.references.len() as u64).saturating_mul(24);
+        let mut retained = 0_u64;
+        let mut keep = |at: u64, index: SegmentIndex| {
+            let track = self
+                .tracks
+                .iter()
+                .position(|t| t.track_id == index.reference_id);
+            if let Some(last) = track.and_then(|i| found.last.get_mut(i)) {
+                let before = last.as_ref().map_or(0, |(_, index)| bytes(index));
+                retained = retained.saturating_add(bytes(&index)) - before;
+                if retained > limits.max_retained_bytes {
+                    return Err(Error::LimitExceeded {
+                        limit: LimitKind::RetainedBytes,
+                        offset: at,
+                    });
+                }
+                *last = Some((at, index));
+            }
+            Ok(())
+        };
+        for index in &self.segment_indexes {
+            keep(0, index.clone())?;
+        }
+        let mut work = Work::new(limits);
+        let mut next = self.first_fragment;
+        while let Some(at) = next.filter(|at| *at < self.file_len) {
+            let header = read_header(&mut source, at, self.file_len)?;
+            work.add(1)?;
+            if header.kind == FourCc(*b"moof") {
+                let count = u64::try_from(found.fragments.len()).unwrap_or(u64::MAX);
+                if count >= u64::from(limits.max_fragments) {
+                    return Err(Error::LimitExceeded {
+                        limit: LimitKind::Fragments,
+                        offset: at,
+                    });
+                }
+                crate::planning::reserve(planning, &mut found.fragments, 1, at)?;
+                found.fragments.push(at);
+            } else if header.kind == FourCc(*b"sidx") {
+                // Room for the references, 12 bytes each, before any is read.
+                work.add(header.payload_len() / 12)?;
+                let payload = crate::header::read_payload_with_planning(
+                    &mut source,
+                    &header,
+                    limits.max_box_bytes,
+                    LimitKind::BoxBytes,
+                    planning,
+                )?;
+                let index = crate::segment::parse_sidx_with_planning(
+                    &payload,
+                    header.payload_offset(),
+                    header.end(),
+                    self.file_len,
+                    planning,
+                )?;
+                keep(at, index)?;
+            }
+            next = Some(header.end());
+        }
+        Ok(found)
+    }
+
     /// Reads every movie fragment and reports each fragmented track's
     /// observed sample span as its duration. Probe never does this; call it
     /// when the duration of a
     /// fragmented track is [`DurationSource::Unknown`] and needed. Fragment
     /// count, box size and work are bounded by `limits`; a truncated or
     /// malformed fragment is an error. Calling it again gives the same result.
-    pub fn scan_fragments<S: Source>(&mut self, source: S, limits: &Limits) -> Result<(), Error> {
+    pub fn scan_fragments<S: Source>(
+        &mut self,
+        mut source: S,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        self.scan_every_fragment(&mut source, limits)
+    }
+
+    /// [`Movie::scan_fragments`], compiled once for every kind of source.
+    fn scan_every_fragment(
+        &mut self,
+        mut source: &mut dyn Source,
+        limits: &Limits,
+    ) -> Result<(), Error> {
         let planning = self.planning.as_ref();
         if let Some(planning) = planning {
             planning.charge(0).map_err(|_| crate::planning::limit(0))?;
@@ -957,7 +1058,6 @@ impl Movie {
         let Some(mut at) = self.first_fragment else {
             return Ok(());
         };
-        let mut source = source;
         let mut work = Work::new(limits);
         let mut totals = crate::planning::filled(planning, (0u64, 0u64), self.tracks.len(), 0)?;
         let mut first_offsets: Vec<Option<i64>> =

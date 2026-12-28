@@ -203,6 +203,51 @@ pub(crate) fn average_rows_scalar(
     Ok(())
 }
 
+/// Moves the bytes of each word of `columns` down by one and puts the rounded
+/// mean of its 4x4 block of the four `rows` in the top byte. A row holds four
+/// samples for each word.
+pub(crate) fn quarter_row(rows: [&[u8]; 4], columns: &mut [u32]) -> Result<()> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd.quarter_row(rows, columns).ok_or(Error::Internal);
+    }
+    quarter_row_scalar(rows, columns)
+}
+
+pub(crate) fn quarter_row_scalar(rows: [&[u8]; 4], columns: &mut [u32]) -> Result<()> {
+    let samples = columns.len().checked_mul(4).ok_or(Error::Internal)?;
+    if rows.iter().any(|row| row.len() != samples) {
+        return Err(Error::Internal);
+    }
+    let [a, b, c, d] = rows.map(|row| row.chunks_exact(4));
+    for (column, (((a, b), c), d)) in columns.iter_mut().zip(a.zip(b).zip(c).zip(d)) {
+        let sum: u32 = [a, b, c, d]
+            .into_iter()
+            .flatten()
+            .map(|&v| u32::from(v))
+            .sum();
+        *column = *column >> 8 | ((sum + 8) / 16) << 24;
+    }
+    Ok(())
+}
+
+/// The coefficients of `transform8::Forward` of the 8x8 residual at `at`.
+pub(crate) fn forward8(
+    source: &[u8],
+    predicted: &[u8],
+    at: usize,
+    stride: usize,
+) -> Result<[i32; 64]> {
+    let (source, predicted) = square(source, predicted, at, stride, 8)?;
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd
+            .forward8(source, predicted, stride)
+            .ok_or(Error::Internal);
+    }
+    crate::transform8::forward_scalar(source, predicted, stride)
+}
+
 /// The `width` by `width` areas at `at` of both planes, for widths 4, 8
 /// and 16 and a stride of at least the width.
 fn square<'a>(
@@ -301,6 +346,46 @@ pub(crate) fn satd(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarter_rows_hold_the_rounded_means_of_four_rows_of_blocks() {
+        let sample = |x: usize, y: usize| (x * 37 + y * 101 + x * y % 251) as u8;
+        for width in 0..=70 {
+            let mut columns = vec![0x0403_0201u32; width];
+            let mut want = columns.clone();
+            for top in (0..24).step_by(4) {
+                let rows: [Vec<u8>; 4] = std::array::from_fn(|row| {
+                    (0..width * 4)
+                        .map(|x| match top {
+                            0 => 0,
+                            4 => 255,
+                            _ => sample(x, top + row),
+                        })
+                        .collect()
+                });
+                let rows = rows.each_ref().map(Vec::as_slice);
+                for (x, word) in want.iter_mut().enumerate() {
+                    let block = rows.iter().flat_map(|row| &row[x * 4..x * 4 + 4]);
+                    let mean = (block.map(|&v| u32::from(v)).sum::<u32>() + 8) / 16;
+                    let [_, a, b, c] = word.to_le_bytes();
+                    *word = u32::from_le_bytes([a, b, c, mean as u8]);
+                }
+                assert_eq!(quarter_row(rows, &mut columns), Ok(()));
+                assert_eq!(columns, want, "{width} {top}");
+                for k in 0..4 {
+                    let mut rows = rows;
+                    rows[k] = &rows[k][..(width * 4).saturating_sub(1)];
+                    let refused = if width == 0 {
+                        Ok(())
+                    } else {
+                        Err(Error::Internal)
+                    };
+                    assert_eq!(quarter_row(rows, &mut columns), refused);
+                    assert_eq!(columns, want);
+                }
+            }
+        }
+    }
 
     #[test]
     fn block_satd_matches_the_area_satd() {

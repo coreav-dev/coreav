@@ -479,6 +479,7 @@ pub(super) fn probe<S: Source>(
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
+    report.chapters_incomplete = meta.chapters_incomplete;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
@@ -488,6 +489,8 @@ pub(super) fn probe<S: Source>(
                 .is_some_and(|start| i64::try_from(start).is_ok())
     });
     let mut copy_starts = Vec::new();
+    let mut shown_starts = Vec::new();
+    let mut first_starts = Vec::new();
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -509,7 +512,7 @@ pub(super) fn probe<S: Source>(
                 .iter()
                 .any(|config| config.kind.0 == *b"clap")
             && (track.description.codec != Codec::Pcm
-                || meta.pcm_layouts.get(i).copied().flatten().is_some());
+                || matches!(&track.description.fourcc.0, b"ipcm" | b"fpcm"));
         if track.description.codec == Codec::Aac {
             aac_qualified &= matches!(
                 track.description.profile,
@@ -559,6 +562,9 @@ pub(super) fn probe<S: Source>(
             head.start = start;
         }
         copy_starts.push(if simple { head.start } else { from_packets });
+        let shown = shown_start(movie, track, from_packets, &mut *source, limits);
+        shown_starts.push(shown.map_err(Failure::library)?);
+        first_starts.push(head.first_pts.filter(|_| !head.moved));
         shifts.push(dts_shift(movie, track, &mut *source, limits));
         steps.push(head.steps.first().copied());
         let undecoded = undecoded(movie, track);
@@ -645,6 +651,14 @@ pub(super) fn probe<S: Source>(
             _ => super::SummaryAspect::Unverified,
         };
         report.summary_aspects.push(aspect);
+        if let (Codec::H264 | Codec::Hevc, Some(w), Some(h)) = (
+            track.description.codec,
+            track.description.width,
+            track.description.height,
+        ) {
+            let index = report.streams.len();
+            report.other_sizes.push((index, (w.into(), h.into())));
+        }
         let mut audio_header = Vec::new();
         if matches!(&track.description.fourcc.0, b"ac-3" | b"ec-3") {
             if let Some((offset, size)) = head.first {
@@ -714,10 +728,15 @@ pub(super) fn probe<S: Source>(
                 entries: vec![("side_data_type", s("Encryption initialization data"))],
             });
         }
+        if track.kind == TrackKind::Video
+            && movie.has_fragments()
+            && head.decode_times.len() < RATE_SKIP_FROM
+        {
+            report.guessed_rates.push(report.streams.len());
+        }
         report.streams.push(stream);
     }
     report.format_tags = meta.format_tags;
-    report.chapters = meta.chapters;
     for (i, stream) in report.streams.iter_mut().enumerate() {
         if let Some(tags) = meta.stream_tags.get(i) {
             stream.tags.clone_from(tags);
@@ -745,7 +764,7 @@ pub(super) fn probe<S: Source>(
         if let Some(Some(layout)) = meta.pcm_layouts.get(i) {
             for (k, v) in &mut stream.entries {
                 if *k == "channel_layout" {
-                    *v = layout.map_or(Value::Unset("unknown"), s);
+                    *v = layout.clone().map_or(Value::Unset("unknown"), s);
                 }
             }
         }
@@ -759,10 +778,7 @@ pub(super) fn probe<S: Source>(
             stream.entries.insert(at, ("extradata_size", int(*n)));
         }
     }
-    report.long_tags_differ = meta
-        .long_tags_plain
-        .is_some_and(|plain| !(plain && report.tags_are_plain()));
-    let spans: Vec<(StreamKind, i64, Option<i64>, Option<i64>)> = report
+    let mut spans: Vec<Span> = report
         .streams
         .iter()
         .zip(&report.time_bases)
@@ -779,7 +795,29 @@ pub(super) fn probe<S: Source>(
             (st.kind, *ts, get("start_pts"), get("duration_ts"))
         })
         .collect();
+    let unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    let file_end = output_span(&spans);
+    let lasting = without_unread(&mut spans, &unread);
+    let [printed, listed] = printed_spans(movie, &spans, &first_starts, &mut *source, limits)
+        .map_err(Failure::library)?;
     let (start, duration) = span(&spans);
+    let mut decoded = spans.clone();
+    let starts = movie.tracks.iter().zip(shown_starts);
+    for ((track, shown), (.., start, _)) in starts.zip(&mut decoded) {
+        if start_lost(movie, track, &mut *source, limits) {
+            *start = None;
+        } else if shown.is_some() {
+            *start = shown;
+        }
+    }
+    report.decoded_start = span(&decoded).0.filter(|us| Some(*us) != start);
+    let output_timing = lasting_span(&spans, lasting);
+    for &i in &unread {
+        if let (Some(stream), Some(&(_, timescale, ..))) = (report.streams.get_mut(i), spans.get(i))
+        {
+            state_times(stream, in_ticks(output_timing, timescale), timescale);
+        }
+    }
     report.format = format(
         movie,
         &probed,
@@ -787,8 +825,11 @@ pub(super) fn probe<S: Source>(
         (start, duration),
         meta.stream_group_count,
     );
-    let output_timing = output_span(&spans);
     report.iso_format_output = Some(format_timing(probed.size, output_timing));
+    report.chapters = super::iso_meta::with_ends(file_end, meta.chapters);
+    report.long_tags_differ = meta
+        .long_tags_plain
+        .is_some_and(|plain| !(plain && report.tags_are_plain()));
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
@@ -838,6 +879,24 @@ pub(super) fn probe<S: Source>(
         .map(|(st, (_, _, _, duration))| Listed::of(st, *duration))
         .collect();
     let covers = cover_streams(&mut report, &spans, &meta.covers);
+    if printed != spans || listed != spans {
+        let times = |&(.., start, duration): &Span| (start, duration);
+        let tracks = printed
+            .iter()
+            .map(times)
+            .zip(0..)
+            .map(|(times, i)| (i, times));
+        let covers = covers
+            .iter()
+            .map(|(i, ..)| (*i, in_ticks(span(&printed), COVER_TIME_BASE)));
+        let later = listed.iter().zip(&printed).zip(0..);
+        let later = later.filter(|((listed, printed), _)| listed != printed);
+        report.printed = Some(super::PrintedTiming {
+            streams: tracks.chain(covers).collect(),
+            listed: later.map(|((listed, _), i)| (i, times(listed))).collect(),
+            format: format_timing(probed.size, output_span(&printed)),
+        });
+    }
     report.covers = covers.iter().map(|(index, at, _)| (*index, *at)).collect();
     let in_file = !probed.movie.compressed;
     let covers = covers
@@ -873,7 +932,7 @@ const COVER_TIME_BASE: i64 = 90_000;
 /// stream's index, and its packet's position and size.
 fn cover_streams(
     report: &mut Report,
-    spans: &[(StreamKind, i64, Option<i64>, Option<i64>)],
+    spans: &[Span],
     covers: &[super::iso_meta::Cover],
 ) -> Vec<(usize, u64, u64)> {
     let (start, duration) = span(spans);
@@ -1202,6 +1261,58 @@ pub(super) struct Head {
     /// The decode times of the first packets, in ticks.
     decode_times: Vec<i64>,
     first_duration: Option<u32>,
+    /// One of the first packets has a negative composition offset.
+    moved: bool,
+}
+
+/// Whether `ffmpeg` counts a track's start from the file's: it knows where
+/// AC-3 and E-AC-3 start only from the second packet, and stops looking once
+/// it has read five seconds of video. It reads packets by decode time, but
+/// takes those stored earlier in the file first, up to one second ahead.
+fn start_lost<S: Source>(movie: &Movie, track: &Track, source: &mut S, limits: &Limits) -> bool {
+    if !matches!(track.description.codec, Codec::Ac3 | Codec::Eac3) {
+        return false;
+    }
+    let mut budget = Budget::new(limits);
+    let second = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(mut packets) => match packets.nth(1) {
+            Some(Ok(packet)) => Some((packet.dts, packet.offset)),
+            Some(Err(_)) => return false,
+            None => None,
+        },
+        Err(_) => return false,
+    };
+    let ticks = |seconds: i64, track: &Track| seconds.checked_mul(track.timescale.into());
+    // Before four seconds it is read in time wherever it is stored.
+    if second.is_some_and(|(dts, _)| ticks(4, track).is_none_or(|early| dts < early)) {
+        return false;
+    }
+    movie
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .any(|video| {
+            let Some(enough) = ticks(5, video) else {
+                return false;
+            };
+            let mut budget = Budget::new(limits);
+            let Ok(packets) = movie.packets(video.index, &mut *source, limits, &mut budget) else {
+                return false;
+            };
+            let read_before = |dts: i64, offset: u64| {
+                let Some((second, stored)) = second else {
+                    return true;
+                };
+                let behind = i128::from(dts) * i128::from(track.timescale);
+                let ahead = i128::from(second) + i128::from(track.timescale);
+                offset < stored && behind <= ahead * i128::from(video.timescale)
+            };
+            let mut first = None;
+            packets
+                .map_while(Result::ok)
+                .find(|p| p.dts.saturating_sub(*first.get_or_insert(p.dts)) >= enough)
+                .is_some_and(|p| read_before(p.dts, p.offset))
+        })
 }
 
 pub(super) fn head<S: Source>(
@@ -1249,6 +1360,7 @@ pub(super) fn head<S: Source>(
         reorder,
         first: packets.first().map(|p| (p.offset, p.size)),
         first_duration: packets.first().map(|p| p.duration),
+        moved: packets.iter().any(|p| p.cts < p.dts),
         decode_times,
         first_pts: packets
             .first()
@@ -1263,6 +1375,52 @@ pub(super) fn head<S: Source>(
             .filter(|d| *d > 0)
             .collect(),
     })
+}
+
+/// Where `ffmpeg` starts a video track with every frame in fragments whose
+/// edit list starts inside one of its first frames: with that frame, before 0.
+/// H.265 pictures that can't be decoded after a cut don't count.
+/// `packets_start` is the start with those pictures.
+fn shown_start<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    packets_start: Option<i64>,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Option<i64>, coreav_isobmff::Error> {
+    let in_fragments = movie.has_fragments() && track.sample_count == 0;
+    let start = packets_start.filter(|start| *start < 0);
+    if track.kind != TrackKind::Video || !in_fragments || start.is_none() {
+        return Ok(None);
+    }
+    let config = track.description.codec_config.as_ref();
+    let Some(hvcc) = config.filter(|_| track.description.codec == Codec::Hevc) else {
+        return Ok(start);
+    };
+    let mut budget = Budget::new(limits);
+    let packets: Vec<_> = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
+        Err(error) => return quiet(error).map(|()| None),
+    };
+    let skipped = packets
+        .iter()
+        .skip(1)
+        .take_while(|p| {
+            let size = usize::try_from(p.size.min(FIELD_ORDER_BYTES)).unwrap_or(0);
+            let mut sample = vec![0; size];
+            source.read_exact_at(p.offset, &mut sample).is_ok()
+                && super::video::hevc_skipped_leading(&hvcc.data, &sample)
+        })
+        .count();
+    let decoded = packets
+        .iter()
+        .take(1)
+        .chain(packets.iter().skip(1 + skipped));
+    Ok(decoded
+        .filter(|p| p.presented)
+        .filter_map(|p| p.pts.and_then(|pts| i64::try_from(pts.round()).ok()))
+        .min()
+        .filter(|start| *start < 0))
 }
 
 fn hevc_summary_authority<S: Source>(
@@ -1782,35 +1940,35 @@ pub(super) fn stream(
     // The bit rate of a constant-rate coding: rate, channels and bits.
     let mut coded_rate: Option<i64> = None;
     if video {
-        let (w, h) = info.size.map_or(
-            (d.width.map(u32::from), d.height.map(u32::from)),
-            |(w, h)| (Some(w), Some(h)),
-        );
+        let entry = d.width.map(u32::from).zip(d.height.map(u32::from));
+        // An H.264 decoder may take the entry's size as its own.
+        let coded = match (info.h264_corner, entry) {
+            (Some(set), Some(entry)) if compat::narrows(compat::wide(entry), compat::wide(set)) => {
+                Some(entry)
+            }
+            _ => info.coded_size,
+        };
+        let size = match d.codec {
+            Codec::H264 => coded,
+            _ => info.size,
+        }
+        .or(entry);
+        let (w, h) = (size.map(|(w, _)| w), size.map(|(_, h)| h));
         coded_rate = info.bit_rate;
         e.push(("width", w.map_or(Value::Na, int)));
         e.push(("height", h.map_or(Value::Na, int)));
-        // An H.264 decoder takes the entry's size as its coded size when it
-        // is no larger than the parameter set's cropped size and falls in
-        // the same macroblocks, in both directions, and the cropping keeps
-        // the top left corner; else the cropped size. Found on entries
-        // patched to sizes around a 1920×1080 set (1905×1080 and 1920×1073
-        // are taken, 1904×1080, 1920×1072 and 1921×1080 are not), and on
-        // the development set (854×480 in a 864×480 set, 581×375 in
-        // 582×376, but not 356×365 in 356×364).
-        let fits = |entry: u32, set: u32| entry <= set && entry.div_ceil(16) == set.div_ceil(16);
-        let coded = match (info.h264_corner, w, h) {
-            (Some((sw, sh)), Some(w), Some(h)) if fits(w, sw) && fits(h, sh) => Some((w, h)),
-            _ => info.coded_size,
-        };
         let (cw, ch) = coded.map_or((w, h), |(cw, ch)| (Some(cw), Some(ch)));
         e.push(("coded_width", cw.map_or(Value::Na, int)));
         e.push(("coded_height", ch.map_or(Value::Na, int)));
         e.push(("closed_captions", Value::Int(0)));
         e.push(("film_grain", Value::Int(0)));
         e.push(("has_b_frames", info.has_b_frames.map_or(Value::Na, int)));
-        // The container's ratio (`pasp`), else the one the stream signals.
-        let header = header_aspect(track.presentation_size, &matrix, w, h);
-        let aspect = d.pixel_aspect.or(info.sar.ratio()).or(header).or_else(|| {
+        // The container's ratio (`pasp`, else the track header's size), else
+        // the one the stream signals.
+        let (ew, eh) = entry.or(size).unzip();
+        let header = header_aspect(track.presentation_size, &matrix, ew, eh);
+        let stated = d.pixel_aspect.filter(|(h, v)| *h > 0 && *v > 0);
+        let aspect = stated.or(header).or(info.sar.ratio()).or_else(|| {
             (d.codec == Codec::Av1 && d.parameter_set_size.is_some()).then_some((1, 1))
         });
         let (sar, dar) = match (aspect, w, h) {
@@ -1820,7 +1978,7 @@ pub(super) fn stream(
                     u64::from(w).saturating_mul(u64::from(hs)),
                     u64::from(h).saturating_mul(u64::from(vs)),
                 )
-                .and_then(|(n, d)| ratio(n, d)),
+                .map(|(n, d)| format!("{n}:{d}")),
             ),
             _ => (None, None),
         };
@@ -2281,6 +2439,21 @@ fn hdr_boxes(entry_boxes: &[coreav_isobmff::CodecConfig]) -> Option<Vec<SideData
     Some(out)
 }
 
+/// The durations of all samples of a track in a movie with fragments. With
+/// fragments only, the first of them decoded from a later time (`tfdt`), that
+/// start plus the samples' durations (the development set: 9 files whose
+/// duration differed now agree, none that agreed changed). A later jump of
+/// `tfdt` between fragments, which `ffprobe` follows, is not counted.
+fn whole_duration(track: &Track) -> Option<i64> {
+    let samples = i64::try_from(track.sample_duration)
+        .ok()
+        .filter(|d| *d > 0)?;
+    let start = track
+        .fragment_start
+        .filter(|t| *t > 0 && track.sample_count == 0);
+    samples.checked_add(start.unwrap_or(0))
+}
+
 /// A track's own duration in its ticks, as `ffprobe` reads it: without
 /// an edit list the decode durations of every sample, no longer than the
 /// media header says unless fragments follow; with an edit list and no
@@ -2297,16 +2470,7 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
         (coreav_isobmff::EditList::None, Some(samples)) if !movie.has_fragments() => {
             Some(header.map_or(samples, |h| h.min(samples)))
         }
-        // Fragments only, the first of them decoded from a later time
-        // (`tfdt`): that start plus the samples' durations (the development
-        // set: 9 files whose duration differed now agree, none that agreed
-        // changed). A later jump of `tfdt` between fragments, which
-        // `ffprobe` follows, is not counted.
-        (coreav_isobmff::EditList::None, Some(samples)) if track.sample_count == 0 => {
-            let start = track.fragment_start.filter(|t| *t > 0).unwrap_or(0);
-            samples.checked_add(start)
-        }
-        (coreav_isobmff::EditList::None, Some(samples)) => Some(samples),
+        (coreav_isobmff::EditList::None, Some(_)) => whole_duration(track),
         (_, Some(samples)) if !movie.has_fragments() && movie.timescale > 0 => {
             let den = edit_timescale(movie);
             let listed = track.edits.iter().try_fold(0u128, |sum, edit| {
@@ -2385,6 +2549,12 @@ const RATE_TIMES: std::ops::Range<usize> = 3..99;
 /// 17 to 21 frames only those after the 4th time.
 const RATE_SKIP_FROM: usize = 17;
 
+/// From how many of a fragmented track's first decode times `ffprobe`
+/// guesses the rate: 20, or 40 in a time base coarser than 1/2,000 s.
+fn fragment_rate_times(timescale: u32) -> usize {
+    if timescale < 2_000 { 40 } else { 20 }
+}
+
 /// Below how many intervals a second the step every interval of the
 /// window is a whole number of is the rate itself: crafted files whose
 /// intervals share a step of 181 ticks of a 90 kHz clock (497 a second)
@@ -2426,27 +2596,41 @@ pub(super) fn video_rates(
             "1/0".to_owned()
         }
     } else {
+        // An H.264 field, or an H.265 picture.
         let tick = info
             .frame_rate
-            .filter(|_| codec_name(movie, track).as_deref() == Some("h264"))
-            .map(|(n, d)| (n, d / 2));
-        real_rate(&head.decode_times, track.timescale, tick).unwrap_or_else(|| "0/0".to_owned())
+            .and_then(|(n, d)| match codec_name(movie, track).as_deref() {
+                Some("h264") => Some((n, d / 2)),
+                Some("hevc") => Some((n, d)),
+                _ => None,
+            });
+        let read = if movie.has_fragments() {
+            let first = fragment_rate_times(track.timescale);
+            head.decode_times.get(..first)
+        } else {
+            None
+        };
+        real_rate(read.unwrap_or(&head.decode_times), track.timescale, tick)
+            .unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
 
 /// `r_frame_rate`, `ffprobe`'s guess at the base frame rate, from the
 /// decode times of [`RATE_TIMES`]: the rate of the step every interval
-/// is a whole number of when that is a slow one ([`STEP_RATES`]), else
-/// the estimate the
+/// is a whole number of when that is a slow one ([`STEP_RATES`]) and the
+/// track has [`RATE_SKIP_FROM`] frames (shorter crafted tracks report a
+/// standard rate near it), else the estimate the
 /// Matroska builder uses too (`mkv::estimate_rate`: the exact rate of
 /// equal intervals, else the standard rate whose grid the times fit). When
-/// no standard rate fits uneven intervals it is the rate of the H.264
+/// no standard rate fits uneven intervals it is the rate of the H.264 or H.265
 /// clock's `tick` (`time_scale` over `num_units_in_tick`), else of the
 /// timescale: crafted files whose intervals share a step of 30 to 180
 /// ticks of a 90 kHz clock report `90000/1` without timing in their
 /// sequence parameter sets, and with it, whatever the step, the rate of
-/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000).
+/// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000),
+/// unless that is above the timescale (1 in 12,801 on a 12,800 Hz clock
+/// reports `12800/1`).
 fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
@@ -2462,13 +2646,30 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
             _ => None,
         })
         .fold(0, compat::gcd);
-    if step > 0 && u64::from(timescale) < STEP_RATES.saturating_mul(step) {
+    if times.len() >= RATE_SKIP_FROM
+        && step > 0
+        && u64::from(timescale) < STEP_RATES.saturating_mul(step)
+    {
         return rate(u64::from(timescale), step);
     }
-    match super::mkv::estimate_rate(window, (1, i64::from(timescale.max(1))))? {
+    let tb = (1, i64::from(timescale.max(1)));
+    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5]);
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let guess = match estimate(all)? {
+        super::mkv::Estimate::Base(_, _, false) => estimate(
+            times
+                .get(..super::mkv::rate_window(times, tb))
+                .unwrap_or(times),
+        )?,
+        guess => guess,
+    };
+    match guess {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
-            let (n, d) = tick.unwrap_or((u64::from(timescale), 1));
+            let ticks = (u64::from(timescale), 1);
+            let (n, d) = tick
+                .filter(|(n, d)| *n <= ticks.0.saturating_mul(*d))
+                .unwrap_or(ticks);
             rate(n, d)
         }
     }
@@ -2537,7 +2738,7 @@ fn compose(track: &[i32; 9], movie: &[i32; 9]) -> [i32; 9] {
 /// that only scales, over the picture's size: none when they are the
 /// same size. Found black box on entries without `pasp`: a 640×240
 /// header over a 320×240 picture is 2:1, a 400×300 one 1:1, a matrix
-/// that doubles the width 2:1.
+/// that doubles the width 2:1, and only whole pixels of the size count.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
@@ -2548,9 +2749,9 @@ fn header_aspect(
         return None;
     };
     let (w, h) = (u128::from(w?), u128::from(h?));
-    let dw = u128::from(size.0) * u128::from(sx.unsigned_abs());
-    let dh = u128::from(size.1) * u128::from(sy.unsigned_abs());
-    if dw == 0 || dh == 0 || (dw == w << 32 && dh == h << 32) {
+    let dw = u128::from(size.0 >> 16) * u128::from(sx.unsigned_abs());
+    let dh = u128::from(size.1 >> 16) * u128::from(sy.unsigned_abs());
+    if dw == 0 || dh == 0 || (dw == w << 16 && dh == h << 16) {
         return None;
     }
     let (n, m) = (dw * h, dh * w);
@@ -2630,15 +2831,347 @@ fn extradata_size(track: &Track) -> Option<usize> {
     }
 }
 
+/// The text and data tracks of a movie with an `mvex` box, also one without any
+/// fragment, that start before its audio and video, but whose packets `ffprobe`
+/// has not read when it states the streams: it reads until every audio and
+/// video track had a packet, and a video track without samples in the movie box
+/// 21 of them (41 in a time base coarser than 1/2,000 s), but no further once
+/// it has 5,000,000 bytes of packets. Chapters are never read as packets. Such
+/// a track takes the times of the format. Its start does not count for them,
+/// and its length does where it is less than one second longer. Found with
+/// files by `ffmpeg` in which the text is stored before and after each of these
+/// bounds. None where the fragments cannot be read.
+fn unread_text<S: Source>(
+    movie: &Movie,
+    spans: &[Span],
+    shifts: &[Result<i64, coreav_isobmff::Error>],
+    source: &mut S,
+    limits: &Limits,
+) -> Vec<usize> {
+    let Some(first) = span(spans).0.filter(|_| movie.fragmented) else {
+        return Vec::new();
+    };
+    let media = |track: &Track| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
+    let mut unread: Vec<usize> = movie
+        .tracks
+        .iter()
+        .zip(spans)
+        .filter(|(track, (_, timescale, start, _))| {
+            !media(track)
+                && start
+                    .and_then(|s| us(s, *timescale))
+                    .is_some_and(|s| s < first)
+        })
+        .map(|(track, _)| track.index)
+        .collect();
+    let listed = |i: &usize| {
+        let track = movie.tracks.get(*i);
+        track.is_some_and(|track| !chapter_data(movie, track))
+    };
+    if !unread.iter().any(listed) {
+        return unread;
+    }
+    let mut wanted = vec![0u32; movie.tracks.len()];
+    let mut packets = Vec::new();
+    for (track, wanted) in movie.tracks.iter().zip(&mut wanted) {
+        if chapter_data(movie, track) {
+            packets.push(VecDeque::new());
+            continue;
+        }
+        let Some(Ok(shift)) = shifts.get(track.index) else {
+            return Vec::new();
+        };
+        let mut budget = Budget::new(limits);
+        let Ok(read) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
+            return Vec::new();
+        };
+        let read = read.map(|packet| {
+            let packet = packet?;
+            let due = listed_micros(Some(track), &packet, *shift);
+            Ok(((due, packet.offset), u64::from(packet.size)))
+        });
+        let Ok::<_, coreav_isobmff::Error>(next) = read_ahead(media(track), read) else {
+            return Vec::new();
+        };
+        *wanted = match track.kind {
+            _ if next.is_empty() => 0,
+            TrackKind::Video if track.sample_count > 0 => 1,
+            TrackKind::Video if track.timescale < 2000 => 41,
+            TrackKind::Video => 21,
+            TrackKind::Audio => 1,
+            _ => 0,
+        };
+        packets.push(next);
+    }
+    let mut bytes = 0u64;
+    while bytes < 5_000_000 && wanted.iter().any(|n| *n > 0) && unread.iter().any(listed) {
+        let live = packets.iter().enumerate();
+        let live = live.filter_map(|(i, next)| Some((i, *next.front()?)));
+        let Some((i, (_, size))) =
+            live.reduce(|a, b| if listed_first(b.1.0, a.1.0) { b } else { a })
+        else {
+            break;
+        };
+        bytes = bytes.saturating_add(size);
+        unread.retain(|track| *track != i);
+        packets.get_mut(i).and_then(VecDeque::pop_front);
+        if let Some(n) = wanted.get_mut(i) {
+            *n = n.saturating_sub(1);
+        }
+    }
+    unread
+}
+
+/// The packets of a track that [`unread_text`] looks at. The file sets how many
+/// are due together, so that is a fixed number. At ordinary rates 256 audio or
+/// video packets last more than a second, and then other packets are due first.
+fn read_ahead<T, E>(
+    media: bool,
+    packets: impl Iterator<Item = Result<T, E>>,
+) -> Result<VecDeque<T>, E> {
+    packets.take(if media { 256 } else { 1 }).collect()
+}
+
+/// A track's kind, time scale, start and duration, both in its ticks.
+type Span = (StreamKind, i64, Option<i64>, Option<i64>);
+
+/// A start and a duration in microseconds, in ticks.
+fn in_ticks(times: super::Times, timescale: i64) -> super::Times {
+    let ticks = |us: i64| {
+        let n = i128::from(us) * i128::from(timescale);
+        i64::try_from((2 * n + 1_000_000).div_euclid(2_000_000)).ok()
+    };
+    (times.0.and_then(ticks), times.1.and_then(ticks))
+}
+
+/// States a start and a duration in ticks in a stream.
+pub(super) fn state_times(stream: &mut Stream, (start, duration): super::Times, timescale: i64) {
+    let seconds = |ticks| time(ticks, 1, timescale);
+    for (key, value) in &mut stream.entries {
+        match *key {
+            "start_pts" => *value = start.map_or(Value::Na, Value::Int),
+            "start_time" => *value = start.map_or(Value::Na, seconds),
+            "duration_ts" => *value = duration.map_or(Value::Na, Value::Int),
+            "duration" => *value = duration.map_or(Value::Na, seconds),
+            _ => {}
+        }
+    }
+}
+
+/// The decode time a packet is listed at (moved back by the track's smallest
+/// composition offset, `shift`), in microseconds rounded to the nearest.
+fn listed_micros(track: Option<&Track>, p: &coreav_isobmff::Packet, shift: i64) -> i128 {
+    let ts = i128::from(track.map_or(1, |t| t.timescale.max(1)));
+    let dts = p.presentation_dts.map_or(i128::from(p.dts), |r| r.round());
+    let v = dts
+        .saturating_sub(i128::from(shift))
+        .saturating_mul(1_000_000);
+    let half = ts / 2;
+    if v >= 0 {
+        v.saturating_add(half) / ts
+    } else {
+        v.saturating_sub(half) / ts
+    }
+}
+
+/// Whether `ffprobe` lists a track's next packet before the `best` one of the
+/// tracks before it, each given as its [`listed_micros`] and its offset: the
+/// one stored first when they are due within a second of each other, else the
+/// one due first.
+fn listed_first((due, offset): (i128, u64), (best_due, best): (i128, u64)) -> bool {
+    if best_due.abs_diff(due) <= 1_000_000 {
+        offset < best
+    } else {
+        due < best_due
+    }
+}
+
+/// The spans `ffprobe` prints for the tracks of a movie with fragments, whose
+/// edit lists it doesn't cut from the samples: when it has opened the file, and
+/// when it has read every packet. A video or audio track starts with its first
+/// packet, before 0 where the edit list starts inside it, also when a later
+/// packet is shown earlier, and lasts as long as its samples, or before they
+/// are read as its segment index says where that is shorter
+/// ([`indexed_durations`]; with reordered pictures the index of a file by
+/// `ffmpeg` can end past every sample, and `ffprobe` too,
+/// `KD-FF9-FIXTURE-SIDX-DURATION`). AAC starts where its edit list says, and so
+/// does a track with samples in the movie box too. Found on cuts by `ffmpeg`
+/// and on crafted edit lists. `first` leaves out tracks with negative
+/// composition offsets, whose presentation times `ffprobe` moves: they keep
+/// their start. A file with any other track, such as PCM, G.711, text, chapters
+/// or a time code, keeps its spans, because each kind has rules of its own. So
+/// does one with an index that is malformed or over a limit, because nothing
+/// else needs the indexes after the first fragment.
+fn printed_spans<S: Source>(
+    movie: &Movie,
+    spans: &[Span],
+    first: &[Option<i64>],
+    source: &mut S,
+    limits: &Limits,
+) -> Result<[Vec<Span>; 2], coreav_isobmff::Error> {
+    let known = |track: &Track| match track.kind {
+        TrackKind::Video => true,
+        TrackKind::Audio => matches!(
+            track.description.codec,
+            Codec::Aac
+                | Codec::Mp3
+                | Codec::Opus
+                | Codec::Flac
+                | Codec::Alac
+                | Codec::Ac3
+                | Codec::Eac3
+        ),
+        _ => false,
+    };
+    if !movie.has_fragments() || !movie.tracks.iter().all(known) {
+        return Ok([spans.to_vec(), spans.to_vec()]);
+    }
+    let whole: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
+    let mut opened = whole.clone();
+    if !movie.segment_indexes.is_empty() {
+        let indexed = match indexed_durations(movie, source, limits) {
+            Ok(indexed) => indexed,
+            Err(error @ coreav_isobmff::Error::Io(_)) => return Err(error),
+            Err(_) => return Ok([spans.to_vec(), spans.to_vec()]),
+        };
+        for (whole, indexed) in opened.iter_mut().zip(indexed) {
+            *whole = whole.map(|whole| indexed.map_or(whole, |end| whole.min(end)));
+        }
+    }
+    Ok([opened, whole].map(|durations| {
+        let mut printed = spans.to_vec();
+        let tracks = movie.tracks.iter().zip(first).zip(durations);
+        for (((track, first), whole), (.., start, duration)) in tracks.zip(&mut printed) {
+            let edited = track.edit_list != coreav_isobmff::EditList::None;
+            let uncut = track.description.codec != Codec::Aac;
+            if uncut && first.is_some() && !(edited && track.sample_count > 0) {
+                *start = *first;
+            }
+            if edited && whole.is_some() {
+                *duration = whole;
+            }
+        }
+        printed
+    }))
+}
+
+/// How long the tracks of a movie with segment indexes last for `ffprobe`: to
+/// the end of the last index, or of the samples in the fragments after it that
+/// it reads before it states the streams, where that is later. It reads the
+/// fragments before the last index of any track, and until it has a packet of
+/// every audio track and 21 of a video track (41 in a time base coarser than
+/// 1/2,000 s). None unless every track has an index and one of the last ones
+/// reaches the last fragment, without which `ffprobe` reads the fragments.
+/// Found on DASH and HLS files by `ffmpeg` with 1 to 200 frames.
+fn indexed_durations<S: Source>(
+    movie: &Movie,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Vec<Option<i64>>, coreav_isobmff::Error> {
+    let none = vec![None; movie.tracks.len()];
+    let found = movie.read_segment_indexes(&mut *source, limits)?;
+    let Some(last_fragment) = found.fragments.last() else {
+        return Ok(none);
+    };
+    let mut ends = Vec::with_capacity(movie.tracks.len());
+    let mut enough = 0;
+    let mut reached = false;
+    for (track, index) in movie.tracks.iter().zip(&found.last) {
+        let usable = index
+            .as_ref()
+            .filter(|(_, index)| index.timescale == track.timescale && track.sample_count == 0);
+        let Some((at, index)) = usable else {
+            return Ok(none);
+        };
+        reached |= index
+            .references
+            .last()
+            .is_some_and(|r| r.offset.saturating_add(u64::from(r.size)) > *last_fragment);
+        let total = index
+            .references
+            .iter()
+            .map(|r| u64::from(r.duration))
+            .sum::<u64>();
+        let end = index.earliest_presentation_time.saturating_add(total);
+        ends.push((*at, i64::try_from(end).ok()));
+        enough = enough.max(*at);
+        let wanted = match track.kind {
+            TrackKind::Video if track.timescale < 2_000 => 41,
+            TrackKind::Video => 21,
+            _ => 1,
+        };
+        let mut budget = Budget::new(limits);
+        let packets = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+            Ok(packets) => packets,
+            Err(error) => return quiet(error).map(|()| none),
+        };
+        match packets.take(wanted).enumerate().last() {
+            Some((i, Ok(packet))) if i + 1 == wanted => enough = packet.offset.max(enough),
+            _ => enough = u64::MAX,
+        }
+    }
+    if !reached {
+        return Ok(none);
+    }
+    let unread = found.fragments.iter().find(|at| **at > enough);
+    for (track, (index, end)) in movie.tracks.iter().zip(&mut ends) {
+        let mut budget = Budget::new(limits);
+        let packets = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+            Ok(packets) => packets,
+            Err(error) => return quiet(error).map(|()| none),
+        };
+        for packet in packets {
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(error) => {
+                    quiet(error)?;
+                    break;
+                }
+            };
+            if unread.is_some_and(|at| packet.offset > *at) {
+                break;
+            }
+            if packet.offset > *index {
+                let read = packet.dts.saturating_add(i64::from(packet.duration));
+                *end = end.map(|end| end.max(read));
+            }
+        }
+    }
+    Ok(ends.into_iter().map(|(_, end)| end).collect())
+}
+
+/// Takes the starts of the `unread` tracks out of `spans`; how long the
+/// longest of them lasts, in microseconds.
+fn without_unread(spans: &mut [Span], unread: &[usize]) -> Option<i64> {
+    let mut lasting = None;
+    for &i in unread {
+        if let Some((_, timescale, start, duration)) = spans.get_mut(i) {
+            *start = None;
+            lasting = lasting.max(duration.and_then(|d| us(d, *timescale)));
+        }
+    }
+    lasting
+}
+
+/// [`output_span`], as long as the unread tracks where those last less than
+/// a second longer.
+fn lasting_span(spans: &[Span], lasting: Option<i64>) -> (Option<i64>, Option<i64>) {
+    let mut timing = output_span(spans);
+    if let (Some(duration), Some(lasting)) = (&mut timing.1, lasting)
+        && lasting < duration.saturating_add(1_000_000)
+    {
+        *duration = lasting.max(*duration);
+    }
+    timing
+}
+
 /// The format's start and duration in microseconds, as `ffprobe` counts
 /// them from the streams. The earliest ancillary start comes before the first
 /// audio/video start only when it is less than one second earlier, and the
 /// latest ancillary end extends the audio/video end only when it is less than
 /// one second later.
 /// Each start and duration is rounded to microseconds before taking the bounds.
-fn output_span(
-    streams: &[(StreamKind, i64, Option<i64>, Option<i64>)],
-) -> (Option<i64>, Option<i64>) {
+fn output_span(streams: &[Span]) -> (Option<i64>, Option<i64>) {
     let mut av_start: Option<i64> = None;
     let mut other_start: Option<i64> = None;
     let mut av_end: Option<i64> = None;
@@ -2660,12 +3193,7 @@ fn output_span(
             *last = Some(last.map_or(end, |l| l.max(end)));
         }
     }
-    let first = match (av_start, other_start) {
-        (Some(av), Some(other)) if i128::from(other) > i128::from(av) - 1_000_000 => {
-            Some(av.min(other))
-        }
-        (av, other) => av.or(other),
-    };
+    let first = super::format_start(av_start, other_start);
     let last = match (av_end, other_end) {
         (Some(av), Some(other)) if i128::from(other) < i128::from(av) + 1_000_000 => {
             Some(av.max(other))
@@ -2691,7 +3219,7 @@ fn us(ticks: i64, timescale: i64) -> Option<i64> {
     i64::try_from(q).ok()
 }
 
-fn span(streams: &[(StreamKind, i64, Option<i64>, Option<i64>)]) -> (Option<i64>, Option<i64>) {
+fn span(streams: &[Span]) -> (Option<i64>, Option<i64>) {
     let av = streams
         .iter()
         .any(|(k, ..)| matches!(k, StreamKind::Video | StreamKind::Audio));
@@ -4395,41 +4923,24 @@ impl<S: Source> PacketSource for IsoPackets<S> {
         loop {
             // The packet stored first, unless one of another track is due
             // more than a second earlier, as `ffprobe` interleaves a file
-            // whose tracks are stored apart.
-            // The decode time as listed (moved back by the track's smallest
-            // composition offset), in microseconds rounded to the nearest.
-            let micros = |i: usize, p: &coreav_isobmff::Packet| -> i128 {
-                let ts = i128::from(movie.tracks.get(i).map_or(1, |t| t.timescale.max(1)));
-                let dts = p.presentation_dts.map_or(i128::from(p.dts), |r| r.round());
-                let shift = i128::from(prepared.shifts.get(i).copied().unwrap_or(0));
-                let v = dts.saturating_sub(shift).saturating_mul(1_000_000);
-                let half = ts / 2;
-                if v >= 0 {
-                    v.saturating_add(half) / ts
-                } else {
-                    v.saturating_sub(half) / ts
-                }
-            };
-            let live = || {
-                queues
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, q)| q.front().map(|(p, _, _, _)| (i, *p)))
-            };
-            // Each track's next packet in turn against the best so far: the
-            // one stored first when they are due within a second of each
-            // other, else the one due first.
-            let next = live()
-                .reduce(|(i, best), (j, p)| {
-                    let (a, b) = (micros(i, &best), micros(j, &p));
-                    let later = if a.abs_diff(b) <= 1_000_000 {
-                        p.offset < best.offset
-                    } else {
-                        b < a
-                    };
-                    if later { (j, p) } else { (i, best) }
+            // whose tracks are stored apart: each track's next packet in turn
+            // against the best so far.
+            let next = queues
+                .iter()
+                .enumerate()
+                .filter_map(|(i, q)| {
+                    let (p, ..) = q.front()?;
+                    let shift = prepared.shifts.get(i).copied().unwrap_or(0);
+                    Some((i, *p, listed_micros(movie.tracks.get(i), p, shift)))
                 })
-                .map(|(i, _)| i);
+                .reduce(|a, b| {
+                    if listed_first((b.2, b.1.offset), (a.2, a.1.offset)) {
+                        b
+                    } else {
+                        a
+                    }
+                })
+                .map(|(i, ..)| i);
             let Some(i) = next else {
                 for packet in held.into_iter().flatten() {
                     if !f(packet)? {
@@ -4629,6 +5140,19 @@ mod avc_summary_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_read_ahead_takes_a_fixed_number_of_packets() {
+        for (media, most) in [(true, 256), (false, 1)] {
+            let mut read = 0;
+            let packets = std::iter::repeat_with(|| {
+                read += 1;
+                assert!(read <= most, "{media}");
+                Ok::<_, ()>(read)
+            });
+            assert_eq!(super::read_ahead(media, packets).unwrap().len(), most);
+        }
+    }
 
     #[test]
     #[allow(clippy::indexing_slicing)]
@@ -5090,8 +5614,19 @@ mod tests {
         let uneven: Vec<i64> = (0..60).map(|i| 90 * (15 + (i * 7) % 46)).collect();
         assert_eq!(rate(&uneven, None).as_deref(), Some("90000/1"));
         assert_eq!(rate(&uneven, Some((50, 1))).as_deref(), Some("50/1"));
+        assert_eq!(rate(&uneven, Some((90_001, 1))).as_deref(), Some("90000/1"));
         // Equal intervals are their own rate.
         assert_eq!(rate(&[150; 40], Some((50, 1))).as_deref(), Some("600/1"));
+        // Slow steps are the rate of a long track; a short one has the
+        // standard rate near it.
+        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None);
+        assert_eq!(rate(&[640, 3840]).as_deref(), Some("25/3"));
+        assert_eq!(rate(&[1216, 1520]).as_deref(), Some("21/2"));
+        let mut gap = vec![656; 15];
+        gap[4] = 6560;
+        assert_eq!(rate(&gap).as_deref(), Some("293/12"));
+        gap.extend([656; 9]);
+        assert_eq!(rate(&gap).as_deref(), Some("1000/41"));
     }
 
     /// The rotations the pinned `ffprobe` printed for these matrices.

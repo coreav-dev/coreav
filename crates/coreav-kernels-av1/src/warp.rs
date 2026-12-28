@@ -204,18 +204,19 @@ pub fn block_warp<P: Pixel>(
     {
         return None;
     }
-    let shear = setup_shear(&params)?;
-    let bias = if compound { COMPOUND_BIAS } else { 0 };
     let (round0, round1) = inter_rounds(bit_depth, compound);
+    let warp = Warp {
+        shear: setup_shear(&params)?,
+        round0,
+        round1,
+        bias: if compound { COMPOUND_BIAS } else { 0 },
+        last_x,
+        last_y,
+    };
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    let avx2 = Avx2::detect();
     let (sx_shift, sy_shift) = (u32::from(sub_x), u32::from(sub_y));
     let mask = (1i64 << PREC) - 1;
-    let filter = |s: i64| {
-        let offs = round2(s, WARPEDDIFF_PREC_BITS as u32) + WARPEDPIXEL_PREC_SHIFTS as i64;
-        usize::try_from(offs)
-            .ok()
-            .and_then(|o| WARPED_FILTERS.get(o))
-    };
-    let clamp = |v: i64, last: usize| v.clamp(0, last as i64) as usize;
     for i8 in 0..=(h - 1) >> 3 {
         for j8 in 0..=(w - 1) >> 3 {
             let src_x = ((x + j8 * 8 + 4) << sx_shift) as i64;
@@ -223,43 +224,98 @@ pub fn block_warp<P: Pixel>(
             let dst_x = params[2] * src_x + params[3] * src_y + params[0];
             let dst_y = params[4] * src_x + params[5] * src_y + params[1];
             let (x4, y4) = (dst_x >> sx_shift, dst_y >> sy_shift);
-            let (ix4, sx4) = (x4 >> PREC, x4 & mask);
-            let (iy4, sy4) = (y4 >> PREC, y4 & mask);
-            let mut intermediate = [[0i64; 8]; 15];
-            for (out, i1) in intermediate.iter_mut().zip(-7i64..8) {
-                let row = clamp(iy4 + i1, last_y);
-                for (value, i2) in out.iter_mut().zip(-4i64..4) {
-                    let taps = filter(sx4 + shear.alpha * i2 + shear.beta * i1)?;
-                    let s: i64 = taps
-                        .iter()
-                        .enumerate()
-                        .map(|(t, &k)| {
-                            i64::from(k) * reference.at(clamp(ix4 + i2 - 3 + t as i64, last_x), row)
-                        })
-                        .sum();
-                    *value = round2(s, round0);
-                }
-            }
-            let rows = (h - i8 * 8).min(8);
+            let position = Position {
+                ix4: x4 >> PREC,
+                sx4: x4 & mask,
+                iy4: y4 >> PREC,
+                sy4: y4 & mask,
+            };
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+            let values = match avx2 {
+                Some(avx2) => avx2.warp(reference, &warp, &position)?,
+                None => warp_8x8(reference, &warp, &position)?,
+            };
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "scalar"))))]
+            let values = warp_8x8(reference, &warp, &position)?;
             let cols = (w - j8 * 8).min(8);
-            for r in 0..rows {
-                let i1 = r as i64 - 4;
-                let window = intermediate.get(r..r + 8)?;
-                for c in 0..cols {
-                    let i2 = c as i64 - 4;
-                    let taps = filter(sy4 + shear.gamma * i2 + shear.delta * i1)?;
-                    let s: i64 = taps
-                        .iter()
-                        .zip(window)
-                        .map(|(&k, row)| i64::from(k) * row.get(c).copied().unwrap_or(0))
-                        .sum();
-                    *pred.get_mut((i8 * 8 + r) * w + j8 * 8 + c)? =
-                        (round2(s, round1) - bias) as i16;
-                }
+            let rows = pred.chunks_mut(w).take(h).skip(i8 * 8);
+            for (to, values) in rows.zip(&values) {
+                let to = to.get_mut(j8 * 8..j8 * 8 + cols)?;
+                to.copy_from_slice(values.get(..cols)?);
             }
         }
     }
     Some(())
+}
+
+/// What the 8 by 8 blocks of a warped prediction share.
+pub(crate) struct Warp {
+    pub(crate) shear: Shear,
+    pub(crate) round0: u32,
+    pub(crate) round1: u32,
+    /// What the prediction is held less.
+    pub(crate) bias: i64,
+    pub(crate) last_x: usize,
+    pub(crate) last_y: usize,
+}
+
+/// Where the block warp process reads an 8 by 8 block: `ix4`, `sx4`, `iy4`
+/// and `sy4`.
+pub(crate) struct Position {
+    pub(crate) ix4: i64,
+    pub(crate) sx4: i64,
+    pub(crate) iy4: i64,
+    pub(crate) sy4: i64,
+}
+
+/// `Warped_Filters[ offs ]` for the position `s`.
+#[inline]
+pub(crate) fn filter(s: i64) -> Option<[i8; 8]> {
+    let offs = round2(s, WARPEDDIFF_PREC_BITS as u32) + WARPEDPIXEL_PREC_SHIFTS as i64;
+    WARPED_FILTERS.get(usize::try_from(offs).ok()?).copied()
+}
+
+fn warp_8x8<P: Pixel>(
+    reference: &Plane<'_, P>,
+    warp: &Warp,
+    position: &Position,
+) -> Option<[[i16; 8]; 8]> {
+    let Warp {
+        shear,
+        round0,
+        round1,
+        bias,
+        last_x,
+        last_y,
+    } = warp;
+    let clamp = |v: i64, last: usize| v.clamp(0, last as i64) as usize;
+    let mut intermediate = [[0i64; 8]; 15];
+    for (out, i1) in intermediate.iter_mut().zip(-7i64..8) {
+        let row = clamp(position.iy4 + i1, *last_y);
+        for (value, i2) in out.iter_mut().zip(-4i64..4) {
+            let taps = filter(position.sx4 + shear.alpha * i2 + shear.beta * i1)?;
+            let s: i64 = taps
+                .iter()
+                .zip(position.ix4 + i2 - 3..)
+                .map(|(&k, x)| i64::from(k) * reference.at(clamp(x, *last_x), row))
+                .sum();
+            *value = round2(s, *round0);
+        }
+    }
+    let mut pred = [[0i16; 8]; 8];
+    for ((r, out), i1) in pred.iter_mut().enumerate().zip(-4i64..4) {
+        let window = intermediate.get(r..r + 8)?;
+        for ((c, value), i2) in out.iter_mut().enumerate().zip(-4i64..4) {
+            let taps = filter(position.sy4 + shear.gamma * i2 + shear.delta * i1)?;
+            let s: i64 = taps
+                .iter()
+                .zip(window)
+                .map(|(&k, row)| i64::from(k) * row.get(c).copied().unwrap_or(0))
+                .sum();
+            *value = (round2(s, *round1) - bias) as i16;
+        }
+    }
+    Some(pred)
 }
 
 /// `get_obmc_mask( length )` (section 7.11.3.9).

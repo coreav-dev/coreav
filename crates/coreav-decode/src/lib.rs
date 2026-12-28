@@ -58,6 +58,25 @@ pub trait Decoder: Send {
     /// the next frame and returns `None` once every frame is out.
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error>;
 
+    /// Waits until the packets sent so far are decoded, for a decoder that
+    /// reads on while its threads decode: [`Decoder::receive_frame`] then
+    /// returns every frame it would return with one thread. Fails with the
+    /// error of the first packet that failed, once the frames before it
+    /// are received. By default this waits for nothing, and a decoder that
+    /// works in the background returns only what is ready.
+    fn settle(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The next frame of the packets sent so far, waiting for it as
+    /// [`Decoder::settle`] does. A caller that stops sending, at the end
+    /// of the stream or at a failure of its own, receives these first, so
+    /// that it ends the same way whatever the threads have finished.
+    fn settled_frame(&mut self) -> Result<Option<Frame>, Error> {
+        self.settle()?;
+        self.receive_frame()
+    }
+
     /// Which backend this is.
     fn info(&self) -> &DecoderInfo;
 
@@ -504,6 +523,15 @@ impl Decoder for Checked {
 
     fn send_eof(&mut self) -> Result<(), Error> {
         self.call(|decoder, _| decoder.send_eof())
+    }
+
+    fn settle(&mut self) -> Result<(), Error> {
+        // The frames kept from a failed operation come before its error.
+        #[cfg(feature = "native-hevc-private")]
+        if (self.terminal.as_ref()).is_some_and(|terminal| !terminal.frames.is_empty()) {
+            return Ok(());
+        }
+        self.call(|decoder, _| decoder.settle())
     }
 
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {

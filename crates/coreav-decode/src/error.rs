@@ -44,6 +44,9 @@ pub struct Error {
     pub kind: ErrorKind,
     /// What happened.
     pub message: String,
+    /// The packet it belongs to, counted from 0 in the order sent, where
+    /// the decoder tells: with threads, a packet before the last one sent.
+    pub packet: Option<u64>,
 }
 
 impl Error {
@@ -52,7 +55,15 @@ impl Error {
         Self {
             kind,
             message: message.into(),
+            packet: None,
         }
+    }
+
+    /// The error, belonging to the packet of this number.
+    #[must_use]
+    pub fn at_packet(mut self, packet: u64) -> Self {
+        self.packet = Some(packet);
+        self
     }
 }
 

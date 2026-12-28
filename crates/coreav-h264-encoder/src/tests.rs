@@ -8,6 +8,7 @@ std::thread_local! {
     pub(crate) static MOTION_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static SLOT_RESERVE_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static B_PICTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::api::B_PICTURES) };
+    pub(crate) static MAIN_PROFILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FORCED_B: std::cell::Cell<Option<(crate::motion::Layout, usize)>> = const { std::cell::Cell::new(None) };
     pub(crate) static CAVLC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static MIXED_B: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -20,6 +21,12 @@ std::thread_local! {
 /// the P picture path.
 pub(crate) fn p_only() {
     B_PICTURES.set(0);
+}
+
+/// Codes with the 4x4 transform alone, in the Main profile, for tests that
+/// need streams of a known size or syntax.
+pub(crate) fn main_profile() {
+    MAIN_PROFILE.set(true);
 }
 
 fn settings(width: usize, height: usize, qp: u8) -> Settings {
@@ -159,11 +166,15 @@ fn vui_rationals_preserve_syntax_and_native_picture_roundtrips() {
             let mut stream = Vec::new();
             for frame in 0..64 {
                 let au = encoder.encode_one(picture).unwrap();
-                assert_eq!(au.nals.len(), if frame % 32 == 0 { 4 } else { 1 });
+                assert_eq!(au.nals.len(), if frame % 32 == 0 { 6 } else { 1 });
                 if frame % 32 == 0 {
                     let mut r = nal_reader(&au.nals[0]);
-                    assert_eq!(r.u(24), 0x4d4033);
-                    for expected in [0, 0, 2, 1] {
+                    assert_eq!(r.u(24), 0x640033);
+                    for expected in [0, 1, 0, 0] {
+                        assert_eq!(r.ue(), expected);
+                    }
+                    assert_eq!(r.u(2), 0);
+                    for expected in [0, 2, 1] {
                         assert_eq!(r.ue(), expected);
                     }
                     assert_eq!(r.bit(), 0);
@@ -678,6 +689,11 @@ fn every_access_unit_byte_cap_below_the_coded_size_is_a_prompt_refusal() {
                 start.elapsed() < std::time::Duration::from_secs(1),
                 "cap {cap}"
             );
+            if gop != Gop::AllIntra && (least.saturating_sub(12)..least).contains(&cap) {
+                // Coded without the transform's parameter sets, it would fit.
+                assert!(result.is_ok_and(|size| size <= cap), "cap {cap}");
+                continue;
+            }
             assert_eq!(
                 result,
                 if cap < least {
@@ -1078,9 +1094,9 @@ fn complete_skip_sequence_wraps_frame_numbers_then_resets_at_idr() {
         if !idr {
             assert_eq!(&reader.bytes[reader.at / 8..], [0xcc, 0x80]);
         }
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
         if idr {
-            let sets = [au.nals[0].clone(), au.nals[1].clone(), au.nals[2].clone()];
+            let sets = au.nals[..5].to_vec();
             if let Some(previous) = &parameters {
                 assert_eq!(&sets, previous);
             } else {
@@ -1213,6 +1229,7 @@ fn idr_shortlist_falls_back_to_every_candidate_when_none_is_admitted() {
 #[test]
 fn p_intra_fallback_keeps_every_candidate() {
     p_only();
+    main_profile();
     let mut s = settings(16, 16, 16);
     s.gop = Gop::Fixed { idr_interval: 32 };
     let mut encoder = Encoder::new(s, Limits::default()).unwrap();
@@ -1318,6 +1335,15 @@ fn thread_counts_preserve_streams_reconstruction_and_sequence_rollback() {
     }
 }
 
+fn xorshift_bytes(mut state: u32) -> impl Iterator<Item = u8> {
+    std::iter::repeat_with(move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state >> 24) as u8
+    })
+}
+
 fn slice_qp(nal: &[u8]) -> u8 {
     let mut r = nal_reader(nal);
     r.ue();
@@ -1407,6 +1433,46 @@ fn crf_activity_bands_offsets_clamps_and_quality_order() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn leaving_the_reconstruction_out_keeps_the_stream() {
+    let (width, height) = (64, 48);
+    let mut s = settings(width, height, 26);
+    s.gop = Gop::Fixed { idr_interval: 24 };
+    s.deblocking = Deblocking::Enabled;
+    for threads in [1, 3] {
+        let mut whole = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+        let mut bare = Encoder::with_threads(s, Limits::default(), threads)
+            .unwrap()
+            .without_reconstruction();
+        let mut order = Vec::new();
+        let mut check = |whole: Vec<AccessUnit>, bare: Vec<AccessUnit>| {
+            assert_eq!(whole.len(), bare.len());
+            for (whole, bare) in whole.iter().zip(&bare) {
+                assert_eq!(whole.nals, bare.nals);
+                assert_eq!(whole.presentation, bare.presentation);
+                assert_eq!(whole.reconstruction.len(), width * height * 3 / 2);
+                assert!(bare.reconstruction.is_empty());
+                order.push(whole.presentation);
+            }
+        };
+        for frame in 0..40 {
+            let light = if matches!(frame, 8 | 13 | 18) { 70 } else { 0 };
+            let raw: Vec<u8> = (0..width * height * 3 / 2)
+                .map(|at| ((at % width + frame) / 4 * 23 + at / width / 4 * 41) % 160 + light)
+                .map(|sample| sample as u8)
+                .collect();
+            let picture = raw_picture(&raw, width, height);
+            check(
+                whole.encode(picture).unwrap(),
+                bare.encode(picture).unwrap(),
+            );
+        }
+        check(whole.finish().unwrap(), bare.finish().unwrap());
+        assert_eq!(order.len(), 40);
+        assert!(!order.is_sorted(), "B pictures were coded");
     }
 }
 
@@ -1634,16 +1700,16 @@ fn a_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
                 let mut pps = nal_reader(nal);
                 let id = pps.ue();
                 assert_eq!(pps.ue(), 0);
-                assert_eq!(pps.bit() == 0, id == 1);
+                assert_eq!(pps.bit() == 0, id % 2 == 1);
                 id
             })
             .collect();
-        assert_eq!(au.nals.len(), if idr { 4 } else { 1 });
-        assert_eq!(sets, if idr { vec![0, 1] } else { vec![] });
+        assert_eq!(au.nals.len(), if idr { 6 } else { 1 });
+        assert_eq!(sets, if idr { vec![0, 1, 2, 3] } else { vec![] });
         let mut slice = nal_reader(au.nals.last().unwrap());
         slice.ue();
         slice.ue();
-        assert_eq!(slice.ue(), u32::from(!cabac));
+        assert_eq!(slice.ue(), if cabac { 0 } else { 3 });
         nals.extend(au.nals);
         expected.push(au.reconstruction);
     }
@@ -1847,11 +1913,11 @@ fn every_two_partition_b_type_decodes_to_the_reconstruction_in_both_entropy_code
                     .iter()
                     .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
                     .collect();
-                let pps = u32::from(cavlc);
+                let pps = 3 * u32::from(cavlc);
                 assert_eq!(headers, [(0, (7, pps)), (2, (5, pps)), (1, (6, pps))]);
                 if cavlc {
                     let mut syntax = nal_reader(units[2].nals.last().unwrap());
-                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 1]);
+                    assert_eq!([syntax.ue(), syntax.ue(), syntax.ue()], [0, 6, 3]);
                     syntax.u(4 + syntax::POC_LSB_BITS);
                     assert_eq!(syntax.u(4), 0b1000);
                     syntax.ue();
@@ -1951,7 +2017,7 @@ fn a_b_picture_whose_cabac_macroblock_exceeds_the_limit_is_coded_with_cavlc() {
         .iter()
         .map(|unit| (unit.presentation, slice_header(unit.nals.last().unwrap())))
         .collect();
-    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 1))]);
+    assert_eq!(headers, [(0, (7, 0)), (2, (5, 0)), (1, (6, 3))]);
     assert!(units[1..].iter().all(|unit| unit.nals.len() == 1));
     let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
     let mut expected: Vec<_> = units.iter().collect();
@@ -1998,7 +2064,10 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
-    for kind in [0, 4] {
+    // Where macroblocks choose their transform size, a group past a limit is
+    // coded coarser before it fails.
+    for (kind, main, share) in [(0, true, 1), (4, true, 1), (0, false, 4), (4, false, 4)] {
+        MAIN_PROFILE.set(main);
         let frames: Vec<_> = (0..8)
             .map(|t| moving_frame(kind, width, height, t))
             .collect();
@@ -2017,7 +2086,7 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
                 None => encoder.finish(),
             };
             for coded in 0..units.len() {
-                let allowed = total + units[..coded].iter().map(size).sum::<u64>();
+                let allowed = total + units[..coded].iter().map(size).sum::<u64>() / share;
                 let motion = encoder.previous_motion.clone();
                 encoder.limits.total_bytes = allowed;
                 assert_eq!(run(&mut encoder).unwrap_err(), Error::Limit);
@@ -2045,7 +2114,53 @@ fn a_failed_b_picture_keeps_its_group_waiting_and_changes_no_sequence_state() {
 }
 
 #[test]
+fn a_picture_after_pictures_with_the_8x8_transform_fits_where_it_fits_after_others() {
+    let (width, height) = (48, 48);
+    let mut larger = 0;
+    for case in 0..256 {
+        let mut s = settings(width, height, [10, 14, 20, 26][case % 4]);
+        s.gop = Gop::Fixed { idr_interval: 250 };
+        s.deblocking = Deblocking::Disabled;
+        let mut frames: Vec<_> = (0..2 + case % 3)
+            .map(|t| moving_frame([0, 2, 5, 3][case / 4 % 4], width, height, t))
+            .collect();
+        let noisy = frames.last_mut().unwrap();
+        for (sample, noise) in noisy.iter_mut().zip(xorshift_bytes(case as u32 + 1)) {
+            *sample = sample.saturating_add(noise % (8 + case as u8 % 64));
+        }
+        let encode = |cap: usize| -> Result<Vec<AccessUnit>> {
+            let limits = Limits {
+                access_unit_bytes: cap,
+                ..Limits::default()
+            };
+            let mut encoder = Encoder::with_threads(s, limits, 1)?;
+            let mut units = Vec::new();
+            for raw in &frames {
+                units.extend(encoder.encode(raw_picture(raw, width, height))?);
+            }
+            units.extend(encoder.finish()?);
+            Ok(units)
+        };
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
+        let largest = |units: &[AccessUnit]| units.iter().map(size).max().unwrap();
+        MAIN_PROFILE.set(true);
+        let without = encode(1_000_000);
+        MAIN_PROFILE.set(false);
+        let Ok(without) = without else {
+            continue;
+        };
+        let cap = largest(&without);
+        larger += usize::from(largest(&encode(1_000_000).unwrap()) > cap);
+        let units = encode(cap).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert!(largest(&units) <= cap, "{case}");
+    }
+    assert!(larger > 10, "{larger}");
+}
+
+#[test]
 fn an_earlier_b_picture_failure_wins_over_a_later_one_at_every_worker_count() {
+    // Without a choice of transform size, no coarser attempt follows the first.
+    MAIN_PROFILE.set(true);
     let (width, height) = (96, 64);
     let mut s = settings(width, height, 26);
     s.gop = Gop::Fixed { idr_interval: 32 };
@@ -2293,6 +2408,432 @@ fn changing_frames(steps: &[Step]) -> Vec<Vec<u8>> {
     frames
 }
 
+/// The access units each call returns for `count` pictures that stay the same
+/// except where `lit` shows one other picture, and then for `finish`, after
+/// they decoded to the reconstruction. Units of the calls from `at` on are
+/// capped at `cap` bytes.
+fn flashing(
+    lit: &[usize],
+    count: usize,
+    idr_interval: u32,
+    cap: (usize, usize),
+) -> Vec<Vec<AccessUnit>> {
+    let mut frames = changing_frames(&vec![Step::Same; count - 1]);
+    let flash = changing_frames(&[Step::Flash]).remove(1);
+    for &at in lit {
+        frames[at].clone_from(&flash);
+    }
+    coded_calls(&frames, idr_interval, cap)
+}
+
+/// The access units each call returns for `frames` of 96x64, and then for
+/// `finish`, as in [`flashing`].
+fn coded_calls(
+    frames: &[Vec<u8>],
+    idr_interval: u32,
+    (at, cap): (usize, usize),
+) -> Vec<Vec<AccessUnit>> {
+    let mut s = settings(96, 64, 26);
+    s.gop = Gop::Fixed { idr_interval };
+    let mut encoder = Encoder::with_threads(s, Limits::default(), 2).unwrap();
+    let mut calls = Vec::new();
+    for (index, raw) in frames.iter().enumerate() {
+        if index == at {
+            encoder.limits.access_unit_bytes = cap;
+        }
+        calls.push(encoder.encode(raw_picture(raw, 96, 64)).unwrap());
+    }
+    calls.push(encoder.finish().unwrap());
+    let mut units: Vec<_> = calls.iter().flatten().collect();
+    let nals: Vec<_> = units.iter().flat_map(|unit| unit.nals.clone()).collect();
+    units.sort_by_key(|unit| unit.presentation);
+    let decoded = decoded_pictures(&nals);
+    assert_eq!(decoded.len(), frames.len());
+    for (decoded, unit) in decoded.iter().zip(&units) {
+        assert_eq!(decoded, &unit.reconstruction);
+    }
+    calls
+}
+
+fn unit_size(unit: &AccessUnit) -> usize {
+    unit.nals.iter().map(Vec::len).sum()
+}
+
+fn presentations(units: &[AccessUnit]) -> Vec<u64> {
+    units.iter().map(|unit| unit.presentation).collect()
+}
+
+const UNCAPPED: (usize, usize) = (0, 1_000_000);
+
+/// The reference pictures a decoder holds (clause 8.2.5): the frame_num of
+/// the short-term ones in decoding order, whether there is a long-term one,
+/// and whether MaxLongTermFrameIdx allows one. `delta` is the slice_qp_delta
+/// of the last P or reference B slice.
+#[derive(Default)]
+struct Marked {
+    short: Vec<u32>,
+    long: bool,
+    allowed: bool,
+    delta: i32,
+}
+
+impl Marked {
+    /// Marks a coded slice's picture and those before it, and returns whether
+    /// it becomes the long-term reference picture.
+    fn mark(&mut self, nal: &[u8]) -> bool {
+        if nal[0] == 0x65 {
+            *self = Self {
+                short: vec![0],
+                ..Self::default()
+            };
+            return false;
+        }
+        if nal[0] == 0x01 {
+            return false;
+        }
+        let mut r = nal_reader(nal);
+        assert_eq!(r.ue(), 0);
+        let b = r.ue() == 6;
+        let cabac = r.ue() == 0;
+        let number = r.u(4);
+        assert!(!self.short.contains(&number), "{number} is held");
+        r.u(crate::syntax::POC_LSB_BITS);
+        if b {
+            r.bit();
+        }
+        let active = if r.bit() == 1 { r.ue() + 1 } else { 1 };
+        assert!(active as usize <= self.short.len() + usize::from(self.long));
+        if r.bit() == 1 {
+            loop {
+                match r.ue() {
+                    0 => {
+                        let back = r.ue() + 1;
+                        assert!(self.short.contains(&((number + 16 - back) % 16)));
+                    }
+                    2 => assert!(self.long && r.ue() == 0),
+                    end => {
+                        assert_eq!(end, 3);
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(!b || r.bit() == 0);
+        let mut keeps = false;
+        if r.bit() == 1 {
+            loop {
+                match r.ue() {
+                    1 => {
+                        let gone = (number + 16 - r.ue() - 1) % 16;
+                        let at = self.short.iter().position(|&short| short == gone);
+                        self.short.remove(at.unwrap());
+                    }
+                    2 => {
+                        assert!(self.long && r.ue() == 0);
+                        self.long = false;
+                    }
+                    4 => {
+                        assert_eq!(r.ue(), 1);
+                        self.allowed = true;
+                    }
+                    6 => {
+                        assert!(self.allowed && r.ue() == 0);
+                        keeps = true;
+                    }
+                    end => {
+                        assert_eq!(end, 0);
+                        break;
+                    }
+                }
+            }
+        } else if self.short.len() + usize::from(self.long) == crate::api::REFERENCES {
+            self.short.remove(0);
+        }
+        if cabac {
+            r.ue();
+        }
+        let code = r.ue() as i32;
+        self.delta = if code % 2 == 0 {
+            -code / 2
+        } else {
+            code / 2 + 1
+        };
+        if keeps {
+            self.long = true;
+        } else {
+            self.short.push(number);
+        }
+        assert!(self.short.len() + usize::from(self.long) <= crate::api::REFERENCES);
+        keeps
+    }
+}
+
+/// The units of `calls` with their output positions, sizes and whether they
+/// hold a P picture.
+fn coded(calls: &[Vec<AccessUnit>]) -> Vec<(u64, usize, bool)> {
+    let units = calls.iter().flatten();
+    units
+        .map(|unit| {
+            let nal = unit.nals.last().unwrap();
+            let p = nal[0] != 0x65 && nal[0] != 0x01 && {
+                let mut r = nal_reader(nal);
+                r.ue();
+                r.ue() == 5
+            };
+            (unit.presentation, unit_size(unit), p)
+        })
+        .collect()
+}
+
+#[test]
+fn a_repeated_flash_is_kept_beside_the_other_reference_pictures_once_the_light_returns() {
+    let calls = flashing(&[3, 8, 13, 14, 19], 23, 32, UNCAPPED);
+    // The first flash is a B picture. The second waits beside the pictures
+    // held, which are coded with it once the picture after it arrives. That
+    // one is a P picture.
+    assert_eq!(presentations(&calls[6]), [4, 3]);
+    assert_eq!(presentations(&calls[8]), []);
+    assert_eq!(presentations(&calls[9]), [7, 5, 6, 8, 9]);
+    let first = unit_size(&calls[9][3]);
+    assert!(first > 300);
+    // Later flashes are predicted from it, also two in a row.
+    assert_eq!(presentations(&calls[14]), []);
+    let units = coded(&calls);
+    for at in [8, 13, 14, 19] {
+        let &(_, size, p) = units.iter().find(|unit| unit.0 == at).unwrap();
+        assert!(p && (at == 8 || size * 8 < first), "{at}: {size}");
+    }
+    // One picture alone has the middle B picture's QP, and two do not.
+    let mut held = Marked::default();
+    let mut deltas = Vec::new();
+    for unit in calls.iter().flatten() {
+        if held.mark(unit.nals.last().unwrap()) {
+            deltas.push((unit.presentation, held.delta));
+        }
+    }
+    assert_eq!(deltas, [(8, 5), (13, 0), (14, 0), (19, 5)]);
+}
+
+#[test]
+fn a_flash_kept_after_a_light_that_stayed_on_is_there_for_the_next_one() {
+    let lit: Vec<_> = [3].into_iter().chain(8..14).chain([20, 27]).collect();
+    let calls = flashing(&lit, 32, 60, UNCAPPED);
+    let mut held = Marked::default();
+    let mut kept = Vec::new();
+    for unit in calls.iter().flatten() {
+        let keeps = held.mark(unit.nals.last().unwrap());
+        assert!(keeps || held.long != kept.is_empty(), "{kept:?}");
+        if keeps {
+            kept.push(unit.presentation);
+        }
+    }
+    assert_eq!(kept, [20, 27]);
+}
+
+#[test]
+fn a_light_that_stays_on_is_predicted_from_the_flash_kept_and_releases_it() {
+    let lit: Vec<_> = [3, 8].into_iter().chain(13..24).chain([36, 41]).collect();
+    let calls = flashing(&lit, 50, 60, UNCAPPED);
+    // Three pictures wait, and the fourth shows that the light stays on.
+    for call in &calls[13..16] {
+        assert_eq!(presentations(call), []);
+    }
+    assert!(!calls[16].is_empty());
+    let mut held = Marked::default();
+    let mut long = Vec::new();
+    for unit in calls.iter().flatten() {
+        let before = held.long;
+        held.mark(unit.nals.last().unwrap());
+        if held.long != before {
+            long.push((unit.presentation, held.long));
+        }
+    }
+    let [(8, true), (from, false), (again, true)] = long[..] else {
+        panic!("{long:?}");
+    };
+    assert!((13..17).contains(&from) && [36, 41].contains(&again));
+    let units = coded(&calls);
+    let light = units.iter().filter(|unit| (13..24).contains(&unit.0));
+    assert!(light.map(|unit| unit.1).max() < Some(100), "{units:?}");
+}
+
+#[test]
+fn a_picture_unlike_the_flash_before_it_ends_the_wait() {
+    let mut frames = changing_frames(&[Step::Same; 18]);
+    let flash = changing_frames(&[Step::Flash]).remove(1);
+    for at in [3, 8, 14] {
+        frames[at].clone_from(&flash);
+    }
+    frames[15] = changing_frames(&[Step::Cut, Step::Flash]).remove(2);
+    let calls = coded_calls(&frames, 32, UNCAPPED);
+    let first = calls[14..]
+        .iter()
+        .flatten()
+        .find(|unit| unit.presentation > 13);
+    assert!(first.unwrap().presentation > 14);
+}
+
+#[test]
+fn a_flash_over_a_pan_is_predicted_from_where_the_last_one_was() {
+    let frames: Vec<_> = (0..24)
+        .map(|at| {
+            let mut frame = vec![128; 96 * 64 * 3 / 2];
+            for (p, sample) in frame[..96 * 64].iter_mut().enumerate() {
+                let (x, y) = ((p % 96 + at * 2) as f32, (p / 96) as f32);
+                let wave = (x * 0.31 + y * 0.17).sin() + (x * 0.11 - y * 0.23).sin();
+                let level = if [3, 9, 15].contains(&at) {
+                    190.0
+                } else {
+                    80.0
+                };
+                *sample = (level + wave * 30.0) as u8;
+            }
+            frame
+        })
+        .collect();
+    let units: Vec<_> = coded_calls(&frames, 32, UNCAPPED)
+        .into_iter()
+        .flatten()
+        .collect();
+    let size = |at| unit_size(units.iter().find(|unit| unit.presentation == at).unwrap());
+    assert!(size(15) * 2 < size(9));
+}
+
+#[test]
+fn a_flash_too_large_as_a_reference_picture_is_a_b_picture() {
+    let kept = unit_size(&flashing(&[3, 8], 18, 32, UNCAPPED)[9][3]);
+    let calls = flashing(&[3, 8], 18, 32, (8, kept - 7));
+    // The groups are those of a flash that did not repeat.
+    assert_eq!(presentations(&calls[8]), []);
+    assert_eq!(presentations(&calls[9]), [6, 5]);
+    assert_eq!(presentations(&calls[10]), [10, 8, 7, 9]);
+}
+
+#[test]
+fn flashes_kept_at_any_point_of_a_sequence_decode_to_the_reconstruction() {
+    let mut kept = 0;
+    for idr_interval in [7, 12, 32] {
+        for dark in 1..=6 {
+            for light in 1..=4 {
+                for start in 0..3 {
+                    let lit: Vec<_> = (0..34)
+                        .filter(|at| (at + start) % (dark + light) >= dark)
+                        .collect();
+                    // The stream ends dark or lit.
+                    for count in [31, 34] {
+                        let lit: Vec<_> = lit.iter().copied().filter(|&at| at < count).collect();
+                        let calls = flashing(&lit, count, idr_interval, UNCAPPED);
+                        let mut held = Marked::default();
+                        for unit in calls.iter().flatten() {
+                            kept += usize::from(held.mark(unit.nals.last().unwrap()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept > 300, "{kept}");
+}
+
+/// Asserts that the nearest earlier reference picture of no B picture in
+/// output order is the long-term one, and returns how often one was kept.
+fn no_b_picture_starts_from_the_flash<'a>(
+    units: impl IntoIterator<Item = &'a AccessUnit>,
+) -> usize {
+    let mut held = Marked::default();
+    let (mut kept, mut flash) = (0, None);
+    let mut references = Vec::new();
+    for unit in units {
+        let nal = unit.nals.last().unwrap();
+        let at = unit.presentation;
+        let mut r = nal_reader(nal);
+        r.ue();
+        if r.ue() == 6 {
+            let before = references.iter().filter(|&&other| other < at).max();
+            assert!(before.is_none() || before != flash.as_ref(), "{at}");
+        }
+        if nal[0] != 0x01 {
+            references.push(at);
+        }
+        if held.mark(nal) {
+            flash = Some(at);
+            kept += 1;
+        } else if !held.long {
+            flash = None;
+        }
+    }
+    kept
+}
+
+#[test]
+fn the_picture_after_a_kept_flash_is_a_p_picture() {
+    let mut kept = 0;
+    for idr_interval in [12, 32] {
+        for dark in 2..=7 {
+            for light in 1..=3 {
+                for start in 0..4 {
+                    let lit: Vec<_> = (0..36)
+                        .filter(|at| (at + start) % (dark + light) >= dark)
+                        .collect();
+                    let calls = flashing(&lit, 36, idr_interval, UNCAPPED);
+                    kept += no_b_picture_starts_from_the_flash(calls.iter().flatten());
+                }
+            }
+        }
+    }
+    assert!(kept > 100, "{kept}");
+}
+
+#[test]
+fn the_oldest_reference_picture_goes_before_its_frame_num_comes_round() {
+    let mut seed = 7u64;
+    let mut fill = |frame: &mut [u8], blocks: std::ops::Range<usize>| {
+        for block in blocks {
+            for p in 0..256 {
+                seed = seed
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let (x, y) = (block % 6 * 16 + p % 16, block / 6 * 16 + p / 16);
+                frame[y * 96 + x] = 20 + ((seed >> 33) % 200) as u8;
+            }
+        }
+        (seed >> 40) as usize
+    };
+    let mut scene = vec![128; 96 * 64 * 3 / 2];
+    fill(&mut scene, 0..24);
+    let mut light = scene.clone();
+    let mut next = fill(&mut light, 0..24);
+    let mut kept = 0;
+    for rounds in 0..7 {
+        // After each three lit pictures one light stays on: d and x show the
+        // scene with other blocks of their own, and y changes it.
+        let pattern = format!("aaaLy{}yyyyyyyyyyyy", "LLLdLxy".repeat(rounds));
+        let frames: Vec<_> = pattern
+            .bytes()
+            .map(|at| {
+                let mut frame = scene.clone();
+                match at {
+                    b'L' => frame.clone_from(&light),
+                    b'd' => next = fill(&mut frame, 0..3),
+                    b'x' => next = fill(&mut frame, 3..6),
+                    b'y' => {
+                        let block = 8 + next % 12;
+                        next = fill(&mut scene, block..block + 1);
+                        frame.clone_from(&scene);
+                    }
+                    _ => {}
+                }
+                frame
+            })
+            .collect();
+        let mut held = Marked::default();
+        for unit in coded_calls(&frames, 250, UNCAPPED).iter().flatten() {
+            kept += usize::from(held.mark(unit.nals.last().unwrap()));
+        }
+    }
+    assert!(kept > 40, "{kept}");
+}
+
 #[test]
 fn b_runs_grow_to_three_while_little_changes() {
     use Step::{Cut, Flash, Patch, Same};
@@ -2394,30 +2935,34 @@ fn a_failed_split_of_a_waiting_run_changes_no_sequence_state() {
         Some(raw) => encoder.encode(raw_picture(raw, 96, 64)),
         None => encoder.finish(),
     };
-    let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
-    let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
-    let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
-    let (mut total, mut splits) = (0, 0);
-    for t in 0..=frames.len() {
-        let expected = call(&mut control, t).unwrap();
-        if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
-            splits += 1;
+    for (main, share) in [(true, 1), (false, 4)] {
+        MAIN_PROFILE.set(main);
+        let mut control = Encoder::with_threads(s, Limits::default(), 1).unwrap();
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 3).unwrap();
+        let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>() as u64;
+        let (mut total, mut splits) = (0, 0);
+        for t in 0..=frames.len() {
+            let expected = call(&mut control, t).unwrap();
+            if expected.first().is_some_and(|u| u.presentation < t as u64) && t < frames.len() {
+                splits += 1;
+            }
+            for coded in 0..expected.len() {
+                encoder.limits.total_bytes =
+                    total + expected[..coded].iter().map(size).sum::<u64>() / share;
+                assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
+                encoder.limits.total_bytes = Limits::default().total_bytes;
+            }
+            let units = call(&mut encoder, t).unwrap();
+            assert_eq!(units.len(), expected.len());
+            for (a, b) in units.iter().zip(&expected) {
+                assert_eq!(a.nals, b.nals);
+                assert_eq!(a.reconstruction, b.reconstruction);
+                assert_eq!(a.presentation, b.presentation);
+                total += size(a);
+            }
         }
-        for coded in 0..expected.len() {
-            encoder.limits.total_bytes = total + expected[..coded].iter().map(size).sum::<u64>();
-            assert_eq!(call(&mut encoder, t).unwrap_err(), Error::Limit);
-            encoder.limits.total_bytes = Limits::default().total_bytes;
-        }
-        let units = call(&mut encoder, t).unwrap();
-        assert_eq!(units.len(), expected.len());
-        for (a, b) in units.iter().zip(&expected) {
-            assert_eq!(a.nals, b.nals);
-            assert_eq!(a.reconstruction, b.reconstruction);
-            assert_eq!(a.presentation, b.presentation);
-            total += size(a);
-        }
+        assert!(splits > 0);
     }
-    assert!(splits > 0);
 }
 
 #[test]
@@ -2514,6 +3059,7 @@ fn a_longer_b_run_with_a_picture_past_the_access_unit_limit_is_coded_as_shorter_
 
 #[test]
 fn a_group_whose_shorter_ones_hold_a_picture_past_the_access_unit_limit_is_coded_whole() {
+    main_profile();
     use Step::{Cut, Flash, Same};
     let size = |unit: &AccessUnit| unit.nals.iter().map(Vec::len).sum::<usize>();
     let order = |units: &[AccessUnit]| units.iter().map(|u| u.presentation).collect::<Vec<_>>();

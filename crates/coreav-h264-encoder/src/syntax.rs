@@ -7,10 +7,18 @@ use crate::{
 };
 
 pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
-    w.u(8, 77)?;
-    w.u(8, 0x40)?;
+    let high = e.sizes_transform();
+    w.u(8, if high { 100 } else { 77 })?;
+    w.u(8, if high { 0 } else { 0x40 })?;
     w.u(8, 51)?;
     w.ue(0)?;
+    if high {
+        w.ue(1)?;
+        w.ue(0)?;
+        w.ue(0)?;
+        w.flag(false)?;
+        w.flag(false)?;
+    }
     w.ue(0)?;
     let reorders = e.reorders() != 0;
     if reorders {
@@ -103,8 +111,10 @@ pub(crate) fn sps(w: &mut Bits, e: &Encoder) -> Result<()> {
 pub(crate) const POC_LSB_BITS: u32 = 5;
 const _: () = assert!(3 * (crate::api::B_PICTURES as u32 + 1) < 1 << (POC_LSB_BITS - 1));
 
-pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
-    w.ue(pps_id(cabac))?;
+/// The picture parameter set for slices with or without CABAC and the 8x8
+/// transform.
+pub(crate) fn pps(w: &mut Bits, e: &Encoder, cabac: bool, eight: bool) -> Result<()> {
+    w.ue(pps_id(e, cabac, eight))?;
     w.ue(0)?;
     w.flag(cabac)?;
     w.flag(false)?;
@@ -116,9 +126,24 @@ pub(crate) fn pps(w: &mut Bits, cabac: bool) -> Result<()> {
     w.se(0)?;
     w.se(0)?;
     w.se(0)?;
+    w.flag(filter_control(e, cabac, eight))?;
     w.flag(true)?;
-    w.flag(true)?;
-    w.flag(false)
+    w.flag(false)?;
+    if eight {
+        w.flag(true)?;
+        w.flag(false)?;
+        w.se(0)?;
+    }
+    Ok(())
+}
+
+/// How a P picture becomes the only long-term reference picture, with
+/// LongTermFrameIdx 0, in place of the one before it (clause 8.2.5.4).
+#[derive(Clone, Copy)]
+pub(crate) struct Keep {
+    /// There is a long-term reference picture before it, and list 0 is
+    /// modified to start with that picture (clause 8.2.4.3.2).
+    pub(crate) first: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -136,6 +161,13 @@ pub(crate) struct Slice {
     /// marked unused for reference after decoding (clauses 8.2.4.3.1 and
     /// 8.2.5.4.1).
     pub(crate) release: bool,
+    /// A P slice whose picture becomes the long-term reference picture.
+    pub(crate) keep: Option<Keep>,
+    /// How many frame_num values back the short-term reference picture is
+    /// that a P slice marks unused for reference.
+    pub(crate) dropped: Option<u8>,
+    /// The long-term reference picture is marked unused for reference.
+    pub(crate) forget: bool,
     /// The number of active entries in each reference picture list.
     pub(crate) active: [u8; 2],
     pub(crate) id: u32,
@@ -150,6 +182,8 @@ pub(crate) struct Slice {
     /// pictures coded together, and [`Brightness::Shifted`] only where their
     /// reference picture shifts the way the one before it changed.
     pub(crate) brightness: Brightness,
+    /// The picture parameter set allows the 8x8 transform.
+    pub(crate) eight: bool,
 }
 
 impl Slice {
@@ -167,8 +201,23 @@ impl Slice {
     }
 }
 
-fn pps_id(cabac: bool) -> u32 {
-    u32::from(!cabac)
+/// The parameter set of a slice coded with or without CABAC and the 8x8
+/// transform. Where the sequence may use that transform, a CAVLC slice without
+/// it has the header it has in other sequences, so its bytes are the same.
+fn pps_id(e: &Encoder, cabac: bool, eight: bool) -> u32 {
+    match (cabac, e.sizes_transform(), eight) {
+        (true, false, _) | (true, true, true) => 0,
+        (false, false, _) | (false, true, false) => 1,
+        (true, true, false) => 2,
+        (false, true, true) => 3,
+    }
+}
+
+/// Whether slice headers name the deblocking filter. Those of a CABAC slice
+/// without the 8x8 transform do so only to disable it, which makes up for
+/// their longer pic_parameter_set_id.
+fn filter_control(e: &Encoder, cabac: bool, eight: bool) -> bool {
+    pps_id(e, cabac, eight) != 2 || e.settings.deblocking == Deblocking::Disabled
 }
 
 /// The slice header; pic_order_cnt_lsb is present when the sequence may
@@ -182,7 +231,7 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
     } else {
         5
     })?;
-    w.ue(pps_id(cabac))?;
+    w.ue(pps_id(e, cabac, slice.eight))?;
     w.u(4, u64::from(slice.frame_num))?;
     if slice.idr {
         w.ue(slice.id)?;
@@ -206,10 +255,17 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
                 w.ue(u32::from(second.max(1) - 1))?;
             }
         }
-        w.flag(slice.release)?;
+        let first = slice.keep.is_some_and(|keep| keep.first);
+        w.flag(slice.release || first)?;
+        if first {
+            w.ue(2)?;
+            w.ue(0)?;
+        }
         if slice.release {
             w.ue(0)?;
             w.ue(1)?;
+        }
+        if slice.release || first {
             w.ue(3)?;
         }
         if slice.b {
@@ -220,10 +276,28 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.flag(false)?;
         w.flag(false)?;
     } else if slice.reference {
-        w.flag(slice.release)?;
+        let marks =
+            slice.release || slice.keep.is_some() || slice.dropped.is_some() || slice.forget;
+        w.flag(marks)?;
         if slice.release {
             w.ue(1)?;
             w.ue(0)?;
+        }
+        if let Some(back) = slice.dropped {
+            w.ue(1)?;
+            w.ue(u32::from(back.saturating_sub(1)))?;
+        }
+        if slice.keep.is_some() {
+            w.ue(4)?;
+            w.ue(1)?;
+            w.ue(6)?;
+            w.ue(0)?;
+        }
+        if slice.forget {
+            w.ue(2)?;
+            w.ue(0)?;
+        }
+        if marks {
             w.ue(0)?;
         }
     }
@@ -231,6 +305,9 @@ pub(crate) fn slice(w: &mut Bits, e: &Encoder, slice: Slice, cabac: bool) -> Res
         w.ue(0)?;
     }
     w.se(i32::from(slice.qp) - 26)?;
+    if !filter_control(e, cabac, slice.eight) {
+        return Ok(());
+    }
     match e.settings.deblocking {
         Deblocking::Disabled => w.ue(1),
         Deblocking::Enabled => {

@@ -83,14 +83,16 @@ pub(crate) struct Reference {
     planes: Vec<u8>,
     quarter: [[Range<usize>; 2]; 16],
     chroma_planes: [Vec<u8>; 2],
+    /// The picture's frame_num.
+    pub(crate) number: u8,
 }
 
 /// Where [`Reference::luma`] finds one block's samples for each vector.
 pub(super) struct LumaOffsets<'a> {
-    origin: [i32; 2],
-    last: [i32; 2],
+    pub(super) origin: [i32; 2],
+    pub(super) last: [i32; 2],
     stride: usize,
-    quarter: &'a [[Range<usize>; 2]; 16],
+    pub(super) quarter: &'a [[Range<usize>; 2]; 16],
 }
 
 impl LumaOffsets<'_> {
@@ -142,6 +144,7 @@ impl Reference {
                     })
                 }),
                 chroma_planes: [zeros(chroma.len())?, zeros(chroma.len())?],
+                number: 0,
             },
         })
     }

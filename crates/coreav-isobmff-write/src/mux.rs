@@ -25,7 +25,7 @@ use crate::boxes::Node;
 use crate::copy::{COPY_BUFFER, Window};
 use crate::moov::{
     CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, overflow,
-    rescale, write_head,
+    rescale, write_head, write_readable_head,
 };
 use crate::tables::Tables;
 use crate::{CopiedAudioBitRate, ExtractError};
@@ -74,6 +74,9 @@ pub enum TrackMedia {
     },
     /// A QuickTime timecode track (handler `tmcd`, `nmhd`).
     Timecode,
+    /// A QuickTime text track with the chapters of the others (handler
+    /// `text`, `gmhd`).
+    Chapters,
 }
 
 /// A box written into the output as given: its type and payload. The
@@ -201,6 +204,7 @@ pub struct Muxer {
     table_limit: u64,
     table_used: u64,
     round_delays: bool,
+    readable_timescale: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -220,6 +224,7 @@ impl Muxer {
             table_limit: limits.max_table_bytes,
             table_used: 0,
             round_delays: false,
+            readable_timescale: false,
             written: false,
         })
     }
@@ -357,6 +362,16 @@ impl Muxer {
         Ok(())
     }
 
+    /// Adds to `track` a reference of this type to the track `to`.
+    pub(crate) fn refer(&mut self, track: usize, kind: [u8; 4], to: usize) -> Result<(), Error> {
+        self.open()?;
+        let id = u32::try_from(to).ok().and_then(|i| i.checked_add(1));
+        let id = id.ok_or_else(overflow)?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        refer(&mut t.header.boxes, kind, id);
+        Ok(())
+    }
+
     /// Sets the boxes written at the end of a track's sample table box.
     pub fn set_sample_table_boxes(
         &mut self,
@@ -385,6 +400,11 @@ impl Muxer {
         }
         self.movie.timescale = timescale;
         Ok(())
+    }
+
+    /// Halves the movie timescale in the head if FFmpeg cannot read it.
+    pub(crate) fn readable_timescale(&mut self) {
+        self.readable_timescale = true;
     }
 
     pub(crate) fn movie_timescale(&self) -> u32 {
@@ -528,11 +548,12 @@ impl Muxer {
         }
         self.written = true;
         for track in &mut self.tracks {
-            if track.header.media == TrackMedia::Timecode {
-                // Its one sample comes first, before any priming: as many
-                // seconds ahead in every clock, so that several keep the
-                // order of their tracks.
-                track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
+            if matches!(
+                track.header.media,
+                TrackMedia::Timecode | TrackMedia::Chapters
+            ) {
+                // Its samples come before any priming.
+                track.tables.decode_start = crate::chapters::first(track.header.timescale);
             } else if self.chunking == Chunking::Packets {
                 track.tables.decode_start = crate::moov::edited_decode_start(
                     &track.header.edits,
@@ -591,8 +612,12 @@ impl Muxer {
                         volume,
                     },
                 ),
-                TrackMedia::Timecode => (
-                    Media::Timecode,
+                TrackMedia::Timecode | TrackMedia::Chapters => (
+                    if h.media == TrackMedia::Timecode {
+                        Media::Timecode
+                    } else {
+                        Media::Chapters
+                    },
                     TrackFlags {
                         flags: h.flags,
                         layer: h.layer,
@@ -625,23 +650,24 @@ impl Muxer {
             });
         }
         let brands: Vec<&[u8; 4]> = self.file_type.compatible.iter().map(|b| &b.0).collect();
-        let head = write_head(
-            out,
-            ftyp_minor(&self.file_type.major.0, self.file_type.minor, &brands),
-            &MovieBox {
-                timescale: movie_timescale,
-                created: self.movie.creation_time,
-                modified: None,
-                duration: movie_duration,
-                extra: copied(&self.movie.boxes),
-            },
-            boxes,
-            if self.chunking == Chunking::Packets {
-                Ties::TrackOrder
-            } else {
-                Ties::SmallerFirst
-            },
-        )?;
+        let ftyp = ftyp_minor(&self.file_type.major.0, self.file_type.minor, &brands);
+        let movie = MovieBox {
+            timescale: movie_timescale,
+            created: self.movie.creation_time,
+            modified: None,
+            duration: movie_duration,
+            extra: copied(&self.movie.boxes),
+        };
+        let ties = if self.chunking == Chunking::Packets {
+            Ties::TrackOrder
+        } else {
+            Ties::SmallerFirst
+        };
+        let head = if self.readable_timescale {
+            write_readable_head(out, ftyp, movie, boxes, ties)?
+        } else {
+            write_head(out, ftyp, &movie, boxes, ties)?
+        };
         Ok(Head {
             data_start: head.0,
             data_bytes: head.1,
@@ -671,6 +697,18 @@ impl Muxer {
             Ties::SmallerFirst
         };
         interleave(&tables, ties, |track, chunk| f(track, chunk.samples))
+    }
+}
+
+/// Adds a reference to the track `id` to the one `tref` box of `boxes`.
+pub(crate) fn refer(boxes: &mut Vec<RawBox>, kind: [u8; 4], id: u32) {
+    let mut reference = [&[0, 0, 0, 12][..], &kind, &id.to_be_bytes()].concat();
+    match boxes.iter_mut().find(|b| b.kind.0 == *b"tref") {
+        Some(references) => references.payload.append(&mut reference),
+        None => boxes.push(RawBox {
+            kind: FourCc(*b"tref"),
+            payload: reference,
+        }),
     }
 }
 

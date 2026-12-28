@@ -24,6 +24,10 @@ pub struct Params {
     pub frame_mbs_only: bool,
     /// The picture size less the conformance crop.
     pub size: Option<(u32, u32)>,
+    /// The picture size before that crop (H.265).
+    pub coded: Option<(u32, u32)>,
+    /// Whether the crop keeps the top left corner (H.264).
+    pub corner: bool,
     /// `aspect_ratio_idc` resolved to a sample aspect ratio, when stored.
     pub sar: Option<(u32, u32)>,
     /// The VUI's `num_units_in_tick` and `time_scale` (H.264), when
@@ -350,6 +354,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
     let height_mbs = height_units.checked_mul(if p.frame_mbs_only { 1 } else { 2 })?;
     let mut width = width_mbs.checked_mul(16)?;
     let mut height = height_mbs.checked_mul(16)?;
+    p.corner = true;
     if bits.flag()? {
         let (l, r, t, b) = (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?);
         let (cx, cy) = match p.chroma_format {
@@ -358,6 +363,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
             _ => (1, 1),
         };
         let cy = cy * if p.frame_mbs_only { 1 } else { 2 };
+        p.corner = l == 0 && t == 0;
         width = width.checked_sub(l.checked_add(r)?.checked_mul(cx)?)?;
         height = height.checked_sub(t.checked_add(b)?.checked_mul(cy)?)?;
     }
@@ -520,93 +526,6 @@ pub fn first_h264_sps<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Option<Pa
     nals.into_iter()
         .filter(|n| n.first().is_some_and(|b| b & 0x1F == 7))
         .find_map(h264_sps)
-}
-
-fn skip_profile_tier_level(bits: &mut Bits, max_sub_layers_minus1: u32) -> Option<()> {
-    bits.skip(88)?;
-    bits.skip(8)?;
-    let mut present = Vec::new();
-    for _ in 0..max_sub_layers_minus1 {
-        present.push((bits.flag()?, bits.flag()?));
-    }
-    if max_sub_layers_minus1 > 0 {
-        for _ in max_sub_layers_minus1..8 {
-            bits.skip(2)?;
-        }
-    }
-    for (profile, level) in present {
-        if profile {
-            bits.skip(88)?;
-        }
-        if level {
-            bits.skip(8)?;
-        }
-    }
-    Some(())
-}
-
-/// Reads an H.265 sequence parameter set NAL unit (two header bytes
-/// included), up to the reorder depth.
-pub fn hevc_sps(nal: &[u8]) -> Option<Params> {
-    if (nal.first()? >> 1) & 0x3F != 33 {
-        return None;
-    }
-    let data = rbsp(nal.get(2..)?);
-    let mut bits = Bits::new(&data);
-    bits.skip(4)?;
-    let max_sub_layers_minus1 = bits.bits(3)?;
-    if max_sub_layers_minus1 > 6 {
-        return None;
-    }
-    bits.skip(1)?;
-    skip_profile_tier_level(&mut bits, max_sub_layers_minus1)?;
-    bits.ue()?;
-    let mut p = Params {
-        chroma_format: bits.ue()?,
-        ..Params::default()
-    };
-    if p.chroma_format > 3 {
-        return None;
-    }
-    if p.chroma_format == 3 {
-        bits.skip(1)?;
-    }
-    let mut width = bits.ue()?;
-    let mut height = bits.ue()?;
-    if bits.flag()? {
-        let (l, r, t, b) = (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?);
-        let (cx, cy) = match p.chroma_format {
-            1 => (2, 2),
-            2 => (2, 1),
-            _ => (1, 1),
-        };
-        width = width.checked_sub(l.checked_add(r)?.checked_mul(cx)?)?;
-        height = height.checked_sub(t.checked_add(b)?.checked_mul(cy)?)?;
-    }
-    p.size = Some((width, height));
-    p.bit_depth = bits.ue()?.checked_add(8)?;
-    bits.ue()?;
-    bits.ue()?;
-    let ordering_all = bits.flag()?;
-    let first = if ordering_all {
-        0
-    } else {
-        max_sub_layers_minus1
-    };
-    for _ in first..=max_sub_layers_minus1 {
-        bits.ue()?;
-        // At most 16 frames wait (H.264 A.3.1, H.265 A.4.2).
-        p.reorder = Some(bits.ue()?).filter(|n| *n <= 16);
-        bits.ue()?;
-    }
-    Some(p)
-}
-
-/// The first H.265 SPS among `nals`.
-pub fn first_hevc_sps<'a>(nals: impl IntoIterator<Item = &'a [u8]>) -> Option<Params> {
-    nals.into_iter()
-        .filter(|n| n.first().is_some_and(|b| (b >> 1) & 0x3F == 33))
-        .find_map(hevc_sps)
 }
 
 /// What an `av1C` record says: bit depth, monochrome and chroma

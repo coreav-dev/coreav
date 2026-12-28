@@ -2586,6 +2586,120 @@ fn ffmpeg_libx264_crop_matches_the_oracle() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An `-s` with the size that the container states cuts the frames of an encode
+/// to it, in every pixel format that a decoder of the build gives. An odd size
+/// leaves the frames of another decoder than the native one whole. Raw video
+/// and images from such a decoder go to FFmpeg, which scales them.
+#[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
+#[test]
+fn ffmpeg_cuts_every_pixel_format_to_the_container_size() {
+    let Some(tools) = tools() else { return };
+    let dir = dir("container-size");
+    let run = |command: &mut Command| {
+        bounded::output(command, None, std::time::Duration::from_secs(90)).unwrap()
+    };
+    let successful = |command: &mut Command| {
+        let result = run(command);
+        assert!(result.status.success(), "{result:?}");
+    };
+    let formats = [
+        "yuv420p",
+        "gray",
+        "yuv422p",
+        "yuv444p",
+        "yuv420p10le",
+        "yuv422p10le",
+        "yuv444p10le",
+        "gray10le",
+    ];
+    let native = cfg!(feature = "ffmpeg-fallback").then_some(formats.len());
+    for format in &formats[..native.unwrap_or(2)] {
+        let whole = dir.join(format!("{format}.mp4"));
+        successful(
+            Command::new(&tools.ffmpeg)
+                .args(["-v", "error", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=192x152:rate=25:duration=0.2")
+                .args(["-c:v", "libx264", "-pix_fmt", format])
+                .arg(&whole),
+        );
+        let entry = std::fs::read(&whole).unwrap();
+        let at = entry.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+        for (width, height) in [(192u16, 144u16), (180, 144), (191, 144)] {
+            let source = dir.join(format!("{format}-{width}.mp4"));
+            let mut bytes = entry.clone();
+            bytes[at + 28..at + 30].copy_from_slice(&width.to_be_bytes());
+            bytes[at + 30..at + 32].copy_from_slice(&height.to_be_bytes());
+            std::fs::write(&source, bytes).unwrap();
+            let size = format!("{width}x{height}");
+            let encode = |output: &Path, fallback: &Path| {
+                run(Command::new(bin())
+                    .args(["ffmpeg", "-y", "-i"])
+                    .arg(&source)
+                    .args(["-s", &size])
+                    .arg(output)
+                    .env("COREAV_FFMPEG", &tools.ffmpeg)
+                    .env("COREAV_FALLBACK", fallback))
+            };
+            let sized = |output: &Path| encode(output, Path::new(NO_FALLBACK));
+            let native = cfg!(feature = "native-h264") && ["yuv420p", "gray"].contains(format);
+            let (raw, expected) = (dir.join("sized.yuv"), dir.join("expected.yuv"));
+            let _ = std::fs::remove_file(&raw);
+            let result = sized(&raw);
+            if native {
+                assert!(result.status.success(), "{format} {width}: {result:?}");
+                successful(
+                    Command::new(&tools.ffmpeg)
+                        .args(["-v", "error", "-y", "-i"])
+                        .arg(&whole)
+                        .args(["-vf", &format!("crop={width}:{height}:0:0:exact=1")])
+                        .arg(&expected),
+                );
+            } else {
+                for output in [&raw, &dir.join("sized.png")] {
+                    let result = sized(output);
+                    assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
+                    assert!(!output.exists(), "{format} {width}");
+                }
+                let result = encode(&raw, &tools.ffmpeg);
+                assert!(result.status.success(), "{format} {width}: {result:?}");
+                successful(
+                    Command::new(&tools.ffmpeg)
+                        .args(["-v", "error", "-y", "-i"])
+                        .arg(&source)
+                        .args(["-s", &size])
+                        .arg(&expected),
+                );
+            }
+            assert!(
+                std::fs::read(&raw).unwrap() == std::fs::read(&expected).unwrap(),
+                "{format} {width}: other pixels"
+            );
+            for name in ["sized.mp4", "sized.m3u8"] {
+                let output = dir.join(name);
+                let result = sized(&output);
+                if width % 2 != 0 && native {
+                    assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
+                    continue;
+                }
+                assert!(result.status.success(), "{format} {width}: {result:?}");
+                let expected = if width % 2 == 0 {
+                    (width, height)
+                } else {
+                    (192, 152)
+                };
+                let shown = probe_json(&tools, &["-show_entries", "stream=width,height"], &output);
+                let stream = &shown["streams"][0];
+                assert_eq!(
+                    (stream["width"].as_u64(), stream["height"].as_u64()),
+                    (Some(expected.0.into()), Some(expected.1.into())),
+                    "{format} {name}"
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The audio of `path` as `ffmpeg` decodes it: 16-bit samples at 48 kHz,
 /// with the edit list applied; and what it printed.
 fn decoded_audio(tools: &Tools, path: &Path) -> (Vec<u8>, String) {

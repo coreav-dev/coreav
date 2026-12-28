@@ -449,8 +449,8 @@ describe. With it on:
 - an H.264 or HEVC unit is listed as soon as the start of the next one
   shows where it ends, with no runs: the units after the first one of a
   PES packet take no time and no position, as `ffprobe` reports them
-  (placing a second field is `coreav ffprobe`'s, from the picture's own
-  syntax). `Packet::stream_id` remains the identifier of the PES packet
+  (placing a picture by the delays that its timing message states is
+  `coreav ffprobe`'s, `docs/design/compat-cli.md`). `Packet::stream_id` remains the identifier of the PES packet
   where the unit starts, as on the default listing;
 - an AAC frame (ADTS or LOAS) a PES packet does not time falls on a grid
   of frames counted from time zero (the base taken to the nearest whole frame of

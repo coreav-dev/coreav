@@ -136,6 +136,30 @@ mod tests {
     }
 
     #[test]
+    fn settled_frames_come_before_the_failure() {
+        let info = DecoderInfo {
+            backend: BackendKind::Native,
+            isolation: Isolation::InProcess,
+            decoder: "terminal fixture".into(),
+        };
+        let error = Error::new(ErrorKind::InvalidData, "latched failure");
+        let mut checked = Checked {
+            decoder: None,
+            info,
+            limits: Limits::default(),
+            terminal: Some(TerminalOutput {
+                frames: [packed_frame(1), packed_frame(2)].into(),
+                error: error.clone(),
+            }),
+        };
+        for pts in [1, 2] {
+            assert_eq!(checked.settled_frame().unwrap().unwrap().pts, Some(pts));
+        }
+        assert_eq!(checked.settled_frame().unwrap_err(), error);
+        assert_eq!(checked.settle().unwrap_err(), error);
+    }
+
+    #[test]
     fn wrapper_frame_refusal_discards_later_terminal_output() {
         let limits = Limits {
             max_width: 1,

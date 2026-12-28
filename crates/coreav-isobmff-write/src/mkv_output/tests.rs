@@ -66,7 +66,7 @@ impl Fixture {
         &self,
         cadence: Option<VideoCadence>,
         stream: usize,
-        options: &OutputOptions,
+        options: &OutputOptions<'_>,
         out: &mut Vec<u8>,
     ) -> Result<OutputSummary, Error> {
         let replacements = Replacements {
@@ -78,6 +78,7 @@ impl Fixture {
                 samples: &self.samples,
                 last_duration: self.last_duration,
                 own_timeline: None,
+                clock: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -104,12 +105,73 @@ impl Fixture {
     }
 }
 
-fn options() -> OutputOptions {
+fn options() -> OutputOptions<'static> {
     OutputOptions {
         matroska_source: true,
         doc_type: DocType::Matroska,
         streams: None,
-        tags: None,
+        metadata: None,
+        origin: Rational::from_int(0),
+        unknown_shape: false,
+    }
+}
+
+/// A list of one packet reserves room for four, so many short tracks hold more
+/// than their packets count.
+#[test]
+fn many_short_tracks_count_their_smallest_lists() {
+    let fixture = Fixture::new(&[], 0);
+    let count = 1024;
+    let options = OutputOptions {
+        streams: Some(vec![0; count]),
+        ..options()
+    };
+    let limits = |max_index_bytes| coreav_mkv::Limits {
+        max_index_bytes,
+        ..Default::default()
+    };
+    let write = |max_index_bytes| {
+        write_output(
+            SliceSource::new(&fixture.input),
+            &options,
+            &Limits::default(),
+            &limits(max_index_bytes),
+            Replacements::<SliceSource<'_>> {
+                video: None,
+                audio: None,
+            },
+            std::io::sink(),
+        )
+    };
+    let tracks = source::matroska(
+        &mut SliceSource::new(&fixture.input),
+        &options,
+        &limits(u64::MAX),
+        &[],
+        &mut Held::default(),
+        &mut MetadataBudget {
+            used: 0,
+            limit: u64::MAX,
+        },
+    )
+    .unwrap();
+    assert!(tracks.iter().all(|t| t.packets.len() == 1));
+    let reserved: usize = tracks
+        .iter()
+        .map(|t| t.packets.capacity() * size_of::<Stored>())
+        .sum();
+    assert!(reserved as u64 > count as u64 * PACKET_CHARGE);
+    assert!(reserved as u64 <= count as u64 * LIST_CHARGE);
+    let least = count as u64 * (PACKET_CHARGE + LIST_CHARGE);
+    assert_eq!(write(least).unwrap().tracks.len(), count);
+    for refused in [least - 1, reserved as u64, count as u64 * PACKET_CHARGE] {
+        assert!(matches!(
+            write(refused),
+            Err(Error::LimitExceeded {
+                limit: coreav_mkv::LimitKind::IndexBytes,
+                ..
+            })
+        ));
     }
 }
 
@@ -120,6 +182,42 @@ fn probe(bytes: &[u8]) -> coreav_mkv::Segment {
         &coreav_mkv::Allowlist::any(),
     )
     .unwrap()
+}
+
+#[test]
+fn an_encode_without_a_shape_is_unknown_only_where_the_caller_says_so() {
+    let fixture = Fixture::new(&[0, 33_333_333], 33_333_333);
+    for (unknown_shape, unit) in [(false, 0), (true, 4)] {
+        let options = OutputOptions {
+            unknown_shape,
+            ..options()
+        };
+        let mut out = Vec::new();
+        fixture.write(None, 0, &options, &mut out).unwrap();
+        let segment = probe(&out);
+        let video = segment.tracks[0].video.as_ref().unwrap();
+        assert_eq!((video.display_width, video.display_unit), (None, unit));
+    }
+}
+
+#[test]
+fn a_shape_past_64_bits_is_never_stated_as_another() {
+    const MOST: u64 = u64::MAX;
+    for (shape, size, expected) in [
+        ((1 << 32, 1), (16, 32), Some(Display::Ratio(1 << 31, 1))),
+        ((MOST, 1), (16, 16), Some(Display::Ratio(MOST, 1))),
+        ((MOST, 1), (32, 16), None),
+        ((1, MOST), (16, 32), None),
+        ((MOST, MOST), (16, 32), Some(Display::Encoded)),
+    ] {
+        assert_eq!(config::shown(Some(shape), size), expected, "{shape:?}");
+    }
+    for (shown, expected) in [
+        (Display::Ratio(MOST, 16), Display::Pixels(MOST, 16)),
+        (Display::Ratio(MOST, 1), Display::Ratio(MOST, 1)),
+    ] {
+        assert_eq!(config::in_pixels(shown, (16, 16)), expected);
+    }
 }
 
 #[test]

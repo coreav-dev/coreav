@@ -29,6 +29,13 @@ const LAST: usize = 166;
 /// paired with the last_significant_coeff_flag one `FLAGS` after it.
 const FLAGS: usize = LAST - SIGNIFICANT;
 const LEVEL: usize = 227;
+const TRANSFORM: usize = 399;
+const SIGNIFICANT_8X8: usize = 402;
+const LAST_8X8: usize = 417;
+const LEVEL_8X8: usize = 426;
+/// The place of the 8x8 luma blocks among the categories of
+/// [`Contexts::levels`], their ctxBlockCat.
+const EIGHT: usize = 5;
 const LUMA_DC: u32 = 16;
 const CHROMA_DC: u32 = 17;
 const CHROMA_AC: u32 = 19;
@@ -103,6 +110,12 @@ pub(super) trait Bins: Sized {
         coefficient_bins(self, category, levels);
     }
 
+    /// The significance map and levels of an 8x8 luma block of a frame
+    /// macroblock in scanning order.
+    fn eight(&mut self, levels: &[i32; 64]) {
+        eight_bins(self, levels);
+    }
+
     /// mvd_l0 `value` with the context variables from `base` and ctxIdxInc
     /// `inc` for its first bin.
     fn mvd(&mut self, base: usize, value: i32, inc: usize) {
@@ -148,10 +161,46 @@ fn coefficient_bins(bins: &mut impl Bins, category: Category, levels: &[i32]) {
     } else {
         bins.significance(significant, final_, levels, last);
     }
-    let base = LEVEL + level_offset(cat);
-    let limit = level_limit(cat);
+    level_bins(
+        bins,
+        LEVEL + level_offset(cat),
+        level_limit(cat),
+        levels.iter().take(last + 1),
+    );
+}
+
+fn eight_bins(bins: &mut impl Bins, levels: &[i32; 64]) {
+    let Some(last) = levels.iter().rposition(|&l| l != 0) else {
+        return;
+    };
+    for (i, ((&level, &map), &end)) in levels
+        .iter()
+        .zip(&tables::SIG_CTX_INC_8X8_FRAME)
+        .zip(&tables::LAST_CTX_INC_8X8)
+        .enumerate()
+        .take(63)
+    {
+        bins.decision(SIGNIFICANT_8X8 + usize::from(map), level != 0);
+        if level != 0 {
+            bins.decision(LAST_8X8 + usize::from(end), i == last);
+            if i == last {
+                break;
+            }
+        }
+    }
+    level_bins(bins, LEVEL_8X8, 4, levels.iter().take(last + 1));
+}
+
+/// The coeff_abs_level_minus1 and coeff_sign_flag of the coded `levels` of
+/// a block, given in scanning order, with the context variables from `base`.
+fn level_bins<'a>(
+    bins: &mut impl Bins,
+    base: usize,
+    limit: usize,
+    levels: impl DoubleEndedIterator<Item = &'a i32>,
+) {
     let (mut ones, mut greater) = (0usize, 0usize);
-    for &level in levels.iter().take(last + 1).rev().filter(|&&l| l != 0) {
+    for &level in levels.rev().filter(|&&l| l != 0) {
         let value = level.unsigned_abs() - 1;
         let first = if greater != 0 { 0 } else { (1 + ones).min(4) };
         bins.decision(base + first, value > 0);
@@ -237,9 +286,14 @@ pub(super) struct Contexts {
     /// The rate of a coeff_abs_level_minus1 of each value up to 13, and of
     /// the prefix of larger values, with its sign, for each category and each
     /// state of [`LevelState`].
-    levels: [[[u32; 15]; LevelState::COUNT]; 5],
-    /// A bit for each category whose level rates and, as bit 5, for the
-    /// significance rates that adapted states have left stale.
+    levels: [[[u32; 15]; LevelState::COUNT]; 6],
+    /// The same sums as `zeros` and additions as `flags` for the positions
+    /// of an 8x8 block, whose last coefficient has no flags.
+    eight_zeros: [u32; 64],
+    eight_flags: [[u32; 2]; 64],
+    /// A bit for each category whose level rates and, as bit 6, for the
+    /// significance rates of the 4x4 blocks that adapted states have left
+    /// stale. The rates of [`EIGHT`] include its significance.
     stale: u8,
 }
 
@@ -284,8 +338,10 @@ impl Contexts {
             mvd: [[[0; 10]; 3]; 2],
             zeros: [0; FLAGS + 1],
             flags: [[0; 2]; FLAGS],
-            levels: [[[0; 15]; LevelState::COUNT]; 5],
-            stale: 0x3f,
+            levels: [[[0; 15]; LevelState::COUNT]; 6],
+            eight_zeros: [0; 64],
+            eight_flags: [[0; 2]; 64],
+            stale: 0x7f,
         };
         contexts.refresh();
         let mut mvd = contexts.mvd;
@@ -307,14 +363,18 @@ impl Contexts {
     /// rate tables.
     fn refresh(&mut self) {
         let stale = std::mem::take(&mut self.stale);
-        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 7];
-        if stale & 0x20 != 0 {
+        let mut ranges = [(CODED_BLOCK, SIGNIFICANT); 8];
+        if stale & 0x40 != 0 {
             ranges[1] = (SIGNIFICANT, LEVEL);
         }
         for (cat, range) in ranges.iter_mut().skip(2).enumerate() {
             if stale >> cat & 1 != 0 {
-                let base = LEVEL + level_offset(cat);
-                *range = (base, base + if cat == 3 { 9 } else { 10 });
+                *range = if cat == EIGHT {
+                    (SIGNIFICANT_8X8, LEVEL_8X8 + 10)
+                } else {
+                    let base = LEVEL + level_offset(cat);
+                    (base, base + if cat == 3 { 9 } else { 10 })
+                };
             }
         }
         for (start, end) in ranges {
@@ -326,8 +386,11 @@ impl Contexts {
                 }
             }
         }
-        if stale & 0x20 != 0 {
+        if stale & 0x40 != 0 {
             self.map();
+        }
+        if stale >> EIGHT & 1 != 0 {
+            self.eight_map();
         }
         for (cat, states) in self.levels.iter_mut().enumerate() {
             if stale >> cat & 1 == 0 {
@@ -380,6 +443,72 @@ impl Contexts {
         if let Some(last) = self.zeros.last_mut() {
             *last = sum;
         }
+    }
+
+    fn eight_map(&mut self) {
+        let rate = |context: usize| self.rates.get(context).map_or([0; 2], |r| r.map(u32::from));
+        let mut sum = 0;
+        for (((zeros, flags), &map), &end) in self
+            .eight_zeros
+            .iter_mut()
+            .zip(&mut self.eight_flags)
+            .zip(&tables::SIG_CTX_INC_8X8_FRAME)
+            .zip(&tables::LAST_CTX_INC_8X8)
+            .take(63)
+        {
+            let [zero, one] = rate(SIGNIFICANT_8X8 + usize::from(map));
+            let [more, stop] = rate(LAST_8X8 + usize::from(end));
+            *zeros = sum;
+            sum += zero;
+            *flags = [(one + more).wrapping_sub(zero), one + stop];
+        }
+        if let Some(last) = self.eight_zeros.last_mut() {
+            *last = sum;
+        }
+    }
+
+    /// The rate of the coeff_abs_level_minus1 and signs of `levels`, whose
+    /// levels that are not 0 are the bits of `rest`.
+    #[inline(always)]
+    fn level_rate(&self, cat: usize, mut rest: u64, levels: &[i32]) -> u32 {
+        let Some(table) = self.levels.get(cat) else {
+            return 0;
+        };
+        let limit = level_limit(cat);
+        let mut state = LevelState::FIRST;
+        let mut rate = 0;
+        while rest != 0 {
+            let i = (63 - rest.leading_zeros()) as usize;
+            rest &= !(1 << i);
+            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
+            let rates = table.get(state.0).unwrap_or(&[0; 15]);
+            rate += if value < 14 {
+                rates.get(value as usize).copied().unwrap_or(0)
+            } else {
+                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
+            };
+            state = state.next(value, limit);
+        }
+        rate
+    }
+
+    /// The rate of the significance map and levels of an 8x8 luma block in
+    /// scanning order, of which the bits of `mask` are not 0.
+    pub(super) fn eight_rate(&self, levels: &[i32; 64], mask: u64) -> u32 {
+        if mask == 0 {
+            return 0;
+        }
+        let last = (63 - mask.leading_zeros()) as usize;
+        let flag = |i: usize| self.eight_flags.get(i).copied().unwrap_or([0; 2]);
+        let mut rate = self.eight_zeros.get(last).copied().unwrap_or(0);
+        let mut below = mask & !(1 << last);
+        while below != 0 {
+            let i = below.trailing_zeros() as usize;
+            below &= below - 1;
+            rate = rate.wrapping_add(flag(i)[0]);
+        }
+        rate = rate.wrapping_add(flag(last)[1]);
+        rate + self.level_rate(EIGHT, mask, levels)
     }
 
     /// Adapts the state of `context` to `bin`, leaving its rates to
@@ -438,7 +567,15 @@ impl Contexts {
 #[derive(Clone, Copy)]
 pub(super) struct MotionRates<'a>([Option<&'a [u32; 10]>; 2]);
 
-impl MotionRates<'_> {
+impl<'a> MotionRates<'a> {
+    /// The rates of each component's magnitudes up to the first that has a
+    /// suffix.
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    pub(super) fn rows(self) -> Option<[&'a [u32; 10]; 2]> {
+        let [a, b] = self.0;
+        Some([a?, b?])
+    }
+
     pub(super) fn rate(self, x: i32, y: i32) -> u32 {
         let [a, b] = self.0;
         mvd_row_rate(a, x) + mvd_row_rate(b, y)
@@ -478,8 +615,13 @@ impl Bins for Residual<'_> {
     fn terminate(&mut self, _: bool) {}
 
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
-        self.0.stale |= 0x20 | 1 << category.index();
+        self.0.stale |= 0x40 | 1 << category.index();
         coefficient_bins(self, category, levels);
+    }
+
+    fn eight(&mut self, levels: &[i32; 64]) {
+        self.0.stale |= 1 << EIGHT;
+        eight_bins(self, levels);
     }
 }
 
@@ -625,24 +767,15 @@ impl Bins for Estimate<'_> {
             }
             self.rate += rate;
         }
-        let Some(table) = contexts.levels.get(cat) else {
-            return;
-        };
-        let limit = level_limit(cat);
-        let mut state = LevelState::FIRST;
-        let mut rest = mask;
-        while rest != 0 {
-            let i = (31 - rest.leading_zeros()) as usize;
-            rest &= !(1 << i);
-            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
-            let rates = table.get(state.0).unwrap_or(&[0; 15]);
-            self.rate += if value < 14 {
-                rates.get(value as usize).copied().unwrap_or(0)
-            } else {
-                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
-            };
-            state = state.next(value, limit);
-        }
+        self.rate += contexts.level_rate(cat, u64::from(mask), levels);
+    }
+
+    fn eight(&mut self, levels: &[i32; 64]) {
+        let mask = levels
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, &level)| mask | u64::from(level != 0) << i);
+        self.rate += self.contexts.eight_rate(levels, mask);
     }
 }
 
@@ -829,6 +962,8 @@ pub(crate) struct Mb {
     cbp: u8,
     chroma_mode: u8,
     coded: u32,
+    /// transform_size_8x8_flag.
+    eight: bool,
     /// The absolute mvd_l0 and mvd_l1 of each 4x4 block.
     mvd: [[[u16; 2]; 16]; 2],
     /// Bit 4 * list + k: the 8x8 block k predicts from `list` with a
@@ -923,6 +1058,7 @@ pub(super) trait Syntax: Bins {
             cbp: cbpy | cbpc << 4,
             chroma_mode: if prediction.is_none() { chroma.mode } else { 0 },
             coded: 0,
+            eight: luma.eight,
             mvd: [[[0; 2]; 16]; 2],
             refs: 0,
         };
@@ -941,6 +1077,9 @@ pub(super) trait Syntax: Bins {
                 };
                 self.intra_type(luma.mode, cbpy, cbpc, suffix, prefix);
                 if intra4 {
+                    if modes_context.eight {
+                        self.transform_size(n, false);
+                    }
                     let mut modes = [2; 16];
                     for k in 0..16 {
                         let (x, y) = xy(k);
@@ -958,6 +1097,10 @@ pub(super) trait Syntax: Bins {
         if !intra16 {
             self.pattern(cbpy, cbpc, n);
         }
+        if modes_context.eight && cbpy != 0 && prediction.is_some_and(inter::Inter::sizes_transform)
+        {
+            self.transform_size(n, luma.eight);
+        }
         if intra16 || cbpy != 0 || cbpc != 0 {
             self.decision(QP_DELTA, false);
         }
@@ -974,6 +1117,13 @@ pub(super) trait Syntax: Bins {
             }
             let (x, y) = xy(k);
             let p = y / 4 * 4 + x / 4;
+            if luma.eight {
+                if k % 4 == 0 {
+                    self.eight(&eight::gather(&luma.levels, k / 4)?);
+                }
+                mb.coded |= 1 << p;
+                continue;
+            }
             let inc = self.block_increment(n, &mb, p, 4, 0);
             let scanned = t::scan(levels)?;
             let coded = if intra16 {
@@ -1016,6 +1166,12 @@ pub(super) trait Syntax: Bins {
         }
         self.check()?;
         Ok(mb)
+    }
+
+    /// transform_size_8x8_flag.
+    fn transform_size(&mut self, n: Neighbours<'_>, eight: bool) {
+        let term = |m: Option<&Mb>| usize::from(m.is_some_and(|m| m.eight));
+        self.decision(TRANSFORM + term(n.left) + term(n.top), eight);
     }
 
     /// prev_intra4x4_pred_mode_flag and rem_intra4x4_pred_mode.
@@ -1284,6 +1440,9 @@ pub(super) trait Syntax: Bins {
 /// ctxBlockCatOffset of coeff_abs_level_minus1 of category `cat` (table
 /// 9-40).
 fn level_offset(cat: usize) -> usize {
+    if cat == EIGHT {
+        return LEVEL_8X8 - LEVEL;
+    }
     usize::from(
         *tables::BLOCK_CAT_OFFSET_COEFF_ABS_LEVEL_MINUS1
             .get(cat)
@@ -1649,6 +1808,46 @@ mod tests {
                 (estimated / written - 1.0).abs() < 0.01,
                 "{estimated} {written}"
             );
+        }
+    }
+
+    #[test]
+    fn rates_of_8x8_blocks_add_up_their_bins_in_adapted_states() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut contexts = Contexts::new(28, 1).unwrap();
+        for round in 0..2000 {
+            let last = next() % 64;
+            let share = 1 + next() % 8;
+            let levels: [i32; 64] = std::array::from_fn(|i| {
+                let r = next();
+                let size = if r >> 8 & 31 == 0 {
+                    r >> 16
+                } else {
+                    1 + (r >> 16) % 3
+                };
+                if i as u32 > last || r % 8 >= share {
+                    0
+                } else {
+                    size as i32 * if r >> 7 & 1 == 0 { 1 } else { -1 }
+                }
+            });
+            let mut fresh = contexts.clone();
+            fresh.stale = 0x7f;
+            fresh.refresh();
+            let mut bins = fresh.estimate();
+            eight_bins(&mut bins, &levels);
+            let want = bins.rate;
+            let mut whole = contexts.estimate();
+            whole.eight(&levels);
+            assert_eq!(whole.rate, want, "{round}");
+            Residual(&mut contexts).eight(&levels);
+            contexts.refresh();
         }
     }
 

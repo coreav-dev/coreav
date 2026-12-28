@@ -1,7 +1,8 @@
 //! The pool's memory bound (`docs/design/audio-decode.md`, "Threads"):
 //! packets of 15 MiB that each decode to one sample, all pointing at the
 //! same bytes of a small MP4 file, must not pile up in memory when several
-//! threads decode. Run in release by CI (pinned, like the demuxers' hostile
+//! threads decode. Neither must packets held back for their times
+//! (`docs/design/transcode.md`, "Gaps between the source's packets"). Run in release by CI (pinned, like the demuxers' hostile
 //! tests); a debug build copies the packets too slowly. Linux only: the
 //! peak memory comes from `/proc/self/status`.
 #![cfg(target_os = "linux")]
@@ -12,7 +13,7 @@
     clippy::panic
 )]
 
-use coreav_audio::{Error, Limits, Options, OutputFormat, Sink, decode};
+use coreav_audio::{Error, Gaps, Limits, Options, OutputFormat, Sink, decode};
 use coreav_isobmff::SliceSource;
 
 struct Count(u64);
@@ -69,7 +70,6 @@ fn crc16(d: &[u8]) -> u16 {
 /// An MP4 file of FLAC samples of the given sizes, all at one offset: a
 /// one-sample frame, then padding up to the largest.
 fn file(sizes: &[u32]) -> Vec<u8> {
-    let count = sizes.len() as u32;
     let size = sizes.iter().copied().max().unwrap_or(12);
     let mut frame = vec![0xFF, 0xF8, 0x60, 0x08, 0x00, 0x00];
     frame.push(crc8(&frame));
@@ -78,8 +78,19 @@ fn file(sizes: &[u32]) -> Vec<u8> {
     frame.extend_from_slice(&crc.to_be_bytes());
     let mut packet = frame;
     packet.resize(size as usize, 0);
-    let mut si = vec![0, 16, 0x10, 0, 0, 0, 0, 0, 0, 0];
-    si.extend_from_slice(&((44_100u64 << 44) | (15 << 36)).to_be_bytes());
+    let samples: Vec<_> = sizes.iter().map(|size| (0, *size)).collect();
+    movie(1, 4096, &samples, &packet)
+}
+
+/// An MP4 file of FLAC samples at the given offsets and sizes in `data`, one
+/// tick apart, with frames of at most `block` samples.
+fn movie(channels: u16, block: u16, samples: &[(u32, u32)], data: &[u8]) -> Vec<u8> {
+    let count = samples.len() as u32;
+    let mut si = vec![0, 16];
+    si.extend_from_slice(&block.to_be_bytes());
+    si.extend_from_slice(&[0; 6]);
+    let layout = u64::from(channels - 1) << 41;
+    si.extend_from_slice(&((44_100u64 << 44) | layout | (15 << 36)).to_be_bytes());
     si.extend_from_slice(&[0; 16]);
     let mut dfla = vec![0x80, 0, 0, 34];
     dfla.extend_from_slice(&si);
@@ -87,7 +98,7 @@ fn file(sizes: &[u32]) -> Vec<u8> {
     let mut entry = vec![0; 6];
     entry.extend_from_slice(&1u16.to_be_bytes());
     entry.extend_from_slice(&[0; 8]);
-    for v in [1u16, 16, 0, 0] {
+    for v in [channels, 16, 0, 0] {
         entry.extend_from_slice(&v.to_be_bytes());
     }
     entry.extend_from_slice(&(44_100u32 << 16).to_be_bytes());
@@ -98,14 +109,14 @@ fn file(sizes: &[u32]) -> Vec<u8> {
     let ftyp = bx(b"ftyp", b"isom\x00\x00\x02\x00isomiso2mp41");
     let moov = |offset: u32| {
         let mut stco = count.to_be_bytes().to_vec();
-        for _ in 0..count {
-            stco.extend_from_slice(&offset.to_be_bytes());
+        for (at, _) in samples {
+            stco.extend_from_slice(&(offset + at).to_be_bytes());
         }
         let mut stbl = full(b"stsd", 0, &stsd);
         stbl.extend(full(b"stts", 0, &words(&[1, count, 1])));
         stbl.extend(full(b"stsc", 0, &words(&[1, 1, 1, 1])));
         let mut stsz = words(&[0, count]);
-        stsz.extend(words(sizes));
+        stsz.extend(samples.iter().flat_map(|(_, size)| size.to_be_bytes()));
         stbl.extend(full(b"stsz", 0, &stsz));
         stbl.extend(full(b"stco", 0, &stco));
         let mut minf = full(b"smhd", 0, &[0; 4]);
@@ -145,9 +156,9 @@ fn file(sizes: &[u32]) -> Vec<u8> {
     let head = ftyp.len() + moov(0).len() + 8;
     let mut out = ftyp;
     out.extend(moov(head as u32));
-    out.extend_from_slice(&((8 + packet.len()) as u32).to_be_bytes());
+    out.extend_from_slice(&((8 + data.len()) as u32).to_be_bytes());
     out.extend_from_slice(b"mdat");
-    out.extend(packet);
+    out.extend(data);
     out
 }
 
@@ -178,6 +189,41 @@ fn reused_buffers_do_not_keep_large_packets() {
     }
     let count = sizes.len() as u64;
     run(&sizes, count);
+}
+
+/// A frame of eight channels with `block` samples of one value.
+fn wide_frame(block: u16) -> Vec<u8> {
+    let mut frame = vec![0xFF, 0xF8, 0x70, 0x78, 0x00];
+    frame.extend_from_slice(&(block - 1).to_be_bytes());
+    frame.push(crc8(&frame));
+    frame.extend_from_slice(&[0x00, 0x12, 0x34].repeat(8));
+    let crc = crc16(&frame);
+    frame.extend_from_slice(&crc.to_be_bytes());
+    frame
+}
+
+/// The largest frame, then packets of 16 samples that are behind by its
+/// length and are held back: each holds its own samples, not the buffer that
+/// the large frame has grown.
+#[test]
+#[ignore = "release only, run by CI"]
+fn packets_held_back_do_not_keep_the_largest_buffer() {
+    let (large, small) = (wide_frame(u16::MAX), wide_frame(16));
+    let mut samples = vec![(0, large.len() as u32)];
+    samples.resize(3000, (large.len() as u32, small.len() as u32));
+    let data = movie(8, u16::MAX, &samples, &[large, small].concat());
+    for threads in [1, 4] {
+        let before = peak_kib();
+        let options = Options {
+            threads,
+            gaps: Gaps::Fill,
+            ..Options::default()
+        };
+        let source = SliceSource::new(&data);
+        decode(source, &options, &Limits::default(), &mut Count(0)).unwrap();
+        let growth = peak_kib().saturating_sub(before);
+        assert!(growth < 256 << 10, "{threads}: peak grew by {growth} KiB");
+    }
 }
 
 fn run(sizes: &[u32], samples: u64) {

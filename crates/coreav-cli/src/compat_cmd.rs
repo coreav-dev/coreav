@@ -114,7 +114,11 @@ fn run_ffmpeg_with(
         )
         && !matches!(
             command.demuxer,
-            Some(ffmpeg::args::Demuxer::S16le(_) | ffmpeg::args::Demuxer::Concat { .. })
+            Some(
+                ffmpeg::args::Demuxer::S16le(_)
+                    | ffmpeg::args::Demuxer::RawVideo(_)
+                    | ffmpeg::args::Demuxer::Concat { .. }
+            )
         )
     {
         match EncodedInput::read() {
@@ -171,6 +175,30 @@ fn finish_ffmpeg(
                 fallback_cmd::refuse(Tool::Ffmpeg, args, refusal, strict_safe)
             }
         }
+        Err(Stop::Interrupted) => ExitCode::from(ffmpeg::EXIT_INTERRUPTED),
+        Err(Stop::Consumed(refusal, bytes)) => {
+            let input = EncodedInput::create()
+                .and_then(|input| {
+                    input
+                        .unnamed()?
+                        .filled_from(&mut bytes.as_slice(), u64::MAX)
+                })
+                .and_then(EncodedInput::into_replay);
+            match input {
+                Ok((file, input)) => fallback_cmd::refuse_with_input(
+                    Tool::Ffmpeg,
+                    args,
+                    refusal,
+                    strict_safe,
+                    file,
+                    input,
+                ),
+                Err(error) => {
+                    message("ffmpeg", &format!("could not replay stdin: {error}"));
+                    ExitCode::from(EXIT_IO)
+                }
+            }
+        }
         Err(Stop::Refused(Refusal::Usage(text))) => {
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
@@ -180,7 +208,6 @@ fn finish_ffmpeg(
             ExitCode::SUCCESS
         }
         Err(Stop::Refused(Refusal::Help)) => print_usage(ffmpeg::USAGE),
-        Err(Stop::Interrupted) => ExitCode::from(ffmpeg::EXIT_INTERRUPTED),
         Err(Stop::Failed(failure)) => {
             if matches!(
                 failure,
@@ -368,7 +395,7 @@ pub fn run_ffmpeg_captured(args: &[OsString], strict_safe: StrictSafe, target: &
             message("ffmpeg", &text);
             ExitCode::from(EXIT_USAGE)
         }
-        Err(Stop::Refused(_) | Stop::Interrupted) => {
+        Err(Stop::Refused(_) | Stop::Consumed(..) | Stop::Interrupted) => {
             message(
                 "ffmpeg",
                 "input capture requires a supported native AAC encode",

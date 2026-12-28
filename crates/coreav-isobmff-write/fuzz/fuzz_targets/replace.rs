@@ -196,6 +196,7 @@ fuzz_target!(|data: &[u8]| {
             samples: &samples,
             last_duration: u32::from(choice & 0x30) * 13,
             own_timeline: None,
+            clock: None,
             data: SliceSource::new(&spool),
         }),
         audio: None,

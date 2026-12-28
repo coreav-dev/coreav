@@ -459,6 +459,7 @@ mod tests {
 
     fn frame(noise: bool) -> coreav_aac::Frame {
         coreav_aac::Frame {
+            irregular: false,
             samples: 1024,
             noise_bands: u32::from(noise),
             intensity_all_ms_bands: 0,

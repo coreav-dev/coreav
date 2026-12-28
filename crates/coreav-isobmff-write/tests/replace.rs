@@ -94,6 +94,7 @@ impl Own {
                 samples: &self.samples,
                 last_duration: self.last_duration,
                 own_timeline: None,
+                clock: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -1447,6 +1448,7 @@ impl EncodedStream {
             sample_entry: &self.entry,
             timescale: 48_000,
             samples: &self.samples,
+            sample_ticks: self.samples[0].duration,
             start,
             priming: 312,
             presented: total - 312,
@@ -1644,6 +1646,36 @@ fn matroska_audio_replaced_after_an_empty_edit() {
     assert_eq!(copied(&plain_out, &a, 0), copied(&out, &b, 0));
 }
 
+/// The common multiple of 10^9 Segment Ticks a second and 48 kHz is
+/// 3,000,000,000, and FFmpeg reads 31 bits.
+#[test]
+fn matroska_with_a_tick_of_a_nanosecond_gets_a_readable_movie_timescale() {
+    let mut source = mkv_source("V_MPEG4/ISO/AVC");
+    let scale = mkv::uint(0x2A_D7B1, 1_000_000);
+    let at = source.windows(scale.len()).position(|w| w == scale);
+    let value = at.unwrap() + scale.len() - 3;
+    source[value..value + 3].copy_from_slice(&[0, 0, 1]);
+    let opus = opus_stream(12, 960);
+    let replacements = Replacements {
+        video: None,
+        audio: Some(opus.replacement(1, 144)),
+    };
+    let mut out = Vec::new();
+    remux_matroska_replacing(
+        SliceSource::new(&source),
+        &coreav_mkv::Limits::default(),
+        &Limits::default(),
+        &coreav_mkv::Allowlist::default(),
+        &MatroskaRemuxOptions::default(),
+        replacements,
+        &mut out,
+    )
+    .unwrap();
+    let movie = probe_out(&out);
+    assert_eq!(movie.timescale, 1_500_000_000);
+    assert_opus_track(&out, &movie, 1, &opus, 144);
+}
+
 /// An AAC-LC stream of `count` frames at 44.1 kHz, stereo, with a delay
 /// of 1,024 samples and 300 samples of padding: an `mp4a` entry with its
 /// `esds`, frames whose bytes are their number.
@@ -1685,6 +1717,7 @@ fn aac_replacement(
         sample_entry: &aac.entry,
         timescale: 44_100,
         samples: &aac.samples,
+        sample_ticks: 1024,
         start: 0,
         priming: 1024,
         presented: aac.samples.len() as u64 * 1024 - 1024 - 300,

@@ -665,7 +665,7 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
         (seek, "ten.mp4", &["-c:v", "libx264", "-c:a", "copy"]),
         (seek, "ten.mp4", &["-c:a", "libmp3lame", "-frames:v", "3"]),
         (seek, "ten.mp4", &["-c:a", "pcm_s16le"]),
-        (seek, "ten.mkv", &[]),
+        (seek, "ten.mkv", &["-fps_mode", "passthrough"]),
         // Sources whose frames' or samples' times FFmpeg changes.
         (seek, "late.mp4", &[]),
         (seek, "shifted.mp4", &[]),

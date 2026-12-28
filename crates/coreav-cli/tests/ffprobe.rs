@@ -2226,6 +2226,11 @@ fn tagged_webm_after(first: &[u8], name: &str, title: &str, tags: &[(&str, &str)
 /// A WebM file of one Opus track with the file title `title`, the `Tag`
 /// elements `tags` and the element `extra`.
 fn webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>) -> String {
+    delayed_webm(name, title, tags, extra, &[])
+}
+
+/// [`webm`] with `delay` among its track's elements.
+fn delayed_webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>, delay: &[u8]) -> String {
     use mkv::{TRACKS, audio_track, cat, cluster, el, float, simple_block, string, uint};
     let info = el(
         0x1549_A966,
@@ -2236,6 +2241,7 @@ fn webm(name: &str, title: &str, tags: &[u8], extra: Vec<u8>) -> String {
         ]),
     );
     let head = el(0x63A2, b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\0");
+    let head = [&head, delay].concat();
     let data = mkv::file(
         "webm",
         &[
@@ -2642,6 +2648,95 @@ fn a_long_matroska_tag_that_is_not_utf8_is_printed() {
     }
 }
 
+/// A tag that names several chapters counts for each of them (RFC 9559
+/// 5.1.8.1.1.5), as a tag for each does. The expected list is that of the
+/// pinned FFmpeg for the latter; of several chapters it takes the last.
+#[test]
+fn chapters_named_by_the_same_tags_print_them_as_ffprobe_does() {
+    use mkv::{cat, el, string, uint};
+    let atom = |(uid, title): (u64, Option<&str>)| {
+        let display = title.map_or_else(Vec::new, |title| el(0x80, &string(0x85, title)));
+        el(
+            0xB6,
+            &cat(&[uint(0x73C4, uid), uint(0x91, uid * 1_000_000), display]),
+        )
+    };
+    let atoms = [
+        (1, Some("One")),
+        (2, None),
+        (3, Some("Three")),
+        (4, None),
+        (5, Some("Five")),
+        (6, Some("Six")),
+        (7, Some("Seven")),
+        (8, Some("Eight")),
+        (9, None),
+        (10, Some("Ten")),
+    ]
+    .map(atom);
+    let tag = |uids: &[u64], tags: &[(&str, &str)]| {
+        let uids: Vec<_> = uids.iter().map(|uid| uint(0x63C4, *uid)).collect();
+        let simple = tags.iter().map(|(name, text)| {
+            let fields = cat(&[string(0x45A3, name), string(0x4487, text)]);
+            el(0x67C8, &fields)
+        });
+        el(
+            0x7373,
+            &[el(0x63C0, &cat(&uids)), simple.flatten().collect()].concat(),
+        )
+    };
+    let tags = [
+        (&[1, 2, 3][..], &[("MOOD", "m"), ("PART_NUMBER", "9")][..]),
+        (
+            &[3, 4, 5, 6, 9, 10],
+            &[("GENRE", "g"), ("KEY", "k"), ("Title", "t"), ("DATE", "d")],
+        ),
+        (&[7, 5], &[("mood", "n")]),
+    ];
+    let together = tags.map(|(uids, tags)| tag(uids, tags)).concat();
+    let apart = tags.map(|(uids, tags)| {
+        let each: Vec<_> = uids.iter().map(|uid| tag(&[*uid], tags)).collect();
+        each.concat()
+    });
+    let chapters = el(0x1043_A770, &el(0x45B9, &cat(&atoms)));
+    let wanted = "\
+        chapter|id=1|tag:title=One|tag:MOOD=m|tag:track=9\n\
+        chapter|id=2|tag:MOOD=m|tag:track=9\n\
+        chapter|id=3|tag:KEY=k|tag:MOOD=m|tag:track=9|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=4|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n\
+        chapter|id=5|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d|tag:mood=n\n\
+        chapter|id=6|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d\n\
+        chapter|id=7|tag:title=Seven|tag:mood=n\n\
+        chapter|id=8|tag:title=Eight\n\
+        chapter|id=9|tag:GENRE=g|tag:KEY=k|tag:Title=t|tag:DATE=d\n\
+        chapter|id=10|tag:KEY=k|tag:GENRE=g|tag:Title=t|tag:DATE=d\n";
+    let entries = "chapter=id:chapter_tags";
+    let args = ["-v", "error", "-show_entries", entries, "-of", "compact"];
+    let copies = [
+        ("tags-apart.webm", apart.concat()),
+        ("tags-together.webm", together),
+    ]
+    .map(|(name, tags)| {
+        // CodecDelay and SeekPreRoll, which a copy needs.
+        let delay = cat(&[uint(0x56AA, 6_500_000), uint(0x56BB, 80_000_000)]);
+        let path = delayed_webm(name, "Name", &tags, chapters.clone(), &delay);
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stdout.as_str()), (0, wanted), "{name}");
+        }
+        let copy = format!("{path}.mkv");
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-y", "-i", &path, "-c", "copy", &copy])
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{name}: {result:?}");
+        std::fs::read(copy).unwrap()
+    });
+    assert!(copies[0] == copies[1]);
+    let moods = copies[0].windows(4).filter(|name| *name == b"MOOD");
+    assert_eq!(moods.count(), 5);
+}
+
 /// Reading the names of such a tag again for each chapter would take minutes.
 #[test]
 fn a_long_tag_that_many_chapters_share_is_read_once() {
@@ -2769,5 +2864,84 @@ fn a_matroska_title_past_the_limit_is_refused() {
         );
         assert_eq!(copy.code, 4, "{}", copy.stderr);
         assert_eq!(std::fs::read(&output).unwrap(), b"before");
+    }
+}
+
+/// The expected lists are those of the pinned FFmpeg, but for the last: it
+/// lists the second edition there.
+#[test]
+fn matroska_chapters_are_those_that_ffprobe_lists() {
+    use mkv::{cat, el, string, uint};
+    const MS: u64 = 1_000_000;
+    let atom = |uid: u64, start: u64, end: Option<u64>, title: &str| {
+        let display = el(0x80, &string(0x85, title));
+        let end = end.map_or_else(Vec::new, |end| uint(0x92, end));
+        let fields = [uint(0x73C4, uid), uint(0x91, start), end, display];
+        el(0xB6, &cat(&fields))
+    };
+    let edition = |atoms: &[Vec<u8>]| el(0x45B9, &cat(atoms));
+    let files = [
+        (
+            "chapters-editions.webm",
+            vec![
+                edition(&[
+                    atom(1, MS, Some(2 * MS), "a"),
+                    atom(2, MS, Some(3 * MS), "same start"),
+                    atom(3, 5 * MS, Some(4 * MS), "ends before"),
+                    atom(4, 4 * MS, None, "starts before that"),
+                    atom(5, 6 * MS, None, "b"),
+                ]),
+                edition(&[
+                    atom(6, 3 * MS, None, "starts before"),
+                    atom(1, 8 * MS, None, "again"),
+                    atom(7, 10 * MS, None, "c"),
+                ]),
+            ],
+            "1,8000000,10000000,again\n5,6000000,8000000,b\n7,10000000,20000000,c\n",
+        ),
+        (
+            "chapters-zero.webm",
+            vec![edition(&[
+                atom(1, 0, None, "a"),
+                atom(2, 0, None, "b"),
+                atom(3, 2 * MS, Some(1 << 63), "no end"),
+                atom(4, 3 * MS, Some(u64::MAX), "below zero"),
+            ])],
+            "1,0,20000000,a\n2,0,2000000,b\n3,2000000,20000000,no end\n",
+        ),
+        (
+            "chapters-zero-numbers.webm",
+            vec![edition(&[
+                atom(6, 0, None, "a"),
+                atom(1 << 63, 0, None, "below zero"),
+                atom(2, 0, Some(3 * MS), "b"),
+                atom(7, 2 * MS, None, "c"),
+            ])],
+            "6,0,2000000,a\n-9223372036854775808,0,20000000,below zero\n2,0,3000000,b\n7,2000000,20000000,c\n",
+        ),
+        (
+            "chapters-second.webm",
+            vec![
+                edition(&[atom(0, 0, None, "a")]),
+                edition(&[atom(1, 0, None, "b")]),
+            ],
+            "",
+        ),
+        (
+            "chapters-signed.webm",
+            vec![
+                edition(&[atom(1, 1 << 63, None, "below zero")]),
+                edition(&[atom(2, 0, None, "b")]),
+            ],
+            "2,0,20000000,b\n",
+        ),
+    ];
+    let entries = "chapter=id,start,end:chapter_tags=title";
+    let args = ["-v", "error", "-show_entries", entries, "-of", "csv=p=0"];
+    for (name, editions, wanted) in files {
+        let path = webm(name, "Name", &[], el(0x1043_A770, &cat(&editions)));
+        for run in ffprobe_both(&args, &path) {
+            assert_eq!((run.code, run.stdout.as_str()), (0, wanted), "{name}");
+        }
     }
 }

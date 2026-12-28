@@ -40,6 +40,7 @@
 mod bits;
 mod cabac;
 mod cavlc;
+mod check;
 mod deblock;
 mod decoder;
 mod dpb;
@@ -69,6 +70,7 @@ mod work;
 pub use coreav_kernels_h264::{self as kernels, Auto, Kernels, Scalar, Simd};
 
 pub use bits::BitReader;
+pub use check::HeaderCheck;
 pub use decoder::{Decoder, MAX_WARNINGS, Mode, OneIdrGeometry, Warning};
 pub use error::{Error, LimitKind, OneIdrError, Result};
 pub use limits::Limits;

@@ -8,7 +8,7 @@
 //! asked [`SampleFormat`] to a [`Sink`], such as [`crate::WavSink`].
 
 use crate::conversion::Converter;
-use crate::stream::{Declared, Duration, Piece, Stream, Trim};
+use crate::stream::{Declared, Duration, Piece, Stream, Time, Trim};
 use crate::{Error, LimitKind, Limits, Warning};
 use core::ops::Range;
 use coreav_isobmff::{self as mp4, Source};
@@ -153,6 +153,29 @@ pub struct Options {
     /// length, and FLAC has no padding (FLAC in ISOBMFF section 3.3.4).
     /// Default `false`: the packet's every sample.
     pub trim_last_packet: bool,
+    /// Refuses an AAC packet with anything that decoding leaves out or that
+    /// its configuration does not declare (`coreav_aac::Frame::irregular`).
+    /// Default `false`: it is decoded as far as it goes.
+    pub strict: bool,
+    /// What happens where a packet does not start at the end of the one
+    /// before it. Default [`Gaps::Join`].
+    pub gaps: Gaps,
+}
+
+/// What a decode does where the packets' times leave a gap between them or
+/// overlap, by more than a tick of the container's clock. MP3 frames cut from
+/// packets of other sizes have no times of their own and are always joined.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gaps {
+    /// Joins the packets' samples, whatever their times.
+    #[default]
+    Join,
+    /// Joins them and tells the sink with [`Sink::jump`].
+    Report,
+    /// Keeps the output within 20 ms of the packets' times: a longer gap is
+    /// filled with silence, and samples whose time has passed are left out.
+    /// Packets off their place for less than a second are joined.
+    Fill,
 }
 
 impl Default for Options {
@@ -166,6 +189,8 @@ impl Default for Options {
             unscaled_mix: false,
             skip_leading_silence: false,
             trim_last_packet: false,
+            strict: false,
+            gaps: Gaps::Join,
         }
     }
 }
@@ -204,9 +229,16 @@ pub trait Sink {
     /// frames (one sample of every channel). At the stream's own rate and
     /// channels, the samples of one call all come from one packet.
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
-    /// The samples per channel of the output the sink takes, asked once
-    /// after [`Sink::start`]: the others are not written, and are not
-    /// decoded where that cannot change the ones that are
+    /// With [`Gaps::Report`]: the samples written next start `samples` per
+    /// channel after the end of those before, or that many before it. A gap
+    /// that begins in what the sink takes is reported whole.
+    fn jump(&mut self, samples: i64) -> Result<(), Error> {
+        let _ = samples;
+        Ok(())
+    }
+    /// The samples per channel of the output the sink takes, asked after
+    /// [`Sink::start`] and each [`Sink::jump`]: the others are not written,
+    /// and are not decoded where that cannot change the ones that are
     /// (`docs/design/audio-decode.md`, "Part of a stream").
     fn wanted(&self) -> Range<u64> {
         0..u64::MAX
@@ -226,6 +258,13 @@ pub struct Summary {
     pub packets: u64,
     /// Samples written per channel, without the ones the sink did not want.
     pub samples: u64,
+    /// With [`Gaps::Fill`]: whether the packets' times say little about when
+    /// their samples play, so that joined packets lose less: more samples
+    /// were left out for overlaps than written, or a second of sound, or
+    /// 1,024 packets, came at times that grow by less than half of it, at
+    /// the start of the stream or within ten seconds of a gap or an overlap
+    /// that makes up for it.
+    pub uneven_times: bool,
     /// Where the presented media sits in the output: the silence written
     /// for empty edits (`docs/design/audio-decode.md`, "Edit lists").
     pub timeline: Timeline,
@@ -540,7 +579,18 @@ fn decode_mp4<'scope, 'env, S: Source>(
         }
         let duration = duration(&packet);
         let following = next_mp4(&mut packets, &mut after, limits);
-        let mut trim = Trim::default();
+        let mut trim = Trim {
+            time: Some(Time {
+                at: samples(since(&packet), u128::from(rate), u128::from(timescale)),
+                tick: rate.div_ceil(timescale),
+            }),
+            next: following
+                .as_ref()
+                .ok()
+                .and_then(Option::as_ref)
+                .map(|next| samples(since(next), u128::from(rate), u128::from(timescale))),
+            ..Trim::default()
+        };
         if trims && matches!(following, Ok(None)) && packet.duration != 0 {
             trim.declared = Some(Duration {
                 start: u64::try_from(since(&packet)).unwrap_or(u64::MAX),
@@ -688,6 +738,7 @@ fn decode_matroska<'scope, 'env, S: Source>(
     }]);
     stream.sink_started(sink)?;
     let mut next = first;
+    let mut first_pts = None;
     while let Some(packet) = next {
         let duration = packet
             .block_duration
@@ -702,14 +753,26 @@ fn decode_matroska<'scope, 'env, S: Source>(
             return Err(Error::Unsupported("audio padding on laced blocks"));
         }
         let samples = scale(padding.unsigned_abs(), rate, 1_000_000_000);
+        let pts = packet.pts_ns(&segment);
+        first_pts = first_pts.or(pts);
+        let time = pts.zip(first_pts).map(|(pts, first)| Time {
+            at: self::samples(
+                u128::try_from(pts.saturating_sub(first)).unwrap_or(0),
+                u128::from(rate),
+                1_000_000_000,
+            ),
+            tick: scale(ns_per_tick, rate, 1_000_000_000).max(1),
+        });
         let trim = if padding < 0 {
             Trim {
                 start: samples,
+                time,
                 ..Trim::default()
             }
         } else {
             Trim {
                 end: samples,
+                time,
                 ..Trim::default()
             }
         };
@@ -727,6 +790,24 @@ fn decode_matroska<'scope, 'env, S: Source>(
         Some(converter) => converter.finish(summary),
         None => Ok(summary),
     }
+}
+
+/// How much of a jump of `samples` from `at` lies in `wanted`, or behind its
+/// start when it begins before its end.
+pub(crate) fn jump_in(at: u64, samples: i64, wanted: &Range<u64>) -> i64 {
+    let count = samples.unsigned_abs();
+    let first = if samples < 0 {
+        at.saturating_sub(count)
+    } else {
+        at
+    };
+    let end = if samples > 0 && at < wanted.end {
+        u64::MAX
+    } else {
+        wanted.end
+    };
+    let (_, inside) = part(first, count, &(wanted.start..end));
+    i64::try_from(inside).unwrap_or(i64::MAX) * samples.signum()
 }
 
 /// What `wanted` holds of the `count` samples from sample `at` of the
@@ -873,14 +954,7 @@ fn plan(
         u128::from(timescale.max(1)),
         u128::from(movie_timescale.max(1)),
     );
-    let samples = |numerator: u128, denominator: u128| -> u64 {
-        let rounded = numerator
-            .saturating_mul(rate)
-            .saturating_mul(2)
-            .saturating_add(denominator)
-            / denominator.saturating_mul(2);
-        u64::try_from(rounded).unwrap_or(u64::MAX)
-    };
+    let samples = |numerator, denominator| samples(numerator, rate, denominator);
     let mut pieces = VecDeque::new();
     let mut elapsed = 0u128;
     for (segment_duration, media_time) in edits {
@@ -916,6 +990,17 @@ fn plan(
         pieces.push_back(Piece::Media { from, to });
     }
     pieces
+}
+
+/// `numerator / denominator` seconds in samples at `rate`, to the nearest,
+/// halves up, saturating.
+fn samples(numerator: u128, rate: u128, denominator: u128) -> u64 {
+    let rounded = numerator
+        .saturating_mul(rate)
+        .saturating_mul(2)
+        .saturating_add(denominator)
+        / denominator.max(1).saturating_mul(2);
+    u64::try_from(rounded).unwrap_or(u64::MAX)
 }
 
 /// `value * num / den`, rounded to the nearest integer, saturating.

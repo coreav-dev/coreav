@@ -228,8 +228,8 @@ The ranges are typical published gains for each tool on its own; they overlap an
 Step 9 changes neither output nor speed, so it is built as the first commit of the first part of step 10: CABAC as the final entropy coder, with decisions unchanged.
 
 - `crates/coreav-tables-h264` holds the generated tables of clauses 9.2 and 9.3: the CAVLC codes, the CABAC context initialisation values, rangeTabLPS, the state transitions and the block-category offsets. The decoder uses it as its `tables` module; the encoder derives its packed CAVLC tables from it at compile time. `crates/coreav-tables-h264/tools/gen_tables.py` writes it from the specification.
-- The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
-- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. High profile comes with step 11's 8x8 transform.
+- The SPS signals the Main profile (`profile_idc = 77`, `constraint_set1_flag = 1`) at level 5.1. Picture parameter set 0 selects CABAC and set 1 CAVLC; nothing else differs. The 8x8 transform later raised the profile to High and added two sets (see "8x8 transform of inter macroblocks"). An IDR access unit carries the SPS, both picture parameter sets and the slice; another access unit carries the SPS, the set its slice uses and the slice, so a writer that keeps only the parameter sets of IDR access units, as the transcode path does, still has both.
+- This part leaves mode decisions on their CAVLC table rates; [CABAC decision rates](#cabac-decision-rates) replaces them. The chosen macroblocks are coded with the arithmetic coder of clause 9.3.4, row by row as rows finish, with `cabac_init_idc = 0` in P slices. The High profile comes with the [8x8 transform](#8x8-transform-of-inter-macroblocks).
 - Clause A.3.1 limits a `macroblock_layer` to 3,200 bits. A CABAC macroblock can exceed it where its CAVLC coding does not; the encoder then codes that whole picture with CAVLC through set 1. A picture whose CAVLC coding exceeds it is refused, as before.
 - Clause 7.4.2.10 bounds the bins of a slice by its bytes; `cabac_zero_word` completes a slice that would exceed it.
 - `AccessUnit::nals` is a `Vec<Vec<u8>>`, because the number of NALs depends on the picture.
@@ -279,7 +279,7 @@ The first part of step 13 codes one B picture between reference pictures, placed
 
 - A B picture is not a reference picture (`nal_ref_idc = 0`). An IDR picture, the picture before an IDR picture and the last picture of a sequence are reference pictures, so no B picture is predicted across an IDR picture. With an IDR interval below three no picture waits, and the sequence keeps `pic_order_cnt_type = 2`.
 - Otherwise the SPS signals `pic_order_cnt_type = 0` with a `pic_order_cnt_lsb` of twice the picture's position since its IDR picture (4 bits; 5 since [adaptive B pictures](#adaptive-b-pictures)), `max_num_ref_frames = 2`, and a VUI `bitstream_restriction` with `max_num_reorder_frames = 1` and `max_dec_frame_buffering = 2` (3, 2 and 3 since [reference B pictures](#reference-b-pictures)). A picture is at most 2 × (B pictures + 1) in picture order count from the reference picture before it in decoding order, which a compile-time check keeps below half of `MaxPicOrderCntLsb`.
-- Only an IDR access unit carries the SPS and both picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
+- Only an IDR access unit carries the SPS and the picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
 - Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture became a P picture instead when the next picture cost more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost; [adaptive B pictures](#adaptive-b-pictures) removed this rule.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
 - A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
@@ -325,7 +325,7 @@ Variants measured with the same harness, against main before the level refinemen
 | B_8x8 as well, each sub-macroblock direct, list 0, list 1 or both | −0.47% | 1.076 |
 | Two B pictures | −1.06% (A +1.93%, E +2.51%) | 1.050 |
 
-B_8x8 adds 0.04% for 4% more wall time and is not built. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
+B_8x8 adds 0.04% for 4% more wall time and is not built. x264's `b8x8` switch, which [the later count of tools](#subpel-refinement) turns on and off, promises more than that because it also turns on 16x8 and 8x16 in B macroblocks, which this encoder already codes. At an interval of 250, x264 medium codes 16x8 or 8x16 in 0.4%, 0%, 0.3%, 5.5% and 13.5% of B macroblocks on A to E, and 8x8 in 0.3%, 0%, 0.1%, 1.0% and 2.7%. Two B pictures still lose on A and E with partitions, so adaptive placement remains the next lever for them.
 
 ### Adaptive B pictures
 
@@ -635,6 +635,19 @@ This design in the other conditions, where the longer clips hold 300 pictures (6
 | 32 | 60 | −4.81 | −0.65 | −9.46 | −4.60 | −2.40 | −4.39 |
 | 32 | longer | −5.26 | −6.95 | −9.31 | −4.34 | −1.38 | −5.45 |
 
+A single offset does not suit every clip: some clips lose bits to the finer I picture that the pictures after it never repay. Choosing 0 instead of −3 for some I pictures was measured on 474 generated clips and not built, because no rule finds those clips reliably. BD-rate against always using −3, percent, at an IDR interval of 250 and then 32:
+
+| Choice for each clip | Mean | Clips that lose more than 0.5% | Worst clip |
+|---|---:|---:|---:|
+| The better of the two, known afterwards | −1.88 / −2.95 | 0 / 0 | 0 / 0 |
+| Always 0 | +1.28 / −0.86 | 192 / 163 | — |
+| 0 where each of the next two pictures costs at least as much to predict as the I picture does by itself | −0.05 / −0.42 | 7 / 6 | +4.1 / +2.7 |
+| The same at 0.8 of that cost | −0.26 / −0.54 | 9 / 9 | +4.1 / +25.9 |
+| A random forest over the next three pictures' costs | +0.21 / −1.45 | 58 / 72 | +42.1 / +25.9 |
+| A random forest over the next eight | +0.01 / −1.60 | 61 / 59 | +42.1 / +25.9 |
+
+On A to E even the perfect choice averages only −0.10% and −0.18%, from B and E, and the U planes of B and E lose 2.4% and 3.9% at 250. Any such rule also has to see at least the picture after the I picture first, which adds a picture of delay.
+
 The V plane of A does not follow the others. It is nearly flat and codes at 53 to 64 dB, where its PSNR does not fall steadily with QP: main gives 53.3 dB at QP 28 and 56.9 dB at QP 34. At QP 22, 28, 34 and 40 its BD-rate is +12.2% at an interval of 250 with 60 pictures and +26.2% at 32 with 300, and it is a gain in the other two conditions. Over nine sets of QPs, shifted by up to 8, the first figure runs from −35% to +74% and the one at 250 with the longer clip from −27% to +81%; unrelated changes run from −26% to +43% and from −48% to +37% there. The medians are −2.7%, +0.7%, −1.0% and +10.8%, for 250 and then 32, each with 60 pictures and then the longer clip. Its PSNR averaged over equal bitrates rises slightly in all four conditions. The V plane of B, over the same nine sets of QPs, has a median of +0.6% on 60 pictures and gains on 300.
 
 ### Higher rates for intra 4x4 and in fades
@@ -694,6 +707,8 @@ The same for clips of photographs that move, and of text, eight for each kind:
 | Text scrolling fast | +0.6 (+3.3) | +0.5 (+3.0) |
 | Text scrolling slowly | 0.0 (0.0) | 0.0 (0.0) |
 
+On eight more clips of each kind, measured after the rules were fixed, pans with a flash every 3 to 12 pictures lose 0.6% on average and up to 7.3% at an interval of 250 (0.1% and 3.9% at 32), and pans with every second pair of pictures lit 1.3% and up to 9.3% (0.9% and 6.3%). The other eight kinds lose at most 1.9% (1.7%).
+
 The losses on flashes, cuts and scrolling text come from the mode bits of intra 4x4: with that rule alone the worst clips lose the same. The rate for motion adds the loss on captions, which are 0.1% worse on average and 0.8% at worst without it at an interval of 250.
 
 Variants measured on the reference inputs at an interval of 250, weighted mean against main. Their motion bits in fades count 2.5 to 4.5 times, the rate before the section above:
@@ -729,6 +744,7 @@ A run also holds three B pictures when the picture four after the last reference
 - A group is not coded again as shorter ones when the bytes left for the whole stream are fewer than one picture limit for each of its pictures. The stream limit may then be what it passed, and shorter groups cost more in total.
 - Later pictures are predicted from other reference pictures than without this rule, so a stream can still hold a picture some bytes larger than before. A caller that sets a byte cap close to the size of its stream can therefore reach it sooner. `coreav` commands set no cap of their own: they use the encoder's 1,000,000 bytes per picture and the transcode path's 64 GiB for the whole stream.
 - The choice reads only source pictures and coded bytes, so it does not depend on the thread count.
+- A flash that repeats is kept as a [long-term reference picture](#repeated-flashes) for the next one.
 
 Ceiling counted first: a search that codes every arrangement of the next four pictures and keeps the best gains 2.37% at an IDR interval of 250 and 2.17% at 32 on the 60-picture inputs. It looks eight pictures ahead, so it is an estimate and not a bound.
 
@@ -825,6 +841,154 @@ The thresholds and the rule that two large changes in a row end the wait were ch
 
 Against x264 medium with PSNR tuning at one thread, the weighted mean is +2.10% and +2.23% at 250 on two hosts, whose x264 streams differ, and +4.00% at 32, from +3.79% and +5.19% in the runs for the [rate weight](#rate-weight-for-every-picture-type). Wall time against main, the mean over the ten timing cells of the ratio of median times: 0.996 and 1.017 at one thread and 0.988 and 0.991 at default threads in two runs at 250, and 1.004 and 0.991 at 32. B takes 1 to 8% longer at one thread and 2 to 4% at default threads, most likely because its pictures cost little to code and more of them are copied and searched.
 
+### Repeated flashes
+
+With three B pictures for every flash, each flash was coded anew: about 480 bytes instead of 135 on one clip. A flash that repeats is now a P picture kept as the long-term reference picture.
+
+- The encoder keeps the quarter-resolution luma of the last flash. A picture breaks from another one that saves at most a fifth of its intra cost and differs from it by at least 0.75 levels a sample. A flash is a B picture that breaks from the last reference picture and from the last picture before it that does not itself break, when the first picture after it that does not break changed little from the latter. In a run with two flashes, the later one is kept.
+- A later picture that breaks from the last reference picture and from the picture before it, and costs less than half as much to predict from that flash as from the last reference picture, repeats it. It waits beside the pictures held, and nothing is coded yet. Up to three such pictures in a row may wait beside up to three held, so up to six pictures wait for the caller instead of three.
+- Content without a repeated flash waits as before, for at most three pictures. Output order and the units of each call follow the same rules.
+- The encoder has no memory limit of its own: the number of pictures that wait bounds this memory, and a refused reservation fails the call and changes no state. While a flash waits and is kept, the call also holds the state before it, so that it can go back, and returns more reconstructions at once. Peak memory of 1920x1080 sequences with repeated flashes, 60 pictures read from a file on an M5 Pro, rises from 168 MB to 204 to 220 MB with one thread and from 213 MB to 250 to 264 MB with four and 250 to 258 MB with fourteen. Only sequences with repeated flashes need this, and with them a tight limit of the operating system or a container can be hit where the encoder without this rule fits.
+- When the next picture changed little from the picture before the flash, the light has returned. The pictures held are coded as a group, and then each waiting picture as a P picture. Its list 0 starts with the long-term reference picture (clause 8.2.4.3.2), and it takes the place of that picture with `LongTermFrameIdx` 0 (memory management operations 4 and 6). When there is none yet and four short-term reference pictures are held, operation 1 removes the oldest. `max_num_ref_frames` stays 4. One waiting picture has a QP offset of 5, that of the middle B picture, and several have none, because they predict each other.
+- A kept flash uses up a `frame_num` but does not move the sliding window. `frame_num` has four bits, so many flashes could give a new picture the number of a short-term reference picture still held, and clause 8.2.5.3 would then remove another picture than the oldest. A P picture that is kept, or that releases the long-term reference picture, therefore removes the oldest short-term reference picture (operation 1) when that one is 15 numbers back.
+- The next pictures are predicted from the reference picture before the flash, as if the flash were not there. Long-term reference pictures come last in the initial list 0 of P pictures, so other slices need no change. As an ordinary P picture that ends its run, the flash was the only earlier reference picture of the B pictures after it, the next P picture had to reach further back, and the lookahead compared the next pictures with it. Few flashes far apart then lost up to 15%.
+- When the fourth picture shows that the light stays on, or another picture comes, the waiting pictures are coded or held by the rules above, as if none had waited. The first P picture from there on may still be predicted from the long-term reference picture, which holds the light, and then releases it (operation 2). Kept longer, its coarser quantizer would hold back the quality of all pictures after it, and it would take the place of a newer reference picture. The light that stayed on is remembered as the last flash.
+- The first flash is still a B picture, because a single one costs less that way. When a kept flash or a picture coded with it is too large, the pictures are coded by the rules above from the unchanged state, so a picture limit refuses nothing because a flash was kept in the same call.
+- A kept flash also moves the start of the groups after it, so a large picture that would have been an outer B picture, with a QP offset of 6, can become a P picture, the only B picture of a group or the middle one of three, all quantized less, and pass the limit. When no grouping of the pictures that wait fits, the call is therefore run once more from the unchanged state, and a group still too large when coded for size then takes the offset of 6 for its P picture and all its B pictures. A stream that fits without this step does not change. The step stays available for the rest of the sequence: the length of the next run is learned from the group before it and carries over an IDR picture, so the groups can differ after it too. Following the grouping without the flash would take a second encoder. Coarser pictures are better than a refusal, and when they are too large too, the call fails as it does without this rule. On 14,000 random 96x64 patterns of flashes and noise at 24 or 32 noise levels, with the limit scaled down from 1,000,000 bytes at 1920x1080, none of the 104,399 settings that fit without the rule for flashes is refused, and 39,225 that do not fit without it are coded.
+
+Weighted BD-rate at QP 22, 28, 34 and 40 against the encoder without this rule, clips of 320x192 and 40 pictures, 16 of each kind, made and measured after the rule was fixed, in percent, as mean and worst clip:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Pan, a flash every 3 to 12 pictures | −19.3 (0.0) | −14.6 (0.0) |
+| Pan, every second picture lit | −36.7 (0.0) | −30.1 (0.0) |
+| Pan, every second pair of pictures lit | −17.2 (0.0) | −14.2 (0.0) |
+| Pan, three of every six pictures lit | −5.3 (0.0) | −3.7 (0.0) |
+| Pan, two flashes 15 to 18 pictures apart | −1.0 (+0.1) | −1.1 (0.0) |
+| Pan, two flashes four pictures apart | −1.3 (0.0) | −1.2 (+0.1) |
+| Pan, two flashes eight pictures apart | −2.2 (0.0) | −1.7 (0.0) |
+| Pan, three flashes six pictures apart | −7.4 (0.0) | −6.1 (0.0) |
+| Still picture, two flashes | −2.2 (0.0) | −1.7 (0.0) |
+| Pan, light added evenly in two pictures | −1.6 (+0.2) | −1.5 (+0.4) |
+| Pan, flashes that grow brighter | −4.7 (0.0) | −3.4 (0.0) |
+| Pan, a dark picture every 3 to 12 pictures | −6.8 (+1.3) | −4.6 (+0.8) |
+| Pan, another picture shown every 3 to 12 pictures | −34.5 (0.0) | −24.7 (0.0) |
+| Pan, two flashes, then the light stays on | −0.7 (+7.8) | −0.4 (+6.0) |
+
+35 more kinds of moving clip give the same streams, among them one flash, flicker, exposure changes, longer lit periods, cuts and fades. So do 85 of the 90 clips that the section on higher rates starts from. The other five, flashes over a picture that hardly moves, gain 13.9% on average at an interval of 250 and 9.2% at 32, and none loses. Ending every run at a flash instead, repeated or not, loses 4.0% on A.
+
+Lights that blink for a long time, clips of 320x192 and 120 pictures, 44 of each kind:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Pan, lit and dark for one to nine pictures at random | −1.3 (+5.2) | −0.6 (+0.9) |
+| Still picture, lit and dark for one to nine pictures at random | −4.8 (+5.6) | −2.8 (+4.6) |
+| Two slides, each for one to five pictures at random | −32.0 (+20.0) | −21.7 (+7.3) |
+| Two moving shots, each for two to eight pictures at random | −1.0 (+3.7) | −0.4 (+0.5) |
+| Sign on a smooth wall, random lengths | −29.8 (+13.3) | −17.2 (−0.8) |
+| Page that inverts for one to three pictures | −35.0 (+0.1) | −16.3 (0.0) |
+| Three light states on a beat | +0.1 (+11.5) | −0.2 (0.0) |
+| Sign on a still wall, short, short, long | −32.9 (0.0) | −21.3 (0.0) |
+| Still scene lit short, short, long | −26.4 (0.0) | −17.0 (0.0) |
+| Pan lit short, short, long | −8.3 (0.0) | −6.4 (0.0) |
+| Two slides, short, short, long | −26.2 (0.0) | −16.2 (0.0) |
+| Two moving shots, short, short, long | −10.9 (0.0) | −8.9 (0.0) |
+| All 24 kinds, 1,056 clips, mean | −8.7 | −5.4 |
+
+Three of the 1,056 clips lose more than 10% at an interval of 250 and none at 32. Of 240 further clips of fifteen of these kinds, two lose more than 10% at 250, the worst 30.0%, and one 17.5% at 32, with means of −13.3% and −8.2%. In such clips a lit picture costs as much as an I picture whenever no reference picture held shows the light, and which pictures are reference pictures depends on where each group starts. Without this rule, repeating the first picture of 396 of these clips once, which moves every group by one picture, changes their BD-rate by −74 to +101%, and 85 of them get more than 10% worse. On the same clips the rule gains 11.5% on average. Waiting for at most one lit picture gains 6.1%, for at most two 8.8%, and both leave clips that lose more than 15%. On random 8x8 blocks that move one to three samples a picture, 4 to 13 of 375 blinking rhythms grow by more than 10% in bytes at QP 28, the worst by 24%; the same blocks at rest gain 19% on average and none loses.
+
+### Reconstruction only where it is read
+
+Every access unit carried a packed copy of its reconstructed picture, which only tests and the reference driver read. `Encoder::without_reconstruction` leaves it empty. The default keeps it, and `coreav`'s native path leaves it out. The encoder still reconstructs every picture for prediction, so the stream is the same.
+
+The reference driver also wrote the reconstruction of all sixty pictures to a file inside each timed call and copied it once more inside its own encoding time. x264 does neither, so the figures against x264 above are too high. Timed and profiled calls now leave the reconstruction out, and the native encoding time covers reading the input picture by picture and writing the stream; so the summary compares whole calls only and no longer has an encode-only column. The builds still differ in how they read and write, in the bytes they write, in how they choose their default thread count, and in rate control: the native arms use a fixed QP and x264 its CRF. The weekly codec status takes its ratio against x264 from the same summary; its history entries from here on carry `timed`, and the entries without it used the old driver. The quality calls still compare every reconstruction with the pinned FFmpeg's decode.
+
+One run timed the reference drivers of main and this change, the old and the new one, beside x264 medium, twelve calls per arm and cell in shuffled order, on two hosts per interval. Times are divided by those of x264 medium, whole calls unless the column says otherwise, as the arithmetic mean of the ten per-cell ratios; the last column is this change against main with the new driver on both sides, with its 95% interval over repeated calls. It times the library through the driver, raw pictures in and an Annex B stream out:
+
+| IDR interval | Host | Threads | Main, old driver | Main, new driver | This change, new driver | This change, x264 limited to AVX2 | This change, encode only | This change against main |
+|---:|---|---|---:|---:|---:|---:|---:|---|
+| 250 | EPYC 9V74 | 1 | 1.296 | 1.180 | 1.149 | 1.188 | 1.165 | 0.968 (0.961 to 0.980) |
+| 250 | EPYC 9V74 | default | 1.397 | 1.214 | 1.151 | 1.145 | 1.199 | 0.944 (0.941 to 0.948) |
+| 250 | Xeon 8573C | 1 | 1.358 | 1.249 | 1.217 | 1.200 | 1.229 | 0.971 (0.968 to 0.973) |
+| 250 | Xeon 8573C | default | 1.502 | 1.332 | 1.282 | 1.250 | 1.323 | 0.959 (0.956 to 0.961) |
+| 32 | EPYC 7763 | 1 | 1.430 | 1.306 | 1.278 | 1.277 | 1.293 | 0.977 (0.976 to 0.979) |
+| 32 | EPYC 7763 | default | 1.577 | 1.368 | 1.317 | 1.316 | 1.364 | 0.960 (0.957 to 0.964) |
+| 32 | Xeon 8573C | 1 | 1.438 | 1.317 | 1.296 | 1.266 | 1.308 | 0.982 (0.979 to 0.984) |
+| 32 | Xeon 8573C | default | 1.600 | 1.418 | 1.375 | 1.339 | 1.417 | 0.968 (0.965 to 0.972) |
+
+"Encode only" divides the native driver's own interval, which includes reading the input and writing the stream, by the encoding time that x264 reports. It is worse for the native encoder than the whole call, by 0.012 to 0.048: x264 spends 4 to 10 ms of a call outside its reported time and the native driver 2 to 4 ms, which counts in clips of only sixty pictures.
+
+The copy costs the same for every picture of a size, so inputs that encode quickly gain most: 3 to 11% on B and 0.4 to 2% on E.
+
+Whole `coreav --native-h264-encoder ffmpeg -i IN.mp4 -c:v libx264` commands, which also decode and mux, gain about as much. The five inputs, coded as H.264 at CRF 12, were transcoded at CRF 22 and 28 in twelve calls per build and cell, on an EPYC 9V45 and a Xeon 6973P-C: against main, the command takes 0.958 and 0.967 of the time at an interval of 250 and 0.969 and 0.978 at 32 with one thread, and 0.951 and 0.962, and 0.955 and 0.967, at the default thread count. The upper bounds of the 95% intervals are at most 0.995 with one thread and 0.975 at the default thread count, and both builds write the same files. In the same run the command takes 1.11 to 1.22 times as long as the pinned FFmpeg with libx264 at one thread and 1.20 to 1.31 times at the default thread count, at the same CRF, at which the sizes and the quality differ.
+
+### 8x8 transform of inter macroblocks
+
+An inter macroblock whose partitions are all 8x8 or larger now chooses between the 4x4 and the 8x8 transform. Intra 8x8 is not coded. The transform needs the High profile, so the default output changes from Main to High, as x264 medium's and libx264's under FFmpeg are. A sequence of IDR pictures alone cannot use it and keeps the Main profile. A command that asks for a profile or a level does not reach the native encoder.
+
+- The choice is made after the best inter candidate is known and before its levels are refined. The luma residual is transformed and quantized again with the 8x8 transform, and the macroblock takes it where distortion plus rate falls. The distortion of the 8x8 levels comes from their coefficients, so a macroblock that keeps the 4x4 transform needs no inverse transform.
+- An 8x8 block whose levels cost more than they save is left out. A chosen macroblock refines the last two levels of 1 or 2 in each block, trying the nearest level, one less and none. The 4x4 luma refinement is then skipped, which pays for about half of the trial.
+- No trial is made where at most four 4x4 blocks are coded with four or more levels each on average, because the 8x8 transform hardly ever wins there.
+- The transform keeps each coefficient at full precision and divides by the exact step through a stored reciprocal. `forward8` in `simd.rs` computes it with AVX2; the scalar twin gives the same coefficients.
+- Deblocking treats an 8x8 block with levels as coded in all of its four 4x4 blocks and leaves the edges inside it alone.
+- CAVLC pictures interleave the 64 levels into four 4x4 blocks (clause 7.3.5.3.2), and the encoder stores them that way for both entropy coders.
+- With `transform_8x8_mode_flag` set, every I_NxN macroblock and every inter macroblock with luma levels that could use the transform carries one more flag. That bit can push a macroblock past the 3,200 bits of clause A.3.1, or a picture past the caller's access-unit cap, although both fit without the transform. A group that passes a limit is therefore coded again without the transform before anything else is tried, with picture parameter sets that do not allow it, and the attempts for size keep it off.
+- Such a picture can still be a little larger than in a Main stream, because its reference pictures were coded with the transform. When no grouping fits, the call therefore runs once more with the coarser retry that kept flashes brought: a P picture and its B pictures take the QP offset of 6, and if that is not enough, as for an outer B picture, which always has it, another 3. Only pictures that would otherwise be refused get coarser. This also codes pictures that a Main stream refuses.
+- A sequence that may use the transform carries four picture parameter sets: 0 (CABAC) and 3 (CAVLC) allow the transform, 1 (CAVLC) and 2 (CABAC) do not. A picture coded without the transform is never larger than in a Main stream with the same reference pictures: with set 1 the slice header has the same length, and set 2 leaves out the deblocking syntax, which is worth more than the longer set number. Without deblocking, set 2 has to name it and costs two bits.
+- The parameter sets share the access unit of an IDR picture and are about 9 bytes longer than in a Main stream. An IDR picture that would fit but for them is quantized 6 steps coarser, which costs quality in that picture but refuses nothing at the default cap. With caps below about 130 bytes, or from QP 47, where little or nothing coarser exists, such a picture can be refused. The largest 1920x1080 picture found at QP 51, black and white noise, takes 892,000 bytes, below the default cap.
+
+BD-rate against main, weighted over the planes, at QP 22, 28, 34 and 40, percent:
+
+| IDR interval | A | B | C | D | E | Mean |
+|---:|---:|---:|---:|---:|---:|---:|
+| 250 | +0.08 | +0.12 | −2.03 | −1.87 | −3.02 | −1.34 |
+| 32 | +0.10 | +0.13 | −0.85 | −1.42 | −2.83 | −0.97 |
+
+The largest loss of a single plane is 0.13% (Y of B at 32). The longer parameter sets cost 16 bytes per IDR picture with start codes, 0.06 and 0.08 points of the means. Against x264 medium with PSNR tuning, at one thread, the weighted mean is +0.7% at 250 and +2.8% at 32.
+
+Encoding time against main, whole calls, mean over the five inputs at QP 22 and 28, in three runs of the reference workflow with five calls per arm and cell:
+
+| IDR interval | Host | One thread | Default threads |
+|---:|---|---:|---:|
+| 250 | Xeon 8573C | 1.014 | 1.016 |
+| 250 | Xeon 8573C | 1.016 | 1.019 |
+| 250 | EPYC 9V45 | 1.026 | 1.031 |
+| 32 | EPYC 7763 | 1.015 | 1.012 |
+| 32 | Xeon 8573C | 1.019 | 1.017 |
+| 32 | EPYC 9V45 | 1.016 | 1.028 |
+
+The twelve figures range from +1.2% to +3.1%, with a mean of +1.9%. The third run is the only one with the retries for pictures past a size limit. A longer lab run compared main, the encoder before those retries and the encoder with them in the same eight jobs, on five kinds of host, with 30 calls per arm and cell at one thread and 24 at the default thread count. With the retries the encoder takes 1.4 to 1.6% longer than main at one thread and 1.0 to 2.1% at the default thread count, and as long as without them (−0.3 to +1.0%). The higher figures of the third run are therefore most likely its host, whose repeated calls of main differ by up to 33% in one cell; this is not proven.
+
+Instructions at one thread rise 1.0% at an interval of 250 and 0.9% at 32. The time goes to the inputs that gain: in the lab run E takes 0.8 to 3.5% longer, 2.2% on average, and A and B 0.8%.
+
+Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.5% on average over a kind. The kinds that lose most on average are fades of a still picture at an interval of 32 (+1.9%), chroma-only changes of flat areas (+0.6% at 250 and +1.0% at 32), flashes (+0.4% and +0.9%), scrolling text (+0.7% and +0.6%) and typed text (+0.6% and +0.5%); the worst single clip of these kinds loses 4.4%, while blinking clips lose up to 123% and moving ones up to 10.0%. The clips are small, so the longer parameter sets weigh more in them than in the inputs.
+
+Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against main, before the AVX2 transform and the added parameter sets:
+
+| Variant | 250 | 32 | Instructions |
+|---|---:|---:|---:|
+| Every inter macroblock with levels tried, two levels refined | −1.39 | −1.06 | +2.2% |
+| One level refined | −1.32 | −1.05 | +2.8% |
+
+The second row also carries the rule for few dense blocks, whose first form kept the compiler from inlining the level rates in the rest of the encoder. Skipping the trial where the 4x4 levels cost less than 64 bits made one generated clip 2.4% larger. Deciding by the ratio of the Hadamard sums of 4x4 and 8x8 blocks kept no more than −1.0% of mean BD-rate and cost A 0.2%.
+
+### Two streams that Apple's software decoder misreads
+
+VideoToolbox's software decoder shows wrong pictures for two kinds of valid stream; FFmpeg and `coreav-h264` decode them exactly. On macOS 27.0 with an M5 Pro, VideoToolbox used that decoder when the coded width or height was 48 or less, and its hardware decoder, which is exact, from 64x64 up. Forced to software, larger pictures go wrong too, so a machine without hardware decoding may show them at any size. The encoder avoids both.
+
+- **Large chroma DC values.** The decoder keeps the product of a chroma DC value and its step, `normAdjust4x4 << (QP′c / 6)`, in signed 16 bits where the picture parameter set does not allow the 8x8 transform. A value that leaves them wraps or saturates, and 255 can become 0. Clause 8.5.11.2 limits the input of the scaling and its result, which is half of this product, but not the product. All four products of a component now stay within 16 bits, in the first quantization and in every level the refinement tries. Only a component that goes from one end of the range to the other reaches the limit, and there one level at a time comes closer to zero until the products fit.
+- **A B picture next to a kept flash.** Clause 8.2.4.2.3 puts long-term reference pictures last in list 0, but the decoder predicts from the long-term picture when it is the nearest earlier reference picture in output order: 78 of 79 such B pictures were wrong, and all 49 other B pictures with a long-term picture held were right. Naming the right picture with a list modification (clause 8.2.4.3.1) does not help. The first picture after a kept flash is therefore a P picture without B pictures before it. The streams of A to E do not change.
+
+Weighted BD-rate against the encoder without these two rules, percent:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Blinking lights, 288 clips | −0.10 | −0.04 |
+| Flashes, captions and scrolling, 88 clips | +0.55 | +0.21 |
+| A strobe, 8 of the 88 | +2.36 | +1.47 |
+
+Single blinking clips move by up to 48% down and 34% up, because the groups after a flash start at another picture.
+
 ## Comparison basis
 
 - Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.
@@ -843,4 +1007,4 @@ gh workflow run h264-x264-reference.yml -f candidate=<full sha> -f baseline=<ful
 
 Each run measures two IDR interval bases in parallel jobs; `-f gop32=false` measures only `default`, as the weekly codec status does. `default` codes the native arms with 250 pictures from one IDR picture to the next, the interval `coreav ffmpeg` uses without `-g` and the one libx264 uses under FFmpeg, and runs x264 medium at its default keyint, also 250, so each 60-picture input holds one IDR picture in the native stream and, unless x264 detects a scene cut, in x264's. `32` codes the native arms with an interval of 32 and x264 medium with `--keyint 32` and its other defaults, as `ffmpeg -c:v libx264 -g 32` would; earlier runs coded the native arms this way against x264 at keyint 250, so their native-against-native figures carry over and their figures against x264 do not. The matched anchor always uses the native interval, without scene cuts. The `default` artifact keeps the name `h264-x264-reference-<sha>`; the other is `h264-x264-reference-<sha>-gop32`. Both bases match the configured interval, not where x264 puts its I pictures: x264 keeps scene-cut detection, so it may code an I picture earlier. Each summary lists the presented positions of x264's I pictures per input, read with the pinned `ffprobe`.
 
-It builds each commit's own `bench/h264-x264-reference/encode.rs`, so a commit that changes the encoder API is measured beside one that does not, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. Every call starts with its outputs removed and must write them, and the pinned FFmpeg decodes without pixel-format conversion and stops on any decoding error. The run stops when a native stream does not decode to its reconstruction or changes with the worker count. An instruction count is kept only when the profiled call writes the same stream as its arm outside Valgrind; x264 is profiled capped at AVX2, because Valgrind exposes no AVX-512. Figures from it are shared-host reference figures: compare arms within one run, not across runs.
+It builds each commit's own `bench/h264-x264-reference/encode.rs`, so a commit that changes the encoder API is measured beside one that does not, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. Timed and profiled calls of both encoders read the input, encode it and write the stream; the native driver returns and writes its reconstruction only in the quality calls. Beside a commit whose driver predates `Encoder::without_reconstruction`, the older arm still copies its reconstruction, so its time is not comparable. Every call starts with its outputs removed and must write them, and the pinned FFmpeg decodes without pixel-format conversion and stops on any decoding error. The run stops when a native stream does not decode to its reconstruction or changes with the worker count. An instruction count is kept only when the profiled call writes the same stream as its arm outside Valgrind; x264 is profiled capped at AVX2, because Valgrind exposes no AVX-512. Figures from it are shared-host reference figures: compare arms within one run, not across runs.

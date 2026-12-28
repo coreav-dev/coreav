@@ -617,8 +617,8 @@ pub struct Track {
     pub visual_impaired: bool,
     /// `FlagTextDescriptions`.
     pub text_descriptions: bool,
-    /// `FlagOriginal`.
-    pub original: bool,
+    /// `FlagOriginal`, where the track has one.
+    pub original: Option<bool>,
     /// `FlagCommentary`.
     pub commentary: bool,
     /// `FlagLacing`.
@@ -722,7 +722,7 @@ pub(crate) fn parse_track_entry(
         hearing_impaired: false,
         visual_impaired: false,
         text_descriptions: false,
-        original: false,
+        original: None,
         commentary: false,
         lacing: true,
         default_duration: None,
@@ -749,7 +749,7 @@ pub(crate) fn parse_track_entry(
             ids::FLAG_HEARING_IMPAIRED => track.hearing_impaired = flag(d, &h),
             ids::FLAG_VISUAL_IMPAIRED => track.visual_impaired = flag(d, &h),
             ids::FLAG_TEXT_DESCRIPTIONS => track.text_descriptions = flag(d, &h),
-            ids::FLAG_ORIGINAL => track.original = flag(d, &h),
+            ids::FLAG_ORIGINAL => track.original = ebml::uint(d, &h).ok().map(|v| v != 0),
             ids::FLAG_COMMENTARY => track.commentary = flag(d, &h),
             ids::FLAG_LACING => track.lacing = ebml::uint(d, &h)? != 0,
             ids::DEFAULT_DURATION => {

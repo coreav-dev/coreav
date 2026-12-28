@@ -56,11 +56,12 @@ What `native` means, option by option. Anything not here is refused.
 |---|---|
 | Codec options | `-c`, `-codec`, `-vcodec`, `-acodec`, `-scodec`, with any stream specifier. The value is `copy`, or a native encoder described below in a build that provides it |
 | With a value | `-i`, `-ss`, `-sseof`, `-t`, `-to`, `-map`, `-map_metadata`, `-map_chapters`, `-movflags`, `-f`, `-loglevel`, `-v`, `-segment_time`, `-segment_format`, `-segment_list`, `-hls_time`, `-hls_list_size`, `-hls_segment_filename`, `-hls_playlist_type`, `-safe`, `-fflags`, `-avoid_negative_ts`, `-reset_timestamps`, `-max_muxing_queue_size`, `-threads` |
-| Flags | `-y`, `-n`, `-an`, `-vn`, `-sn`, `-dn`, `-hide_banner`, `-nostdin`, `-copyts`, `-start_at_zero`, `-ignore_unknown`, `-shortest` |
-| Frame-output values | `-frames:v`, `-vframes`, `-update`, `-r` and `-pix_fmt`, within the limits in [frame-output.md](frame-output.md) |
+| Flags | `-y`, `-n`, `-an`, `-vn`, `-sn`, `-dn`, `-hide_banner`, `-nostdin`, `-copyts`, `-start_at_zero`, `-ignore_unknown`, `-shortest`, and `-xerror` with `-f null` |
+| Frame-output values | `-frames:v`, `-vframes`, `-update`, `-r`, `-pix_fmt` and, for raw video, `-s`, within the limits in [frame-output.md](frame-output.md) |
 | Demuxers (`-f` before the first `-i`) | `concat`, `mov,mp4,m4a,3gp,3g2,mj2`, `matroska,webm`, and the aliases FFmpeg matches against those names: `mp4`, `mov`, `m4a`, `3gp`, `matroska`, `webm`. **Not** `mpegts`: `coreav probe` reads transport streams, no writer of step 1 does |
 | Muxers (`-f` after it) | `mp4`, `ipod`, `matroska`, `webm`, `hls`, `segment`; builds with a decoder backend also write `image2`, `rawvideo` and `yuv4mpegpipe`. Matroska/WebM support is described in [Matroska output](mkv-write.md) |
 | Containers written | MP4, M4A, Matroska (`.mkv`, audio-only `.mka`), WebM, HLS (`.m3u8`), and numbered segments. Builds with a decoder backend also write PNG/BMP images, image sequences, raw video and YUV4MPEG2 |
+| `-f null` | the job is a decode without output ([null-output.md](null-output.md)) |
 | `-f concat` | the input is a list file, and the job is `coreav join` (`docs/design/join.md`), which takes files sharing a codec configuration |
 
 Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qualification](matroska-audio-copy-clocks.md). It preserves a proved 32 kHz, audio-only, full-frame subset and refuses unqualified presentation before staging, without changing native remux timing, selected-video-only commands or ISO copy. This is a copy-clock predicate, not AAC decoder eligibility.
@@ -68,15 +69,15 @@ Matroska AAC copy to MP4 additionally requires the bounded [audio-copy clock qua
 **Refused by design,** although common in the set, each because the job
 itself is not native yet: `-vf`, `-af`, `-filter_complex` and `-filter:*` (filtering),
 encoder values outside the native encoders described below, `-f lavfi`,
-`-f null`, `-loop`, `-ignore_loop`, `-bsf:*`
+`-loop`, `-ignore_loop`, `-bsf:*`
 (bitstream filters), `-ar`, `-ac`,
-`-ab`, `-profile:*`,
+`-ab`, `-profile:*` but for `-profile:v`,
 plain `-b` (use `-b:v` or `-b:a`),
 `-async`, `-metadata`, `-strict` other than the
 `-2` that changes nothing ([transcode.md](transcode.md)), `-flags`, `-probesize`,
 `-analyzeduration`, `-protocol_whitelist`, `-bufsize`, `-maxrate`,
 `-pass`, `-vpre`, `-q:*`, `-qscale`, `-framerate`, `-video_size`,
-`-pattern_type`, `-metadata:*`, `-level`, `-id3v2_version`,
+`-pattern_type`, `-metadata:*`, `-id3v2_version`,
 `-stream_loop`, `-aspect`, and the informational queries (`-h` with a topic, `-formats`,
 `-encoders`, `-decoders`, `-filters`, `-muxers`, `-pix_fmts`,
 `-sample_fmts`, `-layouts`, `-sections`, `-version`).
@@ -114,7 +115,7 @@ Raw `s16le` input from a pipe or a regular file also encodes to MP3 on standard 
 
 Builds with a decoder backend also accept explicit `-c:v ffv1` for one progressive 8-bit planar YUV stream into `.mkv`. The encoder is native and adds no pixel conversion. Other selected streams require explicit exclusion. RGB, higher bit depths, changing geometry, transformations, trim and rate-control options are not native. The [FFV1 design](ffv1-encode.md) defines slice alignment, resource limits and exact decoded-pixel verification. Existing strict-safe and announced fallback rules are unchanged.
 
-Builds with a decoder backend also accept the image and raw-video output described in [frame-output.md](frame-output.md): `-c:v png`, `bmp` or `rawvideo`, `-f image2`, `rawvideo` or `yuv4mpegpipe`, `-frames:v`/`-vframes`, `-update`, output `-r` that only drops frames, and `-pix_fmt` without a new conversion. Their extension defaults are limited to `.png`, `.bmp`, `.yuv` and `.y4m`. Builds without a decoder backend still refuse these jobs. The historical command-coverage labels stay unchanged.
+Builds with a decoder backend also accept the image and raw-video output described in [frame-output.md](frame-output.md): `-c:v png`, `bmp` or `rawvideo`, `-f image2`, `rawvideo` or `yuv4mpegpipe`, `-frames:v`/`-vframes`, `-update`, output `-r` that only drops frames, `-pix_fmt` for the decoded format, or `rgb24` or `bgr24` in raw video, and `-s` for raw video at the size it has. Their extension defaults are limited to `.png`, `.bmp`, `.yuv` and `.y4m`. Builds without a decoder backend still refuse these jobs. The historical command-coverage labels stay unchanged.
 
 Every refused option or property is **named** in the error, and the exit status is non-zero. A
 refused command never runs differently: in strict-safe mode it is refused,
@@ -301,7 +302,11 @@ doubles, RFC 9559 5.1.4.1.29.2). The frames of a block with end padding
 wait for its last frame without their payloads, each read when its frame
 is listed. An audio stream with a codec delay
 starts at its first block's own timestamp, the first sample played,
-while its packets keep the presentation times the delay moves earlier.
+while its packets keep the presentation times the delay moves earlier. One
+whose first block is before 0 starts at that packet's presentation time
+instead, as in FFmpeg. The file starts where its first audio or video stream
+does; a subtitle sets the start only where it is less than one second
+earlier, as in ISO media, and not before 0.
 
 ## The 0.1.0 command set
 
@@ -466,7 +471,8 @@ the family per command (`input_container`), and every bar runs such a command
 on the fixtures and files of that family alone, which is its denominator.
 
 **What the set leaves out.** No native command of `commands-v1` uses `-f hls`,
-so HLS output is not in the set; `coreav hls` is unchanged. `-f segment` is
+so HLS output is not in the set ([hls-output.md](hls-output.md) states what
+it covers); `coreav hls` is unchanged. `-f segment` is
 in through C32 only. The keys the set prints are not a narrow subset:
 C06, C08, C12 and C16 print every format and stream key, C27 and C33 every
 chapter key, and C24 every packet key, so the set's keys are every key of
@@ -1120,8 +1126,12 @@ native CLI's 256 MiB.
 An ISO chapter read that hits a source I/O error or a caller's parser
 limit fails the probe, including the WebAssembly operation, rather than
 returning partial chapters or substituting the Nero list. A malformed or
-unsupported chapter track, or one over the text reader's own title and
-sample limits, is still left out.
+unsupported chapter track is still left out. Of a track over the text
+reader's own chapter, title and sample limits, the chapters before the
+limit replace those of the Nero list or of an earlier track, and the rest
+of that list stays, with its titles of up to 255 bytes. Where there is no
+such list, the track is left out, as commands that refuse chapters run
+without it.
 
 An ISO decode-time shift scan retains source I/O and parser limit errors
 for the packet listing to return before its first packet. It never uses
@@ -1478,7 +1488,11 @@ After multi-input validation, a command whose final maps use only input zero fol
 
 **Times.** Every time counts from the input's start time (`ffprobe`'s
 `format.start_time`, 0 when it has none): on a file presented from 5 s,
-`-ss 6` before or after `-i` is 11 s on its timeline (black box). An input
+`-ss 6` before or after `-i` is 11 s on its timeline (black box). A subtitle,
+chapter or timecode track less than a second ahead of the audio and video sets
+that time (black box). `ffmpeg` writes no video for a range that then ends before
+the video starts. Where CoreAV would refuse such a range, it counts from the
+first audio or video instead. An input
 `-ss` moves the output's time 0 to it, so an output `-to` counts from there;
 an input `-t` or `-to` stops reading the input; an output `-t` counts from
 the output `-ss`; `-t` wins over `-to` given with it. Minutes and seconds of
@@ -1488,6 +1502,32 @@ edit list that presents from the start. `ffmpeg`'s output seeking with `-c
 copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
 the fixtures). The clip oracle is the bar, at its own rules.
+
+`coreav clip` starts and ends the audio with the video. `coreav ffmpeg` keeps
+all of the range (`clip_mp4_range`), as `ffmpeg` does: where no keyframe is
+presented at or before the start, the clip's time 0 is the start and the
+video comes later, after an empty edit, and the audio lasts to the end of the
+range or its own end where the video ends earlier (black box: `-t 1` on a
+file whose video starts 0.5 s after its audio presents the audio from 0 s and
+the video from 0.5 s). Where the range also starts inside the audio, the
+audio starts with the first packet that starts in the range and has no
+pre-roll (black box: with `-ss 0.145`, 48 kHz AAC starts at 0.004333 s). Where
+it starts with the audio, the priming before it is kept, also with `-ss 0`,
+where `ffmpeg` leaves it out. With several video edits the empty edit is rounded to
+a whole tick of the video's timescale. The clip oracle requires a clip to
+start and end with its video, so writer CI judges these clips with
+`tools/compat-corpus/clip_range_ci.py`: each stream must be shown when the
+source shows it within the range, to half a tick, the packets shown must be
+those of `ffmpeg`'s clip, and the clip oracle judges the rest. A range that
+presents no video is refused. Where the rest of the range cannot be written
+because its audio is damaged or a limit is exceeded, the audio starts and ends
+with the video, so such a command neither fails nor goes to `ffmpeg`. That
+second clip, and the one of a range that turns out to hold no video, is
+counted from the first audio or video and is `clip_mp4`'s, so the source is
+read for at most two clips. An error from reading the input is reported.
+With B pictures `ffmpeg` can also keep a few pictures that are shown after
+the end of the range (black box: 22 for `-t 1.145` where 20 are shown before
+it), and CoreAV leaves them out.
 
 A clip without video is not snapped: it presents the range exactly, through
 an edit list in the audio's media timescale, from one frame of pre-roll
@@ -1979,10 +2019,14 @@ stream oracle checks. The other fields include:
   full-range 8-bit 4:2:0 H.264 and H.265, as `ffprobe` names it. Without a
   reordering depth in the H.264 VUI, `has_b_frames` is the depth the first
   packets' presentation order shows.
-- `sample_aspect_ratio`: the `pasp` box, else the stream's VUI or the
-  track's presentation geometry. Configured AV1 defaults to square pixels
-  when none of those signals supplies a ratio; see
-  [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md).
+- `sample_aspect_ratio`: the `pasp` box if neither of its terms is 0, else
+  the track's presentation geometry in whole pixels where it differs from
+  the picture, else the stream's VUI. Configured AV1 defaults to square
+  pixels when none of those signals supplies a ratio; see
+  [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md). In Matroska, the display
+  size, else the stream's VUI: an unknown display unit (RFC 9559
+  5.1.4.1.28.14) states no ratio, and a missing size is the picture's only
+  in pixels.
 - `r_frame_rate`: an estimate from the decode times of the first 21
   packets, as for Matroska (`mkv::estimate_rate`): among the standard
   rates (twelfths of a frame per second, whole rates, NTSC rates) whose
@@ -1991,7 +2035,10 @@ stream oracle checks. The other fields include:
   it is under 0.01 frames squared; else the rate every interval is a
   whole number of frames of. Equal intervals give their own rate. The rate
   the stream's own timing states plays no part (taking it where there is
-  one agreed less often on the development set).
+  one agreed less often on the development set), unless no standard rate
+  fits: then it is the rate of an H.264 or H.265 stream's own clock, else
+  of the timescale. In a fragmented movie the estimate takes the first 20
+  packets, or 40 in a time base coarser than 1/2,000 s.
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
 - `start_pts`: with an edit list, the end of its leading empty edits in the
@@ -2000,8 +2047,11 @@ stream oracle checks. The other fields include:
   for a list of more than leading empty edits and one media edit, `N/A`
   with fragments, without samples, and in a file with an edit duration or a
   track start of 2^63 ticks or more, which `ffprobe` does not open or wraps;
-  without an edit list, the first packets' earliest time; for audio, after
-  the samples the first packet skips.
+  without an edit list, the first packets' earliest time, and in a movie
+  with fragments the first packet's of a video track; for audio, after
+  the samples the first packet skips. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list).
 - Audio priming and padding: the samples the edit list's first media edit
   cuts from the first packet (counted from the first sample listed, which
   for constant-size samples starts a group of 1,024 ticks), or without an edit
@@ -2031,7 +2081,9 @@ stream oracle checks. The other fields include:
   yet); with an edit list and no fragments, at most the durations of all its
   entries together, whatever their rate and order, empty ones and repeats
   included, each rounded to the nearest tick. A file whose streams last
-  zero ticks has no format duration. A data or subtitle track without
+  zero ticks has no format duration. With an edit list and every sample in
+  fragments, see [fragmented files with an edit
+  list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list). A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
   ticks rounded to the nearest; a timecode track keeps its own.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample
@@ -2092,13 +2144,19 @@ stream oracle checks. The other fields include:
   the entries that only decoding tells (`profile`, `pix_fmt`, `field_order`,
   `bits_per_raw_sample` and the like) are unknown, `level` is -99 and
   `has_b_frames` 0. Other codecs lose other entries, which are still stated.
-- `coded_width` and `coded_height`: the H.264 sequence parameter set's
-  cropped size, or the sample entry's when it is no larger and falls in
-  the same macroblocks in both directions and the cropping keeps the top
-  left corner (entries patched around a 1920×1080 set: 1905×1080 and
-  1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not); the
-  H.265 set's uncropped size; the size the first ProRes frame header
-  states.
+- `width`, `height`, `coded_width` and `coded_height`: the H.264 sequence
+  parameter set's cropped size, or the container's when it is no larger and
+  falls in the same macroblocks in both directions and the cropping keeps
+  the top left corner (entries patched around a 1920×1080 set: 1905×1080
+  and 1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are not). An
+  H.265 set gives its cropped size and, as the coded one, its uncropped
+  size. Both rules hold in MP4 and in Matroska. In MP4 and MOV, the first
+  ProRes frame header gives the coded size only. Everything else, ProRes in
+  Matroska included, states the container's size, also where `ffprobe` reads
+  another one in the stream (VP9 and AV1 files patched to a wrong size). The
+  pixel shape that a track header's size or a Matroska display size gives is
+  computed over the container's picture size, and `display_aspect_ratio` over
+  `width` and `height`.
 - FLAC's `channel_layout` is the default of its channel count: 3.0, quad,
   5.0(side), 5.1(side), 6.1 or 7.1 from three channels on. The
   `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` comment (RFC 9639 8.6.2) replaces it
@@ -2112,14 +2170,31 @@ stream oracle checks. The other fields include:
   speakers they state; and a mask without the `0x` RFC 9639 asks for, or with
   other characters after it, counts as none, where `ffprobe` reads such
   numbers in part.
+- The `channel_layout` of PCM, G.711 and QuickTime IMA ADPCM comes from a `chan` box
+  (QuickTime File Format: a Core Audio layout tag, a bitmap, or one description
+  for each channel) or a `chnl` box (ISO/IEC 14496-12 12.2.4: a
+  `ChannelConfiguration` of ISO/IEC 23091-3 less the channels it leaves out, or
+  a position for each channel, in versions 0 and 1).
+  - The last box that states as many speakers as there are channels decides, those
+    of every `wave` box included, in the order of the file. `ffprobe` passes over
+    the others, and over a `chan` box that holds fewer descriptions than it states,
+    and prints `unknown` where none is left.
+  - The tags from 183 and the labels from 49 on have the speakers that Core Audio
+    defines, where `ffprobe` knows none
+    ([known divergence](../known-divergences-ffprobe9.md#later-core-audio-layout-tags-and-labels)).
+  - Speakers in the order of a WAV mask have the name of that mask. In another
+    order they are listed, such as `6 channels (FL+FC+FR+SL+SR+LFE)`.
+  - Not passed over by `ffprobe`, and unlike it here: a box that ends in the middle
+    of its positions or whose version 1 count of base channels is another than the
+    entry's. ADPCM of Microsoft in MOV keeps the default layout of its count.
+  - Read by `ffprobe` and not here: a `chan` box in a `wave` box inside another, in
+    a later sample entry, in `minf`, or with a size of 0 or 64 bits. `ffprobe` also
+    cuts the name of a layout after 127 characters.
 - Audio: AAC's `channel_layout` from the `AudioSpecificConfig`'s
   `channelConfiguration` (6 is `5.1`, 7 is `7.1`), and for 0 from its
   program config element, which `ffprobe` names only as a front pair with
   an LFE (`2.1`) or with a back pair (`quad`) among every layout `ffmpeg`
-  encodes with one; the ISO/IEC 23003-5 PCM
-  entries (`ipcm`, `fpcm`) from their `chnl` box, by `definedLayout` or
-  by the list of speaker positions, as `ffprobe` names every layout
-  `ffmpeg` writes, and none without the box; Opus's `initial_padding` is
+  encodes with one; Opus's `initial_padding` is
   the `dOps` pre-skip; integer PCM of 24 and 32 bits has a
   `bits_per_raw_sample`. FLAC's and ALAC's `sample_rate`, `sample_fmt`
   and `bits_per_raw_sample` are their configuration's: the `STREAMINFO`
@@ -2283,9 +2358,107 @@ on crafted files and the development set:
 - H.264 `extradata` is every SPS and PPS from the first SPS to the first
   slice after it, across access units. Rejected: the first access unit's
   only, which halved it on streams that repeat their sets.
-- An H.264 stream whose VUI clock cannot time one picture (a picture lasts
-  under one tick) has `avg_frame_rate` 0/0 unless the first 64 units step
-  evenly, within one tick; then it is `r_frame_rate`.
+- The `avg_frame_rate` of H.264 comes from the VUI clock of the sequence
+  parameter set that each picture names, not from the timestamps. It is half the
+  ticks of that clock that the pictures are shown, one a field, over the time
+  that those ticks last. A picture's time is in whole 90 kHz ticks, rounded
+  down. A set that states no clock keeps the one before.
+  - The first two pictures of the stream are left out, whatever their clock, and
+    so are those without a clock and those whose clock gives 1,000 frames a
+    second or more.
+  - The others count until they last five seconds. The picture after those,
+    whatever its clock, still counts as the last, and no later one does anything.
+  - While no picture has counted, the timestamps show the five seconds. The first
+    picture 450,000 ticks or more after the stream's first one, and the one after
+    it, are the last that can count. If one of the two does, the five seconds of
+    those that count begin with it. (Three clocks at five rates, 504 streams with
+    the first such picture around that time, and jumps forward of 1, 2.5 and 10
+    seconds. A step back in the timestamps does not fit.)
+  - They also end with the picture that takes the payload of all streams past
+    5,000,000 bytes, where no later one counts. Neither rate then uses a later
+    time, nor the 64 pictures that it needs otherwise.
+  - If the stream ends before, its last picture counts as two ticks, however long
+    it lasts. That is how repeated pictures and fields change the average of a
+    short stream.
+  - The rate is the standard one nearest to that average or to the last
+    picture's clock, relative to the standard rate, when within 1/100 of it, and
+    otherwise the average, with terms of at most 60,000. The standard rates are
+    the twelfths up to 30, the whole numbers up to 60, 80, 120, 240, and 12, 15,
+    24, 30, 48 and 60 times 1000/1001.
+  - Measured on streams crafted with 700 clocks, on 7,000 that switch between
+    two or three of them, of which 839 last over five seconds, and on 1,000 with
+    clocks around 1,000 frames a second: all agree but one, whose average is
+    within a millionth of one standard rate while its last clock is another. So
+    do 3,000 that change their clock around the end of the five seconds, and
+    1,988 of 2,000 that the bytes end. Of 1,477 that also mix frames, fields and
+    repeated pictures, 1,438 do. In the others `ffprobe` counts another number of
+    ticks, most often where fields follow frames; that rule was not found.
+- Where that leaves no picture, `avg_frame_rate` is the `r_frame_rate` if four
+  pictures or more state different times that never go back, and their mean step
+  is within one tick of that rate's, so that times rounded to a millisecond keep
+  it; and 0/0 otherwise. It is 0/0 for rates of 1,000 a second or more (streams
+  crafted with 2,500 patterns of times).
+  - The decoding times that `ffprobe` rebuilds must keep to the rate too, if
+    there are four or more (`docs/known-divergences-ts.md`, KD-TS-DECODE-TIME).
+    They repeat one at each key frame of a recording that states a decoding time
+    after the presentation time of every other picture, which so has 0/0 (four
+    captures of the corpus). Of 2,700 streams crafted with one picture held back
+    or none and no clock, 2,678 agree. In 18 of the others it is 0/0 where
+    `ffprobe` states a rate, and in four of up to ten pictures the reverse. Of
+    1,000 more of 3 to 12 pictures, 965 agree. Rejected: the stated times alone,
+    which gave 246 of the 2,700 a rate that `ffprobe` does not state.
+  - It is 0/0 too for a stream that holds back two pictures or more, states a
+    decoding time for some, has two less than half a picture apart, and goes on
+    after the first picture five seconds in. VideoToolbox makes such streams with
+    B-pictures, and there `ffprobe` states the rate or 0/0 by the picture that ends
+    its reading. Of 252 such clips, 0/0 is right for 123. Rejected: a reading that
+    ends with the picture after the first whose decoding time, rebuilt over one
+    picture, is five seconds after the third's. It is wrong for 7 of the clips
+    timed in milliseconds, one of them a clip for which 0/0 is right.
+- The packets of a picture whose clock gives 1,000 frames a second or more have
+  no duration.
+- An H.264 picture that the file gives no time, such as the second field of a
+  frame in one PES packet, has one only if its timing message states its delays
+  (a sequence with an HRD). It decodes its `cpb_removal_delay` after the start
+  of the buffering period, counted from the last time the file states, and is
+  shown its `dpb_output_delay` later (H.264 C.1.2), each delay rounded to the
+  nearest 90 kHz tick. (1,000 streams with one frame to a PES packet, with and
+  without an HRD, fields in either order, frames and MBAFF: all times agree.)
+  Rejected: a second field one tick after its first, which gave times that
+  `ffprobe` does not have.
+- Known limit: in a file of several programs, an H.264 stream of field pictures
+  can last one or two fields longer than `ffprobe` states. This is so in 115 of
+  300 crafted files, and in none of 139 recordings.
+- The `r_frame_rate` of H.264 is the common step of the times in those five
+  seconds or bytes, those from delays included, when there are at least 17 and
+  fewer than 500 of the steps fit in a second. Otherwise it is the standard rate
+  that three times or more stray least from, by a variance under 0.01 pictures,
+  if their mean step is over 0.8 pictures. Otherwise it is one over the clock's tick, or 90000/1 where there is
+  no clock or its ticks are shorter than 1/90000 second. 2^31 units in a tick
+  count as no clock. (3,400 patterns of times; in 1 of 100 `ffprobe` states
+  another rate, by a rule that was not found.)
+- Those rules are not known to hold where a time is before the last one, where one
+  comes half a second or more later than the least gap and there is no common
+  step, and for three times whose two gaps differ by more than a tick. There the
+  `r_frame_rate` is that of the first 64 pictures, as for other codecs. There a
+  second field without a time counts one tick after its first, and a picture
+  that states its delays when the one before it ends. Of 800
+  streams crafted with a step back, that made none worse, where the common step
+  of all times made 48 durations worse and 157 right. Rejected: the times that
+  the delays give, which can step back or be a tick off after a lost message
+  (109 of 4,000 crafted streams worse, where this has 11).
+  - Where no picture counts for the average, it is that rate too, if the first
+    clock gives a frame of two ticks a duration, or if those times, sorted, step
+    by that rate's period, give or take a tick; and 0/0 otherwise. Two clips
+    timed in milliseconds and joined keep their average so, where 0/0 was wrong
+    for 202 of 216 such files. `ffprobe` states 0/0 for some others: its rule was
+    not found.
+- Rejected for both rates: the closest common rate to the mean step, which
+  gave no rate for uneven times; the clock of the first picture for the whole
+  stream, which gave wrong averages and packet durations after a change of
+  parameter sets; and an average of frames of two ticks each, which was wrong in
+  short streams of repeated pictures or fields, and where those come before
+  others.
 - Opus channel layouts follow the Vorbis order (RFC 7845 5.1.1.2), and an
   ISO 639 `audio_type` 3 sets the `visual_impaired` and `descriptions`
   dispositions.
@@ -2386,10 +2559,10 @@ by half a frame is not used, since no measured file needs it.
 `amve` ambient viewing environment of MP4 video, and other values only
 decoding shows;
 TrueHD's sample format and DTS-HD profiles in Matroska; `r_frame_rate` where
-`ffprobe` guesses from irregular timing; and the packet times of MP4 edit
-lists `ffprobe` rewrites (`KD-EDIT-*` of `docs/known-divergences.md`
-describe the same differences for the packet oracle). Each key's agreement
-is measured below.
+`ffprobe` guesses from irregular timing, except for H.264 in MPEG-TS; and
+the packet times of MP4 edit lists `ffprobe` rewrites (`KD-EDIT-*` of
+`docs/known-divergences.md` describe the same differences for the packet
+oracle). Each key's agreement is measured below.
 
 ### Frames
 
@@ -2436,7 +2609,9 @@ the pinned `ffmpeg` (none of it read from FFmpeg's source):
   what it decodes (H.264 above 8 bits), CoreAV's decoder stops where
   `ffprobe`'s conceals and goes on. So the listing is held in memory, up to
   64 MiB, and a stop within it is a refusal that hands the whole command
-  over; a stop after it is an error (exit status 1).
+  over; a stop after it is an error (exit status 1). The message names the
+  first packet that failed, in the order the packets are read, and the
+  listing before it is the same on every run.
 
 `tools/compat-corpus/frames.py` measures this in the fixture workflows: a
 fixed set of commands (every writer, frames alone and with packets, one
@@ -2617,7 +2792,13 @@ standard output and standard error. It inherits standard input unless CoreAV
 supplies a replay file. The environment has one variable added. On Unix CoreAV
 replaces itself with it (`exec`), so the process id, signals and exit status
 are FFmpeg's; on Windows it starts the program, waits, and exits with its
-exit code. Either way the exit status of a fallback is the program's.
+exit code. It does the same on Unix if a thread still writes to a killed
+decoder after one second, because `SIGPIPE` could then end CoreAV just before
+the program takes its place (`decode.md`, "Time"). The program then reads the
+same standard input. Ctrl-C reaches both, as they share a process group, but
+CoreAV can end first. SIGTERM sent to CoreAV alone ends only CoreAV, and the
+program runs to its end. A program that a signal ends gives the exit code 128
+plus the signal's number. Either way the exit status of a fallback is the program's.
 
 **Recursion guard.** The added variable is `COREAV_FALLBACK_ACTIVE=1`. A
 `coreav` started with it set, to any value, empty and `0` included, never

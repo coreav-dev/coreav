@@ -1,4 +1,4 @@
-use super::{Media, Track};
+use super::{Display, Media, Track};
 use crate::{DocType, Error};
 
 /// Matroska codec mappings supported by the writer. Adding a mapping does
@@ -87,8 +87,20 @@ pub(super) fn validate(track: &Track, doc_type: DocType) -> Result<(), Error> {
             interlaced,
             field_order,
         } => {
-            if width == 0 || height == 0 || display.is_some_and(|(w, h)| w == 0 || h == 0) {
+            let shown = match display {
+                Display::Pixels(w, h)
+                | Display::Centimetres(w, h)
+                | Display::Inches(w, h)
+                | Display::Ratio(w, h) => w > 0 && h > 0,
+                Display::Encoded | Display::Unknown => true,
+            };
+            if width == 0 || height == 0 || !shown {
                 return Err(invalid("video dimensions must be positive"));
+            }
+            if doc_type == DocType::Webm
+                && !matches!(display, Display::Encoded | Display::Pixels(..))
+            {
+                return Err(invalid("WebM states a display size in pixels only"));
             }
             if colour.matrix.is_some_and(|v| !matches!(v, 0..=2 | 4..=14))
                 || colour

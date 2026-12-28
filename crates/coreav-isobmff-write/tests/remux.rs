@@ -17,7 +17,7 @@ use coreav_isobmff::{
     SliceSource, Source, TrackKind, probe,
 };
 use coreav_isobmff_write::{
-    BoxDropReason, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
+    BoxDropReason, Chapter, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
     OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
     remux_mp4, sanitize_mp4,
 };
@@ -1559,6 +1559,149 @@ fn timecodes_that_do_not_fit_are_left_out() {
     assert!(copy(&source, 1, 4, true) == copy(&source, 1, 4, false));
 }
 
+/// The bytes of a chapter's sample: its title, which UTF-8 follows.
+fn chapter_sample(title: &str) -> Vec<u8> {
+    let length = u16::try_from(title.len()).unwrap().to_be_bytes();
+    let encoding = bx(b"encd", &u32s(&[0x100]));
+    cat(&[length.to_vec(), title.as_bytes().to_vec(), encoding])
+}
+
+#[test]
+fn chapters_become_a_text_track_before_the_timecodes() {
+    let source = build(&file(vec![video(50, 25), aac(90, false)]));
+    let timecode = StreamTimecode {
+        stream: 0,
+        timecode: Timecode::parse("10:00:00:12", coreav_isobmff::Rational::from_int(25)).unwrap(),
+    };
+    let within = |chapters: &[(u64, u64, &str)], timecodes: usize, limits: Limits| {
+        let options = RemuxOptions {
+            chapters: chapters
+                .iter()
+                .map(|(start, end, title)| Chapter {
+                    start_ns: start * 1_000,
+                    end_ns: end.saturating_mul(1_000),
+                    title: (*title).to_owned(),
+                })
+                .collect(),
+            timecodes: vec![timecode; timecodes],
+            ..RemuxOptions::default()
+        };
+        let (allowlist, mut output) = (Allowlist::default(), Vec::new());
+        let source = SliceSource::new(&source);
+        let summary = remux_mp4(source, &limits, &allowlist, &options, &mut output)?;
+        assert_eq!(summary.bytes_written, output.len() as u64);
+        Ok::<_, ExtractError>(output)
+    };
+    let copy = |chapters: &[(u64, u64, &str)], timecodes: usize, max_tracks: u32| {
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        within(chapters, timecodes, limits).unwrap()
+    };
+    let listed = Allowlist::new(&[
+        Codec::H264,
+        Codec::Aac,
+        Codec::QuickTimeText,
+        Codec::Timecode,
+    ]);
+    let parsed =
+        |output: &[u8]| probe(SliceSource::new(output), &Limits::default(), &listed).unwrap();
+    let plain = copy(&[], 0, 4);
+    let long = "\u{e9}".repeat(40_000);
+    let cut = "\u{e9}".repeat(32_767);
+    // The first starts at 0, a gap belongs to the chapter before it, one that
+    // starts too early has no length, and a title is cut between characters.
+    let chapters = [
+        (300_000, 900_000, "one"),
+        (1_200_003, 1_500_000, ""),
+        (1_100_000, 1_600_000, "early"),
+        (1_500_000, 1_800_010, &long),
+    ];
+    let expected = [
+        (0, 230_401, "one"),
+        (230_401, 0, ""),
+        (230_401, 57_599, "early"),
+        (288_000, 57_602, &cut),
+    ];
+    // In milliseconds, up to the end of the last one.
+    let whole = EditList::Simple {
+        empty: 0,
+        media_time: 0,
+        segment: 1_801,
+    };
+    for timecodes in [0, 1] {
+        let output = copy(&chapters, timecodes, 4);
+        let movie = parsed(&output);
+        assert_eq!(movie.tracks.len(), 3 + timecodes);
+        // The common clock of 12,800 and 48,000 ticks per second.
+        assert_eq!(movie.tracks[2].timescale, 192_000);
+        assert_eq!(movie.chapter_tracks, [3]);
+        assert_eq!(movie.tracks[2].edit_list, whole);
+        let samples = packets(&output, &movie, 2);
+        let read: Vec<_> = samples
+            .iter()
+            .map(|p| (p.dts, p.duration, bytes(&output, p)))
+            .collect();
+        let wanted = expected.map(|(at, duration, title)| (at, duration, chapter_sample(title)));
+        assert_eq!(read, wanted);
+        let reference = |kind: &[u8; 4], id: u32| bx(kind, &u32s(&[id]));
+        let chap = bx(b"tref", &reference(b"chap", 3));
+        let both = bx(
+            b"tref",
+            &cat(&[reference(b"chap", 3), reference(b"tmcd", 4)]),
+        );
+        let count = |what: &[u8]| output.windows(what.len()).filter(|w| *w == what).count();
+        assert_eq!((count(&chap), count(&both)), (2 - timecodes, timecodes));
+        let first = samples.iter().map(|p| p.offset).max().unwrap();
+        let before = parsed(&plain);
+        for track in 0..2 {
+            let (kept, same) = (
+                packets(&output, &movie, track),
+                packets(&plain, &before, track),
+            );
+            assert_eq!(kept.len(), same.len());
+            for (a, b) in kept.iter().zip(&same) {
+                assert!(a.offset > first);
+                assert_eq!((a.dts, a.cts, a.duration), (b.dts, b.cts, b.duration));
+                assert_eq!(bytes(&output, a), bytes(&plain, b));
+            }
+            assert_eq!(
+                movie.tracks[track].edit_list,
+                before.tracks[track].edit_list
+            );
+        }
+    }
+
+    // A sample of 2^31 ticks or more gets a coarser clock.
+    let hours = copy(
+        &[
+            (0, 14_400_000_000, "hours"),
+            (14_400_000_000, 14_400_000_020, ""),
+        ],
+        0,
+        4,
+    );
+    let movie = parsed(&hours);
+    assert_eq!(movie.tracks[2].timescale, 96_000);
+    assert_eq!(packets(&hours, &movie, 2)[0].duration, 1_382_400_000);
+
+    // What does not fit is left out, and the timecode does not depend on it.
+    assert!(copy(&chapters, 0, 2) == plain);
+    assert!(copy(&[(0, u64::MAX, "ever")], 0, 4) == plain);
+    assert!(copy(&[(0, 0, "never")], 0, 4) == plain);
+    assert!(copy(&chapters, 1, 3) == copy(&chapters, 0, 3));
+    assert!(copy(&[(0, u64::MAX, "ever")], 1, 4) == copy(&[], 1, 4));
+    let tables = |max_table_bytes: u64| Limits {
+        max_table_bytes,
+        ..Limits::default()
+    };
+    let least = (0..10_000).find(|bytes| within(&[], 0, tables(*bytes)).is_ok());
+    let many: Vec<_> = (0..2_000).map(|n| (n, n + 1, "x")).collect();
+    assert!(within(&many, 0, tables(least.unwrap())).unwrap() == plain);
+    assert_eq!(parsed(&copy(&many, 0, 4)).chapter_tracks, [3]);
+}
+
 #[test]
 fn video_origin_changes_only_the_presentation_mapping() {
     let mut v = video(50, 25);
@@ -1846,6 +1989,94 @@ fn the_first_track_of_each_type_is_enabled_only_on_request() {
             }
         }
     }
+}
+
+/// A movie timescale of 31 bits has ticks of less than a nanosecond. An edit
+/// written as half as many of them as it had can end one off the media's end.
+#[test]
+fn an_edit_a_tick_off_on_a_fine_clock_covers_the_media() {
+    let copy_of = |mut track: T, clock: u32, edits| {
+        track.edits = edits;
+        let mut source = build(&file(vec![track]));
+        let at = source.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+        source[at..at + 4].copy_from_slice(&clock.to_be_bytes());
+        let options = RemuxOptions {
+            rebuild_durations: true,
+            ..RemuxOptions::default()
+        };
+        let (_, output) = remux(&source, &options).ok()?;
+        let at = output.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+        assert_eq!(output[at..at + 4], clock.to_be_bytes());
+        let movie = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        );
+        let edits = movie.unwrap().tracks[0].edits.clone();
+        edits.last().map(|edit| edit.segment_duration)
+    };
+    let copy = |clock, edits| {
+        let mut video = video(26, 10);
+        for sample in &mut video.samples {
+            sample.offset = 0;
+        }
+        copy_of(video, clock, edits)
+    };
+    let edit = |ticks| vec![(ticks, 0, 0x10000)];
+    // 1.04 seconds are 1,560,000,012.48 ticks.
+    for ticks in 1_560_000_012..=1_560_000_014 {
+        assert!(copy(1_500_000_012, edit(ticks)).is_some(), "{ticks}");
+    }
+    let late = vec![(1, -1, 0x10000), (1_560_000_012, 0, 0x10000)];
+    assert!(copy(1_500_000_012, late).is_some());
+    // Two ticks and more are cut or added, and one of a coarser clock is.
+    for ticks in [1_560_000_010, 1_560_000_011, 1_560_000_015] {
+        assert!(copy(1_500_000_012, edit(ticks)).is_none(), "{ticks}");
+    }
+    assert!(copy(1_000_000_000, edit(1_040_000_000)).is_some());
+    for ticks in [1_039_999_999, 1_040_000_001] {
+        assert!(copy(1_000_000_000, edit(ticks)).is_none(), "{ticks}");
+    }
+    // A source's timescale above 31 bits is copied with its edits.
+    let kept = copy(3_000_000_025, edit(3_120_000_026));
+    assert_eq!(kept, Some(3_120_000_026));
+    assert_eq!(copy(3_000_000_025, edit(3_120_000_025)), None);
+
+    // AAC can end inside its last frame, which starts after 27,584 samples, and
+    // an edit past its end is cut to it, at 894,000,007.15 ticks.
+    let sound = |clock, ticks| copy_of(aac(30, false), clock, vec![(ticks, 2112, 0x10000)]);
+    assert_eq!(sound(1_440_000_000, 827_519_999), None);
+    assert_eq!(sound(1_440_000_000, 827_520_000), Some(827_520_000));
+    assert_eq!(sound(48_000, 27_584), None);
+    assert_eq!(sound(48_000, 27_585), Some(27_585));
+    assert_eq!(sound(1_500_000_012, 900_000_000), Some(894_000_008));
+}
+
+/// The common multiple of these clocks, 3,996,000,000, needs 32 bits, and
+/// FFmpeg reads 31.
+#[test]
+fn a_fragmented_source_with_a_coarse_movie_timescale_gets_a_readable_one() {
+    let mut source = fragmented_aac(&[4800, 4800 + 2048]);
+    for (kind, clock) in [(b"mvhd", 999u32), (b"mdhd", 4_000_000)] {
+        let at = source.windows(4).position(|w| w == kind).unwrap() + 16;
+        source[at..at + 4].copy_from_slice(&clock.to_be_bytes());
+    }
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let out = probe(
+        SliceSource::new(&output),
+        &Limits::default(),
+        &Allowlist::default(),
+    )
+    .unwrap();
+    assert_eq!(out.timescale, 1_998_000_000);
+    assert_eq!(
+        out.tracks[0].edit_list,
+        EditList::Simple {
+            empty: 2_397_600,
+            media_time: 0,
+            segment: 2_045_952,
+        }
+    );
 }
 
 #[test]

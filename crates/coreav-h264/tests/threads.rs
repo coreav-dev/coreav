@@ -542,6 +542,64 @@ fn a_caller_stopping_at_the_first_error_gets_no_picture_one_thread_would_not() {
     );
 }
 
+/// The first error of each access unit, for a caller that carries on.
+fn first_errors(units: &[Vec<u8>], threads: usize) -> Vec<(u64, coreav_h264::Error)> {
+    let mut decoder = Decoder::new(Limits::default()).with_threads(threads);
+    let mut out: Vec<(u64, coreav_h264::Error)> = Vec::new();
+    let mut note = |decoder: &Decoder, result: coreav_h264::Result<()>| {
+        let failed = result.is_err();
+        if let Err(e) = result {
+            let mark = decoder.error_mark();
+            if out.last().is_none_or(|(last, _)| *last != mark) {
+                out.push((mark, e));
+            }
+        }
+        failed
+    };
+    for (n, au) in units.iter().enumerate() {
+        decoder.set_mark(n as u64);
+        for nal in annex_b(au) {
+            let result = decoder.decode_nal(nal);
+            note(&decoder, result);
+        }
+        let result = decoder.end_access_unit();
+        note(&decoder, result);
+    }
+    loop {
+        let result = decoder.settle();
+        if !note(&decoder, result) {
+            return out;
+        }
+    }
+}
+
+#[test]
+fn errors_come_in_the_order_one_thread_finds_them() {
+    // Errors in headers are found by the caller's thread, those in the
+    // slices' data by the workers.
+    let mut found = 0;
+    for seed in 1..=120u64 {
+        let mut rng = Rng(seed * 15_485_863);
+        let mut units = stream(seed, 16);
+        for au in units.iter_mut().skip(1) {
+            if rng.below(2) == 0 && au.len() > 12 {
+                let at = 5 + rng.below(au.len() as u64 - 5) as usize;
+                au[at] ^= 1 << rng.below(8);
+            }
+        }
+        let want = first_errors(&units, 1);
+        found += want.len();
+        for threads in [2, 3, 8] {
+            assert_eq!(
+                first_errors(&units, threads),
+                want,
+                "seed {seed}, {threads} threads"
+            );
+        }
+    }
+    assert!(found > 40, "{found} errors: the test tests little");
+}
+
 #[test]
 fn a_decoder_dropped_mid_stream_stops_its_threads() {
     // Dropping a decoder with pictures in flight, one of them unfinished,

@@ -653,6 +653,32 @@ mod tests {
     }
 
     #[test]
+    fn readers_wait_for_the_first_unpublished_row() -> Result<()> {
+        for (component, last_row) in [(0, 15), (1, 7), (2, 7)] {
+            let (store, mut publisher, source) = fixture()?;
+            publisher.motion(0..16, &source.cells[..32])?;
+            publisher.motion(16..32, &source.cells[32..])?;
+            publisher.samples(0, 0..16, &source.planes.to_planes())?;
+            let read = |last_row| {
+                let support = ReadSupport::Samples {
+                    component,
+                    last_row,
+                };
+                store.read(IDENTITY, GENERATION, support).map(|_| ())
+            };
+            read(last_row)?;
+            std::thread::scope(|scope| -> Result<()> {
+                let reader = scope.spawn(|| read(last_row + 1));
+                await_waiters(&store, 1);
+                assert!(!reader.is_finished());
+                publisher.samples(0, 16..32, &source.planes.to_planes())?;
+                reader.join().unwrap()
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn published_rows_are_checked_up_to_the_filtered_row() -> Result<()> {
         let (store, mut publisher, source) = fixture()?;
         let checked = |picture: &RetainedPicture| {

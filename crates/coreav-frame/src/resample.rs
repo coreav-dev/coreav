@@ -53,10 +53,11 @@ pub(crate) enum Edge {
     Clamp,
     /// As FFmpeg's default scaler, measured as a black box
     /// (`docs/design/thumbnails.md`, "Y'CbCr to Y'CbCr"): as `Clamp`,
-    /// except that when the bicubic enlarges, a tap before the first
-    /// sample and more than 1.5 samples from the output position is
-    /// dropped before the weights are normalized instead of read from the
-    /// edge.
+    /// except that when the bicubic enlarges, an output position `x` reads
+    /// a window of `n` taps, and the others are dropped before the weights
+    /// are normalized. `n` is 5, or the number of samples less 2 if that
+    /// is fewer, but at least 1. The first tap is `x - (n - 2) / 2`, cut
+    /// towards zero.
     FfmpegCompatible,
 }
 
@@ -65,6 +66,31 @@ pub(crate) enum Edge {
 pub(crate) struct Taps {
     pub(crate) start: usize,
     pub(crate) weights: Vec<f32>,
+}
+
+/// The sum of [`Taps::whole`]. Two passes over 8-bit samples then give sums
+/// that an `f64` holds exactly.
+const WHOLE: i64 = 1 << 22;
+
+impl Taps {
+    /// Appends the weights as whole numbers that sum to exactly [`WHOLE`];
+    /// the largest weight takes what rounding leaves.
+    fn whole(&self, out: &mut Vec<i64>) {
+        let (mut rest, mut largest, mut at) = (WHOLE, 0, out.len());
+        for weight in &self.weights {
+            // Weights are below 2, and 2^22 is exact in an f32.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let weight = (weight * WHOLE as f32).round() as i64;
+            rest -= weight;
+            if weight.abs() >= largest {
+                (largest, at) = (weight.abs(), out.len());
+            }
+            out.push(weight);
+        }
+        if let Some(weight) = out.get_mut(at) {
+            *weight += rest;
+        }
+    }
 }
 
 /// Weights for `dst` output positions over `src` source samples. `pos(i)`
@@ -86,12 +112,15 @@ pub(crate) fn taps(
     let stretch = step.max(1.0);
     let support = filter.radius() * stretch;
     let last = src - 1;
-    // How far before the first sample FFmpeg's scaler keeps taps.
-    let reach = if edge == Edge::FfmpegCompatible && filter == Filter::Bicubic && step < 1.0 {
-        1.5
-    } else {
-        f64::INFINITY
-    };
+    // The window's last tap less its first.
+    let span = (edge == Edge::FfmpegCompatible && filter == Filter::Bicubic && step < 1.0)
+        .then_some(match src {
+            0..=3 => 0.0,
+            4 => 1.0,
+            5 => 2.0,
+            6 => 3.0,
+            _ => 4.0,
+        });
     let mut out = Vec::new();
     out.try_reserve_exact(dst)
         .map_err(|_| FrameError::OutOfMemory)?;
@@ -102,9 +131,13 @@ pub(crate) fn taps(
         let (first, end) = ((x - support).ceil(), (x + support).floor());
         let mut weights = floats(hi.saturating_sub(lo) + 1)?;
         let mut sum = 0f64;
+        let window = span.map(|span: f64| {
+            let start = (x - (span - 1.0) / 2.0).trunc();
+            start..=start + span
+        });
         let mut j = first;
         while j <= end {
-            let w = if j < 0.0 && x - j > reach {
+            let w = if window.as_ref().is_some_and(|kept| !kept.contains(&j)) {
                 0.0
             } else if filter == Filter::Area && step > 1.0 {
                 // Overlap of the output pixel's area with source pixel j.
@@ -336,6 +369,57 @@ pub(crate) fn resample_with_parallelism(
         match result {
             Some(result) => result?,
             None => rows_in_order(src, htaps, vts, order, rows)?,
+        }
+    }
+    Ok(out)
+}
+
+/// [`resample`] in whole numbers, so that nothing is rounded between the
+/// passes and equal samples give exactly their value.
+pub(crate) fn resample_whole(
+    src: &Source<'_>,
+    htaps: &[Taps],
+    vtaps: &[Taps],
+) -> Result<Vec<f64>, FrameError> {
+    let total = (htaps.len().checked_mul(vtaps.len()))
+        .ok_or(FrameError::InvalidGeometry("output size overflows"))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| FrameError::OutOfMemory)?;
+    let (mut across, mut down) = (Vec::new(), Vec::new());
+    for taps in htaps {
+        taps.whole(&mut across);
+    }
+    let mut row = floats(src.width)?;
+    let mut sums: Vec<i64> = Vec::new();
+    sums.try_reserve_exact(src.width)
+        .map_err(|_| FrameError::OutOfMemory)?;
+    #[allow(clippy::cast_precision_loss)]
+    let unit = 1.0 / (WHOLE * WHOLE) as f64;
+    for taps in vtaps {
+        down.clear();
+        taps.whole(&mut down);
+        sums.clear();
+        sums.resize(src.width, 0);
+        for (y, weight) in (taps.start..).zip(&down) {
+            if let Some(bytes) = src.rows.get(y) {
+                src.channel.load(bytes, &mut row);
+            }
+            for (sum, sample) in sums.iter_mut().zip(&row) {
+                // A sample of at most 16 bits.
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = *sample as i64;
+                *sum += weight * sample;
+            }
+        }
+        let mut weights = across.iter();
+        for taps in htaps {
+            let window = (sums.get(taps.start..taps.start + taps.weights.len()))
+                .ok_or(FrameError::InvalidGeometry("taps outside the row"))?;
+            // The window first: `zip` then takes no weight past its end.
+            let sum: i64 = window.iter().zip(&mut weights).map(|(s, w)| s * w).sum();
+            #[allow(clippy::cast_precision_loss)]
+            out.push(sum as f64 * unit);
         }
     }
     Ok(out)

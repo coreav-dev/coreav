@@ -15,6 +15,7 @@ mod frames;
 mod iso;
 mod iso_meta;
 mod iso_pipe;
+mod iso_speakers;
 mod limits;
 mod metadata;
 mod mkv;
@@ -31,7 +32,8 @@ use coreav_isobmff::Source;
 use model::{Selection, Sid, Value};
 use std::collections::HashSet;
 use std::io::Write;
-use writer::{Shown, Writer};
+use std::sync::Arc;
+use writer::{Shown, Style, Writer};
 
 pub use frames::Setup;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
@@ -97,9 +99,45 @@ pub struct Stream {
 impl Stream {
     /// `r_frame_rate` as numerator and denominator, when both are nonzero.
     pub fn r_frame_rate(&self) -> Option<(u64, u64)> {
+        self.rate("r_frame_rate")
+    }
+
+    /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
+    /// output rate (`docs/design/frame-output.md`, "Constant output rate").
+    /// `stated` is the rate an H.264 stream's own clock gives.
+    pub fn decoded_rate(&self, stated: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        let real = self.r_frame_rate()?;
+        let Some(average) = self.rate("avg_frame_rate") else {
+            return Some(real);
+        };
+        let less = |a: (u64, u64), a_times: u64, b: (u64, u64), b_times: u64| {
+            let product = |x: u64, y: u64, times: u64| {
+                (u128::from(x) * u128::from(y)).saturating_mul(u128::from(times))
+            };
+            product(a.0, b.1, a_times) < product(b.0, a.1, b_times)
+        };
+        if less((210, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
+            return Some(average);
+        }
+        let uneven = less(average, 10, real, 9) || less(real, 11, average, 10);
+        stated
+            .filter(|stated| uneven && less(*stated, 10, real, 7))
+            .or(Some(real))
+    }
+
+    /// `start_pts`, when known.
+    #[cfg(feature = "thumbnail")]
+    pub fn start_pts(&self) -> Option<i64> {
+        self.entries.iter().find_map(|(key, value)| match value {
+            Value::Int(pts) if *key == "start_pts" => Some(*pts),
+            _ => None,
+        })
+    }
+
+    fn rate(&self, key: &str) -> Option<(u64, u64)> {
         self.entries
             .iter()
-            .find(|(k, _)| *k == "r_frame_rate")
+            .find(|(k, _)| *k == key)
             .and_then(|(_, v)| match v {
                 Value::Str(text) => parse_rate(text),
                 _ => None,
@@ -131,8 +169,57 @@ pub(crate) fn source_frame_rates<S: Source>(
 pub struct Chapter {
     /// The entries, in `ffprobe`'s order.
     pub entries: Entries,
-    /// The tags (`title`).
+    /// Its own tags, which come first (`title`).
     pub tags: Vec<(String, String)>,
+    /// The other tags, one copy for all the chapters that have the same.
+    pub shared_tags: Option<Arc<Vec<(String, String)>>>,
+}
+
+impl Chapter {
+    /// All the tags, in `ffprobe`'s order.
+    pub fn all_tags(&self) -> impl Iterator<Item = &(String, String)> {
+        let shared = self.shared_tags.iter().flat_map(|tags| tags.iter());
+        self.tags.iter().chain(shared)
+    }
+}
+
+/// The start of a file, in microseconds: its earliest audio or video start, or
+/// that of its other streams where it is less than one second earlier.
+fn format_start(media: Option<i64>, other: Option<i64>) -> Option<i64> {
+    match (media, other) {
+        (Some(media), Some(other)) if i128::from(other) > i128::from(media) - 1_000_000 => {
+            Some(media.min(other))
+        }
+        (media, other) => media.or(other),
+    }
+}
+
+/// The end of each chapter of these starts, numbers and ends: where a chapter
+/// states none, the start of the next one in time or the end of the file,
+/// whichever comes first, and not before it starts. Of those that start
+/// together, the one with the highest number comes last, and the others end
+/// with the file. Found black box.
+fn chapter_ends(times: &[(i64, i64, Option<i64>)], file: Option<i64>) -> Vec<i64> {
+    let mut order: Vec<usize> = (0..times.len()).collect();
+    order.sort_by_key(|&i| times.get(i).map(|(start, id, _)| (*start, *id)));
+    let mut ends: Vec<i64> = times
+        .iter()
+        .map(|(start, _, end)| end.unwrap_or(*start))
+        .collect();
+    for (place, &i) in order.iter().enumerate() {
+        let (Some(&(start, _, None)), Some(slot)) = (times.get(i), ends.get_mut(i)) else {
+            continue;
+        };
+        let next = order.get(place + 1).and_then(|&next| times.get(next));
+        let next = next.map(|(next, _, _)| *next).filter(|next| *next > start);
+        *slot = next
+            .into_iter()
+            .chain(file)
+            .min()
+            .unwrap_or(start)
+            .max(start);
+    }
+    ends
 }
 
 /// One program, with the indexes of its streams.
@@ -211,10 +298,42 @@ pub struct CopyTiming {
     pub(super) output: FormatTiming,
 }
 
+/// A start and a duration, each absent when unknown.
+type Times = (Option<i64>, Option<i64>);
+
+/// The times `ffprobe` prints where copies and encodes are planned with others.
+#[derive(Clone, Debug)]
+pub struct PrintedTiming {
+    /// Each stream's start and duration in its time base, by its index.
+    streams: Vec<(usize, Times)>,
+    /// Those that differ once every packet is listed or counted. The format
+    /// keeps its own.
+    listed: Vec<(usize, Times)>,
+    format: FormatTiming,
+}
+
 impl Report {
+    /// States the times to print in place of those for planning, `listed` once
+    /// every packet is read.
+    fn state_printed(&mut self, listed: bool) {
+        let Some(printed) = self.printed.take() else {
+            return;
+        };
+        let later = printed.listed.into_iter().filter(|_| listed);
+        for (index, times) in printed.streams.into_iter().chain(later) {
+            if let (Some(stream), Some((_, timescale))) =
+                (self.streams.get_mut(index), self.time_bases.get(index))
+            {
+                iso::state_times(stream, times, *timescale);
+            }
+        }
+        self.iso_format_output = Some(printed.format);
+    }
+
     /// States of the format what `ffprobe` knows of an input it cannot seek
     /// in: no bit rate, and `size` as the protocol reports it.
     pub fn unseekable(&mut self, size: Option<i64>) {
+        self.state_printed(false);
         for (key, value) in &mut self.format {
             match *key {
                 "size" => *value = size.map_or(Value::Na, |n| Value::Unit(n, model::Unit::Byte)),
@@ -231,17 +350,20 @@ impl Report {
     /// text with characters that replace invalid bytes. `ffprobe` keeps one
     /// of such keys and places such characters otherwise.
     fn tags_are_plain(&self) -> bool {
-        let streams = self.streams.iter().map(|stream| &stream.tags);
-        let chapters = self.chapters.iter().map(|chapter| &chapter.tags);
-        let sections = std::iter::once(&self.format_tags);
-        sections.chain(streams).chain(chapters).all(|tags| {
+        fn plain<'a>(tags: impl Iterator<Item = &'a (String, String)>) -> bool {
             let mut keys = HashSet::new();
-            tags.iter().all(|(key, value)| {
+            tags.into_iter().all(|(key, value)| {
                 keys.insert(key.to_ascii_lowercase())
                     && !key.contains(char::REPLACEMENT_CHARACTER)
                     && !value.contains(char::REPLACEMENT_CHARACTER)
             })
-        })
+        }
+        plain(self.format_tags.iter())
+            && self.streams.iter().all(|stream| plain(stream.tags.iter()))
+            && self
+                .chapters
+                .iter()
+                .all(|chapter| plain(chapter.all_tags()))
     }
 
     /// The report whose timing decides whether a stream copy is native.
@@ -264,6 +386,11 @@ pub struct Report {
     pub summary_aspects: Vec<SummaryAspect>,
     /// The streams, in index order.
     pub streams: Vec<Stream>,
+    /// By stream index, a size that the file states for an H.264 or H.265
+    /// picture and that can differ from the entries: the container's, or for
+    /// H.264 in Matroska the parameter set's. An `-s` that repeats it is
+    /// taken as one that changes nothing. Never printed.
+    pub(crate) other_sizes: Vec<(usize, (u32, u32))>,
     /// Each stream's time base, for the packets' times.
     pub time_bases: Vec<(i64, i64)>,
     /// The format's entries.
@@ -273,11 +400,17 @@ pub struct Report {
     /// The timing that decides whether a stream copy of an ISO file is
     /// native, absent where it is the timing above.
     pub copy_timing: Option<CopyTiming>,
+    /// The times to print for an ISO file with fragments, absent where they
+    /// are the timing above.
+    pub printed: Option<PrintedTiming>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
     /// The file has metadata these tags leave out, such as a tag over the
     /// reader's limits.
     pub tags_incomplete: bool,
+    /// The file has chapters that `chapters` leaves out for a limit, or lists
+    /// with the shorter title of its Nero list.
+    pub chapters_incomplete: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the
@@ -287,6 +420,19 @@ pub struct Report {
     pub chapters: Vec<Chapter>,
     /// The programs.
     pub programs: Vec<Program>,
+    /// The Matroska video streams without a stated frame duration, or with a
+    /// long one, and the fragmented ISO ones of a few frames, whose `r_frame_rate` is a guess
+    /// that can differ from `ffprobe`'s.
+    pub guessed_rates: Vec<usize>,
+    /// The Matroska streams without a packet to take a start from, which show
+    /// the file's.
+    pub unstarted: Vec<usize>,
+    /// Where the file starts in microseconds for `ffmpeg`, when that isn't
+    /// the start time above: after a cut of H.264 or H.265 in Matroska,
+    /// beside Opus in Matroska whose track states another rate than 48 kHz,
+    /// beside AC-3 in MP4 whose second packet comes late, and before 0 in
+    /// fragmented MP4 whose edit list starts inside a frame.
+    pub decoded_start: Option<i64>,
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item
@@ -370,6 +516,18 @@ pub fn probe_limited<'a, S: Source + 'a>(
     probe_with_purpose(source, size, name, force, limits, Purpose::Structured)
 }
 
+/// The report of [`probe_limited`], for a caller that lists no packets. The
+/// code that lists and decodes them is linked only with the others.
+pub fn probe_report<S: Source>(
+    source: &mut S,
+    size: u64,
+    name: &str,
+    limits: &coreav_isobmff::Limits,
+) -> Result<Report, Failure> {
+    let purpose = Purpose::Structured;
+    read(source, size, name, None, limits, purpose, Reach::Any).map(|(report, _)| report)
+}
+
 /// Probes and qualifies a complete input summary, including audio payload
 /// validation where header facts alone cannot establish diagnostic timing.
 pub fn probe_summary<'a, S: Source + 'a>(
@@ -448,19 +606,44 @@ fn probe_with_reach<'a, S: Source + 'a>(
     purpose: Purpose,
     reach: Reach,
 ) -> Result<Probed<'a>, Failure> {
-    let mut probed = read(source, size, name, force, limits, purpose, reach)?;
+    let (mut report, unopened) = read(source, size, name, force, limits, purpose, reach)?;
     // `ffprobe` scores only a format it had to recognise.
     if force.is_some() {
-        for (key, value) in &mut probed.report.format {
+        for (key, value) in &mut report.format {
             if *key == "probe_score" {
                 *value = Value::Int(0);
             }
         }
     }
-    Ok(probed)
+    let packets = unopened.open();
+    Ok(Probed { report, packets })
 }
 
-fn read<'a, S: Source + 'a>(
+/// What lists a file's packets, before anything is prepared for it.
+enum Unopened<S> {
+    Audio,
+    Iso(iso::IsoProbedPackets, S),
+    Matroska(mkv::MkvPackets<S>),
+    Mpegts(ts::TsPackets<S>),
+}
+
+impl<S: Source> Unopened<S> {
+    fn open<'a>(self) -> Box<dyn PacketSource + 'a>
+    where
+        S: 'a,
+    {
+        match self {
+            Self::Audio => Box::new(audio::HeaderOnly),
+            Self::Iso(listing, source) => iso::packets(listing, source),
+            Self::Matroska(packets) => Box::new(packets),
+            Self::Mpegts(packets) => Box::new(packets),
+        }
+    }
+}
+
+type Buffered<'a, S> = coreav_isobmff::BufferedSource<&'a mut S>;
+
+fn read<'a, S: Source>(
     source: &'a mut S,
     size: u64,
     name: &str,
@@ -468,10 +651,10 @@ fn read<'a, S: Source + 'a>(
     limits: &coreav_isobmff::Limits,
     purpose: Purpose,
     reach: Reach,
-) -> Result<Probed<'a>, Failure> {
+) -> Result<(Report, Unopened<Buffered<'a, S>>), Failure> {
     let mut buffered = coreav_isobmff::BufferedSource::new(source);
-    if let Some(probed) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
-        return Ok(probed);
+    if let Some(report) = audio::probe(&mut buffered, size, name, force, limits, purpose)? {
+        return Ok((report, Unopened::Audio));
     }
     let matroska = crate::matroska::detect_source(&mut buffered)?;
     let wanted = |c: args::Container| force.is_none_or(|f| f == c);
@@ -479,7 +662,8 @@ fn read<'a, S: Source + 'a>(
         if !wanted(args::Container::Matroska) {
             return Err(Failure::Library(coreav_isobmff::Error::NotIsobmff));
         }
-        return mkv::probe(buffered, size, name, limits::matroska(limits));
+        return mkv::probe(buffered, size, name, limits::matroska(limits))
+            .map(|(report, packets)| (report, Unopened::Matroska(packets)));
     }
     if wanted(args::Container::Isobmff) {
         match iso::probe(&mut buffered, size, name, limits, purpose) {
@@ -521,10 +705,7 @@ fn read<'a, S: Source + 'a>(
                     pictures,
                     limits: *limits,
                 };
-                return Ok(Probed {
-                    report,
-                    packets: iso::packets(listing, buffered),
-                });
+                return Ok((report, Unopened::Iso(listing, buffered)));
             }
             Err(other) => return Err(other),
         }
@@ -532,7 +713,10 @@ fn read<'a, S: Source + 'a>(
     if wanted(args::Container::Mpegts) {
         let limits = limits::mpegts(limits);
         match coreav_mpegts::detect(&mut buffered, &limits) {
-            Ok(_) => return ts::probe(buffered, size, name, limits),
+            Ok(_) => {
+                return ts::probe(buffered, size, name, limits)
+                    .map(|(report, packets)| (report, Unopened::Mpegts(packets)));
+            }
             Err(coreav_mpegts::Error::Io(kind)) => {
                 return Err(Failure::Mpegts(coreav_mpegts::Error::Io(kind)));
             }
@@ -578,8 +762,10 @@ fn selected(spec: Option<StreamSpec>, streams: &[Stream], index: usize) -> bool 
 }
 
 /// What reading the packets counted, per stream.
+#[derive(Default)]
 struct Counts {
     packets: Vec<Option<u64>>,
+    frames: Vec<Option<u64>>,
 }
 
 /// Where a packet falls against the read intervals.
@@ -629,15 +815,8 @@ pub fn emit(
     probed: &mut Probed<'_>,
     out: &mut dyn Write,
 ) -> Result<(), Failure> {
-    if probed.report.iso_names_supported == Some(false)
-        && [Sid::StreamTags, Sid::FormatTags].into_iter().any(|sid| {
-            options.selection.shown(sid) && options.selection.entry_ignoring_case(sid, "name")
-        })
-    {
-        return Err(Failure::Unsupported(
-            "names require complete ISO metadata and supported text encoding".to_owned(),
-        ));
-    }
+    let sel = &options.selection;
+    check_printable(sel, &probed.report)?;
     if !probed.packets.supports_listing()
         && (options.selection.shown(Sid::Packets)
             || options.selection.shown(Sid::Frames)
@@ -649,8 +828,54 @@ pub fn emit(
             "standalone audio packet and frame inspection is not supported".to_owned(),
         ));
     }
-    let sel = &options.selection;
-    let report = &probed.report;
+    let listed = sel.shown(Sid::Packets)
+        || sel.shown(Sid::Frames)
+        || options.count_packets
+        || options.count_frames;
+    let listed = listed && options.read_intervals.is_empty();
+    probed.report.state_printed(listed);
+    let mut w = Writer::new(options.writer.clone(), options.style);
+    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
+    w.header(&mut buf, Sid::Root, None);
+    let counts = list(options, probed, &mut w, &mut buf, out)?;
+    let (report, spec) = (&probed.report, options.select_streams);
+    print_sections(&mut w, &mut buf, sel, report, spec, &counts);
+    w.footer(&mut buf);
+    flush(&mut buf, out)?;
+    out.flush().map_err(Failure::io)
+}
+
+/// [`emit`] of `-of json -show_format -show_streams`, which lists no packets.
+pub fn emit_json(report: &mut Report, out: &mut dyn Write) -> Result<(), Failure> {
+    let sel = Selection::format_and_streams();
+    check_printable(&sel, report)?;
+    report.state_printed(false);
+    let mut w = Writer::new(writer::Kind::Json { compact: false }, Style::default());
+    let mut buf = Vec::new();
+    w.header(&mut buf, Sid::Root, None);
+    print_sections(&mut w, &mut buf, &sel, report, None, &Counts::default());
+    w.footer(&mut buf);
+    flush(&mut buf, out)?;
+    out.flush().map_err(Failure::io)
+}
+
+fn flush(buf: &mut Vec<u8>, out: &mut dyn Write) -> Result<(), Failure> {
+    out.write_all(buf).map_err(Failure::io)?;
+    buf.clear();
+    Ok(())
+}
+
+/// Refuses what `sel` asks for that the report does not state.
+fn check_printable(sel: &Selection, report: &Report) -> Result<(), Failure> {
+    if report.iso_names_supported == Some(false)
+        && [Sid::StreamTags, Sid::FormatTags]
+            .into_iter()
+            .any(|sid| sel.shown(sid) && sel.entry_ignoring_case(sid, "name"))
+    {
+        return Err(Failure::Unsupported(
+            "names require complete ISO metadata and supported text encoding".to_owned(),
+        ));
+    }
     if sel.shown(Sid::Format)
         && sel.entry(Sid::Format, "nb_stream_groups")
         && report
@@ -668,22 +893,29 @@ pub fn emit(
                 .to_owned(),
         ));
     }
-    let mut w = Writer::new(options.writer.clone(), options.style);
-    let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
-    let flush = |buf: &mut Vec<u8>, out: &mut dyn Write| -> Result<(), Failure> {
-        out.write_all(buf).map_err(Failure::io)?;
-        buf.clear();
-        Ok(())
-    };
+    Ok(())
+}
+
+/// Reads the packets and frames `options` asks for, prints those it lists
+/// and counts them.
+fn list(
+    options: &Options,
+    probed: &mut Probed<'_>,
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    out: &mut dyn Write,
+) -> Result<Counts, Failure> {
+    let sel = &options.selection;
+    let report = &probed.report;
     let n = report.streams.len();
     let mut counts = Counts {
         packets: vec![None; n],
+        frames: vec![None; n],
     };
     let mut frames = frames::Frames::plan(options, report)?;
     let show_packets = sel.shown(Sid::Packets);
     let show_frames = frames.is_some() && sel.shown(Sid::Frames);
     let counted = show_packets || options.count_packets;
-    w.header(&mut buf, Sid::Root, None);
     if counted || frames.is_some() {
         if counted {
             for (i, c) in counts.packets.iter_mut().enumerate() {
@@ -700,7 +932,7 @@ pub fn emit(
             (false, false) => None,
         };
         if let Some(sid) = list {
-            w.header(&mut buf, sid, None);
+            w.header(buf, sid, None);
         }
         let mut intervals = (!options.read_intervals.is_empty()).then(|| IntervalState {
             intervals: options.read_intervals.clone(),
@@ -712,8 +944,6 @@ pub fn emit(
         let spec = options.select_streams;
         let time_bases = &report.time_bases;
         let packets = &mut counts.packets;
-        let w_ref = &mut w;
-        let buf_ref = &mut buf;
         let frames_ref = &mut frames;
         let payloads = frames_ref
             .as_ref()
@@ -750,49 +980,73 @@ pub fn emit(
                         frames
                             .packet(packet, show_packets)
                             .map_err(|e| late(e, flushed))?;
-                        print_ready(w_ref, buf_ref, sel, report, frames);
+                        print_ready(w, buf, sel, report, frames);
+                        // Whether a part has been written decides how a
+                        // later failure ends the command, so it must not
+                        // depend on how far the decoders are.
+                        if buf.len() + frames.waiting() * MAX_ROW > hold {
+                            frames.settle().map_err(|e| late(e, flushed))?;
+                            print_ready(w, buf, sel, report, frames);
+                        }
                     }
                     None if show_packets => {
-                        print_packet(w_ref, buf_ref, sel, report, &packet, tb);
+                        print_packet(w, buf, sel, report, &packet, tb);
                     }
                     None => {}
                 }
-                if buf_ref.len() > hold {
-                    flush(buf_ref, &mut *out)?;
+                if buf.len() > hold {
+                    flush(buf, &mut *out)?;
                     flushed = true;
                 }
                 Ok(true)
             };
-            probed.packets.visit(&payloads, &mut visit)?;
+            let read = probed.packets.visit(&payloads, &mut visit);
+            if let (Err(_), Some(frames)) = (&read, frames.as_mut()) {
+                frames.settle().map_err(|e| late(e, flushed))?;
+            }
+            read?;
         }
         if let Some(frames) = frames.as_mut() {
             frames.finish().map_err(|e| late(e, flushed))?;
-            print_ready(&mut w, &mut buf, sel, report, frames);
+            print_ready(w, buf, sel, report, frames);
         }
         if list.is_some() {
-            w.footer(&mut buf);
+            w.footer(buf);
         }
     }
-    let read_frames = match &frames {
-        Some(frames) if options.count_frames => frames.counts(n),
-        _ => vec![None; n],
+    if let Some(frames) = frames.filter(|_| options.count_frames) {
+        counts.frames = frames.counts(n);
+    }
+    Ok(counts)
+}
+
+fn print_sections(
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    sel: &Selection,
+    report: &Report,
+    spec: Option<StreamSpec>,
+    counts: &Counts,
+) {
+    let read = |index: usize| {
+        [&counts.packets, &counts.frames].map(|counts| counts.get(index).copied().flatten())
     };
     if sel.shown(Sid::Programs) {
-        w.header(&mut buf, Sid::Programs, None);
+        w.header(buf, Sid::Programs, None);
         for program in &report.programs {
-            w.header(&mut buf, Sid::Program, None);
-            entries(&mut w, &mut buf, sel, Sid::Program, &program.entries);
-            tags(&mut w, &mut buf, sel, Sid::ProgramTags, &program.tags);
+            w.header(buf, Sid::Program, None);
+            entries(w, buf, sel, Sid::Program, &program.entries);
+            tags(w, buf, sel, Sid::ProgramTags, &program.tags);
             if sel.shown(Sid::ProgramStreams) {
-                w.header(&mut buf, Sid::ProgramStreams, None);
+                w.header(buf, Sid::ProgramStreams, None);
                 for &index in &program.streams {
-                    if !selected(options.select_streams, &report.streams, index) {
+                    if !selected(spec, &report.streams, index) {
                         continue;
                     }
                     if let Some(stream) = report.streams.get(index) {
                         print_stream(
-                            &mut w,
-                            &mut buf,
+                            w,
+                            buf,
                             sel,
                             stream,
                             [
@@ -804,56 +1058,50 @@ pub fn emit(
                             // under the streams' selection, as `ffprobe`
                             // does.
                             Some(Sid::StreamSideDataList),
-                            [
-                                counts.packets.get(index).copied().flatten(),
-                                read_frames.get(index).copied().flatten(),
-                            ],
+                            read(index),
                         );
                     }
                 }
-                w.footer(&mut buf);
+                w.footer(buf);
             }
-            w.footer(&mut buf);
+            w.footer(buf);
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::StreamGroups) {
-        w.header(&mut buf, Sid::StreamGroups, None);
-        w.footer(&mut buf);
+        w.header(buf, Sid::StreamGroups, None);
+        w.footer(buf);
     }
     if sel.shown(Sid::Streams) {
-        w.header(&mut buf, Sid::Streams, None);
+        w.header(buf, Sid::Streams, None);
         for (index, stream) in report.streams.iter().enumerate() {
-            if !selected(options.select_streams, &report.streams, index) {
+            if !selected(spec, &report.streams, index) {
                 continue;
             }
             print_stream(
-                &mut w,
-                &mut buf,
+                w,
+                buf,
                 sel,
                 stream,
                 [Sid::Stream, Sid::StreamDisposition, Sid::StreamTags],
                 Some(Sid::StreamSideDataList),
-                [
-                    counts.packets.get(index).copied().flatten(),
-                    read_frames.get(index).copied().flatten(),
-                ],
+                read(index),
             );
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::Chapters) {
-        w.header(&mut buf, Sid::Chapters, None);
+        w.header(buf, Sid::Chapters, None);
         for chapter in &report.chapters {
-            w.header(&mut buf, Sid::Chapter, None);
-            entries(&mut w, &mut buf, sel, Sid::Chapter, &chapter.entries);
-            tags(&mut w, &mut buf, sel, Sid::ChapterTags, &chapter.tags);
-            w.footer(&mut buf);
+            w.header(buf, Sid::Chapter, None);
+            entries(w, buf, sel, Sid::Chapter, &chapter.entries);
+            print_tags(w, buf, sel, Sid::ChapterTags, chapter.all_tags());
+            w.footer(buf);
         }
-        w.footer(&mut buf);
+        w.footer(buf);
     }
     if sel.shown(Sid::Format) {
-        w.header(&mut buf, Sid::Format, None);
+        w.header(buf, Sid::Format, None);
         let mut format = std::borrow::Cow::Borrowed(&report.format);
         if let Some(timing) = &report.iso_format_output {
             for (key, value) in format.to_mut() {
@@ -865,13 +1113,10 @@ pub fn emit(
                 };
             }
         }
-        entries(&mut w, &mut buf, sel, Sid::Format, &format);
-        tags(&mut w, &mut buf, sel, Sid::FormatTags, &report.format_tags);
-        w.footer(&mut buf);
+        entries(w, buf, sel, Sid::Format, &format);
+        tags(w, buf, sel, Sid::FormatTags, &report.format_tags);
+        w.footer(buf);
     }
-    w.footer(&mut buf);
-    flush(&mut buf, out)?;
-    out.flush().map_err(Failure::io)
 }
 
 /// Prints the error section `-show_error` asks for, in place of the
@@ -903,9 +1148,20 @@ fn entries(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &
 }
 
 fn tags(w: &mut Writer, buf: &mut Vec<u8>, sel: &Selection, sid: Sid, list: &[(String, String)]) {
+    print_tags(w, buf, sel, sid, list.iter());
+}
+
+fn print_tags<'a>(
+    w: &mut Writer,
+    buf: &mut Vec<u8>,
+    sel: &Selection,
+    sid: Sid,
+    list: impl Iterator<Item = &'a (String, String)>,
+) {
+    let mut list = list.peekable();
     // No tags at all: no section, as `ffprobe` prints none; tags none of
     // which is selected: an empty one.
-    if !sel.shown(sid) || list.is_empty() {
+    if !sel.shown(sid) || list.peek().is_none() {
         return;
     }
     w.header(buf, sid, None);
@@ -973,6 +1229,9 @@ fn print_stream(
 
 /// Bytes of a listing of frames held back before any is written.
 const HOLD: usize = 64 << 20;
+
+/// More bytes than a packet or a frame takes in any listing.
+const MAX_ROW: usize = 4 << 10;
 
 /// A refusal once part of the listing is written is an error: handing the
 /// command over then would print that part twice.

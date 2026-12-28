@@ -1,11 +1,12 @@
 use super::{
-    Data, Error, InputTrack, Media, MetadataBudget, OutputOptions, Packet, Rational, Source,
-    Stored, Track, cadence, charge_next, config, iso, ns, ns_u, overflow, unsupported,
+    Data, Display, Error, Flags, Held, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
+    Rational, Source, Stored, Track, cadence, config, iso, ns, ns_u, origin_ticks, overflow,
+    unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
 pub(super) struct IsoOptions<'a> {
-    pub output: &'a OutputOptions,
+    pub output: &'a OutputOptions<'a>,
     pub preserve_opus_edit: bool,
 }
 
@@ -15,7 +16,7 @@ pub(super) fn isobmff<S: Source>(
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
-    total: &mut usize,
+    held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
     let IsoOptions {
@@ -166,6 +167,13 @@ pub(super) fn isobmff<S: Source>(
                 config::set_delay(&mut header, trim, t.timescale)?;
             }
         }
+        let origin = match replacement {
+            None => origin_ticks(options.origin, Rational::from_int(i128::from(t.timescale)))?,
+            Some(_) => 0,
+        };
+        let shift = shift
+            .checked_add(Rational::from_int(-i128::from(origin)))
+            .ok_or_else(overflow)?;
         let offset = t
             .presentation_offset(movie.timescale)
             .and_then(|v| v.checked_add(shift))
@@ -177,10 +185,14 @@ pub(super) fn isobmff<S: Source>(
                     end.checked_sub(
                         ns_u(trim.saturating_sub(media as u64), u64::from(t.timescale))? as i64,
                     )
+                    .and_then(|end| {
+                        end.checked_sub(ns(i128::from(origin), u64::from(t.timescale)).ok()?)
+                    })
                     .ok_or_else(overflow)
                 })
             })
             .transpose()?;
+        held.track(mkv_limits)?;
         let mut track = InputTrack {
             index,
             header,
@@ -188,7 +200,7 @@ pub(super) fn isobmff<S: Source>(
             time_base: Rational::new(1, u64::from(t.timescale)).ok_or_else(overflow)?,
             offset,
             prefix: Vec::new(),
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         };
         if replacement.is_some() {
             tracks.push(track);
@@ -223,7 +235,7 @@ pub(super) fn isobmff<S: Source>(
             if sample_duration == 0 || duration == 0 {
                 return Err(unsupported("an ISO sample without a duration"));
             }
-            charge_next(total, mkv_limits)?;
+            held.packets(1, mkv_limits)?;
             track.packets.push(Stored {
                 packet: Packet {
                     track: 0,
@@ -244,7 +256,6 @@ pub(super) fn isobmff<S: Source>(
                 },
                 dts_ns: dts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
         if d.codec == coreav_isobmff::Codec::Opus {
@@ -287,10 +298,10 @@ pub(super) fn isobmff<S: Source>(
 
 pub(super) fn matroska<S: Source>(
     source: &mut S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
-    total: &mut usize,
+    held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
     let probe_limits = coreav_mkv::Limits {
@@ -350,16 +361,17 @@ pub(super) fn matroska<S: Source>(
                     colour: t.colour,
                     interlaced: u8::try_from(v.interlaced).map_err(|_| overflow())?,
                     field_order: u8::try_from(v.field_order).map_err(|_| overflow())?,
-                    display: v
-                        .display_width
-                        .zip(v.display_height)
-                        .map(|(w, h)| {
-                            Ok::<_, Error>((
-                                u32::try_from(w).map_err(|_| overflow())?,
-                                u32::try_from(h).map_err(|_| overflow())?,
-                            ))
-                        })
-                        .transpose()?,
+                    display: match (v.display_unit, v.display_width, v.display_height) {
+                        (0, None, None) => Display::Encoded,
+                        (0, w, h) => Display::Pixels(
+                            w.or(v.pixel_width).unwrap_or(0),
+                            h.or(v.pixel_height).unwrap_or(0),
+                        ),
+                        (1, Some(w), Some(h)) => Display::Centimetres(w, h),
+                        (2, Some(w), Some(h)) => Display::Inches(w, h),
+                        (3, Some(w), Some(h)) => Display::Ratio(w, h),
+                        _ => Display::Unknown,
+                    },
                 }
             }
             (_, Some(a)) => {
@@ -416,12 +428,13 @@ pub(super) fn matroska<S: Source>(
                 seek_pre_roll_ns: t.seek_pre_roll,
                 language: String::new(),
                 name: None,
-                default: t.default,
+                flags: Flags::default(),
             }
         };
         header.language = t.language_iso639.clone().unwrap_or_else(|| "und".into());
         header.name = t.name.clone();
-        header.default = t.default;
+        header.flags.default = t.default;
+        held.track(limits)?;
         tracks.push(InputTrack {
             index,
             header,
@@ -430,15 +443,20 @@ pub(super) fn matroska<S: Source>(
                 .ok_or_else(overflow)?,
             offset: Rational::from_int(0),
             prefix,
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         });
     }
+    let scale = segment.timestamp_scale.max(1);
+    let ticks = Rational::new(1_000_000_000, scale).ok_or_else(overflow)?;
+    let origin_ns = origin_ticks(options.origin, ticks)?
+        .checked_mul(i64::try_from(scale).map_err(|_| overflow())?)
+        .ok_or_else(overflow)?;
     for packet in segment.packets(&mut *source, limits) {
         let p = packet?;
         let original = segment.tracks.get(p.track).ok_or_else(overflow)?;
         for t in tracks
             .iter_mut()
-            .filter(|t| t.index == original.stream_index && !t.replaced)
+            .filter(|t| t.index == original.stream_index && t.data == Data::Source)
         {
             if p.block_additions.is_some() {
                 return Err(unsupported("Matroska block additions in copied output"));
@@ -450,7 +468,9 @@ pub(super) fn matroska<S: Source>(
                 p.pts_ns(&segment)
                     .ok_or_else(|| unsupported("an unknown Matroska packet timestamp"))?,
             )
-            .map_err(|_| overflow())?;
+            .ok()
+            .and_then(|pts| pts.checked_sub(origin_ns))
+            .ok_or_else(overflow)?;
             let padding = p.discard_padding.filter(|v| {
                 if *v > 0 {
                     p.lace + 1 == p.frames_in_block
@@ -482,7 +502,7 @@ pub(super) fn matroska<S: Source>(
                 })
                 .transpose()?
                 .or(t.header.default_duration_ns);
-            charge_next(total, limits)?;
+            held.packets(1, limits)?;
             t.packets.push(Stored {
                 packet: Packet {
                     track: 0,
@@ -495,7 +515,6 @@ pub(super) fn matroska<S: Source>(
                 },
                 dts_ns: pts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
     }
@@ -505,7 +524,7 @@ pub(super) fn matroska<S: Source>(
 /// The header `write_output` builds for a copied ISO track. One mapping,
 /// shared with the encode preflight.
 pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track, Error> {
-    config::description(
+    let mut header = config::description(
         config::iso_codec(d.codec)?,
         d.width
             .zip(d.height)
@@ -517,7 +536,9 @@ pub(super) fn iso_mapping(d: &coreav_isobmff::SampleDescription) -> Result<Track
         d.codec_config
             .as_ref()
             .map_or(&[][..], |c| c.data.as_slice()),
-    )
+    )?;
+    config::unstated(&mut header, d.pixel_aspect);
+    Ok(header)
 }
 
 /// The sampling-frequency refusal `write_output` raises. A replaced track

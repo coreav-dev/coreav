@@ -22,14 +22,19 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
     let (command, options) = super::args::native_h264(args).ok()?;
     let encoding = &command.encoding;
     if !command.more_inputs.is_empty()
+        || command.hls.is_some()
+        || matches!(command.demuxer, Some(super::args::Demuxer::RawVideo(_)))
         || !matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
         || !command.codecs.iter().any(|(spec, codec)| {
             *codec == Codec::Libx264 && matches!(spec, Spec::Kind(Kind2::Video, None | Some(0)))
         })
         || encoding.bitrate.is_some()
         || encoding.preset.is_some()
+        || encoding.profile.is_some()
+        || encoding.level.is_some()
         || encoding.filter.is_some()
         || encoding.size.is_some()
+        || command.frames.rate.is_some()
         || encoding
             .pixel_format
             .as_deref()

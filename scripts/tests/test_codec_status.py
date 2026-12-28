@@ -351,6 +351,8 @@ class Document(unittest.TestCase):
         metrics = sorted((h['metric'], h['codec'], str(h.get('threads'))) for h in doc['history'])
         self.assertEqual(metrics, [('speed_vs_ffmpeg', 'H.264', '1'), ('speed_vs_ffmpeg', 'H.264', 'default'),
                                    ('speed_vs_x264_medium_1t', 'H.264', 'None')])
+        self.assertEqual(rows['h264-encode-native']['speed']['timed'], cs.X264_TIMED)
+        self.assertEqual([h.get('timed') for h in doc['history'] if h['metric'] == 'speed_vs_x264_medium_1t'], [cs.X264_TIMED])
         for h in doc['history']:
             self.assertEqual((h['run_id'], h['main_sha'], h['commit']), (99, 'c' * 40, 'c' * 8))
 
@@ -380,6 +382,8 @@ class Document(unittest.TestCase):
         earlier = [h for h in merged['history'] if h.get('basis') == 'earlier measurement']
         self.assertEqual([(h['ratio'], h['date']) for h in earlier], [(0.959, '2026-11-04')])
         self.assertEqual(len(merged['history']), 1 + 1 + 3)
+        self.assertEqual([h.get('timed') for h in merged['history'] if h['metric'] == 'speed_vs_x264_medium_1t'],
+                         [None, cs.X264_TIMED])
         again = cs.merge(merged, status)
         self.assertEqual(again['history'], merged['history'])
         later = cs.merge(merged, self.assemble(run_id=100))

@@ -4,8 +4,8 @@
 //! SMPTE ST 12-1.
 
 use crate::moov::{overflow, rescale};
-use crate::mux::{Edit, Muxer, RawBox, Sample, TrackHeader, TrackMedia};
-use coreav_isobmff::{Error, FourCc, Rational};
+use crate::mux::{Edit, Muxer, Sample, TrackHeader, TrackMedia};
+use coreav_isobmff::{Error, Rational};
 
 /// The counter skips frame numbers to keep up with the clock.
 const DROP_FRAME: u32 = 1;
@@ -145,23 +145,6 @@ impl Timecode {
         entry.extend_from_slice(&[self.frames, 0, 0, 0]);
         entry
     }
-}
-
-/// Adds to `video` the reference to its timecode `track`.
-pub(crate) fn refer(muxer: &mut Muxer, video: usize, track: usize) -> Result<(), Error> {
-    let described = muxer.header(video).ok_or(Error::NoSuchTrack)?;
-    let mut boxes = described.boxes.clone();
-    let id = u32::try_from(track)
-        .ok()
-        .and_then(|i| i.checked_add(1))
-        .ok_or_else(overflow)?;
-    let mut payload = vec![0, 0, 0, 12, b't', b'm', b'c', b'd'];
-    payload.extend_from_slice(&id.to_be_bytes());
-    boxes.push(RawBox {
-        kind: FourCc(*b"tref"),
-        payload,
-    });
-    muxer.set_boxes(video, boxes)
 }
 
 #[cfg(test)]

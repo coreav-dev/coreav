@@ -1234,6 +1234,44 @@ fn ffprobe_chapters_keep_the_title_limit_across_tracks() {
     assert_eq!(titles[64..], [65_500; 64]);
 }
 
+/// The limit is on the merged list, not on the lists that it passes through.
+#[test]
+fn ffprobe_chapters_that_fit_once_merged_are_all_kept() {
+    use text_movie::{TrackSpec, movie, text_sample};
+    let long = vec![b'a'; 65_500];
+    let titles = |long_first: bool| -> Vec<_> {
+        let title = |n| {
+            if (n < 40) == long_first {
+                &long[..]
+            } else {
+                b""
+            }
+        };
+        (0..80)
+            .map(|n| (text_sample(title(n), &[]), 1000))
+            .collect()
+    };
+    let video = TrackSpec {
+        chap: vec![2, 3],
+        ..TrackSpec::video(1, &[1000; 80])
+    };
+    let path = file(
+        "chapter-title-merged.mp4",
+        &movie(&[
+            video,
+            TrackSpec::qt_text(2, titles(false)),
+            TrackSpec::qt_text(3, titles(true)),
+        ]),
+    );
+    let args = ["-v", "error", "-show_chapters", "-of", "json"];
+    let result = command("ffprobe", &[&args[..], &[path.to_str().unwrap()]].concat());
+    assert_eq!(result.code, 0, "{}", result.stderr);
+    let chapters = json(&result.stdout)["chapters"].as_array().unwrap().clone();
+    let title = |c: &serde_json::Value| c["tags"]["title"].as_str().map_or(0, str::len);
+    let read: Vec<usize> = chapters.iter().map(title).collect();
+    assert_eq!(read, [[65_500; 40], [0; 40]].concat());
+}
+
 #[test]
 fn chapters_print_the_list() {
     let input = file("chapters_in.mp4", &text_movie_bytes());

@@ -30,6 +30,11 @@ fn checked(command: &mut Command) -> Vec<u8> {
     output.stdout
 }
 
+fn checked_output(output: Output) -> Vec<u8> {
+    assert!(output.status.success(), "{output:?}");
+    output.stdout
+}
+
 fn fixture(name: &str) -> Option<Fixture> {
     let oracle = test_oracle::require();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ffmpeg-frames-{name}"));
@@ -64,8 +69,8 @@ impl Fixture {
             .args(["--strict-safe", "ffmpeg", "-i"])
             .arg(&self.input)
             .args(args)
-            .arg(if name == "-" {
-                PathBuf::from("-")
+            .arg(if name == "-" || name.starts_with("pipe:") {
+                PathBuf::from(name)
             } else {
                 self.dir.join(name)
             })
@@ -118,7 +123,13 @@ fn raw_file_pipe_and_y4m_keep_every_decoded_sample() {
     assert_eq!(reference.len(), 64 * 48 * 3 / 2 * 10);
     f.success(&["-c:v", "rawvideo", "-pix_fmt", "yuv420p"], "out.yuv");
     assert_eq!(std::fs::read(f.dir.join("out.yuv")).unwrap(), reference);
-    assert_eq!(f.success(&["-f", "rawvideo"], "-"), reference);
+    let colours = f.success(&["-f", "rawvideo", "-pix_fmt", "rgb24"], "-");
+    assert_eq!(colours.len(), 64 * 48 * 3 * 10);
+    for pipe in ["-", "pipe:", "pipe:1"] {
+        assert_eq!(f.success(&["-f", "rawvideo"], pipe), reference, "{pipe}");
+        let raw = f.success(&["-f", "rawvideo", "-pix_fmt", "rgb24"], pipe);
+        assert!(raw == colours, "{pipe}");
+    }
     f.success(&[], "out.y4m");
     assert_eq!(f.decode("out.y4m", "yuv420p"), reference);
     checked(
@@ -335,7 +346,15 @@ fn dropping_frames_matches_the_oracles_raw_samples() {
 fn unsupported_conversion_and_duplication_create_no_output() {
     let Some(f) = fixture("refusals") else { return };
     for (args, name) in [
-        (vec!["-pix_fmt", "rgb24"], "conversion.yuv"),
+        (vec!["-pix_fmt", "yuv444p"], "conversion.yuv"),
+        (vec!["-pix_fmt", "rgb24", "-s", "32x24"], "scaled-rgb.yuv"),
+        (vec!["-pix_fmt", "bgr24", "-s", "48x64"], "scaled-bgr.yuv"),
+        (vec!["-pix_fmt", "rgb24"], "colours.y4m"),
+        (
+            vec!["-pix_fmt", "bgr24", "-c:v", "rawvideo", "-f", "image2"],
+            "colours%d.raw",
+        ),
+        (vec!["-s", "64x48"], "sized%d.png"),
         (vec!["-r", "1000"], "duplicate%07d.png"),
         (vec!["-s", "1920x1080"], "scaled.yuv"),
         (vec!["-vf", "scale=32:24"], "filtered.png"),
@@ -480,11 +499,18 @@ fn seeking_counts_leading_empty_edits_on_the_input_timeline() {
         std::fs::read(f.dir.join("after-seek.yuv")).unwrap(),
         expected
     );
+    // The first frame, 2 seconds in, also fills the time before it.
     f.success(&["-t", "1"], "before-video.yuv");
-    assert!(
-        std::fs::read(f.dir.join("before-video.yuv"))
-            .unwrap()
-            .is_empty()
+    let expected = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(["-t", "1", "-f", "rawvideo", "-"]),
+    );
+    assert_eq!(expected.len(), 5 * 64 * 48 * 3 / 2);
+    assert_eq!(
+        std::fs::read(f.dir.join("before-video.yuv")).unwrap(),
+        expected
     );
 }
 
@@ -562,4 +588,1837 @@ fn y4m_refuses_autorotation_that_would_misstate_chroma_siting() {
         f.decode("unturned.y4m", "yuv420p"),
         f.decode("input.mp4", "yuv420p")
     );
+}
+
+/// Clips whose frames are shown for unequal times, by name.
+fn uneven_clips(f: &Fixture) -> Vec<PathBuf> {
+    let held = "if(lt(N,4),N*40,if(lt(N,8),N*40+1000,N*40+1180))";
+    let jitter = "N*40+gt(mod(N,3),0)*13";
+    let crowded = "N*8+gt(N,9)*300";
+    let late = &["-f", "lavfi", "-i", "sine=duration=2:sample_rate=8000"][..];
+    let clips = [
+        ("held.mp4", held, &[][..]),
+        ("held.mkv", held, &[]),
+        ("jitter.mp4", jitter, &[]),
+        ("jitter.mkv", jitter, &[]),
+        ("crowded.mp4", crowded, &[]),
+        ("late.mp4", "N*40+330", late),
+        ("late.mkv", "N*40+330", late),
+    ];
+    clips
+        .into_iter()
+        .map(|(name, times, audio)| {
+            let path = f.dir.join(name);
+            let filter = format!("settb=1/1000,setpts='{times}'");
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+                    .args(audio)
+                    .args(["-vf", &filter, "-fps_mode", "passthrough"])
+                    .args(["-enc_time_base", "1/1000", "-c:v", "libx264"])
+                    .args(["-threads", "1", "-pix_fmt", "yuv420p", "-c:a", "aac"])
+                    .arg(&path),
+            );
+            path
+        })
+        .collect()
+}
+
+/// FFmpeg repeats and drops frames of unevenly timed video, so that images
+/// and raw video, which carry no times, keep a constant rate.
+#[test]
+fn unevenly_timed_frames_repeat_and_drop_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("uneven") else { return };
+    let options: &[(&[&str], &[&str])] = &[
+        (&[], &[]),
+        (&["-ss", "0.1"], &[]),
+        (&["-ss", "0.5", "-t", "0.7"], &[]),
+        (&[], &["-ss", "0.1"]),
+        (&[], &["-ss", "0.45", "-t", "0.9"]),
+        (&["-t", "1"], &["-frames:v", "7"]),
+        (&[], &["-to", "0.3"]),
+    ];
+    let mut other_counts = 0;
+    for input in uneven_clips(&f) {
+        for (before, after) in options {
+            other_counts += usize::from(same_raw_frames(&f, &input, before, after) != 20);
+        }
+    }
+    assert!(other_counts > 7, "{other_counts}");
+}
+
+/// The number of frames of `input` as raw video, after comparing their bytes
+/// with the pinned FFmpeg's.
+fn same_raw_frames(f: &Fixture, input: &Path, before: &[&str], after: &[&str]) -> usize {
+    let run = |command: &mut Command| {
+        command.args(before).arg("-i").arg(input).args(after);
+        checked(command.args(["-f", "rawvideo", "-"]))
+    };
+    let reference = run(Command::new(f.oracle.ffmpeg()).args(["-v", "error"]));
+    let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["--strict-safe", "ffmpeg"])
+        .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
+    let frame = 64 * 48 * 3 / 2;
+    assert_eq!(
+        native.len() / frame,
+        reference.len() / frame,
+        "frames of {} with {before:?} {after:?}",
+        input.display()
+    );
+    assert!(
+        native == reference,
+        "{} with {before:?} {after:?}",
+        input.display()
+    );
+    reference.len() / frame
+}
+
+/// Two seconds at 25 frames a second, with a keyframe every ten frames.
+fn even_clip(f: &Fixture, name: &str, options: &[&str]) -> PathBuf {
+    let path = f.dir.join(name);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i"])
+            .arg("sine=duration=2:sample_rate=8000")
+            .args(["-c:v", "libx264", "-threads", "1", "-g", "10"])
+            .args(["-pix_fmt", "yuv420p", "-c:a", "aac"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+/// `frames` frames at `times`, in ticks of 90 kHz, from a source of `rate`
+/// frames a second, which Matroska states.
+fn timed_clip(
+    f: &Fixture,
+    name: &str,
+    (rate, frames): (&str, u32),
+    times: &str,
+    options: &[&str],
+) -> PathBuf {
+    let path = f.dir.join(name);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size=64x48:rate={rate}"))
+            .args(["-frames:v", &frames.to_string(), "-vf"])
+            .arg(format!("settb=1/90000,setpts='{times}'"))
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/90000"])
+            .args(["-threads", "1", "-pix_fmt", "yuv420p"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+const X264: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast", "-bf", "0"];
+
+/// Matroska states a frame's duration in nanoseconds and its time in
+/// milliseconds: FFmpeg rounds the duration down.
+#[test]
+fn matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg() {
+    let Some(f) = fixture("rounded-duration") else {
+        return;
+    };
+    for (name, rate, ticks) in [
+        ("15.mkv", "15", "6000"),
+        ("23.976.mkv", "24000/1001", "3753.75"),
+    ] {
+        let times = format!("round(N*{ticks})");
+        let input = timed_clip(&f, name, (rate, 40), &times, X264);
+        for start in ["0.1", "0.3", "0.55"] {
+            same_raw_frames(&f, &input, &["-ss", start], &[]);
+            same_raw_frames(&f, &input, &[], &["-ss", start]);
+        }
+        same_raw_frames(&f, &input, &[], &["-t", "1"]);
+    }
+}
+
+/// FFmpeg guesses the rate of a Matroska file that states 5 frames a second
+/// or fewer, and `CoreAV` writes each frame of an uneven one once.
+#[test]
+fn a_slow_stated_matroska_rate_is_not_believed() {
+    let Some(f) = fixture("slow-rate") else {
+        return;
+    };
+    let times = "round((N+mod(N*7,11)*0.05)*18000)";
+    let input = timed_clip(&f, "slow.mkv", ("5", 10), times, X264);
+    let frames = same_raw_frames(&f, &input, &["-ss", "0.52"], &["-t", "0.4"]);
+    assert_eq!(frames, 2);
+}
+
+/// At a rate with a large numerator FFmpeg places frames on a coarse grid,
+/// which decides between one and two output frames near a half.
+#[test]
+fn frames_near_a_half_are_placed_as_by_the_pinned_ffmpeg() {
+    let Some(f) = fixture("placed") else { return };
+    for shift in [200, 280, 320] {
+        let times = format!("round((N+mod(N*N*7919+{shift},1009)/1009*0.95)*1500)");
+        let input = timed_clip(&f, &format!("{shift}.mp4"), ("25", 1000), &times, X264);
+        same_raw_frames(&f, &input, &[], &[]);
+    }
+}
+
+/// In a fragmented file FFmpeg guesses the rate from the first 20 frames.
+#[test]
+fn fragments_repeat_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("fragments") else {
+        return;
+    };
+    let fragments = [X264, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+    let times = "round(N*3753.75+gt(N,11)*63000)";
+    let input = timed_clip(&f, "held.mp4", ("25", 300), times, &fragments);
+    let frames = same_raw_frames(&f, &input, &[], &[]);
+    assert!(frames > 310, "{frames}");
+}
+
+/// The rates that `coreav ffprobe` guesses for uneven times, on which the
+/// number of output frames depends.
+#[test]
+fn guessed_rates_match_the_pinned_ffprobe() {
+    let Some(f) = fixture("guessed-rates") else {
+        return;
+    };
+    let jitter = "round((N+mod(N*7,11)*0.04)*1800)";
+    let burst = "round((floor(N/5)*5+mod(N,5)*0.3)*3003)";
+    let held = "round(N*3753.75+gt(N,11)*63000)";
+    let hevc: &[&str] = &["-c:v", "libx265", "-preset", "ultrafast"];
+    let hevc = [hevc, &["-x265-params", "log-level=none", "-tag:v", "hvc1"]].concat();
+    let fragments = [X264, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+    for (name, times, options) in [
+        ("hevc-jitter.mp4", jitter, &hevc[..]),
+        ("hevc-burst.mov", burst, &hevc),
+        ("h264-jitter.mp4", jitter, X264),
+        ("fragments-held.mp4", held, &fragments),
+        ("fragments-burst.mp4", burst, &fragments),
+    ] {
+        let input = timed_clip(&f, name, ("25", 60), times, options);
+        let rate = |command: &mut Command| {
+            command.args(["-v", "error", "-show_entries", "stream=r_frame_rate"]);
+            checked(command.args(["-of", "csv=p=0"]).arg(&input))
+        };
+        let reference = rate(&mut Command::new(f.oracle.ffprobe()));
+        let native = rate(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .arg("ffprobe")
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&native),
+            String::from_utf8_lossy(&reference),
+            "{name}"
+        );
+    }
+}
+
+/// FFmpeg gives a VP9 frame in MP4 no duration of its own.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("vp9") else { return };
+    let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+    let vp9 = [vp9, &["-cpu-used", "8"]].concat();
+    let held = "N*3600+gt(N,11)*63000";
+    let input = timed_clip(&f, "held.mp4", ("25", 40), held, &vp9);
+    assert!(same_raw_frames(&f, &input, &[], &[]) > 50);
+    same_raw_frames(&f, &input, &[], &["-t", "1"]);
+    same_raw_frames(&f, &input, &["-ss", "0.3"], &["-frames:v", "7"]);
+    // No standard rate fits these times, and how long FFmpeg takes a frame
+    // to last then changes within the stream: each frame is written once.
+    let burst = "round((floor(N/5)*5+mod(N,5)*0.3)*1500)";
+    let input = timed_clip(&f, "burst.mp4", ("25", 40), burst, &vp9);
+    same_raw_frames(&f, &input, &[], &["-frames:v", "7"]);
+}
+
+/// With `delay_moov` and in DASH files FFmpeg states a cut between two frames
+/// as an edit list that starts inside the first frame, and shows that frame.
+#[test]
+fn a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("fragmented-cut") else {
+        return;
+    };
+    let fragments = |flags| ["-movflags", flags];
+    let delayed = fragments("frag_keyframe+delay_moov");
+    let based = fragments("frag_keyframe+delay_moov+default_base_moof");
+    let cmaf = fragments("cmaf+delay_moov");
+    let timed = ["-frag_duration", "300000", "-movflags", "delay_moov"];
+    let dash = ["-f", "dash", "-single_file", "1"];
+    let formats: [(&str, &[&str]); 5] = [
+        ("delayed", &delayed),
+        ("based", &based),
+        ("cmaf", &cmaf),
+        ("timed", &timed),
+        ("dash", &dash),
+    ];
+    for (frames, start) in [("0", "0.0001"), ("0", "0.02"), ("2", "0.033")] {
+        let source = even_clip(&f, &format!("{start}.mp4"), &["-bf", frames]);
+        for (name, format) in formats {
+            let cut = f.dir.join(format!("{start}-{name}.mp4"));
+            let output = match name {
+                "dash" => f.dir.join(format!("{start}.mpd")),
+                _ => cut.clone(),
+            };
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-ss", start, "-i"])
+                    .arg(&source)
+                    .args(["-c", "copy", "-an"])
+                    .args(format)
+                    .arg(&output),
+            );
+            if name == "dash" {
+                let segments = f.dir.join(format!("{start}-stream0.mp4"));
+                std::fs::rename(segments, &cut).unwrap();
+            }
+            for (before, after) in [
+                (&[][..], &[][..]),
+                (&["-ss", "0.02"], &[]),
+                (&["-ss", "0.1"], &[]),
+                (&[], &["-ss", "0.02"]),
+                (&[], &["-t", "0.5"]),
+            ] {
+                same_raw_frames(&f, &cut, before, after);
+            }
+        }
+    }
+}
+
+/// The rate of a short fragmented track is guessed, but even times show it,
+/// so a lower output rate leaves frames out.
+#[test]
+fn a_short_fragmented_file_keeps_a_lower_rate_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("short-fragments") else {
+        return;
+    };
+    let clips: &[(&str, &[&str])] = &[
+        ("h264", X264),
+        #[cfg(feature = "native-vp9")]
+        ("vp9", &["-c:v", "libvpx-vp9", "-deadline", "realtime"]),
+    ];
+    for (name, codec) in clips {
+        let options = [*codec, &["-movflags", "frag_keyframe+empty_moov"]].concat();
+        let input = timed_clip(&f, &format!("{name}.mp4"), ("25", 10), "N*3600", &options);
+        assert_eq!(same_raw_frames(&f, &input, &[], &[]), 10);
+        assert_eq!(same_raw_frames(&f, &input, &[], &["-r", "5"]), 4);
+        same_raw_frames(&f, &input, &[], &["-r", "12.5"]);
+        same_raw_frames(&f, &input, &["-ss", "0.1"], &["-r", "5"]);
+    }
+}
+
+/// A copy that starts between keyframes keeps the frames before its start,
+/// and its edit list hides them.
+#[test]
+fn cut_files_start_where_the_pinned_ffmpeg_starts() {
+    let Some(f) = fixture("cut") else { return };
+    let options: &[(&[&str], &[&str])] = &[
+        (&[], &[]),
+        (&[], &["-t", "0.5"]),
+        (&[], &["-frames:v", "1"]),
+        (&["-ss", "0.3"], &[]),
+        (&[], &["-ss", "0.3", "-t", "0.5"]),
+    ];
+    for (reordered, frames) in [("b", "2"), ("p", "0")] {
+        let source = even_clip(&f, &format!("{reordered}.mp4"), &["-bf", frames]);
+        for (tracks, audio) in [("av", &[][..]), ("v", &["-an"])] {
+            for start in ["0.5", "0.613", "1.03"] {
+                for extension in ["mp4", "mov"] {
+                    let cut = f
+                        .dir
+                        .join(format!("{reordered}-{tracks}-{start}.{extension}"));
+                    checked(
+                        Command::new(f.oracle.ffmpeg())
+                            .args(["-v", "error", "-y", "-ss", start, "-i"])
+                            .arg(&source)
+                            .args(audio)
+                            .args(["-c", "copy"])
+                            .arg(&cut),
+                    );
+                    for (before, after) in options {
+                        same_raw_frames(&f, &cut, before, after);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The pictures between the first keyframe of a cut and the next shown one
+/// reference pictures before the cut. FFmpeg leaves them out of the start.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("h265-cut") else { return };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=3.6")
+            .args(["-c:v", "libx265", "-g", "30", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .arg(&source),
+    );
+    for start in ["1.03", "1.6", "2.5"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(["-f", "lavfi", "-i", "sine=r=48000:duration=1"])
+                .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                .args(["-c:a", "pcm_s16le"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &[]);
+        same_raw_frames(&f, &cut, &["-ss", "0.3"], &[]);
+        same_raw_frames(&f, &cut, &[], &["-t", "0.7"]);
+    }
+}
+
+/// The pictures before the first keyframe shown can't be decoded, so the file
+/// doesn't start with them.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("fragmented-h265-cut") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-f", "lavfi", "-i", "sine=r=48000:duration=2"])
+            .args(["-c:v", "libx265", "-g", "20", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .args(["-c:a", "aac"])
+            .arg(&source),
+    );
+    let sound = &["-map", "0"][..];
+    let mute = &["-map", "0:v"][..];
+    for (start, streams) in [
+        ("0.744", sound),
+        ("0.784", sound),
+        ("0.784", mute),
+        ("0.82", sound),
+        ("0.82", mute),
+    ] {
+        let cut = f.dir.join("cut.mp4");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(streams)
+                .args(["-c", "copy", "-movflags", "frag_keyframe+delay_moov"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &["-ss", "0.02"], &["-map", "0:v"]);
+        same_raw_frames(&f, &cut, &[], &["-map", "0:v", "-frames:v", "5"]);
+    }
+}
+
+/// An H.265 cut copied from Matroska to MP4 has timestamps that stop
+/// increasing, and pictures that give no frame before them.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_h265_cut_copied_to_mp4_keeps_every_frame_of_the_pinned_ffmpeg() {
+    let Some(f) = fixture("h265-cut-mp4") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=5:duration=30")
+            .args(["-c:v", "libx265", "-g", "12", "-pix_fmt", "yuv420p"])
+            .args(["-x265-params", "log-level=none:open-gop=1:pools=1"])
+            .arg(&source),
+    );
+    for start in ["6.33", "8.2", "21"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        let copy = f.dir.join(format!("{start}.mp4"));
+        for (input, output) in [(&source, &cut), (&cut, &copy)] {
+            let mut command = Command::new(f.oracle.ffmpeg());
+            command.args(["-v", "error", "-y"]);
+            if input == &source {
+                command.args(["-ss", start]);
+            }
+            command.arg("-i").arg(input).args(["-c", "copy"]);
+            checked(command.arg(output));
+        }
+        same_raw_frames(&f, &copy, &[], &[]);
+        same_raw_frames(&f, &copy, &[], &["-t", "1"]);
+    }
+}
+
+/// An H.264 cut can begin with pictures shown before its first keyframe,
+/// which can't be decoded and don't move the start of the file.
+#[test]
+fn an_open_gop_h264_cut_beside_sound_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("open-gop-cut") else {
+        return;
+    };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=3")
+            .args(["-c:v", "libx264", "-g", "12", "-pix_fmt", "yuv420p"])
+            .args(["-threads", "1", "-x264-params"])
+            .arg("open-gop=1:bframes=1:b-adapt=0:ref=1")
+            .arg(&source),
+    );
+    for start in ["1.0", "2.0"] {
+        let cut = f.dir.join(format!("{start}.mkv"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", start, "-i"])
+                .arg(&source)
+                .args(["-f", "lavfi", "-i", "sine=r=48000:duration=1"])
+                .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                .args(["-c:a", "pcm_s16le"])
+                .arg(&cut),
+        );
+        same_raw_frames(&f, &cut, &[], &[]);
+        same_raw_frames(&f, &cut, &["-ss", "0.3"], &[]);
+    }
+}
+
+/// `-ss` half an output frame before a frame: rounding decides whether the
+/// first frame is written twice.
+#[test]
+fn a_start_between_two_frames_rounds_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("start-ties") else {
+        return;
+    };
+    for (rate, starts) in [
+        ("12", ["0.291667", "0.291668"]),
+        ("15", ["0.3", "0.5"]),
+        ("24", ["0.1875", "0.3125"]),
+        ("30", ["0.116667", "0.316667"]),
+        ("90", ["0.038889", "0.238889"]),
+    ] {
+        let clip = timed_clip(
+            &f,
+            &format!("{rate}.mp4"),
+            (rate, 40),
+            &format!("N*90000/{rate}"),
+            &[X264, &["-video_track_timescale", "1000000"]].concat(),
+        );
+        for start in starts {
+            same_raw_frames(&f, &clip, &[], &["-ss", start, "-frames:v", "4"]);
+        }
+    }
+}
+
+/// FFmpeg gives up on the start of AC-3 whose second packet follows more than
+/// five seconds of video.
+#[test]
+fn ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("ac3-gap") else { return };
+    let source = f.dir.join("source.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=15:duration=9")
+            .args(["-c:v", "libx264", "-g", "250", "-sc_threshold", "0"])
+            .args(["-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg(&source),
+    );
+    let fragments = ["-movflags", "frag_keyframe+empty_moov"];
+    for (codec, layout) in [
+        ("ac3", ["-use_editlist", "0"]),
+        ("ac3", fragments),
+        ("eac3", fragments),
+        ("aac", fragments),
+    ] {
+        for start in ["3", "4.5", "5.5"] {
+            let cut = f.dir.join(format!("{codec}-{}-{start}.mov", layout[1]));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-ss", start, "-i"])
+                    .arg(&source)
+                    .args(["-f", "lavfi", "-i", "sine=r=48000:duration=3"])
+                    .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                    .args(["-c:a", codec])
+                    .args(layout)
+                    .arg(&cut),
+            );
+            same_raw_frames(&f, &cut, &[], &[]);
+        }
+    }
+}
+
+/// FFmpeg counts the delay of an Opus track at the input rate it states, so
+/// a file with sound from 8 kHz starts 32 ms later.
+#[test]
+fn late_video_beside_opus_starts_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("opus-start") else {
+        return;
+    };
+    for rate in ["8000", "16000", "24000", "48000"] {
+        for late in ["0.105", "0.115", "0.125", "0.14"] {
+            let input = f.dir.join(format!("{rate}-{late}.mkv"));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-itsoffset", late, "-i"])
+                    .arg(&f.input)
+                    .args(["-f", "lavfi", "-i"])
+                    .arg(format!("sine=sample_rate={rate}:duration=1"))
+                    .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                    .args(["-c:a", "libopus"])
+                    .arg(&input),
+            );
+            same_raw_frames(&f, &input, &[], &[]);
+        }
+    }
+}
+
+/// An edit that starts at a later keyframe leaves samples unread, and FFmpeg
+/// then takes the durations from the start of the sample tables.
+#[test]
+fn a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations() {
+    let Some(f) = fixture("keyframes") else {
+        return;
+    };
+    let input = f.dir.join("keyframes.mp4");
+    let times = "N*40+gt(N,2)*160+gt(N,6)*400+gt(N,9)*80";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.48")
+            .args(["-vf", &format!("settb=1/1000,setpts='{times}'")])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-g", "1"])
+            .args(["-pix_fmt", "yuv420p", "-video_track_timescale", "1000"])
+            .arg(&input),
+    );
+    let whole = std::fs::read(&input).unwrap();
+    // One edit: its media time follows the version, the count and the
+    // segment's duration (ISO/IEC 14496-12 8.6.6).
+    let media_time = whole.windows(4).position(|w| w == b"elst").unwrap() + 16;
+    // The last start is past every frame.
+    for start in [40_u32, 80, 280, 5000] {
+        let mut bytes = whole.clone();
+        bytes[media_time..media_time + 4].copy_from_slice(&start.to_be_bytes());
+        std::fs::write(&input, bytes).unwrap();
+        same_raw_frames(&f, &input, &[], &[]);
+        same_raw_frames(&f, &input, &[], &["-t", "0.5"]);
+    }
+}
+
+/// The time, size and place in the file of a packet.
+struct Placed {
+    pts: usize,
+    size: usize,
+    place: usize,
+}
+
+/// Twelve frames of 1280x720 with `reorder` B-frames in a row, and their
+/// packets. The first picture takes long to decode, so what follows it is read
+/// before it is done.
+fn large_clip(f: &Fixture, reorder: &str) -> (PathBuf, Vec<Placed>) {
+    let input = f.dir.join(format!("large{reorder}.mp4"));
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "12"])
+            .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .args(["-bf", reorder, "-b_strategy", "0"])
+            .args(["-x264-params", "b-pyramid=none:scenecut=0"])
+            .arg(&input),
+    );
+    let packets = checked(
+        Command::new(f.oracle.ffprobe())
+            .args(["-v", "error", "-show_entries", "packet=pts,size,pos"])
+            .args(["-of", "csv=p=0"])
+            .arg(&input),
+    );
+    let packets = (String::from_utf8(packets).unwrap().lines())
+        .map(|line| {
+            let mut fields = line.split(',').map(|field| field.parse().unwrap());
+            let [pts, size, place] = [(); 3].map(|()| fields.next().unwrap());
+            Placed { pts, size, place }
+        })
+        .collect();
+    (input, packets)
+}
+
+/// The first `frames` frames of `input` as raw video, as `program` writes them.
+fn first_frames(program: &mut Command, input: &Path, frames: usize) -> Output {
+    program.arg("-i").arg(input);
+    program.args(["-frames:v", &frames.to_string(), "-f", "rawvideo", "-"]);
+    program.output().unwrap()
+}
+
+impl Fixture {
+    fn native(&self, tool: &str) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command.args(["--strict-safe", tool]);
+        command.env("COREAV_FALLBACK", self.dir.join("must-not-run"));
+        command
+    }
+
+    fn pinned(&self) -> Command {
+        let mut command = Command::new(self.oracle.ffmpeg());
+        command.args(["-v", "error"]);
+        command
+    }
+
+    /// Why `-show_frames` of `input` is left to FFmpeg.
+    fn listing_refusal(&self, input: &Path) -> String {
+        let listed = (self.native("ffprobe").arg("-show_frames").arg(input))
+            .output()
+            .unwrap();
+        let message = String::from_utf8(listed.stderr).unwrap();
+        assert_eq!(listed.status.code(), Some(4), "{message}");
+        message
+    }
+}
+
+/// A damaged packet leaves the frames before it as they are, on every run.
+#[test]
+fn frames_before_a_damaged_packet_are_written_on_every_run() {
+    let Some(f) = fixture("damaged-packet") else {
+        return;
+    };
+    for reorder in ["0", "2"] {
+        let (input, packets) = large_clip(&f, reorder);
+        let whole = std::fs::read(&input).unwrap();
+        for (at, header) in [(1, false), (1, true), (3, false), (3, true)] {
+            let place = packets[at].place;
+            let mut bytes = whole.clone();
+            if header {
+                bytes[place + 5..place + 8].fill(0);
+            } else {
+                bytes[place] = 0x7f;
+            }
+            std::fs::write(&input, bytes).unwrap();
+            let after = packets[at..].iter().map(|p| p.pts).min().unwrap();
+            let before = packets[..at].iter().filter(|p| p.pts < after).count();
+            let case = format!("-bf {reorder}, packet {at}, header {header}");
+            let reference = checked_output(first_frames(&mut f.pinned(), &input, before));
+            assert_eq!(reference.len(), before * 1280 * 720 * 3 / 2, "{case}");
+            let mut first = None;
+            for _ in 0..4 {
+                let native = first_frames(&mut f.native("ffmpeg"), &input, before);
+                assert_eq!(
+                    first.get_or_insert_with(|| native.clone()),
+                    &native,
+                    "{case}"
+                );
+                if reorder == "0" || native.status.success() {
+                    assert!(checked_output(native) == reference, "{case}");
+                } else {
+                    // The decoder still holds a frame back for its order.
+                    assert_eq!(native.status.code(), Some(1), "{case}");
+                }
+                let more = first_frames(&mut f.native("ffmpeg"), &input, before + 1);
+                assert_eq!(more.status.code(), Some(1), "{case}");
+                let message = f.listing_refusal(&input);
+                let named = format!("stopped at packet {}:", at + 1);
+                assert!(message.contains(&named), "{case}: {message}");
+            }
+        }
+    }
+}
+
+/// A packet before the damaged one may give no frame, and no error either. No
+/// other frame is then written in the place of the damaged one.
+#[test]
+fn no_frame_stands_in_for_a_damaged_one_after_a_missing_one() {
+    let Some(f) = fixture("missing-picture") else {
+        return;
+    };
+    let (input, packets) = large_clip(&f, "3");
+    let order: Vec<usize> = packets[..9].iter().map(|p| p.pts / 512).collect();
+    assert_eq!(order, [0, 4, 1, 2, 3, 8, 5, 6, 7]);
+    let whole = std::fs::read(&input).unwrap();
+    // Frame 1 or 2 is missing before damage to frame 3, and 5 before 7.
+    for (missing, damaged) in [(2, 4), (3, 4), (6, 8)] {
+        let mut bytes = whole.clone();
+        // Filler data gives no picture and no error (H.264 7.4.1).
+        let kind = &mut bytes[packets[missing].place + 4];
+        *kind = *kind & 0xe0 | 12;
+        bytes[packets[damaged].place] = 0x7f;
+        std::fs::write(&input, bytes).unwrap();
+        for frames in order[damaged] + 1..=8 {
+            let native = first_frames(&mut f.native("ffmpeg"), &input, frames);
+            let case = format!("packet {missing}, {frames} frames");
+            assert_eq!(native.status.code(), Some(1), "{case}");
+        }
+    }
+}
+
+/// Neither is a later frame that a damaged time puts there.
+#[test]
+fn no_frame_with_a_damaged_time_stands_in_for_a_damaged_one() {
+    let Some(f) = fixture("damaged-time") else {
+        return;
+    };
+    let (input, packets) = large_clip(&f, "3");
+    let mut bytes = std::fs::read(&input).unwrap();
+    // The composition offset of packet 5, from runs of samples with the same
+    // one (ISO/IEC 14496-12 8.6.1.3), gives frame 8 the time of frame 4.
+    let word = |bytes: &[u8], at: usize| {
+        usize::try_from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())).unwrap()
+    };
+    let table = bytes.windows(4).position(|w| w == b"ctts").unwrap();
+    let (mut run, mut first) = (table + 12, 0);
+    while first + word(&bytes, run) <= 5 {
+        first += word(&bytes, run);
+        run += 8;
+    }
+    assert_eq!((first, word(&bytes, run)), (5, 1));
+    let offset = u32::try_from(word(&bytes, run + 4) - 4 * 512).unwrap();
+    bytes[run + 4..run + 8].copy_from_slice(&offset.to_be_bytes());
+    bytes[packets[6].place] = 0x7f;
+    std::fs::write(&input, bytes).unwrap();
+    for limit in [["-frames:v", "6"], ["-t", "0.24"]] {
+        let native = (f.native("ffmpeg").arg("-i").arg(&input))
+            .args(limit)
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(native.status.code(), Some(1), "{limit:?}");
+    }
+}
+
+/// A stream that may code fields is not listed, but a damaged packet before the
+/// parameter set that says so is what stops the listing, on every run.
+#[test]
+fn a_damaged_packet_is_named_before_a_later_refusal_of_fields() {
+    let Some(f) = fixture("damaged-then-fields") else {
+        return;
+    };
+    let fields = f.dir.join("fields.h264");
+    checked(
+        (f.pinned().args(["-y", "-f", "lavfi", "-i"]))
+            .args(["testsrc2=size=1280x720:rate=25", "-frames:v", "1"])
+            .args(["-c:v", "libx264", "-x264-params", "interlaced=1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&fields),
+    );
+    let fields = std::fs::read(&fields).unwrap();
+    let units = fields.windows(3).enumerate();
+    let starts: Vec<usize> =
+        (units.filter(|(_, w)| *w == [0, 0, 1]).map(|(at, _)| at + 3)).collect();
+    let set = starts.iter().position(|at| fields[*at] & 31 == 7).unwrap();
+    let set = &fields[starts[set]..starts[set + 1] - 3];
+
+    let (input, packets) = large_clip(&f, "0");
+    let mut bytes = std::fs::read(&input).unwrap();
+    // Splits a packet after `size` bytes: the rest is filler data.
+    let filler = |bytes: &mut [u8], packet: &Placed, size: usize| {
+        let rest = u32::try_from(packet.size - size - 4).unwrap();
+        let at = packet.place + size;
+        bytes[at..at + 4].copy_from_slice(&rest.to_be_bytes());
+        bytes[at + 4] = 12;
+    };
+    // The second packet's slice ends early, which a decoding thread finds.
+    let (at, size) = (packets[1].place, packets[1].size / 2);
+    let length = u32::try_from(size - 4).unwrap().to_be_bytes();
+    bytes[at..at + 4].copy_from_slice(&length);
+    filler(&mut bytes, &packets[1], size);
+    std::fs::write(&input, &bytes).unwrap();
+    assert!(f.listing_refusal(&input).contains("stopped at packet 2:"));
+    // The third holds only the parameter set.
+    let at = packets[2].place;
+    let length = u32::try_from(set.len()).unwrap().to_be_bytes();
+    bytes[at..at + 4].copy_from_slice(&length);
+    bytes[at + 4..at + 4 + set.len()].copy_from_slice(set);
+    filler(&mut bytes, &packets[2], 4 + set.len());
+    std::fs::write(&input, &bytes).unwrap();
+    for _ in 0..8 {
+        let message = f.listing_refusal(&input);
+        assert!(message.contains("stopped at packet 2:"), "{message}");
+    }
+}
+
+/// FFmpeg fills the time to a frame that one damaged composition offset puts
+/// seconds late. An offset of more than 30 hours makes it lose the times of
+/// the whole track, and then no gap may be filled.
+#[test]
+fn a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg() {
+    let Some(f) = fixture("damaged-offset") else {
+        return;
+    };
+    let input = even_clip(
+        &f,
+        "damaged.mp4",
+        &["-an", "-bf", "2", "-movflags", "frag_keyframe"],
+    );
+    let whole = std::fs::read(&input).unwrap();
+    // The composition offset of the first fragment's third sample, after a
+    // data offset, the first sample's flags and two fields a sample
+    // (ISO/IEC 14496-12 8.8.8).
+    let run = whole.windows(4).position(|w| w == b"trun").unwrap() + 4;
+    assert_eq!(whole[run..run + 4], [0, 0, 0x0a, 0x05]);
+    let offset = run + 16 + 2 * 8 + 4;
+    let damaged = |ticks: u32| {
+        let mut bytes = whole.clone();
+        bytes[offset..offset + 4].copy_from_slice(&ticks.to_be_bytes());
+        std::fs::write(&input, bytes).unwrap();
+    };
+    damaged(12_800 * 10);
+    let filled = same_raw_frames(&f, &input, &[], &[]);
+    assert!(filled > 200, "{filled}");
+    damaged(12_800 * 31 * 3600);
+    assert_eq!(same_raw_frames(&f, &input, &[], &[]), 50);
+}
+
+/// A destination that is refused while the last frame repeats fails the
+/// command: FFmpeg must not start it again after images are written.
+#[cfg(unix)]
+#[test]
+fn a_refusal_while_the_last_frame_repeats_starts_no_fallback() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(f) = fixture("refused-tail") else {
+        return;
+    };
+    let input = f.dir.join("tail.mkv");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+            .args(["-vf", "settb=1/1000,setpts='N*40+gt(N,15)*(N-15)*160'"])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-bf", "0"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&input),
+    );
+    let frames = same_raw_frames(&f, &input, &[], &[]);
+    // The last frame starts at 1.4 seconds, as the 36th.
+    assert!(frames > 36, "{frames}");
+    let marker = f.dir.join("fallback-ran");
+    let fallback = f.dir.join("ffmpeg");
+    std::fs::write(
+        &fallback,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(f.dir.join("kept"), b"kept").unwrap();
+    std::os::unix::fs::symlink("kept", f.dir.join(format!("{frames}.png"))).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i"])
+        .arg(&input)
+        .arg(f.dir.join("%d.png"))
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE")
+        .env("COREAV_FALLBACK", &fallback)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(f.dir.join(format!("{}.png", frames - 1)).exists());
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(f.dir.join("kept")).unwrap(), b"kept");
+}
+
+/// A `-t` of no whole tick limits nothing when FFmpeg chooses frames, and
+/// after `-i` still ends the output after one frame.
+#[test]
+fn very_short_windows_choose_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("short-windows") else {
+        return;
+    };
+    for name in ["even.mp4", "even.mkv"] {
+        let input = even_clip(&f, name, &["-an"]);
+        for limit in ["0.0001", "0.0004", "0.001", "0.02", "0.04"] {
+            let count = same_raw_frames(&f, &input, &[], &["-t", limit]);
+            assert_eq!(count, 1, "{name} -t {limit}");
+            same_raw_frames(&f, &input, &["-t", limit], &[]);
+            same_raw_frames(&f, &input, &["-ss", limit], &[]);
+            same_raw_frames(&f, &input, &[], &["-ss", limit]);
+            same_raw_frames(&f, &input, &["-ss", "0.5"], &["-t", limit]);
+            let y4m = |command: &mut Command, output: &str| {
+                let output = f.dir.join(output);
+                command.arg("-i").arg(&input).args(["-t", limit]);
+                checked(command.arg(&output));
+                f.decode(output.to_str().unwrap(), "yuv420p")
+            };
+            let reference = y4m(
+                Command::new(f.oracle.ffmpeg()).args(["-v", "error", "-y"]),
+                "reference.y4m",
+            );
+            let native = y4m(
+                Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["--strict-safe", "ffmpeg", "-y"])
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+                "native.y4m",
+            );
+            assert_eq!(native.len(), 64 * 48 * 3 / 2, "{name} -t {limit}");
+            assert!(native == reference, "{name} -t {limit}");
+        }
+    }
+}
+
+/// An H.264 stream that states one frame a second, but whose frames are
+/// closer together before a long gap: the gap is filled at the stated rate.
+#[test]
+fn a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("stated-rate") else {
+        return;
+    };
+    let input = f.dir.join("stated.mp4");
+    let times = "N*40+mod(N*7,11)*5+eq(N,19)*600000";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=0.8")
+            .args(["-vf", &format!("settb=1/1000,setpts='{times}'")])
+            .args(["-fps_mode", "passthrough", "-enc_time_base", "1/1000"])
+            .args(["-c:v", "libx264", "-threads", "1", "-bf", "0"])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(["-bsf:v", "h264_metadata=tick_rate=2"])
+            .arg(&input),
+    );
+    let count = same_raw_frames(&f, &input, &[], &[]);
+    assert!((600..1300).contains(&count), "{count}");
+}
+
+/// Matroska need not state how long a frame lasts. `-r` on evenly timed
+/// frames keeps FFmpeg's choice of them.
+#[test]
+fn matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("no-duration") else {
+        return;
+    };
+    let input = even_clip(&f, "even.mkv", &["-an"]);
+    let mut bytes = std::fs::read(&input).unwrap();
+    // DefaultDuration, four bytes long, becomes a Void element.
+    let at = bytes
+        .windows(4)
+        .position(|w| w == [0x23, 0xE3, 0x83, 0x84])
+        .unwrap();
+    bytes[at..at + 2].copy_from_slice(&[0xEC, 0x86]);
+    std::fs::write(&input, bytes).unwrap();
+    for rate in ["1", "5", "10", "12.5"] {
+        same_raw_frames(&f, &input, &[], &["-r", rate]);
+    }
+    assert_eq!(same_raw_frames(&f, &input, &[], &[]), 50);
+}
+
+#[test]
+fn images_repeat_held_frames_as_the_pinned_ffmpeg_does() {
+    let Some(mut f) = fixture("held-images") else {
+        return;
+    };
+    f.input = uneven_clips(&f).swap_remove(0);
+    let count = |pattern: &str| {
+        (1..)
+            .take_while(|n| f.dir.join(pattern.replace("%d", &n.to_string())).exists())
+            .count()
+    };
+    for encoder in ["png", "bmp"] {
+        let reference = format!("reference%d.{encoder}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .arg(f.dir.join(&reference)),
+        );
+        let native = format!("native%d.{encoder}");
+        f.success(&[], &native);
+        assert!(count(&reference) > 40);
+        assert_eq!(count(&native), count(&reference), "{encoder}");
+        let image = |n: &str| std::fs::read(f.dir.join(native.replace("%d", n))).unwrap();
+        assert_eq!(image("5"), image("6"));
+    }
+}
+
+/// Constant video that starts after its audio: the first frame fills the
+/// time before it.
+#[test]
+fn y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does() {
+    let Some(mut f) = fixture("late-y4m") else {
+        return;
+    };
+    f.input = uneven_clips(&f).swap_remove(5);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .arg(f.dir.join("reference.y4m")),
+    );
+    f.success(&[], "native.y4m");
+    let samples = f.decode("native.y4m", "yuv420p");
+    assert_eq!(samples.len(), 28 * 64 * 48 * 3 / 2);
+    assert!(samples == f.decode("reference.y4m", "yuv420p"));
+}
+
+/// How far a colour value may be from the pinned FFmpeg's. Its fixed-point
+/// conversions round differently on each processor, CoreAV's rounds to
+/// nearest everywhere (`docs/design/frame-output.md`). Another matrix, range
+/// or chroma place moves values much further.
+const COLOUR_ROUNDING: u8 = 4;
+
+/// Two slow waves of colour, so that every matrix, range and chroma place
+/// gives other values.
+fn colour_clip(f: &Fixture, name: &str, size: &str, options: &[&str]) -> PathBuf {
+    let path = f.dir.join(name);
+    let waves = "format=yuv444p,geq=lum='128+60*sin((X+3*N)/3.1+Y/7)'\
+                 :cb='128+50*sin(X/5.3+Y/2.7+N)':cr='128+50*cos(X/2.9-Y/6.1+N)'";
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "nullsrc=size={size}:rate=5:duration=0.8,{waves},setparams=range=tv"
+            ))
+            .args(["-c:v", "libx264", "-qp", "8", "-threads", "1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .args(options)
+            .arg(&path),
+    );
+    path
+}
+
+/// The largest difference between two pictures of the same size.
+fn furthest(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
+/// Raw `rgb24` and `bgr24` of the fixture's input, compared with its PNG
+/// files byte for byte and with the pinned FFmpeg's raw output.
+fn check_raw_colours(f: &Fixture, options: &[&str], frames: usize) -> Vec<u8> {
+    let raw = |format: &str| {
+        let with = [&["-f", "rawvideo", "-pix_fmt", format], options].concat();
+        let reference = checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .args(&with)
+                .arg("-"),
+        );
+        let native = f.success(&with, "-");
+        let far = furthest(&native, &reference);
+        assert!(
+            far <= COLOUR_ROUNDING,
+            "{} {with:?}: {far}",
+            f.input.display()
+        );
+        native
+    };
+    let (rgb, bgr) = (raw("rgb24"), raw("bgr24"));
+    assert_eq!(rgb.len(), 64 * 48 * 3 * frames);
+    let swapped: Vec<u8> = (bgr.chunks_exact(3).flat_map(|p| [p[2], p[1], p[0]])).collect();
+    assert!(rgb == swapped);
+    let images = f.input.file_stem().unwrap().to_str().unwrap();
+    let images = format!("{images}{}-%d.png", options.concat());
+    let cut: Vec<&str> = match options.iter().position(|o| *o == "-s") {
+        Some(at) => [&options[..at], &options[at + 2..]].concat(),
+        None => options.to_vec(),
+    };
+    f.success(&cut, &images);
+    assert!(rgb == f.decode(&images, "rgb24"), "{images}");
+    rgb
+}
+
+#[test]
+fn raw_colours_are_the_png_pixels_for_every_matrix_and_range() {
+    let Some(mut f) = fixture("raw-colours") else {
+        return;
+    };
+    let mut pictures = Vec::new();
+    for matrix in ["", "smpte170m", "bt709", "bt2020nc", "smpte240m", "fcc"] {
+        for range in ["", "tv", "pc"] {
+            let mut tags = Vec::new();
+            if !matrix.is_empty() {
+                tags.extend(["-colorspace", matrix]);
+            }
+            if !range.is_empty() {
+                tags.extend(["-color_range", range]);
+            }
+            f.input = colour_clip(&f, &format!("{matrix}-{range}.mp4"), "64x48", &tags);
+            pictures.push(((matrix, range), check_raw_colours(&f, &[], 4)));
+        }
+    }
+    let of = |matrix, range| &pictures.iter().find(|p| p.0 == (matrix, range)).unwrap().1;
+    assert!(of("", "") == of("smpte170m", "tv"));
+    assert!(furthest(of("smpte170m", "tv"), of("bt709", "tv")) > 2 * COLOUR_ROUNDING);
+    assert!(furthest(of("bt709", "tv"), of("bt709", "pc")) > 2 * COLOUR_ROUNDING);
+}
+
+#[test]
+fn raw_colours_leave_other_matrices_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-matrices") else {
+        return;
+    };
+    let plain = f.input.clone();
+    f.input = f.dir.join("tagged.mp4");
+    for matrix in [0, 3, 8, 10, 11, 12, 13, 14] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&plain)
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("h264_metadata=matrix_coefficients={matrix}"))
+                .arg(&f.input),
+        );
+        let raw = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+        let refused = f.coreav(&raw, "-");
+        assert_eq!(refused.status.code(), Some(4), "{matrix}");
+        assert!(refused.stdout.is_empty(), "{matrix}");
+        let reference = Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(raw)
+            .arg("-")
+            .output()
+            .unwrap();
+        // It converts these two in ways that CoreAV doesn't follow.
+        let converts = matches!(matrix, 0 | 3);
+        assert_eq!(reference.status.success(), converts, "{matrix}");
+        f.success(&["-f", "rawvideo"], "-");
+        f.success(&["-frames:v", "1"], &format!("{matrix}.png"));
+    }
+}
+
+#[test]
+fn raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn() {
+    let Some(mut f) = fixture("raw-colour-frames") else {
+        return;
+    };
+    check_raw_colours(&f, &[], 10);
+    check_raw_colours(&f, &["-s", "64x48"], 10);
+    check_raw_colours(&f, &["-ss", "0.4", "-t", "0.6"], 3);
+    check_raw_colours(&f, &["-frames:v", "2", "-s", "64x48"], 2);
+    let turned = f.dir.join("turned.mp4");
+    let upright = colour_clip(&f, "upright.mp4", "64x48", &[]);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-display_rotation:v:0", "90", "-i"])
+            .arg(upright)
+            .args(["-c", "copy"])
+            .arg(&turned),
+    );
+    f.input = turned;
+    check_raw_colours(&f, &["-s", "48x64"], 4);
+    let stored = f.coreav(
+        &["-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x48"],
+        "stored.rgb",
+    );
+    assert_eq!(stored.status.code(), Some(4));
+    assert!(!f.dir.join("stored.rgb").exists());
+}
+
+/// FFmpeg repeats chroma samples at even heights and interpolates them at odd
+/// ones, where an odd width also interpolates between columns. The fewer
+/// chroma samples an axis has, the fewer of them each pixel is made from.
+#[test]
+fn colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does() {
+    use coreav_frame::{Chroma, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat};
+    let Some(f) = fixture("odd-colours") else {
+        return;
+    };
+    for (chroma, name) in [
+        (Chroma::Cs420, "yuv420p"),
+        (Chroma::Cs422, "yuv422p"),
+        (Chroma::Cs444, "yuv444p"),
+    ] {
+        let small = (1..=13).flat_map(|width| (1..=13).map(move |height| (width, height)));
+        let larger = [(64, 48), (64, 47), (65, 48), (63, 47), (17, 33), (18, 17)];
+        for (width, height) in small.chain(larger) {
+            let mut picture =
+                Picture::zeroed(width, height, PixelFormat::Yuv { chroma, depth: 8 }).unwrap();
+            for plane in 0..3 {
+                for y in 0..picture.plane_rows(plane).unwrap().0 {
+                    let row = picture.row_mut(plane, y).unwrap();
+                    for (x, value) in row.iter_mut().enumerate() {
+                        *value = (64 + (x * 37 + y * 53 + plane * 29) % 128) as u8;
+                    }
+                }
+            }
+            let mut samples = Vec::new();
+            picture.write_packed(&mut samples).unwrap();
+            std::fs::write(f.dir.join("samples.yuv"), samples).unwrap();
+            let reference = checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-f", "rawvideo", "-pix_fmt", name])
+                    .args(["-s", &format!("{width}x{height}"), "-i"])
+                    .arg(f.dir.join("samples.yuv"))
+                    .args(["-pix_fmt", "rgb24", "-f", "rawvideo", "-"]),
+            );
+            let mut native = Vec::new();
+            picture
+                .resize_to_rgb(
+                    width,
+                    height,
+                    Filter::Bicubic,
+                    &ColorInfo::default(),
+                    ChromaUpsampling::FfmpegCompatible,
+                )
+                .unwrap()
+                .write_packed(&mut native)
+                .unwrap();
+            // The pinned FFmpeg for arm64 leaves the last column black at an
+            // odd width and an even height.
+            let last =
+                usize::from(cfg!(target_arch = "aarch64") && width % 2 != 0 && height % 2 == 0);
+            let stride = width as usize * 3;
+            for (a, b) in native.chunks(stride).zip(reference.chunks(stride)) {
+                let seen = stride - 3 * last;
+                if seen > 0 {
+                    let far = furthest(&a[..seen], &b[..seen]);
+                    assert!(far <= COLOUR_ROUNDING, "{name} {width}x{height}: {far}");
+                }
+            }
+            assert_eq!(native.len(), reference.len());
+        }
+    }
+}
+
+/// Runs `ffmpeg -i` on the fixture's input, with the pinned FFmpeg as the
+/// fallback if `fallback`.
+fn piped(f: &Fixture, args: &[&str], fallback: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    command.args(["ffmpeg", "-v", "error", "-i"]).arg(&f.input);
+    command.args(args).arg("-").env_remove("COREAV_STRICT_SAFE");
+    let none = f.dir.join("must-not-run");
+    let program = if fallback { f.oracle.ffmpeg() } else { &none };
+    command.env("COREAV_FALLBACK", program).output().unwrap()
+}
+
+/// The pinned FFmpeg's bytes for `args`, which CoreAV leaves to it before
+/// any output.
+fn check_left_to_ffmpeg(f: &Fixture, args: &[&str]) {
+    let input = f.input.display();
+    let refused = piped(f, args, false);
+    assert!(!refused.status.success(), "{input} {args:?}");
+    assert!(refused.stdout.is_empty(), "{input} {args:?}");
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(args)
+            .arg("-"),
+    );
+    let output = piped(f, args, true);
+    assert!(output.status.success(), "{input} {args:?}");
+    assert!(output.stdout == reference, "{input} {args:?}");
+}
+
+#[test]
+fn raw_colours_of_mirrored_video_are_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-mirrors") else {
+        return;
+    };
+    let plain = f.input.clone();
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+    let copy = |options: &[&str], name: &str, last: &[&str]| {
+        let path = f.dir.join(name);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(options)
+                .arg("-i")
+                .arg(&plain)
+                .args(["-c", "copy"])
+                .args(last)
+                .arg(&path),
+        );
+        path
+    };
+    let mut inputs = Vec::new();
+    for (name, options) in [
+        ("hflip", &["-display_hflip:v:0"][..]),
+        ("vflip", &["-display_vflip:v:0"]),
+        ("45", &["-display_rotation:v:0", "45"]),
+        ("2", &["-display_rotation:v:0", "2"]),
+        (
+            "90h",
+            &["-display_rotation:v:0", "90", "-display_hflip:v:0"],
+        ),
+    ] {
+        for container in ["mp4", "mkv"] {
+            inputs.push(copy(options, &format!("{name}.{container}"), &[]));
+        }
+    }
+    for (name, message) in [("sei-90", "rotate=90"), ("sei-h", "flip=horizontal")] {
+        let filter = format!("h264_metadata=display_orientation=insert:{message}");
+        inputs.push(copy(&[], &format!("{name}.mp4"), &["-bsf:v", &filter]));
+    }
+    // The movie's own matrix applies after the track's.
+    let mut movie = std::fs::read(&plain).unwrap();
+    let mvhd = movie.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
+    assert_eq!(movie[mvhd], 0);
+    let matrix = mvhd + 36;
+    assert_eq!(movie[matrix..matrix + 4], 0x1_0000i32.to_be_bytes());
+    movie[matrix..matrix + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
+    inputs.push(f.dir.join("movie.mp4"));
+    std::fs::write(inputs.last().unwrap(), movie).unwrap();
+    for input in inputs {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        // The samples as they are stored need no turn.
+        let stored = [&rgb[..], &["-frames:v", "1"]].concat();
+        let native = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
+            .arg(&f.input)
+            .args(&stored)
+            .arg("-")
+            .output()
+            .unwrap();
+        assert!(native.status.success(), "{}", f.input.display());
+        assert_eq!(native.stdout.len(), 64 * 48 * 3);
+    }
+}
+
+#[test]
+fn raw_video_that_changes_size_is_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-size-changes") else {
+        return;
+    };
+    let join = |encoder: &[&str], container: &str, copy: &[&str]| {
+        let mut list = String::new();
+        for (name, size) in [("a", "64x48"), ("b", "96x64")] {
+            let part = f.dir.join(format!("{name}.{container}"));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg(format!("testsrc2=size={size}:rate=5:duration=0.6"))
+                    .args(encoder)
+                    .args(["-pix_fmt", "yuv420p"])
+                    .arg(&part),
+            );
+            list += &format!("file '{}'\n", part.display());
+        }
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        let path = f.dir.join(format!("{}-joined.{container}", encoder[1]));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i"])
+                .arg(f.dir.join("list"))
+                .args(["-c", "copy"])
+                .args(copy)
+                .arg(&path),
+        );
+        path
+    };
+    let x264 = ["-c:v", "libx264", "-threads", "1", "-bf", "0"];
+    let annex_b = ["-bsf:v", "h264_mp4toannexb"];
+    let mut inputs = vec![join(&x264, "mp4", &[]), join(&x264, "mkv", &annex_b)];
+    // Here only the pictures after the change state their size themselves.
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    run(&["-i", "b.mp4", "-c", "copy", "-bsf:v", annex_b[1], "b.h264"]);
+    run(&["-r", "5", "-i", "b.h264", "-c", "copy", "own.mp4"]);
+    std::fs::write(f.dir.join("list"), "file 'a.mp4'\nfile 'own.mp4'\n").unwrap();
+    let list = ["-f", "concat", "-auto_convert", "0", "-i", "list"];
+    run(&[&list[..], &["-c", "copy", "later.mp4"]].concat());
+    inputs.push(f.dir.join("later.mp4"));
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        inputs.push(join(&["-c:v", "libvpx-vp9", "-cpu-used", "8"], "webm", &[]));
+    }
+    if cfg!(any(feature = "native-av1", feature = "dav1d")) {
+        inputs.push(join(&["-c:v", "libaom-av1", "-cpu-used", "8"], "webm", &[]));
+    }
+    for input in inputs {
+        f.input = input;
+        let shown = f.input.display().to_string();
+        for args in [
+            &["-f", "rawvideo", "-pix_fmt", "rgb24"][..],
+            &["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", "64x48"],
+            &["-f", "rawvideo"],
+            &["-f", "rawvideo", "-frames:v", "4"],
+            &["-f", "rawvideo", "-ss", "0.8"],
+        ] {
+            check_left_to_ffmpeg(&f, args);
+        }
+        // Frames before the change don't need FFmpeg.
+        let first = f.success(&["-f", "rawvideo", "-frames:v", "3"], "-");
+        assert_eq!(first.len(), 64 * 48 * 3 / 2 * 3, "{shown}");
+        let first = f.success(&["-f", "rawvideo", "-t", "0.6"], "-");
+        assert_eq!(first.len(), 64 * 48 * 3 / 2 * 3, "{shown}");
+        let refused = f.coreav(&[], "whole.y4m");
+        assert_eq!(refused.status.code(), Some(4), "{shown}");
+        assert!(!f.dir.join("whole.y4m").exists());
+    }
+}
+
+/// With `-ss` before `-i` FFmpeg starts at a keyframe, and takes its size.
+#[test]
+fn an_input_seek_past_a_size_change_stays_native() {
+    let Some(f) = fixture("raw-size-seeks") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    let x264 = |frames: &'static str| ["-c:v", "libx264", "-threads", "1", "-bf", frames];
+    let other = |name: &'static str| ["-c:v", name, "-cpu-used", "8", "-threads", "1"];
+    // FFmpeg looks 3/23 of a second earlier in Matroska with reordered frames.
+    let mut inputs = vec![
+        ("plain.mp4", x264("0"), "1"),
+        ("reordered.mp4", x264("2"), "1"),
+        ("plain.mkv", x264("0"), "1"),
+        ("reordered.mkv", x264("2"), "1.13"),
+    ];
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        inputs.push(("vp9.webm", other("libvpx-vp9"), "1"));
+    }
+    if cfg!(any(feature = "native-av1", feature = "dav1d")) {
+        inputs.push(("av1.webm", other("libaom-av1"), "1"));
+    }
+    let rgb = ["-pix_fmt", "rgb24"];
+    let raw = ["-f", "rawvideo", "-"];
+    let native = |before: &[&str], input: &str, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg"])
+            .args(before)
+            .args(["-i", input])
+            .args(args)
+            .current_dir(&f.dir)
+            .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+            .output()
+            .unwrap()
+    };
+    for (input, encoder, from) in inputs {
+        let mut list = String::new();
+        for (name, size) in [("a", "64x48"), ("b", "96x64")] {
+            let part = format!("{name}-{input}");
+            let source = format!("testsrc2=size={size}:rate=10:duration=1");
+            let source = ["-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p"];
+            run(&[&source[..], &encoder, &[&part]].concat());
+            list += &format!("file '{part}'\n");
+        }
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        run(&["-f", "concat", "-i", "list", "-c", "copy", input]);
+        let again = format!("again-{input}");
+        let list = std::fs::read_to_string(f.dir.join("list")).unwrap();
+        std::fs::write(f.dir.join("list"), format!("{list}file 'a-{input}'\n")).unwrap();
+        run(&["-f", "concat", "-i", "list", "-c", "copy", &again]);
+        for (before, late, right) in [
+            (&[][..], "2.4", true),
+            (&["-t", "9"], "2.4", true),
+            (&["-t", "2.6"], "2.4", false),
+            (&[], "1.4", false),
+        ] {
+            let args = [&["-ss", late], &raw[..]].concat();
+            let output = native(before, &again, &args);
+            let reference = run(&[before, &["-i", &again], &args].concat());
+            assert_eq!(output.status.success(), right, "{again} {before:?} {late}");
+            assert!(output.stdout == reference || !right, "{again} {before:?}");
+            assert!(output.stdout.is_empty() || right, "{again} {before:?}");
+        }
+        for seek in [from, "1.4"] {
+            for args in [&raw[..], &["-t", "0.3", "-f", "rawvideo", "-"]] {
+                let output = checked_output(native(&["-ss", seek], input, args));
+                assert!(!output.is_empty(), "{input} {seek}");
+                let reference = run(&[&["-ss", seek, "-i", input], args].concat());
+                assert!(output == reference, "{input} {seek} {args:?}");
+            }
+            let output = checked_output(native(&["-ss", seek], input, &[&rgb[..], &raw].concat()));
+            let reference = run(&[&["-ss", seek, "-i", input], &rgb[..], &raw].concat());
+            assert_eq!(output.len(), reference.len(), "{input} {seek}");
+            let near = |(a, b): (&u8, &u8)| a.abs_diff(*b) <= 4;
+            assert!(output.iter().zip(&reference).all(near), "{input} {seek}");
+            checked_output(native(&["-ss", seek], input, &["-y", "whole.y4m"]));
+            let output = std::fs::read(f.dir.join("whole.y4m")).unwrap();
+            let reference = run(&["-ss", seek, "-i", input, "-f", "yuv4mpegpipe", "-"]);
+            // FFmpeg's header ends with an extension.
+            let frames = |y4m: &[u8]| {
+                let end = y4m.iter().position(|b| *b == b'\n').unwrap();
+                y4m[end..].to_vec()
+            };
+            assert!(frames(&output) == frames(&reference), "{input} {seek}");
+        }
+        let earlier = if from == "1" { "0.99" } else { "1.12" };
+        for seek in ["0.4", earlier] {
+            let refused = native(&["-ss", seek], input, &raw);
+            assert_eq!(refused.status.code(), Some(4), "{input} {seek}");
+            assert!(refused.stdout.is_empty(), "{input} {seek}");
+            // Where the range ends before the change, nothing changes.
+            if seek == "0.4" {
+                checked_output(native(
+                    &["-ss", seek],
+                    input,
+                    &[&["-t", "0.3"], &raw[..]].concat(),
+                ));
+            }
+        }
+    }
+    // FFmpeg counts from the file's start, and in a cut file from the first
+    // frame shown.
+    let cut = ["0.56", "0.58", "0.59", "0.6", "0.62", "0.64", "0.65"];
+    let late = ["0.95", "0.99", "1", "1.05"];
+    let late_matroska = ["1.05", "1.12", "1.13", "1.2"];
+    for (input, output, options, seeks) in [
+        ("reordered.mp4", "cut.mp4", ["-ss", "0.35"], &cut[..]),
+        (
+            "reordered.mp4",
+            "late.mp4",
+            ["-output_ts_offset", "0.5"],
+            &late,
+        ),
+        (
+            "reordered.mkv",
+            "late.mkv",
+            ["-output_ts_offset", "0.5"],
+            &late_matroska,
+        ),
+    ] {
+        if output == "cut.mp4" {
+            run(&[&options[..], &["-i", input, "-c", "copy", output]].concat());
+        } else {
+            run(&[&["-i", input, "-c", "copy"], &options[..], &[output]].concat());
+        }
+        let mut natively = Vec::new();
+        for seek in seeks {
+            let reference = run(&[&["-ss", seek, "-i", output], &raw[..]].concat());
+            let ours = native(&["-ss", seek], output, &raw);
+            // 8 to 10 frames of 64x48 or 96x64.
+            let larger = reference.len() > 10 * 64 * 48 * 3 / 2;
+            assert_eq!(ours.status.success(), larger, "{output} {seek}");
+            assert!(ours.stdout == reference || !larger, "{output} {seek}");
+            natively.push(larger);
+        }
+        assert!(natively.contains(&true) && natively.contains(&false));
+    }
+}
+
+#[test]
+fn raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-sets") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    // One stream of three frames for each matrix.
+    let part = |matrix: u8, id: u8| {
+        let ids = format!("sps-id={id}");
+        let source = "testsrc2=size=64x48:rate=5:duration=0.6";
+        let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+        let x264 = ["-c:v", "libx264", "-bf", "0", "-threads", "1"];
+        run(&[&source[..], &x264, &["-x264-params", &ids, "plain.h264"]].concat());
+        let tags = format!(
+            "h264_metadata=matrix_coefficients={matrix}:colour_primaries=1:\
+             transfer_characteristics=1:video_full_range_flag=0"
+        );
+        let copy = ["-i", "plain.h264", "-c", "copy", "-bsf:v", &tags];
+        run(&[&copy[..], &["part.h264"]].concat());
+        std::fs::read(f.dir.join("part.h264")).unwrap()
+    };
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+    let mut inputs = Vec::new();
+    for id in [0, 1] {
+        let (first, second) = (part(6, 0), part(0, id));
+        let start = |at: usize| first[at..].windows(3).position(|code| code == [0, 0, 1]);
+        let sequence = start(0).unwrap();
+        assert_eq!(first[sequence + 3] & 0x1f, 7);
+        let end = sequence + 3 + start(sequence + 3).unwrap();
+        // The first stream's parameter set again, before the second's own.
+        let both = [&first[..], &first[sequence..end], &second].concat();
+        std::fs::write(f.dir.join("both.h264"), both).unwrap();
+        for container in ["mp4", "mkv"] {
+            let name = format!("{id}.{container}");
+            let timed = ["-fflags", "+genpts", "-r", "5", "-i", "both.h264"];
+            run(&[&timed[..], &["-c", "copy", &name]].concat());
+            inputs.push(f.dir.join(name));
+        }
+        if id == 1 {
+            // Both parameter sets in the decoder's configuration alone.
+            let codes = second.windows(4).enumerate();
+            let mut codes = codes.filter(|(_, code)| code[..3] == [0, 0, 1]);
+            let picture = codes.find(|(_, code)| !matches!(code[3] & 0x1f, 7 | 8));
+            let sets = &second[..picture.unwrap().0];
+            let both = [sets, &first, &second].concat();
+            std::fs::write(f.dir.join("both.h264"), both).unwrap();
+            let timed = ["-fflags", "+genpts", "-r", "5", "-i", "both.h264"];
+            let strip = ["-c", "copy", "-bsf:v", "filter_units=remove_types=7|8"];
+            run(&[&timed[..], &strip, &["record.mp4"]].concat());
+            inputs.push(f.dir.join("record.mp4"));
+        }
+    }
+    for input in inputs {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        let stored = f.success(&["-f", "rawvideo"], "-");
+        assert_eq!(stored.len(), 6 * 64 * 48 * 3 / 2);
+    }
+}
+
+/// Without an edit list a keyframe is shown later than its decode time, by
+/// which FFmpeg seeks, so frames before it can be shown after the time asked.
+#[test]
+fn raw_colours_from_before_the_keyframe_of_a_seek_are_left_to_the_fallback() {
+    let Some(f) = fixture("raw-colour-seeks") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    let raw = |seek: &str, input: &str, args: &[&str], fallback: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-ss", seek, "-i", input])
+            .args(["-f", "rawvideo"])
+            .args(args)
+            .arg("-")
+            .current_dir(&f.dir)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FALLBACK", fallback)
+            .output()
+            .unwrap()
+    };
+    let none = f.dir.join("must-not-run");
+    let rgb = ["-pix_fmt", "rgb24"];
+    let fragments = "frag_keyframe+empty_moov+default_base_moof";
+    for (input, frames, options) in [
+        ("fragments.mp4", "3", ["-movflags", fragments]),
+        ("fragments.mov", "3", ["-movflags", fragments]),
+        ("unedited.mp4", "3", ["-use_editlist", "0"]),
+        ("edited.mp4", "3", ["-use_editlist", "1"]),
+        ("in-order.mp4", "0", ["-movflags", fragments]),
+    ] {
+        let source = "testsrc2=size=64x48:rate=25:duration=2.4";
+        let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+        let x264 = [
+            "-c:v", "libx264", "-g", "25", "-bf", frames, "-threads", "1",
+        ];
+        run(&[&source[..], &x264, &options, &[input]].concat());
+        let moved = frames != "0" && input != "edited.mp4";
+        for (seek, before) in [
+            ("0.5", false),
+            ("0.96", moved),
+            ("1", false),
+            ("1.5", false),
+        ] {
+            let args = [
+                "-ss", seek, "-i", input, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            ];
+            let reference = run(&args);
+            let native = raw(seek, input, &rgb, &none);
+            assert_eq!(native.status.success(), !before, "{input} {seek}");
+            let written = if before { 0 } else { reference.len() };
+            assert_eq!(native.stdout.len(), written, "{input} {seek}");
+            if before {
+                let output = checked_output(raw(seek, input, &rgb, f.oracle.ffmpeg()));
+                assert!(output == reference, "{input} {seek}");
+            }
+            // The decoded format stays native.
+            checked_output(raw(seek, input, &[], &none));
+        }
+    }
+}
+
+#[test]
+fn raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-tag-changes") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    let source = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x48:rate=5:duration=0.6",
+    ];
+    let x264 = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-bf", "0"];
+    run(&[&source[..], &x264, &["-threads", "1", "plain.h264"]].concat());
+    // Two streams of one size, the second with `matrix` in `range`.
+    let changed = |matrix: u8, range: u8, container: &str| {
+        let mut both = Vec::new();
+        for (matrix, range) in [(6, 0), (matrix, range)] {
+            let tags = format!(
+                "h264_metadata=matrix_coefficients={matrix}:colour_primaries=1:\
+                 transfer_characteristics=1:video_full_range_flag={range}"
+            );
+            run(&[
+                "-i",
+                "plain.h264",
+                "-c",
+                "copy",
+                "-bsf:v",
+                &tags,
+                "part.h264",
+            ]);
+            both.extend(std::fs::read(f.dir.join("part.h264")).unwrap());
+        }
+        std::fs::write(f.dir.join("both.h264"), both).unwrap();
+        let name = format!("{matrix}-{range}.{container}");
+        run(&[
+            "-fflags",
+            "+genpts",
+            "-r",
+            "5",
+            "-i",
+            "both.h264",
+            "-c",
+            "copy",
+            &name,
+        ]);
+        f.dir.join(name)
+    };
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24"];
+    let refused = [
+        changed(0, 0, "mp4"),
+        changed(3, 0, "mp4"),
+        changed(0, 0, "mkv"),
+    ];
+    let converted = [changed(1, 0, "mp4"), changed(6, 1, "mp4")];
+    let mut formats = Vec::new();
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        for (name, format) in [("a", "yuv420p"), ("b", "yuv444p")] {
+            let vp9 = ["-c:v", "libvpx-vp9", "-cpu-used", "8", "-pix_fmt", format];
+            run(&[&source[..], &vp9, &[&format!("{name}.webm")]].concat());
+        }
+        std::fs::write(f.dir.join("list"), "file 'a.webm'\nfile 'b.webm'\n").unwrap();
+        run(&["-f", "concat", "-i", "list", "-c", "copy", "formats.webm"]);
+        formats.push(f.dir.join("formats.webm"));
+    }
+    for input in refused {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        // The frames before the change are native.
+        let first = f.success(&[&rgb[..], &["-frames:v", "3"]].concat(), "-");
+        assert_eq!(first.len(), 3 * 64 * 48 * 3);
+    }
+    for input in formats {
+        f.input = input;
+        check_left_to_ffmpeg(&f, &rgb);
+        check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
+    }
+    // Each frame is converted by its own tags.
+    for input in converted {
+        f.input = input;
+        let native = f.success(&rgb, "-");
+        let shown = f.input.display().to_string();
+        let reference = run(&[&["-i", &shown][..], &rgb, &["-"]].concat());
+        assert_eq!(native.len(), reference.len());
+        assert!(furthest(&native, &reference) <= COLOUR_ROUNDING, "{shown}");
+    }
 }

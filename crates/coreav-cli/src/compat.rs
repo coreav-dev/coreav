@@ -106,6 +106,21 @@ pub(crate) fn ratio(a: u64, b: u64) -> Option<String> {
     Some(format!("{}:{}", a / g, b / g))
 }
 
+/// Whether an H.264 decoder takes the size that a container states over the
+/// cropped size of the parameter set: when it is no larger and falls in the
+/// same macroblocks, in both directions. That holds only where the cropping
+/// keeps the top left corner. Found on sizes patched around a 1920×1080 set
+/// (1905×1080 and 1920×1073 are taken, 1904×1080, 1920×1072 and 1921×1080 are
+/// not), in MP4 and in Matroska.
+pub(crate) fn narrows(stated: (u64, u64), set: (u64, u64)) -> bool {
+    let fits = |stated: u64, set: u64| stated <= set && stated.div_ceil(16) == set.div_ceil(16);
+    fits(stated.0, set.0) && fits(stated.1, set.1)
+}
+
+pub(crate) fn wide((w, h): (u32, u32)) -> (u64, u64) {
+    (u64::from(w), u64::from(h))
+}
+
 /// The largest term of a display aspect ratio `ffprobe` prints.
 const MAX_RATIO_TERM: u64 = 1 << 20;
 
@@ -128,7 +143,7 @@ pub(crate) fn bounded_ratio(num: u64, den: u64) -> Option<(u64, u64)> {
     // intermediate fractions, kept while both terms stay in bounds.
     let (mut p0, mut q0, mut p1, mut q1) = (0u64, 1u64, 1u64, 0u64);
     let (mut a, mut b) = (num, den);
-    let mut best: Option<(u64, u64)> = None;
+    let mut best = Some((0, 1));
     // |p/q - num/den| times q * den, exactly.
     let off = |(p, q): (u64, u64)| {
         (u128::from(p) * u128::from(den)).abs_diff(u128::from(num) * u128::from(q))
@@ -170,6 +185,9 @@ mod tests {
             Some((1_045_314, 784_271))
         );
         assert_eq!(bounded_ratio(1920, 1080), Some((16, 9)));
+        assert_eq!(bounded_ratio(1, 2_097_153), Some((0, 1)));
+        assert_eq!(bounded_ratio(1, 2_097_151), Some((1, 1 << 20)));
+        assert_eq!(bounded_ratio(2_097_153, 1), Some((1 << 20, 1)));
         assert_eq!(bounded_ratio(0, 9), None);
     }
 

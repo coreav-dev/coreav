@@ -64,6 +64,7 @@ fuzz_target!(|data: &[u8]| {
         // One to three pictures at once: threads change when frames come
         // out, never which.
         threads: Some(1 + usize::from(choice / 32 % 3)),
+        strict: choice / 16 % 2 == 1,
     });
     // Selection first, as a caller does: a stream this backend refuses
     // is another backend's.

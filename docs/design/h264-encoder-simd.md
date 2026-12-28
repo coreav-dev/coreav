@@ -112,3 +112,47 @@ The reference measurement compares main at `d8aa89a04f56c928f2d9798afe600fb235cf
 | E | +0.13% | +0.23% | +0.37% | 2.64% / 2.39% | 2.49% / 2.88% | 2.46% / 2.83% |
 
 The means over the ten cells are 3.29% fewer instructions, and 2.97% less one-worker and 3.17% less four-worker time in the fixed order. The mean BD-rate change is -0.007% for Y, +0.054% for U and +0.020% for V, and the largest single input-plane change is +0.37%. Every one-worker and four-worker stream and reconstruction of the bundle are identical to each other in all 300 checks, and the pinned FFmpeg 9.0.2 decoder reproduces the reconstruction in all 40 decodes. These are shared-runner reference figures, not a fixed-host speed verdict.
+
+## Quarter-size lookahead picture
+
+The lookahead shrinks each picture's luma to a quarter of its width and height before it searches. That took 2.3% of instructions at one thread and QP 28 on average over the reference inputs, from 0.5% on E to 4.4% on B, because the compiler left the scalar loop unvectorized in the release build. A rewrite in safe Rust that sums packed words vectorized on one compiler and target but not in the release build, where it saved no time.
+
+`quarter_row` turns four rows of samples into one row of means in one call. For eight blocks at a time it loads 32 bytes of each row, adds neighbouring samples and then neighbouring pairs, rounds, and shifts each mean into the top byte of its word, which holds the last four means of that column. The scalar twin does the words that are left over and every word without AVX2. The means, and so every decision and stream, are the same.
+
+One job on each of three x86-64 hosts, 60 pictures at an IDR interval of 250, QP 22 and 28, arms in shuffled order, 24 calls per arm and cell at one thread and 16 at default threads. Encoding time against main, geometric mean over the ten cells:
+
+| Host | One thread | Default threads |
+|---|---:|---:|
+| EPYC 7763 | 0.992 | 0.987 |
+| EPYC 9V74 | 0.987 | 0.986 |
+| Xeon 8573C | 0.989 | 0.987 |
+
+Instructions at one thread and QP 28, over the first 30 pictures, are 0.970 of main's on A, 0.959 on B, 0.977 on C, 0.990 on D and 0.996 on E. The kernel saves a fixed amount per picture, so inputs that encode quickly gain most.
+
+Counting a macroblock's non-zero levels in one pass, measured in the same jobs, changed the time to between 0.994 and 1.002 and was left out.
+
+## Search ring kernel
+
+After the four-candidate SAD kernels, most of a motion search was the scalar work around them: looking up where each vector's two planes start, the rate of its difference, the weighted cost, and ranking the result. `Avx2::probes` takes what one block's search reads and checks it once. Its two kernels, one for a group of four vectors and one for a whole pattern around a point, then do all of that together with the SAD.
+
+- **Offsets.** Columns and rows are clamped in 32-bit lanes, then multiplied by the stride. The largest offset is checked to fit when the block is admitted, and all eight block offsets are compared with the last admitted one before any sample is read.
+- **Rates.** The ten tabulated rates of a component are looked up with two permutations. A longer difference adds two bypass bins for each doubling of its suffix, which is the exponent of the suffix as a float.
+- **Costs.** The scalar path divides a 64-bit product by 11585. The kernel multiplies by 1/11585 as a double and rounds down, which gives the same integer for every product below 2^51. Admitted weights and rates stay below 2^50.
+- **Keys.** Score, rate and vector are packed as in the scalar path, so ties break in the same way. A vector outside the range of the level gets key 0 there too.
+
+The scalar path stays the reference and the fallback. It runs without AVX2, with the `scalar` feature, for sizes the kernels don't admit, and when a block leaves the planes or a value its field, so errors don't change either.
+
+Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at default threads. Encoding time against main, arithmetic mean over the ten cells, with a second build of main as the control:
+
+| Interval | Host | One thread | Control | Default threads | Control |
+|---|---|---:|---:|---:|---:|
+| 250 | EPYC 9V45 | 0.966 | 1.024 | 0.969 | 1.021 |
+| 250 | EPYC 9V45 | 0.953 | 0.989 | 0.956 | 0.997 |
+| 250 | EPYC 9V74 | 0.963 | 1.000 | 0.953 | 1.000 |
+| 250 | Xeon 6973P-C | 0.968 | 1.000 | 0.962 | 0.998 |
+| 32 | EPYC 7763 | 0.962 | 1.006 | 0.952 | 1.002 |
+| 32 | EPYC 9V45 | 0.966 | 1.002 | 0.964 | 1.001 |
+| 32 | EPYC 9V45 | 0.969 | 1.002 | 0.974 | 1.003 |
+| 32 | Xeon 6973P-C | 0.970 | 1.000 | 0.962 | 0.997 |
+
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 240 streams of the change equal main's.

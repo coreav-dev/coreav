@@ -8,11 +8,12 @@
 //! number of threads.
 
 use crate::convert::interleave;
-use crate::decode::{OutputFormat, SampleFormat, SilenceSpan, Sink, Summary, part};
+use crate::decode::{OutputFormat, SampleFormat, SilenceSpan, Sink, Summary, jump_in, part};
 use crate::mix::{Matrix, deinterleave};
 use crate::resample::{Resampler, check_rates};
 use crate::{Error, LimitKind, Limits, Pcm};
 use core::ops::Range;
+use std::collections::VecDeque;
 
 /// The lowest and highest output sample rates.
 pub(crate) const RATES: core::ops::RangeInclusive<u32> = 1_000..=768_000;
@@ -84,6 +85,9 @@ pub(crate) struct Converter<'a> {
     resampler: Option<Resampler>,
     /// The downmixed samples, per channel, when not resampled.
     planes: Vec<Vec<f32>>,
+    /// Samples per channel taken from the stream, and its jumps so far.
+    taken: u64,
+    jumped: i64,
 }
 
 /// The output side: the asked format, the limit, the caller's sink.
@@ -95,8 +99,14 @@ struct Writer<'a> {
     bytes: Vec<u8>,
     /// Samples per channel of the output so far, wanted by the sink or not.
     written: u64,
+    /// When the next sample is presented: `written` and the jumps.
+    at: u64,
+    /// Samples per channel the sink got.
+    sent: u64,
     /// The samples per channel of the output the sink wants.
     wanted: Range<u64>,
+    /// Jumps to come, each before the output sample it names.
+    jumps: VecDeque<(u64, i64)>,
 }
 
 impl Writer<'_> {
@@ -112,15 +122,37 @@ impl Writer<'_> {
         }
         fill(self.pcm.float_buffer(channels, count));
         interleave(&self.pcm, 0, count, self.output.format, &mut self.bytes, 0);
-        let (passed, count) = part(self.written, count as u64, &self.wanted);
-        self.written = written;
-        if count == 0 {
-            return Ok(());
-        }
         let frame = channels.saturating_mul(self.output.format.bytes());
-        let at = |samples: u64| (samples as usize).saturating_mul(frame);
-        let bytes = self.bytes.get(at(passed)..at(passed + count));
-        self.sink.write(bytes.unwrap_or_default())
+        let byte = |samples: u64| (samples as usize).saturating_mul(frame);
+        let first = self.written;
+        while self.written < written {
+            while let Some(&(at, samples)) = self.jumps.front() {
+                if at > self.written {
+                    break;
+                }
+                self.jumps.pop_front();
+                let wanted = jump_in(self.at, samples, &self.wanted);
+                self.at = self.at.saturating_add_signed(samples);
+                if wanted != 0 {
+                    self.sink.jump(wanted)?;
+                    self.wanted = self.sink.wanted();
+                }
+            }
+            let until = self
+                .jumps
+                .front()
+                .map_or(written, |jump| jump.0.min(written));
+            let (passed, wanted) = part(self.at, until - self.written, &self.wanted);
+            let from = self.written - first + passed;
+            self.at = self.at.saturating_add(until - self.written);
+            self.written = until;
+            self.sent = self.sent.saturating_add(wanted);
+            if wanted > 0 {
+                let bytes = self.bytes.get(byte(from)..byte(from + wanted));
+                self.sink.write(bytes.unwrap_or_default())?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -155,13 +187,18 @@ impl<'a> Converter<'a> {
                 pcm: Pcm::new(),
                 bytes: Vec::new(),
                 written: 0,
+                at: 0,
+                sent: 0,
                 wanted: 0..u64::MAX,
+                jumps: VecDeque::new(),
             },
             matrix: plan.matrix,
             from: plan.from,
             channels: 0,
             resampler: None,
             planes: Vec::new(),
+            taken: 0,
+            jumped: 0,
         }
     }
 
@@ -186,12 +223,26 @@ impl<'a> Converter<'a> {
             };
         }
         summary.output = self.writer.output;
-        summary.samples = part(0, self.writer.written, &self.writer.wanted).1;
+        summary.samples = self.writer.sent;
         Ok(summary)
     }
 }
 
 impl Sink for Converter<'_> {
+    fn jump(&mut self, samples: i64) -> Result<(), Error> {
+        let resampler = self.resampler.as_ref();
+        let at = |samples: u64| resampler.map_or(samples, |r| r.output_position(samples));
+        // The jumps' sum is scaled, so that their roundings do not add up.
+        let scaled = |samples: i64| {
+            i64::try_from(at(samples.unsigned_abs())).unwrap_or(i64::MAX) * samples.signum()
+        };
+        let jumped = self.jumped.saturating_add(samples);
+        let samples = scaled(jumped).saturating_sub(scaled(self.jumped));
+        self.jumped = jumped;
+        self.writer.jumps.push_back((at(self.taken), samples));
+        Ok(())
+    }
+
     fn start(&mut self, format: &OutputFormat) -> Result<(), Error> {
         self.channels = usize::from(format.channels);
         let output = self.writer.output;
@@ -219,6 +270,9 @@ impl Sink for Converter<'_> {
                 }
             }
         }
+        let frame = self.channels.saturating_mul(SampleFormat::F32.bytes());
+        let count = samples.len().checked_div(frame).unwrap_or(0);
+        self.taken = self.taken.saturating_add(count as u64);
         match self.resampler.as_mut() {
             Some(resampler) => {
                 let count = resampler.available();

@@ -34,7 +34,7 @@ Code that does not touch samples is not generic: entropy decoding, the tree walk
 | Intra prediction and residual of a transform block, raw PCM block | once per block |
 | Inter prediction | once per prediction unit |
 | Deblocking and sample adaptive offset | once per call for a picture, band or tree block row |
-| Copies between rows, published rows, picture hash, copy to the output frame | once per copy |
+| Copies between rows, published rows, picture hash, copy to an output frame that does not share the samples | once per copy |
 
 Inside one of these calls the type is fixed. A decoder trait, `Stored`, gives generic code the planes of its own type and returns an error if the picture holds the other one. That error means a decoder bug. No stream can cause it, for the reasons in the section on depth changes.
 
@@ -62,7 +62,7 @@ An 8-bit sample cannot exceed a depth of 8. The range checks of builds with debu
 A new sequence parameter set takes effect only at a picture that starts a coded video sequence. Such a picture predicts from no earlier picture, and no later picture may refer back across it.
 
 - **References.** `inter::predict` already refuses a reference whose size or depth differs from the current picture. This check stays, and it comes before any sample is read. Placeholder pictures for missing references are not predicted from, as today.
-- **Pictures waiting for output.** `Dpb::prior_output` outputs or drops every earlier picture before the first picture of the new sequence is allocated, so the reference buffer never holds both kinds. Frames already handed to the caller are packed copies, whose layout does not change.
+- **Pictures waiting for output.** `Dpb::prior_output` outputs or drops every earlier picture before the first picture of the new sequence is allocated, so the reference buffer never holds both kinds. Frames already handed to the caller are packed copies or keep their own reference to the samples, so they do not change.
 - **Spare picture.** A released picture lends its buffers only to a picture of the same size. Now the storage must match too. Otherwise the spare is freed before the new picture is allocated, as already happens when the size changes. A spare is never reinterpreted as the other type.
 - **Worker frames.** A worker's frame takes its sample type from the picture it helps to decode, not from the bit depth, so the two cannot disagree. The worker cache compares the type with the other sizes and drops its frames when it differs.
 - **Row publication.** Row admission already settles the running jobs and computes its plan again when a new parameter set becomes active. The plan uses the sample size of that parameter set. Output space reserved under the earlier plan counts packed frame bytes, which do not change.

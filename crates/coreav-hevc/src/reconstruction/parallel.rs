@@ -18,10 +18,20 @@ thread_local! {
     pub(crate) static WITHOUT_SPARES: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
+/// How many pictures may start before the decoder drops a lent picture that it has not reused.
+const LENT_PICTURES: u8 = 3;
+
+/// A released picture whose samples a frame still shares.
+struct Lent {
+    picture: Box<RetainedPicture>,
+    starts: u8,
+}
+
 #[derive(Default)]
 pub(crate) struct Cache {
     frames: Vec<Frame>,
     spare: Option<Box<RetainedPicture>>,
+    lent: Vec<Lent>,
     peak: usize,
     #[cfg(test)]
     hits: usize,
@@ -47,24 +57,43 @@ impl Cache {
     pub(crate) fn clear(&mut self) {
         self.frames = Vec::new();
         self.spare = None;
+        self.lent = Vec::new();
     }
 
     pub(crate) fn clear_workers(&mut self) {
         self.frames = Vec::new();
     }
 
-    pub(crate) fn keep_spare(&mut self, picture: Box<RetainedPicture>) {
+    /// Keeps a released picture for the next one. A picture whose samples a frame shares is
+    /// kept until that frame is gone, for a few pictures.
+    pub(crate) fn keep_spare(&mut self, mut picture: Box<RetainedPicture>) {
         #[cfg(test)]
         if WITHOUT_SPARES.with(core::cell::Cell::get) {
             return;
         }
-        if self.spare.is_none() {
+        if !picture.is_unshared() {
+            if self.lent.try_reserve(1).is_ok() {
+                self.lent.push(Lent { picture, starts: 0 });
+            }
+        } else if self.spare.is_none() {
             self.spare = Some(picture);
         }
     }
 
     pub(crate) fn take_spare(&mut self) -> Option<RetainedPicture> {
-        let spare = self.spare.take()?;
+        let returned = match self.spare {
+            Some(_) => None,
+            None => self
+                .lent
+                .iter_mut()
+                .position(|lent| lent.picture.is_unshared()),
+        };
+        let returned = returned.map(|index| self.lent.remove(index).picture);
+        self.lent.retain_mut(|lent| {
+            lent.starts += 1;
+            lent.starts < LENT_PICTURES
+        });
+        let spare = self.spare.take().or(returned)?;
         #[cfg(test)]
         {
             self.spares += 1;
@@ -83,6 +112,17 @@ impl Cache {
                 .checked_add(core::mem::size_of::<RetainedPicture>())
                 .ok_or(Error::Limit("reconstruction_memory"))
         })?;
+        let lent =
+            self.lent
+                .iter()
+                .try_fold(super::allocation_bytes(&self.lent)?, |total, lent| {
+                    total
+                        .checked_add(lent.picture.heap_bytes()?)
+                        .and_then(|total| {
+                            total.checked_add(core::mem::size_of::<RetainedPicture>())
+                        })
+                        .ok_or(Error::Limit("reconstruction_memory"))
+                })?;
         self.frames
             .iter()
             .try_fold(super::allocation_bytes(&self.frames)?, |total, frame| {
@@ -91,6 +131,7 @@ impl Cache {
                     .ok_or(Error::Limit("reconstruction_memory"))
             })?
             .checked_add(spare)
+            .and_then(|total| total.checked_add(lent))
             .ok_or(Error::Limit("reconstruction_memory"))
     }
 

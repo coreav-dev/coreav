@@ -13,7 +13,7 @@
 mod common;
 
 use coreav_frame::{Chroma, ColorInfo, PixelFormat};
-use coreav_transcode::encoder::{EncoderSettings, FrameRate, MAX_KEYINT, min_keyint};
+use coreav_transcode::encoder::{EncoderSettings, FrameRate, MAX_KEYINT, RateControl, min_keyint};
 
 use common::*;
 
@@ -232,6 +232,40 @@ fn sample_aspect_ratio_comes_out_as_asked() {
             let stream = encode(&program, &s, None, &frames).unwrap();
             let lines = probe(&stream, &dir, program.name());
             assert_eq!(field(&lines, "sample_aspect_ratio"), want, "{program:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// At a CRF of 0 every sample comes back, whatever pixel shape is asked for.
+/// Between two frames few samples change, and by 1, which a lossy encoder
+/// skips.
+#[test]
+fn a_lossless_encode_keeps_every_sample() {
+    let dir = scratch("lossless");
+    let format = PixelFormat::YUV420P;
+    let frames: Vec<_> = (0..10)
+        .map(|n| {
+            picture(96, 64, format, move |p, x, y| {
+                ((x * 2 + y + p * 40) % 200 + usize::from((x * 5 + y * 3 + n) % 29 == 0)) as u16
+            })
+        })
+        .collect();
+    let mut samples = Vec::new();
+    for frame in &frames {
+        frame.write_packed(&mut samples).unwrap();
+    }
+    for program in programs() {
+        for sample_aspect in [None, Some((1, 1)), Some((4, 3)), Some((4095, 4096))] {
+            let s = EncoderSettings {
+                sample_aspect,
+                rate: RateControl::Crf(0.0),
+                preset: "medium".into(),
+                ..settings(96, 64, format)
+            };
+            let stream = encode(&program, &s, None, &frames).unwrap();
+            let decoded = decode(&stream, &dir, program.name());
+            assert!(decoded == samples, "{program:?} {sample_aspect:?}");
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();

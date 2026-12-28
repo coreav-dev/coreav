@@ -30,6 +30,7 @@ mod bmp;
 #[cfg(feature = "native-h264")]
 mod bounded;
 mod color;
+mod cut;
 mod image;
 mod jpeg;
 mod mkv;
@@ -38,6 +39,7 @@ mod png;
 mod restart;
 mod select;
 mod skip;
+mod starts;
 
 #[cfg(test)]
 #[path = "../../coreav-isobmff/tests/common/mod.rs"]
@@ -66,6 +68,7 @@ pub use image::{BuiltinEncoder, ImageEncoder, ImageFormat};
 pub use png::encode as encode_png;
 pub use png::encode_with_aspect as encode_png_with_aspect;
 use select::{Choice, Sample};
+pub use starts::Start;
 
 /// Largest side of a thumbnail.
 pub const MAX_SIDE: u32 = 16_384;
@@ -306,6 +309,8 @@ pub(crate) struct Plan {
     pub stream_index: usize,
     pub stream: StreamConfig,
     pub quarter_turns: u8,
+    /// The container asks for more than those turns.
+    pub otherwise_shown: bool,
     /// The width and height of a pixel, when pixels are not square.
     pub pixel_aspect: Option<(u64, u64)>,
     /// The file's start time in seconds.
@@ -575,7 +580,7 @@ pub struct StreamPacket {
     /// Decode timestamp in the same units, when the container has one.
     pub dts: Option<i64>,
     /// Duration in the same units, when known: MP4, the decode duration;
-    /// Matroska, `BlockDuration`, else `DefaultDuration` rounded to a tick.
+    /// Matroska, `BlockDuration`, else `DefaultDuration` in whole ticks, rounded down.
     pub duration: Option<u64>,
     /// A sync sample (MP4) or a keyframe (Matroska).
     pub keyframe: bool,
@@ -601,6 +606,9 @@ pub struct VideoStream {
     pub pixel_aspect: Option<(u64, u64)>,
     /// Quarter turns counterclockwise the container asks for at display.
     pub quarter_turns: u8,
+    /// The container asks to show the picture in a way that
+    /// `quarter_turns` leaves out: mirrored, at another angle or scaled.
+    pub otherwise_shown: bool,
     /// Seconds per unit of the timestamps: `1 / timescale` (MP4), or
     /// `TimestampScale` nanoseconds (Matroska).
     pub time_base: Rational,
@@ -644,11 +652,21 @@ impl VideoStream {
             .packets
             .get(index)
             .ok_or_else(|| Error::Unsupported("no such packet".into()))?;
-        let prefix = match self.in_band.prefix(index) {
-            [] => self.prefix.as_slice(),
+        read_bytes(
+            source,
+            packet.offset,
+            packet.size,
+            self.prefix_of(index),
+            max,
+        )
+    }
+
+    /// The bytes packet `index` starts with that the file stores elsewhere.
+    fn prefix_of(&self, index: usize) -> &[u8] {
+        match self.in_band.prefix(index) {
+            [] => &self.prefix,
             sets => sets,
-        };
-        read_bytes(source, packet.offset, packet.size, prefix, max)
+        }
     }
 
     /// Whether a frame may hold two views: an H.264 packet carries a frame
@@ -728,6 +746,7 @@ pub fn video_stream<S: Source>(
         stream: plan.stream,
         pixel_aspect: plan.pixel_aspect,
         quarter_turns: plan.quarter_turns,
+        otherwise_shown: plan.otherwise_shown,
         time_base: plan.time_base,
         presentation,
         packets,
@@ -1350,8 +1369,16 @@ fn decode_through<S: Source>(
             }
         }
     }
+    let mut unread = None;
     for index in choice.start..=last {
-        let data = read_packet(source, plan, index, options.decode_limits.max_packet_bytes)?;
+        let read = read_packet(source, plan, index, options.decode_limits.max_packet_bytes);
+        let data = match read {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         let packet = plan
             .packets
             .get(index)
@@ -1384,7 +1411,18 @@ fn decode_through<S: Source>(
             break;
         }
     }
+    while found.is_none() {
+        let Some(frame) = decoder.settled_frame()? else {
+            break;
+        };
+        if frame.pts == Some(target_pts) {
+            found = Some(frame);
+        }
+    }
     if found.is_none() || native_hevc {
+        if let Some(error) = unread {
+            return Err(error);
+        }
         decoder.send_eof()?;
         // Frames come in presentation order: stop at the target, without
         // waiting for the decoder to drain.
@@ -1694,6 +1732,7 @@ mod skip_tests {
             stream_index: 3,
             stream: StreamConfig::new(Codec::H264),
             quarter_turns: 1,
+            otherwise_shown: false,
             pixel_aspect: Some((2, 1)),
             start: Rational::from_int(5),
             samples: (0..6)
@@ -1972,6 +2011,7 @@ mod skip_tests {
                 ..StreamConfig::new(Codec::Hevc)
             },
             quarter_turns: 0,
+            otherwise_shown: false,
             pixel_aspect: None,
             start: Rational::from_int(0),
             samples: Vec::new(),
@@ -2279,6 +2319,7 @@ mod skip_tests {
                 ..StreamConfig::new(Codec::Hevc)
             },
             quarter_turns: 0,
+            otherwise_shown: false,
             pixel_aspect: None,
             start: Rational::from_int(0),
             samples: Vec::new(),

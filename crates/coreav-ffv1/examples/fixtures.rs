@@ -2,7 +2,7 @@
 
 use coreav_ffv1::{Encoder, Limits, Settings};
 use coreav_frame::{Chroma, Picture, PixelFormat, Plane};
-use coreav_mkv::write::{CodecId, Media, Options, Packet, Track, plan};
+use coreav_mkv::write::{CodecId, Display, Flags, Media, Options, Packet, Track, plan};
 use serde_json::{Value, json};
 use std::error::Error;
 use std::fs::{self, File};
@@ -265,10 +265,10 @@ fn generate(
     let mut media = Media::Video {
         width: settings.width,
         height: settings.height,
-        display: Some((
-            settings.width * case.aspect.0,
-            settings.height * case.aspect.1,
-        )),
+        display: Display::Pixels(
+            u64::from(settings.width * case.aspect.0),
+            u64::from(settings.height * case.aspect.1),
+        ),
         colour: Default::default(),
         interlaced: 2,
         field_order: 0,
@@ -294,7 +294,7 @@ fn generate(
         seek_pre_roll_ns: 0,
         language: "und".to_owned(),
         name: None,
-        default: true,
+        flags: Flags::default(),
     };
     let tracks = [track];
     let layout = plan(

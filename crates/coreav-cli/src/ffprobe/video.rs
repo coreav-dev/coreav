@@ -77,7 +77,7 @@ pub struct VideoInfo {
     /// The colour the stream itself states, over the container's.
     pub color: Option<Color>,
     /// The picture size the stream states, which `ffprobe` prints over
-    /// the sample entry's (DV).
+    /// the sample entry's (DV, and H.265 less its conformance window).
     pub size: Option<(u32, u32)>,
     /// The bit rate the coding fixes (DV).
     pub bit_rate: Option<i64>,
@@ -472,6 +472,31 @@ fn hrd(b: &mut Bits<'_>) -> Option<()> {
     Some(())
 }
 
+/// Whether a frame, given from its start, is a picture that a decoder
+/// starting at the random access picture before it leaves out: an RASL
+/// picture (H.265 7.4.2.2, `nal_unit_type` 8 and 9). `hvcc` is the track's
+/// configuration record.
+pub fn hevc_skipped_leading(hvcc: &[u8], frame: &[u8]) -> bool {
+    let (Some(1), Some(lengths)) = (hvcc.first(), hvcc.get(21)) else {
+        return false;
+    };
+    let length_size = usize::from(lengths & 3) + 1;
+    let mut rest = frame;
+    loop {
+        let Some((prefix, unit)) = rest.split_at_checked(length_size) else {
+            return false;
+        };
+        let len = prefix
+            .iter()
+            .fold(0usize, |len, b| (len << 8) | usize::from(*b));
+        match unit.first().map(|header| (header >> 1) & 0x3F) {
+            Some(8 | 9) => return true,
+            None | Some(..32) => return false,
+            Some(_) => rest = unit.get(len..).unwrap_or_default(),
+        }
+    }
+}
+
 /// An `hvcC` record's first sequence parameter set.
 pub fn hevc(hvcc: &[u8], full_range: bool) -> Option<VideoInfo> {
     let arrays = usize::from(*hvcc.get(22)?);
@@ -552,11 +577,23 @@ fn hevc_sps_read(nal: &[u8], full_range: bool) -> Option<(VideoInfo, HevcSpsFact
     }
     let width = b.ue()?;
     let height = b.ue()?;
+    let mut window = [0u32; 4];
     if b.flag()? {
-        for _ in 0..4 {
-            b.ue()?;
+        for offset in &mut window {
+            *offset = b.ue()?;
         }
     }
+    let (unit_x, unit_y) = match chroma_format {
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let [left, right, top, bottom] = window;
+    let inside = |size: u32, before: u32, after: u32, unit: u32| {
+        let outside = before.checked_add(after)?.checked_mul(unit)?;
+        size.checked_sub(outside).filter(|size| *size > 0)
+    };
+    let shown = inside(width, left, right, unit_x).zip(inside(height, top, bottom, unit_y));
     let bit_depth = b.ue()?.checked_add(8)?;
     let chroma_depth = b.ue()?;
     let log2_max_poc_lsb = b.ue()?.checked_add(4)?;
@@ -588,7 +625,7 @@ fn hevc_sps_read(nal: &[u8], full_range: bool) -> Option<(VideoInfo, HevcSpsFact
         profile: None,
         mpeg4_flags: None,
         color: None,
-        size: None,
+        size: shown,
         bit_rate: None,
     };
     let mut facts = HevcSpsFacts {

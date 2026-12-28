@@ -7,10 +7,14 @@ mod tests;
 
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
-use coreav_mkv::write::{Media, Metadata, Options, Packet, Track, duration_tag, source_tags};
-use coreav_mkv::{DocType, Error};
-use std::collections::{BTreeSet, VecDeque};
+use coreav_mkv::write::{
+    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Target, Track,
+    duration_tag, source_tags,
+};
+use coreav_mkv::{DocType, Error, samples};
+use std::collections::BTreeSet;
 use std::io::Write;
+use std::sync::Arc;
 
 /// The description of a replacement's sample entry: its codec, media
 /// properties and decoder configuration.
@@ -20,26 +24,69 @@ pub(crate) fn replacement_entry(entry: &[u8], audio: bool) -> Result<Track, Erro
 
 /// Source selection and output profile.
 #[derive(Clone, Debug)]
-pub struct OutputOptions {
+pub struct OutputOptions<'a> {
     /// Matroska input rather than ISO base media.
     pub matroska_source: bool,
     /// Matroska or WebM output.
     pub doc_type: DocType,
     /// Source stream positions in output order, or all readable tracks.
     pub streams: Option<Vec<usize>>,
-    /// The source's tags to write, or none.
-    pub tags: Option<SourceTags>,
+    /// What to write of the source beside its streams, or nothing.
+    pub metadata: Option<&'a SourceMetadata>,
+    /// The time in seconds of the source that becomes 0 in the output. It
+    /// moves the copied packets, not the replaced streams or the chapters.
+    pub origin: Rational,
+    /// Whether a replaced video whose sample entry states no pixel shape is
+    /// written as one of unknown shape, not as square.
+    pub unknown_shape: bool,
 }
 
-/// Tags of a source, each a name and its text. An output holds what fits
-/// beside its other metadata in the writer's `max_retained_bytes`: first the
-/// tags of up to 1 MiB, then the longer ones.
+/// Tags, each a name and its text.
+pub type Tags = Vec<(String, String)>;
+
+/// What a source says about itself beside its streams. An output holds the
+/// tags that fit beside its other metadata in the writer's
+/// `max_retained_bytes`: first those of up to 1 MiB, then the longer ones. It
+/// holds the chapters that fit in `max_element_bytes`, and their titles as long
+/// as they do.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SourceTags {
-    /// Those of the file.
-    pub file: Vec<(String, String)>,
-    /// Those of each source stream, by its position.
-    pub streams: Vec<Vec<(String, String)>>,
+pub struct SourceMetadata {
+    /// The tags of the file.
+    pub tags: Tags,
+    /// Each source stream, by its position.
+    pub streams: Vec<SourceStream>,
+    /// The chapters.
+    pub chapters: Vec<SourceChapter>,
+}
+
+/// What a source says about one of its streams.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceStream {
+    /// Its tags.
+    pub tags: Tags,
+    /// What it is for.
+    pub flags: Flags,
+    /// The size of the picture that the stream gives, where that is known. A
+    /// container can state another one.
+    pub size: Option<(u32, u32)>,
+    /// The width and height of a pixel in relation to each other, or nothing
+    /// where neither the container nor the stream says.
+    pub shape: Option<(u64, u64)>,
+}
+
+/// One chapter of a source.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceChapter {
+    /// Its number, of no other chapter.
+    pub id: u64,
+    /// Start in nanoseconds.
+    pub start_ns: u64,
+    /// End in nanoseconds, not before the start.
+    pub end_ns: u64,
+    /// Its own tags, which come first.
+    pub tags: Tags,
+    /// Its other tags, which can be one copy for many chapters.
+    pub shared_tags: Option<Arc<Tags>>,
 }
 
 /// Explicit constant cadence for one replaced AVC video stream.
@@ -90,20 +137,32 @@ pub struct OutputSummary {
     pub bytes_written: u64,
     /// Written tracks.
     pub tracks: Vec<OutputTrack>,
+    /// Tags and chapters of the source left out for a limit.
+    pub left_out: usize,
 }
 
-#[derive(Clone, Copy)]
+/// Where the payloads of a track lie.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Data {
     Source,
     Video,
     Audio,
 }
 
+impl Data {
+    fn of(replacement: Option<&Track>) -> Self {
+        match replacement.map(|track| track.media) {
+            None => Self::Source,
+            Some(Media::Video { .. }) => Self::Video,
+            Some(Media::Audio { .. }) => Self::Audio,
+        }
+    }
+}
+
 struct Stored {
     packet: Packet,
     dts_ns: i64,
     offset: u64,
-    data: Data,
 }
 
 struct InputTrack {
@@ -113,7 +172,45 @@ struct InputTrack {
     time_base: Rational,
     offset: Rational,
     prefix: Vec<u8>,
-    replaced: bool,
+    data: Data,
+}
+
+/// What a track counts against `max_index_bytes` beside its packets: the
+/// smallest list a `Vec` reserves for them.
+const LIST_CHARGE: u64 = 4 * size_of::<Stored>() as u64;
+
+/// The packets and tracks held, counted against `max_index_bytes` before
+/// they are.
+#[derive(Default)]
+struct Held {
+    packets: usize,
+    tracks: usize,
+}
+
+impl Held {
+    fn track(&mut self, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        self.tracks = self.tracks.checked_add(1).ok_or_else(overflow)?;
+        self.fits(limits)
+    }
+
+    fn packets(&mut self, count: usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        self.packets = self.packets.checked_add(count).ok_or_else(overflow)?;
+        self.fits(limits)
+    }
+
+    fn fits(&self, limits: &coreav_mkv::Limits) -> Result<(), Error> {
+        let (packets, tracks) = (self.packets as u64, self.tracks as u64);
+        let bytes = packets
+            .saturating_mul(PACKET_CHARGE)
+            .saturating_add(tracks.saturating_mul(LIST_CHARGE));
+        if packets > limits.max_block_work || bytes > limits.max_index_bytes {
+            return Err(Error::LimitExceeded {
+                limit: coreav_mkv::LimitKind::IndexBytes,
+                offset: 0,
+            });
+        }
+        Ok(())
+    }
 }
 
 struct MetadataBudget {
@@ -159,11 +256,55 @@ pub fn copied_audio<S: Source>(source: &mut S, streams: &[usize]) -> Result<(), 
     }
 }
 
+/// Refuses, before an encoder starts, an output of more packets than
+/// [`write_output`] takes: those it copies of `options`' streams, and
+/// one track of each count in `encoded`. Its other failures stay its own.
+pub fn packets_fit<S: Source>(
+    source: &mut S,
+    options: &OutputOptions<'_>,
+    encoded: &[usize],
+    limits: &Limits,
+    mkv_limits: &coreav_mkv::Limits,
+) -> Result<(), Error> {
+    let mut held = Held::default();
+    for packets in encoded {
+        held.track(mkv_limits)?;
+        held.packets(*packets, mkv_limits)?;
+    }
+    let mut metadata = MetadataBudget {
+        used: 0,
+        limit: mkv_limits.max_retained_bytes,
+    };
+    let copied = if options.streams.as_ref().is_some_and(Vec::is_empty) {
+        Ok(Vec::new())
+    } else if options.matroska_source {
+        source::matroska(source, options, mkv_limits, &[], &mut held, &mut metadata)
+    } else {
+        let options = source::IsoOptions {
+            output: options,
+            preserve_opus_edit: false,
+        };
+        source::isobmff(
+            source,
+            options,
+            limits,
+            mkv_limits,
+            &[],
+            &mut held,
+            &mut metadata,
+        )
+    };
+    match copied {
+        Err(error @ Error::LimitExceeded { .. }) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Plans selected tracks and replacements, then streams their payloads to
 /// the output. Media stays in its original source or encoder spool.
 pub fn write_output<S: Source, R: Source, W: Write>(
     source: S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
     replacements: Replacements<'_, R>,
@@ -176,7 +317,7 @@ pub fn write_output<S: Source, R: Source, W: Write>(
 /// Copied ISO Opus follows its source edit rather than its informative pre-skip.
 pub fn write_output_with_video_cadence<S: Source, R: Source, W: Write>(
     source: S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
     replacements: Replacements<'_, R>,
@@ -196,7 +337,7 @@ pub fn write_output_with_video_cadence<S: Source, R: Source, W: Write>(
 
 fn write_output_inner<S: Source, R: Source, W: Write>(
     mut source: S,
-    options: &OutputOptions,
+    options: &OutputOptions<'_>,
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
     mut replacements: Replacements<'_, R>,
@@ -236,7 +377,10 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let mut replacement_headers = Vec::new();
     if let Some(v) = &replacements.video {
         metadata.track(v.sample_entry.len(), 3, 0, 0)?;
-        replacement_headers.push((v.stream_index, config::entry(v.sample_entry, false)?));
+        replacement_headers.push((
+            v.stream_index,
+            config::replacement(v.sample_entry, false, options.unknown_shape)?,
+        ));
     }
     if let Some(a) = &replacements.audio {
         if replacement_headers
@@ -248,14 +392,14 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         metadata.track(a.sample_entry.len(), 3, 0, 0)?;
         replacement_headers.push((a.stream_index, config::entry(a.sample_entry, true)?));
     }
-    let mut total = 0usize;
+    let mut held = Held::default();
     let mut tracks = if options.matroska_source {
         source::matroska(
             &mut source,
             options,
             mkv_limits,
             &replacement_headers,
-            &mut total,
+            &mut held,
             &mut metadata,
         )?
     } else {
@@ -268,7 +412,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             limits,
             mkv_limits,
             &replacement_headers,
-            &mut total,
+            &mut held,
             &mut metadata,
         )?
     };
@@ -284,10 +428,18 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         if let Some(v) = &replacements.video
             && v.stream_index == t.index
         {
+            if let Some(clock) = v.clock {
+                if !options.matroska_source {
+                    return Err(unsupported(
+                        "a replacement with a frame rate in an MP4 source",
+                    ));
+                }
+                t.time_base = Rational::new(1, u64::from(clock.num)).ok_or_else(overflow)?;
+            }
             let mut offset = 0u64;
             for (sample, duration) in replace::durations(v.samples, v.last_duration) {
                 let pts = t.presentation_ns(sample.presentation_time)?;
-                charge_next(&mut total, mkv_limits)?;
+                held.packets(1, mkv_limits)?;
                 t.packets.push(Stored {
                     packet: Packet {
                         track: 0,
@@ -300,7 +452,6 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     },
                     dts_ns: t.presentation_ns(sample.decode_time)?,
                     offset,
-                    data: Data::Video,
                 });
                 offset = offset
                     .checked_add(u64::from(sample.size))
@@ -318,14 +469,23 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     ));
                 }
                 t.header.default_duration_ns = Some(cadence.default_duration_ns);
-                for packet in &mut t.packets {
-                    packet.packet.duration_ns = None;
+                let durations = v.clock.map_or(&[][..], |clock| clock.durations);
+                let frame = v.clock.map_or(0, |clock| clock.den);
+                for (i, packet) in t.packets.iter_mut().enumerate() {
+                    let longer = durations.get(i).filter(|own| **own != frame);
+                    packet.packet.duration_ns = match longer {
+                        Some(own) => {
+                            let ns = media_ns(i128::from(*own), t.time_base)?;
+                            let ns = milliseconds(ns)?;
+                            Some(u64::try_from(ns).map_err(|_| overflow())?)
+                        }
+                        None => None,
+                    };
                 }
             } else {
                 cadence(t);
             }
             t.prefix.clear();
-            t.replaced = true;
         }
         if let Some(a) = &replacements.audio
             && a.stream_index == t.index
@@ -336,7 +496,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 .ok_or_else(overflow)?;
             let mut time = 0u64;
             let mut offset = 0u64;
-            for sample in a.samples {
+            for (index, sample) in a.samples.iter().enumerate() {
                 if time >= end {
                     break;
                 }
@@ -350,15 +510,17 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 let padding = packet_end
                     .saturating_sub(end)
                     .min(u64::from(sample.duration));
-                charge_next(&mut total, mkv_limits)?;
+                let ticks = if index + 1 == a.samples.len() {
+                    sample.duration
+                } else {
+                    a.sample_ticks
+                };
+                held.packets(1, mkv_limits)?;
                 t.packets.push(Stored {
                     packet: Packet {
                         track: 0,
                         pts_ns: output_pts(pts, t.header.codec_delay_ns)?,
-                        duration_ns: Some(ns_u(
-                            u64::from(sample.duration),
-                            u64::from(a.timescale),
-                        )?),
+                        duration_ns: Some(ns_u(u64::from(ticks), u64::from(a.timescale))?),
                         size: u64::from(sample.size),
                         keyframe: true,
                         invisible: false,
@@ -368,7 +530,6 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     },
                     dts_ns: pts,
                     offset,
-                    data: Data::Audio,
                 });
                 time = packet_end;
                 offset = offset
@@ -376,18 +537,29 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     .ok_or_else(overflow)?;
             }
             t.prefix.clear();
-            t.replaced = true;
         }
     }
-    let mut queues = Vec::new();
+    let origin = origin_ticks(options.origin, Rational::from_int(1_000_000_000))?;
     for (index, t) in tracks.iter_mut().enumerate() {
-        let mut queue = VecDeque::new();
-        for mut packet in t.packets.drain(..) {
+        // The earliest time that a block of the first cluster can state. A
+        // packet that only the origin moves before it stays there.
+        let earliest = i128::from(i16::MIN) * 1_000_000 - i128::from(t.header.codec_delay_ns);
+        for packet in &mut t.packets {
+            let pts = i128::from(packet.packet.pts_ns);
+            if t.data == Data::Source
+                && pts < earliest
+                && pts + i128::from(origin) >= earliest - 1_000_000
+            {
+                packet.packet.pts_ns = i64::try_from(earliest).map_err(|_| overflow())?;
+            }
             packet.packet.track = index;
-            queue.push_back(packet);
         }
-        queues.push(queue);
+        t.packets.shrink_to_fit();
     }
+    let mut queues: Vec<_> = tracks
+        .iter_mut()
+        .map(|t| std::mem::take(&mut t.packets).into_iter().peekable())
+        .collect();
     let key = |s: &Stored| -> Result<i128, Error> {
         Ok(if options.doc_type == DocType::Webm {
             i128::from(s.packet.pts_ns)
@@ -403,35 +575,88 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         })
     };
     let mut heads = BTreeSet::new();
-    for (index, queue) in queues.iter().enumerate() {
-        if let Some(s) = queue.front() {
+    for (index, queue) in queues.iter_mut().enumerate() {
+        if let Some(s) = queue.peek() {
             heads.insert((key(s)?, index));
         }
     }
-    let mut stored = Vec::with_capacity(total);
+    let mut packets = Vec::with_capacity(held.packets);
+    let mut offsets = Vec::with_capacity(held.packets);
     while let Some((_, index)) = heads.pop_first() {
         let queue = queues.get_mut(index).ok_or_else(overflow)?;
-        stored.push(queue.pop_front().ok_or_else(overflow)?);
-        if let Some(s) = queue.front() {
+        let next = queue.next().ok_or_else(overflow)?;
+        packets.push(next.packet);
+        offsets.push(next.offset);
+        if let Some(s) = queue.peek() {
             heads.insert((key(s)?, index));
         }
     }
-    let summaries = tracks
+    drop(queues);
+    let summaries: Vec<_> = tracks
         .iter()
         .map(|t| OutputTrack {
             stream_index: t.index,
             codec: coreav_mkv::Codec::from_codec_id(t.header.codec.as_str()),
-            replaced: t.replaced,
+            replaced: t.data != Data::Source,
         })
         .collect();
     let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
-    let (mut headers, prefixes): (Vec<_>, Vec<_>) =
-        tracks.into_iter().map(|t| (t.header, t.prefix)).unzip();
-    let packets: Vec<_> = stored.iter().map(|s| s.packet).collect();
-    let metadata = options.tags.as_ref().map_or_else(
-        || Ok(Metadata::default()),
-        |tags| describe(tags, &sources, &mut headers, &packets, mkv_limits),
+    let (mut headers, places): (Vec<_>, Vec<_>) = tracks
+        .into_iter()
+        .map(|t| (t.header, (t.data, t.prefix)))
+        .unzip();
+    for (header, track) in headers.iter_mut().zip(&summaries) {
+        let source = options.metadata.filter(|_| !track.replaced);
+        let source = source.and_then(|source| source.streams.get(track.stream_index));
+        if let Media::Video {
+            width,
+            height,
+            display,
+            ..
+        } = &mut header.media
+        {
+            if let Some(source) = source {
+                (*width, *height) = source.size.unwrap_or((*width, *height));
+                // A shape past 64 bits leaves what the container states.
+                *display = config::shown(source.shape, (*width, *height)).unwrap_or(*display);
+            }
+            if options.doc_type == DocType::Webm {
+                *display = config::in_pixels(*display, (*width, *height));
+            }
+        }
+    }
+    let (mut metadata, left_out) = options.metadata.as_ref().map_or_else(
+        || Ok(Default::default()),
+        |source| {
+            let doc_type = options.doc_type;
+            describe(
+                source,
+                &sources,
+                &mut headers,
+                &packets,
+                doc_type,
+                mkv_limits,
+            )
+        },
     )?;
+    if replacements
+        .video
+        .as_ref()
+        .is_some_and(|v| v.clock.is_some())
+    {
+        metadata.duration_ns = whole_end(&headers, &packets, |index| {
+            let packet = packets.get(index).ok_or_else(overflow)?;
+            let offset = *offsets.get(index).ok_or_else(overflow)?;
+            let (_, prefix) = places.get(packet.track).ok_or_else(overflow)?;
+            let size = usize::try_from(packet.size.min(HEAD)).map_err(|_| overflow())?;
+            let mut head = prefix.clone();
+            let kept = head.len();
+            head.resize(size.max(kept), 0);
+            let rest = head.get_mut(kept..).unwrap_or_default();
+            source.read_exact_at(offset, rest).map_err(iso)?;
+            Ok(head)
+        })?;
+    }
     let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
         &packets,
@@ -444,19 +669,18 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     )?;
     let mut buffer = [0u8; 65536];
     let bytes_written = plan.write(out, |index, out| {
-        let s = stored.get(index).ok_or_else(overflow)?;
-        let prefix = prefixes.get(s.packet.track).ok_or_else(overflow)?;
+        let packet = packets.get(index).ok_or_else(overflow)?;
+        let mut offset = *offsets.get(index).ok_or_else(overflow)?;
+        let (data, prefix) = places.get(packet.track).ok_or_else(overflow)?;
         out.write_all(prefix).map_err(|e| Error::Io(e.kind()))?;
-        let mut left = s
-            .packet
+        let mut left = packet
             .size
             .checked_sub(prefix.len() as u64)
             .ok_or_else(overflow)?;
-        let mut offset = s.offset;
         while left > 0 {
             let size = usize::try_from(left.min(buffer.len() as u64)).map_err(|_| overflow())?;
             let bytes = buffer.get_mut(..size).ok_or_else(overflow)?;
-            match s.data {
+            match data {
                 Data::Source => source.read_exact_at(offset, bytes).map_err(iso)?,
                 Data::Video => replacements
                     .video
@@ -482,30 +706,129 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     Ok(OutputSummary {
         bytes_written,
         tracks: summaries,
+        left_out,
     })
 }
 
-/// The source's tags as the pinned FFmpeg copies them: a stream's title is
-/// its track's name, and each track states its own end. Where that is not
-/// known, a source's `DURATION` stays.
+/// The first bytes of a packet, which hold what tells its samples.
+const HEAD: u64 = 16;
+
+/// The end of the last packet as FFmpeg counts it: from block times, which
+/// include the codec's delay, and durations without padding, each rounded to a
+/// millisecond. `head` reads the first bytes of a copied packet.
+fn whole_end(
+    headers: &[Track],
+    packets: &[Packet],
+    mut head: impl FnMut(usize) -> Result<Vec<u8>, Error>,
+) -> Result<Option<u64>, Error> {
+    let end_of = |packet: &Packet, header: &Track, duration: u64| {
+        let whole = |ns: Option<i64>| ns.ok_or_else(overflow).and_then(milliseconds);
+        let delay = i64::try_from(header.codec_delay_ns).ok();
+        let start = whole(delay.and_then(|delay| packet.pts_ns.checked_add(delay)))?;
+        let padding = packet.discard_padding_ns.unwrap_or(0).max(0);
+        let shown = i64::try_from(duration).ok();
+        let shown = whole(shown.and_then(|duration| duration.checked_sub(padding)))?;
+        start.checked_add(shown).ok_or_else(overflow)
+    };
+    let mut end = 0;
+    // The last two packets of each track that states no durations.
+    let mut unstated: Vec<Option<(Option<usize>, usize)>> = vec![None; headers.len()];
+    for (index, packet) in packets.iter().enumerate() {
+        let header = headers.get(packet.track).ok_or_else(overflow)?;
+        let stated = packet.duration_ns.or(header.default_duration_ns);
+        if let Some(duration) = stated.or_else(|| aac_frame_ns(header)) {
+            end = end.max(end_of(packet, header, duration)?);
+        } else {
+            let last = unstated.get_mut(packet.track).ok_or_else(overflow)?;
+            *last = Some((last.map(|(_, before)| before), index));
+        }
+    }
+    for (header, last) in headers.iter().zip(unstated) {
+        let Some((before, last)) = last else {
+            continue;
+        };
+        let packet = packets.get(last).ok_or_else(overflow)?;
+        let before = before.map(&mut head).transpose()?;
+        let Some(duration) = packet_ns(header, before.as_deref(), &head(last)?) else {
+            return Ok(None);
+        };
+        end = end.max(end_of(packet, header, duration)?);
+    }
+    Ok(u64::try_from(end).ok())
+}
+
+/// How long an Opus, Vorbis or FLAC packet lasts, in whole milliseconds as
+/// FFmpeg reads it from Matroska. A Vorbis packet's length depends on the one
+/// `before` it.
+fn packet_ns(header: &Track, before: Option<&[u8]>, packet: &[u8]) -> Option<u64> {
+    use coreav_mkv::write::CodecId;
+    let Media::Audio { sample_rate, .. } = header.media else {
+        return None;
+    };
+    let (samples, rate) = match header.codec {
+        CodecId::Opus => (samples::opus_samples(packet)?, 48_000),
+        CodecId::Flac => (samples::flac_samples(packet)?, sample_rate),
+        CodecId::Vorbis => {
+            let vorbis = samples::vorbis(&header.private)?;
+            let block = vorbis.blocksize(packet)?;
+            let before = before.and_then(|before| vorbis.blocksize(before));
+            (before.unwrap_or(block) / 4 + block / 4, sample_rate)
+        }
+        _ => return None,
+    };
+    let milliseconds = (u64::from(samples) * 1_000).checked_div(rate.into())?;
+    Some(milliseconds * 1_000_000)
+}
+
+/// How long a frame of an AAC track lasts, from its configuration.
+fn aac_frame_ns(header: &Track) -> Option<u64> {
+    let Media::Audio { sample_rate, .. } = header.media else {
+        return None;
+    };
+    if header.codec != coreav_mkv::write::CodecId::Aac {
+        return None;
+    }
+    crate::matroska::aac_frame_length(Some(&header.private))
+        .checked_mul(1_000_000_000)?
+        .checked_div(u64::from(sample_rate))
+}
+
+/// The source's tags, chapters and flags as the pinned FFmpeg copies them, and
+/// how many tags and chapters did not fit. A stream's title is its track's
+/// name, and each track states its own end. Where that is not known, a
+/// source's `DURATION` stays.
 fn describe(
-    tags: &SourceTags,
+    source: &SourceMetadata,
     sources: &[usize],
     headers: &mut [Track],
     packets: &[Packet],
+    doc_type: DocType,
     limits: &coreav_mkv::Limits,
-) -> Result<Metadata, Error> {
+) -> Result<(Metadata, usize), Error> {
+    set_flags(source, sources, headers);
+    let (chapters, titles_left_out) =
+        fitting_chapters(&source.chapters, doc_type, limits.max_element_bytes);
+    let chapters_left_out = source.chapters.len().saturating_sub(chapters.len());
     let streams = sources
         .iter()
-        .map(|&index| tags.streams.get(index).map_or(&[][..], Vec::as_slice));
-    let sections: Vec<_> = std::iter::once(&tags.file[..]).chain(streams).collect();
+        .map(|&index| source.streams.get(index).map_or(&[][..], |s| &s.tags));
+    let sections: Vec<_> = std::iter::once(&source.tags[..])
+        .chain(streams)
+        .map(Section::whole)
+        .chain(chapters.iter().copied())
+        .collect();
     let used = headers.iter().map(|header| {
         let private = header.private.len();
         let name = header.name.as_ref().map_or(0, String::len);
         (private + name) as u64 + TRACK_CHARGE
     });
-    let left = limits.max_retained_bytes.saturating_sub(used.sum());
-    let mut kept = fitting(&sections, left).into_iter();
+    let used = used.sum::<u64>() + chapters.len() as u64 * CHAPTER_CHARGE;
+    let left = limits.max_retained_bytes.saturating_sub(used);
+    let kept = fitting(&sections, left);
+    let tags: usize = sections.iter().map(|section| section.tags().count()).sum();
+    let kept_tags = kept.iter().map(Vec::len).sum();
+    let left_out_count = chapters_left_out + titles_left_out + tags.saturating_sub(kept_tags);
+    let mut kept = kept.into_iter();
     let left_out = [
         "CREATION_TIME",
         "ENCODER",
@@ -513,7 +836,7 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let (title, mut out) = source_tags(None, kept.next().unwrap_or_default(), &left_out);
+    let (title, mut out) = source_tags(Target::File, kept.next().unwrap_or_default(), &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
     for packet in packets {
@@ -526,7 +849,7 @@ fn describe(
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    let tracks = sections.iter().skip(1).zip(kept);
+    let tracks = sections.iter().skip(1).zip(kept.by_ref());
     for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
         let mut duration = None;
@@ -535,7 +858,7 @@ fn describe(
             left_out.push("DURATION");
             duration = Some(duration_tag(index, end));
         }
-        let mut languages = source.iter();
+        let mut languages = source.tags();
         match languages.find(|(key, _)| key.eq_ignore_ascii_case("language")) {
             None => "und".clone_into(&mut header.language),
             Some((key, language)) if key == "language" => {
@@ -549,16 +872,120 @@ fn describe(
             // in the source's tags.
             Some(_) => {}
         }
-        let (name, tags) = source_tags(Some(index), kept, &left_out);
+        let (name, tags) = source_tags(Target::Track(index), kept, &left_out);
         header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
     }
-    Ok(Metadata {
+    // The container has no number 0, and an MP4 source counts from it.
+    let chapters = source.chapters.iter().zip(kept);
+    let counted = chapters.clone().any(|(chapter, _)| chapter.id == 0);
+    let chapters = chapters.enumerate();
+    let chapters = chapters.map(|(index, (chapter, kept))| {
+        let left_out = ["CREATION_TIME", "DURATION", "ENCODING_TOOL", "STEREO_MODE"];
+        let (title, tags) = source_tags(Target::Chapter(index), kept, &left_out);
+        out.extend(tags);
+        Chapter {
+            uid: if counted {
+                index as u64 + 1
+            } else {
+                chapter.id
+            },
+            start_ns: chapter.start_ns,
+            end_ns: chapter.end_ns,
+            title,
+        }
+    });
+    let chapters = chapters.collect();
+    let metadata = Metadata {
         title,
         tags: out,
+        chapters,
         duration_ns: None,
-    })
+    };
+    Ok((metadata, left_out_count))
+}
+
+/// The flags of each track. Of several tracks of a kind, the first is the
+/// default where the source names none, as in the pinned FFmpeg.
+fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) {
+    for (header, &index) in headers.iter_mut().zip(sources) {
+        if let Some(stream) = source.streams.get(index) {
+            header.flags = stream.flags;
+        }
+    }
+    for video in [true, false] {
+        let of_kind = |header: &&mut Track| matches!(header.media, Media::Video { .. }) == video;
+        let mut kind: Vec<_> = headers.iter_mut().filter(of_kind).collect();
+        if kind.len() > 1 && kind.iter().all(|header| !header.flags.default) {
+            if let Some(first) = kind.first_mut() {
+                first.flags.default = true;
+            }
+        }
+    }
+}
+
+/// The tags of one part of the output.
+#[derive(Clone, Copy)]
+struct Section<'a> {
+    tags: [&'a [(String, String)]; 2],
+    /// Whether the title among them is written, and whether the others are.
+    title: bool,
+    others: bool,
+}
+
+impl<'a> Section<'a> {
+    fn whole(tags: &'a [(String, String)]) -> Self {
+        Self {
+            tags: [tags, &[]],
+            title: true,
+            others: true,
+        }
+    }
+
+    fn tags(self) -> impl Iterator<Item = &'a (String, String)> {
+        let written = move |(key, _): &&(String, String)| {
+            if is_title(key) {
+                self.title
+            } else {
+                self.others
+            }
+        };
+        self.tags.into_iter().flatten().filter(written)
+    }
+}
+
+fn is_title(key: &str) -> bool {
+    key.eq_ignore_ascii_case("title")
+}
+
+/// The tags of the chapters that fit in one edition of `max` bytes, the most
+/// that a reader takes, and how many titles do not. A chapter past the last
+/// title that fits has none. WebM has no tags of a chapter besides the title.
+fn fitting_chapters(
+    chapters: &[SourceChapter],
+    doc_type: DocType,
+    max: u64,
+) -> (Vec<Section<'_>>, usize) {
+    let fits = usize::try_from(max / ATOM_BYTES).unwrap_or(usize::MAX);
+    let count = chapters.len().min(fits);
+    let mut left = max.saturating_sub(count as u64 * ATOM_BYTES);
+    let mut left_out = 0;
+    let sections = chapters.iter().take(count).map(|chapter| {
+        let shared = chapter.shared_tags.as_deref();
+        let tags = [&chapter.tags[..], shared.map_or(&[], Vec::as_slice)];
+        let titles = tags.into_iter().flatten().filter(|(key, _)| is_title(key));
+        let bytes = titles.map(|(_, title)| title.len() as u64).sum();
+        let rest = left.checked_sub(bytes);
+        left = rest.unwrap_or(0);
+        left_out += usize::from(rest.is_none());
+        Section {
+            tags,
+            title: rest.is_some(),
+            others: doc_type == DocType::Matroska,
+        }
+    });
+    (sections.collect(), left_out)
 }
 
 /// What one tag counts besides its text, and a track besides its codec private
@@ -567,19 +994,21 @@ fn describe(
 const TAG_CHARGE: u64 = 4 * 128;
 const TRACK_CHARGE: u64 = 1_024;
 
+/// The most that a chapter takes in its edition besides its title, and what it
+/// counts besides its tags.
+const ATOM_BYTES: u64 = 64;
+const CHAPTER_CHARGE: u64 = 512;
+
 /// The tags of each section that fit in `left` bytes together: those of up to
 /// 1 MiB first, then the longer ones, each in order until one does not fit. A
 /// stream selected again repeats its tags, so a source within the reader's
 /// limits can go past them here.
-fn fitting<'a>(
-    sections: &[&'a [(String, String)]],
-    mut left: u64,
-) -> Vec<Vec<&'a (String, String)>> {
+fn fitting<'a>(sections: &[Section<'a>], mut left: u64) -> Vec<Vec<&'a (String, String)>> {
     let text = |(key, value): &(String, String)| (key.len() + value.len()) as u64;
     let is_long = |tag: &(String, String)| text(tag) > 1 << 20;
     let (mut short, mut long) = (0usize, 0usize);
     for (class, count) in [(false, &mut short), (true, &mut long)] {
-        let mut tags = sections.iter().copied().flatten();
+        let mut tags = sections.iter().copied().flat_map(Section::tags);
         let all = tags.all(|tag| {
             if is_long(tag) != class {
                 return true;
@@ -597,7 +1026,7 @@ fn fitting<'a>(
     }
     let sections = sections.iter().map(|section| {
         let mut tags = Vec::new();
-        for tag in *section {
+        for tag in section.tags() {
             let count = if is_long(tag) { &mut long } else { &mut short };
             if *count > 0 {
                 *count -= 1;
@@ -672,6 +1101,17 @@ fn milliseconds(value: i64) -> Result<i64, Error> {
     let rounded = (magnitude + 500_000) / 1_000_000 * 1_000_000;
     i64::try_from(if value < 0 { -rounded } else { rounded }).map_err(|_| overflow())
 }
+/// `time` seconds in ticks of `1 / rate` seconds, to the nearest.
+fn origin_ticks(time: Rational, rate: Rational) -> Result<i64, Error> {
+    let ticks = time.num.checked_mul(rate.num).and_then(|num| {
+        let den = time.den.checked_mul(rate.den)?;
+        Rational::new(num, den)
+    });
+    ticks
+        .and_then(|ticks| i64::try_from(ticks.round()).ok())
+        .ok_or_else(overflow)
+}
+
 fn output_pts(value: i64, delay: u64) -> Result<i64, Error> {
     let delay = i64::try_from(delay).map_err(|_| overflow())?;
     milliseconds(value)?
@@ -707,22 +1147,6 @@ fn iso(error: coreav_isobmff::Error) -> Error {
         coreav_isobmff::Error::Unsupported { reason } => unsupported(reason),
         other => other.into(),
     }
-}
-fn charge(count: usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
-    if count as u64 > limits.max_block_work
-        || (count as u64).saturating_mul(1024) > limits.max_index_bytes
-    {
-        Err(Error::LimitExceeded {
-            limit: coreav_mkv::LimitKind::IndexBytes,
-            offset: 0,
-        })
-    } else {
-        Ok(())
-    }
-}
-fn charge_next(total: &mut usize, limits: &coreav_mkv::Limits) -> Result<(), Error> {
-    *total = total.checked_add(1).ok_or_else(overflow)?;
-    charge(*total, limits)
 }
 
 #[cfg(test)]

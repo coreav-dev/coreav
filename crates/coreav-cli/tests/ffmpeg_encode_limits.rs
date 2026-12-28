@@ -15,7 +15,9 @@ mod bounded;
 
 mod encoded_mp4;
 
-use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed};
+use std::path::Path;
+
+use encoded_mp4::{Fixture, ffmpeg, movie_timing, native, observed, probe};
 
 /// Sources whose audio frames line up with the video's end at different
 /// points: 10 and 30 frames a second beside 48 and 44.1 kHz AAC, audio
@@ -324,4 +326,278 @@ fn unlimited_encodes_keep_their_decode_times() {
     let dir = &fixture.0;
     let result = native(dir, &[], "slow.mp4", &["-an"], "out.mp4");
     assert!(result.status.success(), "{result:?}");
+}
+
+/// The shape can come from the `pasp` box, the track header's size or the
+/// stream, in that order, or from nowhere.
+#[test]
+fn an_ffv1_encode_states_the_pixel_shape_that_ffmpeg_finds() {
+    let fixture = Fixture::new("ffv1-pixel-shape");
+    let dir = &fixture.0;
+    let input = "testsrc2=s=192x144:r=25:d=0.2,setsar";
+    for (name, stream, header, keep_box) in [
+        ("box", "16/11", None, true),
+        ("header", "1/1", Some(256u32), false),
+        ("header-only", "0", Some(256), false),
+        ("stream", "4/3", Some(192), false),
+        ("nowhere", "0", Some(192), false),
+    ] {
+        let source = ["-f", "lavfi", "-i", &format!("{input}={stream}")];
+        let codec = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "in.mp4"];
+        ffmpeg(&[&source[..], &codec].concat(), dir);
+        let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+        let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|found| found == kind);
+        if let Some(width) = header {
+            // Version 0: 76 bytes come before the width in 16.16 fixed point.
+            let at = find(&bytes, b"tkhd").unwrap() + 80;
+            bytes[at..at + 4].copy_from_slice(&(width << 16).to_be_bytes());
+        }
+        if let Some(at) = find(&bytes, b"pasp").filter(|_| !keep_box) {
+            bytes[at..at + 4].copy_from_slice(b"free");
+        }
+        std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+        let result = native(dir, &[], "in.mp4", &["-c:v", "ffv1"], "ours.mkv");
+        assert!(result.status.success(), "{name}: {result:?}");
+        ffmpeg(&["-i", "in.mp4", "-c:v", "ffv1", "theirs.mkv"], dir);
+        let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|file| {
+            let entries = "stream=width,height,sample_aspect_ratio,display_aspect_ratio";
+            probe(dir, &["-show_entries", entries, "-of", "csv=p=0", file])
+        });
+        assert_eq!(ours, theirs, "{name}");
+        let shape = match name {
+            "box" => "16:11,64:33",
+            "nowhere" => "N/A,N/A",
+            _ => "4:3,16:9",
+        };
+        assert_eq!(theirs.trim(), format!("192,144,{shape}"), "{name}");
+    }
+}
+
+/// `-s` is taken where it repeats the size of the container, or the stream's
+/// if the output has it. The Matroska stream leaves out its cropping, as some
+/// encoders do.
+#[test]
+fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
+    let fixture = Fixture::new("encode-repeated-size");
+    let dir = &fixture.0;
+    for (size, crop, file) in [
+        ("192x160", "crop-rect=0,0,14,14", "cropped.mp4"),
+        ("192x152", "crop-rect=0,0,0,0", "whole.mp4"),
+    ] {
+        let input = format!("color=s={size}:r=25:d=0.4");
+        let source = ["-f", "lavfi", "-i", &input, "-c:v", "libx264", "-bf", "0"];
+        ffmpeg(&[&source[..], &["-x264-params", crop, file]].concat(), dir);
+    }
+    let bare = ["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=0"];
+    ffmpeg(
+        &[&["-i", "whole.mp4"], &bare[..], &["uncropped.mkv"]].concat(),
+        dir,
+    );
+    for (source, size, code) in [
+        ("cropped.mp4", "192x160", 0),
+        ("cropped.mp4", "178x146", 0),
+        ("cropped.mp4", "190x160", 4),
+        ("uncropped.mkv", "192x160", 0),
+        ("uncropped.mkv", "192x152", 0),
+        ("uncropped.mkv", "190x152", 4),
+    ] {
+        let result = native(dir, &[], source, &["-s", size], "out.mp4");
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{source} {size}: {result:?}"
+        );
+    }
+    // A container that states one row of macroblocks less than the stream.
+    state_height(dir, "whole.mp4", 144, "short.mp4");
+    for output in ["out.yuv", "out.mp4", "out.m3u8"] {
+        for (size, code) in [("192x144", 0), ("192x152", 0), ("190x144", 4)] {
+            let result = native(dir, &[], "short.mp4", &["-s", size], output);
+            assert_eq!(
+                result.status.code(),
+                Some(code),
+                "{output} {size}: {result:?}"
+            );
+        }
+    }
+    // The reported size is the container's, but half a picture is not cut off.
+    let flat = "color=s=192x16:r=25:d=0.4";
+    let source = ["-f", "lavfi", "-i", flat, "-c:v", "libx264", "flat.mp4"];
+    ffmpeg(&source, dir);
+    state_height(dir, "flat.mp4", 8, "half.mp4");
+    ffmpeg(&["-i", "half.mp4", "-c", "copy", "half.mkv"], dir);
+    let result = native(dir, &[], "half.mkv", &["-s", "192x8"], "out.mp4");
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+}
+
+/// Copies the MP4 file `from` with another height in its sample entry.
+fn state_height(dir: &Path, from: &str, height: u16, to: &str) {
+    let mut bytes = std::fs::read(dir.join(from)).unwrap();
+    let entry = bytes.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+    bytes[entry + 30..entry + 32].copy_from_slice(&height.to_be_bytes());
+    std::fs::write(dir.join(to), bytes).unwrap();
+}
+
+/// The container's size is the picture's only where it ends in the same
+/// macroblocks as the stream's: 146 lines of 152 do, 144 do not. An `-s` that
+/// repeats it still gives that size.
+#[test]
+fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
+    let fixture = Fixture::new("encode-container-size");
+    let dir = &fixture.0;
+    let input = "testsrc2=s=192x152:r=25:d=0.2,setsar=4/3";
+    let source = ["-f", "lavfi", "-i", input, "-pix_fmt", "yuv420p"];
+    ffmpeg(
+        &[&source[..], &["-c:v", "libx264", "whole.mp4"]].concat(),
+        dir,
+    );
+    let shown = |file: &str| {
+        let entries = "stream=width,height,display_aspect_ratio";
+        probe(dir, &["-show_entries", entries, "-of", "csv=p=0", file])
+    };
+    for height in [144, 146] {
+        state_height(dir, "whole.mp4", height, "in.mp4");
+        for output in ["mp4", "mkv", "yuv"] {
+            let options = [
+                "-c:v",
+                if output == "yuv" {
+                    "rawvideo"
+                } else {
+                    "libx264"
+                },
+            ];
+            let (ours, theirs) = (format!("ours.{output}"), format!("theirs.{output}"));
+            let result = native(dir, &[], "in.mp4", &options, &ours);
+            assert!(result.status.success(), "{height} {output}: {result:?}");
+            ffmpeg(&[&["-i", "in.mp4"], &options[..], &[&theirs]].concat(), dir);
+            if output == "yuv" {
+                let read = |file| std::fs::read(dir.join(file)).unwrap();
+                assert!(read(ours) == read(theirs), "{height}");
+            } else {
+                assert_eq!(shown(&ours), shown(&theirs), "{height} {output}");
+            }
+        }
+        let size = format!("192x{height}");
+        let result = native(dir, &[], "in.mp4", &["-s", &size], "sized.mp4");
+        assert!(result.status.success(), "{size}: {result:?}");
+        let stated = shown("sized.mp4");
+        assert!(stated.starts_with(&format!("192,{height},")), "{stated}");
+        let result = native(dir, &[], "in.mp4", &["-s", &size], "sized.yuv");
+        assert!(result.status.success(), "raw {size}: {result:?}");
+        let bytes = std::fs::metadata(dir.join("sized.yuv")).unwrap().len();
+        assert_eq!(bytes, 5 * 192 * u64::from(height) * 3 / 2, "raw {size}");
+    }
+    let turned = ["-display_rotation", "90", "-i", "whole.mp4", "-c", "copy"];
+    ffmpeg(&[&turned[..], &["turned.mp4"]].concat(), dir);
+    state_height(dir, "turned.mp4", 144, "in.mp4");
+    let result = native(dir, &[], "in.mp4", &["-s", "144x192"], "turned.yuv");
+    assert!(result.status.success(), "turned: {result:?}");
+    let bytes = std::fs::metadata(dir.join("turned.yuv")).unwrap().len();
+    assert_eq!(bytes, 5 * 144 * 192 * 3 / 2);
+}
+
+/// An H.264 stream whose headers state several sizes: an avcC record with one
+/// size and keyframes with the same and another one, or none of the record's.
+fn joined(dir: &Path, sizes: &[&str], to: &str) {
+    let parts = sizes.iter().map(|size| part(dir, size, "0"));
+    muxed(dir, &parts.collect::<Vec<_>>().concat(), to);
+}
+
+/// An H.264 stream whose parameter sets have the number `id`.
+fn part(dir: &Path, size: &str, id: &str) -> Vec<u8> {
+    let input = format!("testsrc2=s={size}:r=25:d=0.24");
+    let source = ["-f", "lavfi", "-i", &input, "-pix_fmt", "yuv420p"];
+    let codec = ["-c:v", "libx264", "-bf", "0", "-x264-params"];
+    let headers = format!("repeat-headers=1:sps-id={id}");
+    ffmpeg(
+        &[&source[..], &codec, &[&headers, "part.h264"]].concat(),
+        dir,
+    );
+    std::fs::read(dir.join("part.h264")).unwrap()
+}
+
+fn muxed(dir: &Path, stream: &[u8], to: &str) {
+    std::fs::write(dir.join("joined.h264"), stream).unwrap();
+    ffmpeg(&["-r", "25", "-i", "joined.h264", "-c", "copy", to], dir);
+}
+
+/// FFmpeg scales the later pictures to the first one's size. Without a scaler,
+/// all are cut to the container's.
+#[test]
+fn pictures_of_several_sizes_are_cut_to_the_container_size() {
+    let fixture = Fixture::new("encode-several-sizes");
+    let dir = &fixture.0;
+    for sizes in [["192x150", "192x144"], ["192x144", "192x150"]] {
+        joined(dir, &sizes, "joined.mp4");
+        state_height(dir, "joined.mp4", 144, "in.mp4");
+        for (codec, output) in [
+            ("libx264", "out.mp4"),
+            ("libx264", "out.m3u8"),
+            ("libx264", "out.mkv"),
+            ("libx264", "out.flv"),
+            ("ffv1", "out.mkv"),
+            ("png", "out%d.png"),
+        ] {
+            let result = native(dir, &[], "in.mp4", &["-an", "-c:v", codec], output);
+            assert!(result.status.success(), "{codec} {output}: {result:?}");
+            let output = output.replace("%d", "1");
+            let entries = ["-show_entries", "stream=width,height", "-of", "csv=p=0"];
+            let size = probe(dir, &[&entries[..], &[&output]].concat());
+            let size = size.lines().next().unwrap();
+            assert_eq!(size, "192,144", "{sizes:?} {codec} {output}");
+        }
+    }
+}
+
+/// The parameter sets before the first picture state 166 and 150 lines, and
+/// the pictures have 150.
+#[test]
+fn parameter_sets_of_several_sizes_in_one_place_cut_to_the_container_size() {
+    let fixture = Fixture::new("encode-disagreeing-headers");
+    let dir = &fixture.0;
+    let unused = part(dir, "192x166", "1");
+    let next = unused[4..].windows(4).position(|code| code == [0, 0, 0, 1]);
+    let set = &unused[..next.unwrap() + 4];
+    assert_eq!(set[4] & 31, 7);
+    let stream = [set, &part(dir, "192x150", "0")].concat();
+    muxed(dir, &stream, "whole.mp4");
+    state_height(dir, "whole.mp4", 144, "in.mp4");
+    assert_eq!(encoded_size(dir), "192,144");
+}
+
+/// The size of the MP4 encode of `in.mp4`.
+fn encoded_size(dir: &Path) -> String {
+    let result = native(dir, &[], "in.mp4", &["-an", "-c:v", "libx264"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    let entries = ["-show_entries", "stream=width,height", "-of", "csv=p=0"];
+    let size = probe(dir, &[&entries[..], &["out.mp4"]].concat());
+    size.trim().to_owned()
+}
+
+/// The record states 150 lines and the pictures have 166: cutting them to the
+/// 144 of the container and of `-s` would drop more than padding. A container
+/// that states 152 is near enough, and the record makes it a second size.
+#[test]
+fn raw_video_is_cut_only_if_the_decoded_picture_is_near_the_size_asked_for() {
+    let fixture = Fixture::new("raw-other-record");
+    let dir = &fixture.0;
+    let record = |bytes: &[u8]| {
+        let at = bytes.windows(4).position(|kind| kind == b"avcC").unwrap();
+        let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap());
+        at..at - 4 + size as usize
+    };
+    joined(dir, &["192x150"], "other.mp4");
+    joined(dir, &["192x166"], "whole.mp4");
+    state_height(dir, "whole.mp4", 144, "in.mp4");
+    let other = std::fs::read(dir.join("other.mp4")).unwrap();
+    let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+    let place = record(&bytes);
+    bytes[place].copy_from_slice(&other[record(&other)]);
+    std::fs::write(dir.join("mixed.mp4"), bytes).unwrap();
+    state_height(dir, "mixed.mp4", 144, "in.mp4");
+    let result = native(dir, &[], "in.mp4", &["-s", "192x144"], "out.yuv");
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert!(!dir.join("out.yuv").exists());
+    state_height(dir, "mixed.mp4", 152, "in.mp4");
+    assert_eq!(encoded_size(dir), "192,152");
 }

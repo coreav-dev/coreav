@@ -1,5 +1,6 @@
 //! H.264 and AAC copied from an ISO base media file into an MPEG transport
-//! stream (`docs/design/mpegts-copy.md`).
+//! stream (`docs/design/mpegts-copy.md`), in one piece or in the segments of
+//! an HLS playlist (`docs/design/hls-output.md`).
 
 mod avc;
 mod wire;
@@ -11,14 +12,17 @@ use crate::ExtractError;
 use crate::copy::{Shared, Window};
 use crate::matroska::AAC_RATES;
 use core::cell::RefCell;
+use coreav_isobmff::access::{AccessFormat, read_frame_access};
 use coreav_isobmff::{
     Allowlist, AvcClock, Budget, Codec, EditList, FourCc, Limits, Movie, Packet, Packets, Rational,
-    Source, Track, TrackKind,
+    SliceSource, Source, Track, TrackKind,
 };
 use std::io::Write;
 
 /// The first decode time of an output, in ticks of the 90 kHz clock.
 const START: i64 = 126_000;
+/// Ticks of that clock in a second.
+const CLOCK: f64 = 90_000.0;
 /// Most bytes of the frames in one audio PES packet, unless one frame alone
 /// has more.
 const AUDIO_BYTES: usize = 2_930;
@@ -56,11 +60,109 @@ pub struct Streams {
 /// Fails if the source cannot be read or written as a transport stream, also
 /// after a part of the output has been written.
 pub fn copy<S: Source, W: Write>(
-    mut source: S,
+    source: S,
     streams: Streams,
     limits: &Limits,
     out: W,
 ) -> Result<(), ExtractError> {
+    let whole: Option<Cuts<'_, W>> = None;
+    write(source, streams, false, limits, out, whole).map(|_| ())
+}
+
+/// How [`segments`] cuts a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cutting {
+    /// The shortest time between two cuts on average, in microseconds: the
+    /// `n`th cut is at the first keyframe at `n` times this or later, counted
+    /// from the first frame of either stream.
+    pub every: u64,
+    /// Whether an encoder wrote the video for this output. Its parameter sets
+    /// then come first in a keyframe, as FFmpeg has them from libx264.
+    pub encoded: bool,
+}
+
+/// As [`copy`], cut at keyframes of the video, each with its parameter sets.
+/// `open` gives the output of each segment by its number from 0, once the one
+/// before it is written. Returns how long each segment lasts, in seconds: from
+/// its first frame of the video to the next segment's. The last segment lasts
+/// the sum of its frames' durations, with that of the file's first frame in
+/// place of its own first frame's. That is what FFmpeg states, added up in the
+/// same order so that a half rounds alike.
+///
+/// # Errors
+/// As [`copy`], and if `open` fails.
+pub fn segments<S: Source, W: Write>(
+    source: S,
+    streams: Streams,
+    cutting: Cutting,
+    limits: &Limits,
+    mut open: impl FnMut(usize) -> std::io::Result<W>,
+) -> Result<Vec<f64>, ExtractError> {
+    let first = open(0)?;
+    let cuts = Cuts {
+        every: cutting.every,
+        open: &mut open,
+        origin: None,
+        start: 0,
+        first: 0.0,
+        lengths: Vec::new(),
+    };
+    write(source, streams, cutting.encoded, limits, first, Some(cuts))
+}
+
+/// The cuts of an output so far.
+struct Cuts<'a, W> {
+    every: u64,
+    open: &'a mut dyn FnMut(usize) -> std::io::Result<W>,
+    /// The presentation time of the first frame written, of either stream.
+    /// The times of the cuts count from it.
+    origin: Option<i64>,
+    /// The first frame of the video in the current segment.
+    start: i64,
+    /// How long the first frame of the video lasts, in seconds.
+    first: f64,
+    /// How long each segment lasts, in seconds.
+    lengths: Vec<f64>,
+}
+
+impl<W> Cuts<'_, W> {
+    /// Counts a frame of the video, and gives the number of a segment that
+    /// starts there, after the first.
+    fn take(&mut self, sample: &Sample, keyframe: bool) -> Result<Option<usize>, ExtractError> {
+        let origin = *self.origin.get_or_insert(sample.pts);
+        let since = |start: i64| sample.pts.saturating_sub(start);
+        let duration = sample.duration as f64 / CLOCK;
+        let count = self.lengths.len();
+        let mut started = None;
+        if let Some(last) = self.lengths.last_mut() {
+            let due = i128::from(self.every) * count as i128;
+            if !keyframe || i128::from(since(origin)) * 1_000_000 < due * 90_000 {
+                *last += duration;
+                return Ok(None);
+            }
+            *last = since(self.start) as f64 / CLOCK;
+            started = Some(count);
+        } else {
+            // FFmpeg leaves out what comes before the first keyframe.
+            if !keyframe {
+                return Err(unsupported("a start without a keyframe into segments"));
+            }
+            self.first = duration;
+        }
+        self.start = sample.pts;
+        self.lengths.push(self.first);
+        Ok(started)
+    }
+}
+
+fn write<S: Source, W: Write>(
+    mut source: S,
+    streams: Streams,
+    encoded: bool,
+    limits: &Limits,
+    out: W,
+    mut cuts: Option<Cuts<'_, W>>,
+) -> Result<Vec<f64>, ExtractError> {
     let movie = coreav_isobmff::probe(&mut source, limits, &Allowlist::default())?;
     if movie.fragmented {
         return Err(unsupported("a fragmented file into MPEG-TS"));
@@ -68,7 +170,7 @@ pub fn copy<S: Source, W: Write>(
     let shared = RefCell::new(source);
     let video = track(&movie, streams.video, TrackKind::Video, Codec::H264)?;
     let config = config(video, b"avcC")?;
-    let mut converter = avc::Converter::read(config, streams.repeats_sets)?;
+    let mut converter = avc::Converter::read(config, streams.repeats_sets, encoded)?;
     let mut scanned = Budget::new(limits);
     starts_at_a_frame(&movie, video, &shared, limits, &mut scanned)?;
     let described = timing(&movie, video, config, &shared, limits, &mut scanned)?;
@@ -77,6 +179,9 @@ pub fn copy<S: Source, W: Write>(
         ..*limits
     };
     let (mut video_budget, mut audio_budget) = (Budget::new(limits), Budget::new(limits));
+    let access = movie.access_format(video.index);
+    let single = movie.max_num_ref_frames(video.index);
+    let single = single.is_some_and(|frames| frames <= 1);
     let mut video = Listing::new(&movie, video, &shared, limits, &mut video_budget)?;
     let audio = match streams.audio {
         Some(index) => {
@@ -103,7 +208,7 @@ pub fn copy<S: Source, W: Write>(
         earliest = earliest.min(first.dts);
     }
     let sound = audio.as_ref().map(|(_, _, language)| *language);
-    let mut writer = wire::Writer::new(out, described, sound);
+    let mut writer = wire::Writer::new(out, described, sound, cuts.is_none());
     let mut audio = audio.map(|(listing, header, _)| (listing, header));
     let shift = START.checked_sub(earliest).ok_or_else(range)?;
     let mut window = Window::new(READ);
@@ -124,10 +229,30 @@ pub fn copy<S: Source, W: Write>(
         if takes_video {
             let next = video.take()?;
             window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
-            converter.convert(&sample, &mut converted)?;
+            let keyframe = match access {
+                Some(format) => is_keyframe(format, &sample, single)?,
+                None => next.keyframe,
+            };
+            let dts = ticks(next.dts, shift)?;
+            let mut starts = cuts.as_ref().is_some_and(|cuts| cuts.lengths.is_empty());
+            let segment = match cuts.as_mut() {
+                Some(cuts) => {
+                    let number = cuts.take(&next, keyframe)?;
+                    number.map(|number| (number, &mut cuts.open))
+                }
+                None => None,
+            };
+            starts |= segment.is_some();
+            converter.convert(&sample, starts, &mut converted)?;
+            if let Some((number, open)) = segment {
+                if !group.data.is_empty() {
+                    writer.audio(group.start, group.last, &group.data)?;
+                    group.data.clear();
+                }
+                writer.cut(dts, || open(number))?;
+            }
             // The last frames wait for the end of the video, and those before
             // a gap for the end of the gap, unless they would be late then.
-            let dts = ticks(next.dts, shift)?;
             let following = video.next.as_ref().map(|after| ticks(after.dts, shift));
             let following = following.transpose()?;
             // The clock of the last frame of both streams is the last one.
@@ -136,11 +261,14 @@ pub fn copy<S: Source, W: Write>(
                 writer.audio(group.start, group.last, &group.data)?;
                 group.data.clear();
             }
-            writer.video(ticks(next.pts, shift)?, dts, next.keyframe, &converted)?;
+            writer.video(ticks(next.pts, shift)?, dts, keyframe, &converted)?;
         } else if let Some((listing, header)) = audio.as_mut() {
             let next = listing.take()?;
             if next.pts != next.dts {
                 return Err(unsupported("reordered audio into MPEG-TS"));
+            }
+            if let Some(cuts) = cuts.as_mut() {
+                cuts.origin.get_or_insert(next.pts);
             }
             window.copy(&mut Shared(&shared), next.offset, next.size, &mut sample)?;
             let time = ticks(next.dts, shift)?;
@@ -157,7 +285,19 @@ pub fn copy<S: Source, W: Write>(
     if !group.data.is_empty() {
         writer.audio(group.start, group.last, &group.data)?;
     }
-    writer.finish()
+    writer.finish()?;
+    Ok(cuts.map(|cuts| cuts.lengths).unwrap_or_default())
+}
+
+/// Whether FFmpeg takes `sample` for a keyframe, whatever the list of sync
+/// samples says (`tools/oracle/SPEC.md`, "Keyframes"). `single` is whether the
+/// stream keeps at most one reference frame.
+fn is_keyframe(format: AccessFormat, sample: &[u8], single: bool) -> Result<bool, ExtractError> {
+    let mut source = SliceSource::new(sample);
+    let size = sample.len() as u64;
+    let frame = read_frame_access(format, &mut source, 0, size, &mut || Ok(()))?;
+    Ok(frame
+        .is_some_and(|frame| frame.idr || frame.recovery_frames.is_some() || frame.intra && single))
 }
 
 /// The frames of the audio PES packet not yet written.
@@ -205,6 +345,7 @@ struct Sample {
     dts: i64,
     pts: i64,
     end: i64,
+    duration: i64,
     keyframe: bool,
     presented: bool,
 }
@@ -270,6 +411,7 @@ impl Clock {
             dts,
             pts,
             end: self.ticks(end.ok_or_else(range)?)?,
+            duration: rounded(packet.duration.into(), self.timescale)?,
             keyframe: packet.keyframe,
             presented: packet.presented,
         })

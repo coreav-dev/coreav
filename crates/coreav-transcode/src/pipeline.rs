@@ -30,14 +30,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Backend, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
+use coreav_decode::{Backend, BackendKind, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
 use coreav_frame::{ChromaSiting, ColorInfo, Filter, Frame, PixelFormat, Pixels, Rect};
 use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
-    AudioReplacement, ExtractError, MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary,
-    Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement, ReplacementSample,
-    Replacements, remux_matroska_replacing, remux_mp4_replacing,
+    AudioReplacement, ExtractError, FrameClock, MatroskaRemuxError, MatroskaRemuxOptions,
+    MatroskaRemuxSummary, Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
+    ReplacementSample, Replacements, remux_matroska_replacing, remux_mp4_replacing,
 };
 use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
 use coreav_worker::ExecLauncher;
@@ -48,13 +48,16 @@ use crate::audio::{
     AudioEnd, AudioPlacement, AudioRange, AudioSummary, Encode, EncodedAudio, OpusAudio,
 };
 use crate::encoder::{
-    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, RateControl,
-    Sink, Timing, find_encoder, min_keyint,
+    Encoder, EncoderChoice, EncoderLimits, EncoderProgram, EncoderSettings, FrameRate, PixelShape,
+    RateControl, Sink, Timing, find_encoder, min_keyint,
 };
 use crate::mp3::Mp3Audio;
 use crate::pcm::PcmAudio;
 use crate::scale::Scale;
 use crate::timing;
+
+mod raw_input;
+pub use raw_input::{RawSummary, RawVideo, encode_raw, read_frame};
 
 #[cfg(feature = "svt-av1")]
 mod av1_input;
@@ -173,6 +176,65 @@ pub enum OutputLimit {
     InputDuration(Rational),
 }
 
+/// The place of each frame in an output of a constant rate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Numbered {
+    /// The output's rate.
+    pub rate: FrameRate,
+    /// The source's time at which the output starts, in whole microseconds.
+    pub origin_us: i64,
+    /// For each packet of the video stream, in decode order, the place of its
+    /// frame; `None` leaves it out.
+    pub frames: Vec<Option<Place>>,
+}
+
+/// When a frame is shown, in frames at [`Numbered::rate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    /// From time 0 to its start. No two frames have the same.
+    pub number: u32,
+    /// How long it lasts when no frame follows, at least 1.
+    pub lasts: u32,
+    /// How often it is written, at least 1: again for each number that
+    /// follows.
+    pub times: u32,
+}
+
+/// Gives the frames of `video` the times that `numbered` places them at, and
+/// says which are written more than once.
+fn place(
+    video: &mut VideoStream,
+    numbered: &Numbered,
+) -> Result<std::collections::HashMap<i64, u32>, Error> {
+    let FrameRate { num, den } = numbered.rate;
+    let time_base = Rational::new(1, u64::from(num)).filter(|_| den > 0);
+    video.time_base = time_base.ok_or_else(|| unsupported("frame numbers without a frame rate"))?;
+    if numbered.frames.len() != video.packets.len() {
+        return Err(unsupported("frame numbers of another video stream"));
+    }
+    let mut repeats = std::collections::HashMap::new();
+    let mut left_out = 0_i64;
+    for (packet, place) in video.packets.iter_mut().zip(&numbered.frames) {
+        packet.presented = place.is_some();
+        packet.dts = None;
+        packet.duration = place.map(|place| u64::from(place.lasts) * u64::from(den));
+        packet.pts = match place {
+            Some(place) => i64::from(place.number)
+                .checked_mul(i64::from(den))
+                .ok_or_else(|| unsupported("frame numbers whose times overflow"))?,
+            // A time that no frame of the output has.
+            None => {
+                left_out -= 1;
+                left_out
+            }
+        };
+        if let Some(place) = place.filter(|place| place.times > 1) {
+            repeats.insert(packet.pts, place.times);
+        }
+    }
+    Ok(repeats)
+}
+
 /// What [`transcode`] does.
 #[derive(Clone, Debug)]
 pub struct TranscodeOptions {
@@ -191,17 +253,27 @@ pub struct TranscodeOptions {
     /// default.
     pub preset: String,
     /// The encoder's maximum GOP length, 1 to
-    /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250.
+    /// [`crate::encoder::MAX_KEYINT`]; `None` for x264's own, 250. The
+    /// native H.264 encoder takes its own IDR interval, which this must equal
+    /// when both are given.
     pub keyint: Option<u32>,
+    /// The profile and level of the H.264 stream.
+    pub constraints: crate::encoder::Constraints,
     /// The output size; `None` for the first frame's.
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
     pub crop: Option<Rect>,
+    /// The size asked for without a scaler. Where the container states it for
+    /// an H.264 source, the frames are cut to it ([`VideoStream::cut`]).
+    pub asked_size: Option<(u32, u32)>,
     /// The pixel format the encoder must be given (`-pix_fmt` of
     /// `coreav ffmpeg`); frames go to the encoder unconverted, so a source
     /// decoded to another format is refused before the encoder starts.
     /// `None` for the decoded format.
     pub pixel_format: Option<PixelFormat>,
+    /// The size that the source's frames must decode to; a source of another
+    /// size is refused before the encoder starts. `None` for any size.
+    pub frame_size: Option<(u32, u32)>,
     /// Refuse a stream whose frame size changes instead of resizing its
     /// frames to the first one's (`coreav ffmpeg`: FFmpeg resizes them with
     /// its own scaler).
@@ -237,6 +309,10 @@ pub struct TranscodeOptions {
     /// that length ([`crate::encoder::min_keyint`]). A stream absent from
     /// the list keeps the encoder's own choice.
     pub frame_rates: Vec<(usize, FrameRate)>,
+    /// Times the video's frames at a constant rate instead of their own
+    /// times, for H.264 output from a Matroska source. It then says which
+    /// frames [`Self::start`] and [`Self::limit`] keep.
+    pub numbered: Option<Numbered>,
     /// Wall clock for the whole transcode.
     pub timeout: Duration,
     /// Which codecs may be decoded, by which backends.
@@ -264,6 +340,17 @@ pub struct TranscodeOptions {
     pub limit: Option<OutputLimit>,
 }
 
+impl TranscodeOptions {
+    /// The rate FFmpeg tells libx264 for the source stream at `index`.
+    fn rate_of(&self, index: usize) -> Option<FrameRate> {
+        let mut rates = self.frame_rates.iter();
+        let listed = rates.find_map(|(i, rate)| (*i == index).then_some(*rate));
+        (self.numbered.as_ref())
+            .map(|numbered| numbered.rate)
+            .or(listed)
+    }
+}
+
 impl Default for TranscodeOptions {
     fn default() -> Self {
         Self {
@@ -274,9 +361,12 @@ impl Default for TranscodeOptions {
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
             keyint: None,
+            constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
+            asked_size: None,
             pixel_format: None,
+            frame_size: None,
             one_size: false,
             audio: AudioMode::Copy,
             aac_mp4_tail: false,
@@ -288,6 +378,7 @@ impl Default for TranscodeOptions {
             ffmpeg: None,
             threads: None,
             frame_rates: Vec::new(),
+            numbered: None,
             timeout: DEFAULT_TIMEOUT,
             policy: Policy::default(),
             isobmff_limits: coreav_isobmff::Limits::default(),
@@ -639,8 +730,8 @@ fn execute<S: Source, W: Write>(
         .start
         .unwrap_or(OutputStart::Output(Rational::from_int(0)));
     if part {
-        if options.matroska_output.is_some()
-            || kind != SourceKind::Mp4
+        if options.numbered.is_none()
+            && (options.matroska_output.is_some() || kind != SourceKind::Mp4)
             || !matches!(mode, VideoMode::H264)
             || !matches!(
                 options.audio,
@@ -681,6 +772,15 @@ fn execute<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
+    let repeats = match &options.numbered {
+        Some(_) if kind != SourceKind::Matroska || !matches!(mode, VideoMode::H264) => {
+            return Err(unsupported(
+                "frame numbers other than for H.264 video from a Matroska source",
+            ));
+        }
+        Some(numbered) => place(&mut video, numbered)?,
+        None => Default::default(),
+    };
     let flv_rate = match &options.flv_output {
         None => None,
         Some(_) => Some(
@@ -702,6 +802,9 @@ fn execute<S: Source, W: Write>(
     let prepared = match mode {
         VideoMode::H264 => {
             let mut presented = Presented::of(&video)?;
+            if let Some(numbered) = &options.numbered {
+                presented.repeat(&repeats, numbered.rate.den)?;
+            }
             let frame_rate = presented.frame_rate(video.time_base);
             let missing = match options.encoder {
                 EncoderChoice::X264 => "no x264 program: install one, or name it with --x264",
@@ -724,13 +827,18 @@ fn execute<S: Source, W: Write>(
             #[cfg(feature = "h264-native")]
             let (program, frame_rate) = match options.native_h264 {
                 Some(native) => {
+                    if options
+                        .keyint
+                        .is_some_and(|k| k != native.idr_interval.get())
+                    {
+                        return Err(unsupported(
+                            "a maximum GOP length other than the native H.264 encoder's IDR interval",
+                        ));
+                    }
                     if options.matroska_output == Some(coreav_mkv::DocType::Webm) {
                         return Err(Error::NativeIneligible("native H.264 cannot write WebM"));
                     }
-                    let source_rate = options
-                        .frame_rates
-                        .iter()
-                        .find_map(|(index, rate)| (*index == video.stream_index).then_some(*rate));
+                    let source_rate = options.rate_of(video.stream_index);
                     let frame_rate = native_timing(&presented, &video, source_rate)?;
                     (H264Program::Native(native), frame_rate)
                 }
@@ -738,7 +846,7 @@ fn execute<S: Source, W: Write>(
             };
             #[cfg(not(feature = "h264-native"))]
             let program = external()?;
-            if part {
+            if part && options.numbered.is_none() {
                 seek(&mut video, &presented, start)?;
                 presented = Presented::of(&video)?;
             }
@@ -752,6 +860,10 @@ fn execute<S: Source, W: Write>(
                 }
             }
             if let Some(limit) = options.limit {
+                let limit = match options.numbered {
+                    Some(_) => OutputLimit::Frames(u64::MAX),
+                    None => limit,
+                };
                 video_end = Some(presented.limit(limit, video.time_base)?);
                 end = presented.decode_end(&video, &mut source, first);
             }
@@ -767,26 +879,32 @@ fn execute<S: Source, W: Write>(
         }
     };
     #[cfg(feature = "h264-native")]
-    let native_cadence = match (&prepared, options.matroska_output) {
-        (
-            PreparedVideo::H264 {
-                frame_rate,
-                program: H264Program::Native(_),
-                ..
-            },
-            Some(_),
-        ) => Some(
-            coreav_isobmff_write::mkv_output::VideoCadence::new(
-                video.stream_index,
-                frame_rate.num,
-                frame_rate.den,
-            )
-            .map_err(native_matroska_error)?,
-        ),
+    let native_rate = match &prepared {
+        PreparedVideo::H264 {
+            frame_rate,
+            program: H264Program::Native(_),
+            ..
+        } => Some(*frame_rate),
         _ => None,
     };
     #[cfg(not(feature = "h264-native"))]
-    let native_cadence = None;
+    let native_rate = None;
+    let cadence_error = |error| match native_rate {
+        Some(_) => native_matroska_error(error),
+        None => Error::Matroska(error),
+    };
+    let cadence = options
+        .matroska_output
+        .and(native_rate.or(options.numbered.as_ref().map(|numbered| numbered.rate)))
+        .map(|rate| {
+            coreav_isobmff_write::mkv_output::VideoCadence::new(
+                video.stream_index,
+                rate.num,
+                rate.den,
+            )
+        })
+        .transpose()
+        .map_err(cadence_error)?;
     // Before the video: a stream that cannot be encoded is refused before
     // the video encoder starts.
     let encode = match &options.audio {
@@ -810,8 +928,22 @@ fn execute<S: Source, W: Write>(
         }
         _ => None,
     };
+    let clock = match &options.numbered {
+        Some(numbered) => Some(FrameClock {
+            num: numbered.rate.num,
+            den: numbered.rate.den,
+            durations: &[],
+            origin_ns: numbered
+                .origin_us
+                .checked_mul(1_000)
+                .ok_or_else(|| unsupported("an output start whose time overflows"))?,
+        }),
+        None => None,
+    };
     let placement = if part {
         AudioPlacement::Range(AudioRange {
+            origin_ns: u64::try_from(clock.map_or(0, |clock| clock.origin_ns))
+                .map_err(|_| unsupported("a seek or an output limit in a source before time 0"))?,
             start: start.seconds(),
             end: match options.limit {
                 Some(OutputLimit::Duration(seconds) | OutputLimit::InputDuration(seconds)) => {
@@ -824,13 +956,16 @@ fn execute<S: Source, W: Write>(
     } else {
         AudioPlacement::Source
     };
-    let audio = match (encode, &options.audio) {
+    let mut audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
         (Some(encode), _) => match crate::audio::encode(
             &mut source,
             &encode,
             placement,
-            crate::audio::Timing::default(),
+            crate::audio::Timing {
+                gaps: coreav_audio::Gaps::Report,
+                ..Default::default()
+            },
             &coreav_audio::Limits {
                 isobmff: options.isobmff_limits,
                 matroska: options.matroska_limits,
@@ -841,12 +976,43 @@ fn execute<S: Source, W: Write>(
             output,
             options.max_spool_bytes,
         ) {
-            // FFmpeg leaves the audio track out of such a part.
-            Err(Error::NoAudioSamples) if part => None,
+            // FFmpeg leaves the audio track out of such a part in MP4, and
+            // writes one without packets in Matroska.
+            Err(Error::NoAudioSamples) if part && options.matroska_output.is_none() => None,
             encoded => Some(encoded?),
         },
         (None, _) => None,
     };
+    if let (Some(clock), Some(encoded)) = (clock, &mut audio) {
+        encoded.start_from(clock.origin_ns);
+    }
+    if let (Some(doc_type), PreparedVideo::H264 { presented, .. }) =
+        (options.matroska_output, &prepared)
+    {
+        let copied = match &options.audio {
+            AudioMode::Streams(audio) => audio.clone(),
+            _ => Vec::new(),
+        };
+        let output = coreav_isobmff_write::mkv_output::OutputOptions {
+            matroska_source: kind == SourceKind::Matroska,
+            doc_type,
+            streams: Some(copied),
+            metadata: None,
+            origin: Rational::from_int(0),
+            unknown_shape: false,
+        };
+        let encoded: Vec<_> = std::iter::once(presented.times.len())
+            .chain(audio.as_ref().map(|audio| audio.samples.len()))
+            .collect();
+        coreav_isobmff_write::mkv_output::packets_fit(
+            &mut source,
+            &output,
+            &encoded,
+            &options.isobmff_limits,
+            &options.matroska_limits,
+        )
+        .map_err(|_| unsupported("more packets than the Matroska writer takes"))?;
+    }
     let mut limits = options.decode_limits.clone();
     limits.timeout = deadline.saturating_duration_since(Instant::now());
     limits.max_decoded_bytes = decoded_bytes_cap(
@@ -860,11 +1026,18 @@ fn execute<S: Source, W: Write>(
     );
     let opened = coreav_decode::open(&video.stream, &options.policy, &limits, backends)
         .map_err(Error::Decode)?;
+    // The encoder may not take an odd size, and other decoders' frames went to
+    // it whole.
+    let native = opened.decoder.info().backend == BackendKind::Native;
+    let asked = options
+        .asked_size
+        .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
+    let decoder = video.cut(&mut source, opened.decoder, asked);
     #[cfg(not(feature = "av1-measurement"))]
-    let mut decoder = opened.decoder;
+    let mut decoder = decoder;
     #[cfg(feature = "av1-measurement")]
     let mut decoder: Box<dyn coreav_decode::Decoder> =
-        Box::new(crate::av1::measurement::Decoder::new(opened.decoder));
+        Box::new(crate::av1::measurement::Decoder::new(decoder));
     let spool = Arc::new(Spool::create(output, "spool")?);
     // x264 reads the frames' times from a file, written before it starts:
     // the presented frames' times, which are the frames sent unless the
@@ -908,6 +1081,8 @@ fn execute<S: Source, W: Write>(
             first_size: None,
             sent: Arc::new(AtomicU64::new(0)),
             sent_pts: Vec::new(),
+            sent_durations: Vec::new(),
+            repeats,
             last: None,
             decode_order: times_in_decode_order(&video),
             pending: BTreeMap::new(),
@@ -931,6 +1106,7 @@ fn execute<S: Source, W: Write>(
         cap: limits.max_pending_bytes / 4,
         stall: PACE_STALL,
     };
+    let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
         if Instant::now() >= deadline {
             return Err(timed_out());
@@ -950,7 +1126,13 @@ fn execute<S: Source, W: Write>(
                 },
             )?;
         }
-        let data = video.read_packet(&mut source, index, limits.max_packet_bytes)?;
+        let data = match video.read_packet(&mut source, index, limits.max_packet_bytes) {
+            Ok(data) => data,
+            Err(error) => {
+                unread = Some(error);
+                break;
+            }
+        };
         decoder
             .send_packet(&Packet {
                 data: &data,
@@ -973,6 +1155,12 @@ fn execute<S: Source, W: Write>(
             run.take(frame)?;
         }
     }
+    while let Some(frame) = decoder.settled_frame().map_err(Error::Decode)? {
+        run.take(frame)?;
+    }
+    if let Some(error) = unread {
+        return Err(error.into());
+    }
     decoder.send_eof().map_err(Error::Decode)?;
     while let Some(frame) = decoder.receive_frame().map_err(Error::Decode)? {
         run.take(frame)?;
@@ -992,9 +1180,13 @@ fn execute<S: Source, W: Write>(
         height: completed.presentation_size.1,
         samples: &completed.samples,
         last_duration: completed.last_duration,
-        own_timeline: part.then_some(match options.start {
+        own_timeline: (part && clock.is_none()).then_some(match options.start {
             Some(_) => OwnEnd::LastFrame,
             None => OwnEnd::SourceEdit,
+        }),
+        clock: clock.map(|clock| FrameClock {
+            durations: &completed.durations,
+            ..clock
         }),
         data,
     };
@@ -1008,6 +1200,7 @@ fn execute<S: Source, W: Write>(
             sample_entry,
             timescale: encoded.timescale,
             samples: &encoded.samples,
+            sample_ticks: encoded.packet_samples,
             start: encoded.start,
             priming: u32::from(encoded.summary.pre_skip),
             presented: encoded.summary.samples,
@@ -1072,9 +1265,12 @@ fn execute<S: Source, W: Write>(
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
             streams,
-            tags: None,
+            metadata: None,
+            origin: Rational::new(i128::from(clock.map_or(0, |c| c.origin_ns)), 1_000_000_000)
+                .unwrap_or(Rational::from_int(0)),
+            unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
         };
-        let summary = match native_cadence {
+        let summary = match cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(
                 &mut source,
                 &output_options,
@@ -1084,7 +1280,7 @@ fn execute<S: Source, W: Write>(
                 cadence,
                 out,
             )
-            .map_err(native_matroska_error)?,
+            .map_err(cadence_error)?,
             None => coreav_isobmff_write::mkv_output::write_output(
                 &mut source,
                 &output_options,
@@ -1115,6 +1311,7 @@ fn execute<S: Source, W: Write>(
                         metadata: Metadata::Copy,
                         left_out_covers: options.left_out_covers.clone(),
                         timecodes: Vec::new(),
+                        chapters: Vec::new(),
                     },
                     replacements,
                     out,
@@ -1329,6 +1526,28 @@ impl Presented {
         };
         presented.last = last;
         Ok(presented)
+    }
+
+    /// Sends the frames at the times in `repeats` that often, `step` apart.
+    fn repeat(
+        &mut self,
+        repeats: &std::collections::HashMap<i64, u32>,
+        step: u32,
+    ) -> Result<(), Error> {
+        if repeats.is_empty() {
+            return Ok(());
+        }
+        let (mut times, mut sources) = (Vec::new(), Vec::new());
+        for (time, source) in self.times.iter().zip(&self.sources) {
+            for again in 0..repeats.get(source).copied().unwrap_or(1) {
+                let later = i64::from(again).checked_mul(i64::from(step));
+                let later = later.and_then(|later| time.checked_add(later));
+                times.push(later.ok_or_else(|| unsupported("repeats whose times overflow"))?);
+                sources.push(*source);
+            }
+        }
+        (self.times, self.sources) = (times, sources);
+        Ok(())
     }
 
     /// The time a repeat of timestamp `pts` must stay below: the next
@@ -1846,6 +2065,8 @@ struct CompletedVideo {
     sample_entry: Vec<u8>,
     samples: Vec<ReplacementSample>,
     last_duration: u32,
+    /// How long the frame of each sample lasts, when they are numbered.
+    durations: Vec<u32>,
     presentation_size: (u32, u32),
     frames: u64,
     dropped: u64,
@@ -1966,6 +2187,10 @@ struct Run<'a> {
     /// The time each frame was sent at: its source presentation time, or
     /// the time [`frame_time`] moved it to.
     sent_pts: Vec<i64>,
+    /// How long each frame sent lasts, when they are numbered.
+    sent_durations: Vec<u32>,
+    /// The times of the frames that are sent more than once, and how often.
+    repeats: std::collections::HashMap<i64, u32>,
     /// The last frame sent: its source presentation time, and the time it
     /// was sent at.
     last: Option<(i64, i64)>,
@@ -2005,16 +2230,28 @@ impl Run<'_> {
             .presented
             .last_duration(&self.sent_pts, self.last.map(|(source, _)| source));
         let declared = self.keep.is_some() || self.options.keyint.is_some();
-        let times = timing::sample_times_reordered(
-            &self.sent_pts,
-            &order,
-            u64::from(last_duration),
-            match self.program {
-                H264Program::External(_) => config.max_num_reorder_frames.filter(|_| declared),
-                #[cfg(feature = "h264-native")]
-                H264Program::Native(_) => None,
-            },
-        )
+        let reorder = match self.program {
+            H264Program::External(_) => config.max_num_reorder_frames,
+            #[cfg(feature = "h264-native")]
+            H264Program::Native(_) => None,
+        };
+        let last = u64::from(last_duration);
+        let durations = order
+            .iter()
+            .filter_map(|k| self.sent_durations.get(usize::try_from(*k).ok()?))
+            .copied()
+            .collect();
+        let times = match (reorder, &self.options.numbered) {
+            (Some(reorder), Some(_)) => {
+                timing::sample_times_delayed(&self.sent_pts, &order, last, reorder)
+            }
+            (reorder, _) => timing::sample_times_reordered(
+                &self.sent_pts,
+                &order,
+                last,
+                reorder.filter(|_| declared),
+            ),
+        }
         .map_err(|e| encode_error(e.to_string()))?;
         if declared
             && times
@@ -2042,6 +2279,7 @@ impl Run<'_> {
             sample_entry,
             samples,
             last_duration,
+            durations,
             presentation_size,
             frames,
             dropped: self.dropped,
@@ -2223,6 +2461,25 @@ impl Run<'_> {
         if Instant::now() >= self.deadline {
             return Err(timed_out());
         }
+        let den = (self.options.numbered.as_ref()).map_or(0, |n| n.rate.den);
+        let step = i64::from(den);
+        let mut time = time;
+        for _ in 1..self.repeats.get(&pts).copied().unwrap_or(1) {
+            if Instant::now() >= self.deadline {
+                return Err(timed_out());
+            }
+            self.sent.fetch_add(1, Ordering::SeqCst);
+            encoder.send_frame_at(pixels.clone(), time)?;
+            self.sent_pts.push(time);
+            self.sent_durations.push(den);
+            time = time.saturating_add(step);
+        }
+        if self.options.numbered.is_some() {
+            let own = self.presented.durations.get(&pts).copied();
+            let own = own.filter(|_| !self.repeats.contains_key(&pts));
+            self.sent_durations
+                .push(own.and_then(|d| u32::try_from(d).ok()).unwrap_or(den));
+        }
         // Before the frame is queued: the encoder may write its picture as
         // soon as the writer thread has written the frame.
         self.sent.fetch_add(1, Ordering::SeqCst);
@@ -2250,6 +2507,11 @@ impl Run<'_> {
             ));
         }
         let (width, height) = (frame.width(), frame.height());
+        if (self.options.frame_size).is_some_and(|wanted| wanted != (width, height)) {
+            return Err(unsupported(
+                "the frames decode to another size than the one asked for, and are not resized",
+            ));
+        }
         let scaled_to = self
             .options
             .scale
@@ -2285,7 +2547,15 @@ impl Run<'_> {
         if self.options.native_h264.is_some() {
             crate::native_h264::aspect(self.video.pixel_aspect)?;
         }
-        let sample_aspect = sample_aspect(self.video.pixel_aspect, (width, height), scaled_to);
+        let sample_aspect = match self.options.constraints.shape {
+            PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
+            PixelShape::Stream(shape) => shape
+                .map(|(h, v)| {
+                    let shape = Some((u64::from(h), u64::from(v)));
+                    sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
+                })
+                .filter(|shape| shows(*shape, (out_w, out_h))),
+        };
         let color = output_color(self.video.stream.color.or(frame.color));
         #[cfg(feature = "h264-native")]
         let color = if self.options.native_h264.is_some() {
@@ -2294,24 +2564,26 @@ impl Run<'_> {
             color
         };
         let (num, den) = time_base_terms(self.video.time_base)?;
+        let rate = self.options.rate_of(self.video.stream_index);
         let settings = EncoderSettings {
             timing: Timing::Timestamps {
                 num,
                 den,
+                interval: self
+                    .presented
+                    .interval()
+                    .and_then(|ticks| u64::try_from(ticks).ok()),
                 timecodes: self.timecodes.clone(),
             },
             color,
             sample_aspect,
             preset: self.options.preset.clone(),
+            constraints: self.options.constraints,
             rate: self.options.rate,
             threads: self.options.threads,
             keyint: self.options.keyint,
-            min_keyint: self
-                .options
-                .frame_rates
-                .iter()
-                .find_map(|(index, rate)| (*index == self.video.stream_index).then_some(*rate))
-                .map(|rate| min_keyint(rate, self.options.keyint)),
+            min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
+            even_rate: rate.filter(|_| self.options.constraints.exact_rate),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]
@@ -2469,6 +2741,14 @@ fn output_color(color: ColorInfo) -> ColorInfo {
         chroma_location: None,
         ..color
     }
+}
+
+/// Whether a picture of this size has at least one pixel in each direction
+/// when its longer pixel side is scaled down to the shorter one. FFmpeg's
+/// observed behavior is to ignore any other shape.
+fn shows((h, v): (u32, u32), (width, height): (u32, u32)) -> bool {
+    let (side, by, of) = if h > v { (height, v, h) } else { (width, h, v) };
+    u64::from(side) * u64::from(by) >= u64::from(of) && of > 0
 }
 
 /// The output's sample aspect ratio: the source's (`pixel_aspect`, 1:1
@@ -2941,6 +3221,31 @@ mod tests {
                 assert_eq!(opened, 1, "{timescale} {doc_type:?}");
             }
         }
+        for (keyint, taken) in [(10, false), (250, true)] {
+            let backend = Opens(AtomicUsize::new(0));
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                keyint: Some(keyint),
+                ..TranscodeOptions::default()
+            };
+            let result = transcode(
+                coreav_isobmff::SliceSource::new(&movie(1000)),
+                SourceKind::Mp4,
+                &options,
+                &[&backend],
+                None,
+                &output,
+                Vec::new(),
+            );
+            assert_eq!(
+                matches!(result, Err(Error::Unsupported(_))),
+                !taken,
+                "{keyint}: {result:?}"
+            );
+            assert_eq!(backend.0.load(Ordering::SeqCst), usize::from(taken));
+        }
     }
 
     #[cfg(feature = "h264-native")]
@@ -3364,6 +3669,15 @@ mod tests {
         let ms: Vec<i64> = (0..300).map(|n| n * 1001 / 30).collect();
         let r = presented(&ms, 33).frame_rate(Rational::new(1, 1000).unwrap());
         assert_eq!((r.num, r.den), (30_000, 1001));
+    }
+
+    #[test]
+    fn a_shape_shows_a_pixel_of_the_shorter_side() {
+        assert!(shows((48, 1), (64, 48)));
+        assert!(!shows((49, 1), (64, 48)));
+        assert!(shows((1, 64), (64, 48)));
+        assert!(!shows((1, 65), (64, 48)));
+        assert!(!shows((1, 0), (64, 48)));
     }
 
     #[test]

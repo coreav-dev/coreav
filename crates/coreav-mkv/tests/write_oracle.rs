@@ -9,7 +9,7 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
-use coreav_mkv::write::{CodecId, Media, Options, Packet, Track, plan};
+use coreav_mkv::write::{CodecId, Display, Flags, Media, Options, Packet, Track, plan};
 use coreav_mkv::{Allowlist, DocType, Error, Limits, SliceSource, probe};
 use std::path::Path;
 use std::process::{Command, Output};
@@ -104,7 +104,7 @@ fn rewrite(source: &[u8], doc_type: DocType) -> Vec<u8> {
                     display: v
                         .display_width
                         .zip(v.display_height)
-                        .map(|(w, h)| (w as u32, h as u32)),
+                        .map_or(Display::Encoded, |(w, h)| Display::Pixels(w, h)),
                 }
             } else {
                 let a = track.audio.unwrap();
@@ -123,7 +123,10 @@ fn rewrite(source: &[u8], doc_type: DocType) -> Vec<u8> {
                 seek_pre_roll_ns: track.seek_pre_roll,
                 language: track.language.clone(),
                 name: track.name.clone(),
-                default: track.default,
+                flags: Flags {
+                    default: track.default,
+                    ..Flags::default()
+                },
             }
         })
         .collect();

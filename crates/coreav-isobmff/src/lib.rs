@@ -33,9 +33,10 @@ mod seek;
 mod segment;
 mod size;
 mod source;
+mod start;
 mod tables;
 
-pub use bitstream::{AvcClock, AvcCopyFacts, avc_clock, avc_copy_facts};
+pub use bitstream::{AvcClock, AvcCopyFacts, Samples, avc_clock, avc_copy_facts};
 pub use codec::{
     AacFrameConfig, Allowlist, Codec, CodecConfig, Color, ConfigRecord, DeclaredBitRate,
     DolbyVision, LosslessConfig, MAX_OTHER_BOXES, PcmFormat, ProResProfile, Profile,
@@ -61,9 +62,10 @@ pub use remote::{
     plan_index,
 };
 pub use seek::Seeker;
-pub use segment::{SegmentIndex, SegmentReference};
+pub use segment::{FileIndexes, SegmentIndex, SegmentReference};
 pub use size::Size;
 pub use source::{BufferedSource, FileSource, MAX_READ, SliceSource, Source};
+pub use start::{SampleStart, configured_start, sample_start};
 
 use core::fmt;
 

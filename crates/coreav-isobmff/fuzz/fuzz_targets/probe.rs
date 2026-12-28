@@ -34,6 +34,7 @@ fuzz_target!(|data: &[u8]| {
         check_metadata(&movie, &limits);
         let _ = movie.scan_fragments(SliceSource::new(data), &limits);
         let _ = movie.duration_seconds();
+        let _ = movie.read_segment_indexes(SliceSource::new(data), &limits);
         // The `iTunSMPB` tag reader never fails or panics.
         let _ = movie.itunes_gapless(SliceSource::new(data));
         check_metadata(&movie, &limits);

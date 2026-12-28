@@ -395,6 +395,20 @@ fn entries(value: &str) -> String {
     value.split(':').map(part).collect::<Vec<_>>().join(":")
 }
 
+#[cfg(feature = "thumbnail")]
+pub use coreav_worker::Writing;
+
+/// Whether `exec` may replace this process. Just before, `std` gives
+/// `SIGPIPE` its default action back, so a thread that still writes to a
+/// killed decoder could end the process. Such threads end in a moment.
+#[cfg(unix)]
+pub fn replaceable() -> bool {
+    #[cfg(feature = "thumbnail")]
+    return coreav_worker::writers_ended(std::time::Duration::from_secs(1));
+    #[cfg(not(feature = "thumbnail"))]
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

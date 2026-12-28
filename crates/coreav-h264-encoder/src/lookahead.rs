@@ -3,7 +3,7 @@
 //! Quarter-resolution motion vectors that seed the motion search of P and B
 //! pictures.
 
-use crate::{Error, Plane, Result};
+use crate::{Error, Plane, Result, kernels::quarter_row};
 
 /// The search radius around the best predictor, in quarter-resolution
 /// samples.
@@ -69,29 +69,24 @@ impl Lowres {
             .try_reserve_exact(tops * width * 4)
             .map_err(|_| Error::Allocation)?;
         self.columns.resize(tops * width * 4, 0);
+        let mut columns = [0u32; 480];
+        let columns = columns.get_mut(..width).ok_or(Error::Internal)?;
         for y in 0..height {
-            let mut sums = [0u32; 480];
-            let sums = sums.get_mut(..width).ok_or(Error::Internal)?;
-            for row in 0..4 {
+            let row = |row: usize| {
                 let start = (y * 4 + row) * luma.stride;
-                let samples = luma
-                    .bytes
-                    .get(start..start + width * 4)
-                    .ok_or(Error::Internal)?;
-                for (sum, block) in sums.iter_mut().zip(samples.chunks_exact(4)) {
-                    *sum += block.iter().map(|&s| u32::from(s)).sum::<u32>();
-                }
-            }
-            for below in 0..4 {
-                let Some(top) = y.checked_sub(below).filter(|&top| top < tops) else {
-                    continue;
-                };
+                luma.bytes.get(start..start + width * 4)
+            };
+            let (Some(a), Some(b), Some(c), Some(d)) = (row(0), row(1), row(2), row(3)) else {
+                return Err(Error::Internal);
+            };
+            quarter_row([a, b, c, d], columns)?;
+            if let Some(top) = y.checked_sub(3) {
                 let row = self
                     .columns
                     .get_mut(top * width * 4..(top + 1) * width * 4)
                     .ok_or(Error::Internal)?;
-                for (column, &sum) in row.chunks_exact_mut(4).zip(sums.iter()) {
-                    *column.get_mut(below).ok_or(Error::Internal)? = ((sum + 8) / 16) as u8;
+                for (samples, column) in row.chunks_exact_mut(4).zip(&*columns) {
+                    samples.copy_from_slice(&column.to_le_bytes());
                 }
             }
         }
@@ -272,6 +267,30 @@ fn sad(a: &[u8; 16], b: &[u8; 16]) -> u32 {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padding_between_rows_changes_nothing() {
+        let (width, height, stride) = (50usize, 34usize, 61usize);
+        let sample = |x: usize, y: usize| (x * 37 + y * 101) as u8;
+        let tight: Vec<u8> = (0..width * height)
+            .map(|i| sample(i % width, i / width))
+            .collect();
+        let padded: Vec<u8> = (0..stride * (height - 1) + width)
+            .map(|i| {
+                if i % stride < width {
+                    sample(i % stride, i / stride)
+                } else {
+                    255
+                }
+            })
+            .collect();
+        let (mut a, mut b) = (Lowres::default(), Lowres::default());
+        a.fill(Plane::new(&tight, width, width, height).unwrap())
+            .unwrap();
+        b.fill(Plane::new(&padded, stride, width, height).unwrap())
+            .unwrap();
+        assert_eq!(a.columns, b.columns);
+    }
 
     /// The search as first written: every position the order names is
     /// costed, repeats included, and a cost stops counting rows once it

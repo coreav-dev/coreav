@@ -87,6 +87,18 @@ pub(super) fn stream_depth(
     dpb: u32,
     tiles: Option<Tiles>,
 ) -> Result<Vec<Vec<u8>>> {
+    stream_cropped(depth, predicted, rows, dpb, tiles, 0)
+}
+
+/// Hides `2 * crop` luma rows at the bottom.
+pub(super) fn stream_cropped(
+    depth: u32,
+    predicted: bool,
+    rows: u32,
+    dpb: u32,
+    tiles: Option<Tiles>,
+    crop: u32,
+) -> Result<Vec<Vec<u8>>> {
     assert!((1..=1024).contains(&rows));
     assert!(tiles.is_none_or(|tiles| (2..=rows.min(44)).contains(&tiles.rows)));
     assert!(tiles.is_none_or(|tiles| !(predicted && tiles.dependent)));
@@ -117,7 +129,12 @@ pub(super) fn stream_depth(
     for value in [0, 1, 16, rows * 16] {
         sps.ue(value);
     }
-    sps.flag(false);
+    sps.flag(crop != 0);
+    if crop != 0 {
+        for value in [0, 0, 0, crop] {
+            sps.ue(value);
+        }
+    }
     sps.ue(depth - 8);
     sps.ue(depth - 8);
     sps.ue(0);

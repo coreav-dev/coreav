@@ -51,6 +51,8 @@ pub trait Decoder {
     fn send_packet(&mut self, packet: &Packet<'_>) -> Result<(), Error>;
     fn send_eof(&mut self) -> Result<(), Error>;
     fn receive_frame(&mut self) -> Result<Option<Frame>, Error>;
+    fn settle(&mut self) -> Result<(), Error> { Ok(()) }
+    fn settled_frame(&mut self) -> Result<Option<Frame>, Error>;
     fn info(&self) -> &DecoderInfo;
 }
 ```
@@ -65,9 +67,19 @@ pub trait Decoder {
   leaves waiting count against `Limits::max_pending_bytes`, so a caller
   that never receives gets an error rather than unbounded memory or a
   deadlock.
+- `settle` waits for the packets sent so far, for a backend that reads on
+  while its threads decode (only the native H.264 one so far; the others
+  wait for nothing), and fails with the error of the first packet
+  that failed once the frames before it are received. `settled_frame` is
+  `settle` and then `receive_frame`. A caller that stops sending, at the
+  end of the stream or because it could not read a packet, takes these
+  frames first, so what it writes does not depend on how far the threads
+  are.
 - `info()` names the backend that runs and whether it is the fallback
   (section "Selection").
-- Errors: `Error { kind, message }`, with kinds `InvalidData` (the packets
+- Errors: `Error { kind, message, packet }`, where `packet` is the place
+  of the packet that failed in the order sent, if the backend tells, with
+  kinds `InvalidData` (the packets
   or the configuration), `Unsupported`, `CodecNotAllowed`, `Limit`,
   `Timeout`, `Backend` (the backend failed: a decoder error, a worker
   that exited or broke the protocol) and `Io`.
@@ -278,9 +290,9 @@ A backend that trims what it returns must trim it the way the others do:
 FFmpeg honours a container that declares fewer samples than the bitstream
 codes (an MP4 whose sample entry is 854 wide for a stream cropped to
 864), so the native backend honours `StreamConfig.width` and
-`StreamConfig.height` where they are inside the coded picture and within
-one macroblock of it. Two backends of this boundary return the same
-picture for the same file.
+`StreamConfig.height` where both end in the same macroblock as the cropped
+picture (h264.md, "The container may trim the picture"). Two backends of this
+boundary return the same picture for the same file.
 
 ## The sandboxed worker
 
@@ -453,7 +465,10 @@ end with it; it reaps the worker only after the kill, so the group's id
 cannot have been reused. How the worker ended is looked up before the kill
 (`waitid` with `WNOWAIT`, which does not reap it) and reported. (Without
 process groups, on systems other than unix, only the worker is killed.) Dropping a decoder
-returns at once. The worker's CPU limit bounds a
+returns at once. Its writer thread can still be writing to the killed worker
+then, so a caller replaces the process with `exec` only after
+`writers_ended` says yes: `std` gives `SIGPIPE` its default action back just
+before, and the write would end the process. The worker's CPU limit bounds a
 decoder that spins without doing I/O, even if the parent has gone.
 
 **Memory.** Each process of a sandboxed decoder has a memory budget,

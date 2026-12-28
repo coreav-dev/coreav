@@ -1,5 +1,5 @@
 use super::{Error, Media, Track, ns_u, overflow, unsupported};
-use coreav_mkv::write::CodecId;
+use coreav_mkv::write::{CodecId, Display, Flags};
 
 pub(super) fn iso_codec(codec: coreav_isobmff::Codec) -> Result<CodecId, Error> {
     use coreav_isobmff::Codec;
@@ -39,6 +39,60 @@ pub(super) fn codec_id(id: &str) -> Result<CodecId, Error> {
     })
 }
 
+/// How a copied picture is shown whose pixels have this shape, unless the
+/// reduced ratio is past 64 bits.
+pub(super) fn shown(shape: Option<(u64, u64)>, (width, height): (u32, u32)) -> Option<Display> {
+    let Some((h, v)) = shape.filter(|(h, v)| *h > 0 && *v > 0) else {
+        return Some(Display::Unknown);
+    };
+    if h == v {
+        return Some(Display::Encoded);
+    }
+    let (w, h) = (
+        u128::from(width) * u128::from(h),
+        u128::from(height) * u128::from(v),
+    );
+    let (mut divisor, mut rest) = (w, h);
+    while rest != 0 {
+        (divisor, rest) = (rest, divisor % rest);
+    }
+    let divisor = divisor.max(1);
+    let (w, h) = (u64::try_from(w / divisor), u64::try_from(h / divisor));
+    Some(Display::Ratio(w.ok()?, h.ok()?))
+}
+
+/// The same in pixels, the only unit that WebM has: the encoded height, and
+/// the width that goes with it to the nearest pixel, as FFmpeg writes it. A
+/// width past 64 bits stays a ratio, which the writer refuses.
+pub(super) fn in_pixels(display: Display, (width, height): (u32, u32)) -> Display {
+    match display {
+        Display::Ratio(w, h) | Display::Centimetres(w, h) | Display::Inches(w, h) if h > 0 => {
+            let (w, h, height) = (u128::from(w), u128::from(h), u128::from(height));
+            let Ok(shown) = u64::try_from((2 * height * w + h) / (2 * h)) else {
+                return display;
+            };
+            if shown == u64::from(width) {
+                Display::Encoded
+            } else {
+                Display::Pixels(shown.max(1), height as u64)
+            }
+        }
+        Display::Unknown => Display::Encoded,
+        display => display,
+    }
+}
+
+/// Marks the shape of a sample entry as unknown that only its H.264 or HEVC
+/// stream can state.
+pub(super) fn unstated(header: &mut Track, aspect: Option<(u32, u32)>) {
+    let stream = matches!(header.codec, CodecId::H264 | CodecId::Hevc);
+    if let Media::Video { display, .. } = &mut header.media {
+        if stream && aspect.is_none_or(|aspect| aspect == (0, 0)) {
+            *display = Display::Unknown;
+        }
+    }
+}
+
 pub(super) fn description(
     codec: CodecId,
     size: Option<(u32, u32)>,
@@ -55,15 +109,13 @@ pub(super) fn description(
             colour: coreav_isobmff::Color::default(),
             interlaced: 0,
             field_order: 2,
-            display: aspect
-                .filter(|(a, b)| a != b)
-                .map(|(a, b)| {
-                    Ok::<_, Error>((
-                        width.checked_mul(a).ok_or_else(overflow)?,
-                        height.checked_mul(b).ok_or_else(overflow)?,
-                    ))
-                })
-                .transpose()?,
+            display: match aspect.filter(|aspect| *aspect != (0, 0)) {
+                Some((a, b)) if a != b => Display::Pixels(
+                    u64::from(width) * u64::from(a),
+                    u64::from(height) * u64::from(b),
+                ),
+                _ => Display::Encoded,
+            },
         }
     } else {
         Media::Audio {
@@ -109,7 +161,7 @@ pub(super) fn description(
         },
         language: "und".into(),
         name: None,
-        default: true,
+        flags: Flags::default(),
     })
 }
 
@@ -168,7 +220,13 @@ pub(super) fn opus_duration(header: &[u8]) -> Result<u64, Error> {
     ns_u(u64::from(samples), 48_000)
 }
 
-pub(super) fn entry(entry: &[u8], audio: bool) -> Result<Track, Error> {
+pub(super) fn entry(bytes: &[u8], audio: bool) -> Result<Track, Error> {
+    replacement(bytes, audio, false)
+}
+
+/// The header of a replaced track. With `unknown_shape`, a video entry that
+/// states no pixel shape is one of unknown shape instead of square.
+pub(super) fn replacement(entry: &[u8], audio: bool, unknown_shape: bool) -> Result<Track, Error> {
     let codec = match entry.get(4..8) {
         Some(b"avc1" | b"avc3") => CodecId::H264,
         Some(b"hvc1" | b"hev1") => CodecId::Hevc,
@@ -239,6 +297,9 @@ pub(super) fn entry(entry: &[u8], audio: bool) -> Result<Track, Error> {
         None,
         config,
     )?;
+    if unknown_shape {
+        unstated(&mut header, aspect);
+    }
     if let Media::Video { colour: c, .. } = &mut header.media {
         let signalled = match codec {
             CodecId::H264 => {
@@ -296,6 +357,17 @@ mod tests {
             Media::Video { colour, .. } => colour,
             _ => panic!("video replacement"),
         }
+    }
+
+    #[test]
+    fn a_replaced_track_states_a_long_pixel_shape() {
+        let config = [1, 66, 0, 30, 255, 224, 0];
+        let shape = Some((101_407_788, 75_707_401));
+        let bytes = crate::mux::avc1_sample_entry(308, 228, &config, shape, None).unwrap();
+        let Media::Video { display, .. } = entry(&bytes, false).unwrap().media else {
+            panic!("video replacement");
+        };
+        assert_eq!(display, Display::Pixels(31_233_598_704, 17_261_287_428));
     }
 
     #[test]

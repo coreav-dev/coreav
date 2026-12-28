@@ -13,13 +13,16 @@
 mod common;
 #[path = "../../coreav-mkv/tests/common/mod.rs"]
 mod mkv;
+#[path = "../../coreav-cli/tests/common/standalone_audio.rs"]
+mod standalone_audio;
 #[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
 mod text_movie;
 #[path = "../../coreav-mpegts/tests/common/mod.rs"]
 mod ts;
 
+use common::fragments::{Fragmented, Track};
 use coreav_cli::{ffprobe, native};
-use coreav_isobmff::{BufferedSource, SliceSource};
+use coreav_isobmff::{BufferedSource, SliceSource, Source};
 use coreav_wasm::ops::{self, Failure, Operation, edge_limits};
 use serde_json::Value;
 
@@ -27,6 +30,24 @@ const COMMAND: [&str; 5] = ["-of", "json", "-show_format", "-show_streams", "inp
 
 fn movie() -> Vec<u8> {
     common::av_movie_with(common::aac_entry(), false)
+}
+
+/// A fragmented movie whose edit list starts 256 ticks into its first frame.
+fn fragmented_cut() -> Vec<u8> {
+    let mut source = Fragmented::new(&[Track::H264], 3);
+    let mut bytes = vec![0; usize::try_from(source.len().unwrap()).unwrap()];
+    source.read_exact_at(0, &mut bytes).unwrap();
+    let edit = common::u32s(&[1, 0, 256, 0x0001_0000]);
+    let edit = common::bx(b"edts", &common::full(b"elst", 0, 0, &edit));
+    let find = |kind: &[u8]| bytes.windows(4).position(|w| w == kind).unwrap() - 4;
+    let (moov, trak) = (find(b"moov"), find(b"trak"));
+    for at in [moov, trak] {
+        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let size = size + u32::try_from(edit.len()).unwrap();
+        bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    bytes.splice(trak + 8..trak + 8, edit);
+    bytes
 }
 
 fn transport_stream() -> Vec<u8> {
@@ -70,16 +91,18 @@ fn error_kind(result: Result<String, Failure>) -> String {
 /// the command line parsed, the file probed under the library's limits and
 /// the sections emitted.
 fn command_stdout(bytes: &[u8], name: &str) -> String {
+    command(bytes, name).ok().unwrap()
+}
+
+fn command(bytes: &[u8], name: &str) -> Result<String, Failure> {
     let command = COMMAND.map(str::to_owned);
     let options = ffprobe::args::parse(&command).unwrap();
     let mut source = BufferedSource::new(SliceSource::new(bytes));
     let mut probed =
-        ffprobe::probe_limited(&mut source, bytes.len() as u64, name, None, &edge_limits())
-            .ok()
-            .unwrap();
+        ffprobe::probe_limited(&mut source, bytes.len() as u64, name, None, &edge_limits())?;
     let mut out = Vec::new();
-    ffprobe::emit(&options, &mut probed, &mut out).ok().unwrap();
-    String::from_utf8(out).unwrap()
+    ffprobe::emit(&options, &mut probed, &mut out)?;
+    Ok(String::from_utf8(out).unwrap())
 }
 
 #[test]
@@ -92,6 +115,71 @@ fn ffprobe_prints_what_the_command_prints() {
         let value: Value = got.parse().unwrap();
         assert_eq!(value["format"]["filename"], name.as_str(), "{kind}");
         assert!(!value["streams"].as_array().unwrap().is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn ffprobe_prints_the_start_of_a_fragmented_cut() {
+    let bytes = fragmented_cut();
+    let got = document("ffprobe", &bytes, "").ok().unwrap();
+    assert_eq!(got, command_stdout(&bytes, "-"));
+    let value: Value = got.parse().unwrap();
+    assert_eq!(value["streams"][0]["start_pts"], -256);
+    assert_eq!(value["format"]["start_time"], "-0.020000");
+}
+
+#[test]
+fn ffprobe_ends_as_the_command_on_damaged_files() {
+    let audio = [
+        ("wav", standalone_audio::wave()),
+        ("flac", standalone_audio::flac()),
+    ];
+    let (mut documents, mut errors) = (0, 0);
+    for (kind, bytes) in files().into_iter().chain(audio) {
+        let step = bytes.len() / 200 + 1;
+        for at in (0..=bytes.len()).step_by(step) {
+            let cut = bytes[..at].to_vec();
+            let mut changed = bytes.clone();
+            if let Some(byte) = changed.get_mut(at) {
+                *byte ^= 0x55;
+            }
+            for damaged in [cut, changed] {
+                let got = document("ffprobe", &damaged, "{}");
+                assert_eq!(got, command(&damaged, "-"), "{kind} at {at}");
+                *if got.is_ok() {
+                    &mut documents
+                } else {
+                    &mut errors
+                } += 1;
+            }
+        }
+    }
+    assert!(documents > 100 && errors > 100, "{documents} {errors}");
+}
+
+#[test]
+fn ffprobe_shows_one_size_of_a_picture_that_the_file_states_twice() {
+    // A parameter set of 320x240 (Rec. ITU-T H.264 7.3.2.1).
+    let config = [
+        1, 66, 0, 30, 255, 225, 0, 8, 103, 66, 0, 30, 244, 10, 15, 200, 1, 0, 4, 104, 206, 60, 128,
+    ];
+    let video = common::visual_entry(b"avc1", &common::bx(b"avcC", &config));
+    let same = common::av_movie_of(video, common::aac_entry(), false);
+    let mut other = same.clone();
+    let entry = other.windows(4).position(|kind| kind == b"stsd").unwrap() + 16;
+    assert_eq!(other[entry..entry + 4], *b"avc1");
+    other[entry + 28..entry + 32].copy_from_slice(&[0x13, 0x57, 0x14, 0x23]);
+    let keys = |text: &str| {
+        let document: Value = serde_json::from_str(text).unwrap();
+        let video = document["streams"][0].as_object().unwrap().clone();
+        video.keys().cloned().collect::<Vec<_>>()
+    };
+    let [same, other] = [same, other].map(|file| document("ffprobe", &file, "").unwrap());
+    let document: Value = serde_json::from_str(&other).unwrap();
+    assert_eq!(document["streams"][0]["width"], 320);
+    assert_eq!(keys(&other), keys(&same));
+    for stated in ["other_sizes", "4951", "5155"] {
+        assert!(!other.contains(stated), "{stated} in {other}");
     }
 }
 

@@ -421,14 +421,8 @@ impl Options {
     /// Whether this asks for the whole format and stream sections as JSON,
     /// and nothing else.
     pub fn complete_json(&self) -> bool {
-        let mut complete = Selection::default();
-        complete.select_all(Sid::Format);
-        complete.select_all(Sid::Stream);
-        complete.select_bare(Sid::ProgramStreamDisposition);
-        complete.select_bare(Sid::ProgramStreamTags);
-        complete.finish();
         matches!(self.writer, Kind::Json { .. })
-            && self.selection == complete
+            && self.selection == Selection::format_and_streams()
             && self.select_streams.is_none()
             && !self.show_error
             && !self.style.units
@@ -470,9 +464,9 @@ fn is_option(arg: &str) -> bool {
     arg.starts_with('-') && arg != "-" && !arg[1..].starts_with(|c: char| c.is_ascii_digit())
 }
 
-/// `-v`: a level name or number, with `+`/`-` flags; checked, then
-/// ignored (nothing is logged).
-pub(crate) fn loglevel(value: &str) -> Result<(), Refusal> {
+/// `-v`: a level name or number, with `+`/`-` flags. The number of the level,
+/// or none where `value` states only flags.
+pub(crate) fn loglevel(value: &str) -> Result<Option<i64>, Refusal> {
     const LEVELS: [&str; 9] = [
         "quiet", "panic", "fatal", "error", "warning", "info", "verbose", "debug", "trace",
     ];
@@ -489,13 +483,20 @@ pub(crate) fn loglevel(value: &str) -> Result<(), Refusal> {
     }
     let level = rest.strip_prefix('+').unwrap_or(rest);
     if level.is_empty() {
-        return Ok(());
+        return Ok(None);
+    }
+    if let Some(place) = LEVELS.iter().position(|name| *name == level) {
+        return Ok(i64::try_from(place).ok().map(|place| place * 8 - 8));
     }
     let numeric = level.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let number = numeric.strip_prefix(['+', '-']).unwrap_or(numeric);
-    if LEVELS.contains(&level) || (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
-    {
-        Ok(())
+    if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) {
+        let size = number.parse::<i64>().unwrap_or(i64::MAX);
+        Ok(Some(if numeric.starts_with('-') {
+            -size
+        } else {
+            size
+        }))
     } else {
         Err(Refusal::Usage(format!("Invalid loglevel \"{value}\".")))
     }

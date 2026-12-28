@@ -9,6 +9,7 @@ use coreav_hevc::{
     native_rows::{OutputHeader, SinkCost},
 };
 
+use crate::share::{RECORD_BYTES, Shares};
 use crate::{check_deadline, codec_error, invalid, limit};
 
 pub(super) struct Output {
@@ -23,6 +24,7 @@ pub(super) struct Output {
     owner_bytes: usize,
     pub(super) pool: Arc<Pool>,
     slots: usize,
+    pub(super) shares: Shares,
 }
 
 impl Output {
@@ -49,6 +51,7 @@ impl Output {
             owner_bytes,
             pool: Arc::default(),
             slots: threads.clamp(1, 16) + 2,
+            shares: Shares::default(),
         })
     }
 
@@ -65,6 +68,7 @@ impl Output {
             .checked_mul(core::mem::size_of::<OutputFrame>())
             .and_then(|n| n.checked_add(self.pending_memory))
             .and_then(|n| n.checked_add(self.owner_bytes))
+            .and_then(|n| n.checked_add(self.shares.hidden()))
             .ok_or(limit("HEVC output memory overflow"))
     }
 
@@ -235,31 +239,38 @@ impl Output {
             chroma: Chroma::Cs420,
             depth: info.bit_depth as u8,
         };
-        self.pool.configure(
-            width,
-            height,
-            format,
+        let shared = sources.is_none() && self.shares.admits(info, |bytes| memory.fits(bytes));
+        let idle = if shared {
+            0
+        } else {
             bytes
                 .saturating_mul(self.slots as u64)
-                .min(self.limits.max_pending_bytes),
-            self.slots,
-        );
+                .min(self.limits.max_pending_bytes)
+        };
+        self.pool.configure(width, height, format, idle, self.slots);
         self.pool.pending(self.queued);
-        let mut pixels = self.pool.take(width, height, format)?;
-        let capacity = pixels.capacity_bytes();
-        memory
-            .reserve(
-                capacity
-                    .checked_sub(length)
-                    .ok_or(invalid("HEVC plane capacity"))?,
-            )
-            .map_err(codec_error)?;
-        let owned = capacity
+        let (pixels, owned) = if shared {
+            let extra = Shares::extra(info).ok_or(limit("HEVC output size overflow"))?;
+            memory.reserve(extra).map_err(codec_error)?;
+            (self.shares.placeholder(info)?, length + RECORD_BYTES)
+        } else {
+            let mut pixels = self.pool.take(width, height, format)?;
+            let capacity = pixels.capacity_bytes();
+            memory
+                .reserve(
+                    capacity
+                        .checked_sub(length)
+                        .ok_or(invalid("HEVC plane capacity"))?,
+                )
+                .map_err(codec_error)?;
+            if let Some(sources) = sources {
+                Self::fill_planes(info, sources, &mut pixels)?;
+            }
+            (pixels, capacity)
+        };
+        let owned = owned
             .checked_add(descriptors)
             .ok_or(limit("HEVC output capacity overflow"))?;
-        if let Some(sources) = sources {
-            Self::fill_planes(info, sources, &mut pixels)?;
-        }
         let vui = info.vui;
         let code = |value: Option<u32>| value.and_then(|n| u8::try_from(n).ok());
         let color = ColorInfo {
@@ -374,17 +385,26 @@ impl Output {
         let Pixels::Cpu(destination) = &mut entry.frame.pixels else {
             return Err(invalid("prepared HEVC frame is not on CPU"));
         };
-        if entry.frame.pts != picture.timestamp
-            || (
-                destination.width(),
-                destination.height(),
-                destination.format().depth(),
-            ) != (
-                picture.info.visible_width,
-                picture.info.visible_height,
-                picture.info.bit_depth as u8,
-            )
-        {
+        if entry.frame.pts != picture.timestamp {
+            return Err(invalid("prepared HEVC frame identity"));
+        }
+        if Shares::is_placeholder(destination) {
+            let planes = picture
+                .owner
+                .share()
+                .ok_or(invalid("HEVC samples are wider than their depth"))?;
+            *destination = self.shares.picture(picture.info, planes)?;
+            return Ok(());
+        }
+        if (
+            destination.width(),
+            destination.height(),
+            destination.format().depth(),
+        ) != (
+            picture.info.visible_width,
+            picture.info.visible_height,
+            picture.info.bit_depth as u8,
+        ) {
             return Err(invalid("prepared HEVC frame identity"));
         }
         Self::fill_planes(picture.info, picture.planes, destination)

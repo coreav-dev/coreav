@@ -923,6 +923,41 @@ fn the_ffprobe_format_span_leaves_out_text_that_ends_a_second_after_the_video() 
 }
 
 #[test]
+fn text_sets_the_ffprobe_format_start_less_than_a_second_before_the_video() {
+    for (empty, start) in [(999, 0), (1_000, 1_000_000), (1_500, 1_500_000)] {
+        let spec = Spec {
+            elst: Some(vec![(empty, -1), (160, 0)]),
+            ..Spec::default()
+        };
+        let mut data = movie(&spec);
+        let other = av_movie(b"mp4a");
+        let trak = other.windows(4).rposition(|w| w == b"trak").unwrap() - 4;
+        let moov = data.windows(4).rposition(|w| w == b"moov").unwrap() - 4;
+        data.extend_from_slice(&other[trak..]);
+        let size = (data.len() - moov) as u32;
+        data[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+        let soun = data.windows(4).rposition(|w| w == b"soun").unwrap();
+        data[soun..soun + 4].copy_from_slice(b"text");
+        let parsed = probe(
+            SliceSource::new(&data),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.ffprobe_format_start_micros(), Some(start), "{empty}");
+        let text = data.windows(4).rposition(|w| w == b"text").unwrap();
+        data[text..text + 4].copy_from_slice(b"soun");
+        let parsed = probe(
+            SliceSource::new(&data),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.ffprobe_format_start_micros(), Some(0));
+    }
+}
+
+#[test]
 fn an_open_ended_edit_before_the_first_fragment_cuts_nothing() {
     // The edit starts at media time 512; the fragments start at decode time
     // 1,024 (`tfdt`), after it, so no sample lies before the edit: the
