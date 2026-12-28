@@ -353,6 +353,78 @@ fn decode_broken(stream: &StreamConfig, aus: &[Au], threads: usize, stop: bool) 
     (frames, failed)
 }
 
+/// Packets whose slices fail give no picture either. However many follow each
+/// other, the pictures sent before them come out, those still being decoded
+/// and those that wait for their output alike.
+#[test]
+#[ignore = "needs ffmpeg"]
+fn packets_that_fail_drop_no_earlier_picture() {
+    let dir = std::env::temp_dir().join(format!("coreav-native-failing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let (stream, aus) = read(&fixture(&dir));
+    let size = length_size(&stream);
+    let (whole, failed) = decode_broken(&stream, &aus, 1, false);
+    assert_eq!((whole.len(), failed), (aus.len(), 0));
+    // A slice that ends before its header.
+    let mut data = vec![0; size];
+    *data.last_mut().expect("a length") = 1;
+    data.push(0x41);
+    let broken = Au {
+        data,
+        pts: -1,
+        keyframe: false,
+        ..aus[0].clone()
+    };
+    for at in 8..12 {
+        let mut mixed = aus.clone();
+        mixed.splice(at..at, std::iter::repeat_n(broken.clone(), 100));
+        for threads in [1, 2, 3, 8, 16] {
+            for run in 0..25 {
+                let (got, failed) = decode_broken(&stream, &mixed, threads, false);
+                assert!(failed > 0, "no packet failed");
+                assert!(
+                    got == whole,
+                    "{threads} threads, packet {at}, run {run}: {} frames",
+                    got.len()
+                );
+            }
+        }
+    }
+    // first_mb_in_slice 0, slice_type 5 and pic_parameter_set_id 5 (clause
+    // 7.3.3), which the stream does not have.
+    let sent = aus.len() / 4;
+    let mut lost = aus.clone();
+    for au in &mut lost[sent..] {
+        let mut at = 0;
+        while at + size < au.data.len() {
+            let length = au.data[at..at + size]
+                .iter()
+                .fold(0, |n, b| n << 8 | usize::from(*b));
+            let unit = &mut au.data[at + size..at + size + length];
+            if matches!(unit[0] & 31, 1 | 5) {
+                unit[1] = 0x98;
+                unit[2] = 0xc0 | unit[2] & 0x3f;
+            }
+            at += size + length;
+        }
+    }
+    let kept: Vec<_> = aus[..sent].iter().map(|au| Some(au.pts)).collect();
+    let mut want = whole;
+    want.retain(|(pts, _)| kept.contains(pts));
+    assert_eq!(want.len(), sent);
+    for threads in [1, 2, 3, 8, 16] {
+        for run in 0..100 {
+            let (got, _) = decode_broken(&stream, &lost, threads, false);
+            assert!(
+                got == want,
+                "{threads} threads, a lost parameter set, run {run}: {} frames",
+                got.len()
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 #[ignore = "needs ffmpeg"]
 fn a_broken_stream_gives_the_same_frames_whatever_the_thread_count() {

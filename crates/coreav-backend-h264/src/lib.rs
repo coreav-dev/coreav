@@ -54,8 +54,10 @@ pub type OneIdrAdmission = fn(OneIdrGeometry, &Limits) -> coreav_h264::Result<()
 /// for each picture the decoder decodes at once. A decoded picture waits
 /// for output behind at most a full decoded picture buffer (16 frames,
 /// Annex C.4.5.3), and with threads it comes out up to one picture per
-/// thread later still, so an older entry than this belongs to a picture the
-/// decoder skipped. A packet without a slice keeps no entry.
+/// thread later still, so with more entries than this some belong to packets
+/// that give no picture: their slices failed, or the decoder skipped them.
+/// Which ones is known once every packet sent is decoded. A packet without a
+/// slice keeps no entry.
 const MAX_PENDING_MARKS: usize = 64;
 
 /// How the native backend decodes.
@@ -503,9 +505,8 @@ impl NativeDecoder {
             // is no longer known is dropped rather than returned without
             // one: a caller picks its frame by timestamp, and a frame it
             // cannot place is not one it asked for. A packet's mark is
-            // kept until its picture comes out or until
-            // `MAX_PENDING_MARKS` later packets have been sent, which a
-            // picture cannot wait for.
+            // kept until its picture comes out, so only a second picture
+            // of a packet has none.
             let Some(mark) = self.take_mark(picture.mark()) else {
                 continue;
             };
@@ -697,8 +698,10 @@ impl Decoder for NativeDecoder {
             let mark = self.next_mark;
             self.next_mark = self.next_mark.wrapping_add(1);
             self.decoder.set_mark(mark);
-            while self.marks.len() >= MAX_PENDING_MARKS + self.threads {
-                self.marks.pop_front();
+            if self.marks.len() >= MAX_PENDING_MARKS + self.threads {
+                self.finish_sent();
+                let waiting: Vec<_> = self.decoder.waiting().collect();
+                self.marks.retain(|m| waiting.contains(&m.mark));
             }
             self.marks.push_back(Mark {
                 mark,

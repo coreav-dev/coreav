@@ -542,6 +542,15 @@ impl<K: Kernels> Decoder<K> {
         out
     }
 
+    /// The marks ([`Decoder::set_mark`]) of the pictures that wait for their
+    /// output. Once [`Decoder::settle`] succeeds and
+    /// [`Decoder::take_pictures`] has returned what was ready, no other mark
+    /// already set gives a picture.
+    pub fn waiting(&self) -> impl Iterator<Item = u64> + '_ {
+        let entries = self.dpb.entries.iter().filter(|e| e.needed_for_output);
+        entries.map(|e| e.picture.mark())
+    }
+
     /// The mark of the oldest picture still being decoded by a thread of
     /// its own, if there is one: what the NAL units of an earlier mark
     /// gave is known.
