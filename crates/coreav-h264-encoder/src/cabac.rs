@@ -567,7 +567,15 @@ impl Contexts {
 #[derive(Clone, Copy)]
 pub(super) struct MotionRates<'a>([Option<&'a [u32; 10]>; 2]);
 
-impl MotionRates<'_> {
+impl<'a> MotionRates<'a> {
+    /// The rates of each component's magnitudes up to the first that has a
+    /// suffix.
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    pub(super) fn rows(self) -> Option<[&'a [u32; 10]; 2]> {
+        let [a, b] = self.0;
+        Some([a?, b?])
+    }
+
     pub(super) fn rate(self, x: i32, y: i32) -> u32 {
         let [a, b] = self.0;
         mvd_row_rate(a, x) + mvd_row_rate(b, y)
