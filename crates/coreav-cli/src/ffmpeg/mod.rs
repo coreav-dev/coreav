@@ -3753,6 +3753,14 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         {
             Err(Refusal::not_native("an automatic copy across inputs above a limit").into())
         }
+        (
+            Err(WriteFailure::Rejected(Failure::Matroska(coreav_mkv::Error::LimitExceeded {
+                ..
+            }))),
+            None,
+        ) if matches!(job, Job::MatroskaOutput { .. }) => {
+            Err(Refusal::not_native("a copy into Matroska above a limit").into())
+        }
         (written, _) => Ok(written?),
     }
 }

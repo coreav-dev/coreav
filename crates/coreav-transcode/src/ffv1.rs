@@ -533,7 +533,8 @@ pub fn transcode<S: Source, W: Write>(
     let mut writer_limits = options.source.matroska_limits;
     writer_limits.max_index_bytes =
         checked(writer_limits.max_index_bytes.checked_sub(retained as u64))?;
-    if checked((count as u64).checked_mul(512))? > writer_limits.max_index_bytes
+    if checked((count as u64).checked_mul(coreav_mkv::write::PACKET_CHARGE))?
+        > writer_limits.max_index_bytes
         || count as u64 > writer_limits.max_block_work
     {
         return Err(Error::Limit);

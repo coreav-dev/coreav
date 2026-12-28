@@ -199,7 +199,7 @@ pub(super) fn isobmff<S: Source>(
             time_base: Rational::new(1, u64::from(t.timescale)).ok_or_else(overflow)?,
             offset,
             prefix: Vec::new(),
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         };
         if replacement.is_some() {
             tracks.push(track);
@@ -255,7 +255,6 @@ pub(super) fn isobmff<S: Source>(
                 },
                 dts_ns: dts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
         if d.codec == coreav_isobmff::Codec::Opus {
@@ -442,7 +441,7 @@ pub(super) fn matroska<S: Source>(
                 .ok_or_else(overflow)?,
             offset: Rational::from_int(0),
             prefix,
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         });
     }
     let scale = segment.timestamp_scale.max(1);
@@ -455,7 +454,7 @@ pub(super) fn matroska<S: Source>(
         let original = segment.tracks.get(p.track).ok_or_else(overflow)?;
         for t in tracks
             .iter_mut()
-            .filter(|t| t.index == original.stream_index && !t.replaced)
+            .filter(|t| t.index == original.stream_index && t.data == Data::Source)
         {
             if p.block_additions.is_some() {
                 return Err(unsupported("Matroska block additions in copied output"));
@@ -514,7 +513,6 @@ pub(super) fn matroska<S: Source>(
                 },
                 dts_ns: pts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
     }
