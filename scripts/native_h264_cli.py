@@ -197,6 +197,30 @@ def native_facts(ffprobe, path):
     return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
 
 
+def clock_facts(ffprobe, path):
+    """`container_facts` with every time in seconds, for an output whose clock
+    is the frame rate instead of the Matroska source's milliseconds."""
+    facts = container_facts(ffprobe, path)
+    clocks = {stream['index']: Fraction(stream['time_base']) for stream in facts['streams']}
+    for item in (*facts['streams'], *facts['packets']):
+        for field in ('time_base', 'duration_ts', 'start_pts', 'duration' if 'stream_index' in item else ''):
+            item.pop(field, None)
+    facts['presentation'] = {index: [time * clocks[index] for time in times]
+                             for index, times in facts['presentation'].items()}
+    return facts
+
+
+def oracle_clock(tools, command, output):
+    """Requires the MP4 clock, frame times and rates that the pinned FFmpeg
+    gives the same command."""
+    reference = output.with_name(output.stem + '.oracle' + output.suffix)
+    run([tools.ffmpeg, '-v', 'error', *command[:-1], reference])
+    actual, expected = (container_facts(tools.ffprobe, path) for path in (output, reference))
+    same(actual['presentation'], expected['presentation'], f'{output.name}/oracle presentation clock')
+    for field in ('time_base', 'r_frame_rate', 'avg_frame_rate', 'duration'):
+        same(actual['streams'][0][field], expected['streams'][0][field], f'{output.name}/oracle {field}')
+
+
 def unshaped_facts(ffprobe, path):
     """The facts of a file that a corrected pixel shape leaves alone: what
     ffprobe reports, with the times and bytes of every packet, an MP4 file's
@@ -753,8 +777,12 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
         axes.append((label, path, rate, ['-c:a', 'copy', '-fps_mode', 'passthrough']))
     axes.append(('mapped-audio-copy', audio_sources[0][1], Fraction(30),
                  ['-map', '0:v:0', '-map', '0:a:0', '-c:a', 'copy', '-fps_mode', 'passthrough']))
+    own_clock = {mkv_source: lambda path: clock_facts(tools.ffprobe, path)}
     for label, path, rate, extra in axes:
-        native(['-i', path, '-c:v:0', 'libx264', *extra, root / f'axis-{label}.mp4'], 'source-audio-selection', label)
+        command = ['-i', path, '-c:v:0', 'libx264', *extra, root / f'axis-{label}.mp4']
+        native(command, 'source-audio-selection', label, own_clock.get(path))
+        if path in own_clock:
+            oracle_clock(tools, command, command[-1])
         cases.append((f'axis-{label}', path, rate, Fraction(1), 18, 34, 4, extra, True))
 
     def probe(path, selection='v:0', hashes=False):
@@ -771,7 +799,7 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
             case = f'matroska/{label}/threads-{threads}'
             peer = root / f'mkv-{label}-{threads}.mp4'
             command = ['-i', path, '-c:v', 'libx264', *extra, '-threads', threads]
-            native([*command, peer], 'matroska-peer', f'{label}-threads-{threads}')
+            native([*command, peer], 'matroska-peer', f'{label}-threads-{threads}', own_clock.get(path))
             output = peer.with_suffix('.mkv')
             try:
                 run([args.candidate, '--native-h264-encoder', 'ffmpeg', *command, output], env=native_only)
@@ -923,9 +951,9 @@ def verify(args):
             reshapes.append(current.name)
         return found
 
-    def native(command, group, label):
+    def native(command, group, label, clock=None):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
-                    group=group, label=label, groups=baseline_groups, facts=facts)
+                    group=group, label=label, groups=baseline_groups, facts=clock or facts)
         if encoder_changed:
             same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
 
