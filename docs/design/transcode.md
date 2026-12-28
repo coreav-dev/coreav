@@ -1808,7 +1808,7 @@ no such track, so these commands are refused too.
 
 A failed libx264 encode of one Matroska file goes to the fallback, because
 frames that were refused before are now decoded. An output to Matroska of more
-packets than the writer's index holds (262,144, video and sound together) goes
+packets than the writer's index holds (1,048,573, video and sound together) goes
 there before the video is encoded.
 
 Differences from the pinned FFmpeg that remain:

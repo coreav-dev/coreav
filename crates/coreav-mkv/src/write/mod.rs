@@ -216,3 +216,8 @@ pub struct Tag {
 /// tracks, retained track metadata, packet bytes, layout/index bytes and
 /// packet count (`max_block_work`).
 pub type WriteLimits = Limits;
+
+/// What each packet counts against `max_index_bytes`: the [`Packet`], the
+/// layout that [`plan`] makes of it, and what the caller keeps to find its
+/// payload.
+pub const PACKET_CHARGE: u64 = 256;

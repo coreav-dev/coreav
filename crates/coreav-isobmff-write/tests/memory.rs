@@ -14,11 +14,13 @@ mod common;
 
 use common::fragments::{Fragmented, Track};
 use coreav_counting_alloc::{Counters, CountingAllocator, measure, report};
-use coreav_isobmff::{Allowlist, BufferedSource, Limits, MAX_READ, Rational, Source};
+use coreav_isobmff::{Allowlist, BufferedSource, Limits, MAX_READ, Rational, SliceSource, Source};
+use coreav_isobmff_write::mkv_output::{OutputOptions, write_output};
 use coreav_isobmff_write::{
-    AudioChoice, ClipOptions, HeaderMetadata, SplitAt, SplitOptions, TrackChoice, VideoChoice,
-    clip_mp4, extract_audio, split_mp4,
+    AudioChoice, ClipOptions, HeaderMetadata, Replacements, SplitAt, SplitOptions, TrackChoice,
+    VideoChoice, clip_mp4, extract_audio, split_mp4,
 };
+use coreav_mkv::write::{self, CodecId, Display, Flags, Media, Options, Packet, plan};
 use std::io::{self, Write};
 
 #[global_allocator]
@@ -225,5 +227,131 @@ fn stream_copy_memory_does_not_follow_the_file_size() {
             fat.peak_bytes,
             thin.peak_bytes
         );
+    }
+}
+
+/// Copies `tracks` into Matroska and that copy into another, and returns the
+/// packets of each and the memory that each copy grew by.
+fn matroska(tracks: &[Track], fragments: u64) -> [Measured; 2] {
+    let packets = fragments * tracks.iter().map(|t| u64::from(t.samples)).sum::<u64>();
+    let limits = coreav_mkv::Limits {
+        max_index_bytes: 4 << 30,
+        ..Default::default()
+    };
+    let copy = |source: &mut dyn Source, matroska_source, out: &mut dyn Write| {
+        let options = OutputOptions {
+            matroska_source,
+            doc_type: coreav_mkv::DocType::Matroska,
+            streams: None,
+            metadata: None,
+            origin: Rational::from_int(0),
+            unknown_shape: false,
+        };
+        let replacements = Replacements::<SliceSource<'_>> {
+            video: None,
+            audio: None,
+        };
+        let (written, counters) = measure(|| {
+            write_output(
+                source,
+                &options,
+                &Limits::default(),
+                &limits,
+                replacements,
+                out,
+            )
+        });
+        written.unwrap();
+        counters
+    };
+    let mut source = BufferedSource::new(Fragmented::new(tracks, fragments));
+    let mut first = Vec::with_capacity(packets as usize * 64);
+    let iso = copy(&mut source, false, &mut first);
+    let mut source = SliceSource::new(&first);
+    let mkv = copy(&mut source, true, &mut Sink::default());
+    [(packets, iso), (packets, mkv)]
+}
+
+/// The layout is dearest where each packet is a keyframe with a cluster and a
+/// seek point of its own, late times and a track number of two bytes.
+#[test]
+fn the_dearest_matroska_layout_stays_within_its_charge() {
+    let track = write::Track {
+        codec: CodecId::Vp8,
+        private: Vec::new(),
+        media: Media::Video {
+            width: 16,
+            height: 16,
+            colour: Default::default(),
+            interlaced: 0,
+            field_order: 0,
+            display: Display::Encoded,
+        },
+        default_duration_ns: None,
+        codec_delay_ns: 0,
+        seek_pre_roll_ns: 0,
+        language: "und".into(),
+        name: None,
+        flags: Flags::default(),
+    };
+    let tracks = vec![track; 200];
+    for (timestamp_scale_ns, start) in [(1_000_000, 9_000_000_000_000_000_000), (1, 1 << 62)] {
+        for count in [65_537, 131_073, 161_400] {
+            let packets: Vec<_> = (0..count)
+                .map(|i| Packet {
+                    track: i.min(tracks.len() - 1),
+                    pts_ns: start + i as i64 * 1_000_000,
+                    duration_ns: Some(1_000_000),
+                    size: 1,
+                    keyframe: true,
+                    invisible: false,
+                    discard_padding_ns: None,
+                })
+                .collect();
+            let options = Options {
+                timestamp_scale_ns,
+                ..Options::default()
+            };
+            let limits = coreav_mkv::Limits::default();
+            let (made, counters) = measure(|| plan(&tracks, &packets, options, &limits));
+            made.unwrap();
+            let held = size_of::<Packet>() + size_of::<u64>();
+            let each = counters.peak_bytes.div_ceil(count as u64) + held as u64;
+            println!("scale {timestamp_scale_ns}: {count} packets, {each} bytes each");
+            assert!(counters.calls() > 0, "measured nothing");
+            assert!(each <= coreav_mkv::write::PACKET_CHARGE, "{counters}");
+        }
+    }
+}
+
+/// The writer counts [`coreav_mkv::write::PACKET_CHARGE`] bytes a packet
+/// against `max_index_bytes`. The counts of packets lie just past those at
+/// which a growing list is copied into one of twice its size.
+#[test]
+fn a_matroska_copy_holds_no_more_than_its_packets_count() {
+    let video = Track {
+        size: 8,
+        ..Track::H264
+    };
+    let keys = Track { gop: 1, ..video };
+    for (name, tracks) in [
+        ("video", vec![video]),
+        ("keyframes", vec![keys]),
+        ("two", vec![keys, video]),
+        ("keyframes-twice", vec![keys, keys]),
+    ] {
+        for fragments in [1640, 2100, 3277, 6554] {
+            for (source, (packets, counters)) in
+                ["mp4", "mkv"].iter().zip(matroska(&tracks, fragments))
+            {
+                let each = counters.peak_bytes / packets;
+                println!("{name}/{source}: {packets} packets, {each} bytes each");
+                assert!(counters.calls() > 0, "{name}/{source}: measured nothing");
+                assert!(
+                    each <= coreav_mkv::write::PACKET_CHARGE,
+                    "{name}/{source}: {counters}"
+                );
+            }
+        }
     }
 }
