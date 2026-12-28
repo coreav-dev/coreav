@@ -277,6 +277,10 @@ def state(given, features, system):
     return out
 
 
+def sources():
+    return sorted([*ROOT.glob('crates/*/tests/*.rs'), *ROOT.glob('crates/*/tests/*/main.rs')])
+
+
 def crate(path):
     return ROOT / 'crates' / path.relative_to(ROOT / 'crates').parts[0]
 
@@ -329,23 +333,23 @@ def unrun(files, all_commands):
 
 class EveryTestRuns(unittest.TestCase):
     def setUp(self):
-        self.files = sorted([*ROOT.glob('crates/*/tests/*.rs'), *ROOT.glob('crates/*/tests/*/main.rs')])
+        self.files = sources()
         texts = {path.name: path.read_text() for path in (ROOT / '.github/workflows').glob('*.yml')}
         self.unread = []
         self.commands = [command for name in sorted(automatic(texts)) for command in commands(texts[name], self.unread)]
 
-    def missing(self, source, workflow, read=True):
-        """What `unrun` returns for a `cases.rs` with that source in a crate `demo`."""
+    def missing(self, source, workflow, read=True, name='crates/demo/tests/cases.rs'):
+        """What `unrun` returns for a test file with that source in a crate `demo`."""
         with tempfile.TemporaryDirectory() as root, unittest.mock.patch.dict(globals(), ROOT=pathlib.Path(root)):
-            for file, text in (('test-support/oracle-dependent.json', '{"crates/demo/tests/cases.rs": ["needs_ffmpeg"]}'),
+            for file, text in (('test-support/oracle-dependent.json', json.dumps({name: ['needs_ffmpeg']})),
                                ('crates/demo/Cargo.toml', '[package]\nname = "demo"\n[features]\nextra = []'),
-                               ('crates/demo/tests/cases.rs', source)):
+                               (name, source)):
                 (ROOT / file).parent.mkdir(parents=True, exist_ok=True)
                 (ROOT / file).write_text(text)
             unread = []
-            out = unrun([ROOT / 'crates/demo/tests/cases.rs'], list(commands(workflow, unread)))
+            out = unrun(sources(), list(commands(workflow, unread)))
             self.assertEqual(not unread, read, (unread, workflow))
-            return [entry.removeprefix('crates/demo/tests/cases.rs').removeprefix(': ') for entry in out]
+            return [entry.removeprefix(name).removeprefix(': ') for entry in out]
 
     def workflow(self, step, runner='ubuntu-24.04', job=''):
         return f'\njobs:\n  one:\n    runs-on: {runner}\n{job}    steps:\n      - run: echo\n      - {step}\n'
@@ -363,6 +367,9 @@ class EveryTestRuns(unittest.TestCase):
             self.assertEqual(self.missing(source, self.workflow(f'run: cargo test {arguments}')), missing, arguments)
         self.assertEqual(self.missing(source, self.workflow('run: python3 -I scripts/oracle_free.py cargo test -p demo')), last)
         self.assertEqual(self.missing(source, self.workflow('run: >-\n          cargo test -p demo\n          inner')), last)
+        for test, missing in ('cases', []), ('main', ['']):
+            workflow = self.workflow(f'run: cargo test -p demo --test {test}')
+            self.assertEqual(self.missing(source, workflow, name='crates/demo/tests/cases/main.rs'), missing, test)
         with self.assertRaises(ValueError):
             list(tests('#[test]\nunsafe fn d() {}\n'))
 
@@ -402,8 +409,9 @@ class EveryTestRuns(unittest.TestCase):
         call = '\njobs:\n  one:\n    uses: ./.github/workflows/%s.yml\n'
         self.assertEqual(automatic({
             'a.yml': 'on: [pull_request]' + call % 'b', 'b.yml': 'on:\n  workflow_call:' + call % 'c',
-            'c.yml': 'on:\n  workflow_call:\njobs:\n', 'd.yml': 'on:\n  workflow_dispatch:' + call % 'e',
-            'e.yml': 'on:\n  workflow_call:\njobs:\n'}), {'a.yml', 'b.yml', 'c.yml'})
+            'c.yml': 'on:\n  workflow_call:\njobs:\n',
+            'f.yml': 'on: push' + call.replace('one:', 'one:\n    if: false') % 'e', 'd.yml': 'on:\n  workflow_dispatch:' + call % 'e',
+            'e.yml': 'on:\n  workflow_call:\njobs:\n'}), {'a.yml', 'b.yml', 'c.yml', 'f.yml'})
 
     def test_every_test_runs_in_a_workflow(self):
         self.assertGreater(len(self.files), 100)
