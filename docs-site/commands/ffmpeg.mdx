@@ -315,7 +315,7 @@ The picture is converted to BT.601 with limited range, as FFmpeg does. Converted
 
 Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been read, a failure of the encoder ends the command with exit status 1, because the pipe cannot be read again.
 
-Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once without a file. On Windows, Ctrl-C ends the command at once.
+Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once: no finished file is written, and temporary files named `.NAME.coreav-PID.part` and `.NAME.coreav-PID.spool` can stay beside the output. On Windows, Ctrl-C ends the command at once.
 
 ### Raw signed-16 input
 

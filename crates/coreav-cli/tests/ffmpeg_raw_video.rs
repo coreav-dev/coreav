@@ -14,6 +14,7 @@ mod encoded_mp4;
 
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -372,7 +373,7 @@ fn script(dir: &Path, name: &str, text: &str) -> PathBuf {
 }
 
 #[test]
-fn a_later_signal_ends_the_command_at_once_and_leaves_nothing() {
+fn a_later_signal_ends_the_command_at_once_and_deletes_nothing() {
     let fixture = Fixture::new("raw-video-two-signals");
     let dir = &fixture.0;
     let encoder = script(dir, "encoder", "cat > /dev/null; sleep 100");
@@ -380,14 +381,17 @@ fn a_later_signal_ends_the_command_at_once_and_leaves_nothing() {
     std::fs::write(dir.join("out.mp4"), "kept").unwrap();
     let (mut child, _pipe) = live(dir, &input, &encoder);
     until(|| !temporaries(dir).is_empty());
+    let unrelated = dir.join(format!(".notes.coreav-{}.backup", child.id()));
+    std::fs::write(&unrelated, "unrelated").unwrap();
     signal(&child, "-INT");
     std::thread::sleep(Duration::from_millis(700));
     assert!(child.try_wait().unwrap().is_none());
     let sent = Instant::now();
     signal(&child, "-INT");
-    assert_eq!(ended(&mut child), Some(255));
+    assert_eq!(ended(&mut child), None);
     assert!(sent.elapsed() < Duration::from_secs(10));
-    assert_eq!(temporaries(dir), [""; 0]);
+    assert_eq!(child.wait().unwrap().signal(), Some(2));
+    assert_eq!(std::fs::read(unrelated).unwrap(), b"unrelated");
     assert_eq!(std::fs::read(dir.join("out.mp4")).unwrap(), b"kept");
 }
 

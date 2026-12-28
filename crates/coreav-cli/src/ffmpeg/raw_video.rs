@@ -102,7 +102,7 @@ pub(super) fn write(
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let read = |error| WriteFailure::Rejected(Failure::io(error));
-    interrupt::arm(Some(path)).map_err(read)?;
+    interrupt::arm().map_err(read)?;
     let mut input = Live(if piped {
         standard_input().map_err(read)?
     } else {

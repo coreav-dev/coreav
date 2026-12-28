@@ -1820,10 +1820,12 @@ pipe for as long as it runs.
 first SIGINT or SIGTERM then ends the input like the end of the pipe: whole
 frames are encoded, a part of one is left out, and the exit status is 255,
 as FFmpeg's. FFmpeg does this only when the writer writes or closes the
-pipe, CoreAV at once. A signal more than half a second later removes the
-temporary files and ends the process. One within that time counts as the
-same request, because `timeout` of GNU coreutils sends two. Without a whole
-frame no file is written, where FFmpeg writes one without video. The handler
+pipe, CoreAV at once. A signal more than half a second later has its default
+effect: it ends the process, and the temporary files `.NAME.coreav-PID.part`
+and `.NAME.coreav-PID.spool` can stay beside the output. One within that time
+counts as the same request, because `timeout` of GNU coreutils sends two.
+Without a whole frame no file is written, where FFmpeg writes one without
+video. The handler
 comes from the `signal-hook` crate, because this crate forbids `unsafe`.
 Other signals, and signals on Windows, keep their effect.
 
