@@ -146,7 +146,9 @@ class GeneratedRecords(unittest.TestCase):
             size = int.from_bytes(data[at - 4:at], 'big')
             with self.subTest(job=record['job'], source=record['source']):
                 self.assertEqual(self.judge(record, data), [])
-            for name, place, new in (('title', at + 22, b'#'), ('start', at + 18, b'\1'), ('count', at + 12, b'\0'),
+            for name, place, new in (('version', at + 4, b'\0'), ('flags', at + 7, b'\1'),
+                                     ('reserved', at + 11, b'\1'), ('title', at + 22, b'#'),
+                                     ('start', at + 18, b'\1'), ('count', at + 12, b'\0'),
                                      ('box', at, b'free')):
                 with self.subTest(job=record['job'], source=record['source'], fault=name):
                     changed = bytearray(data)
@@ -154,6 +156,10 @@ class GeneratedRecords(unittest.TestCase):
                     changed[place:place + len(new)] = new
                     self.assertTrue(self.judge(record, changed))
             self.assertGreater(size, 22)
+        # A cut after the last chapter has none, in both programs.
+        self.assertEqual(checker.nero_problems(None, None, 0, True), [])
+        self.assertTrue(checker.nero_problems(None, (b'', [(0, b'one')]), 0, True))
+        self.assertTrue(checker.nero_problems((b'', [(0, b'one')]), None, 0, True))
 
     def test_chapters_of_equal_size_beside_a_timecode(self):
         with tempfile.TemporaryDirectory() as temporary:

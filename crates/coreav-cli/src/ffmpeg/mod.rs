@@ -3313,7 +3313,8 @@ fn is_chapter_track(stream: &Stream) -> bool {
 
 /// `selected` without the chapter tracks that an MP4 copy selects: the
 /// output's own track has their chapters. They stay where that track would lack
-/// some, as those of a second track or input, where nothing else is selected, or
+/// some, as those of a second track or input, where the track is mapped twice,
+/// where nothing else is selected, or
 /// where a codec option names another stream by its place after them.
 fn without_chapter_tracks(
     command: &Command,
@@ -3341,7 +3342,7 @@ fn without_chapter_tracks(
         *codec == Some(Codec::Copy) && source.streams.iter().any(|s| std::ptr::eq(s, *stream))
     });
     let (kept, wanted): (Vec<_>, Vec<_>) = others.into_iter().unzip();
-    if copied && !kept.is_empty() && codecs(command, &kept) == wanted {
+    if copied && tracks.len() <= 1 && !kept.is_empty() && codecs(command, &kept) == wanted {
         kept.iter().map(|(i, _)| *i).collect()
     } else {
         selected
@@ -4219,6 +4220,11 @@ mod tests {
         for (maps, reports, expected) in [
             ("-map 0", vec![report(1, false)], vec![0]),
             ("-map 0", vec![report(1, true)], vec![0, 1]),
+            (
+                "-map 0:v -map 0:1 -map 0:1",
+                vec![report(1, false)],
+                vec![0, 1, 1],
+            ),
             ("-map 0", vec![report(2, false)], vec![0, 1, 2]),
             ("-map 0:v -map 0:2", vec![report(2, false)], vec![0, 2]),
             ("-map 0", vec![report(1, false), report(1, false)], vec![0]),

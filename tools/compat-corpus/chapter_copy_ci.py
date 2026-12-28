@@ -75,7 +75,7 @@ def tracks(ffprobe, path):
 
 def nero_list(path):
     """The start in seconds and the title of each chapter in the movie's Nero
-    list, and None without one."""
+    list, after its version, flags and reserved bytes. None without a list."""
     data = Path(path).read_bytes()
     at, end = 0, len(data)
     for name in (b'moov', b'udta', b'chpl'):
@@ -83,21 +83,23 @@ def nero_list(path):
         if not found:
             return None
         at, end = found[0] + 8, found[1]
-    count, at, listed = data[at + 8], at + 9, []
+    header, count, at, listed = data[at:at + 8], data[at + 8], at + 9, []
     for _ in range(count):
         size = int.from_bytes(data[at + 8:at + 9], 'big')
         listed.append((Fraction(int.from_bytes(data[at:at + 8], 'big'), 10**7), data[at + 9:at + 9 + size]))
         at += 9 + size
-    return listed if at == end else [*listed, (Fraction(0), data[at:end])]
+    return header, listed if at == end else [*listed, (Fraction(0), data[at:end])]
 
 
 def nero_problems(ours, theirs, lead, required):
-    if ours is None and not required:
+    if ours is None and (theirs is None or not required):
         return []
-    if ours is None or theirs is None or [title for _, title in ours] != [title for _, title in theirs]:
+    fields, starts = zip(*((nero and (nero[0], [title for _, title in nero[1]]),
+                            [start for start, _ in nero[1]] if nero else []) for nero in (ours, theirs)))
+    if fields[0] != fields[1]:
         return [f'Nero list: {ours}, ffmpeg {theirs}']
     return [f'Nero list start {n}: {float(a)}, ffmpeg {float(b)} and {float(lead):.6f} s before the range'
-            for n, ((a, _), (b, _)) in enumerate(zip(ours, theirs)) if abs(a - (b + lead if n else 0)) > ROUNDED]
+            for n, (a, b) in enumerate(zip(*starts)) if abs(a - (b + lead if n else 0)) > ROUNDED]
 
 
 def samples(path, position):

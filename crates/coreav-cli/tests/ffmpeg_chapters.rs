@@ -239,9 +239,11 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         ("short.mp4", "-c copy", "mp4", 1),
         ("short.mp4", "-t 1.9 -c copy", "mp4", 1),
         ("short_late.mp4", "-t 1.9 -c copy", "mp4", 1),
+        ("-t 1.9 -i short_late.mp4", "-c copy", "mp4", 4),
         ("first.mp4", "-vn", "wav", 1),
     ] {
-        let case = format!("-v error -y -i {inputs} {options}");
+        let input = if inputs.starts_with('-') { "" } else { "-i " };
+        let case = format!("-v error -y {input}{inputs} {options}");
         let result = Command::new(coreav)
             .arg("ffmpeg")
             .args(case.split(' '))
