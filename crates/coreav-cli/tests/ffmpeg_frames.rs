@@ -1632,6 +1632,39 @@ fn a_window_that_ends_by_its_start_writes_nothing_as_in_the_pinned_ffmpeg() {
     }
 }
 
+/// The window is read before the output's options can send the command to the
+/// fallback, here a duration that is no whole number of samples.
+#[test]
+fn an_empty_window_beside_a_part_of_a_sample_runs_no_ffmpeg() {
+    let Some(f) = fixture("empty-window-pcm") else {
+        return;
+    };
+    let mut tone = Command::new(f.oracle.ffmpeg());
+    tone.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("sine=frequency=440:sample_rate=48000:duration=2")
+        .args(["-c:a", "flac", "-strict", "-2"])
+        .arg(f.dir.join("tone.mp4"));
+    checked(&mut tone);
+    let kept = f.dir.join("kept.wav");
+    let run = |command: &mut Command| {
+        std::fs::write(&kept, "kept").unwrap();
+        let ended = command
+            .current_dir(&f.dir)
+            .args(["-v", "error", "-y", "-to", "0", "-i", "tone.mp4"])
+            .args(["-t", "0.000001", "kept.wav"])
+            .output()
+            .unwrap();
+        assert!(std::fs::read(&kept).unwrap() == b"kept", "{command:?}");
+        ended.status.code()
+    };
+    let oracle = f.oracle.ffmpeg();
+    assert_eq!(run(&mut Command::new(oracle)), Some(234));
+    let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .arg("ffmpeg")
+        .env("COREAV_FALLBACK", oracle));
+    assert_eq!(native, Some(2));
+}
+
 /// An H.264 stream that states one frame a second, but whose frames are
 /// closer together before a long gap: the gap is filled at the stated rate.
 #[test]

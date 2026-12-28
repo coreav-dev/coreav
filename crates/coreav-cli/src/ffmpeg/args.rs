@@ -455,23 +455,6 @@ impl Command {
         }
         Ok(threads)
     }
-
-    /// Fails as `ffmpeg` does where a `-to` without a `-t` ends no later than
-    /// the `-ss` on the same side of `-i`, whatever the output is.
-    pub(super) fn windows_end_after_they_start(&self) -> Result<(), Refusal> {
-        for (start, duration, until) in [
-            (self.input_seek, self.input_duration, self.input_until),
-            (self.seek, self.duration, self.until),
-        ] {
-            let start = whole_micros(start.unwrap_or(Rational::from_int(0)));
-            if duration.is_none()
-                && until.is_some_and(|until| start.checked_lt(whole_micros(until)) == Some(false))
-            {
-                return Err(usage("-to value smaller than -ss; aborting."));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// What `-map_metadata` asks of the output's metadata.
@@ -1006,6 +989,16 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
             _ => group.push((arg, value)),
         }
     }
+    for (_, options) in &inputs {
+        window_ends_after_it_starts(options)?;
+    }
+    for (output, options) in &outputs {
+        window_ends_after_it_starts(options)?;
+        // Without `-y`, `ffmpeg` ends here with success and reads no later output.
+        if !yes && std::path::Path::new(&file_path(output)).exists() {
+            break;
+        }
+    }
     if !group.is_empty() {
         return Err(Refusal::not_native("an option after the last output file"));
     }
@@ -1017,6 +1010,26 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
         null: false,
         level,
     })
+}
+
+/// Fails as `ffmpeg` does before it opens the file of these options, when their
+/// `-to`, without a `-t`, is no later than their `-ss`. Times that
+/// [`parse_duration`] does not read are left to what reads the options next.
+fn window_ends_after_it_starts(options: &Group) -> Result<(), Refusal> {
+    let last = |name: &str| {
+        let mut values = options.iter().rev().filter(|(option, _)| *option == name);
+        values.next().and_then(|(_, value)| *value)
+    };
+    let micros = |text: &str| parse_duration(text).ok().map(whole_micros);
+    let start = last("-ss").map_or(Some(Rational::from_int(0)), micros);
+    let until = last("-to").and_then(micros);
+    let empty = start
+        .zip(until)
+        .is_some_and(|(start, until)| start.checked_lt(until) == Some(false));
+    if empty && last("-t").is_none() {
+        return Err(usage("-to value smaller than -ss; aborting."));
+    }
+    Ok(())
 }
 
 /// The validated input probes of a command without output files.
@@ -2513,6 +2526,36 @@ mod tests {
             c.codecs,
             vec![(Spec::Kind(Kind2::Audio, None), Codec::Copy)]
         );
+    }
+
+    #[test]
+    fn an_empty_window_fails_before_anything_else_is_read() {
+        let empty = |text: &str| matches!(parse_outputs(&args(text)), Err(Refusal::Usage(m)) if m.starts_with("-to value"));
+        for text in [
+            "-to 0 -i in.mp4 out.y4m",
+            "-i in.mp4 -ss 1 -to 1.0000009 out.y4m",
+            "-ss 1:00 -to 60 -i in.mp4 out.y4m",
+            "-to 2 -to 1 -ss 1 -i in.mp4 out.y4m",
+            "-i in.mp4 a.mp4 -to 0 b.mp4",
+            "-i in.mp4 -to 0 a.mp4 b.mp4",
+            "-i a.mp4 -to 0 -i b.mp4 out.mp4",
+            "-to 0 -i pipe:0 -vf scale=2:2 -c:v libx264 out.mp4",
+            "-to 0 -i in.mp4",
+        ] {
+            assert!(empty(text), "{text}");
+        }
+        for text in [
+            "-i in.mp4 -ss 1 -to 1.000001 out.y4m",
+            "-i in.mp4 -ss 1 -to 1 -t 1 out.y4m",
+            "-to 0 -to 1 -i in.mp4 out.y4m",
+            "-ss 1 -i in.mp4 -to 1 out.y4m",
+            "-i in.mp4 out.y4m -to 0",
+            "-to 0 -i in.mp4 -h",
+            "-to 0 -i in.mp4 -af volume=2 out.wav",
+            "-ss -1 -to 0 -i in.mp4 out.y4m",
+        ] {
+            assert!(!empty(text), "{text}");
+        }
     }
 
     #[test]
