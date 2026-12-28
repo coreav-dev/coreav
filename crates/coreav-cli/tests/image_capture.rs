@@ -43,6 +43,7 @@ fn capture() -> Result<(), String> {
         coreav_cli::ffmpeg::Stop::Failed(failure) => {
             format!("image capture failed: {}", failure.to_json())
         }
+        coreav_cli::ffmpeg::Stop::Interrupted => "image capture interrupted".to_owned(),
     })?;
     Ok(())
 }
