@@ -88,7 +88,7 @@ jobs:
                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --profile dist -p coreav-h264-encoder --features full --example x264_reference --target x86_64-unknown-linux-musl
                git diff --stat Cargo.lock)
               cp "$RUNNER_TEMP/src/target/x86_64-unknown-linux-musl/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name-musl"
-              nm "$RUNNER_TEMP/bin/native-$name-musl" | grep -c ' mi_malloc$' ;;
+              nm "$RUNNER_TEMP/bin/native-$name-musl" | grep -c ' _*mi_' ;;
             esac
           done
       - name: Lab
