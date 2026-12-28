@@ -953,9 +953,7 @@ fn first_decoded(
         None => (0, 0),
     };
     let found = |packet: &StreamPacket| {
-        let after = indexed.partition_point(|r| r.bytes.start <= packet.offset);
-        let range = indexed.get(..after).and_then(<[_]>::last);
-        let range = range.filter(|r| r.bytes.contains(&packet.offset));
+        let range = IndexedRange::holding(indexed, packet.offset);
         range.is_none_or(|range| {
             let time = ticks(range.time, video.time_base);
             time.and_then(|time| time.checked_add(index_shift))
