@@ -788,14 +788,27 @@ impl Encoder {
     }
 
     /// The most B pictures the run being held may reach when the next
-    /// picture changed by `change`.
+    /// picture changed by `change`: none right after a kept flash. Clause
+    /// 8.2.4.2.3 puts that long-term reference picture last in list 0, but
+    /// VideoToolbox's software decoder predicts a B picture from it when it is
+    /// the nearest earlier one in output order.
     fn longest(&self, change: Change) -> usize {
+        if self.after_flash() {
+            return 0;
+        }
         let most = self.b_pictures();
         if self.moves(change) {
             self.run.min(most)
         } else {
             most
         }
+    }
+
+    /// Whether the first picture that waits, or the next one when none does,
+    /// follows a kept flash.
+    fn after_flash(&self) -> bool {
+        let first = self.frames - self.held.len() as u64;
+        self.long.as_ref().is_some_and(|(_, at)| at + 1 == first)
     }
 
     /// Whether `picture` breaks from the last reference picture and costs

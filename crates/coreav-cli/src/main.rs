@@ -1214,6 +1214,7 @@ fn run_transcode(
         constraints: coreav_transcode::encoder::Constraints::default(),
         scale,
         crop: None,
+        asked_size: None,
         no_audio: args.audio == "none",
         audio_streams: None,
         left_out_covers: Vec::new(),

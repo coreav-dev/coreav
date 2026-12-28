@@ -596,19 +596,39 @@ fn hadamard2([a, b, c, d]: [i64; 4]) -> [i64; 4] {
     [a + b + c + d, a - b + c - d, a + b - c - d, a - b - c + d]
 }
 
+/// Levels that [`chroma_dc_scaled`] accepts: while one of the four values is too
+/// large, the level that adds most to it comes one closer to zero.
 fn chroma_dc_levels(sums: [i32; 4], qp: u8, offset: u64) -> Result<[i32; 4]> {
+    let step = norm(qp, 0)? * (1i64 << (qp / 6));
     let mut levels = [0i32; 4];
     for (out, v) in levels.iter_mut().zip(hadamard2(sums.map(i64::from))) {
-        *out = rounded(2 * v, norm(qp, 0)? * (1i64 << (qp / 6)), offset)?;
+        *out = rounded(2 * v, step, offset)?;
+    }
+    while let Some((k, v)) = hadamard2(levels.map(i64::from))
+        .into_iter()
+        .enumerate()
+        .find(|(_, v)| range(v * step).is_err())
+    {
+        let mut unit = [0; 4];
+        *unit.get_mut(k).ok_or(Error::Internal)? = v.signum();
+        let (level, sign) = levels
+            .iter_mut()
+            .zip(hadamard2(unit))
+            .max_by_key(|(level, sign)| i64::from(**level) * sign)
+            .ok_or(Error::Internal)?;
+        *level -= i32::try_from(sign).map_err(|_| Error::Internal)?;
     }
     Ok(levels)
 }
 
+/// Clause 8.5.11.2 halves the product before it has to fit 16 bits. Here the
+/// product itself has to, because VideoToolbox's software decoder wraps or
+/// saturates it and shows 0 for 255.
 pub(crate) fn chroma_dc_scaled(levels: [i32; 4], qp: u8) -> Result<[i32; 4]> {
+    let step = norm(qp, 0)? * (1i64 << (qp / 6));
     let mut dc = [0i32; 4];
     for (out, v) in dc.iter_mut().zip(hadamard2(levels.map(i64::from))) {
-        range(v)?;
-        *out = range((v * norm(qp, 0)? * (1i64 << (qp / 6))) >> 1)?;
+        *out = range(v * step)? >> 1;
     }
     Ok(dc)
 }
@@ -1308,12 +1328,25 @@ mod tests {
             for (out, v) in levels.iter_mut().zip(h(sums)) {
                 *out = round(2 * v, norm(qp, 0)? * (1i64 << (qp / 6)), offset)?;
             }
-            let mut dc = [0i32; 4];
-            for (out, v) in dc.iter_mut().zip(h(levels.map(i64::from))) {
-                range(v)?;
-                *out = range((v * norm(qp, 0)? * (1i64 << (qp / 6))) >> 1)?;
+            let step = norm(qp, 0)? * (1i64 << (qp / 6));
+            loop {
+                let values = h(levels.map(i64::from));
+                let Some(k) = (0..4).find(|&k| i16::try_from(values[k] * step).is_err()) else {
+                    return Ok((levels, values.map(|v| ((v * step) >> 1) as i32)));
+                };
+                let signs: [i64; 4] = std::array::from_fn(|j| {
+                    let sign = if (j & k).count_ones() % 2 == 1 { -1 } else { 1 };
+                    sign * values[k].signum()
+                });
+                let most = (0..4)
+                    .map(|j| i64::from(levels[j]) * signs[j])
+                    .max()
+                    .unwrap();
+                let j = (0..4)
+                    .rfind(|&j| i64::from(levels[j]) * signs[j] == most)
+                    .unwrap();
+                levels[j] -= signs[j] as i32;
             }
-            Ok((levels, dc))
         }
     }
 
@@ -1669,6 +1702,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scaled_chroma_dc_stays_within_sixteen_bits() -> Result<()> {
+        let mut lowered = 0;
+        for qp in 0..=39 {
+            let step = norm(qp, 0)? * (1i64 << (qp / 6));
+            for pattern in 0..4096 {
+                let sums = std::array::from_fn(|k| {
+                    [-4080, -4064, -2040, 0, 16, 2040, 4064, 4080][pattern >> (3 * k) & 7]
+                });
+                for offset in [
+                    CHROMA_INTRA_OFFSET,
+                    CHROMA_INTER_OFFSET,
+                    OFFSET_DENOMINATOR / 2,
+                ] {
+                    let levels = chroma_dc_levels(sums, qp, offset)?;
+                    for v in hadamard2(levels.map(i64::from)) {
+                        assert!(i16::try_from(v * step).is_ok(), "{qp} {sums:?} {levels:?}");
+                    }
+                    assert!(chroma_dc_scaled(levels, qp).is_ok());
+                    let mut moved = 0;
+                    for (level, v) in levels.into_iter().zip(hadamard2(sums.map(i64::from))) {
+                        moved += (rounded(2 * v, step, offset)? - level).abs();
+                    }
+                    assert!(moved <= 4, "{qp} {sums:?} {levels:?}");
+                    lowered += usize::from(moved > 0);
+                }
+            }
+        }
+        assert!(lowered > 0);
+        assert!(chroma_dc_scaled([127, 0, 0, 0], 28).is_ok());
+        for levels in [
+            [128, 0, 0, 0],
+            [100, 0, 28, 0],
+            [0, 0, 0, 128],
+            [64, 0, 64, 0],
+        ] {
+            assert_eq!(chroma_dc_scaled(levels, 28), Err(Error::Coefficient));
+        }
+        Ok(())
     }
 
     #[test]

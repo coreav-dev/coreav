@@ -759,6 +759,81 @@ fn a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters() {
     assert_eq!(read("mine.mkv"), read("theirs.mkv"));
 }
 
+/// FFmpeg takes a movie timescale above 31 bits for 1, and every start and
+/// duration in the file for seconds.
+#[test]
+fn copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads() {
+    let fixture = fixture("clocks");
+    let dir = &fixture.0;
+    let made = |output: &str, options: &[&str]| {
+        let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=3"];
+        let sound = ["-f", "lavfi", "-i", "sine=r=44100:d=3"];
+        let codecs = ["-c:v", "libx264", "-g", "12", "-c:a", "aac"];
+        ffmpeg(
+            dir,
+            &[&picture[..], &sound, &codecs, options, &[output]].concat(),
+        );
+    };
+    made("fine.mp4", &["-video_track_timescale", "5000000"]);
+    made("plain.mp4", &[]);
+    let late = ["-itsoffset", "1.5", "-i", "plain.mp4", "-c", "copy"];
+    let clock = ["-movie_timescale", "441000000", "late.mp4"];
+    ffmpeg(dir, &[&late[..], &clock].concat());
+    // The sound starts 5 microseconds before the cut ends.
+    let edge = ["-i", "plain.mp4", "-itsoffset", "0.7", "-i", "plain.mp4"];
+    let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+    let clocks = ["-video_track_timescale", "50003", "-movie_timescale"];
+    let args = [&edge[..], &maps, &clocks, &["1000000", "edge.mp4"]].concat();
+    ffmpeg(dir, &args);
+    // The sound starts at a whole sample, after an odd number of them.
+    let odd = [
+        "-i",
+        "plain.mp4",
+        "-itsoffset",
+        "0.700023",
+        "-i",
+        "plain.mp4",
+    ];
+    let args = [&odd[..], &maps, &clocks, &["44100", "odd.mp4"]].concat();
+    ffmpeg(dir, &args);
+    let list = "file 'fine.mp4'\nfile 'fine.mp4'\n";
+    std::fs::write(dir.join("list.txt"), list).unwrap();
+    for (input, output) in [
+        (&["-i", "fine.mp4"][..], &["-to", "0.7"][..]),
+        (&["-ss", "0.5", "-i", "fine.mp4"], &["-t", "0.7"]),
+        (&["-f", "concat", "-i", "list.txt"], &[]),
+        (&["-i", "late.mp4"], &[]),
+        (&["-i", "edge.mp4"], &["-to", "0.676785"]),
+        (&["-i", "odd.mp4"], &["-to", "1"]),
+    ] {
+        let copy = [input, output, &["-c", "copy"]].concat();
+        let result = native(dir, &[&copy[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{copy:?}: {result:?}");
+        ffmpeg(dir, &[&copy[..], &["theirs.mp4"]].concat());
+        let [mine, theirs] = ["mine.mp4", "theirs.mp4"].map(|file| {
+            let read = Command::new(test_oracle::require().ffprobe())
+                .args(["-v", "error", "-show_entries", "stream=start_time"])
+                .args(["-of", "csv=p=0", file])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&read.stderr).into_owned();
+            assert_eq!(error, "", "{copy:?}: {file}");
+            let starts = String::from_utf8(success(read)).unwrap();
+            let starts = starts.lines().map(|start| start.parse::<f64>().unwrap());
+            starts.collect::<Vec<_>>()
+        });
+        assert_eq!((mine.len(), theirs.len()), (2, 2), "{copy:?}");
+        // FFmpeg starts the video of joined files after the audio's priming.
+        for (mine, theirs) in mine.iter().zip(&theirs) {
+            assert!((mine - theirs).abs() < 0.0235, "{copy:?}: {mine} {theirs}");
+        }
+    }
+    // Its clock is half of the exact one, and it can still be copied.
+    let result = native(dir, &["-i", "mine.mp4", "-c", "copy", "again.mp4"]);
+    assert!(result.status.success(), "{result:?}");
+}
+
 #[test]
 fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     let fixture = fixture("edits");

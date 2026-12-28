@@ -833,6 +833,7 @@ fn remux<S: Source, R: Source, W: Write>(
         },
         mux,
     )?;
+    muxer.readable_timescale();
     // The output's tracks, in the order named: a stream named twice is
     // written twice.
     let order: Vec<usize> = match &options.streams {

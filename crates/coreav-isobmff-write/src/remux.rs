@@ -11,7 +11,7 @@
 use crate::audio;
 use crate::copy::Shared;
 use crate::moov::UNITY;
-use crate::moov::{TRACK_ENABLED, TrackFlags, language, overflow, rescale};
+use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, visual_sample_entry,
@@ -793,6 +793,9 @@ fn remux<S: Source, R: Source, W: Write>(
         return Err(unsupported("a movie timescale above 31 bits").into());
     }
     muxer.set_movie_timescale(movie_timescale)?;
+    if movie_timescale != clock {
+        muxer.readable_timescale();
+    }
     if !movie.has_fragments() {
         // The declared track durations, set in the source's movie ticks.
         for (index, k) in kept.iter().enumerate() {
@@ -2611,11 +2614,13 @@ fn list<S: Source>(
         let lower = u128::from(relative(lower)?) * movie_scale;
         let end = u128::from(relative(end)?) * movie_scale;
         let upper = end.div_ceil(scale) * scale;
-        if boundary < lower || (track.description.codec == Codec::Aac && boundary == lower) {
+        let slack = if fine(movie.timescale) { scale } else { 0 };
+        let shown = boundary + slack;
+        if shown < lower || (track.description.codec == Codec::Aac && shown == lower) {
             return Err(unsupported("an edit changes the copied media's presentation end").into());
         }
-        if boundary > upper {
-            if track.description.codec != Codec::Aac || end % scale != 0 {
+        if boundary > upper + slack {
+            if track.description.codec != Codec::Aac || (end % scale != 0 && slack == 0) {
                 return Err(unsupported("an edit extends beyond the copied media").into());
             }
             source_edits.last_mut().ok_or_else(overflow)?.duration =

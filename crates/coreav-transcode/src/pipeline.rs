@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Backend, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
+use coreav_decode::{Backend, BackendKind, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
 use coreav_frame::{ChromaSiting, ColorInfo, Filter, Frame, PixelFormat, Pixels, Rect};
 use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
@@ -55,6 +55,9 @@ use crate::mp3::Mp3Audio;
 use crate::pcm::PcmAudio;
 use crate::scale::Scale;
 use crate::timing;
+
+mod raw_input;
+pub use raw_input::{RawSummary, RawVideo, encode_raw, read_frame};
 
 #[cfg(feature = "svt-av1")]
 mod av1_input;
@@ -260,6 +263,9 @@ pub struct TranscodeOptions {
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
     pub crop: Option<Rect>,
+    /// The size asked for without a scaler. Where the container states it for
+    /// an H.264 source, the frames are cut to it ([`VideoStream::cut`]).
+    pub asked_size: Option<(u32, u32)>,
     /// The pixel format the encoder must be given (`-pix_fmt` of
     /// `coreav ffmpeg`); frames go to the encoder unconverted, so a source
     /// decoded to another format is refused before the encoder starts.
@@ -358,6 +364,7 @@ impl Default for TranscodeOptions {
             constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
+            asked_size: None,
             pixel_format: None,
             frame_size: None,
             one_size: false,
@@ -1017,11 +1024,18 @@ fn execute<S: Source, W: Write>(
     );
     let opened = coreav_decode::open(&video.stream, &options.policy, &limits, backends)
         .map_err(Error::Decode)?;
+    // The encoder may not take an odd size, and other decoders' frames went to
+    // it whole.
+    let native = opened.decoder.info().backend == BackendKind::Native;
+    let asked = options
+        .asked_size
+        .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
+    let decoder = video.cut(&mut source, opened.decoder, asked);
     #[cfg(not(feature = "av1-measurement"))]
-    let mut decoder = opened.decoder;
+    let mut decoder = decoder;
     #[cfg(feature = "av1-measurement")]
     let mut decoder: Box<dyn coreav_decode::Decoder> =
-        Box::new(crate::av1::measurement::Decoder::new(opened.decoder));
+        Box::new(crate::av1::measurement::Decoder::new(decoder));
     let spool = Arc::new(Spool::create(output, "spool")?);
     // x264 reads the frames' times from a file, written before it starts:
     // the presented frames' times, which are the frames sent unless the
