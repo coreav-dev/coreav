@@ -196,6 +196,7 @@ fn esds_rates(payload: &[u8]) -> usize {
     at + 2
 }
 
+/// The control file with the reference's file type box and bit rates.
 fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
     let rates: Vec<[u8; 12]> = audio_entries(reference)
         .into_iter()
@@ -214,7 +215,7 @@ fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
             rate
         })
         .collect();
-    fn rewrite(bytes: &[u8], rates: &[[u8; 12]], next: &mut usize, delta: u32) -> Vec<u8> {
+    fn rewrite(bytes: &[u8], rates: &[[u8; 12]], next: &mut usize, delta: i64) -> Vec<u8> {
         let mut output = Vec::new();
         let mut at = 0;
         while at < bytes.len() {
@@ -265,8 +266,8 @@ fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
             };
             if kind == b"stco" {
                 for offset in body[8..].chunks_exact_mut(4) {
-                    let value = u32::from_be_bytes(offset.try_into().unwrap()) + delta;
-                    offset.copy_from_slice(&value.to_be_bytes());
+                    let value = i64::from(u32::from_be_bytes(offset.try_into().unwrap())) + delta;
+                    offset.copy_from_slice(&u32::try_from(value).unwrap().to_be_bytes());
                 }
             }
             output.extend_from_slice(&u32::try_from(body.len() + 8).unwrap().to_be_bytes());
@@ -276,12 +277,15 @@ fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
         }
         output
     }
+    let brands = boxes(control, b"ftyp")[0];
+    let rest = control.strip_prefix(brands).unwrap();
+    let retyped = [boxes(reference, b"ftyp")[0], rest].concat();
     let mut next = 0;
-    let first = rewrite(control, &rates, &mut next, 0);
+    let first = rewrite(&retyped, &rates, &mut next, 0);
     assert_eq!(next, rates.len());
-    let growth = u32::try_from(first.len() - control.len()).unwrap();
+    let growth = i64::try_from(first.len()).unwrap() - i64::try_from(control.len()).unwrap();
     let mut next = 0;
-    rewrite(control, &rates, &mut next, growth)
+    rewrite(&retyped, &rates, &mut next, growth)
 }
 
 fn audio_timing(path: &Path) -> Vec<Vec<u8>> {
