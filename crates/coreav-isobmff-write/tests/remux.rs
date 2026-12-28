@@ -1787,7 +1787,7 @@ fn a_nero_list_of_the_chapters_replaces_the_source_s() {
     // them fits.
     for (chapters, max_tracks) in [(vec![], 2), (two(), 1)] {
         let output = copy(&tagged, chapters, true, max_tracks);
-        assert_eq!(count(&output, &user_data(&[kept.clone()])), 1);
+        assert_eq!(count(&output, &user_data(std::slice::from_ref(&kept))), 1);
         assert_eq!((count(&output, b"chpl"), count(&output, b"trak")), (0, 1));
     }
     let output = copy(&tagged, two(), false, 2);

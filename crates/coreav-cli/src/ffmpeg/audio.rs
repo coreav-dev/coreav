@@ -378,7 +378,7 @@ mod tests {
             let command =
                 args::parse(&["-i", "missing.mp4", "-vn", output].map(String::from)).unwrap();
             let Err(Stop::Refused(Refusal::NotNative(refusal))) =
-                write(&command, &report, 0, encoder, StrictSafe::new(true))
+                write(&command, &report, 0, encoder, &[], StrictSafe::new(true))
             else {
                 panic!("{name}: resolved external encoder was not refused");
             };
