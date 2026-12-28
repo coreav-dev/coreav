@@ -823,8 +823,8 @@ fn remux<S: Source, R: Source, W: Write>(
     let mut muxer = Muxer::new(
         FileType {
             major: FourCc(*b"isom"),
-            minor: 0x200,
-            compatible: vec![FourCc(*b"isom"), FourCc(*b"iso2"), FourCc(*b"mp41")],
+            minor: 0,
+            compatible: Vec::new(),
         },
         MovieHeader {
             timescale: movie_timescale,
@@ -953,6 +953,7 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     }
 
+    muxer.set_mp4_file_type()?;
     let head = muxer.write_head(&mut out)?;
     let mut window = CopyWindow::new();
     // The replacements' samples, each read through a window of their own

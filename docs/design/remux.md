@@ -383,9 +383,10 @@ AC-3 decoder, so these entries are in the default build.
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes
   mapped through the QuickTime File Format table (code 0, English, becomes
   `eng`); creation times.
-- Rebuilt: `ftyp` (major brand `isom`, minor version 512, compatible
-  `isom`, `iso2`, `mp41`, plus `avc1`, `av01` or `Opus` when such a stream is
-  kept), `mvhd`, `tkhd`, `mdhd`, `hdlr` (generic handler names), media
+- Rebuilt: `ftyp` (major brand `isom`, minor version 512; compatible brands as
+  FFmpeg lists them, `isom`, `iso2` and `mp41`, with `av01` for AV1 and `dby1`
+  for AC-3 and E-AC-3 after `isom`, and `avc1` for H.264 after `iso2`; then
+  `Opus` for Opus, which FFmpeg leaves out), `mvhd`, `tkhd`, `mdhd`, `hdlr` (generic handler names), media
   headers, `dinf` and the sample tables.
 - Everything else is dropped and reported with its path: top-level boxes
   other than `ftyp`, `moov`, `mdat`, fragments, their indexes and padding
