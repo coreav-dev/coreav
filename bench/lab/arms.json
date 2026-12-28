@@ -1,1 +1,100 @@
-{"base": {"BIN": "base"}, "again": {"BIN": "again"}, "rate": {"BIN": "rate"}}
+{
+"base": {
+"BIN": "knobs"
+},
+"plain": {
+"BIN": "plain"
+},
+"F5": {
+"BIN": "knobs",
+"F": 5
+},
+"F15": {
+"BIN": "knobs",
+"F": 15
+},
+"F30": {
+"BIN": "knobs",
+"F": 30
+},
+"FB5": {
+"BIN": "knobs",
+"FB": 5
+},
+"FB15": {
+"BIN": "knobs",
+"FB": 15
+},
+"FB30": {
+"BIN": "knobs",
+"FB": 30
+},
+"H100": {
+"BIN": "knobs",
+"H": 100
+},
+"H96": {
+"BIN": "knobs",
+"H": 96
+},
+"W": {
+"BIN": "knobs",
+"W": 1
+},
+"HP": {
+"BIN": "knobs",
+"HP": 1
+},
+"HB": {
+"BIN": "knobs",
+"HB": 1
+},
+"AG1": {
+"BIN": "knobs",
+"AG": 1
+},
+"AG2": {
+"BIN": "knobs",
+"AG": 2
+},
+"AG3": {
+"BIN": "knobs",
+"AG": 3
+},
+"SQ1": {
+"BIN": "knobs",
+"SQ": 1
+},
+"SQ2": {
+"BIN": "knobs",
+"SQ": 2
+},
+"KS3": {
+"BIN": "knobs",
+"KS": 3
+},
+"KS8": {
+"BIN": "knobs",
+"KS": 8
+},
+"RF": {
+"BIN": "knobs",
+"RF": 1
+},
+"L1": {
+"BIN": "knobs",
+"L1": 1
+},
+"L2": {
+"BIN": "knobs",
+"L2": 1
+},
+"L3": {
+"BIN": "knobs",
+"L3": 8
+},
+"EB": {
+"BIN": "knobs",
+"EB": 1
+}
+}

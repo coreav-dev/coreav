@@ -57,11 +57,15 @@ if gop == 'default':
         d = work / 'c' / f'{arm}-{q}'
         d.mkdir(parents=True, exist_ok=True)
         cg = out / f'{arm}-{q}.cg'
-        r = subprocess.run(['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', str(bins / f'native-{arm}'), str(w), str(h), str(q),
-                            '30', str(source), str(d / 's'), '/dev/null', str(INTERVAL), '1'], capture_output=True, text=True)
+        knobs = dict(ARMS[arm])
+        name = knobs.pop('BIN')
+        env = {**os.environ, **{f'EXP_{k}': str(v) for k, v in knobs.items()}}
+        r = subprocess.run(['valgrind', '--tool=callgrind', f'--callgrind-out-file={cg}', str(bins / f'native-{name}'), str(w), str(h), str(q),
+                            '30', str(source), str(d / 's'), '/dev/null', str(INTERVAL), '1'], capture_output=True, text=True, env=env)
         assert r.returncode == 0, r.stderr[-800:]
         n = int(r.stderr.split('Collected :')[1].split()[0])
-        (out / f'{arm}-{q}.tree.txt').write_text(subprocess.run(['callgrind_annotate', '--tree=calling', '--inclusive=yes', '--threshold=99.5', str(cg)],
+        if arm == 'plain':
+            (out / f'{arm}-{q}.tree.txt').write_text(subprocess.run(['callgrind_annotate', '--tree=calling', '--inclusive=yes', '--threshold=99.5', str(cg)],
                                                                capture_output=True, text=True).stdout)
         cg.unlink()
         return arm, q, n
