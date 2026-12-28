@@ -104,6 +104,33 @@ pub(super) trait Bins: Sized {
         }
     }
 
+    /// residual_block_cabac of clause 7.3.5.3.3 for the coefficients
+    /// `levels` in scanning order; returns coded_block_flag.
+    fn residual(&mut self, category: Category, levels: &[i32], inc: usize) -> bool {
+        let coded = levels.iter().any(|&l| l != 0);
+        self.decision(coded_block(category, inc), coded);
+        if coded {
+            self.coefficients(category, levels);
+        }
+        coded
+    }
+
+    /// [`Self::residual`] for the 4x4 block of a macroblock with the place
+    /// `index` in [`Packed`], whose `levels` are in raster order and coded
+    /// from the scanning position `skip` on.
+    fn raster(
+        &mut self,
+        category: Category,
+        _index: usize,
+        levels: &[i32; 16],
+        skip: usize,
+        inc: usize,
+    ) -> Result<bool> {
+        let scanned = t::scan(levels)?;
+        let levels = scanned.get(skip..).ok_or(Error::Internal)?;
+        Ok(self.residual(category, levels, inc))
+    }
+
     /// The significance map and levels of a coded block, after its
     /// coded_block_flag.
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
@@ -269,6 +296,12 @@ fn initial(qp: u8, table: usize) -> Result<[u8; CONTEXTS]> {
     Ok(contexts)
 }
 
+/// The entries of [`LevelRates`] for each state.
+const LEVEL_ROW: usize = 16;
+
+/// The entries of one category in [`Contexts::levels`].
+type LevelRates = [u32; LEVEL_ROW * LevelState::COUNT];
+
 /// The context states that decisions read their rates from.
 #[derive(Clone)]
 pub(super) struct Contexts {
@@ -281,12 +314,14 @@ pub(super) struct Contexts {
     /// The sum of the rates of significant_coeff_flag 0 with the context
     /// variables before each of [`FLAGS`], and with each, what a significant
     /// coefficient adds to that rate when it is not the last and when it is.
+    /// Two unused entries follow, so that 16 start at each category's first.
     zeros: [u32; FLAGS + 1],
-    flags: [[u32; 2]; FLAGS],
+    flags: [[u32; 2]; FLAGS + 2],
     /// The rate of a coeff_abs_level_minus1 of each value up to 13, and of
     /// the prefix of larger values, with its sign, for each category and each
-    /// state of [`LevelState`].
-    levels: [[[u32; 15]; LevelState::COUNT]; 6],
+    /// state of [`LevelState`], [`LEVEL_ROW`] entries apart. Each is times 256,
+    /// plus where the entries of the next state start.
+    levels: [LevelRates; 6],
     /// The same sums as `zeros` and additions as `flags` for the positions
     /// of an 8x8 block, whose last coefficient has no flags.
     eight_zeros: [u32; 64],
@@ -306,7 +341,6 @@ struct LevelState(usize);
 
 impl LevelState {
     const COUNT: usize = 8;
-    const FIRST: Self = Self(0);
 
     /// The ctxIdxInc of the first bin and of the others.
     fn increments(self, limit: usize) -> (usize, usize) {
@@ -337,8 +371,8 @@ impl Contexts {
             rates: states.map(bin_rates),
             mvd: [[[0; 10]; 3]; 2],
             zeros: [0; FLAGS + 1],
-            flags: [[0; 2]; FLAGS],
-            levels: [[[0; 15]; LevelState::COUNT]; 6],
+            flags: [[0; 2]; FLAGS + 2],
+            levels: [[0; LEVEL_ROW * LevelState::COUNT]; 6],
             eight_zeros: [0; 64],
             eight_flags: [[0; 2]; 64],
             stale: 0x7f,
@@ -398,18 +432,20 @@ impl Contexts {
             }
             let base = LEVEL + level_offset(cat);
             let limit = level_limit(cat);
-            for (state, values) in states.iter_mut().enumerate() {
+            for (state, values) in states.chunks_exact_mut(LEVEL_ROW).enumerate() {
                 let (first, rest) = LevelState(state).increments(limit);
                 let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
                 let [zero, one] = pair(base + first).map(u32::from);
                 let [stop, more] = pair(base + 5 + rest).map(u32::from);
                 let mut prefix = one + BIT;
-                for (value, rate) in values.iter_mut().enumerate() {
-                    *rate = match value {
+                for (value, entry) in (0..15).zip(values) {
+                    let rate = match value {
                         0 => zero + BIT,
                         14 => prefix,
                         _ => prefix + stop,
                     };
+                    let next = LEVEL_ROW * LevelState(state).next(value, limit).0;
+                    *entry = rate << 8 | next as u32;
                     if value != 0 {
                         prefix += more;
                     }
@@ -467,29 +503,66 @@ impl Contexts {
         }
     }
 
-    /// The rate of the coeff_abs_level_minus1 and signs of `levels`, whose
-    /// levels that are not 0 are the bits of `rest`.
+    /// The rate of the levels of a block that are not 0, the bits of `rest`,
+    /// with the `magnitude` of each: its coeff_abs_level_minus1 and sign, and
+    /// for all but the last the first entry of `flags`.
     #[inline(always)]
-    fn level_rate(&self, cat: usize, mut rest: u64, levels: &[i32]) -> u32 {
-        let Some(table) = self.levels.get(cat) else {
+    fn level_rate<const N: usize>(
+        table: &LevelRates,
+        flags: &[[u32; 2]; N],
+        mut rest: u64,
+        magnitude: impl Fn(usize) -> u32,
+    ) -> u32 {
+        let mut rate = 0u32;
+        let mut row = 0;
+        let mut i = (rest | 1).ilog2() as usize;
+        loop {
+            rest &= !(1 << i);
+            let value = magnitude(i).wrapping_sub(1);
+            let at = row + value.min(14) as usize;
+            let entry = table.get(at % table.len()).copied().unwrap_or(0);
+            row = (entry & 0xff) as usize;
+            rate = rate.wrapping_add(entry >> 8);
+            if value >= 14 {
+                rate = rate.wrapping_add(golomb_bins(value - 14, 0) * BIT);
+            }
+            if rest == 0 {
+                return rate;
+            }
+            i = (rest | 1).ilog2() as usize;
+            rate = rate.wrapping_add(flags.get(i % N).map_or(0, |flags| flags[0]));
+        }
+    }
+
+    /// The rate of the significance map and levels of a coded block of `len`
+    /// levels, of any category but chroma DC, that are not 0 at the bits of
+    /// `mask`, with the `magnitude` of each.
+    #[inline(always)]
+    fn block_rate(
+        &self,
+        category: Category,
+        len: usize,
+        mask: u16,
+        magnitude: impl Fn(usize) -> u32,
+    ) -> u32 {
+        let cat = category.index();
+        let first = tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+            .get(cat)
+            .map_or(0, |&first| usize::from(first));
+        let last = (mask | 1).ilog2() as usize;
+        let (Some(from), Some(to), Some(flags), Some(table)) = (
+            self.zeros.get(first),
+            self.zeros.get(first + last),
+            self.flags.get(first..).and_then(|f| f.first_chunk::<16>()),
+            self.levels.get(cat),
+        ) else {
             return 0;
         };
-        let limit = level_limit(cat);
-        let mut state = LevelState::FIRST;
-        let mut rate = 0;
-        while rest != 0 {
-            let i = (63 - rest.leading_zeros()) as usize;
-            rest &= !(1 << i);
-            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
-            let rates = table.get(state.0).unwrap_or(&[0; 15]);
-            rate += if value < 14 {
-                rates.get(value as usize).copied().unwrap_or(0)
-            } else {
-                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
-            };
-            state = state.next(value, limit);
+        let mut rate = to.wrapping_sub(*from);
+        if last + 1 < len {
+            rate = rate.wrapping_add(flags.get(last).map_or(0, |flags| flags[1]));
         }
-        rate
+        rate.wrapping_add(Self::level_rate(table, flags, mask.into(), magnitude))
     }
 
     /// The rate of the significance map and levels of an 8x8 luma block in
@@ -498,17 +571,15 @@ impl Contexts {
         if mask == 0 {
             return 0;
         }
-        let last = (63 - mask.leading_zeros()) as usize;
-        let flag = |i: usize| self.eight_flags.get(i).copied().unwrap_or([0; 2]);
-        let mut rate = self.eight_zeros.get(last).copied().unwrap_or(0);
-        let mut below = mask & !(1 << last);
-        while below != 0 {
-            let i = below.trailing_zeros() as usize;
-            below &= below - 1;
-            rate = rate.wrapping_add(flag(i)[0]);
-        }
-        rate = rate.wrapping_add(flag(last)[1]);
-        rate + self.level_rate(EIGHT, mask, levels)
+        let last = mask.ilog2() as usize;
+        let map = self.eight_zeros.get(last).copied().unwrap_or(0);
+        let end = self.eight_flags.get(last).map_or(0, |flags| flags[1]);
+        let levels = self.levels.get(EIGHT).map_or(0, |table| {
+            Self::level_rate(table, &self.eight_flags, mask, |i| {
+                levels.get(i % 64).map_or(1, |level| level.unsigned_abs())
+            })
+        });
+        map.wrapping_add(end).wrapping_add(levels)
     }
 
     /// Adapts the state of `context` to `bin`, leaving its rates to
@@ -534,6 +605,7 @@ impl Contexts {
         Estimate {
             contexts: self,
             rate: 0,
+            packed: None,
         }
     }
 
@@ -659,9 +731,38 @@ fn bin_rates(state: u8) -> [u16; 2] {
 pub(super) struct Estimate<'a> {
     contexts: &'a Contexts,
     pub(super) rate: u32,
+    /// The 4x4 blocks of the macroblock to rate, if already packed.
+    pub(super) packed: Option<&'a Packed>,
 }
 
 impl Estimate<'_> {
+    /// Rates the significance map and levels of a 4x4 block whose `levels`
+    /// are in raster order and coded from the scanning position `skip` on,
+    /// and `packed` as [`kernels::pack`] does; returns coded_block_flag.
+    #[inline(always)]
+    pub(super) fn packed_block(
+        &mut self,
+        category: Category,
+        levels: &[i32; 16],
+        (magnitudes, coded): ([u8; 16], u16),
+        skip: usize,
+    ) -> bool {
+        let mask = coded >> skip;
+        if mask != 0 {
+            self.rate += self.contexts.block_rate(category, 16 - skip, mask, |i| {
+                let i = (i + skip) % 16;
+                match magnitudes.get(i) {
+                    Some(&level) if level != 255 => level.into(),
+                    _ => {
+                        let level = t::SCAN.get(i).and_then(|&p| levels.get(p));
+                        level.map_or(1, |level| level.unsigned_abs())
+                    }
+                }
+            });
+        }
+        mask != 0
+    }
+
     pub(super) fn cost(&self, context: usize, bin: bool) -> u32 {
         self.contexts
             .rates
@@ -710,6 +811,24 @@ impl Bins for Estimate<'_> {
         self.rate += golomb_bins(value, k) * BIT;
     }
 
+    #[inline]
+    fn raster(
+        &mut self,
+        category: Category,
+        index: usize,
+        levels: &[i32; 16],
+        skip: usize,
+        inc: usize,
+    ) -> Result<bool> {
+        let packed = match self.packed {
+            Some(packed) => packed.block(index).ok_or(Error::Internal)?,
+            None => kernels::pack(levels),
+        };
+        let coded = self.packed_block(category, levels, packed, skip);
+        self.rate += self.cost(coded_block(category, inc), coded);
+        Ok(coded)
+    }
+
     fn mvd(&mut self, base: usize, value: i32, inc: usize) {
         let component = usize::from(base != MVD[0]);
         self.rate += mvd_row_rate(
@@ -725,49 +844,35 @@ impl Bins for Estimate<'_> {
         let mask = levels
             .iter()
             .enumerate()
-            .fold(0u32, |mask, (i, &level)| mask | u32::from(level != 0) << i);
+            .fold(0u16, |mask, (i, &level)| mask | u16::from(level != 0) << i);
         if mask == 0 {
             return;
         }
-        let last = (31 - mask.leading_zeros()) as usize;
+        let magnitude = |i: usize| levels.get(i).map_or(1, |level| level.unsigned_abs());
+        if category != Category::ChromaDc {
+            let contexts = self.contexts;
+            self.rate += contexts.block_rate(category, levels.len(), mask, magnitude);
+            return;
+        }
         let cat = category.index();
-        let contexts = self.contexts;
-        let first = usize::from(
-            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
-                .get(cat)
-                .unwrap_or(&0),
-        );
-        if category == Category::ChromaDc {
-            for i in 0..levels.len() - 1 {
-                let inc = first + i.min(2);
-                let significant = mask >> i & 1 == 1;
-                self.decision(SIGNIFICANT + inc, significant);
-                if significant {
-                    self.decision(LAST + inc, i == last);
-                    if i == last {
-                        break;
-                    }
+        let first = tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+            .get(cat)
+            .map_or(0, |&first| usize::from(first));
+        let last = mask.ilog2() as usize;
+        for i in 0..levels.len() - 1 {
+            let inc = first + i.min(2);
+            let significant = mask >> i & 1 == 1;
+            self.decision(SIGNIFICANT + inc, significant);
+            if significant {
+                self.decision(LAST + inc, i == last);
+                if i == last {
+                    break;
                 }
             }
-        } else {
-            let (Some(&from), Some(&to)) =
-                (contexts.zeros.get(first), contexts.zeros.get(first + last))
-            else {
-                return;
-            };
-            let mut rate = to.wrapping_sub(from);
-            let mut below = mask & !(1 << last);
-            while below != 0 {
-                let i = below.trailing_zeros() as usize;
-                below &= below - 1;
-                rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
-            }
-            if last + 1 < levels.len() {
-                rate = rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
-            }
-            self.rate += rate;
         }
-        self.rate += contexts.level_rate(cat, u64::from(mask), levels);
+        if let Some(table) = self.contexts.levels.get(cat) {
+            self.rate += Contexts::level_rate(table, &[[0; 2]; 4], mask.into(), magnitude);
+        }
     }
 
     fn eight(&mut self, levels: &[i32; 64]) {
@@ -1125,15 +1230,10 @@ pub(super) trait Syntax: Bins {
                 continue;
             }
             let inc = self.block_increment(n, &mb, p, 4, 0);
-            let scanned = t::scan(levels)?;
             let coded = if intra16 {
-                self.residual(
-                    Category::LumaAc,
-                    scanned.get(1..).ok_or(Error::Internal)?,
-                    inc,
-                )
+                self.raster(Category::LumaAc, k, levels, 1, inc)?
             } else {
-                self.residual(Category::Luma, &scanned, inc)
+                self.raster(Category::Luma, k, levels, 0, inc)?
             };
             if coded {
                 mb.coded |= 1 << p;
@@ -1153,12 +1253,7 @@ pub(super) trait Syntax: Bins {
                 for (k, levels) in blocks.iter().enumerate() {
                     let base = CHROMA_AC + 4 * c as u32;
                     let inc = self.block_increment(n, &mb, k, 2, base);
-                    let scanned = t::scan(levels)?;
-                    if self.residual(
-                        Category::ChromaAc,
-                        scanned.get(1..).ok_or(Error::Internal)?,
-                        inc,
-                    ) {
+                    if self.raster(Category::ChromaAc, 16 + 4 * c + k, levels, 1, inc)? {
                         mb.coded |= 1 << (base + k as u32);
                     }
                 }
@@ -1423,17 +1518,6 @@ pub(super) trait Syntax: Bins {
             term(n.top, p + width * (width - 1))
         };
         left + 2 * top
-    }
-
-    /// residual_block_cabac of clause 7.3.5.3.3 for the coefficients
-    /// `levels` in scanning order; returns coded_block_flag.
-    fn residual(&mut self, category: Category, levels: &[i32], inc: usize) -> bool {
-        let coded = levels.iter().any(|&l| l != 0);
-        self.decision(coded_block(category, inc), coded);
-        if coded {
-            self.coefficients(category, levels);
-        }
-        coded
     }
 }
 
@@ -1808,6 +1892,77 @@ mod tests {
                 (estimated / written - 1.0).abs() < 0.01,
                 "{estimated} {written}"
             );
+        }
+    }
+
+    #[test]
+    fn rates_of_blocks_add_up_their_bins_in_adapted_states() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut contexts = Contexts::new(28, 1).unwrap();
+        for round in 0..20_000 {
+            let category = [
+                Category::LumaDc,
+                Category::LumaAc,
+                Category::Luma,
+                Category::ChromaDc,
+                Category::ChromaAc,
+            ][round % 5];
+            let share = next() % 9;
+            let block: [i32; 16] = std::array::from_fn(|_| {
+                let r = next();
+                let size = match r >> 8 & 31 {
+                    0 => r >> 16,
+                    1 => 250 + (r >> 16) % 10,
+                    2..6 => 10 + (r >> 16) % 10,
+                    _ => 1 + (r >> 16) % 3,
+                };
+                if r % 8 >= share {
+                    0
+                } else {
+                    size as i32 * if r >> 7 & 1 == 0 { 1 } else { -1 }
+                }
+            });
+            let skip = usize::from(matches!(category, Category::LumaAc | Category::ChromaAc));
+            let scanned = t::scan(&block).unwrap();
+            let levels = match category {
+                Category::ChromaDc => &scanned[..4],
+                _ => &scanned[skip..],
+            };
+            let inc = round % 4;
+            let coded = levels.iter().any(|&level| level != 0);
+            let mut fresh = contexts.clone();
+            fresh.stale = 0x7f;
+            fresh.refresh();
+            let mut bins = fresh.estimate();
+            bins.decision(coded_block(category, inc), coded);
+            coefficient_bins(&mut bins, category, levels);
+            let mut whole = contexts.estimate();
+            assert_eq!(whole.residual(category, levels, inc), coded);
+            assert_eq!(whole.rate, bins.rate, "{round}");
+            if category != Category::ChromaDc {
+                let index = round % 24;
+                let (mut luma, mut chroma) = ([[7; 16]; 16], [[[7; 16]; 4]; 2]);
+                let slots = luma.iter_mut().chain(chroma.as_flattened_mut());
+                *slots.into_iter().nth(index).unwrap() = block;
+                let packed = kernels::pack_macroblock(&luma, &chroma, skip == 1);
+                if skip == 1 || index < 16 {
+                    for packed in [None, Some(&packed)] {
+                        let mut whole = contexts.estimate();
+                        whole.packed = packed;
+                        let raster = whole.raster(category, index, &block, skip, inc);
+                        assert_eq!(raster, Ok(coded));
+                        assert_eq!(whole.rate, bins.rate, "{round}");
+                    }
+                }
+            }
+            Residual(&mut contexts).residual(category, levels, inc);
+            contexts.refresh();
         }
     }
 

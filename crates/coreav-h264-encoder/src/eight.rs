@@ -218,7 +218,8 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
         }
-        match admit(luma, &candidate.chroma, Some(inter), self.context) {
+        let packed = pack(luma, &candidate.chroma, false);
+        match admit(&packed, luma, &candidate.chroma, Some(inter), self.context) {
             Ok(()) => {}
             Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => return Ok(()),
             Err(error) => return Err(error),
