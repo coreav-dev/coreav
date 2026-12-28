@@ -12,6 +12,10 @@ cut that starts at the keyframe before the range counts its chapters from
 there: they start and end that much later than ffmpeg's, but for the first
 one, which starts at 0. ffmpeg writes no video where the range has no keyframe,
 so its chapter track can be an earlier one.
+
+ffprobe reads the Nero list only where no track has the chapters, so the lists
+are compared by themselves. A copy that is no cut has none where the source has
+none; ffmpeg always writes one.
 """
 from fractions import Fraction
 import json
@@ -67,6 +71,33 @@ def tracks(ffprobe, path):
     found = [s for s in remux_check.ffprobe(ffprobe, str(path))['streams'] if s.get('codec_tag_string') == 'text']
     return [{k: {n: v for n, v in value.items() if n != 'language'} if k == 'tags' else value
              for k, value in s.items() if k not in OTHER} for s in found]
+
+
+def nero_list(path):
+    """The start in seconds and the title of each chapter in the movie's Nero
+    list, and None without one."""
+    data = Path(path).read_bytes()
+    at, end = 0, len(data)
+    for name in (b'moov', b'udta', b'chpl'):
+        found = next(((start, stop) for start, stop, kind in timecode_copy_ci.boxes(data, at, end) if kind == name), None)
+        if not found:
+            return None
+        at, end = found[0] + 8, found[1]
+    count, at, listed = data[at + 8], at + 9, []
+    for _ in range(count):
+        size = int.from_bytes(data[at + 8:at + 9], 'big')
+        listed.append((Fraction(int.from_bytes(data[at:at + 8], 'big'), 10**7), data[at + 9:at + 9 + size]))
+        at += 9 + size
+    return listed if at == end else [*listed, (Fraction(0), data[at:end])]
+
+
+def nero_problems(ours, theirs, lead, required):
+    if ours is None and not required:
+        return []
+    if ours is None or theirs is None or [title for _, title in ours] != [title for _, title in theirs]:
+        return [f'Nero list: {ours}, ffmpeg {theirs}']
+    return [f'Nero list start {n}: {float(a)}, ffmpeg {float(b)} and {float(lead):.6f} s before the range'
+            for n, ((a, _), (b, _)) in enumerate(zip(ours, theirs)) if abs(a - (b + lead if n else 0)) > ROUNDED]
 
 
 def samples(path, position):
@@ -138,5 +169,7 @@ def problems(record, tools, oracle):
             found.append(f'{len(ours)} chapter tracks')
         elif ours and not found:
             found = header_problems(output, reference, ours[0]['index'], wanted[0]['index'])
+        found += nero_problems(nero_list(output), nero_list(reference), before,
+                               record['job'] == 'clip' or nero_list(record['source']) is not None)
         rest.write_bytes(timecode_copy_ci.without_tracks(Path(output).read_bytes(), b'text', b'chap'))
         return found + oracle({**record, 'output': str(rest)}, tools)

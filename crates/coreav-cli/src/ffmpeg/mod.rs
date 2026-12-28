@@ -291,6 +291,9 @@ const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in
 /// Printed when a copy into MP4 or M4A has none of its source's chapters.
 const NO_CHAPTERS: &str = "coreav ffmpeg: warning: the chapters are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
 
+/// Printed when it has not all of them, or some with a shortened title.
+const SOME_CHAPTERS: &str = "coreav ffmpeg: warning: some chapters or the ends of their titles are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
+
 /// Why a clip, a segment or a join of audio selected before its video is
 /// refused: its writer writes the video first, where `ffmpeg` keeps the
 /// selection's order.
@@ -566,7 +569,8 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
 /// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, of
-/// an H.264 encode of a Matroska source, or of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
+/// an H.264 encode of a Matroska source, of a command that [`moves_chapters`], or
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
 /// time limit, and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
@@ -639,6 +643,9 @@ fn left_to_ffmpeg(
     if failure.is_strict_safe() {
         return None;
     }
+    if read.is_some_and(|reports| moves_chapters(command, reports)) {
+        return Some("an encode or a copy with chapters that fails");
+    }
     if read.is_some_and(|reports| encodes_matroska(command, reports)) {
         return Some(if failure.is_timeout() {
             "an encode of a Matroska source that takes over an hour"
@@ -697,6 +704,34 @@ fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static st
         .find(|input| fallback::is_missing(input))
         .filter(|input| fallback::numbered_images(input))
         .map(|_| "a sequence of images as an input")
+}
+
+/// Whether `command` writes a source's chapters into an encode, or into a copy
+/// that selects their track, has several inputs, or moves a late file to 0.
+/// FFmpeg writes what it can read of a damaged one.
+fn moves_chapters(command: &Command, reports: &[Report]) -> bool {
+    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Mp3)
+        || matches!(command.demuxer, Some(Demuxer::Concat { .. }))
+        || reports.iter().all(|report| report.chapters.is_empty())
+    {
+        return false;
+    }
+    let [report] = reports else {
+        return true;
+    };
+    let (streams, ranges) = input_streams(reports);
+    let Ok(selected) = select_sources(command, &streams, &ranges) else {
+        return false;
+    };
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
+        .collect();
+    let cut = command.seek.is_some() || command.duration.is_some() || command.until.is_some();
+    let encoded = |codec: &Option<Codec>| matches!(codec, Some(Codec::Audio(_) | Codec::Libx264));
+    output.iter().any(|(_, stream)| is_chapter_track(stream))
+        || codecs(command, &output).iter().any(encoded)
+        || command.muxer == Muxer::Mp4 && !cut && !starts_at_zero(report)
 }
 
 /// Whether `command` encodes the video of one Matroska file to H.264 in MP4 or
@@ -999,9 +1034,9 @@ fn plan_and_write(
         let Some(maps) = first_input_encode(&command, reports)? else {
             let (job, corrected) =
                 plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
-            let too_long = with_chapters(reports).is_some_and(chapters_too_long);
+            let missing = with_chapters(reports).and_then(missing_chapters);
             let written = write(&command, &job, corrected.as_ref())?;
-            warn_of_long_chapters(&command, too_long);
+            warn_of_missing_chapters(&command, missing);
             return Ok(written);
         };
         command.to_mut().maps = maps;
@@ -1099,7 +1134,7 @@ fn plan_and_write(
         job,
         Job::Remux { .. } | Job::ExtractAudio { .. } | Job::Clip(..) | Job::AudioClip(..)
     );
-    let too_long = mp4 && chapters_too_long(report);
+    let missing = missing_chapters(report).filter(|_| mp4);
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
@@ -1124,18 +1159,30 @@ fn plan_and_write(
         }
     }
     let written = write(&command, &job, corrected.as_ref())?;
-    warn_of_long_chapters(&command, too_long);
+    warn_of_missing_chapters(&command, missing);
     Ok(written)
 }
 
-/// Whether none of the chapters of `report` are in it, for a limit.
-fn chapters_too_long(report: &Report) -> bool {
-    report.chapters.is_empty() && report.chapters_incomplete
+/// The warning about the chapters that `report` lacks for a limit.
+fn missing_chapters(report: &Report) -> Option<&'static str> {
+    let some = !report.chapters.is_empty();
+    let warning = if some { SOME_CHAPTERS } else { NO_CHAPTERS };
+    report.chapters_incomplete.then_some(warning)
 }
 
-fn warn_of_long_chapters(command: &Command, too_long: bool) {
-    if command.warnings && too_long {
-        let _ = writeln!(std::io::stderr(), "{NO_CHAPTERS}");
+/// Refuses to write only some of the chapters of `reports`.
+fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
+    match with_chapters(reports).and_then(missing_chapters) {
+        Some(SOME_CHAPTERS) => Err(Refusal::not_native(
+            "chapters over the limits of coreav ffprobe",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
+    if let Some(warning) = missing.filter(|_| command.warnings) {
+        let _ = writeln!(std::io::stderr(), "{warning}");
     }
 }
 
@@ -1901,6 +1948,7 @@ pub fn plan(
                 "normalizing this nonzero input origin while copying",
             ));
         }
+        whole_chapters(std::slice::from_ref(report))?;
         Some(origin).filter(|origin| origin.num != 0)
     };
     let timecodes = if container == Container::Isobmff {
@@ -2211,6 +2259,12 @@ fn transcode_job(
             "chapters beside encoded video in another output than MP4",
         ));
     }
+    whole_chapters(std::slice::from_ref(report))?;
+    if command.encoding.passthrough && !report.chapters.is_empty() && !starts_at_zero(report) {
+        return Err(Refusal::not_native(
+            "-fps_mode passthrough with chapters in an input that does not start at time 0",
+        ));
+    }
     if command.experimental
         && (report.iso_clean_aperture
             || output
@@ -2337,7 +2391,7 @@ fn transcode_job(
         ));
     }
     let selected: Vec<usize> = output.iter().map(|(i, _)| *i).collect();
-    let mut chapters = mp4_chapters(report, Rational::from_int(0));
+    let mut chapters = mp4_chapters(report, copy_origin(report));
     if trims {
         let (start, end) = clip_range(command, Rational::from_int(0))
             .ok_or(Refusal::not_native("a time CoreAV cannot represent"))?;
@@ -3259,17 +3313,21 @@ fn is_chapter_track(stream: &Stream) -> bool {
 
 /// `selected` without the chapter tracks that an MP4 copy selects: the
 /// output's own track has their chapters. They stay where that track would lack
-/// some, where nothing else is selected, or where a codec option names another
-/// stream by its place after them.
+/// some, as those of a second track or input, where nothing else is selected, or
+/// where a codec option names another stream by its place after them.
 fn without_chapter_tracks(
     command: &Command,
     reports: &[Report],
     selected: Vec<usize>,
 ) -> Vec<usize> {
-    let written = |report: &Report| !report.chapters.is_empty() && !report.chapters_incomplete;
-    if command.muxer != Muxer::Mp4 || !with_chapters(reports).is_some_and(written) {
+    let written = |report: &&Report| {
+        let tracks = report.streams.iter().filter(|s| is_chapter_track(s));
+        !report.chapters.is_empty() && !report.chapters_incomplete && tracks.count() <= 1
+    };
+    let source = with_chapters(reports).filter(written);
+    let Some(source) = source.filter(|_| command.muxer == Muxer::Mp4) else {
         return selected;
-    }
+    };
     let (streams, _) = input_streams(reports);
     let output: Vec<(usize, &Stream)> = selected
         .iter()
@@ -3279,7 +3337,9 @@ fn without_chapter_tracks(
         .iter()
         .zip(codecs(command, &output))
         .partition(|((_, stream), _)| is_chapter_track(stream));
-    let copied = tracks.iter().all(|(_, codec)| *codec == Some(Codec::Copy));
+    let copied = tracks.iter().all(|((_, stream), codec)| {
+        *codec == Some(Codec::Copy) && source.streams.iter().any(|s| std::ptr::eq(s, *stream))
+    });
     let (kept, wanted): (Vec<_>, Vec<_>) = others.into_iter().unzip();
     if copied && !kept.is_empty() && codecs(command, &kept) == wanted {
         kept.iter().map(|(i, _)| *i).collect()
@@ -3393,6 +3453,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             ));
         }
     }
+    whole_chapters(reports)?;
     let chapters = inputs_chapters(reports);
     let (streams, ranges) = input_streams(reports);
     let selected = select_sources(command, &streams, &ranges)?;
@@ -4132,6 +4193,55 @@ mod tests {
         assert_eq!(times("1/1000", 5, 4), None);
     }
 
+    /// A second chapter track can have other titles, which the output's one
+    /// would lack.
+    #[test]
+    fn only_a_single_mapped_chapter_track_is_replaced() {
+        let text = Stream {
+            entries: vec![
+                ("codec_name", Value::Str("bin_data".into())),
+                ("codec_tag_string", Value::Str("text".into())),
+            ],
+            ..assumed(StreamKind::Data)
+        };
+        let report = |tracks: usize, incomplete: bool| Report {
+            streams: std::iter::once(assumed(StreamKind::Video))
+                .chain(std::iter::repeat_with(|| text.clone()).take(tracks))
+                .collect(),
+            chapters: vec![crate::ffprobe::Chapter {
+                entries: Vec::new(),
+                tags: Vec::new(),
+                shared_tags: None,
+            }],
+            chapters_incomplete: incomplete,
+            ..Report::default()
+        };
+        for (maps, reports, expected) in [
+            ("-map 0", vec![report(1, false)], vec![0]),
+            ("-map 0", vec![report(1, true)], vec![0, 1]),
+            ("-map 0", vec![report(2, false)], vec![0, 1, 2]),
+            ("-map 0:v -map 0:2", vec![report(2, false)], vec![0, 2]),
+            ("-map 0", vec![report(1, false), report(1, false)], vec![0]),
+            (
+                "-map 0 -map 1",
+                vec![report(1, false), report(1, false)],
+                vec![0, 1, 2, 3],
+            ),
+        ] {
+            let inputs = "-i in.mp4 ".repeat(reports.len());
+            let words = format!("{inputs}{maps} -c copy out.mp4");
+            let words: Vec<_> = words.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words).ok().unwrap();
+            let (streams, ranges) = input_streams(&reports);
+            let selected = select_sources(&command, &streams, &ranges).ok().unwrap();
+            assert_eq!(
+                without_chapter_tracks(&command, &reports, selected),
+                expected,
+                "{words:?}"
+            );
+        }
+    }
+
     /// A Matroska tag of a chapter can name its title in capitals.
     #[test]
     fn a_chapter_s_title_is_found_in_any_case() {
@@ -4291,6 +4401,46 @@ mod tests {
                 let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "")));
                 let reason = left_to_ffmpeg(&command, Some(&[report(format)]), &failure);
                 assert_eq!(reason.is_some(), expected, "{line} {format} {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_command_that_moves_chapters_goes_to_ffmpeg() {
+        use coreav_decode::{Error, ErrorKind};
+        let report = |chapters: usize| Report {
+            streams: [StreamKind::Video, StreamKind::Audio].map(assumed).into(),
+            chapters: std::iter::repeat_with(|| crate::ffprobe::Chapter {
+                entries: Vec::new(),
+                tags: Vec::new(),
+                shared_tags: None,
+            })
+            .take(chapters)
+            .collect(),
+            ..Report::default()
+        };
+        for (line, chapters, expected) in [
+            ("-i in.mp4 -c:v libx264 -c:a copy out.mp4", 1, true),
+            ("-i in.mp4 -c:v copy -c:a aac out.mp4", 1, true),
+            ("-i in.mp4 -vn -c:a aac out.m4a", 1, true),
+            ("-i in.mp4 -vn out.mp3", 1, true),
+            ("-i in.mp4 -c:v libx264 -c:a copy out.mp4", 0, false),
+            ("-i in.mp4 -c copy out.mp4", 1, false),
+            ("-i in.mp4 -t 1 -c copy out.mp4", 1, false),
+            ("-i in.mp4 -vn out.wav", 1, false),
+        ] {
+            let words: Vec<_> = line.split(' ').map(str::to_owned).collect();
+            let command = args::parse(&words).ok().unwrap();
+            let failures = [
+                WriteFailure::Object {
+                    json: serde_json::Value::Null,
+                    io: false,
+                },
+                WriteFailure::Rejected(Failure::Encode(Error::new(ErrorKind::Timeout, ""))),
+            ];
+            for failure in failures {
+                let reason = left_to_ffmpeg(&command, Some(&[report(chapters)]), &failure);
+                assert_eq!(reason.is_some(), expected, "{line} {chapters}");
             }
         }
     }

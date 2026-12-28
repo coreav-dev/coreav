@@ -2189,7 +2189,10 @@ a limit so do a time limit reached and an encoder that fails. With `-g`, `-re`
 or FLV output every failure is a refusal instead ([flv-output.md](flv-output.md),
 "What is refused"). Encodes to AVI or
 with FFV1 and lists of files fail on a damaged source, and so do stream copies
-and audio-only encodes, except of some cut files (below). An output that is also
+and audio-only encodes, except of some cut files (below) and of files with
+chapters. For these, any failure of an encode to MP4, M4A or MP3 is a refusal,
+and so is one of an MP4 copy that selects the chapter track, has several inputs
+or moves a late file to 0. An output that is also
 an input is the usual usage error (exit status 2): FFmpeg would write over a
 source that it does not recognize through another name or a link.
 
@@ -2337,7 +2340,11 @@ output, before the encoder starts:
   and a Nero list ([remux.md](remux.md#chapter-tracks)). The track's clock is
   the least common multiple of the encoders' clocks: the numerator of the
   video's frame rate and the audio's sample rate, or the source's clock for a
-  copied stream. A source with chapters is refused for other outputs.
+  copied stream. A source with chapters is refused for other outputs, and so
+  is one whose chapters `coreav ffprobe` lists only in part. With
+  `-fps_mode passthrough` a source with chapters that does not start at 0 is
+  refused too: FFmpeg moves its start to 0, and the encoded video keeps the
+  source's.
 - **Timecodes.** FFmpeg writes a source's timecode as a `tmcd` track; this
   pipeline does not. A stream with a `timecode` tag is refused.
 - **Stream order.** FFmpeg writes the selected video first, then the

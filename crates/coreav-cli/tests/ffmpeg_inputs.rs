@@ -804,6 +804,11 @@ fn copies_from_several_inputs_keep_the_chapters_of_the_first_with_any() {
         (["none.mp4", "late.mp4"], ["L1", "L2"]),
     ] {
         for options in [&every[..], &later, &mixed, &first, &COPY] {
+            // FFmpeg keeps titles of both chapter tracks.
+            if options == every && !names.contains(&"none.mp4") {
+                inputs.refused(&names, options, "");
+                continue;
+            }
             inputs.oracle(&names, options, "theirs.mp4");
             inputs.written(&names, options, "mine.mp4");
             let mine = chapters("mine.mp4");

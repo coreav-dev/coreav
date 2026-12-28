@@ -132,6 +132,29 @@ class GeneratedRecords(unittest.TestCase):
                 changed[at] ^= 1
                 self.assertTrue(self.judge(record, changed))
 
+    def test_a_wrong_or_missing_nero_list_fails(self):
+        def first(job, name, late):
+            return next(r for r in self.all if r['status'] == 'written' and r['job'] == job
+                        and Path(r['source']).name == name and bool(checker.lead(r)) == late)
+
+        # The list of the first two is the source's own, and the cuts have a new one.
+        for record in (first('remux', 'chapters.mp4', False), first('extract-audio', 'chapters.mp4', False),
+                       first('clip', 'chapters.mp4', False), first('clip', 'chapters.mp4', True),
+                       first('clip', 'chapters_track_only.mp4', True)):
+            data = Path(record['output']).read_bytes()
+            at = data.index(b'chpl')
+            size = int.from_bytes(data[at - 4:at], 'big')
+            with self.subTest(job=record['job'], source=record['source']):
+                self.assertEqual(self.judge(record, data), [])
+            for name, place, new in (('title', at + 22, b'#'), ('start', at + 18, b'\1'), ('count', at + 12, b'\0'),
+                                     ('box', at, b'free')):
+                with self.subTest(job=record['job'], source=record['source'], fault=name):
+                    changed = bytearray(data)
+                    self.assertNotEqual(changed[place:place + len(new)], new)
+                    changed[place:place + len(new)] = new
+                    self.assertTrue(self.judge(record, changed))
+            self.assertGreater(size, 22)
+
     def test_chapters_of_equal_size_beside_a_timecode(self):
         with tempfile.TemporaryDirectory() as temporary:
             source, output, listed = (Path(temporary) / name for name in ('in.mp4', 'out.mp4', 'chapters.txt'))

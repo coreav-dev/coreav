@@ -67,6 +67,22 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
     make(&format!(
         "-itsoffset 3 -i av.mp4 -i whole.txt {copy} -copyts late.mp4"
     ));
+    make(&format!(
+        "-itsoffset 0.7 -i av.mp4 -i whole.txt {copy} -copyts late.mkv"
+    ));
+    // More titles than coreav ffprobe lists whole.
+    let long: String = (0..80)
+        .map(|n| {
+            titled(
+                n * 25,
+                n * 25 + 25,
+                &format!("{n:02}{}", "x".repeat(58_000)),
+            )
+        })
+        .collect();
+    std::fs::write(dir.join("long.txt"), head.to_owned() + &long).unwrap();
+    make(&format!("-i av.mp4 -i long.txt {copy} long.mp4"));
+    make("-itsoffset 3 -i long.mp4 -map 0 -c copy -copyts long_late.mp4");
 
     let shown = |file: &str| {
         let entries = "stream=codec_type,codec_tag_string,time_base,start_time,duration,nb_frames:\
@@ -106,6 +122,8 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
             "mp4",
             3,
         ),
+        ("late.mkv", format!("{video} -an"), "mp4", 2),
+        ("late.mkv", format!("{video} -an -ss 0.5 -t 1"), "mp4", 2),
         ("both.mp4", format!("{video} -c:a aac -t 1"), "mp4", 2),
         ("both.mp4", format!("-map 0 {video} -c:a copy"), "mp4", 3),
         ("late.mp4", "-c:v copy -c:a aac".into(), "mp4", 0),
@@ -124,34 +142,117 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         assert_eq!(chapters.count(), count, "{case}: {expected:?}");
         assert_eq!(list(&mine), list(&theirs), "{case}");
     }
-    // FFmpeg writes chapters into Ogg as tags, which CoreAV does not. And a
-    // codec option can name a stream by its place after the chapter track,
-    // which the output has at its end.
+    // FFmpeg writes chapters into Ogg as tags, which CoreAV does not. A codec
+    // option can name a stream by its place after the chapter track, which the
+    // output has at its end. An encode at the source's times keeps a late start
+    // that FFmpeg moves, and no title may lose its end.
     let maps = "-map 0:v -map 0:d -map 0:a -c copy";
-    for (options, output, why) in [
+    let kept = format!("{video} -an -fps_mode passthrough");
+    let (late, limits) = ("passthrough with chapters", "over the limits");
+    for (input, options, output, why) in [
         (
+            "both.mp4",
             "-vn -map_metadata -1 -c:a libopus",
             "out.ogg",
             "chapters on an audio-only",
         ),
-        (&format!("{maps} -c:2 aac"), "out.mp4", ""),
+        ("both.mp4", &format!("{maps} -c:2 aac"), "out.mp4", ""),
+        ("late.mkv", &kept, "out.mp4", late),
+        ("late.mp4", &kept, "out.mp4", late),
+        ("long.mp4", "-vn", "out.m4a", limits),
+        ("long.mp4", "-vn", "out.mp3", limits),
+        ("long.mp4", "-c:v copy -c:a aac", "out.mp4", limits),
+        ("long.mp4", &format!("{video} -c:a copy"), "out.mp4", limits),
+        ("long.mp4", "-i av.mp4 -c copy", "out.mp4", limits),
+        ("long_late.mp4", "-c copy", "out.mp4", limits),
     ] {
         let result = Command::new(coreav)
-            .args(["ffmpeg", "-i", "both.mp4"])
+            .args(["ffmpeg", "-i", input])
             .args(options.split(' '))
             .arg(output)
             .current_dir(&dir)
             .env("COREAV_FALLBACK", "off")
             .output()
             .unwrap();
-        assert_eq!(result.status.code(), Some(4), "{options}: {result:?}");
+        assert_eq!(
+            result.status.code(),
+            Some(4),
+            "{input} {options}: {result:?}"
+        );
         let stderr = String::from_utf8(result.stderr).unwrap();
         assert!(stderr.contains(why), "{options}: {stderr}");
         assert!(!dir.join(output).exists(), "{options}");
+    }
+    // The copies that ran before the encodes did still run, with a warning.
+    for (options, warned) in [("-i long.mp4", true), ("-i both.mp4", false)] {
+        let result = Command::new(coreav)
+            .arg("ffmpeg")
+            .args(options.split(' '))
+            .args(["-t", "1", "-c", "copy", "cut.mp4", "-y"])
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{options}: {result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(
+            stderr.contains("the ends of their titles"),
+            warned,
+            "{stderr}"
+        );
     }
     run(
         coreav.as_ref(),
         &format!("ffmpeg -i both.mp4 {maps} out.mp4"),
     );
+
+    // FFmpeg writes what it can read of a file whose media data is cut off. A
+    // whole copy from 0 and a cut fail, as those of a file without chapters do.
+    make(&format!(
+        "-i av.mp4 -i whole.txt {copy} -movflags +faststart front.mp4"
+    ));
+    make("-itsoffset 3 -i both.mp4 -map 0 -c copy -copyts -movflags +faststart start.mp4");
+    for (source, damaged, share) in [
+        ("front.mp4", "short.mp4", 2),
+        ("start.mp4", "short_late.mp4", 2),
+        ("front.mp4", "first.mp4", 50),
+    ] {
+        let mut bytes = std::fs::read(dir.join(source)).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        bytes.truncate(at + (bytes.len() - at) / share);
+        let size = u32::try_from(bytes.len() - at + 4).unwrap();
+        bytes[at - 4..at].copy_from_slice(&size.to_be_bytes());
+        std::fs::write(dir.join(damaged), bytes).unwrap();
+    }
+    for (inputs, options, output, status) in [
+        ("short_late.mp4", "-c copy", "mp4", 4),
+        ("short.mp4", "-map 0 -c copy", "mp4", 4),
+        ("short.mp4", "-map 0 -t 1.9 -c copy", "mp4", 4),
+        ("short.mp4 -i av.mp4", "-map 0 -map 1:a -c copy", "mp4", 4),
+        ("av.mp4 -i short.mp4", "-map 0:v -map 1:a -c copy", "mp4", 4),
+        ("short.mp4", "-vn -c:a aac", "m4a", 4),
+        ("first.mp4", "-vn -c:a aac", "m4a", 4),
+        ("first.mp4", "-vn -c:a aac", "mp4", 4),
+        ("first.mp4", "-vn", "mp3", 4),
+        ("short.mp4", "-c:v libx264 -c:a copy", "mp4", 4),
+        ("short.mp4", "-c:v copy -c:a aac", "mp4", 4),
+        ("short.mp4", "-c copy", "mp4", 1),
+        ("short.mp4", "-t 1.9 -c copy", "mp4", 1),
+        ("short_late.mp4", "-t 1.9 -c copy", "mp4", 1),
+        ("first.mp4", "-vn", "wav", 1),
+    ] {
+        let case = format!("-v error -y -i {inputs} {options}");
+        let result = Command::new(coreav)
+            .arg("ffmpeg")
+            .args(case.split(' '))
+            .arg(format!("rest.{output}"))
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "off")
+            .env("COREAV_FFMPEG", &ffmpeg_bin)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(status), "{case}: {result:?}");
+        assert!(!dir.join(format!("rest.{output}")).exists(), "{case}");
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

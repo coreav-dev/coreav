@@ -118,6 +118,7 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
         return refuse("video encoder options while the video is copied");
     }
     super::non_pcm_audio_options(command, &output, &decided)?;
+    super::whole_chapters(reports)?;
     let chapters = super::inputs_chapters(reports);
     let nero_list = chapters.nero_list;
     let mut chapters = super::encoded_chapters(command, chapters.list, &output);

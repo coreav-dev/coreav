@@ -130,7 +130,7 @@ fuzz_target!(|data: &[u8]| {
         },
         drop_video: choice & 0x40 != 0,
         chapters: Chapters {
-            nero_list: choice & 0x20 != 0,
+            nero_list: choice & 4 != 0,
             ..(choice & 0x10 != 0)
                 .then(|| Chapter {
                     start_ns: 0,

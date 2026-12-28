@@ -71,6 +71,7 @@ pub(super) fn plan(
             "chapters on an audio-only encode other than MP3, MP4 or M4A",
         ));
     }
+    super::whole_chapters(std::slice::from_ref(report))?;
     if matches!(command.map_metadata, MapMetadata::Stream(_)) {
         return Err(Refusal::not_native(
             "metadata from a selected stream on an audio-only encode",
