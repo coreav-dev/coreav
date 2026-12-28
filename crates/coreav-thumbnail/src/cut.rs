@@ -60,3 +60,70 @@ impl Decoder for Cut {
         self.decoder.info()
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use coreav_decode::Isolation;
+    use coreav_frame::{Chroma, ColorInfo, Picture, PixelFormat, Pixels};
+
+    use super::*;
+
+    /// Gives its frame only once it has settled, as a decoder does whose
+    /// threads have not finished.
+    struct Late {
+        info: DecoderInfo,
+        frame: Option<Frame>,
+        settled: bool,
+    }
+
+    impl Decoder for Late {
+        fn send_packet(&mut self, _: &Packet<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn send_eof(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {
+            Ok(self.frame.take_if(|_| self.settled))
+        }
+
+        fn settle(&mut self) -> Result<(), Error> {
+            self.settled = true;
+            Ok(())
+        }
+
+        fn info(&self) -> &DecoderInfo {
+            &self.info
+        }
+    }
+
+    #[test]
+    fn a_settled_frame_is_waited_for_and_cut() {
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 8,
+        };
+        let mut cut = Cut {
+            decoder: Box::new(Late {
+                info: DecoderInfo {
+                    backend: BackendKind::Native,
+                    isolation: Isolation::InProcess,
+                    decoder: "late".into(),
+                },
+                frame: Some(Frame {
+                    pts: Some(7),
+                    color: ColorInfo::default(),
+                    pixels: Pixels::Cpu(Picture::zeroed(192, 152, format).unwrap()),
+                }),
+                settled: false,
+            }),
+            size: (192, 144),
+        };
+        assert!(cut.receive_frame().unwrap().is_none());
+        let frame = cut.settled_frame().unwrap().unwrap();
+        assert_eq!((frame.width(), frame.height()), (192, 144));
+    }
+}

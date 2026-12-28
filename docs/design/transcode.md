@@ -1703,7 +1703,8 @@ and `coreav transcode` then cut each picture to that size themselves
 
 - **`-s` asks for the container's size.** This holds for every pixel format. An
   odd size is not cut from the frames of another decoder than the native one,
-  because the encoder may not take it.
+  because the encoder may not take it. Raw video and images are not cut from
+  the frames of such a decoder: the command goes to FFmpeg, which scales them.
 - **The headers of the stream state several sizes**, those in the decoder's
   configuration and those at the start of each sync sample, and the native
   decoder decodes it. A 720x486 stream joined to a 720x480 one is an example.
