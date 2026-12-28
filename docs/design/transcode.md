@@ -1765,7 +1765,7 @@ things differ between an FFmpeg encode to a file and the encoder commands of
   frames a second got a third of FFmpeg's bytes.
 
 `Constraints::ffmpeg_bitrate`, which every libx264 encode of `coreav ffmpeg`
-sets, changes the commands for `RateControl::Bitrate` only:
+sets, changes the commands for `RateControl::Bitrate`:
 
 - x264 writes Matroska (`--muxer mkv`), where the parameter sets stand in the
   track's `CodecPrivate`. `x264mkv::Reader` turns the output into the Annex B
@@ -1778,7 +1778,8 @@ sets, changes the commands for `RateControl::Bitrate` only:
 - With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
   written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
   libx264 never sets it. The reader clears the bit and keeps every other one;
-  an SPS that cannot be read is an encoder error.
+  an SPS that cannot be read is an encoder error. Encodes of raw RGB always
+  give x264 a rate, so x264 writes Matroska for them with every rate control.
 - FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 

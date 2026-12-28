@@ -561,6 +561,7 @@
     "fixtures_keep_their_frames_times_and_audio",
     "hostile_encoders_end_in_an_error_and_leave_nothing",
     "opus_audio_takes_the_place_of_the_source_audio",
+    "raw_rgb_encodes_state_the_pinned_ffmpegs_header_fields",
     "repeated_webm_times_keep_every_frame",
     "rotation_is_kept",
     "scale_bitrate_and_no_audio",
