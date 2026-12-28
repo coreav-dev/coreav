@@ -1574,7 +1574,18 @@ impl Search<'_> {
         let predicted = at.starts(starts.get(..len).ok_or(Error::Internal)?, &mut best)?;
         let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
         let centre = Probed::from_key(best.integer).ok_or(Error::Internal)?;
-        if centre.score() * NEAR_DIVISOR > quantum {
+        let still = match super::lab().AG {
+            _ if centre.score() * NEAR_DIVISOR <= quantum || pattern != Pattern::Hexagon => false,
+            0 => false,
+            1 => len <= 3,
+            2 => len <= 4 && centre.mv() == rounded(predictor),
+            _ => true,
+        } && {
+            let origin = best.integer()?;
+            best.integer = best.integer.max(at.ring(origin, 4, &CROSS, &mut best)?);
+            best.integer()? == origin
+        };
+        if centre.score() * NEAR_DIVISOR > quantum && !still {
             let mut batches = &HEXAGON[..];
             for _ in 0..if pattern == Pattern::Hexagon {
                 HEXAGON_ROUNDS
@@ -1601,7 +1612,18 @@ impl Search<'_> {
             let mut batches = &SQUARE[..];
             for _ in 0..SUBPEL_ROUNDS {
                 let origin = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
-                centre = centre.max(at.ring(origin, step, batches, &mut best)?);
+                if batches.len() == 2
+                    && std::ptr::eq(batches, &SQUARE[..])
+                    && super::lab().SQ >= step as u64
+                {
+                    centre = centre.max(at.ring(origin, step, &SQUARE[..1], &mut best)?);
+                    if Probed::from_key(centre).ok_or(Error::Internal)?.mv() == origin {
+                        break;
+                    }
+                    centre = centre.max(at.ring(origin, step, &SQUARE[1..], &mut best)?);
+                } else {
+                    centre = centre.max(at.ring(origin, step, batches, &mut best)?);
+                }
                 let to = Probed::from_key(centre).ok_or(Error::Internal)?.mv();
                 if to == origin {
                     break;
@@ -1724,6 +1746,15 @@ impl Search<'_> {
             if retained.iter().take(index).flatten().any(|old| old.is(mv)) {
                 continue;
             }
+            let limit = super::lab().KS;
+            if limit > 0
+                && index > 0
+                && best.is_some()
+                && retained[0]
+                    .is_some_and(|first| value.score() * 100 > first.score() * (100 + limit))
+            {
+                continue;
+            }
             #[cfg(test)]
             tests::RESCORES.with(|count| count.set(count.get() + 1));
             let free = usize::from(motions.kept == 0);
@@ -1824,6 +1855,10 @@ impl Search<'_> {
             let mut chosen: Option<(u64, u64, u32, Mv, u8)> = None;
             let mut first = Mv::default();
             for index in (0..).take(pictures.len()) {
+                if super::lab().RF == 1 && index > 1 && chosen.is_some_and(|old| old.4 + 1 != index)
+                {
+                    break;
+                }
                 if let Some((_, cost, ..)) = chosen {
                     if cost * NEAR_DIVISOR <= quantum || enclosed.is_some_and(|r| r != index) {
                         continue;
@@ -1962,16 +1997,23 @@ impl Search<'_> {
         }
         let ceiling = slots.best().map(|candidate| candidate.key.cost);
         let whole = self.propose(motions, Layout::Whole, ceiling, &[], Pattern::Hexagon)?;
-        let bound = if settled {
+        let bound = if settled && super::lab().W == 1 {
+            u64::MAX >> 16
+        } else if settled {
             SETTLED_SPLIT_SATD
         } else {
             SPLIT_SATD
         };
         let mut plans = [whole, None, None, None];
         let [whole, horizontal, vertical, split] = &mut plans;
+        let skipped = if super::lab().HP == 1 && slots.best().is_some() {
+            motions.skip.0.satd(self.decision.source, 0, 0, 16)?
+        } else {
+            u64::MAX
+        };
         if whole
             .as_ref()
-            .is_none_or(|plan| plan.rank > bound << (self.decision.qp / 6))
+            .is_none_or(|plan| plan.rank > bound << (self.decision.qp / 6) && skipped > plan.rank)
         {
             let enclosing = [whole.as_ref().map(|plan| &plan.inter)];
             *horizontal = self.propose(
@@ -1990,13 +2032,17 @@ impl Search<'_> {
             )?;
             let enclosing = [&*whole, &*horizontal, &*vertical]
                 .map(|plan| plan.as_ref().map(|plan| &plan.inter));
-            *split = self.propose(
-                motions,
-                Layout::Sub([0; 4]),
-                ceiling,
-                &enclosing,
-                Pattern::Hexagon,
-            )?;
+            let limit = super::lab().H;
+            let rank = |plan: &Option<Plan>| plan.as_ref().map_or(u64::MAX >> 16, |plan| plan.rank);
+            if limit == 0 || rank(horizontal).min(rank(vertical)) * 100 < rank(whole) * limit {
+                *split = self.propose(
+                    motions,
+                    Layout::Sub([0; 4]),
+                    ceiling,
+                    &enclosing,
+                    Pattern::Hexagon,
+                )?;
+            }
         }
         let rank = plans.iter().flatten().map(|plan| plan.rank).min();
         let mut order = [0, 1, 2, 3];
@@ -2029,7 +2075,17 @@ impl Search<'_> {
                 chosen += 1;
             }
         }
-        for plan in finalists.into_iter().flatten() {
+        let least = plans
+            .iter()
+            .flatten()
+            .map(|plan| plan.cost)
+            .min()
+            .unwrap_or(0);
+        for (place, plan) in finalists.into_iter().flatten().enumerate() {
+            let limit = super::lab().F;
+            if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
+                continue;
+            }
             let floor = self.syntax_floor(&plan.inter)?;
             if super::enabled(super::Shortcut::Floors)
                 && slots
@@ -2429,7 +2485,14 @@ impl Search<'_> {
             });
         }
         let whole_rank = plans.iter().flatten().map(|plan| plan.rank).min();
-        if whole_rank.is_none_or(|rank| rank > SPLIT_SATD << (self.decision.qp / 6)) {
+        let skipped = if super::lab().HB == 1 && motion::admitted(self.previous, 8) {
+            motions.skip.0.satd(self.decision.source, 0, 0, 16)?
+        } else {
+            u64::MAX
+        };
+        if whole_rank
+            .is_none_or(|rank| rank > SPLIT_SATD << (self.decision.qp / 6) && skipped > rank)
+        {
             for (plan, layout) in plans
                 .iter_mut()
                 .skip(3)
@@ -2446,11 +2509,22 @@ impl Search<'_> {
                 .and_then(Option::as_ref)
                 .map_or(u64::MAX, |plan| plan.cost)
         });
-        for plan in order
+        let least = plans
+            .iter()
+            .flatten()
+            .map(|plan| plan.cost)
+            .min()
+            .unwrap_or(0);
+        for (place, plan) in order
             .iter()
             .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
             .take(FINALISTS)
+            .enumerate()
         {
+            let limit = super::lab().FB;
+            if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
+                continue;
+            }
             let floor = self.syntax_floor(&plan.inter)?;
             if super::enabled(super::Shortcut::Floors)
                 && slots

@@ -49,6 +49,16 @@ const UNRANKED: (u64, u8) = (u64::MAX, u8::MAX);
 // 8.7.2.4), so the rows of a macroblock row closer than that to the next one
 // are final only once the next row is filtered.
 const DEBLOCKED_SIDE: usize = 3;
+macro_rules! knobs { ($($name:ident)*) => {
+    #[allow(non_snake_case)]
+    pub(crate) struct Lab { $(pub(crate) $name: u64),* }
+    pub(crate) fn lab() -> &'static Lab {
+        static LAB: OnceLock<Lab> = OnceLock::new();
+        LAB.get_or_init(|| Lab { $($name: std::env::var(concat!("EXP_", stringify!($name))).ok().and_then(|v| v.parse().ok()).unwrap_or(0)),* })
+    }
+} }
+knobs!(F FB H W HB AG SQ KS RF L1 L2 L3 EB HP);
+
 type Ranked = [(u64, u8); 4];
 
 #[derive(Clone, Copy, PartialEq, Eq)]

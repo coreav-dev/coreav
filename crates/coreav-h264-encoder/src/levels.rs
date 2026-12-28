@@ -12,17 +12,27 @@ struct Coordinates(u32);
 impl Coordinates {
     fn of(levels: &[i32; 16], separate_dc: bool) -> Self {
         let mut wanted = levels.iter().enumerate().fold(0u32, |wanted, (p, level)| {
-            let small = level.unsigned_abs().wrapping_sub(1) < 2;
+            let small =
+                level.unsigned_abs().wrapping_sub(1) < if super::lab().L2 == 1 { 1 } else { 2 };
             wanted | u32::from(AC_COORDINATES == 16 || small) << p
         });
         if separate_dc {
             wanted &= !1;
         }
+        let limit = super::lab().L3 as usize;
+        if limit > 0 && levels.iter().filter(|&&level| level != 0).count() >= limit {
+            wanted = 0;
+        }
+        let coordinates = if super::lab().L1 == 1 {
+            1
+        } else {
+            AC_COORDINATES
+        };
         let mut kept = 0;
         let mut found = 0;
         if wanted != 0 {
             for (i, &p) in t::SCAN.iter().enumerate().rev() {
-                if found == AC_COORDINATES {
+                if found == coordinates {
                     break;
                 }
                 if wanted & (1 << p) != 0 {
