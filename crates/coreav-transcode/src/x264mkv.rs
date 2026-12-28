@@ -8,6 +8,10 @@
 //! reader needs no other element, so it reads the elements one after
 //! another and does not check that they fit their parents. Segments and
 //! clusters may have an unknown size (RFC 8794, 6.2).
+//!
+//! x264 states a fixed frame rate in the SPS when it gets a rate instead of
+//! times, also for a source whose times are not even. FFmpeg's libx264 never
+//! does, so the reader clears that flag.
 
 use coreav_decode::{Error, ErrorKind};
 
@@ -145,11 +149,11 @@ impl Reader {
         };
         let mut rest = rest;
         for _ in 0..sequence_sets & 31 {
-            rest = unit(rest, 2, out).ok_or_else(broken)?;
+            rest = append(unit(rest, 2).ok_or_else(broken)?, out)?;
         }
         let (picture_sets, mut rest) = rest.split_first().ok_or_else(broken)?;
         for _ in 0..*picture_sets {
-            rest = unit(rest, 2, out).ok_or_else(broken)?;
+            rest = append(unit(rest, 2).ok_or_else(broken)?, out)?;
         }
         self.length_size = Some(usize::from(lengths & 3) + 1);
         Ok(())
@@ -168,24 +172,36 @@ impl Reader {
         }
         let mut rest = units;
         while !rest.is_empty() {
-            rest = unit(rest, length_size, out)
+            let next = unit(rest, length_size)
                 .ok_or_else(|| invalid("a NAL unit past the end of its block"))?;
+            rest = append(next, out)?;
         }
         Ok(())
     }
 }
 
-/// Appends the NAL unit that starts `bytes` with a length of
-/// `length_size` bytes to `out`, and returns what follows it.
-fn unit<'a>(bytes: &'a [u8], length_size: usize, out: &mut Vec<u8>) -> Option<&'a [u8]> {
+/// The NAL unit that starts `bytes` with a length of `length_size` bytes,
+/// and what follows it.
+fn unit(bytes: &[u8], length_size: usize) -> Option<(&[u8], &[u8])> {
     let (length, rest) = bytes.split_at_checked(length_size)?;
     let length = length
         .iter()
         .fold(0usize, |sum, byte| (sum << 8) | usize::from(*byte));
-    let (unit, rest) = rest.split_at_checked(length)?;
+    rest.split_at_checked(length)
+}
+
+/// Appends the NAL unit to `out`, a sequence parameter set without a fixed
+/// frame rate, and returns what follows it.
+fn append<'a>((unit, rest): (&[u8], &'a [u8]), out: &mut Vec<u8>) -> Result<&'a [u8], Error> {
     out.extend_from_slice(&START_CODE);
-    out.extend_from_slice(unit);
-    Some(rest)
+    if unit.first().is_some_and(|header| header & 31 == 7) {
+        let changed = crate::annexb::without_fixed_frame_rate(unit)
+            .map_err(|error| invalid(&format!("a broken sequence parameter set: {error}")))?;
+        out.extend_from_slice(&changed);
+    } else {
+        out.extend_from_slice(unit);
+    }
+    Ok(rest)
 }
 
 /// The ID and size (`None` when unknown) of an element whose header
@@ -231,9 +247,23 @@ mod tests {
 
     use super::*;
 
-    const AVCC: [u8; 16] = [
-        1, 100, 0, 13, 0xFF, 0xE1, 0, 3, 0x67, 1, 2, 1, 0, 2, 0x68, 3,
+    /// An SPS of x264 with a fixed frame rate: bit 0x08 of byte 18 is the flag.
+    const SPS: [u8; 23] = [
+        0x67, 0x64, 0, 0x0D, 0xAC, 0xD9, 0x41, 0x41, 0xFB, 0x01, 0x10, 0, 0, 0x3E, 0x90, 0, 0x0E,
+        0xA6, 0x08, 0xF1, 0x42, 0x99, 0x60,
     ];
+
+    fn avcc() -> Vec<u8> {
+        let head = [1, 100, 0, 13, 0xFF, 0xE1, 0, SPS.len() as u8];
+        [&head[..], &SPS, &[1, 0, 2, 0x68, 3]].concat()
+    }
+
+    /// The SPS that the reader makes of [`SPS`].
+    fn free() -> Vec<u8> {
+        let mut free = SPS.to_vec();
+        free[18] = 0x00;
+        free
+    }
 
     fn element(id: &[u8], data: &[u8]) -> Vec<u8> {
         let size = u8::try_from(data.len()).unwrap() | 0x80;
@@ -243,7 +273,7 @@ mod tests {
     /// The elements as x264 nests them: a Segment of unknown size, a tag it
     /// does not need, the track, and a cluster of two pictures.
     fn stream() -> Vec<u8> {
-        let track = element(&[0x63, 0xA2], &AVCC);
+        let track = element(&[0x63, 0xA2], &avcc());
         let track = element(&[0xAE], &[element(&[0xD7], &[1]), track].concat());
         let blocks = [
             element(&[0xE7], &[0]),
@@ -251,7 +281,15 @@ mod tests {
                 &[0xA3],
                 &[0x81, 0, 0, 0x80, 0, 0, 0, 2, 6, 9, 0, 0, 0, 1, 0x65],
             ),
-            element(&[0xA3], &[0x81, 0, 40, 0, 0, 0, 0, 1, 0x41]),
+            element(
+                &[0xA3],
+                &[
+                    &[0x81, 0, 40, 0, 0, 0, 0, SPS.len() as u8],
+                    &SPS[..],
+                    &[0, 0, 0, 1, 0x41],
+                ]
+                .concat(),
+            ),
         ]
         .concat();
         [
@@ -276,7 +314,8 @@ mod tests {
 
     #[test]
     fn the_units_come_out_in_order_whatever_the_chunks() {
-        let units: [&[u8]; 5] = [&[0x67, 1, 2], &[0x68, 3], &[6, 9], &[0x65], &[0x41]];
+        let free = free();
+        let units: [&[u8]; 6] = [&free, &[0x68, 3], &[6, 9], &[0x65], &free, &[0x41]];
         let expected: Vec<u8> = units
             .iter()
             .flat_map(|unit| [&START_CODE[..], unit].concat())
@@ -292,13 +331,14 @@ mod tests {
         let whole = stream();
         let message = |stream: &[u8], max| read(stream, 7, max).unwrap_err().message;
         assert!(message(&whole[..whole.len() - 1], 100).contains("ends inside"));
-        assert_eq!(read(&whole, 7, 14).unwrap_err().kind, ErrorKind::Limit);
+        assert_eq!(read(&whole, 7, 35).unwrap_err().kind, ErrorKind::Limit);
         let block = |data: &[u8]| [&whole[..], &element(&[0xA3], data)].concat();
         for (data, what) in [
             (&[0x82, 0, 0, 0, 0, 0, 0, 1, 1][..], "another track"),
             (&[0x81, 0, 0, 2, 0, 0, 0, 1, 1], "laced"),
             (&[0x81, 0, 0, 0, 0, 0, 0, 2, 1], "past the end"),
             (&[0x81, 0, 0, 0, 0, 0], "past the end"),
+            (&[0x81, 0, 0, 0, 0, 0, 0, 2, 0x67, 100], "broken sequence"),
             (&[], "empty"),
         ] {
             let found = message(&block(data), 100);
@@ -306,7 +346,7 @@ mod tests {
         }
         let early = element(&[0xA3], &[0x81, 0, 0, 0, 0, 0, 0, 1, 1]);
         assert!(message(&early, 100).contains("before the avcC"));
-        let short = element(&[0x63, 0xA2], &AVCC[..15]);
+        let short = element(&[0x63, 0xA2], &avcc()[..avcc().len() - 1]);
         assert!(message(&short, 100).contains("broken avcC"));
         assert!(message(&[0xA3, 0xFF], 100).contains("unknown size"));
         assert!(message(&[0x08, 0x80], 100).contains("header"));

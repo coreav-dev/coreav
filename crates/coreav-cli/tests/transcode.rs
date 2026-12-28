@@ -2607,6 +2607,24 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
         command.args(["-v", "error", "-i"]).arg(file);
         successful(command.args(["-map", "0:v", "-f", "framemd5", "-"]))
     };
+    // Every field of the parameter sets.
+    let headers = |file: &Path| {
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "trace", "-i"]).arg(file);
+        command.args(["-map", "0:v", "-c", "copy", "-frames:v", "1"]);
+        let output = run(command.args(["-bsf:v", "trace_headers", "-f", "null", "-"]));
+        let text = String::from_utf8(output.stderr).unwrap();
+        let lines = text.lines().filter(|line| line.contains("trace_headers @"));
+        let lines = lines.map(|line| line.split_once("] ").unwrap().1.to_owned());
+        let sets = lines.skip_while(|line| line != "Sequence Parameter Set");
+        let sets: Vec<_> = sets
+            .take_while(|line| !line.starts_with("Packet:"))
+            .collect();
+        for field in ["Picture Parameter Set", "fixed_frame_rate_flag"] {
+            assert!(sets.iter().any(|line| line.contains(field)), "{sets:?}");
+        }
+        sets
+    };
     for (rate, options) in [
         ("30000/1001", &["-b:v", "300k", "-preset", "superfast"][..]),
         ("7.3", &["-b:v", "80k", "-preset", "ultrafast"]),
@@ -2645,6 +2663,7 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
                 "{rate} {options:?} with {}",
                 encoder.display()
             );
+            assert_eq!(headers(&output), headers(&reference), "{rate} {options:?}");
         }
     }
     std::fs::remove_dir_all(dir).unwrap();

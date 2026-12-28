@@ -1775,17 +1775,30 @@ sets, changes the commands for `RateControl::Bitrate` only:
 - x264 gets the source's rate (`--fps`) in place of the times when every frame
   is less than half a frame from its place at that rate, as times rounded to
   milliseconds are.
+- With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
+  written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
+  libx264 never sets it. The reader clears the bit and keeps every other one;
+  an SPS that cannot be read is an encoder error.
 - FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
 The pictures are then FFmpeg's for evenly spaced frames with either encoder
-program, and for unevenly spaced ones with FFmpeg as the encoder.
+program. With FFmpeg as the encoder they also are for frames left out of an
+even grid.
+
+**Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
+random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
+MP4 with `-fps_mode passthrough`, 12 are equal. The sizes differ by 9.5% to
+24% on average; before this section's changes it was 15% to 44%.
 
 **Known limit:** with the x264 program, unevenly spaced frames still differ in
 most files whose rate is not 25. The program has no option that states a rate
 beside a file of times, and it takes only whole kilobits, so scaling the times
 is no way around it. Such frames come from `-fps_mode passthrough`, or from a
-Matroska source with gaps and no `-r`.
+Matroska source with gaps and no `-r`. Another case is a clip of two frames
+0.011 ms apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287. The
+SPS of uneven frames can also state another `num_units_in_tick` and
+`time_scale` than FFmpeg's. All other fields of the parameter sets are equal.
 
 The x264 program and the libx264 inside FFmpeg can also code a short stream
 differently from each other on some machines, although both are one version and
