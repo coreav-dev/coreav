@@ -182,3 +182,28 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 The whole call, with the driver's reading and writing, takes 0.952 to 0.978 of the time at one thread and 0.974 to 0.984 at default threads.
 
 Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 120 streams are the same.
+
+## Smaller records and fixed-size copies
+
+After the rate estimate, copying was the largest cost that did not change a decision: about an eighth of the time at one thread with glibc, and about a quarter with musl's own `memcpy`, which starts slowly. Three changes remove part of it.
+
+- **Partition records.** A candidate is copied whenever it is proposed, merged or tried. It kept room for sixteen partitions of 56 bytes and 32 vector differences of 8 bytes. Positions and sizes now take a byte each and vectors 16 bits per component, so the partitions take 256 bytes instead of 896 and the differences 128 instead of 256. Search still works on the wide `Part`, which is built when a partition is read. A vector outside 16 bits is clamped, so it stays outside the range of the level and is refused as before.
+- **Transforms in place.** The forward transforms of a prediction came back by value, sixteen blocks at a time. `forward_four` writes four blocks into a buffer of the caller, which quantizes them before the next four. The test for an empty macroblock stops at the first four blocks with a level.
+- **Row copies.** Areas of a prediction are 4, 8 or 16 samples wide. Their rows are copied as arrays of that size, which compiles to a load and a store instead of a call. The arithmetic coder appends its usual four bytes in the same way.
+
+Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at default threads. The musl arms are linked statically with mimalloc, as the Linux release is. Encoding time against the encoder with packed levels, built for the same C library, arithmetic mean over the ten cells:
+
+| Interval | Host | glibc, one thread | glibc, default | musl, one thread | musl, default |
+|---|---|---:|---:|---:|---:|
+| 250 | EPYC 9V45 | 0.965 | 0.968 | 0.917 | 0.926 |
+| 250 | EPYC 9V74 | 0.961 | 0.968 | 0.944 | 0.942 |
+| 250 | EPYC 9V74 | 0.962 | 0.965 | 0.935 | 0.938 |
+| 250 | Xeon 8573C | 0.969 | 0.972 | 0.876 | 0.914 |
+| 32 | EPYC 7763 | 0.971 | 0.978 | 0.927 | 0.944 |
+| 32 | EPYC 9V45 | 0.971 | 0.972 | 0.931 | 0.929 |
+| 32 | EPYC 9V45 | 0.962 | 0.966 | 0.927 | 0.928 |
+| 32 | EPYC 9V74 | 0.966 | 0.969 | 0.934 | 0.939 |
+
+A second build of the same base takes 0.996 to 1.004 with glibc and 0.994 to 1.012 with musl. The whole call, with the driver's reading and writing, takes 0.962 to 0.980 with glibc and 0.878 to 0.946 with musl.
+
+Instructions at one thread, over the first 30 pictures, are 0.976 of the previous encoder's on average at an interval of 250 and 0.977 at 32, between 0.973 and 0.981 on every input. All streams are the same.
