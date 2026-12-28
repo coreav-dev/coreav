@@ -1795,10 +1795,16 @@ MP4 with `-fps_mode passthrough`, 12 are equal. The sizes differ by 9.5% to
 most files whose rate is not 25. The program has no option that states a rate
 beside a file of times, and it takes only whole kilobits, so scaling the times
 is no way around it. Such frames come from `-fps_mode passthrough`, or from a
-Matroska source with gaps and no `-r`. Another case is a clip of two frames
-0.011 ms apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287. The
-SPS of uneven frames can also state another `num_units_in_tick` and
-`time_scale` than FFmpeg's. All other fields of the parameter sets are equal.
+Matroska source with gaps and no `-r`; an even one can also get a gap after
+its first frame from `-ss`. Another case is a clip of two frames 0.011 ms
+apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
+
+**Known limit:** the SPS of uneven frames can state another
+`num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
+other motion vector limits and another `constraint_set3_flag`. Of 120 such
+encodes with the x264 program, 12 have FFmpeg's parameter sets, 56 differ in
+the two timing fields only and 52 in the level. With FFmpeg as the encoder all
+120 are equal, but for other uneven sources the same fields can differ.
 
 The x264 program and the libx264 inside FFmpeg can also code a short stream
 differently from each other on some machines, although both are one version and
