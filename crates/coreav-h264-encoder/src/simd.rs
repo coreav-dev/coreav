@@ -2,8 +2,12 @@
 
 use std::arch::x86_64::*;
 
+#[path = "simd/probe.rs"]
+mod probe;
 #[path = "simd/transform.rs"]
 mod transform;
+
+pub(crate) use probe::{Area, Probes};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Avx2(());
@@ -522,7 +526,7 @@ unsafe fn rows(ptr: *const u8, stride: usize, width: usize, paired: bool) -> __m
 #[cfg(all(test, target_os = "linux"))]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
-    use super::Avx2;
+    use super::{Area, Avx2};
     use std::ffi::c_void;
 
     unsafe extern "C" {
@@ -675,6 +679,536 @@ mod tests {
             "CI hosts must run the AVX2 four-candidate SAD tests"
         );
         simd
+    }
+
+    /// The key of one vector as the search defines it, 0 outside the range of
+    /// the level, or none when its block leaves the planes or its score or
+    /// rate the key.
+    fn probed(area: &Area<'_>, vector: [i32; 2]) -> Option<u64> {
+        let (w, h) = area.shape;
+        let [column, row] = [0, 1].map(|k| {
+            (i64::from(area.origin[k]) + i64::from(vector[k] >> 2)).clamp(0, area.last[k].into())
+                as usize
+        });
+        let [x, y] = vector;
+        let at = row.checked_mul(area.stride)?.checked_add(column)?;
+        let [a, b] = &area.starts[(x & 3 | (y & 3) << 2) as usize];
+        let block = |start: usize| {
+            let block = area.planes.get(start.checked_add(at)?..)?;
+            (block.len() >= extent(h, area.stride, w)?).then_some(block)
+        };
+        let blocks = [block(a.start)?, block(b.start)?];
+        if !(-8192..8192).contains(&x) || !(-2048..2048).contains(&y) {
+            return Some(0);
+        }
+        let mut rate = 0;
+        for k in 0..2 {
+            let magnitude = vector[k].abs_diff(area.predictor[k]) as usize;
+            rate += u64::from(area.rates[k][magnitude.min(9)]);
+            let (mut rest, mut order) = (magnitude.saturating_sub(9), 3);
+            while rest >= 1 << order {
+                rest -= 1 << order;
+                order += 1;
+                rate += 2 * 256;
+            }
+        }
+        let cost = (area.weight * rate + 11585 / 2) / 11585;
+        let score = cost + averaged(area.source, area.source_stride, blocks, area.stride, w, h);
+        let vector = ((x + 8192) as u64) << 12 | (y + 2048) as u64;
+        (score < (1 << 19) - 1 && rate < 1 << 19).then_some(!(score << 45 | rate << 26 | vector))
+    }
+
+    /// Compares both kernels with [`probed`] for these vectors, and gives
+    /// whether they were admitted.
+    fn compare_probes(simd: Avx2, area: Area<'_>, vectors: [[i32; 2]; 4], held: [u64; 2]) -> bool {
+        let want: Option<Vec<u64>> = vectors.iter().map(|&v| probed(&area, v)).collect();
+        let probes = simd.probes(area).unwrap();
+        let columns = vectors.map(|[x, _]| x);
+        let rows = vectors.map(|[_, y]| y);
+        assert_eq!(probes.keys([columns, rows]).map(Vec::from), want);
+        let [ox, oy] = vectors[0];
+        for step in [1, 2, 4] {
+            let points = [
+                [[2, -2, 1, -1], [0, 0, 2, 2]],
+                [[1, -1, 0, 0], [0, 0, 1, -1]],
+                [[0; 4], [1, 0, -1, -2]],
+            ];
+            for points in [&points[..], &points[..1], &[]] {
+                let want: Option<Vec<u64>> = points
+                    .iter()
+                    .flat_map(|[xs, ys]| {
+                        (0..4).map(move |k| [ox + xs[k] * step, oy + ys[k] * step])
+                    })
+                    .map(|v| probed(&area, v))
+                    .collect();
+                let mut ranked = held;
+                let most = probes.ring([ox, oy], step, points, &mut ranked);
+                assert_eq!(
+                    most,
+                    want.as_ref()
+                        .map(|keys| keys.iter().copied().max().unwrap_or(0))
+                );
+                let mut all = want.unwrap_or_default();
+                all.extend(held);
+                all.sort_unstable();
+                all.dedup();
+                let mut best = all.into_iter().rev().chain([0, 0]);
+                assert_eq!(ranked, [best.next().unwrap(), best.next().unwrap()]);
+            }
+        }
+        want.is_some()
+    }
+
+    #[test]
+    fn search_probes_read_only_checked_extents_next_to_guard_pages() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x1234_5678_9abc_def1);
+        let (mut source, mut planes) = (Fence::new(), Fence::new());
+        source.fill(|| rng.next() as u8);
+        planes.fill(|| rng.next() as u8);
+        let rates: [[u32; 10]; 2] =
+            std::array::from_fn(|_| std::array::from_fn(|_| rng.below(4000) as u32));
+        let (mut admitted, mut refused) = (0, 0);
+        for w in [4, 8, 16] {
+            for h in 1..=16 {
+                for stride in [w, w + 1, w + 13, 128, 1024] {
+                    for (tail, short) in [(true, 0), (false, 0), (true, 1), (false, 1)] {
+                        let last = [rng.below(40) as i32, rng.below(5) as i32];
+                        let most = rng.below(600) as usize;
+                        let mut starts: [[std::ops::Range<usize>; 2]; 16] =
+                            std::array::from_fn(|_| {
+                                [0, 1].map(|_| rng.below(most as u64 + 1) as usize..usize::MAX)
+                            });
+                        // Positions with one plane, and the furthest start in
+                        // either plane.
+                        for k in [0, 2, 8] {
+                            starts[k][1] = starts[k][0].clone();
+                        }
+                        starts[5][(rng.next() >> 40) as usize & 1].start = most;
+                        let furthest = most + last[1] as usize * stride + last[0] as usize;
+                        let len = furthest + extent(h, stride, w).unwrap() - short;
+                        let source_stride = w + rng.below(9) as usize;
+                        let source_len = extent(h, source_stride, w).unwrap();
+                        let area = Area {
+                            source: if tail {
+                                source.tail(source_len)
+                            } else {
+                                source.head(source_len)
+                            },
+                            source_stride,
+                            planes: if tail {
+                                planes.tail(len)
+                            } else {
+                                planes.head(len)
+                            },
+                            stride,
+                            shape: (w, h),
+                            starts: &starts,
+                            origin: [rng.below(60) as i32, rng.below(9) as i32],
+                            last,
+                            predictor: [rng.below(90) as i32 - 45, rng.below(90) as i32 - 45],
+                            rates: [&rates[0], &rates[1]],
+                            weight: rng.below(3000),
+                        };
+                        let past = |k: usize| 4 * (area.last[k] - area.origin[k]) + 5;
+                        assert_eq!(
+                            compare_probes(simd, area, [[past(0), past(1)]; 4], [0; 2]),
+                            short == 0
+                        );
+                        for _ in 0..12 {
+                            let vectors = std::array::from_fn(|_| {
+                                [rng.below(500) as i32 - 250, rng.below(120) as i32 - 60]
+                            });
+                            if compare_probes(simd, area, vectors, [0; 2]) {
+                                admitted += 1;
+                            } else {
+                                refused += 1;
+                            }
+                        }
+                        let source = &area.source[1..];
+                        assert!(simd.probes(Area { source, ..area }).is_none());
+                    }
+                }
+            }
+        }
+        assert!(admitted > 5_000 && refused > 50, "{admitted} {refused}");
+    }
+
+    #[test]
+    fn search_probes_match_the_scalar_keys_over_every_rate_and_weight() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let mut rng = Rng(0x0fed_cba9_8765_4321);
+        let source: Vec<u8> = (0..256).map(|_| rng.next() as u8).collect();
+        let planes: Vec<u8> = (0..4096).map(|_| rng.next() as u8).collect();
+        let starts: [[std::ops::Range<usize>; 2]; 16] =
+            std::array::from_fn(|k| [k * 64..4096, (k & 3) * 64..4096]);
+        let row = |rng: &mut Rng, most: u64| -> [u32; 10] {
+            std::array::from_fn(|_| rng.below(most) as u32)
+        };
+        let mut area = Area {
+            source: &source,
+            source_stride: 16,
+            planes: &planes,
+            stride: 64,
+            shape: (16, 16),
+            starts: &starts,
+            origin: [16, 4],
+            last: [40, 12],
+            predictor: [0; 2],
+            rates: [&[0; 10]; 2],
+            weight: 0,
+        };
+        let rates = [row(&mut rng, 5000), row(&mut rng, 5000)];
+        area.rates = [&rates[0], &rates[1]];
+        area.weight = 700;
+        for predictor in [[-8192, -2048], [8191, 2047], [0, 0], [-37, 90]] {
+            area.predictor = predictor;
+            for x in (-8200..8200).step_by(4) {
+                let y = x / 4;
+                assert!(compare_probes(
+                    simd,
+                    area,
+                    [[x, y], [x + 1, y + 1], [x + 2, -y], [x + 3, 0]],
+                    [0; 2],
+                ));
+            }
+        }
+        // Costs on both sides of a rounding step, of the greatest score and
+        // of 32 bits.
+        let (mut admitted, mut refused, mut steps) = (0, 0, 0);
+        for _ in 0..60_000 {
+            let bits = rng.below(21);
+            let rates = [row(&mut rng, 1 << bits), row(&mut rng, 1 << bits)];
+            let predictor = [
+                rng.below(16384) as i32 - 8192,
+                rng.below(4096) as i32 - 2048,
+            ];
+            let mut vectors: [[i32; 2]; 4] =
+                std::array::from_fn(|_| predictor.map(|v| v + rng.below(24) as i32 - 12));
+            vectors[0] = predictor;
+            let rate = u64::from(rates[0][0]) + u64::from(rates[1][0]);
+            let size = 1 + rng.below(20);
+            let edge = 11584 * rng.below(2);
+            let weight = match rng.below(16) {
+                0 => (0..11585)
+                    .find(|weight| (weight * rate + 11585 / 2) % 11585 == edge)
+                    .unwrap_or(1),
+                1..4 => rng.below(1 << 30),
+                4..8 => (11585 << 19) / rate.max(1) + rng.below(5),
+                _ => rng.below(1 << size),
+            };
+            let area = Area {
+                predictor,
+                rates: [&rates[0], &rates[1]],
+                weight: weight.min((1 << 30) - 1),
+                ..area
+            };
+            steps += u64::from((area.weight * rate + 11585 / 2) % 11585 % 11584 == 0);
+            let mut held = [rng.next() | 1 << 60, rng.next() & ((1 << 60) - 1)];
+            if let Some(key) = probed(&area, vectors[0]).filter(|&key| key > 0) {
+                held = [[key, 0], [key, key - 1], [u64::MAX, key], held][rng.below(4) as usize];
+            }
+            if compare_probes(simd, area, vectors, held) {
+                admitted += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(
+            admitted > 10_000 && refused > 10_000,
+            "{admitted} {refused}"
+        );
+        assert!(steps > 1_000, "{steps}");
+    }
+
+    #[test]
+    fn search_probes_admit_only_sizes_that_fit_their_lanes() {
+        let Some(simd) = avx2() else {
+            return;
+        };
+        let fence = Fence::new();
+        let samples = fence.tail(4096);
+        let starts: [[std::ops::Range<usize>; 2]; 16] = std::array::from_fn(|_| [0..1, 0..1]);
+        let rates = [100; 10];
+        let area = Area {
+            source: samples,
+            source_stride: 16,
+            planes: samples,
+            stride: 32,
+            shape: (16, 1),
+            starts: &starts,
+            origin: [0; 2],
+            last: [16, 100],
+            predictor: [0; 2],
+            rates: [&rates; 2],
+            weight: 5,
+        };
+        for w in 0..=20 {
+            for h in 0..=18 {
+                let admitted = matches!(w, 4 | 8 | 16) && (1..=16).contains(&h);
+                let area = Area {
+                    shape: (w, h),
+                    ..area
+                };
+                assert_eq!(simd.probes(area).is_some(), admitted, "{w}x{h}");
+            }
+        }
+        let widest = i32::MAX as usize;
+        for (area, admitted) in [
+            (area, true),
+            (
+                Area {
+                    source_stride: 15,
+                    ..area
+                },
+                false,
+            ),
+            (Area { stride: 15, ..area }, false),
+            (
+                Area {
+                    source_stride: usize::MAX,
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    source_stride: usize::MAX,
+                    shape: (16, 2),
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    source_stride: usize::MAX,
+                    shape: (16, 16),
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: usize::MAX,
+                    last: [0, 1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: usize::MAX,
+                    last: [0, 2],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: usize::MAX,
+                    last: [0, 0],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    stride: usize::MAX,
+                    last: [0, 0],
+                    shape: (16, 3),
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: widest,
+                    last: [0, 1],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    stride: widest,
+                    last: [1, 1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: widest + 1,
+                    last: [0, 1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    stride: (1 << 32) + 32,
+                    last: [0, 1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    planes: &samples[..16],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    planes: &samples[..15],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    source: &samples[..16],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    source: &samples[..15],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    last: [-1, 0],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    last: [0, -1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    origin: [-1, 0],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    origin: [0, -1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    origin: [1 << 24; 2],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    origin: [(1 << 24) + 1, 0],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    origin: [0, (1 << 24) + 1],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    predictor: [-8192, -2048],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    predictor: [8191, 2047],
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    predictor: [-8193, 0],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    predictor: [8192, 0],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    predictor: [0, -2049],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    predictor: [0, 2048],
+                    ..area
+                },
+                false,
+            ),
+            (
+                Area {
+                    weight: (1 << 30) - 1,
+                    ..area
+                },
+                true,
+            ),
+            (
+                Area {
+                    weight: 1 << 30,
+                    ..area
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(simd.probes(area).is_some(), admitted, "{:?}", area.shape);
+            if admitted {
+                for v in [[0, 0], [0, 4], [64, 0], [-9000, 7], [i32::MAX, i32::MIN]] {
+                    let probes = simd.probes(area).unwrap();
+                    let want = probed(&area, v).map(|key| [key; 4]);
+                    assert_eq!(probes.keys(v.map(|v| [v; 4])), want);
+                }
+            }
+        }
+        let starts: [[std::ops::Range<usize>; 2]; 16] =
+            std::array::from_fn(|k| [usize::MAX - 8..usize::MAX, usize::from(k > 7) * 9..99]);
+        let area = Area {
+            starts: &starts,
+            ..area
+        };
+        let probes = simd.probes(area).unwrap();
+        for v in [[0, 0], [64, 4], [3, 3], [40, 2]] {
+            assert_eq!(probes.keys(v.map(|v| [v; 4])), None);
+        }
     }
 
     #[test]
