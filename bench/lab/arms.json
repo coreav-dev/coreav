@@ -1,1 +1,1 @@
-{"base": {"BIN": "base"}, "keys": {"BIN": "keys"}, "ring": {"BIN": "ring"}}
+{"base": {"BIN": "base"}, "pass": {"BIN": "pass"}, "pack": {"BIN": "pack"}}
