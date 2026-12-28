@@ -961,7 +961,7 @@ The twelve figures range from +1.2% to +3.1%, with a mean of +1.9%. The third ru
 
 Instructions at one thread rise 1.0% at an interval of 250 and 0.9% at 32. The time goes to the inputs that gain: in the lab run E takes 0.8 to 3.5% longer, 2.2% on average, and A and B 0.8%.
 
-Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.5% on average over a kind. The kinds that lose most on average are fades of a still picture at an interval of 32 (+1.9%), chroma-only changes of flat areas (+0.6% at 250 and +1.0% at 32), flashes (+0.4% and +0.9%), scrolling text (+0.7% and +0.6%) and typed text (+0.6% and +0.5%); the worst single clip loses 4.4%. The clips are small, so the longer parameter sets weigh more in them than in the inputs.
+Generated clips that the inputs do not contain gain most in fades and brightness ramps, up to 9.5% on average over a kind. The kinds that lose most on average are fades of a still picture at an interval of 32 (+1.9%), chroma-only changes of flat areas (+0.6% at 250 and +1.0% at 32), flashes (+0.4% and +0.9%), scrolling text (+0.7% and +0.6%) and typed text (+0.6% and +0.5%); the worst single clip of these kinds loses 4.4%, while blinking clips lose up to 123% and moving ones up to 10.0%. The clips are small, so the longer parameter sets weigh more in them than in the inputs.
 
 Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against main, before the AVX2 transform and the added parameter sets:
 
@@ -971,6 +971,23 @@ Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against ma
 | One level refined | −1.32 | −1.05 | +2.8% |
 
 The second row also carries the rule for few dense blocks, whose first form kept the compiler from inlining the level rates in the rest of the encoder. Skipping the trial where the 4x4 levels cost less than 64 bits made one generated clip 2.4% larger. Deciding by the ratio of the Hadamard sums of 4x4 and 8x8 blocks kept no more than −1.0% of mean BD-rate and cost A 0.2%.
+
+### Two streams that Apple's software decoder misreads
+
+VideoToolbox's software decoder shows wrong pictures for two kinds of valid stream; FFmpeg and `coreav-h264` decode them exactly. On macOS 27.0 with an M5 Pro, VideoToolbox used that decoder when the coded width or height was 48 or less, and its hardware decoder, which is exact, from 64x64 up. Forced to software, larger pictures go wrong too, so a machine without hardware decoding may show them at any size. The encoder avoids both.
+
+- **Large chroma DC values.** The decoder keeps the product of a chroma DC value and its step, `normAdjust4x4 << (QP′c / 6)`, in signed 16 bits where the picture parameter set does not allow the 8x8 transform. A value that leaves them wraps or saturates, and 255 can become 0. Clause 8.5.11.2 limits the input of the scaling and its result, which is half of this product, but not the product. All four products of a component now stay within 16 bits, in the first quantization and in every level the refinement tries. Only a component that goes from one end of the range to the other reaches the limit, and there one level at a time comes closer to zero until the products fit.
+- **A B picture next to a kept flash.** Clause 8.2.4.2.3 puts long-term reference pictures last in list 0, but the decoder predicts from the long-term picture when it is the nearest earlier reference picture in output order: 78 of 79 such B pictures were wrong, and all 49 other B pictures with a long-term picture held were right. Naming the right picture with a list modification (clause 8.2.4.3.1) does not help. The first picture after a kept flash is therefore a P picture without B pictures before it. The streams of A to E do not change.
+
+Weighted BD-rate against the encoder without these two rules, percent:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Blinking lights, 288 clips | −0.10 | −0.04 |
+| Flashes, captions and scrolling, 88 clips | +0.55 | +0.21 |
+| A strobe, 8 of the 88 | +2.36 | +1.47 |
+
+Single blinking clips move by up to 48% down and 34% up, because the groups after a flash start at another picture.
 
 ## Comparison basis
 
