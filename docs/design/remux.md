@@ -114,9 +114,11 @@ The track counts toward the writer's limits like any other. When it does not fit
 The differences from FFmpeg:
 
 - FFmpeg does not halve its clock. Beside video at 12,800 and audio at 44,100 ticks per second it is 5,644,800, and a chapter of more than 380 s overflows it. FFmpeg's copy then has the Nero list but no readable track.
+- FFmpeg also counts the clock of a cover picture that is copied, 90,000. Beside audio at 44,100 its clock is then 4,410,000 and ours 44,100.
+- A title over 65,535 bytes is cut at another place. The macOS build of FFmpeg adds a character to the end of a UTF-16 title.
 - The language is undetermined. FFmpeg leaves the field at 0, which readers take for English.
 - A cut (`-ss`, `-t`, `-to`), a copy of streams from several inputs and a copy from Matroska have no chapter track. With several inputs, one of them with chapters, the command goes to FFmpeg. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles.
-- When every chapter starts and ends at 0, `coreav ffprobe` lists none, and the copy has no track. With a Nero list beside them, the last chapter lasts until the end of the file. FFmpeg keeps the first one with a length of 0.
+- When every chapter starts and ends at 0, an MP4 or M4A copy of a source with only a chapter track has no chapters, as `coreav ffprobe` lists none. With a Nero list beside the track, the last chapter lasts until the end of the file in both. FFmpeg's MP4 and M4A copies keep the first one with a length of 0.
 - When the audio of an M4A copy starts after the last chapter has ended, the Nero list keeps that chapter, because the list does not state its end. FFmpeg writes none.
 - A single chapter that only a Nero list holds and that starts late ends with the file. FFmpeg ends it earlier by its start.
 
