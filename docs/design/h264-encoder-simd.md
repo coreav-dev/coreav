@@ -156,3 +156,27 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 | 32 | Xeon 6973P-C | 0.970 | 1.000 | 0.962 | 0.997 |
 
 Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 240 streams of the change equal main's.
+
+## Packed levels for the rate estimate
+
+The rate estimate of a macroblock read its levels several times: once for the coded block pattern and the number of levels that are not 0, again for the bound on its size, and then for each block to scan it, find its last level, walk the significance map forwards and walk the levels backwards. `kernels::pack_macroblock` now reads them once. It leaves each 4x4 block as sixteen bytes in scanning order, a mask of the levels that are not 0, and the bitwise or of each four blocks. The pattern, the count, the size bound and the rate all read that.
+
+- **Saturation.** A byte holds a magnitude up to 254, and 255 stands for any larger one. The rate then reads the level itself, and the size bound falls back to the bound by blocks.
+- **One pass.** The significance map and the levels are rated together, from the last level to the first. Each entry of the level rate table also says which entries the next level reads, so the walk does not work out the context state again.
+- **AVX2.** `Avx2::pack` and `Avx2::pack_macroblock` take absolute values, limit them to 255, narrow them with two packs and reorder them with one shuffle.
+- **Fallback.** The scalar path packs in the same way in safe code and stays the reference. It runs without AVX2 and with the `scalar` feature. On an M5 Pro it needs 0.3% to 0.7% fewer instructions than before on three clips.
+
+Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at default threads. Encoding time against the encoder with the search ring kernel, arithmetic mean over the ten cells, with a second build of it as the control:
+
+| Interval | Host | One thread | Control | Default threads | Control |
+|---|---|---:|---:|---:|---:|
+| 250 | EPYC 7763 | 0.973 | 1.000 | 0.982 | 1.000 |
+| 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.001 |
+| 250 | Xeon 8573C | 0.973 | 1.002 | 0.982 | 1.000 |
+| 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.002 |
+| 32 | EPYC 7763 | 0.971 | 0.999 | 0.982 | 1.000 |
+| 32 | EPYC 7763 | 0.971 | 1.002 | 0.983 | 0.999 |
+| 32 | EPYC 9V45 | 0.949 | 0.987 | 0.971 | 0.994 |
+| 32 | EPYC 9V74 | 0.975 | 1.001 | 0.978 | 0.999 |
+
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 240 streams are the same.
