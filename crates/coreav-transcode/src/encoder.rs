@@ -1329,6 +1329,16 @@ impl<S: Sink> Encoder<S> {
         Ok(())
     }
 
+    /// The failure of an encoder that has exited although more frames can
+    /// follow.
+    pub fn check(&mut self) -> Result<(), Error> {
+        if self.process.shared.wait_exit(Duration::ZERO).is_none() {
+            return Ok(());
+        }
+        let name = self.process.name;
+        Err(self.process.fail(stopped_reading(name)))
+    }
+
     /// Closes the encoder's input once every queued frame is written, takes
     /// the rest of its output, and waits for it to exit, at most until the
     /// deadline. Returns the sink; an encoder that exited with an error, was
@@ -1495,8 +1505,10 @@ impl<S: Sink> Process<S> {
         }
         .and_then(|()| {
             let shared = Arc::clone(&shared);
+            let writing = coreav_worker::Writing::start();
             spawn_thread("coreav-encoder-writer", move || {
                 write(stdin, &shared);
+                drop(writing);
                 let _ = writer_tx.send(());
             })
         })

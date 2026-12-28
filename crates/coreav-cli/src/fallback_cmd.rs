@@ -243,9 +243,20 @@ fn log(tool: Tool, args: &[String], reason: &fallback::Reason, ran: Result<&str,
     }
 }
 
+/// The exit code of a child, 128 and the signal's number for one that a
+/// signal ended, as a shell reports it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return signal.saturating_add(128);
+    }
+    status.code().unwrap_or(1)
+}
+
 /// Runs inherited stdin and complete replay through Unix `exec`. A live
-/// prefix needs a spawned child and relay; other platforms also wait for
-/// the child and preserve its full exit code.
+/// prefix needs a spawned child and relay. Other platforms, and a process
+/// that is not [`fallback::replaceable`], also wait for the child and preserve its
+/// full exit code.
 /// Returns only when the program could not start.
 fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
     let mut command = Command::new(path);
@@ -292,33 +303,139 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
                 return error;
             }
         }
-        #[cfg(unix)]
-        let code = {
-            use std::os::unix::process::ExitStatusExt;
-            status
-                .code()
-                .unwrap_or_else(|| 128 + status.signal().unwrap_or(1))
-        };
-        #[cfg(not(unix))]
-        let code = status.code().unwrap_or(1);
         drop(spool);
-        std::process::exit(code);
+        std::process::exit(exit_code(status));
     }
     #[cfg(unix)]
-    let error = {
+    if fallback::replaceable() {
         use std::os::unix::process::CommandExt;
-        command.exec()
-    };
-    #[cfg(not(unix))]
+        let error = command.exec();
+        drop(command);
+        drop(spool);
+        return error;
+    }
     let error = match command.status() {
         Ok(status) => {
             drop(command);
             drop(spool);
-            std::process::exit(status.code().unwrap_or(1));
+            std::process::exit(exit_code(status));
         }
         Err(error) => error,
     };
     drop(command);
     drop(spool);
     error
+}
+
+#[cfg(all(test, unix, feature = "thumbnail"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_with_a_writer_left_is_not_replaced() {
+        let writing = fallback::Writing::start();
+        assert!(!fallback::replaceable());
+        drop(writing);
+        assert!(fallback::replaceable());
+    }
+
+    /// Not a test of its own: the process that hands over in
+    /// [`a_program_run_as_a_child_keeps_its_input_and_signals`].
+    #[test]
+    fn hands_over_with_a_writer_left() {
+        if let Some(program) = std::env::var_os("COREAV_TEST_HAND_OVER") {
+            let _writing = fallback::Writing::start();
+            panic!("{}", run(Path::new(&program), &[], None));
+        }
+    }
+
+    /// The program and CoreAV share a process group, so Ctrl-C reaches both.
+    /// A signal to CoreAV alone leaves the program running to its end.
+    #[test]
+    fn a_program_run_as_a_child_keeps_its_input_and_signals() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let dir = std::env::temp_dir().join(format!("coreav-hand-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        // Reads its input, says so, and ends when the test asks for it.
+        let program = dir.join("program");
+        let script = "#!/bin/sh\ncd \"${0%/*}\"\ntrap 'echo stopped >said; exit 0' INT\n\
+            read -r word; echo \"$word\" >read; mv read ready\n\
+            while [ ! -e end ]; do sleep 0.05; done\n\
+            echo ended >said; [ \"$word\" != die ] || kill -PIPE $$; exit 183\n";
+        // Written by a child, so that no other test's child holds it open.
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat >\"$0\""])
+            .arg(&program)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        let wait_for = |name: &str| {
+            let start = std::time::Instant::now();
+            while !dir.join(name).exists() {
+                assert!(start.elapsed().as_secs() < 60, "no {name}");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        for (word, signal, to_group) in [
+            ("exit", None, false),
+            ("die", None, false),
+            ("ctrl-c", Some("-INT"), true),
+            ("term", Some("-TERM"), false),
+        ] {
+            for name in ["ready", "said", "end"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            let mut process = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "fallback_cmd::tests::hands_over_with_a_writer_left",
+                ])
+                .env("COREAV_TEST_HAND_OVER", &program)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut input = process.stdin.take().unwrap();
+            writeln!(input, "{word}").unwrap();
+            wait_for("ready");
+            let read = std::fs::read_to_string(dir.join("ready")).unwrap();
+            assert_eq!(read.trim(), word);
+            if let Some(signal) = signal {
+                let to = if to_group { "-" } else { "" };
+                let kill = Command::new("/bin/kill")
+                    .args([signal, "--", &format!("{to}{}", process.id())])
+                    .status();
+                assert!(kill.unwrap().success());
+            } else {
+                std::fs::write(dir.join("end"), "").unwrap();
+            }
+            let status = process.wait().unwrap();
+            let ended = match word {
+                "exit" => (Some(183), None),
+                "die" => (Some(141), None),
+                "ctrl-c" => (None, Some(2)),
+                _ => (None, Some(15)),
+            };
+            assert_eq!((status.code(), status.signal()), ended, "{word}");
+            if word == "term" {
+                assert!(!dir.join("said").exists());
+                std::fs::write(dir.join("end"), "").unwrap();
+            }
+            wait_for("said");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -2448,6 +2448,8 @@ fn the_0_1_0_commands_on_the_fixtures() {
                         ("not taken", json!(text))
                     }
                     Err(Stop::Refused(other)) => panic!("{label}: {other:?}"),
+                    Err(Stop::Consumed(refusal, _)) => panic!("{label}: {refusal:?}"),
+                    Err(Stop::Interrupted) => panic!("{label}: interrupted"),
                     Err(Stop::Failed(failure)) => {
                         assert!(!failure.is_io(), "{label}: {}", failure.to_json());
                         ("rejected", failure.to_json())
@@ -2583,6 +2585,8 @@ fn the_0_1_0_commands_on_listed_pairs() {
                 (if taken { "not taken" } else { "usage" }, json!(text))
             }
             Err(Stop::Refused(other)) => panic!("{args:?}: {other:?}"),
+            Err(Stop::Consumed(refusal, _)) => panic!("{args:?}: {refusal:?}"),
+            Err(Stop::Interrupted) => panic!("{args:?}: interrupted"),
             Err(Stop::Failed(failure)) => (
                 if failure.is_io() { "io" } else { "rejected" },
                 failure.to_json(),
