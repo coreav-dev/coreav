@@ -41,6 +41,21 @@ impl Files {
         path
     }
 
+    /// A copy of `source` with two chapters, in a list and in a track.
+    fn chaptered(&self, name: &str, source: &str) -> String {
+        let list = self.0.join("chapters.txt");
+        let chapter = |start: u32| {
+            format!(
+                "[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={}\ntitle=c\n",
+                start + 2
+            )
+        };
+        std::fs::write(&list, format!(";FFMETADATA1\n{}{}", chapter(0), chapter(2))).unwrap();
+        let inputs = ["-i", source, "-i", list.to_str().unwrap()];
+        let maps = ["-map", "0", "-map_chapters", "1", "-c", "copy"];
+        self.make(name, &[&inputs[..], &maps].concat())
+    }
+
     /// H.264 with B-frames, a keyframe every 15 frames at most, and audio.
     fn encoded(&self, name: &str, picture: &str, options: &[&str]) -> String {
         let picture = format!("testsrc2=size=96x64:duration=4:{picture}");
@@ -151,6 +166,7 @@ fn copies_match_the_pinned_ffmpeg() {
     let list = bytes.windows(4).position(|kind| kind == b"stss").unwrap();
     bytes[list..list + 4].copy_from_slice(b"free");
     std::fs::write(&unlisted, bytes).unwrap();
+    let chapters = files.chaptered("chapters.mp4", &plain);
     let options: [&[&str]; 5] = [
         &[],
         &["-hls_time", "1", "-hls_list_size", "0"],
@@ -165,6 +181,7 @@ fn copies_match_the_pinned_ffmpeg() {
         ("uneven", &uneven),
         ("early", &early),
         ("unlisted", &unlisted),
+        ("chapters", &chapters),
     ] {
         for (number, options) in options.iter().enumerate() {
             let options = [&["-c", "copy"], *options].concat();
@@ -312,6 +329,7 @@ fn what_would_differ_is_left_to_the_fallback() {
         "titled.mp4",
         &["-i", &source, "-c", "copy", "-metadata", "title=one"],
     );
+    let chaptered = files.chaptered("chaptered.mp4", &source);
     let list = files.0.join("list.txt").to_str().unwrap().to_owned();
     std::fs::write(&list, format!("file '{source}'\n")).unwrap();
     let dir = files.0.join("out");
@@ -341,6 +359,7 @@ fn what_would_differ_is_left_to_the_fallback() {
         (&source, copy(&["-f", "hls"]), "../out/o"),
         (&source, copy(&["-c:a", "aac"]), "o.m3u8"),
         (&titled, copy(&[]), "o.m3u8"),
+        (&chaptered, copy(&["-map", "0"]), "o.m3u8"),
         (&titled, vec!["-an"], "o.m3u8"),
         (&source, vec!["-an", "-ss", "1"], "o.m3u8"),
         (&source, vec!["-an", "-map_metadata", "-1"], "o.m3u8"),

@@ -9,7 +9,7 @@
 //! versions and language codes).
 
 use crate::audio;
-use crate::chapters::ChapterTrack;
+use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale};
@@ -1004,7 +1004,8 @@ fn remux<S: Source, R: Source, W: Write>(
     drop(retained);
 
     // `ffmpeg` writes the chapters before the timecodes.
-    let chapters = match ChapterTrack::new(&options.chapters, movie_timescale) {
+    let clock = chapters::clock(kept.iter().map(|k| k.track.timescale));
+    let chapters = match ChapterTrack::new(&options.chapters, clock, movie_timescale) {
         Ok(Some(chapters)) => match chapters.add(&mut muxer, kept.len()) {
             Ok(()) => Some(chapters),
             Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {

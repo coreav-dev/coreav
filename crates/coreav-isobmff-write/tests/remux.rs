@@ -1614,15 +1614,15 @@ fn chapters_become_a_text_track_before_the_timecodes() {
     // starts too early has no length, and a title is cut between characters.
     let chapters = [
         (300_000, 900_000, "one"),
-        (1_200_001, 1_500_000, ""),
+        (1_200_003, 1_500_000, ""),
         (1_100_000, 1_600_000, "early"),
-        (1_500_000, 1_800_001, &long),
+        (1_500_000, 1_800_010, &long),
     ];
     let expected = [
-        (0, 1_200_001, "one"),
-        (1_200_001, 0, ""),
-        (1_200_001, 299_999, "early"),
-        (1_500_000, 300_001, &cut),
+        (0, 230_401, "one"),
+        (230_401, 0, ""),
+        (230_401, 57_599, "early"),
+        (288_000, 57_602, &cut),
     ];
     // In milliseconds, up to the end of the last one.
     let whole = EditList::Simple {
@@ -1634,7 +1634,8 @@ fn chapters_become_a_text_track_before_the_timecodes() {
         let output = copy(&chapters, timecodes, 4);
         let movie = parsed(&output);
         assert_eq!(movie.tracks.len(), 3 + timecodes);
-        assert_eq!(movie.tracks[2].timescale, 1_000_000);
+        // The common clock of 12,800 and 48,000 ticks per second.
+        assert_eq!(movie.tracks[2].timescale, 192_000);
         assert_eq!(movie.chapter_tracks, [3]);
         assert_eq!(movie.tracks[2].edit_list, whole);
         let samples = packets(&output, &movie, 2);
@@ -1672,18 +1673,18 @@ fn chapters_become_a_text_track_before_the_timecodes() {
         }
     }
 
-    // A sample longer than 32 bits in microseconds gets a coarser clock.
+    // A sample of 2^31 ticks or more gets a coarser clock.
     let hours = copy(
         &[
-            (0, 7_200_000_000, "hours"),
-            (7_200_000_000, 7_200_000_001, ""),
+            (0, 14_400_000_000, "hours"),
+            (14_400_000_000, 14_400_000_020, ""),
         ],
         0,
         4,
     );
     let movie = parsed(&hours);
-    assert_eq!(movie.tracks[2].timescale, 500_000);
-    assert_eq!(packets(&hours, &movie, 2)[0].duration, 3_600_000_000);
+    assert_eq!(movie.tracks[2].timescale, 96_000);
+    assert_eq!(packets(&hours, &movie, 2)[0].duration, 1_382_400_000);
 
     // What does not fit is left out, and the timecode does not depend on it.
     assert!(copy(&chapters, 0, 2) == plain);

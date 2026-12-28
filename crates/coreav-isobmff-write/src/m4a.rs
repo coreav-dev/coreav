@@ -2,7 +2,7 @@
 //! (boxes), ISO/IEC 14496-14 (MP4 file format) and ISO/IEC 14496-3 (AAC).
 
 use crate::audio;
-use crate::chapters::ChapterTrack;
+use crate::chapters::{self, ChapterTrack};
 use crate::copy::{COPY_BUFFER, ReadPlan, Window};
 use crate::moov::{
     EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, language, overflow,
@@ -224,7 +224,12 @@ fn extract<S: Source, W: Write>(
     };
     adjust(&mut header, &mut described)?;
     let left = limits.max_table_bytes.saturating_sub(tables.used());
-    let chapters = match ChapterTrack::with_tables(chapters, header.movie_timescale, left) {
+    let chapters = match ChapterTrack::with_tables(
+        chapters,
+        chapters::clock([track.timescale]),
+        header.movie_timescale,
+        left,
+    ) {
         Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => None,
         chapters => chapters?,
     };

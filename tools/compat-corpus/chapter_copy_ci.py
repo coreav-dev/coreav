@@ -3,7 +3,8 @@ chapters. Never use this adapter to judge a frozen round.
 
 The registered oracle takes the text track that holds the chapters of an ffmpeg
 copy for a stream too many. Here that track must be the pinned ffmpeg's, and
-the copy without it is judged as every other one.
+the copy without it is judged as every other one. The timecode tracks, which
+come after it, have been judged and taken out before.
 """
 import json
 from pathlib import Path
@@ -14,8 +15,8 @@ import copy_check
 import late_copy_ci
 import timecode_copy_ci
 
-# ffmpeg's track has another clock, a bit rate box and no language of its own.
-OTHER = ('time_base', 'duration_ts', 'extradata_size', 'extradata_hash')
+# ffmpeg's track has a bit rate box and no language of its own.
+OTHER = ('extradata_size', 'extradata_hash')
 MEDIA = ['mdia', 'minf']
 # The size of the sample entry, which that box is part of.
 ENTRY_SIZE = slice(8, 12)
@@ -47,7 +48,8 @@ def samples(path, position):
     """The sizes and the bytes of a track's samples, which lie in one piece."""
     import remux_check
     sizes, offsets = (remux_check.trak_box(str(path), position, [*MEDIA, 'stbl', kind]) for kind in ('stsz', 'stco'))
-    total = sum(int.from_bytes(sizes[at:at + 4], 'big') for at in range(12, len(sizes), 4))
+    size, count = (int.from_bytes(sizes[at:at + 4], 'big') for at in (4, 8))
+    total = size * count or sum(int.from_bytes(sizes[at:at + 4], 'big') for at in range(12, len(sizes), 4))
     start = int.from_bytes(offsets[8:12], 'big')
     return sizes, Path(path).read_bytes()[start:start + total]
 
@@ -78,6 +80,7 @@ def problems(record, tools, oracle):
         name = Path(record['output']).name
         reference, rest = Path(temporary) / f'reference-{name}', Path(temporary) / name
         late_copy_ci.pinned_copy(record, tools, reference)
+        reference.write_bytes(timecode_copy_ci.without_timecode(reference.read_bytes()))
         output = record['output']
         found = []
         for key, read in (('tracks', tracks), ('times and titles', chapters)):

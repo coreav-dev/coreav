@@ -5,11 +5,19 @@
 use crate::Chapter;
 use crate::moov::{Media, TrackBox, TrackFlags, overflow};
 use crate::mux::{Edit, Muxer, Sample, TrackHeader, TrackMedia};
+use crate::remux::lcm;
 use crate::tables::Tables;
 use coreav_isobmff::Error;
 
-/// Chapters are printed in microseconds.
-const TIMESCALE: u32 = 1_000_000;
+/// The clock of the chapter track that `ffmpeg` writes beside streams with these
+/// clocks: their least common multiple, and 1,000 where that is less or does not
+/// fit 31 bits. A clock that does not divide the multiple raises the one of a
+/// further copy by `ffmpeg`, where long chapters then overflow.
+pub(crate) fn clock(streams: impl IntoIterator<Item = u32>) -> u32 {
+    let common = streams.into_iter().try_fold(1, lcm);
+    let fits = common.filter(|clock| *clock < i32::MAX.unsigned_abs());
+    fits.unwrap_or(0).max(1_000)
+}
 
 /// Follows the text of a sample: it is UTF-8.
 const ENCODING: [u8; 12] = [0, 0, 0, 12, b'e', b'n', b'c', b'd', 0, 0, 1, 0];
@@ -62,7 +70,11 @@ impl ChapterTrack {
     /// The track of these chapters. A sample lasts until the next one starts,
     /// so the first starts at 0, and a gap belongs to the chapter before it.
     /// `None` for chapters that all end at 0.
-    pub(crate) fn new(chapters: &[Chapter], movie_timescale: u32) -> Result<Option<Self>, Error> {
+    pub(crate) fn new(
+        chapters: &[Chapter],
+        clock: u32,
+        movie_timescale: u32,
+    ) -> Result<Option<Self>, Error> {
         let mut ends: Vec<u64> = chapters.iter().skip(1).map(|c| c.start_ns).collect();
         ends.extend(chapters.last().map(|c| c.end_ns));
         let mut last = 0;
@@ -77,13 +89,13 @@ impl ChapterTrack {
             let ticks = u128::from(ns) * u128::from(timescale);
             u64::try_from(ticks.saturating_add(500_000_000) / 1_000_000_000).map_err(|_| overflow())
         };
-        let mut timescale = TIMESCALE;
-        // A sample's duration has 32 bits, and ends are rounded by a tick.
+        let mut timescale = clock;
+        // `ffmpeg` copies no sample of 2^31 ticks, and ends are rounded by one.
         let longest = ends
             .iter()
             .scan(0, |at, end| Some(end - std::mem::replace(at, *end)));
         let longest = longest.max().unwrap_or(0);
-        while timescale > 1 && ticks(longest, timescale)? >= u64::from(u32::MAX) {
+        while timescale > 1 && ticks(longest, timescale)? >= u64::from(i32::MAX.unsigned_abs()) {
             timescale /= 2;
         }
         let (mut samples, mut data, mut at) = (Vec::new(), Vec::new(), 0);
@@ -120,10 +132,11 @@ impl ChapterTrack {
     /// writer without a [`Muxer`].
     pub(crate) fn with_tables(
         chapters: &[Chapter],
+        clock: u32,
         movie_timescale: u32,
         limit: u64,
     ) -> Result<Option<(Self, Tables)>, Error> {
-        let Some(track) = Self::new(chapters, movie_timescale)? else {
+        let Some(track) = Self::new(chapters, clock, movie_timescale)? else {
             return Ok(None);
         };
         let mut tables = Tables::contiguous(track.timescale, limit);
@@ -205,5 +218,32 @@ impl ChapterTrack {
             muxer.refer(other, *b"chap", track)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clock;
+
+    /// Measured on copies by the pinned `ffmpeg` of streams with these clocks.
+    #[test]
+    fn the_clock_is_the_one_ffmpeg_gives_its_movie() {
+        let cases: [(&[u32], u32); 12] = [
+            (&[25], 1_000),
+            (&[1_001], 1_001),
+            (&[12_800], 12_800),
+            (&[600, 44_100], 88_200),
+            (&[24, 48_000], 48_000),
+            (&[12_800, 44_100], 5_644_800),
+            (&[12_800, 44_100, 48_000], 28_224_000),
+            (&[48_611, 44_100], 2_143_745_100),
+            (&[2_147_483_646], 2_147_483_646),
+            (&[2_147_483_647], 1_000),
+            (&[48_731, 44_100], 1_000),
+            (&[12_800, 44_100, 1_000_000], 1_000),
+        ];
+        for (streams, expected) in cases {
+            assert_eq!(clock(streams.iter().copied()), expected, "{streams:?}");
+        }
     }
 }

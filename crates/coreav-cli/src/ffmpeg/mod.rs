@@ -268,6 +268,9 @@ pub struct TranscodeJob {
 /// Printed when a copy lacks tags or chapters of its source.
 const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
 
+/// Printed when a copy into MP4 or M4A has none of its source's chapters.
+const NO_CHAPTERS: &str = "coreav ffmpeg: warning: the chapters are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
+
 /// Why a clip, a segment or a join of audio selected before its video is
 /// refused: its writer writes the video first, where `ffmpeg` keeps the
 /// selection's order.
@@ -952,6 +955,9 @@ fn plan_and_write(
         return audio::write(&command, report, stream, encoder, strict_safe);
     }
     drop(file);
+    let chapters_too_long = report.chapters.is_empty()
+        && report.chapters_incomplete
+        && matches!(job, Job::Remux { .. } | Job::ExtractAudio { .. });
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
@@ -975,7 +981,11 @@ fn plan_and_write(
             }
         }
     }
-    write(&command, &job, corrected.as_ref())
+    let written = write(&command, &job, corrected.as_ref())?;
+    if command.warnings && chapters_too_long {
+        let _ = writeln!(std::io::stderr(), "{NO_CHAPTERS}");
+    }
+    Ok(written)
 }
 
 /// Whether `probed` lacks a tag for its size, or failed on a title, and the

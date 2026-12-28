@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,38 @@ class GeneratedRecords(unittest.TestCase):
                     changed = bytearray(data)
                     changed[at] ^= 1
                     self.assertTrue(self.judge(record, changed))
+
+    def test_chapters_of_equal_size_beside_a_timecode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source, output, listed = (Path(temporary) / name for name in ('in.mp4', 'out.mp4', 'chapters.txt'))
+            listed.write_text(';FFMETADATA1\n' + ''.join(
+                f'[CHAPTER]\nTIMEBASE=1/1000\nSTART={n * 200}\nEND={n * 200 + 200}\ntitle=ch{n}\n' for n in (0, 1)))
+            quiet = [self.tools['ffmpeg'], '-nostdin', '-v', 'error', '-y', '-i']
+            maps = ['-map', '0:v:0', '-map', '0:a:0', '-c', 'copy']
+            video = Path(self.records[0]['source']).with_name('split_vp9.mp4')
+            subprocess.run([*quiet, str(video), '-i', str(listed), *maps, '-map_chapters', '1',
+                            '-timecode', '10:00:00:12', str(source)], check=True)
+            subprocess.run([*quiet, str(source), *maps, '-movflags', '+faststart', str(output)], check=True)
+            made = {**self.records[0], 'input': str(source), 'source': str(source), 'output': str(output),
+                    'args': ['-i', 'INPUT', *maps, 'OUTPUT'],
+                    'detail': {'streams': [{'stream_index': n, 'track_id': n + 1, 'source_track_id': n + 1}
+                                           for n in (0, 1)]}}
+            data = output.read_bytes()
+            sizes = data.index(b'stsz', data.index(b'gmhd')) + 8
+            self.assertEqual(data[sizes:sizes + 8], bytes([0, 0, 0, 17, 0, 0, 0, 2]))
+
+            def problems(data):
+                # ffmpeg leaves a free box before the media, which our copies never have.
+                return [p for p in self.judge(made, data) if not p.startswith('layout: ')]
+
+            self.assertEqual(problems(data), [])
+            encoding = data.index(b'\0\0\0\x0cencd') + 11
+            for name, at in {'first encoding': encoding, 'second title': encoding + 5,
+                             'timecode': data.index(b'tmcd', data.index(b'stsd', data.index(b'nmhd'))) + 19}.items():
+                with self.subTest(fault=name):
+                    changed = bytearray(data)
+                    changed[at] ^= 1
+                    self.assertTrue(problems(changed))
 
 
 if __name__ == '__main__':

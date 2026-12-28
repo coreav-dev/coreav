@@ -107,13 +107,18 @@ As FFmpeg does, the writer makes a new track from the times and titles instead o
 - A sample lasts until the next one starts, so the track has no gaps. The first chapter starts at 0, and the time between two chapters belongs to the earlier one. Chapters from 0.3 to 0.9 s and from 1.2 s come out as 0 to 1.2 s and from 1.2 s. The last one ends where it ends in the source.
 - The `tref` box of every copied stream names the track (`chap`). The track is not enabled and starts at 0.
 
-The clock has 1,000,000 ticks per second, halved until the longest chapter's duration fits 32 bits. The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` lists at most the first 10,000 chapters of a track and 4 MiB of their titles, so the new track ends there too. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
+The clock is the one that FFmpeg gives the track: the least common multiple of the copied streams' clocks in the source, and 1,000 ticks per second where that is less or is 2^31 - 1 or more. So times round as in FFmpeg's copy, and a further copy by FFmpeg keeps its own clock. A track with another clock, such as 1,000,000, raises it, and chapters of some minutes then overflow there. Our clock is halved until the longest chapter lasts less than 2^31 ticks, because FFmpeg copies no longer sample.
+
+The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` reads at most 10,000 chapters and 4 MiB of titles from a chapter track. A copy of a longer track has no chapters, unless the source also has a Nero list. Then the track keeps the first 10,000, and chapters past 4 MiB of titles keep the title of the Nero list. A copy that has none of them for this reason prints a warning. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
 
 The differences from FFmpeg:
 
-- FFmpeg's clock is the movie's, which rounds a chapter at 1.333 s to 1.332969 s in a copy of a video with 12,800 ticks per second. Chapters of 90 minutes overflow it at 5,644,800 ticks per second.
+- FFmpeg does not halve its clock. Beside video at 12,800 and audio at 44,100 ticks per second it is 5,644,800, and a chapter of more than 380 s overflows it. FFmpeg's copy then has the Nero list but no readable track.
 - The language is undetermined. FFmpeg leaves the field at 0, which readers take for English.
 - A cut (`-ss`, `-t`, `-to`), a copy of streams from several inputs and a copy from Matroska have no chapter track. With several inputs, one of them with chapters, the command goes to FFmpeg. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles.
+- When every chapter starts and ends at 0, `coreav ffprobe` lists none, and the copy has no track. With a Nero list beside them, the last chapter lasts until the end of the file. FFmpeg keeps the first one with a length of 0.
+- When the audio of an M4A copy starts after the last chapter has ended, the Nero list keeps that chapter, because the list does not state its end. FFmpeg writes none.
+- A single chapter that only a Nero list holds and that starts late ends with the file. FFmpeg ends it earlier by its start.
 
 The registered packet-copy oracle counts the track as a stream too many and stays as it is. Current writer CI requires the track to equal the pinned FFmpeg's and judges the rest of the copy as before (`tools/compat-corpus/chapter_copy_ci.py`).
 

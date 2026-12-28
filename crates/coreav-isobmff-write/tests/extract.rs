@@ -660,7 +660,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
     assert_eq!(movie.mvhd_duration, 5 * u64::from(movie.timescale));
     let samples = packets(&movie, &movie.tracks[1], &out);
     let times: Vec<_> = samples.iter().map(|p| (p.dts, p.duration)).collect();
-    assert_eq!(times, [(0, 400_000), (400_000, 4_600_000)]);
+    assert_eq!(times, [(0, 19_200), (19_200, 220_800)]);
     let titles: Vec<_> = samples.iter().map(|p| bytes_of(&out, p)).collect();
     assert_eq!(titles[0], b"\0\x03one\0\0\0\x0cencd\0\0\x01\0");
     assert_eq!(titles[1], b"\0\0\0\0\0\x0cencd\0\0\x01\0");
