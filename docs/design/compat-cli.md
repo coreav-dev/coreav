@@ -2790,7 +2790,13 @@ standard output and standard error. It inherits standard input unless CoreAV
 supplies a replay file. The environment has one variable added. On Unix CoreAV
 replaces itself with it (`exec`), so the process id, signals and exit status
 are FFmpeg's; on Windows it starts the program, waits, and exits with its
-exit code. Either way the exit status of a fallback is the program's.
+exit code. It does the same on Unix if a thread still writes to a killed
+decoder after one second, because `SIGPIPE` could then end CoreAV just before
+the program takes its place (`decode.md`, "Time"). The program then reads the
+same standard input. Ctrl-C reaches both, as they share a process group, but
+CoreAV can end first. SIGTERM sent to CoreAV alone ends only CoreAV, and the
+program runs to its end. A program that a signal ends gives the exit code 128
+plus the signal's number. Either way the exit status of a fallback is the program's.
 
 **Recursion guard.** The added variable is `COREAV_FALLBACK_ACTIVE=1`. A
 `coreav` started with it set, to any value, empty and `0` included, never
