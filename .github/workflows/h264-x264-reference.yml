@@ -10,7 +10,7 @@ on:
         required: true
         type: string
       baseline:
-        description: A run id whose binaries and inputs to reuse
+        description: A run id whose binaries to reuse
         required: false
         default: ''
         type: string
@@ -73,10 +73,15 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 14
 
-  prep:
-    if: inputs.baseline == ''
+  run:
+    needs: build
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -99,37 +104,19 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"
       - name: Encode
         run: bash bench/lab/prep.sh "$RUNNER_TEMP/bin/ffmpeg" "$RUNNER_TEMP/work" "$RUNNER_TEMP/media"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: media
-          path: ${{ runner.temp }}/media
-          compression-level: 0
-          retention-days: 14
-
-  run:
-    needs: [build, prep]
-    if: ${{ !cancelled() && !failure() }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: ${{ runner.temp }}/in
+          pattern: bin-*
           run-id: ${{ inputs.baseline || github.run_id }}
           github-token: ${{ github.token }}
+      # The inputs stay on this machine: they are never uploaded.
       - name: Time
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bins"
           cp "$RUNNER_TEMP"/in/bin-*/*-full "$RUNNER_TEMP"/in/bin-*/*-opt "$RUNNER_TEMP/bins/"
-          python3 -I bench/lab/rel.py "$RUNNER_TEMP/bins" "$RUNNER_TEMP/in/media" "$RUNNER_TEMP/lab" 15 75
+          python3 -I bench/lab/rel.py "$RUNNER_TEMP/bins" "$RUNNER_TEMP/media" "$RUNNER_TEMP/lab" 15 75
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
