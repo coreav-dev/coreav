@@ -124,17 +124,34 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         assert_eq!(chapters.count(), count, "{case}: {expected:?}");
         assert_eq!(list(&mine), list(&theirs), "{case}");
     }
-    // FFmpeg writes chapters into Ogg as tags, which CoreAV does not.
-    let result = Command::new(coreav)
-        .args(["ffmpeg", "-i", "both.mp4", "-vn", "-map_metadata", "-1"])
-        .args(["-c:a", "libopus", "out.ogg"])
-        .current_dir(&dir)
-        .env("COREAV_FALLBACK", "off")
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(4), "{result:?}");
-    let stderr = String::from_utf8(result.stderr).unwrap();
-    assert!(stderr.contains("chapters on an audio-only"), "{stderr}");
-    assert!(!dir.join("out.ogg").exists());
+    // FFmpeg writes chapters into Ogg as tags, which CoreAV does not. And a
+    // codec option can name a stream by its place after the chapter track,
+    // which the output has at its end.
+    let maps = "-map 0:v -map 0:d -map 0:a -c copy";
+    for (options, output, why) in [
+        (
+            "-vn -map_metadata -1 -c:a libopus",
+            "out.ogg",
+            "chapters on an audio-only",
+        ),
+        (&format!("{maps} -c:2 aac"), "out.mp4", ""),
+    ] {
+        let result = Command::new(coreav)
+            .args(["ffmpeg", "-i", "both.mp4"])
+            .args(options.split(' '))
+            .arg(output)
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(4), "{options}: {result:?}");
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(stderr.contains(why), "{options}: {stderr}");
+        assert!(!dir.join(output).exists(), "{options}");
+    }
+    run(
+        coreav.as_ref(),
+        &format!("ffmpeg -i both.mp4 {maps} out.mp4"),
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

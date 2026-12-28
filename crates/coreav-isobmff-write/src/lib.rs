@@ -362,8 +362,9 @@ pub struct Chapters {
     /// The chapters.
     pub list: Vec<Chapter>,
     /// Ticks per second of their track, which are halved for a chapter of 2^31
-    /// ticks or more. `None` for those that FFmpeg's copy of the same streams
-    /// has. An encode can state those of its encoders with [`Chapters::beside`].
+    /// ticks or more. `None` or 0 for those that FFmpeg's copy of the same
+    /// streams has. An encode can state those of its encoders with
+    /// [`Chapters::beside`].
     pub clock: Option<u32>,
     /// Writes them as a Nero list (`chpl`) too, unless the track is left out,
     /// and leaves out one that an MP4 source has. The list has the first 255,

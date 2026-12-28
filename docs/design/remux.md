@@ -105,7 +105,7 @@ A Nero list has no end times, and many players read only one of the two forms. A
 
 With several inputs, the chapters are those of the first input that has any, also when no stream of it is selected. `-map 0` selects the chapter track itself. The copy or encode then has one new track instead of the old one, provided another stream is selected and no limit cuts the source's chapters.
 
-A cut keeps the chapters that lie at least partly in it or touch it. Their times count from where the cut starts, and they end with it.
+A cut keeps the chapters that lie at least partly in it or touch it. Their times count from where the cut starts, and they end at the latest at the requested end. Without one, the last chapter keeps its end, also past the media, as in FFmpeg.
 
 As FFmpeg does, the writer makes a new track from the times and titles instead of copying the source's bytes:
 

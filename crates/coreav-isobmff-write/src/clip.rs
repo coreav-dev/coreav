@@ -374,8 +374,8 @@ fn clip_mp4_inner<S: Source, W: Write>(
         _ => None,
     };
     let tables = std::iter::once(&video_tables.0).chain(audio.as_ref().map(|a| &a.tables.0));
-    let left = tables.fold(limits.max_table_bytes, |left, t| {
-        left.saturating_sub(t.used())
+    let (tracks, used) = tables.fold((0, 0u64), |(n, used), t| {
+        (n + 1, used.saturating_add(t.used()))
     });
     let origin = scale(plan.origin, 1, video.timescale)?;
     let mut cut = Cut {
@@ -387,7 +387,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         video_tables,
         audio,
         chapters: chapters_within(chapters, origin, end),
-        chapter_bytes: left,
+        chapter_bytes: chapters::table_room(limits, tracks, used),
     };
     if kind == Kind::Range {
         // The copy lists both runs once more, and a limit it exceeds must
@@ -574,7 +574,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
         tables,
         keep_identity: false,
     };
-    let left = limits.max_table_bytes.saturating_sub(audio.tables.0.used());
+    let left = chapters::table_room(limits, 1, audio.tables.0.used());
     let listed = chapters_within(chapters, start, end);
     let chapters = ChapterTrack::with_tables_that_fit(&listed, chapters::clock([ta]), ta, left)?;
     let (trak, kept) = audio_track(&movie, &mut audio, ta, AUDIO_ALONE_ID)?;

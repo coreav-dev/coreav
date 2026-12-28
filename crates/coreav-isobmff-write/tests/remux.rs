@@ -1795,6 +1795,38 @@ fn a_nero_list_of_the_chapters_replaces_the_source_s() {
 }
 
 #[test]
+fn a_chapter_clock_of_zero_is_none() {
+    let source = build(&file(vec![video(50, 25)]));
+    let copy = |clock: Option<u32>| {
+        let list = vec![Chapter {
+            start_ns: 0,
+            end_ns: 1_000_000_000,
+            title: Some("one".to_owned()),
+        }];
+        let options = RemuxOptions {
+            chapters: Chapters {
+                list,
+                clock,
+                nero_list: false,
+            },
+            ..RemuxOptions::default()
+        };
+        let mut output = Vec::new();
+        remux_mp4(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &options,
+            &mut output,
+        )
+        .unwrap();
+        output
+    };
+    assert_eq!(copy(Some(0)), copy(None));
+    assert_ne!(copy(Some(1_000)), copy(None));
+}
+
+#[test]
 fn video_origin_changes_only_the_presentation_mapping() {
     let mut v = video(50, 25);
     v.edits.clear();

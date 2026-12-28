@@ -8,7 +8,7 @@ use crate::rational::{round, scale, to_u64};
 use crate::remux::lcm;
 use crate::tables::Tables;
 use crate::{Chapter, Chapters};
-use coreav_isobmff::{Error, FourCc, Rational};
+use coreav_isobmff::{Error, FourCc, Limits, Rational};
 
 /// The clock of the chapter track that `ffmpeg` writes beside streams with these
 /// clocks: their least common multiple, and 1,000 where that is less or does not
@@ -41,6 +41,16 @@ pub fn chapters_within(
         title: c.title.clone(),
     });
     moved.collect()
+}
+
+/// The bytes that the tables of a chapter track can take beside `tracks` others,
+/// which take `used`: none where the limits allow no further track.
+pub(crate) fn table_room(limits: &Limits, tracks: usize, used: u64) -> u64 {
+    if u64::try_from(tracks).is_ok_and(|n| n < u64::from(limits.max_tracks)) {
+        limits.max_table_bytes.saturating_sub(used)
+    } else {
+        0
+    }
 }
 
 /// The start of `title` that fits `limit` bytes.
@@ -267,7 +277,7 @@ impl ChapterTrack {
         movie_timescale: u32,
     ) -> Result<Option<Self>, Error> {
         let others = muxer.track_count();
-        let clock = chapters.clock.unwrap_or(clock);
+        let clock = chapters.clock.filter(|own| *own > 0).unwrap_or(clock);
         let added = Self::new(&chapters.list, clock, movie_timescale).and_then(|track| {
             if let Some(track) = &track {
                 track.add(muxer, others)?;

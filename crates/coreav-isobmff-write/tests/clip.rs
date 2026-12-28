@@ -1034,6 +1034,13 @@ fn a_range_keeps_the_chapters_in_it() {
     let many: Vec<_> = (0..1_000).map(|n| (n, n + 1, "x")).collect();
     let least = tables(least.unwrap());
     assert_eq!(run(&options, &chapters(&many), &least).unwrap().1, plain);
+    let tracks = |max_tracks| Limits {
+        max_tracks,
+        ..Limits::default()
+    };
+    let one = chapters(&[(0, 900, "one")]);
+    assert_eq!(run(&options, &one, &tracks(2)).unwrap().1, plain);
+    assert_ne!(run(&options, &one, &tracks(3)).unwrap().1, plain);
 }
 
 #[test]
@@ -1074,12 +1081,15 @@ fn a_range_keeps_its_chapters_from_where_it_starts() {
 #[test]
 fn a_clip_of_audio_alone_keeps_the_chapters_in_it() {
     let source = movie(&[aac_audio(200, vec![(4000, 2112)])]);
-    let run = |chapters: &[Chapter]| {
+    let run = |chapters: &[Chapter], max_tracks: u32| {
         let mut out = Vec::new();
         let (start, end) = (q(1, 2), Some(q(3, 2)));
         let summary = clip_audio_mp4(
             SliceSource::new(&source),
-            &Limits::default(),
+            &Limits {
+                max_tracks,
+                ..Limits::default()
+            },
             &Allowlist::default(),
             &AudioClipOptions {
                 audio: TrackChoice::FirstAudio,
@@ -1093,7 +1103,8 @@ fn a_clip_of_audio_alone_keeps_the_chapters_in_it() {
         out
     };
     let listed = chapters(&[(0, 700, "one"), (700, 1_600, "two"), (1_600, 1_700, "")]);
-    let read = chapter_track(&run(&listed), &run(&[]));
+    let read = chapter_track(&run(&listed, 2), &run(&[], 2));
+    assert_eq!(run(&listed, 1), run(&[], 1));
     let read: Vec<_> = read.iter().map(|(a, b, t)| (*a, *b, t.as_str())).collect();
     assert_eq!(read, [(0, 9_600, "one"), (9_600, 38_400, "two")]);
 }

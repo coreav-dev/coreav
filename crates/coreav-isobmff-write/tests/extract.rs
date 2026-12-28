@@ -700,6 +700,11 @@ fn chapters_become_a_text_track_beside_the_audio() {
     };
     let least = (0..10_000).find(|bytes| fits(&within(*bytes))).unwrap();
     assert!(copy(&chapters, &within(least)) == plain);
+    let one_track = Limits {
+        max_tracks: 1,
+        ..Limits::default()
+    };
+    assert!(copy(&chapters, &one_track) == plain);
 }
 
 fn packets(movie: &Movie, track: &Track, data: &[u8]) -> Vec<Packet> {

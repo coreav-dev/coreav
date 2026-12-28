@@ -60,6 +60,7 @@ class GeneratedRecords(unittest.TestCase):
         pair = test_oracle.require()
         cls.tools = {'ffmpeg': str(pair.ffmpeg), 'ffprobe': str(pair.ffprobe), 'mediainfo': None}
         records = json.loads((Path(os.environ['COREAV_FFMPEG_OUT']) / 'records.json').read_text())
+        cls.all = records
         cls.records = [next(r for r in records if r['status'] == 'written' and r['job'] == job
                             and Path(r['source']).name == 'chapters_track_only.mp4')
                        for job in ('remux', 'extract-audio', 'clip')]
@@ -116,6 +117,20 @@ class GeneratedRecords(unittest.TestCase):
                     changed = bytearray(data)
                     changed[at] ^= 1
                     self.assertTrue(self.judge(record, changed))
+
+    def test_a_changed_header_of_a_cut_before_its_range_fails(self):
+        record = next(r for r in self.all if r['status'] == 'written' and r['job'] == 'clip'
+                      and Path(r['source']).name == 'chapters_track_only.mp4' and checker.lead(r))
+        data = Path(record['output']).read_bytes()
+        self.assertEqual(self.judge(record, data), [])
+        track = data.rindex(b'trak', 0, data.index(b'gmhd'))
+        for name, at in {'graphics mode': data.index(b'gmin') + 9, 'track flags': data.index(b'tkhd', track) + 7,
+                         'sample entry': data.index(b'text', data.index(b'stsd', track)) + 15,
+                         'reference': data.index(b'chap', data.index(b'tref')) + 7}.items():
+            with self.subTest(fault=name):
+                changed = bytearray(data)
+                changed[at] ^= 1
+                self.assertTrue(self.judge(record, changed))
 
     def test_chapters_of_equal_size_beside_a_timecode(self):
         with tempfile.TemporaryDirectory() as temporary:

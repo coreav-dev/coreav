@@ -10,7 +10,8 @@ Where a map selects the source's chapter track, ffmpeg can write the last
 chapter once more into a data track, so the reference has no data streams. A
 cut that starts at the keyframe before the range counts its chapters from
 there: they start and end that much later than ffmpeg's, but for the first
-one, which starts at 0.
+one, which starts at 0. ffmpeg writes no video where the range has no keyframe,
+so its chapter track can be an earlier one.
 """
 from fractions import Fraction
 import json
@@ -78,19 +79,21 @@ def samples(path, position):
     return sizes, Path(path).read_bytes()[start:start + total]
 
 
-def header_problems(output, reference, position):
+def header_problems(output, reference, position, other):
     import remux_check
-    ours, theirs = (remux_check.trak_fields(str(path), position) for path in (output, reference))
+    places = (output, position), (reference, other)
+    ours, theirs = (remux_check.trak_fields(str(path), at) for path, at in places)
     if not ours or not theirs:
         return [f'stream {position}: no readable track header']
-    entries, headers = ([remux_check.trak_box(str(path), position, [*MEDIA, *names]) for path in (output, reference)]
+    entries, headers = ([remux_check.trak_box(str(path), at, [*MEDIA, *names]) for path, at in places]
                         for names in (['stbl', 'stsd'], ['gmhd']))
     entries = [bytes(entry[:ENTRY_SIZE.start] + entry[ENTRY_SIZE.stop:][:len(entries[0]) - ENTRY_SIZE.stop]) for entry in entries]
+    references = timecode_copy_ci.references(output, 'chap')
+    wanted = timecode_copy_ci.references(reference, 'chap') if position == other else [[position]] * position + [[]]
     found = [f'chapter track {name}: {a}, ffmpeg {b}' for name, (a, b) in (
         *((key, (ours[key], theirs[key])) for key in timecode_copy_ci.HEADER),
         ('media header', headers), ('sample entry', entries),
-        ('samples', [samples(path, position) for path in (output, reference)]),
-        ('references', [timecode_copy_ci.references(path, 'chap') for path in (output, reference)])) if a != b]
+        ('samples', [samples(path, at) for path, at in places]), ('references', (references, wanted))) if a != b]
     clock = (remux_check.movie_header(str(output)) or (0, 0))[0]
     timescale, duration = remux_check.media_header(str(output), position)[:2]
     length = -(-duration * clock // timescale)
@@ -133,7 +136,7 @@ def problems(record, tools, oracle):
         ours, wanted = (tracks(tools['ffprobe'], path) for path in (output, reference))
         if len(ours) != min(len(wanted), 1):
             found.append(f'{len(ours)} chapter tracks')
-        elif ours and not found and not before:
-            found = header_problems(output, reference, ours[0]['index'])
+        elif ours and not found:
+            found = header_problems(output, reference, ours[0]['index'], wanted[0]['index'])
         rest.write_bytes(timecode_copy_ci.without_tracks(Path(output).read_bytes(), b'text', b'chap'))
         return found + oracle({**record, 'output': str(rest)}, tools)

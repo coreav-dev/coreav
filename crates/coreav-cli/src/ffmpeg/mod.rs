@@ -3259,7 +3259,8 @@ fn is_chapter_track(stream: &Stream) -> bool {
 
 /// `selected` without the chapter tracks that an MP4 copy selects: the
 /// output's own track has their chapters. They stay where that track would lack
-/// some, or where nothing else is selected.
+/// some, where nothing else is selected, or where a codec option names another
+/// stream by its place after them.
 fn without_chapter_tracks(
     command: &Command,
     reports: &[Report],
@@ -3274,18 +3275,14 @@ fn without_chapter_tracks(
         .iter()
         .filter_map(|i| streams.get(*i).map(|stream| (*i, *stream)))
         .collect();
-    let copied = output
+    let (tracks, others): (Vec<_>, Vec<_>) = output
         .iter()
         .zip(codecs(command, &output))
-        .filter(|((_, stream), _)| is_chapter_track(stream))
-        .all(|(_, codec)| codec == Some(Codec::Copy));
-    let others: Vec<usize> = output
-        .iter()
-        .filter(|(_, stream)| !is_chapter_track(stream))
-        .map(|(i, _)| *i)
-        .collect();
-    if copied && !others.is_empty() {
-        others
+        .partition(|((_, stream), _)| is_chapter_track(stream));
+    let copied = tracks.iter().all(|(_, codec)| *codec == Some(Codec::Copy));
+    let (kept, wanted): (Vec<_>, Vec<_>) = others.into_iter().unzip();
+    if copied && !kept.is_empty() && codecs(command, &kept) == wanted {
+        kept.iter().map(|(i, _)| *i).collect()
     } else {
         selected
     }

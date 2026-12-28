@@ -223,7 +223,7 @@ fn extract<S: Source, W: Write>(
         HeaderMetadata::Clear | HeaderMetadata::MediaTime => Described::default(),
     };
     adjust(&mut header, &mut described)?;
-    let left = limits.max_table_bytes.saturating_sub(tables.used());
+    let left = chapters::table_room(limits, 1, tables.used());
     let chapters = ChapterTrack::with_tables_that_fit(
         chapters,
         chapters::clock([track.timescale]),
@@ -560,9 +560,14 @@ fn move_chapters(user_data: &mut Vec<u8>, origin: u64) {
 
 /// Removes the Nero chapter lists of a user data box.
 pub(crate) fn remove_chapters(user_data: &mut Vec<u8>) {
-    while let Some((list, _)) = chapter_list(user_data) {
-        user_data.drain(list);
+    let (mut at, mut kept) = (0, 0);
+    while let Some((list, _)) = user_data.get(at..).and_then(chapter_list) {
+        user_data.copy_within(at..at + list.start, kept);
+        kept += list.start;
+        at += list.end;
     }
+    user_data.copy_within(at.., kept);
+    user_data.truncate(kept + user_data.len() - at);
 }
 
 /// Where the first Nero chapter list (`chpl`) of a user data box is, and the
