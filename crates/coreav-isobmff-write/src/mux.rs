@@ -326,7 +326,7 @@ impl Muxer {
     /// Sets the file type box of an MP4 with the tracks added so far: major
     /// brand `isom`, and as compatible ones those FFmpeg lists for their
     /// codecs, in its order, then `Opus`, which FFmpeg leaves out.
-    pub(crate) fn set_mp4_file_type(&mut self) -> Result<(), Error> {
+    pub(crate) fn set_ffmpeg_file_type(&mut self) -> Result<(), Error> {
         let has = |kinds: &[&[u8; 4]]| {
             let mut entries = self.tracks.iter().map(|t| t.header.sample_entry.get(4..8));
             entries.any(|entry| kinds.iter().any(|kind| entry == Some(kind.as_slice())))
@@ -1610,7 +1610,7 @@ mod tests {
                 header.sample_entry[4..8].copy_from_slice(*kind);
                 muxer.add_track(header).unwrap();
             }
-            muxer.set_mp4_file_type().unwrap();
+            muxer.set_ffmpeg_file_type().unwrap();
             let listed = muxer.file_type.compatible.iter().map(|brand| brand.0);
             assert_eq!(listed.collect::<Vec<_>>().concat(), expected.as_bytes());
             assert_eq!(muxer.file_type.major, FourCc(*b"isom"));

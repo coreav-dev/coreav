@@ -545,6 +545,7 @@ pub fn request(
         audio_streams: Some(audio.clone()),
         left_out_covers: left_out_covers.clone(),
         enable_first_tracks: true,
+        ffmpeg_brands: true,
         opus,
         aac,
         mp3,

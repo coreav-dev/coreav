@@ -310,6 +310,9 @@ pub struct RemuxOptions {
     /// and the same for audio, as `ffmpeg` does. The default keeps every
     /// source track's flags.
     pub enable_first_tracks: bool,
+    /// List the compatible brands that `ffmpeg` lists for the tracks, in its
+    /// order, then `Opus` for such a track. The default keeps the native list.
+    pub ffmpeg_brands: bool,
     /// Subtract this positive time from the presentation of every kept
     /// stream of one unfragmented source: a file's start, for a copy that
     /// starts at 0. Each stream must start at or after it, both in the
@@ -396,6 +399,8 @@ pub struct RemuxInputsOptions {
     pub rebuild_durations: bool,
     /// As [`RemuxOptions::enable_first_tracks`].
     pub enable_first_tracks: bool,
+    /// As [`RemuxOptions::ffmpeg_brands`].
+    pub ffmpeg_brands: bool,
     /// The origin of each source, as [`RemuxOptions::origin`] describes it;
     /// 0, or none for the last sources, preserves that source's timeline.
     pub origins: Vec<Rational>,

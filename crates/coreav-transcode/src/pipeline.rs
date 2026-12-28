@@ -293,6 +293,8 @@ pub struct TranscodeOptions {
     /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
     /// source.
     pub enable_first_tracks: bool,
+    /// As `RemuxOptions::ffmpeg_brands`, for MP4 output.
+    pub ffmpeg_brands: bool,
     /// Which encoder program.
     pub encoder: EncoderChoice,
     /// The `x264` program (`--x264`); else `COREAV_X264`, else `PATH`.
@@ -373,6 +375,7 @@ impl Default for TranscodeOptions {
             copied_audio_bit_rate: None,
             left_out_covers: Vec::new(),
             enable_first_tracks: false,
+            ffmpeg_brands: false,
             encoder: EncoderChoice::Auto,
             x264: None,
             ffmpeg: None,
@@ -1306,6 +1309,7 @@ fn execute<S: Source, W: Write>(
                         origin: None,
                         rebuild_durations: false,
                         enable_first_tracks: options.enable_first_tracks,
+                        ffmpeg_brands: options.ffmpeg_brands,
                         streams,
                         on_unsupported: OnUnsupported::Drop,
                         metadata: Metadata::Copy,
@@ -1333,6 +1337,7 @@ fn execute<S: Source, W: Write>(
                         // Another video stream that MP4 cannot carry is dropped
                         // and listed: the replaced one is the output's video.
                         drop_video: true,
+                        ffmpeg_brands: options.ffmpeg_brands,
                     },
                     replacements,
                     out,

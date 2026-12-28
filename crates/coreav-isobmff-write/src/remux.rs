@@ -150,6 +150,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
         enable_first_tracks: options.enable_first_tracks,
+        ffmpeg_brands: options.ffmpeg_brands,
         on_unsupported: OnUnsupported::Fail,
         left_out_covers: left_out_covers.to_vec(),
         ..RemuxOptions::default()
@@ -954,7 +955,11 @@ fn remux<S: Source, R: Source, W: Write>(
         )?;
         muxer.set_movie_boxes(movie_tags)?;
     }
-    muxer.set_mp4_file_type()?;
+    if options.ffmpeg_brands {
+        muxer.set_ffmpeg_file_type()?;
+    } else {
+        muxer.set_file_type(file_type(&kept))?;
+    }
 
     // The copy pass lists every kept stream again, with the work the first
     // listing took; both passes together stay within `max_sample_work`.
@@ -2888,6 +2893,27 @@ fn edits(
         });
     }
     Ok(out)
+}
+
+/// `ftyp`: major brand `isom`, compatible `isom`, `iso2` and `mp41`, plus
+/// the brands that the kept codecs' bindings define.
+fn file_type(kept: &[Kept<'_>]) -> FileType {
+    let mut compatible = vec![FourCc(*b"isom"), FourCc(*b"iso2"), FourCc(*b"mp41")];
+    let has = |codec| kept.iter().any(|k| k.codec == codec);
+    if has(Codec::H264) {
+        compatible.push(FourCc(*b"avc1"));
+    }
+    if has(Codec::Av1) {
+        compatible.push(FourCc(*b"av01"));
+    }
+    if has(Codec::Opus) {
+        compatible.push(FourCc(*b"Opus"));
+    }
+    FileType {
+        major: FourCc(*b"isom"),
+        minor: 0x200,
+        compatible,
+    }
 }
 
 /// The summary's dropped boxes: those outside the tracks (with the movie's

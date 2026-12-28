@@ -624,6 +624,36 @@ class NativeCli(unittest.TestCase):
                     cli.native_pair('candidate', 'base', [output], env={}, group='metadata', label='rate25', groups=groups)
             self.assertEqual(groups, {})
 
+    def test_the_base_is_compared_with_the_brands_of_ffmpeg_and_nothing_else_changed(self):
+        def box(kind, body):
+            return struct.pack('>I4s', len(body) + 8, kind) + body
+
+        def movie(brands, media=b'coded', shift=0):
+            ftyp = box(b'ftyp', b'isom\0\0\2\0' + brands)
+            table = box(b'stco', struct.pack('>4I', 0, 2, 200 + shift, 300 + shift))
+            for kind in (b'stbl', b'minf', b'mdia', b'trak'):
+                table = box(kind, table)
+            return ftyp + box(b'moov', table * 2) + box(b'mdat', media)
+
+        wanted = b'isomiso2avc1mp41'
+        copied, matroska = movie(b'isomiso2mp41avc1'), movie(b'isomiso2mp41')
+        cases = [(movie(wanted), copied, True), (movie(wanted + b'Opus'), movie(b'isomiso2mp41avc1Opus'), True),
+                 (movie(wanted, shift=4), matroska, True), (movie(wanted), movie(wanted), True),
+                 (movie(wanted), matroska, False), (movie(wanted, b'other'), copied, False),
+                 (copied, copied, False), (copied, movie(wanted), False), (matroska, matroska, False),
+                 (movie(b'isomavc1iso2mp41'), copied, False)]
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'out.mp4'
+            for index, (candidate, base, passes) in enumerate(cases):
+                files = {'candidate': candidate, 'base': base}
+
+                def execute(argv, *, env):
+                    pathlib.Path(argv[-1]).write_bytes(files[argv[0]])
+
+                with self.subTest(index=index), mock.patch.object(cli, 'run', side_effect=execute):
+                    with contextlib.nullcontext() if passes else self.assertRaisesRegex(ValueError, 'whole MP4 bytes'):
+                        cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251', groups={})
+
     def test_changed_encoder_output_compares_container_facts_instead_of_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'out.mp4'

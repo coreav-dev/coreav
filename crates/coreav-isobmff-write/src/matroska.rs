@@ -208,6 +208,9 @@ pub struct MatroskaRemuxOptions {
     /// stream fails the remux ([`MatroskaRemuxError::VideoNotCopied`]), so
     /// that a video never silently becomes an audio-only file.
     pub drop_video: bool,
+    /// List the compatible brands that `ffmpeg` lists for the tracks, in its
+    /// order, then `Opus` for such a track. The default keeps the native list.
+    pub ffmpeg_brands: bool,
 }
 
 /// Most dropped `BlockAdditions` elements listed in a summary.
@@ -823,8 +826,8 @@ fn remux<S: Source, R: Source, W: Write>(
     let mut muxer = Muxer::new(
         FileType {
             major: FourCc(*b"isom"),
-            minor: 0,
-            compatible: Vec::new(),
+            minor: 0x200,
+            compatible: vec![FourCc(*b"isom"), FourCc(*b"iso2"), FourCc(*b"mp41")],
         },
         MovieHeader {
             timescale: movie_timescale,
@@ -953,7 +956,9 @@ fn remux<S: Source, R: Source, W: Write>(
         });
     }
 
-    muxer.set_mp4_file_type()?;
+    if options.ffmpeg_brands {
+        muxer.set_ffmpeg_file_type()?;
+    }
     let head = muxer.write_head(&mut out)?;
     let mut window = CopyWindow::new();
     // The replacements' samples, each read through a window of their own

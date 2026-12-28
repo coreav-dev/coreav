@@ -3221,6 +3221,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             round_delays: false,
             rebuild_durations: compatibility,
             enable_first_tracks: true,
+            ffmpeg_brands: true,
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
         },
@@ -3632,6 +3633,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 round_delays,
                 rebuild_durations: true,
                 enable_first_tracks: true,
+                ffmpeg_brands: true,
                 origin: *origin,
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
@@ -3652,6 +3654,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 streams: Some(streams.clone()),
                 on_unsupported: OnUnsupported::Fail,
                 drop_video: false,
+                ffmpeg_brands: true,
             };
             coreav_isobmff_write::remux_matroska_compatible(
                 coreav_mkv::BufferedSource::new(
