@@ -30,7 +30,7 @@ FFmpeg as the encoder program times the frames by the rate of the source (`Encod
 
 FFmpeg gives HLS a constant frame rate, and leaves gaps open only in formats such as MP4. An encode of a Matroska file therefore writes the frame before a gap again until the next one comes, and the first frame from time 0 where the video starts later than another stream, as `-r` does ("Matroska sources at FFmpeg's rate" in [transcode.md](transcode.md)).
 
-**Known limit:** an output writes at most 1,000,000 frames again, over all its gaps. That is 11 hours at 25 frames a second. A source that needs more keeps its gaps open. Without this limit a file of a few kilobytes could take any amount of memory, because the encode holds the place of every frame until the end.
+**Known limit:** over all its gaps, an output writes at most 1,000,000 frames more than the source has. That is 11 hours at 25 frames a second. A source that needs more keeps its gaps open and all its frames, also where FFmpeg leaves the frames after a gap of more than 3,240,000 out. Without this limit a file of a few kilobytes could take any amount of memory, because the encode holds the place of every frame until the end.
 
 One thing differs from a copy of an MP4 file: in FFmpeg's direct encode, the parameter sets are the first units of every keyframe, before the SEI. The writer puts them there when it is told that the video was encoded for this output.
 

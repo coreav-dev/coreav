@@ -556,22 +556,28 @@ fn encodes_of_matroska_files_fill_their_gaps() {
 }
 
 /// Two gaps of 700,000 frames together pass the million frames that an output
-/// writes again at most, so both stay open.
+/// takes beyond the source's, and so does one of 3,250,000, after which FFmpeg
+/// leaves the frames out. All stay open.
 #[cfg(feature = "native-h264")]
 #[test]
 fn an_encode_leaves_gaps_open_that_take_too_many_frames() {
     let files = Files::new("wide-gaps");
-    let picture = "testsrc2=size=16x16:rate=25:duration=0.6";
-    let gaps = "setpts='PTS+(gte(N,5)+gte(N,10))*28000/TB'";
-    let args = ["-f", "lavfi", "-i", picture, "-vf", gaps];
-    let coded = ["-fps_mode", "passthrough", "-c:v", "libx264"];
-    let source = files.make("wide.mkv", &[&args[..], &coded].concat());
-    let ours = files.output(coreav(), "ours", &source, &["-hls_list_size", "0"]);
-    let packets = segments(&ours).concat();
-    assert_eq!(packets.len(), 15);
-    let time = |packet: &Packet| packet.1.as_u64().unwrap();
-    let length = packets.iter().map(time).max().unwrap() - time(&packets[0]);
-    assert_eq!(length / 90_000, 56_000);
+    let picture = "testsrc2=size=16x16:rate=50:duration=0.3";
+    for (name, gaps, seconds) in [
+        ("two", "(gte(N,5)+gte(N,10))*14000", 28_000),
+        ("one", "gte(N,5)*65000", 65_000),
+    ] {
+        let gaps = format!("setpts='PTS+{gaps}/TB'");
+        let args = ["-f", "lavfi", "-i", picture, "-vf", &gaps];
+        let coded = ["-fps_mode", "passthrough", "-c:v", "libx264"];
+        let source = files.make(&format!("{name}.mkv"), &[&args[..], &coded].concat());
+        let ours = files.output(coreav(), name, &source, &["-hls_list_size", "0"]);
+        let packets = segments(&ours).concat();
+        assert_eq!(packets.len(), 15, "{name}");
+        let time = |packet: &Packet| packet.1.as_u64().unwrap();
+        let length = packets.iter().map(time).max().unwrap() - time(&packets[0]);
+        assert_eq!(length / 90_000, seconds, "{name}");
+    }
 }
 
 /// The ratio in an MP4 file's `pasp` box and the display size in the header
