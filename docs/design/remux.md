@@ -215,6 +215,16 @@ round (below), so:
   1,000 or 600), the computed values shifted presentation by up to half a
   tick, which the corpus found (ffmpeg trimmed a last frame to a rounded
   edit; MediaInfo reported durations a millisecond off).
+- FFmpeg reads the movie timescale as a signed number and takes one above 31
+  bits for 1, so every start and duration in the file for seconds. A timescale
+  that a writer chose is therefore halved in the head when it is that large
+  (`write_readable_head`), with each edit's end rounded up, less than a
+  nanosecond later, and no edit shorter than one tick. Everything before that
+  is computed in the exact timescale. A source's own timescale is kept, also
+  where FFmpeg cannot read it.
+- So that such a file can be copied again, an edit counts as ending with its
+  media, and a delay as a whole number of samples, when it is up to one tick off
+  in a movie timescale of 31 bits.
 
 ## Sample entries and per-sample boxes
 

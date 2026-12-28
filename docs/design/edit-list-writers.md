@@ -175,6 +175,8 @@ Rejected alternatives:
    - Every such duration is a whole multiple of 1 / (source movie
      timescale) seconds, so a multiple exists. When it does not fit in 32
      bits, the clip fails with that reason.
+   - Above 31 bits, the header states half of it ([`remux.md`](remux.md),
+     "Samples and timing").
    - Where the audio's timescale also divides it within 32 bits, it is a
      multiple of both; else of the video's alone, the audio edits rounded.
    - Audio edits are converted to it, rounded to the nearest tick where

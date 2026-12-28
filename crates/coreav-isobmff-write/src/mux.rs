@@ -25,7 +25,7 @@ use crate::boxes::Node;
 use crate::copy::{COPY_BUFFER, Window};
 use crate::moov::{
     CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, overflow,
-    rescale, write_head,
+    rescale, write_head, write_readable_head,
 };
 use crate::tables::Tables;
 use crate::{CopiedAudioBitRate, ExtractError};
@@ -201,6 +201,7 @@ pub struct Muxer {
     table_limit: u64,
     table_used: u64,
     round_delays: bool,
+    readable_timescale: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -220,6 +221,7 @@ impl Muxer {
             table_limit: limits.max_table_bytes,
             table_used: 0,
             round_delays: false,
+            readable_timescale: false,
             written: false,
         })
     }
@@ -385,6 +387,11 @@ impl Muxer {
         }
         self.movie.timescale = timescale;
         Ok(())
+    }
+
+    /// Halves the movie timescale in the head if FFmpeg cannot read it.
+    pub(crate) fn readable_timescale(&mut self) {
+        self.readable_timescale = true;
     }
 
     pub(crate) fn movie_timescale(&self) -> u32 {
@@ -625,23 +632,24 @@ impl Muxer {
             });
         }
         let brands: Vec<&[u8; 4]> = self.file_type.compatible.iter().map(|b| &b.0).collect();
-        let head = write_head(
-            out,
-            ftyp_minor(&self.file_type.major.0, self.file_type.minor, &brands),
-            &MovieBox {
-                timescale: movie_timescale,
-                created: self.movie.creation_time,
-                modified: None,
-                duration: movie_duration,
-                extra: copied(&self.movie.boxes),
-            },
-            boxes,
-            if self.chunking == Chunking::Packets {
-                Ties::TrackOrder
-            } else {
-                Ties::SmallerFirst
-            },
-        )?;
+        let ftyp = ftyp_minor(&self.file_type.major.0, self.file_type.minor, &brands);
+        let movie = MovieBox {
+            timescale: movie_timescale,
+            created: self.movie.creation_time,
+            modified: None,
+            duration: movie_duration,
+            extra: copied(&self.movie.boxes),
+        };
+        let ties = if self.chunking == Chunking::Packets {
+            Ties::TrackOrder
+        } else {
+            Ties::SmallerFirst
+        };
+        let head = if self.readable_timescale {
+            write_readable_head(out, ftyp, movie, boxes, ties)?
+        } else {
+            write_head(out, ftyp, &movie, boxes, ties)?
+        };
         Ok(Head {
             data_start: head.0,
             data_bytes: head.1,

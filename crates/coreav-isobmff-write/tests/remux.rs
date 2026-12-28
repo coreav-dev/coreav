@@ -1848,6 +1848,94 @@ fn the_first_track_of_each_type_is_enabled_only_on_request() {
     }
 }
 
+/// A movie timescale of 31 bits has ticks of less than a nanosecond. An edit
+/// written as half as many of them as it had can end one off the media's end.
+#[test]
+fn an_edit_a_tick_off_on_a_fine_clock_covers_the_media() {
+    let copy_of = |mut track: T, clock: u32, edits| {
+        track.edits = edits;
+        let mut source = build(&file(vec![track]));
+        let at = source.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+        source[at..at + 4].copy_from_slice(&clock.to_be_bytes());
+        let options = RemuxOptions {
+            rebuild_durations: true,
+            ..RemuxOptions::default()
+        };
+        let (_, output) = remux(&source, &options).ok()?;
+        let at = output.windows(4).position(|kind| kind == b"mvhd").unwrap() + 16;
+        assert_eq!(output[at..at + 4], clock.to_be_bytes());
+        let movie = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        );
+        let edits = movie.unwrap().tracks[0].edits.clone();
+        edits.last().map(|edit| edit.segment_duration)
+    };
+    let copy = |clock, edits| {
+        let mut video = video(26, 10);
+        for sample in &mut video.samples {
+            sample.offset = 0;
+        }
+        copy_of(video, clock, edits)
+    };
+    let edit = |ticks| vec![(ticks, 0, 0x10000)];
+    // 1.04 seconds are 1,560,000,012.48 ticks.
+    for ticks in 1_560_000_012..=1_560_000_014 {
+        assert!(copy(1_500_000_012, edit(ticks)).is_some(), "{ticks}");
+    }
+    let late = vec![(1, -1, 0x10000), (1_560_000_012, 0, 0x10000)];
+    assert!(copy(1_500_000_012, late).is_some());
+    // Two ticks and more are cut or added, and one of a coarser clock is.
+    for ticks in [1_560_000_010, 1_560_000_011, 1_560_000_015] {
+        assert!(copy(1_500_000_012, edit(ticks)).is_none(), "{ticks}");
+    }
+    assert!(copy(1_000_000_000, edit(1_040_000_000)).is_some());
+    for ticks in [1_039_999_999, 1_040_000_001] {
+        assert!(copy(1_000_000_000, edit(ticks)).is_none(), "{ticks}");
+    }
+    // A source's timescale above 31 bits is copied with its edits.
+    let kept = copy(3_000_000_025, edit(3_120_000_026));
+    assert_eq!(kept, Some(3_120_000_026));
+    assert_eq!(copy(3_000_000_025, edit(3_120_000_025)), None);
+
+    // AAC can end inside its last frame, which starts after 27,584 samples, and
+    // an edit past its end is cut to it, at 894,000,007.15 ticks.
+    let sound = |clock, ticks| copy_of(aac(30, false), clock, vec![(ticks, 2112, 0x10000)]);
+    assert_eq!(sound(1_440_000_000, 827_519_999), None);
+    assert_eq!(sound(1_440_000_000, 827_520_000), Some(827_520_000));
+    assert_eq!(sound(48_000, 27_584), None);
+    assert_eq!(sound(48_000, 27_585), Some(27_585));
+    assert_eq!(sound(1_500_000_012, 900_000_000), Some(894_000_008));
+}
+
+/// The common multiple of these clocks, 3,996,000,000, needs 32 bits, and
+/// FFmpeg reads 31.
+#[test]
+fn a_fragmented_source_with_a_coarse_movie_timescale_gets_a_readable_one() {
+    let mut source = fragmented_aac(&[4800, 4800 + 2048]);
+    for (kind, clock) in [(b"mvhd", 999u32), (b"mdhd", 4_000_000)] {
+        let at = source.windows(4).position(|w| w == kind).unwrap() + 16;
+        source[at..at + 4].copy_from_slice(&clock.to_be_bytes());
+    }
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let out = probe(
+        SliceSource::new(&output),
+        &Limits::default(),
+        &Allowlist::default(),
+    )
+    .unwrap();
+    assert_eq!(out.timescale, 1_998_000_000);
+    assert_eq!(
+        out.tracks[0].edit_list,
+        EditList::Simple {
+            empty: 2_397_600,
+            media_time: 0,
+            segment: 2_045_952,
+        }
+    );
+}
+
 #[test]
 fn a_finer_movie_timescale_keeps_every_edit_exact() {
     use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
