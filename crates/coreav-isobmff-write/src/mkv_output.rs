@@ -11,7 +11,7 @@ use coreav_mkv::write::{
     Chapter, Display, Flags, Media, Metadata, Options, Packet, Target, Track, duration_tag,
     source_tags,
 };
-use coreav_mkv::{DocType, Error};
+use coreav_mkv::{DocType, Error, samples};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write;
 use std::sync::Arc;
@@ -588,7 +588,17 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         .as_ref()
         .is_some_and(|v| v.clock.is_some())
     {
-        metadata.duration_ns = whole_end(&headers, &packets)?;
+        metadata.duration_ns = whole_end(&headers, &packets, |index| {
+            let s = stored.get(index).ok_or_else(overflow)?;
+            let prefix = prefixes.get(s.packet.track).ok_or_else(overflow)?;
+            let size = usize::try_from(s.packet.size.min(HEAD)).map_err(|_| overflow())?;
+            let mut head = prefix.clone();
+            let kept = head.len();
+            head.resize(size.max(kept), 0);
+            let rest = head.get_mut(kept..).unwrap_or_default();
+            source.read_exact_at(s.offset, rest).map_err(iso)?;
+            Ok(head)
+        })?;
     }
     let plan = coreav_mkv::write::plan_with_metadata(
         &headers,
@@ -644,26 +654,74 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     })
 }
 
+/// The first bytes of a packet, which hold what tells its samples.
+const HEAD: u64 = 16;
+
 /// The end of the last packet as FFmpeg counts it: from block times, which
 /// include the codec's delay, and durations without padding, each rounded to a
-/// millisecond.
-fn whole_end(headers: &[Track], packets: &[Packet]) -> Result<Option<u64>, Error> {
-    let mut end = 0;
-    for packet in packets {
-        let header = headers.get(packet.track).ok_or_else(overflow)?;
-        let stated = packet.duration_ns.or(header.default_duration_ns);
-        let Some(duration) = stated.or_else(|| aac_frame_ns(header)) else {
-            return Ok(None);
-        };
+/// millisecond. `head` reads the first bytes of a copied packet.
+fn whole_end(
+    headers: &[Track],
+    packets: &[Packet],
+    mut head: impl FnMut(usize) -> Result<Vec<u8>, Error>,
+) -> Result<Option<u64>, Error> {
+    let end_of = |packet: &Packet, header: &Track, duration: u64| {
         let whole = |ns: Option<i64>| ns.ok_or_else(overflow).and_then(milliseconds);
         let delay = i64::try_from(header.codec_delay_ns).ok();
         let start = whole(delay.and_then(|delay| packet.pts_ns.checked_add(delay)))?;
         let padding = packet.discard_padding_ns.unwrap_or(0).max(0);
         let shown = i64::try_from(duration).ok();
         let shown = whole(shown.and_then(|duration| duration.checked_sub(padding)))?;
-        end = end.max(start.checked_add(shown).ok_or_else(overflow)?);
+        start.checked_add(shown).ok_or_else(overflow)
+    };
+    let mut end = 0;
+    // The last two packets of each track that states no durations.
+    let mut unstated: Vec<Option<(Option<usize>, usize)>> = vec![None; headers.len()];
+    for (index, packet) in packets.iter().enumerate() {
+        let header = headers.get(packet.track).ok_or_else(overflow)?;
+        let stated = packet.duration_ns.or(header.default_duration_ns);
+        if let Some(duration) = stated.or_else(|| aac_frame_ns(header)) {
+            end = end.max(end_of(packet, header, duration)?);
+        } else {
+            let last = unstated.get_mut(packet.track).ok_or_else(overflow)?;
+            *last = Some((last.map(|(_, before)| before), index));
+        }
+    }
+    for (header, last) in headers.iter().zip(unstated) {
+        let Some((before, last)) = last else {
+            continue;
+        };
+        let packet = packets.get(last).ok_or_else(overflow)?;
+        let before = before.map(&mut head).transpose()?;
+        let Some(duration) = packet_ns(header, before.as_deref(), &head(last)?) else {
+            return Ok(None);
+        };
+        end = end.max(end_of(packet, header, duration)?);
     }
     Ok(u64::try_from(end).ok())
+}
+
+/// How long an Opus, Vorbis or FLAC packet lasts, in whole milliseconds as
+/// FFmpeg reads it from Matroska. A Vorbis packet's length depends on the one
+/// `before` it.
+fn packet_ns(header: &Track, before: Option<&[u8]>, packet: &[u8]) -> Option<u64> {
+    use coreav_mkv::write::CodecId;
+    let Media::Audio { sample_rate, .. } = header.media else {
+        return None;
+    };
+    let (samples, rate) = match header.codec {
+        CodecId::Opus => (samples::opus_samples(packet)?, 48_000),
+        CodecId::Flac => (samples::flac_samples(packet)?, sample_rate),
+        CodecId::Vorbis => {
+            let vorbis = samples::vorbis(&header.private)?;
+            let block = vorbis.blocksize(packet)?;
+            let before = before.and_then(|before| vorbis.blocksize(before));
+            (before.unwrap_or(block) / 4 + block / 4, sample_rate)
+        }
+        _ => return None,
+    };
+    let milliseconds = (u64::from(samples) * 1_000).checked_div(rate.into())?;
+    Some(milliseconds * 1_000_000)
 }
 
 /// How long a frame of an AAC track lasts, from its configuration.
