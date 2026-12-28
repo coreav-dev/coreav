@@ -472,26 +472,39 @@ fn hrd(b: &mut Bits<'_>) -> Option<()> {
     Some(())
 }
 
-/// Whether a frame, given from its start, is a picture that a decoder
-/// starting at the random access picture before it leaves out: an RASL
-/// picture (H.265 7.4.2.2, `nal_unit_type` 8 and 9). `hvcc` is the track's
-/// configuration record.
+/// A picture shown before the random access picture that it follows
+/// (H.265 3.1, leading picture).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leading {
+    /// RADL (`nal_unit_type` 6 and 7): a decoder that starts at the random
+    /// access picture decodes it.
+    Decodable,
+    /// RASL (`nal_unit_type` 8 and 9): such a decoder leaves it out.
+    Skipped,
+}
+
+/// Whether a frame, given from its start, is an RASL picture. `hvcc` is the
+/// track's configuration record.
 pub fn hevc_skipped_leading(hvcc: &[u8], frame: &[u8]) -> bool {
+    hevc_leading(hvcc, frame) == Some(Leading::Skipped)
+}
+
+/// Which leading picture (H.265 7.4.2.2) a frame, given from its start, is.
+pub fn hevc_leading(hvcc: &[u8], frame: &[u8]) -> Option<Leading> {
     let (Some(1), Some(lengths)) = (hvcc.first(), hvcc.get(21)) else {
-        return false;
+        return None;
     };
     let length_size = usize::from(lengths & 3) + 1;
     let mut rest = frame;
     loop {
-        let Some((prefix, unit)) = rest.split_at_checked(length_size) else {
-            return false;
-        };
+        let (prefix, unit) = rest.split_at_checked(length_size)?;
         let len = prefix
             .iter()
             .fold(0usize, |len, b| (len << 8) | usize::from(*b));
         match unit.first().map(|header| (header >> 1) & 0x3F) {
-            Some(8 | 9) => return true,
-            None | Some(..32) => return false,
+            Some(6 | 7) => return Some(Leading::Decodable),
+            Some(8 | 9) => return Some(Leading::Skipped),
+            None | Some(..32) => return None,
             Some(_) => rest = unit.get(len..).unwrap_or_default(),
         }
     }

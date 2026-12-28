@@ -2260,27 +2260,242 @@ fn raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback() {
     }
 }
 
+/// Every frame output of `input` from `seek` on, set before it, against the
+/// pinned FFmpeg's.
+fn check_seek(f: &Fixture, input: &str, seek: &str) {
+    let run = |program: &mut Command, args: &[&str]| {
+        checked_output(
+            program
+                .args(["-v", "error", "-y", "-ss", seek, "-i", input])
+                .args(args)
+                .current_dir(&f.dir)
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+                .output()
+                .unwrap(),
+        )
+    };
+    let coreav = |args: &[&str]| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        run(program.args(["--strict-safe", "ffmpeg"]), args)
+    };
+    let ffmpeg = |args: &[&str]| run(&mut Command::new(f.oracle.ffmpeg()), args);
+    let raw = ["-f", "rawvideo", "-"];
+    let stored = coreav(&raw);
+    assert!(!stored.is_empty(), "{input} {seek}");
+    assert!(stored == ffmpeg(&raw), "{input} {seek}");
+    let two = [&["-frames:v", "2"], &raw[..]].concat();
+    assert!(coreav(&two) == ffmpeg(&two), "{input} {seek}");
+    let rgb = [&["-pix_fmt", "rgb24"], &raw[..]].concat();
+    let colours = coreav(&rgb);
+    let far = furthest(&colours, &ffmpeg(&rgb));
+    assert!(far <= COLOUR_ROUNDING, "{input} {seek}: {far}");
+    coreav(&["seek.y4m"]);
+    assert!(f.decode("seek.y4m", "yuv420p") == stored, "{input} {seek}");
+    for kind in ["png", "bmp"] {
+        let images = f.dir.join(kind);
+        let _ = std::fs::remove_dir_all(&images);
+        std::fs::create_dir(&images).unwrap();
+        coreav(&[&format!("{kind}/%d.{kind}")]);
+        let count = std::fs::read_dir(&images).unwrap().count();
+        assert_eq!(
+            count,
+            colours.len() / (64 * 48 * 3),
+            "{input} {seek} {kind}"
+        );
+        let first = f.decode(&format!("{kind}/1.{kind}"), "rgb24");
+        assert!(colours.starts_with(&first), "{input} {seek} {kind}");
+    }
+}
+
 /// Without an edit list a keyframe is shown later than its decode time, by
 /// which FFmpeg seeks, so frames before it can be shown after the time asked.
 #[test]
-fn raw_colours_from_before_the_keyframe_of_a_seek_are_left_to_the_fallback() {
-    let Some(f) = fixture("raw-colour-seeks") else {
+fn a_seek_writes_no_frame_shown_before_its_keyframe() {
+    let Some(f) = fixture("seek-keyframes") else {
+        return;
+    };
+    let fragments = "frag_keyframe+empty_moov+default_base_moof";
+    // One segment index for the file, and one for each fragment.
+    let index = "dash+delay_moov+frag_keyframe+global_sidx";
+    let indexes = "dash+delay_moov+frag_keyframe";
+    for (input, frames, open, options) in [
+        ("fragments.mp4", "3", "0", ["-movflags", fragments]),
+        ("fragments.mov", "3", "0", ["-movflags", fragments]),
+        ("unedited.mp4", "3", "0", ["-use_editlist", "0"]),
+        ("open.mp4", "3", "1", ["-use_editlist", "0"]),
+        ("edited.mp4", "3", "0", ["-use_editlist", "1"]),
+        ("in-order.mp4", "0", "0", ["-movflags", fragments]),
+        ("index.mp4", "3", "1", ["-movflags", index]),
+        ("indexes.mp4", "3", "1", ["-movflags", indexes]),
+    ] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=64x48:rate=25:duration=2.4")
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+                .args(["-bf", frames, "-threads", "1", "-x264-params"])
+                .arg(format!("open-gop={open}"))
+                .args(options)
+                .arg(f.dir.join(input)),
+        );
+        for seek in ["0.5", "0.92", "0.96", "1", "1.5", "1.96"] {
+            check_seek(&f, input, seek);
+        }
+    }
+}
+
+/// An index can state times before the keyframes that its fragments start
+/// with. FFmpeg counts them from the start of the edit.
+#[test]
+fn a_seek_reads_the_time_of_a_segment_index_from_the_start_of_the_edit() {
+    let Some(f) = fixture("seek-index-time") else {
+        return;
+    };
+    let input = f.dir.join("index.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2.4")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+            .args(["-x264-params", "open-gop=1", "-threads", "1", "-movflags"])
+            .arg("dash+delay_moov+frag_keyframe+global_sidx")
+            .arg(&input),
+    );
+    let mut bytes = std::fs::read(&input).unwrap();
+    // The duration of the first reference (ISO/IEC 14496-12 8.16.3), so that
+    // the later fragments start 0.08 seconds before their keyframes.
+    let index = bytes.windows(4).position(|w| w == b"sidx").unwrap() + 4;
+    let duration = index + 4 + 8 + 16 + 4 + 4;
+    assert_eq!(bytes[duration..duration + 4], 12_800_u32.to_be_bytes());
+    bytes[duration..duration + 4].copy_from_slice(&11_776_u32.to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    for seek in ["0.96", "1", "1.9", "1.94", "1.96", "1.98", "2", "2.04"] {
+        same_raw_frames(&f, &input, &["-ss", seek], &[]);
+    }
+}
+
+/// A frame before the keyframe of the seek is left out, however late a damaged
+/// composition offset puts it. Offsets after it count from there.
+#[test]
+fn a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("seek-damaged-offset") else {
+        return;
+    };
+    let input = f.dir.join("damaged.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=3")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+            .args(["-bf", "2", "-threads", "1", "-movflags"])
+            .arg("frag_keyframe+empty_moov+default_base_moof")
+            .arg(&input),
+    );
+    let whole = std::fs::read(&input).unwrap();
+    let runs: Vec<_> = (0..whole.len() - 4)
+        .filter(|at| whole[*at..].starts_with(b"trun"))
+        .map(|at| at + 4)
+        .collect();
+    assert_eq!(runs.len(), 3);
+    for (fragment, sample, ticks, seek) in [
+        (0, 8, 10_240_u32, "1.2"),
+        // At the time of a frame that is written.
+        (0, 8, 13_312, "1.2"),
+        (1, 8, 10_240, "2.1"),
+        (1, 5, 0, "1.2"),
+        (2, 5, 3_072, "2.1"),
+    ] {
+        let run = runs[fragment];
+        assert_eq!(whole[run..run + 4], [0, 0, 0x0a, 0x05]);
+        // After a data offset, the first sample's flags and two fields a
+        // sample (ISO/IEC 14496-12 8.8.8).
+        let offset = run + 16 + sample * 8 + 4;
+        let mut bytes = whole.clone();
+        bytes[offset..offset + 4].copy_from_slice(&ticks.to_be_bytes());
+        std::fs::write(&input, bytes).unwrap();
+        same_raw_frames(&f, &input, &["-ss", seek], &[]);
+    }
+    // The first fragment's frames last ten times as long, and its second one
+    // has the time of the last frame of the file. That one keeps its own
+    // duration.
+    let mut bytes = whole.clone();
+    let header = whole.windows(4).position(|w| w == b"tfhd").unwrap() + 4;
+    assert_eq!(whole[header..header + 4], [0, 2, 0, 0x38]);
+    bytes[header + 8..header + 12].copy_from_slice(&5_120_u32.to_be_bytes());
+    let offset = runs[0] + 16 + 8 + 4;
+    bytes[offset..offset + 4].copy_from_slice(&33_792_u32.to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    same_raw_frames(&f, &input, &["-ss", "2.1"], &[]);
+}
+
+/// The frames left out are still taken from the decoder. Waiting for them in
+/// vain costs 5 seconds for every 64 packets.
+#[test]
+fn a_late_seek_does_not_wait_for_the_frames_it_leaves_out() {
+    let Some(f) = fixture("late-seek") else {
+        return;
+    };
+    let input = f.dir.join("long.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=12")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+            .args(["-threads", "1", "-movflags"])
+            .arg("frag_keyframe+empty_moov+default_base_moof")
+            .arg(&input),
+    );
+    let started = std::time::Instant::now();
+    same_raw_frames(&f, &input, &["-ss", "10.96"], &[]);
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(10), "{taken:?}");
+}
+
+/// FFmpeg also seeks for a time of 0, which can be a later keyframe's.
+#[test]
+fn a_seek_to_0_starts_at_the_pinned_ffmpegs_keyframe() {
+    let Some(f) = fixture("seek-0") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=1")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "3"])
+            .args(["-x264-params", "open-gop=1", "-threads", "1", "-movflags"])
+            .arg("frag_keyframe+empty_moov+default_base_moof")
+            .arg(f.dir.join("short.mp4")),
+    );
+    let frames = |args: &[&str]| {
+        let mut program = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        let program = program.args(["--strict-safe", "ffmpeg", "-v", "error"]);
+        let raw = ["-i", "short.mp4", "-f", "rawvideo", "-"];
+        let output = program.args(args).args(raw).current_dir(&f.dir).output();
+        checked_output(output.unwrap()).len()
+    };
+    assert!(frames(&["-ss", "0"]) < frames(&[]));
+    for seek in ["0", "0.001", "0.04"] {
+        check_seek(&f, "short.mp4", seek);
+    }
+}
+
+/// Something else than the decode times can decide where FFmpeg starts. The
+/// frames then stay those from the time asked on, and raw RGB goes to the
+/// fallback where they begin before a keyframe that FFmpeg may start at.
+#[test]
+fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
+    let Some(f) = fixture("unsure-seeks") else {
         return;
     };
     let run = |args: &[&str]| {
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-y"])
-                .args(args)
-                .current_dir(&f.dir),
-        )
+        let mut program = Command::new(f.oracle.ffmpeg());
+        let program = program.args(["-v", "error", "-y"]).args(args);
+        checked_output(program.current_dir(&f.dir).output().unwrap())
     };
-    let raw = |seek: &str, input: &str, args: &[&str], fallback: &Path| {
+    let coreav = |args: &[&str], fallback: &Path| {
         Command::new(env!("CARGO_BIN_EXE_coreav"))
-            .args(["ffmpeg", "-v", "error", "-ss", seek, "-i", input])
-            .args(["-f", "rawvideo"])
+            .args(["ffmpeg", "-v", "error"])
             .args(args)
-            .arg("-")
             .current_dir(&f.dir)
             .env_remove("COREAV_STRICT_SAFE")
             .env("COREAV_FALLBACK", fallback)
@@ -2288,42 +2503,160 @@ fn raw_colours_from_before_the_keyframe_of_a_seek_are_left_to_the_fallback() {
             .unwrap()
     };
     let none = f.dir.join("must-not-run");
-    let rgb = ["-pix_fmt", "rgb24"];
-    let fragments = "frag_keyframe+empty_moov+default_base_moof";
-    for (input, frames, options) in [
-        ("fragments.mp4", "3", ["-movflags", fragments]),
-        ("fragments.mov", "3", ["-movflags", fragments]),
-        ("unedited.mp4", "3", ["-use_editlist", "0"]),
-        ("edited.mp4", "3", ["-use_editlist", "1"]),
-        ("in-order.mp4", "0", ["-movflags", fragments]),
+    let source = "testsrc2=size=64x48:rate=25:duration=3";
+    let source = ["-f", "lavfi", "-i", source];
+    let sound = ["-f", "lavfi", "-i", "sine=duration=3", "-c:a", "aac"];
+    let x264 = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "1"];
+    let fragments = ["-movflags", "frag_keyframe+empty_moov+default_base_moof"];
+    let video = [&source[..], &x264].concat();
+    run(&[&video[..], &["-g", "1", "intra.mp4"]].concat());
+    // The edit starts inside a frame, which every frame's time counts from.
+    let cut = ["-ss", "1.23", "-i", "intra.mp4", "-c", "copy", "-movflags"];
+    run(&[&cut[..], &["frag_keyframe+delay_moov", "cut.mp4"]].concat());
+    run(&[
+        &source[..],
+        &source,
+        &["-map", "0:v", "-map", "1:v"],
+        &x264,
+        &["-g:v:0", "24", "-g:v:1", "20"],
+        &fragments,
+        &["two.mp4"],
+    ]
+    .concat());
+    let audible = [&source[..], &sound, &x264, &["-g", "25"], &fragments].concat();
+    run(&[&audible[..], &["sound.mp4"]].concat());
+    // Without a keyframe that is right at once.
+    let refresh = ["-g", "25", "-x264-params", "intra-refresh=1"];
+    run(&[&video[..], &refresh, &fragments, &["refresh.mp4"]].concat());
+    // Without the group of pictures that its first leading picture needs.
+    let open = ["-g", "10", "-bf", "3", "-x264-params", "open-gop=1"];
+    run(&[&video[..], &open, &["open.mp4"]].concat());
+    let cut = ["-ss", "0.44", "-i", "open.mp4", "-c", "copy", "-movflags"];
+    run(&[&cut[..], &["frag_keyframe+delay_moov", "leading.mp4"]].concat());
+    // FFmpeg reads the fragments that the index names while it opens the file.
+    let indexed = "frag_keyframe+empty_moov+default_base_moof+global_sidx";
+    let early = ["-g", "10", "-bf", "3", "-movflags", indexed, "early.mp4"];
+    run(&[&video[..], &early].concat());
+    let raw = ["-f", "rawvideo", "-"];
+    let rgb = ["-pix_fmt", "rgb24", "-f", "rawvideo", "-"];
+    let seconds = |hundredths: u32| format!("{}.{:02}", hundredths / 100, hundredths % 100);
+    for (input, stream, seeks) in [
+        ("cut.mp4", "0:v:0", [0, 72, 80]),
+        ("two.mp4", "0:v:1", [74, 76, 90]),
     ] {
-        let source = "testsrc2=size=64x48:rate=25:duration=2.4";
-        let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
-        let x264 = [
-            "-c:v", "libx264", "-g", "25", "-bf", frames, "-threads", "1",
-        ];
-        run(&[&source[..], &x264, &options, &[input]].concat());
-        let moved = frames != "0" && input != "edited.mp4";
-        for (seek, before) in [
-            ("0.5", false),
-            ("0.96", moved),
-            ("1", false),
-            ("1.5", false),
-        ] {
-            let args = [
-                "-ss", seek, "-i", input, "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
-            ];
-            let reference = run(&args);
-            let native = raw(seek, input, &rgb, &none);
-            assert_eq!(native.status.success(), !before, "{input} {seek}");
-            let written = if before { 0 } else { reference.len() };
-            assert_eq!(native.stdout.len(), written, "{input} {seek}");
-            if before {
-                let output = checked_output(raw(seek, input, &rgb, f.oracle.ffmpeg()));
-                assert!(output == reference, "{input} {seek}");
-            }
-            // The decoded format stays native.
-            checked_output(raw(seek, input, &[], &none));
+        for seek in seeks.map(seconds) {
+            let args = ["-ss", &seek, "-i", input, "-map", stream];
+            let args = [&args[..], &raw].concat();
+            let native = checked_output(coreav(&args, &none));
+            assert!(native == run(&args), "{input} {seek}");
+        }
+    }
+    for (input, seek) in [
+        ("sound.mp4", "1.04"),
+        ("refresh.mp4", "0.96"),
+        ("early.mp4", "0.34"),
+        ("leading.mp4", "1.04"),
+    ] {
+        let seek = ["-ss", seek, "-i", input];
+        let args = [&seek[..], &rgb].concat();
+        assert_eq!(coreav(&args, &none).status.code(), Some(4), "{input}");
+        let fallback = checked_output(coreav(&args, f.oracle.ffmpeg()));
+        assert!(fallback == run(&args), "{input}");
+        checked_output(coreav(&[&seek[..], &raw].concat(), &none));
+    }
+    let nothing = ["-ss", "0.97", "-i", "refresh.mp4", "-t", "0.01"];
+    let nothing = coreav(&[&nothing[..], &["none.y4m"]].concat(), &none);
+    assert_eq!(nothing.status.code(), Some(4));
+}
+
+/// The first frame after the seek is shown when `-t` has passed. Its header is
+/// written all the same.
+#[test]
+fn yuv4mpeg_without_a_frame_in_time_has_the_pinned_ffmpegs_header() {
+    let Some(f) = fixture("y4m-header") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=25:duration=2")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+            .args(["-bf", "3", "-threads", "1", "-movflags"])
+            .arg("frag_keyframe+empty_moov+default_base_moof")
+            .arg(f.dir.join("in.mp4")),
+    );
+    let run = |program: &mut Command, output: &str| {
+        let args = ["-v", "error", "-ss", "0.96", "-i", "in.mp4", "-t", "0.04"];
+        checked(program.args(args).arg(output).current_dir(&f.dir));
+        std::fs::read_to_string(f.dir.join(output)).unwrap()
+    };
+    let mut coreav = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    let native = run(coreav.args(["--strict-safe", "ffmpeg"]), "coreav.y4m");
+    let reference = run(&mut Command::new(f.oracle.ffmpeg()), "ffmpeg.y4m");
+    // FFmpeg repeats the chroma layout in an extension.
+    assert_eq!(native, reference.replace(" XYSCSS=420MPEG2", ""));
+    assert!(native.starts_with("YUV4MPEG2 W64 H48 F25:1 "), "{native}");
+    // FFmpeg fails when `-to` ends the output where it starts.
+    for program in [Path::new(env!("CARGO_BIN_EXE_coreav")), f.oracle.ffmpeg()] {
+        let native = program != f.oracle.ffmpeg();
+        let status = Command::new(program)
+            .args(["--strict-safe", "ffmpeg"].iter().filter(|_| native))
+            .args(["-v", "error", "-ss", "0.96", "-i", "in.mp4", "-to", "0"])
+            .arg("ended.y4m")
+            .current_dir(&f.dir)
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success() && !f.dir.join("ended.y4m").exists());
+    }
+}
+
+/// The pictures between a keyframe and the next shown one reference pictures
+/// before it, so FFmpeg leaves them out after a seek too.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe() {
+    let Some(f) = fixture("h265-seek-keyframes") else {
+        return;
+    };
+    let run = |args: &[&str]| {
+        let mut program = Command::new(f.oracle.ffmpeg());
+        checked(
+            program
+                .args(["-v", "error", "-y"])
+                .args(args)
+                .current_dir(&f.dir),
+        )
+    };
+    let source = "testsrc2=size=64x48:rate=25:duration=3";
+    let source = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+    let x265 = ["-c:v", "libx265", "-g", "25", "-x265-params"];
+    let open = "log-level=none:open-gop=1:pools=1:bframes=3";
+    run(&[&source[..], &x265, &[open, "edited.mp4"]].concat());
+    let copy = ["-i", "edited.mp4", "-c", "copy"];
+    run(&[&copy[..], &["-use_editlist", "0", "unedited.mp4"]].concat());
+    run(&[&["-ss", "0.72"], &copy[..], &["cut.mp4"]].concat());
+    // Leading pictures that reference nothing before their keyframe.
+    let decodable = "log-level=none:open-gop=0:radl=2:pools=1:bframes=3";
+    let args = [&x265[..], &[decodable, "-keyint_min", "25"]].concat();
+    run(&[&source[..], &args, &["decodable.mp4"]].concat());
+    let copy = ["-i", "decodable.mp4", "-c", "copy"];
+    run(&[&copy[..], &["-use_editlist", "0", "decodable-unedited.mp4"]].concat());
+    run(&[&copy[..], &["decodable.mkv"]].concat());
+    for input in [
+        "edited.mp4",
+        "unedited.mp4",
+        "cut.mp4",
+        "decodable.mp4",
+        "decodable-unedited.mp4",
+        "decodable.mkv",
+    ] {
+        for hundredths in (82..102).step_by(2) {
+            check_seek(
+                &f,
+                input,
+                &format!("{}.{:02}", hundredths / 100, hundredths % 100),
+            );
         }
     }
 }
