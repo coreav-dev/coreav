@@ -276,6 +276,31 @@ fn copied_sound_with_a_long_delay_starts_at_its_first_packet() {
     }
 }
 
+/// The sound of each part of a join begins before the last packet of the part
+/// before it ends, so a copy that keeps every packet whole gets later with
+/// each part.
+#[test]
+fn copied_sound_of_joined_files_stays_beside_the_video() {
+    let fixture = Fixture::new("matroska-join");
+    let dir = &fixture.0;
+    let mut list = String::new();
+    for (part, frames) in [50, 51, 52, 53, 50, 51, 52, 53].into_iter().enumerate() {
+        let name = format!("part{part}.mp4");
+        source(dir, &name, "25", frames, &[], &[]);
+        list += &format!("file {name}\n");
+    }
+    std::fs::write(dir.join("list"), list).unwrap();
+    let join = ["-f", "concat", "-i", "list", "-c", "copy", "join.mkv"];
+    ffmpeg(&join, dir);
+    compare_in(dir, &[], "join.mkv", &["-c:a", "copy"], "mp4");
+    let sound = |output| observed(dir, output).2;
+    let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
+    assert_eq!(ours.len(), theirs.len());
+    for (a, b) in ours.iter().zip(&theirs) {
+        assert!((a - b).abs() <= AUDIO_FRAME / 2.0 + 0.001, "{a} {b}");
+    }
+}
+
 /// The last file of a split can have a sound track without packets, which
 /// tells nothing of where the file starts.
 #[test]

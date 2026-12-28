@@ -151,10 +151,13 @@ sources. No sample is decoded or re-encoded.
   states its own count (an Apple Lossless packet's): then the frame lasts
   up to that time, rounded to the codec's quantum (120 samples, 2.5 ms, for
   Opus; one sample for FLAC; one frame for AAC, Apple Lossless, AC-3 and
-  E-AC-3), at least one quantum. Each output time
-  therefore stays within half a frame of the source's, except after the
-  source's times go backwards: frames then last one quantum each until the
-  source's times catch up. Frames without a timestamp (later frames of a
+  E-AC-3), at least one quantum. Where the next frame starts more than half a
+  frame early, as at a join of two recordings, a frame of AAC, Apple Lossless,
+  AC-3 or E-AC-3 lasts exactly up to that time, at least one tick; rounded to
+  whole frames, each join would leave the rest of the sound later. Each output
+  time therefore stays within half a frame of the source's, except after the
+  source's times go backwards: frames then last one quantum (one tick for
+  those four codecs) each until the source's times catch up. Frames without a timestamp (later frames of a
   lace without `DefaultDuration`) last what they decode to, and only the
   source's own times can move a frame; a frame whose duration is unknown
   (a malformed TOC) lasts up to the next frame's time, an interpolated one

@@ -1961,7 +1961,10 @@ fn stream_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxErro
 /// from where this one ends (a pause, a lost frame, timestamps that do not
 /// follow the frames): then it lasts up to that time, rounded to the
 /// codec's quantum, at least one quantum, as Matroska's times are the
-/// presentation. Frames whose duration is unknown last up to the next
+/// presentation. Where the next frame starts earlier, as at a join of two
+/// recordings, a codec whose quantum is its frame has no whole one to give:
+/// the frame then lasts exactly up to that time, at least one tick. Frames
+/// whose duration is unknown last up to the next
 /// frame's time, rounded the same way.
 fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError> {
     let bad = |reason| MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason });
@@ -2028,7 +2031,11 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
                     && timed.get(k + 1) == Some(&true)
                     && (next - (time + f)).abs() * 2 > f =>
             {
-                to_next(next)
+                if next < time + f && q >= f {
+                    (next - time).max(1)
+                } else {
+                    to_next(next)
+                }
             }
             (Some(f), _) => f,
             (None, Some(&next)) => to_next(next),

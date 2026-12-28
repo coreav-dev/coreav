@@ -636,6 +636,7 @@
     "a_frame_limit_ends_the_sound_at_a_whole_frame_behind_a_pause",
     "a_sound_track_without_packets_does_not_set_the_start",
     "constant_rates_keep_the_rate_and_times_of_ffmpeg",
+    "copied_sound_of_joined_files_stays_beside_the_video",
     "copied_sound_with_a_long_delay_starts_at_its_first_packet",
     "seeks_limits_and_rates_match_ffmpeg",
     "sound_too_short_for_a_packet_goes_to_ffmpeg",
