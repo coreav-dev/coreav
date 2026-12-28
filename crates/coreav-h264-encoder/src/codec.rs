@@ -458,6 +458,63 @@ fn summarise(luma: &Luma, chroma: &Chroma, intra16: bool) -> ((u8, u8), usize) {
     ((y, c), total + ac + dc)
 }
 
+/// [`summarise`] from the packed levels.
+fn summary(
+    packed: &crate::packed::Packed,
+    luma: &Luma,
+    chroma: &Chroma,
+    intra16: bool,
+) -> ((u8, u8), usize) {
+    let mut y = 0;
+    let mut total = 0;
+    for group in 0..4 {
+        let bits = packed.group(group);
+        y |= u8::from(bits != 0) << group;
+        total += bits.count_ones();
+    }
+    if intra16 {
+        if y != 0 {
+            y = 15;
+        }
+        total += nonzero(std::slice::from_ref(&luma.dc), &ALL) as u32;
+    }
+    let ac = packed.group(4).count_ones() + packed.group(5).count_ones();
+    let dc = nonzero(&chroma.dc, &ALL) as u32;
+    let c = if ac != 0 {
+        2
+    } else if dc != 0 {
+        1
+    } else {
+        0
+    };
+    ((y, c), (total + ac + dc) as usize)
+}
+
+/// [`grouped_bound`] from the packed levels, none when one is out of their
+/// range.
+fn packed_bound(
+    packed: &crate::packed::Packed,
+    luma: &Luma,
+    chroma: &Chroma,
+    intra16: bool,
+) -> Option<usize> {
+    let mut total = bounded(masked(&chroma.dc, &ALL), 2);
+    if intra16 {
+        total += bounded(masked(std::slice::from_ref(&luma.dc), &ALL), 1);
+    }
+    for (group, &wide) in packed.wide.iter().enumerate() {
+        if wide == 255 {
+            return None;
+        }
+        total += bounded((packed.group(group).count_ones() as usize, wide.into()), 4);
+    }
+    Some(total)
+}
+
+fn bounded((count, wide): (usize, u32), blocks: usize) -> usize {
+    count.min(blocks) * BLOCK_BOUND + count * level_bound(wide)
+}
+
 /// The most CAVLC bits of the levels of a layer and of the syntax of its
 /// blocks beside an empty block's, bounded by groups of blocks: each 8x8
 /// luma block, the luma DC, the chroma DC and the chroma AC.
@@ -1780,10 +1837,20 @@ impl Decision<'_> {
         }
         let skip = inter.is_some_and(|i| i.skip);
         let intra16 = inter.is_none() && candidate.luma.mode.is_some();
+        let mut packed = crate::packed::Packed::EMPTY;
         let (patterns, nonzero) = if skip {
             ((0, 0), 0)
         } else {
-            summarise(&candidate.luma, &candidate.chroma, intra16)
+            crate::packed::macroblock(
+                &candidate.luma.levels,
+                &candidate.chroma.levels,
+                intra16,
+                &mut packed,
+            );
+            let summary = summary(&packed, &candidate.luma, &candidate.chroma, intra16);
+            #[cfg(test)]
+            assert_eq!(summary, summarise(&candidate.luma, &candidate.chroma, intra16));
+            summary
         };
         if let Some(ceiling) = ceiling
             && self.cost(distortion, sign_rate(nonzero))? > ceiling.residual()
@@ -1791,13 +1858,28 @@ impl Decision<'_> {
             candidate.prune();
             return Ok(());
         }
-        let (rate, mb) = self.rate(&candidate.luma, &candidate.chroma, inter, patterns)?;
+        let mut estimate = self.contexts.estimate();
+        estimate.packed = Some(&packed);
+        let mb = self.walk(&mut estimate, &candidate.luma, &candidate.chroma, inter, patterns)?;
+        let rate = estimate.rate;
         let cost = self.cost(distortion, rate)?;
         if ceiling.is_some_and(|ceiling| cost > ceiling.best) {
             candidate.prune();
             return Ok(());
         }
-        let state = admit(&candidate.luma, &candidate.chroma, inter, self.context).and_then(|()| {
+        let small = !skip && packed_bound(&packed, &candidate.luma, &candidate.chroma, intra16)
+            .is_some_and(|bound| {
+                layer_bound(inter, self.context.active)
+                    .is_ok_and(|header| header + bound <= cabac::MAX_MACROBLOCK_BITS)
+            });
+        let admitted = if small {
+            Ok(())
+        } else {
+            admit(&candidate.luma, &candidate.chroma, inter, self.context)
+        };
+        #[cfg(test)]
+        assert_eq!(admitted, admit(&candidate.luma, &candidate.chroma, inter, self.context));
+        let state = admitted.and_then(|()| {
             Ok(Neighbour {
                 motion: inter
                     .map(inter::Inter::motion)

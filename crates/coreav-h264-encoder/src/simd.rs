@@ -2,6 +2,8 @@
 
 use std::arch::x86_64::*;
 
+#[path = "simd/pack.rs"]
+mod pack;
 #[path = "simd/probe.rs"]
 mod probe;
 #[path = "simd/transform.rs"]

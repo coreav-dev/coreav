@@ -24,6 +24,8 @@ mod lookahead;
 #[cfg(feature = "full")]
 mod motion;
 #[cfg(feature = "full")]
+mod packed;
+#[cfg(feature = "full")]
 mod rate;
 #[cfg(all(feature = "full", target_arch = "x86_64", not(feature = "scalar")))]
 mod simd;

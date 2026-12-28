@@ -105,6 +105,26 @@ pub(super) trait Bins: Sized {
         }
     }
 
+    /// residual_block_cabac for the block `index` whose `levels` from `skip`
+    /// on in scanning order are coded; returns coded_block_flag.
+    fn raster(
+        &mut self,
+        category: Category,
+        _: usize,
+        levels: &[i32; 16],
+        skip: usize,
+        inc: usize,
+    ) -> Result<bool> {
+        let scanned = t::scan(levels)?;
+        let levels = scanned.get(skip..).ok_or(Error::Internal)?;
+        let coded = levels.iter().any(|&l| l != 0);
+        self.decision(coded_block(category, inc), coded);
+        if coded {
+            self.coefficients(category, levels);
+        }
+        Ok(coded)
+    }
+
     /// The significance map and levels of a coded block, after its
     /// coded_block_flag.
     fn coefficients(&mut self, category: Category, levels: &[i32]) {
@@ -565,6 +585,7 @@ impl Contexts {
         Estimate {
             contexts: self,
             rate: 0,
+            packed: None,
         }
     }
 
@@ -690,9 +711,40 @@ fn bin_rates(state: u8) -> [u16; 2] {
 pub(super) struct Estimate<'a> {
     contexts: &'a Contexts,
     pub(super) rate: u32,
+    pub(super) packed: Option<&'a crate::packed::Packed>,
 }
 
 impl Estimate<'_> {
+    /// Rates the block whose magnitudes from `skip` on are the bits of
+    /// `mask`, with its coded_block_flag when `inc` gives that context.
+    #[inline(always)]
+    pub(super) fn packed_block(
+        &mut self,
+        category: Category,
+        levels: &[i32; 16],
+        bytes: &[u8; 16],
+        mask: u16,
+        skip: usize,
+        inc: Option<usize>,
+    ) -> bool {
+        let coded = mask != 0;
+        if let Some(inc) = inc {
+            self.rate += self.cost(coded_block(category, inc), coded);
+        }
+        if coded {
+            self.rate +=
+                self.contexts
+                    .block_rate(category.index(), 16 - skip, u64::from(mask), |i| {
+                        let at = (i + skip) % 16;
+                        match bytes[at] {
+                            255 => levels[t::SCAN[at] % 16].unsigned_abs(),
+                            value => value.into(),
+                        }
+                    });
+        }
+        coded
+    }
+
     pub(super) fn cost(&self, context: usize, bin: bool) -> u32 {
         self.contexts
             .rates
@@ -739,6 +791,25 @@ impl Bins for Estimate<'_> {
 
     fn exp_golomb(&mut self, value: u32, k: u32) {
         self.rate += golomb_bins(value, k) * BIT;
+    }
+
+    #[inline]
+    fn raster(
+        &mut self,
+        category: Category,
+        index: usize,
+        levels: &[i32; 16],
+        skip: usize,
+        inc: usize,
+    ) -> Result<bool> {
+        let Some(packed) = self.packed else {
+            let (bytes, mask) = crate::packed::one(levels);
+            return Ok(self.packed_block(category, levels, &bytes, mask >> skip, skip, Some(inc)));
+        };
+        let (Some(bytes), Some(&mask)) = (packed.levels.get(index), packed.masks.get(index)) else {
+            return Err(Error::Internal);
+        };
+        Ok(self.packed_block(category, levels, bytes, mask >> skip, skip, Some(inc)))
     }
 
     fn mvd(&mut self, base: usize, value: i32, inc: usize) {
@@ -1147,15 +1218,10 @@ pub(super) trait Syntax: Bins {
                 continue;
             }
             let inc = self.block_increment(n, &mb, p, 4, 0);
-            let scanned = t::scan(levels)?;
             let coded = if intra16 {
-                self.residual(
-                    Category::LumaAc,
-                    scanned.get(1..).ok_or(Error::Internal)?,
-                    inc,
-                )
+                self.raster(Category::LumaAc, k, levels, 1, inc)?
             } else {
-                self.residual(Category::Luma, &scanned, inc)
+                self.raster(Category::Luma, k, levels, 0, inc)?
             };
             if coded {
                 mb.coded |= 1 << p;
@@ -1175,12 +1241,7 @@ pub(super) trait Syntax: Bins {
                 for (k, levels) in blocks.iter().enumerate() {
                     let base = CHROMA_AC + 4 * c as u32;
                     let inc = self.block_increment(n, &mb, k, 2, base);
-                    let scanned = t::scan(levels)?;
-                    if self.residual(
-                        Category::ChromaAc,
-                        scanned.get(1..).ok_or(Error::Internal)?,
-                        inc,
-                    ) {
+                    if self.raster(Category::ChromaAc, 16 + 4 * c + k, levels, 1, inc)? {
                         mb.coded |= 1 << (base + k as u32);
                     }
                 }
