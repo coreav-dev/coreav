@@ -1422,8 +1422,9 @@ fn shown_start<S: Source>(
     for packet in packets.iter().skip(1) {
         let read =
             |at: u64, head: &mut [u8]| source.read_exact_at(packet.offset.saturating_add(at), head);
-        let leading = super::video::hevc_skipped_leading_at(&hvcc.data, packet.size.into(), read);
-        if !leading.or_else(|error| quiet(error).map(|()| false))? {
+        let leading = super::video::hevc_leading_at(&hvcc.data, packet.size.into(), read);
+        let leading = leading.or_else(|error| quiet(error).map(|()| None))?;
+        if leading != Some(super::video::Leading::Skipped) {
             break;
         }
         skipped += 1;

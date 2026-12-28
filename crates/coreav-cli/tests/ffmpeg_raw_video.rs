@@ -315,7 +315,7 @@ fn live(dir: &Path, input: &[u8], encoder: &Path) -> (Child, ChildStdin) {
         .spawn()
         .unwrap();
     let mut pipe = child.stdin.take().unwrap();
-    pipe.write_all(input).unwrap();
+    bounded::feed(&mut pipe, input).unwrap();
     (child, pipe)
 }
 
@@ -497,8 +497,7 @@ fn a_refused_command_does_not_wait_for_the_pipe() {
                 .spawn()
                 .unwrap();
             let mut pipe = child.stdin.take();
-            // Fails when the command has ended already.
-            let _ = pipe.as_mut().unwrap().write_all(&input);
+            bounded::feed(pipe.as_mut().unwrap(), &input).unwrap();
             if waits && fallback.is_some() {
                 pipe = None;
             }

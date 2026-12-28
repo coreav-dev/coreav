@@ -14,6 +14,8 @@
 //!   its standard input and its byte stream from its standard output.
 //! - [`rawmkv`] writes the frames with their times as Matroska, for
 //!   `ffmpeg -c:v libx264`, which cannot read times with raw video.
+//! - [`x264mkv`] reads the byte stream from the Matroska that x264 writes
+//!   where its rate control must not count the parameter sets.
 //! - [`scale`] reads `--scale W:H` and gives the output size.
 //! - [`pipeline`] is the whole transcode: [`transcode`] decodes the source's
 //!   video stream, encodes its presented frames and writes the MP4 with the
@@ -46,6 +48,7 @@ pub mod rawmkv;
 pub mod scale;
 pub mod selection;
 pub mod timing;
+pub mod x264mkv;
 
 pub use aac::AacAudio;
 pub use audio::{AudioSummary, OpusAudio};

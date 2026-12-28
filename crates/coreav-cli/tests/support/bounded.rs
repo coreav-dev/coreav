@@ -18,6 +18,15 @@ pub fn output(
     )
 }
 
+/// Writes `bytes` to a child, which may end or close its input before it has
+/// read them all. Its exit status and output tell whether that was right.
+pub fn feed(pipe: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+    match pipe.write_all(bytes) {
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
+}
+
 fn read(mut pipe: impl Read + Send + 'static) -> Receiver<io::Result<Vec<u8>>> {
     let (send, receive) = mpsc::channel();
     std::thread::spawn(move || {
@@ -92,7 +101,7 @@ fn run(
     if let Some(bytes) = input {
         let mut stdin = child.stdin.take().unwrap();
         std::thread::spawn(move || {
-            let result = stdin.write_all(&bytes);
+            let result = feed(&mut stdin, &bytes);
             drop(stdin);
             let _ = send.send(result);
         });
@@ -497,6 +506,33 @@ mod tests {
         .unwrap();
         assert!(out.status.success());
         assert_eq!(out.stdout, bytes);
+    }
+
+    #[test]
+    fn input_that_a_child_leaves_unread_keeps_its_status_and_output() {
+        let out = output(
+            Command::new("/bin/sh").args(["-c", "head -c 3; exit 3"]),
+            Some(vec![b'x'; 4 * 1024 * 1024]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(out.stdout, b"xxx");
+    }
+
+    #[test]
+    fn only_a_closed_pipe_ends_the_input_early() {
+        struct Full;
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let error = feed(&mut Full, b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     }
 
     #[test]
