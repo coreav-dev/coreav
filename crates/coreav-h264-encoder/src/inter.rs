@@ -431,13 +431,7 @@ fn average(out: &mut Tile, other: &Tile, part: Part) -> Result<()> {
 
 /// Copies the luma samples of `from` in the area of `part` into `to`.
 fn copy_part(to: &mut Tile, from: &Tile, part: Part) -> Result<()> {
-    for row in part.y..part.y + part.height {
-        let at = Tile::at(part.x, row);
-        to.0.get_mut(at..at + part.width)
-            .ok_or(Error::Internal)?
-            .copy_from_slice(from.0.get(at..at + part.width).ok_or(Error::Internal)?);
-    }
-    Ok(())
+    to.copy_area(from, part.x, part.y, (part.width, part.height))
 }
 
 /// The SATD of the luma samples of `tile` in the area of `part`, in squares

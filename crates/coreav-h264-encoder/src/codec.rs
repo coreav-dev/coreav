@@ -195,15 +195,36 @@ impl Tile {
     }
 
     fn copy_block(&mut self, from: &Self, x: usize, y: usize, n: usize) -> Result<()> {
-        for j in y..y + n {
-            let at = Self::at(x, j);
-            self.0
-                .get_mut(at..at + n)
-                .ok_or(Error::Internal)?
-                .copy_from_slice(from.0.get(at..at + n).ok_or(Error::Internal)?);
-        }
-        Ok(())
+        self.copy_area(from, x, y, (n, n))
     }
+
+    /// Copies an area 4, 8 or 16 samples wide. Each row is copied as an
+    /// array, which takes no call into the C library.
+    fn copy_area(
+        &mut self,
+        from: &Self,
+        x: usize,
+        y: usize,
+        (width, height): (usize, usize),
+    ) -> Result<()> {
+        let at = Self::at(x, y);
+        let to = self.0.get_mut(at..).ok_or(Error::Internal)?;
+        let from = from.0.get(at..).ok_or(Error::Internal)?;
+        match width {
+            4 => copy_rows::<4>(to, from, height),
+            8 => copy_rows::<8>(to, from, height),
+            16 => copy_rows::<16>(to, from, height),
+            _ => Err(Error::Internal),
+        }
+    }
+}
+
+fn copy_rows<const W: usize>(to: &mut [u8], from: &[u8], height: usize) -> Result<()> {
+    for (to, from) in to.chunks_mut(STRIDE).zip(from.chunks(STRIDE)).take(height) {
+        *to.first_chunk_mut::<W>().ok_or(Error::Internal)? =
+            *from.first_chunk::<W>().ok_or(Error::Internal)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Default)]

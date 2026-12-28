@@ -958,8 +958,12 @@ impl Engine {
             }
         }
         let encoded = (out as u32).to_be_bytes();
-        self.bytes
-            .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+        if count == 4 {
+            self.bytes.extend_from_slice(&encoded);
+        } else {
+            self.bytes
+                .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+        }
     }
 
     /// Shifts `count` bits, at most 8, out of codILow.
