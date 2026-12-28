@@ -972,7 +972,7 @@ fn sought<S: Source>(
     let on_a_frame = video
         .presentation
         .as_ref()
-        .is_none_or(|edit| file_start.num >= 0 && packets.iter().any(|p| p.pts == edit.start));
+        .is_none_or(|edit| packets.iter().any(|p| p.pts == edit.start));
     let earliest = packets.iter().map(|p| p.pts).min();
     let known = videos.count() == 1
         && (raw_rgb(command).is_none() || report.streams.len() == 1)

@@ -61,7 +61,7 @@ Images and raw video carry no times, so FFmpeg repeats and drops frames to keep 
   Other things can decide where FFmpeg starts. CoreAV doesn't follow them and leaves out no frame (`sought`) in these cases:
   - The file has several video tracks. FFmpeg appears to look for the keyframe in the first one, whichever is written.
   - A `sync` sample group (ISO/IEC 14496-15) states the types of the sync samples, as in HEVC from Apple's AVAssetWriter.
-  - The edit list starts inside a frame, or the file starts before 0.
+  - The edit list starts inside a frame.
   - A frame is shown before the first keyframe of the track, as after a cut at an open group of pictures.
   - A reference of the segment index holds several fragments, as those of some packagers do.
   - A fragment that the index gives a time for starts within the first 24 frames. FFmpeg can have read it while it opened the file, and then knows the fragment's own times.

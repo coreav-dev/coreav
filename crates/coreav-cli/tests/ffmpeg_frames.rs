@@ -2518,7 +2518,9 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
         &source,
         &["-map", "0:v", "-map", "1:v"],
         &x264,
-        &["-g:v:0", "24", "-g:v:1", "20", "two.mp4"],
+        &["-g:v:0", "24", "-g:v:1", "20"],
+        &fragments,
+        &["two.mp4"],
     ]
     .concat());
     let audible = [&source[..], &sound, &x264, &["-g", "25"], &fragments].concat();
@@ -2526,6 +2528,11 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
     // Without a keyframe that is right at once.
     let refresh = ["-g", "25", "-x264-params", "intra-refresh=1"];
     run(&[&video[..], &refresh, &fragments, &["refresh.mp4"]].concat());
+    // Without the group of pictures that its first leading picture needs.
+    let open = ["-g", "10", "-bf", "3", "-x264-params", "open-gop=1"];
+    run(&[&video[..], &open, &["open.mp4"]].concat());
+    let cut = ["-ss", "0.44", "-i", "open.mp4", "-c", "copy", "-movflags"];
+    run(&[&cut[..], &["frag_keyframe+delay_moov", "leading.mp4"]].concat());
     // FFmpeg reads the fragments that the index names while it opens the file.
     let indexed = "frag_keyframe+empty_moov+default_base_moof+global_sidx";
     let early = ["-g", "10", "-bf", "3", "-movflags", indexed, "early.mp4"];
@@ -2548,6 +2555,7 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
         ("sound.mp4", "1.04"),
         ("refresh.mp4", "0.96"),
         ("early.mp4", "0.34"),
+        ("leading.mp4", "1.04"),
     ] {
         let seek = ["-ss", seek, "-i", input];
         let args = [&seek[..], &rgb].concat();
@@ -2556,6 +2564,9 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
         assert!(fallback == run(&args), "{input}");
         checked_output(coreav(&[&seek[..], &raw].concat(), &none));
     }
+    let nothing = ["-ss", "0.97", "-i", "refresh.mp4", "-t", "0.01"];
+    let nothing = coreav(&[&nothing[..], &["none.y4m"]].concat(), &none);
+    assert_eq!(nothing.status.code(), Some(4));
 }
 
 /// The first frame after the seek is shown when `-t` has passed. Its header is
