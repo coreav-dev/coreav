@@ -1495,8 +1495,10 @@ impl<S: Sink> Process<S> {
         }
         .and_then(|()| {
             let shared = Arc::clone(&shared);
+            let writing = coreav_worker::Writing::start();
             spawn_thread("coreav-encoder-writer", move || {
                 write(stdin, &shared);
+                drop(writing);
                 let _ = writer_tx.send(());
             })
         })
