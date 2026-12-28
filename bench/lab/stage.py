@@ -83,12 +83,16 @@ def chains(data, binary):
                 return Path(name).name + ':' + (n[i] if i >= 0 else '?')
         return '?'
     at, end = start, start + size
-    while at < end:
+    while at < end:  # the buffers of several CPUs are not in order, so the maps come first
         t, _, n = struct.unpack_from('<IHH', raw, at)
         if t == 10:
             lo, ln, off = struct.unpack_from('<3Q', raw, at + 16)
             maps.append((lo, lo + ln, off, bytes(raw[at + 72:at + n]).split(b'\0')[0].decode()))
-        elif t == 9:
+        at += n
+    at = start
+    while at < end:
+        t, _, n = struct.unpack_from('<IHH', raw, at)
+        if t == 9:
             p = at + 8 + (8 if kind & 1 << 16 else 0)
             for bit in (0, 1, 2, 3, 6, 9, 7, 8):
                 p += 8 if kind & 1 << bit else 0
@@ -114,6 +118,8 @@ for threads in ref.THREADS:
             stacks[f'{threads} {label}{q}'].update(chains('/tmp/p.data', str(bins / 'native-fp')))
             subprocess.run(['sudo', 'rm', '-f', str(stream)], check=True)
         c = stacks[f'{threads} {label}{q}']
+        lost = sum(n for k, n in c.items() if k and k[0] == '?') / sum(c.values())
+        assert lost < .02, lost
         print(threads, label, q, sum(c.values()), 'samples', len(c), 'stacks, mean depth', round(sum(len(k) * v for k, v in c.items()) / sum(c.values()), 1), flush=True)
 places = sorted({a for c in stacks.values() for k in c for a in k if isinstance(a, int)})
 text = subprocess.run(['addr2line', '-a', '-i', '-f', '-C', '-e', str(bins / 'native-fp')], input='\n'.join(map(hex, places)), capture_output=True, text=True, check=True).stdout.splitlines()
