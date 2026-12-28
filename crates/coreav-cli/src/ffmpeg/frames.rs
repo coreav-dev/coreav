@@ -605,7 +605,8 @@ pub(super) fn numbered(
     };
     let start = decoded_start(report, video);
     let start_pts = stream.and_then(Stream::start_pts);
-    let times = frame_times(video, start, start_pts, source_rate, stated, false)??;
+    let first = Start::default();
+    let times = frame_times(video, start, start_pts, source_rate, stated, false, &first)??;
     let (input, output) = windows(command, video.time_base)?;
     let span = output_span(command)?;
     let alone = report.streams.len() == 1;
