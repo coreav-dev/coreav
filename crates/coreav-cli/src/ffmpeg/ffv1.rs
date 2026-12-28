@@ -100,6 +100,7 @@ pub(super) fn write(
     use crate::output::{self, WriteFailure};
     use coreav_frame::{Chroma, PixelFormat};
     use coreav_isobmff::{BufferedSource, FileSource};
+    use coreav_transcode::encoder::PixelShape;
     use coreav_transcode::ffv1::{self, Error};
 
     let input = Path::new(&command.input);
@@ -113,6 +114,15 @@ pub(super) fn write(
     let this = std::env::current_exe().ok();
     let backends = crate::thumbnail::backends(this.as_deref(), 0, false, strict_safe);
     let mut options = job_options(stream);
+    if let Some(video) = report.streams.get(stream) {
+        let stated = (video.entries.iter())
+            .any(|(key, value)| *key == "sample_aspect_ratio" && matches!(value, Value::Str(_)));
+        options.shape = match super::shape(video) {
+            Some(shape) => PixelShape::Stream(Some(shape)),
+            None if stated => PixelShape::File,
+            None => PixelShape::Stream(None),
+        };
+    }
     {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         let video = coreav_thumbnail::video_stream(source, &options.source)
