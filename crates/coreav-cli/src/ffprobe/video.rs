@@ -497,9 +497,7 @@ pub fn hevc_leading(hvcc: &[u8], frame: &[u8]) -> Option<Leading> {
     let length_size = usize::from(lengths & 3) + 1;
     let mut rest = frame;
     loop {
-        let Some((prefix, unit)) = rest.split_at_checked(length_size) else {
-            return None;
-        };
+        let (prefix, unit) = rest.split_at_checked(length_size)?;
         let len = prefix
             .iter()
             .fold(0usize, |len, b| (len << 8) | usize::from(*b));

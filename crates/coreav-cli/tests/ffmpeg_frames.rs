@@ -2526,6 +2526,10 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
     // Without a keyframe that is right at once.
     let refresh = ["-g", "25", "-x264-params", "intra-refresh=1"];
     run(&[&video[..], &refresh, &fragments, &["refresh.mp4"]].concat());
+    // FFmpeg reads the fragments that the index names while it opens the file.
+    let indexed = "frag_keyframe+empty_moov+default_base_moof+global_sidx";
+    let early = ["-g", "10", "-bf", "3", "-movflags", indexed, "early.mp4"];
+    run(&[&video[..], &early].concat());
     let raw = ["-f", "rawvideo", "-"];
     let rgb = ["-pix_fmt", "rgb24", "-f", "rawvideo", "-"];
     let seconds = |hundredths: u32| format!("{}.{:02}", hundredths / 100, hundredths % 100);
@@ -2540,7 +2544,11 @@ fn a_seek_whose_keyframe_is_not_certain_is_left_as_it_was() {
             assert!(native == run(&args), "{input} {seek}");
         }
     }
-    for (input, seek) in [("sound.mp4", "1.04"), ("refresh.mp4", "0.96")] {
+    for (input, seek) in [
+        ("sound.mp4", "1.04"),
+        ("refresh.mp4", "0.96"),
+        ("early.mp4", "0.34"),
+    ] {
         let seek = ["-ss", seek, "-i", input];
         let args = [&seek[..], &rgb].concat();
         assert_eq!(coreav(&args, &none).status.code(), Some(4), "{input}");
@@ -2619,7 +2627,8 @@ fn a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe() {
     run(&[&["-ss", "0.72"], &copy[..], &["cut.mp4"]].concat());
     // Leading pictures that reference nothing before their keyframe.
     let decodable = "log-level=none:open-gop=0:radl=2:pools=1:bframes=3";
-    run(&[&source[..], &x265, &[decodable, "decodable.mp4"]].concat());
+    let args = [&x265[..], &[decodable, "-keyint_min", "25"]].concat();
+    run(&[&source[..], &args, &["decodable.mp4"]].concat());
     let copy = ["-i", "decodable.mp4", "-c", "copy"];
     run(&[&copy[..], &["-use_editlist", "0", "decodable-unedited.mp4"]].concat());
     run(&[&copy[..], &["decodable.mkv"]].concat());
