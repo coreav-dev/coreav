@@ -769,6 +769,23 @@ fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
         assert_eq!(durations[..2], [1024, 1000]);
         assert_eq!(durations.iter().sum::<u32>(), 40 * 1024);
     }
+    // A single late frame is no pause, and a cut leaves the last frame whole.
+    let frame = |ms: i64| (0..40).map(move |n| n * 32 + if n == 20 { ms } else { 0 });
+    for late in [11, 20, 31, 70] {
+        let times: Vec<_> = frame(late).collect();
+        assert_eq!(
+            aac_durations(32_000.0, &[0x12, 0x90], &times),
+            [1024; 40],
+            "{late} ms"
+        );
+    }
+    for (cut, before) in [(24, 1000), (90, 1)] {
+        let times: Vec<_> = (0..40)
+            .map(|n| n * 32 - if n > 38 { cut } else { 0 })
+            .collect();
+        let durations = aac_durations(32_000.0, &[0x12, 0x90], &times);
+        assert_eq!(durations[38..], [before, 1024], "{cut} ms");
+    }
     // Pauses of 24 and 15 ms: both stay as long as they are.
     let times: Vec<_> = (0..40)
         .map(|n| n * 32 + if n > 1 { 24 } else { 0 } + if n > 3 { 15 } else { 0 })

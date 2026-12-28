@@ -159,10 +159,14 @@ sources. No sample is decoded or re-encoded.
   there would leave the rest of the sound later at each join. For these four
   codecs the next 32 frames share a cut of less than one frame evenly, because
   AVFoundation plays clicks where a frame is cut by more than about 3%. A
-  pause and a larger cut are made at once. Each output time therefore
+  pause and a larger cut are made at once. A pause counts only as far as the
+  frame after the next one is late too: recorders stamp single frames late,
+  and the sound then has no gap. The last frame lasts what it decodes to,
+  whatever is left of a cut. Each output time therefore
   stays within the tolerance of the source's, except while frames share a
-  cut and after the source's times go backwards: frames then last one
-  sample (Opus one step) each until the source's times catch up.
+  cut, at a single late frame, and after the source's times go backwards:
+  frames then last one sample (Opus one step) each until the source's times
+  catch up.
   Frames without a timestamp (later frames of a lace without
   `DefaultDuration`) last what they decode to, and only the source's own
   times can move a frame; a frame whose duration is unknown

@@ -1968,8 +1968,10 @@ const SPREAD: i128 = 32;
 /// two recordings that overlap): then it lasts up to that time, at least one
 /// tick, as Matroska's times are the presentation; for Opus in steps of
 /// 2.5 ms, at least one. For the codecs but Opus and FLAC [`SPREAD`] frames
-/// share a cut of less than a frame. Frames whose duration is unknown last up to the
-/// next frame's time in the same way.
+/// share a cut of less than a frame, and a pause is only as long as the frame
+/// after the next one is late too: a recorder can stamp a single frame late.
+/// The last frame is never cut or made longer. Frames whose duration is unknown
+/// last up to the next frame's time in the same way.
 fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError> {
     let bad = |reason| MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason });
     let ts = plan.timescale;
@@ -2042,9 +2044,13 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
         let to_next = |next: i128| round_div(next - time, step).max(1) * step;
         let duration = match (frame, targets.get(k + 1)) {
             (Some(f), next) if !record.stated => {
-                let off = next
-                    .filter(|_| timed.get(k + 1) == Some(&true))
+                let at = |i| targets.get(i).filter(|_| timed.get(i) == Some(&true));
+                let off = at(k + 1)
                     .map(|next| next - (time + f))
+                    .map(|off| match at(k + 2) {
+                        Some(after) if spreads => off.min((after - (time + 2 * f)).max(owed)),
+                        _ => off,
+                    })
                     .filter(|off| (off - owed).abs() > tolerance.min(f / 2));
                 if let Some(off) = off {
                     owed = off;
@@ -2054,7 +2060,8 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
                         1
                     };
                 }
-                let duration = round_div(f + owed / shared, step).max(1) * step;
+                let share = if next.is_some() { owed / shared } else { 0 };
+                let duration = round_div(f + share, step).max(1) * step;
                 owed = if spreads { owed + f - duration } else { 0 };
                 shared = (shared - 1).max(1);
                 duration
