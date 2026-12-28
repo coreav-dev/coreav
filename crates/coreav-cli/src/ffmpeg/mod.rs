@@ -250,6 +250,8 @@ pub struct TranscodeJob {
     pub shape: Option<(u32, u32)>,
     /// The size of an `-s` that is taken only if the frames decode to it.
     pub frame_size: Option<(u32, u32)>,
+    /// The size of an `-s` that repeats the source's.
+    pub asked_size: Option<(u32, u32)>,
     /// Whether the decoder reorders the video's frames (B-frames).
     pub reordered: bool,
     /// The cover pictures that are not selected, as
@@ -1920,6 +1922,7 @@ fn transcode_job(
         ));
     }
     let mut frame_size = None;
+    let mut asked_size = None;
     if command.muxer == Muxer::Mp4
         && !command
             .codecs
@@ -1931,7 +1934,7 @@ fn transcode_job(
             .split_once('x')
             .and_then(|(width, height)| width.parse().ok().zip(height.parse().ok()));
         match sizes(report, *video).position(|stated| Some(stated) == asked) {
-            Some(0) => {}
+            Some(0) => asked_size = asked,
             Some(_) => frame_size = asked,
             None => {
                 return Err(Refusal::NotNative(NotNative::option(
@@ -2098,6 +2101,7 @@ fn transcode_job(
             .find(|(i, _)| i == video)
             .and_then(|(_, stream)| shape(stream)),
         frame_size,
+        asked_size,
         reordered: output
             .iter()
             .any(|(i, s)| i == video && int(s, "has_b_frames") > 0),

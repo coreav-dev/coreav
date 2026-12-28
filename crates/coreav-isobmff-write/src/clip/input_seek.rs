@@ -2,7 +2,7 @@ use super::{
     AUDIO_ID, Budget, COPY_BUFFER, ClipSummary, ClipTrack, Codec, EditEntry, EditList,
     ExtractError, Limits, Media, Movie, MovieBox, Rational, RefCell, Run, Shared, Source, Tables,
     Ties, Track, TrackBox, TrackFlags, UNIT_RATE, VIDEO_ID, Window, add, copy_cut, ftyp, int,
-    language, movie_timescale, overflow, scale, to_i64, to_u64, unsupported, write_head,
+    language, movie_timescale, overflow, scale, to_i64, to_u64, unsupported, write_readable_head,
 };
 use crate::moov::{CopiedBox, TRACK_ENABLED, edited_decode_start};
 use crate::replace::roll_boxes_all;
@@ -555,10 +555,10 @@ pub(super) fn copy_av<S: Source, W: Write>(
             stbl_extra: roll,
         },
     ];
-    let (data_start, data_bytes) = write_head(
+    let (data_start, data_bytes) = write_readable_head(
         &mut out,
         ftyp(b"isom", &[b"isom", b"mp42", b"avc1"]),
-        &MovieBox {
+        MovieBox {
             timescale: clock,
             created: movie.creation_time,
             modified: None,

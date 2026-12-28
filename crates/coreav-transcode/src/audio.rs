@@ -314,8 +314,8 @@ pub struct EncodedAudio {
     pub(crate) start: u64,
     /// Samples of silence the decoder wrote for leading empty edits.
     leading_silence: u64,
-    /// [`coreav_audio::Summary::mostly_left_out`].
-    mostly_left_out: bool,
+    /// [`coreav_audio::Summary::uneven_times`].
+    uneven_times: bool,
     /// The packets, back to back in `spool`. Each lasts to the start of the
     /// next one, which a gap or an overlap in the source moves.
     pub(crate) samples: Vec<AudioSample>,
@@ -368,7 +368,7 @@ impl EncodedAudio {
             input_rate: audio.sample_rate,
             start: 0,
             leading_silence: 0,
-            mostly_left_out: false,
+            uneven_times: false,
             samples,
             packet_samples: RUN_FRAMES,
             spool: Arc::clone(&audio.spool),
@@ -818,9 +818,12 @@ pub fn encode<S: Source>(
         )
     };
     let mut gaps = timing.gaps;
+    let started = Instant::now();
     let mut encoded = attempt(0, gaps);
+    let time_left = deadline.saturating_duration_since(Instant::now());
     let join = match &encoded {
-        Ok(encoded) => encoded.mostly_left_out,
+        // A second encode takes about as long.
+        Ok(encoded) => encoded.uneven_times && started.elapsed() < time_left,
         // The silence in the gaps can be what passes a limit.
         Err(
             Error::Audio(coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples))
@@ -1342,7 +1345,7 @@ fn encode_with(
             .collect(),
         packet_samples: duration,
         leading_silence: summary.timeline.start,
-        mostly_left_out: summary.mostly_left_out,
+        uneven_times: summary.uneven_times,
         spool: Arc::new(spool),
     })
 }
@@ -2779,7 +2782,7 @@ mod tests {
                 output,
                 packets: 1,
                 samples: u64::from(sample_rate),
-                mostly_left_out: false,
+                uneven_times: false,
                 timeline: coreav_audio::Timeline::default(),
                 warnings: Vec::new(),
             };
@@ -3119,7 +3122,7 @@ mod tests {
                             output,
                             packets: 1,
                             samples: 1100,
-                            mostly_left_out: false,
+                            uneven_times: false,
                             timeline: coreav_audio::Timeline::default(),
                             warnings: Vec::new(),
                         },

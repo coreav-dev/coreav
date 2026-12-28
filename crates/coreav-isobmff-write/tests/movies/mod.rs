@@ -59,6 +59,14 @@ pub struct TrackSpec {
     pub entry: [u8; 4],
 }
 
+/// `movie` with another movie timescale, in whose ticks its edits then are.
+#[allow(dead_code)]
+pub fn on_clock(mut movie: Vec<u8>, timescale: u32) -> Vec<u8> {
+    let mvhd = movie.windows(4).position(|w| w == b"mvhd").unwrap();
+    movie[mvhd + 16..mvhd + 20].copy_from_slice(&timescale.to_be_bytes());
+    movie
+}
+
 /// A movie of the given tracks, movie timescale 1000, each track's samples
 /// in one chunk after the movie box.
 pub fn movie(tracks: &[TrackSpec]) -> Vec<u8> {
