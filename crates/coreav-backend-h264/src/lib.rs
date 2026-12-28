@@ -550,9 +550,10 @@ impl NativeDecoder {
         let luma = picture.luma();
         // What the container says it shows, where that is inside the
         // picture the bitstream codes (see `visible`).
-        let (shown_w, shown_h) = (
-            visible(self.shown.0, luma.width()),
-            visible(self.shown.1, luma.height()),
+        let (shown_w, shown_h) = visible(
+            self.shown,
+            (luma.width(), luma.height()),
+            picture.keeps_corner(),
         );
         let width = u32::try_from(shown_w).unwrap_or(u32::MAX);
         let height = u32::try_from(shown_h).unwrap_or(u32::MAX);
@@ -839,17 +840,28 @@ fn packed(picture: &mut Picture, plane: usize, rows: PlaneRef<'_>) -> Result<(),
 /// backends of the same boundary must not return different pictures for
 /// the same file.
 ///
-/// Only a declaration inside the coded picture and within one macroblock
-/// of it is honoured: that is the padding a container trims, and a
-/// container that says something else — a thumbnail-sized width, or
-/// nothing at all — is metadata this decoder does not trust against the
+/// FFmpeg takes the declared size only as a whole: where neither direction
+/// is larger than the cropped picture, both end in the same macroblock as
+/// it, and the cropping keeps the top left corner. A container that says
+/// something else — one line of macroblocks less, a thumbnail-sized width,
+/// or nothing at all — is metadata this decoder does not trust against the
 /// bitstream.
-fn visible(declared: Option<u32>, decoded: usize) -> usize {
-    match declared.map(|d| d as usize) {
-        // Inside the picture, within a macroblock of it, and still most
-        // of it: a 16-sample picture whose container says 1 is not a
-        // picture with padding.
-        Some(d) if d <= decoded && decoded - d < 16 && d.saturating_mul(2) > decoded => d,
+fn visible(
+    declared: (Option<u32>, Option<u32>),
+    decoded: (usize, usize),
+    corner: bool,
+) -> (usize, usize) {
+    // Still most of the picture: a 16-sample picture whose container says 1
+    // is not a picture with padding.
+    let fits = |d: usize, decoded: usize| {
+        d <= decoded && d.div_ceil(16) == decoded.div_ceil(16) && d.saturating_mul(2) > decoded
+    };
+    match declared {
+        (Some(w), Some(h))
+            if corner && fits(w as usize, decoded.0) && fits(h as usize, decoded.1) =>
+        {
+            (w as usize, h as usize)
+        }
         _ => decoded,
     }
 }
@@ -1052,6 +1064,13 @@ mod tests {
 
     #[test]
     fn a_container_may_trim_the_padding_of_a_coded_picture() {
+        let whole = |declared, decoded, corner| super::visible(declared, decoded, corner);
+        let visible = |declared: Option<u32>, decoded| {
+            let (width, height) = whole((declared, Some(480)), (decoded, 480), true);
+            let turned = whole((Some(480), declared), (480, decoded), true);
+            assert_eq!(turned, (height, width));
+            width
+        };
         // What an MP4 whose sample entry is 854 wide says about a stream
         // the sequence parameter set crops to 864, and what a QuickTime
         // file says about an odd size.
@@ -1071,6 +1090,16 @@ mod tests {
         assert_eq!(visible(Some(1), 16), 16);
         assert_eq!(visible(Some(8), 16), 16);
         assert_eq!(visible(Some(9), 16), 9);
+        // The next macroblock row, although it is only six lines less.
+        let size = |w, h| (Some(w), Some(h));
+        assert_eq!(whole(size(720, 480), (720, 486), true), (720, 486));
+        // One direction that does not fit leaves both alone.
+        assert_eq!(whole(size(712, 480), (720, 486), true), (720, 486));
+        assert_eq!(whole(size(712, 488), (720, 486), true), (720, 486));
+        assert_eq!(whole((Some(712), None), (720, 486), true), (720, 486));
+        assert_eq!(whole(size(712, 482), (720, 486), true), (712, 482));
+        // Cropping at the left or the top.
+        assert_eq!(whole(size(712, 482), (720, 486), false), (720, 486));
     }
 
     #[test]

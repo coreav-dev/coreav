@@ -547,7 +547,7 @@ pub fn transcode<S: Source, W: Write>(
     });
     let opened = coreav_decode::open(&video.stream, &policy, &decode_limits, backends)
         .map_err(Error::Decode)?;
-    let mut decoder = opened.decoder;
+    let mut decoder = video.cut(&mut source, opened.decoder, None);
     let mut run = Run {
         options,
         expected: &expected,

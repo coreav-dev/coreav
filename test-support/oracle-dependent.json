@@ -111,11 +111,15 @@
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
+    "a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it",
     "an_encode_takes_a_size_that_the_container_or_the_stream_states",
     "frame_and_time_limits_match_the_pinned_ffmpeg",
     "limits_after_a_leading_edit_in_an_open_gop_match_the_pinned_ffmpeg",
     "limits_on_a_source_without_an_edit_list_write_the_edit_ffmpeg_writes",
     "limits_past_the_end_keep_the_end_of_the_source_edit",
+    "parameter_sets_of_several_sizes_in_one_place_cut_to_the_container_size",
+    "pictures_of_several_sizes_are_cut_to_the_container_size",
+    "raw_video_is_cut_only_if_the_decoded_picture_is_near_the_size_asked_for",
     "unlimited_encodes_keep_their_decode_times",
     "unmatched_limits_refuse_without_touching_the_destination"
   ],
@@ -524,6 +528,7 @@
     "ffmpeg_audio_only_refusals_do_not_publish_output",
     "ffmpeg_audio_only_refuses_unpreserved_source_properties",
     "ffmpeg_avi_mp3_keeps_the_previous_complete_file_bytes",
+    "ffmpeg_cuts_every_pixel_format_to_the_container_size",
     "ffmpeg_default_codecs_match_the_oracle",
     "ffmpeg_default_video_encoder_applies_options",
     "ffmpeg_libopus_lines_encode_the_audio",

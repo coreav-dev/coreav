@@ -1978,7 +1978,7 @@ pub(super) fn stream(
                     u64::from(w).saturating_mul(u64::from(hs)),
                     u64::from(h).saturating_mul(u64::from(vs)),
                 )
-                .and_then(|(n, d)| ratio(n, d)),
+                .map(|(n, d)| format!("{n}:{d}")),
             ),
             _ => (None, None),
         };

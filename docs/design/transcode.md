@@ -1707,16 +1707,36 @@ only when it repeats the selected source dimensions and is then a no-op,
 preserving the source aspect ratio. Where the container and an H.264 or
 H.265 stream state different sizes, the output keeps the size of the decoded
 picture. The container's size counts as the source's, or for H.264 in Matroska
-the stream's. The other one that `coreav ffprobe` reports counts only if the
-first frame decodes to it: the H.264 decoder also cuts the picture to a
-container size that is less than 16 pixels smaller. Otherwise the command
-reaches fallback before anything is encoded. Implicit `-vf scale`,
-`-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach fallback:
-the existing scaler and bitrate encoder path do not produce frame-identical
-output to the pinned FFmpeg. Explicit libx264 commands keep their previous
-behavior; scaling and bitrate parity are not extended here.
+the stream's. The other size that `coreav ffprobe` reports counts only if the
+first frame decodes to it. Otherwise the command reaches fallback before
+anything is encoded. Implicit
+`-vf scale`, `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach
+fallback: the existing scaler and bitrate encoder path do not produce
+frame-identical output to the pinned FFmpeg. Explicit libx264 commands keep
+their previous behavior; scaling and bitrate parity are not extended here.
 An ignored `-q:v` needs no explicit encoder name when the effective video
 encoder is libx264.
+
+The H.264 decoder cuts a picture to the container's size only where FFmpeg does
+(h264.md, "The container may trim the picture"). In two cases `coreav ffmpeg`
+and `coreav transcode` then cut each picture to that size themselves
+(`VideoStream::cut`), and FFmpeg scales pictures instead:
+
+- **`-s` asks for the container's size.** This holds for every pixel format. An
+  odd size is not cut from the frames of another decoder than the native one,
+  because the encoder may not take it. Raw video and images are not cut from
+  the frames of such a decoder: the command goes to FFmpeg, which scales them.
+- **The headers of the stream state several sizes**, those in the decoder's
+  configuration and those at the start of each sync sample, and the native
+  decoder decodes it. A 720x486 stream joined to a 720x480 one is an example.
+  FFmpeg's rule keeps the first pictures whole, and without a scaler the encode
+  could not go on where the size changes.
+
+Each direction is cut on its own, by up to 15 pixels and less than half of the
+picture. A larger difference stays. FFV1 encodes, raw video and images follow
+the same rule. A thumbnail and `coreav ffprobe -show_frames` show single
+pictures, so they keep the decoder's. A size that only another picture than a
+sync sample states, or one past the first 4,096 bytes of it, is not seen.
 Explicit copy selection still refuses encoder options,
 and audio-only encoding still refuses video encoder options, except `-q:v`
 beside libmp3lame, which changes nothing. See [FFmpeg's stream handling documentation](https://ffmpeg.org/ffmpeg.html#Stream-handling).
