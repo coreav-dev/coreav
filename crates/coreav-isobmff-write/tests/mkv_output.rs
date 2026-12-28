@@ -13,7 +13,8 @@ mod mkv;
 mod movies;
 use coreav_isobmff::{Limits, Rational, SliceSource};
 use coreav_isobmff_write::mkv_output::{
-    OutputOptions, SourceChapter, SourceMetadata, SourceStream, Tags, copied_audio, write_output,
+    OutputOptions, SourceChapter, SourceMetadata, SourceStream, Tags, copied_audio, packets_fit,
+    write_output,
 };
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, Replacement, ReplacementSample, Replacements,
@@ -229,6 +230,7 @@ fn copied_container_colour_and_scan_do_not_leak_into_replacement_headers() {
                     samples: &samples,
                     last_duration: 40,
                     own_timeline: None,
+                    clock: None,
                     data: SliceSource::new(&[8]),
                 }),
                 audio: None,
@@ -384,6 +386,7 @@ fn a_replaced_unknown_codec_needs_no_source_copy_mapping() {
                 samples: &samples,
                 last_duration: 512,
                 own_timeline: None,
+                clock: None,
                 data: SliceSource::new(&[7]),
             }),
             audio: None,
@@ -1575,6 +1578,37 @@ fn copied_audio_preflight_matches_the_writer_refusal() {
     }
     let aac = movies::movie(&[movies::aac_audio(4, Vec::new())]);
     assert!(copied_audio(&mut SliceSource::new(&aac), &[0]).is_ok());
+}
+
+#[test]
+fn an_output_of_too_many_packets_is_refused_before_it_is_encoded() {
+    let audio = movies::movie(&[movies::aac_audio(4, Vec::new())]);
+    let limits = coreav_mkv::Limits {
+        max_block_work: 6,
+        ..Default::default()
+    };
+    let fits = |streams: Vec<usize>, encoded| {
+        let options = OutputOptions {
+            streams: Some(streams),
+            ..options()
+        };
+        let mut source = SliceSource::new(&audio);
+        packets_fit(
+            &mut source,
+            &options,
+            &[encoded],
+            &Limits::default(),
+            &limits,
+        )
+    };
+    assert!(fits(vec![0], 2).is_ok());
+    assert!(fits(Vec::new(), 6).is_ok());
+    for result in [fits(vec![0], 3), fits(Vec::new(), 7)] {
+        assert!(matches!(
+            result,
+            Err(coreav_mkv::Error::LimitExceeded { .. })
+        ));
+    }
 }
 
 #[test]

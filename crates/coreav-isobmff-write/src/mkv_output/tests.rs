@@ -78,6 +78,7 @@ impl Fixture {
                 samples: &self.samples,
                 last_duration: self.last_duration,
                 own_timeline: None,
+                clock: None,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -112,6 +113,65 @@ fn options() -> OutputOptions<'static> {
         metadata: None,
         origin: Rational::from_int(0),
         unknown_shape: false,
+    }
+}
+
+/// A list of one packet reserves room for four, so many short tracks hold more
+/// than their packets count.
+#[test]
+fn many_short_tracks_count_their_smallest_lists() {
+    let fixture = Fixture::new(&[], 0);
+    let count = 1024;
+    let options = OutputOptions {
+        streams: Some(vec![0; count]),
+        ..options()
+    };
+    let limits = |max_index_bytes| coreav_mkv::Limits {
+        max_index_bytes,
+        ..Default::default()
+    };
+    let write = |max_index_bytes| {
+        write_output(
+            SliceSource::new(&fixture.input),
+            &options,
+            &Limits::default(),
+            &limits(max_index_bytes),
+            Replacements::<SliceSource<'_>> {
+                video: None,
+                audio: None,
+            },
+            std::io::sink(),
+        )
+    };
+    let tracks = source::matroska(
+        &mut SliceSource::new(&fixture.input),
+        &options,
+        &limits(u64::MAX),
+        &[],
+        &mut Held::default(),
+        &mut MetadataBudget {
+            used: 0,
+            limit: u64::MAX,
+        },
+    )
+    .unwrap();
+    assert!(tracks.iter().all(|t| t.packets.len() == 1));
+    let reserved: usize = tracks
+        .iter()
+        .map(|t| t.packets.capacity() * size_of::<Stored>())
+        .sum();
+    assert!(reserved as u64 > count as u64 * PACKET_CHARGE);
+    assert!(reserved as u64 <= count as u64 * LIST_CHARGE);
+    let least = count as u64 * (PACKET_CHARGE + LIST_CHARGE);
+    assert_eq!(write(least).unwrap().tracks.len(), count);
+    for refused in [least - 1, reserved as u64, count as u64 * PACKET_CHARGE] {
+        assert!(matches!(
+            write(refused),
+            Err(Error::LimitExceeded {
+                limit: coreav_mkv::LimitKind::IndexBytes,
+                ..
+            })
+        ));
     }
 }
 

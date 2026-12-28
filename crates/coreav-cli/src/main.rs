@@ -1233,6 +1233,7 @@ fn run_transcode(
         aac_mp4_tail: false,
         start: None,
         limit: None,
+        numbered: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,
@@ -1675,6 +1676,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         metadata,
         left_out_covers: Vec::new(),
         timecodes: Vec::new(),
+        chapters: Vec::new(),
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

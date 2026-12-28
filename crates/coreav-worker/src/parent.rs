@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use coreav_decode::{
@@ -231,6 +231,46 @@ fn write_worker(mut stdin: ChildStdin, jobs: &Receiver<WriteJob>, held: &HeldSlo
             return;
         }
     }
+}
+
+/// How many threads of this process may write to a child that gets killed.
+static WRITERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Marks a thread that writes to a worker or an encoder which may be killed,
+/// until it is dropped ([`writers_ended`]).
+#[derive(Debug)]
+pub struct Writing(());
+
+impl Writing {
+    /// Counts one thread. Call it before the thread starts.
+    pub fn start() -> Self {
+        let mut count = WRITERS.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_add(1);
+        Self(())
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut count = WRITERS.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        WRITERS.1.notify_all();
+    }
+}
+
+/// Waits until no [`Writing`] is left in this process, at most `patience`,
+/// and returns whether that is so. The threads of a dropped decoder or
+/// encoder end once its process is killed. While one is left, `exec` must not
+/// replace this process: `std` gives `SIGPIPE` its default action back just
+/// before, and a write to a killed process would then end this one.
+#[must_use]
+pub fn writers_ended(patience: Duration) -> bool {
+    let count = WRITERS.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let (count, _) = WRITERS
+        .1
+        .wait_timeout_while(count, patience, |count| *count > 0)
+        .unwrap_or_else(PoisonError::into_inner);
+    *count == 0
 }
 
 /// How long a failed write waits for the worker's own report of why.
@@ -491,8 +531,10 @@ impl SandboxedDecoder {
         }
         .and_then(|()| {
             let held = Arc::clone(&held);
+            let writing = Writing::start();
             spawn_thread("coreav-worker-writer", move || {
                 write_worker(stdin, &jobs, &held);
+                drop(writing);
             })
         })
         .and_then(|()| {
@@ -1131,5 +1173,27 @@ mod tests {
         long.limits.timeout = minute.timeout;
         long.limits.max_decoded_bytes = minute.max_decoded_bytes;
         assert_eq!(long, short);
+    }
+
+    #[test]
+    fn writers_are_waited_for_until_they_end_or_the_patience_does() {
+        let (end, ended) = mpsc::channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let writing = Writing::start();
+        let thread = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                let _ = ended.recv();
+                std::thread::sleep(Duration::from_millis(50));
+                done.store(true, Ordering::SeqCst);
+                drop(writing);
+            })
+        };
+        assert!(!writers_ended(Duration::from_millis(10)));
+        assert!(!done.load(Ordering::SeqCst));
+        drop(end);
+        assert!(writers_ended(Duration::from_secs(60)));
+        assert!(done.load(Ordering::SeqCst));
+        assert!(thread.join().is_ok());
     }
 }

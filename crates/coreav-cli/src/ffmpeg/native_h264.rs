@@ -23,6 +23,7 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
     let encoding = &command.encoding;
     if !command.more_inputs.is_empty()
         || command.hls.is_some()
+        || matches!(command.demuxer, Some(super::args::Demuxer::RawVideo(_)))
         || !matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
         || !command.codecs.iter().any(|(spec, codec)| {
             *codec == Codec::Libx264 && matches!(spec, Spec::Kind(Kind2::Video, None | Some(0)))
@@ -33,6 +34,7 @@ fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
         || encoding.level.is_some()
         || encoding.filter.is_some()
         || encoding.size.is_some()
+        || command.frames.rate.is_some()
         || encoding
             .pixel_format
             .as_deref()

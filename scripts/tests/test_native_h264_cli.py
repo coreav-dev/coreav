@@ -671,6 +671,24 @@ class NativeCli(unittest.TestCase):
                         {'stream_index': 0, 'flags': '___'}, {'stream_index': 0, 'flags': '___'}],
             'presentation': {0: [0, 512, 1024]}})
 
+    def test_clock_facts_excuse_another_clock_but_no_other_time(self):
+        def info(clock, times, rate='25/1'):
+            packets = [{'stream_index': 0, 'pts': time, 'duration': clock // 25, 'duration_time': '0.040000',
+                        'flags': 'K__'} for time in times]
+            stream = {'index': 0, 'codec_name': 'h264', 'time_base': f'1/{clock}', 'start_pts': 0,
+                      'duration_ts': clock * len(times) // 25, 'duration': '0.120000', 'r_frame_rate': rate}
+            return SimpleNamespace(stdout=cli.json.dumps(dict(format={}, streams=[stream], packets=packets)))
+
+        def facts(*args):
+            with mock.patch.object(cli, 'run', return_value=info(*args)):
+                return cli.clock_facts('ffprobe', 'output.mp4')
+
+        milliseconds = facts(1000, [0, 80, 40])
+        self.assertEqual(milliseconds, facts(12800, [0, 1024, 512]))
+        self.assertNotEqual(milliseconds, facts(12800, [0, 1025, 512]))
+        self.assertNotEqual(milliseconds, facts(12800, [0, 512]))
+        self.assertNotEqual(milliseconds, facts(12800, [0, 1024, 512], '50/1'))
+
     def test_a_corrected_shape_excuses_no_other_difference(self):
         def box(kind, body):
             return struct.pack('>I', 8 + len(body)) + kind + body

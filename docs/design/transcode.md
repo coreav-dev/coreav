@@ -1748,6 +1748,169 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
+### Matroska sources at FFmpeg's rate
+
+Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
+30000/1001 frames a second film are not evenly spaced. FFmpeg finds the
+stream's rate and gives every frame of the output a number at that rate.
+`coreav ffmpeg` does the same for a libx264 encode of one Matroska or WebM
+file to MP4 or Matroska, with the rate of frame output ("Constant output
+rate" in [`frame-output.md`](frame-output.md)):
+
+- The rate is `-r`, or the one the source's times, frame duration and H.264
+  headers give.
+- A frame takes the free number nearest its time, counted from the start of
+  the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
+  the source stays a gap. A frame that ends more than 0.6 frames before the
+  next free number is left out. Only with `-r` is a frame written again to fill
+  numbers.
+- A frame lasts as many numbers as its duration comes to, less what it was
+  too early for its number.
+- The output's clock is the rate itself. In MP4 the rate's numerator is
+  doubled until it reaches 10,000. The Matroska output counts in milliseconds,
+  the format's default, and each time is rounded to one once, so times do not
+  drift from the sound.
+- With B-frames, a gap comes later in the decode times by as many frames as
+  the encoder reorders.
+
+`TranscodeOptions::numbered` carries the numbers, and `FrameClock` gives the
+rate and the frames' durations to the writers.
+
+The length of a Matroska output is the end of its last packet. Where a copied
+AAC, Opus, Vorbis or FLAC packet states no duration, its first bytes and the
+track's configuration tell it. The opt-in native H.264 encoder gets the same
+numbers, and leaves `-r` to the external one.
+
+With `-frames:v`, encoded AAC ends with a whole encoder frame. Such frames
+count the samples the encoder gets, so behind a pause in the sound they start
+at other times than whole frames from the start would, and a frame begun
+before the pause goes on after it. This holds for MP4 sources too. Copied audio
+with a seek or limit is refused, as for MP4 sources.
+
+A copied sound track can state a delay (`CodecDelay`) that is longer than its
+first packet, as a copy with `-ss` to MP4 and then to Matroska does. The MP4
+output presents the sound from its first packet, or from time 0 where that
+packet starts earlier, as FFmpeg's does, and not from the end of the delay.
+
+A sound track without packets tells nothing of where the file starts. The last
+file of `-f segment` can have one.
+
+Some sources keep the rules for MP4 sources: `-fps_mode passthrough`, a file
+whose rate is not known, two frames with one time, and an H.264 stream whose
+headers state another rate than the one found. So does a file with video
+frames before time 0, as `-avoid_negative_ts disabled` writes: FFmpeg loses
+their times and works out others. A video of unknown rate that does not start at
+time 0 is refused.
+
+FFmpeg declares a Matroska sound track that gets no packet, because the sound
+is shorter than one encoder frame or its source track is empty. The writer has
+no such track, so these commands are refused too.
+
+A failed libx264 encode of one Matroska file goes to the fallback, because
+frames that were refused before are now decoded. An output to Matroska of more
+packets than the writer's index holds (1,048,573, video and sound together) goes
+there before the video is encoded.
+
+Differences from the pinned FFmpeg that remain:
+
+- FFmpeg drops the only frame of some one-frame files whose times are far from
+  the file's start. CoreAV keeps it.
+- A Matroska output of one or two frames can be read back with another rate.
+- Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
+  time that Matroska states, so its file can be up to one frame shorter.
+- Where a file ends in the middle of a copied sound packet, FFmpeg's Matroska
+  output can count the whole packet into its length. Where a file ends as the
+  sound pauses, FFmpeg's MP4 output can count the pause.
+- After `-ss` before `-i`, FFmpeg can lose the first second or so of the sound,
+  in files cut by stream copy and in whole files. CoreAV keeps it.
+- With B-frames and a gap among the first four frames, an MP4 edit can be
+  1 ms longer or shorter.
+
+### Raw RGB input
+
+`-f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] -i INPUT -c:v libx264
+-pix_fmt yuv420p OUT.mp4` encodes packed 8-bit R'G'B' frames from standard
+input or a file (`encode_raw` in `coreav-transcode`). No container holds
+them, so there is no probe and no decoder: each frame is read, converted and
+sent to the encoder, whose queue holds up to two more. The encoder program,
+its options, its sandbox and the spool are those of every other H.264
+encode; the MP4 file is written by `coreav_isobmff_write::mux`.
+
+**Conversion.** `Picture::to_yuv420p` computes limited-range BT.601, which
+FFmpeg takes for R'G'B' input too, in whole numbers. Luma is
+`16 + 219 Y' / 255`. Chroma is the mean of two pixels across and an
+eight-row cubic down, the Keys kernel with a = -0.6 stretched over two rows:
+`-9, -27, 77, 279, 279, 77, -27, -9`, each over 640. Rows past an edge
+repeat the edge. Every sample is the exact value rounded to the nearest
+integer, halves up, so the encoder gets the same frames on every machine.
+Against the pinned FFmpeg, converted samples of pictures at least 12 rows
+high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
+noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
+chroma is off by up to 3 at 10 rows, 6 at 8, 17 at 6, 22 at 4 and 112 at 2.
+The conversion runs on one thread and took 13.2 ms for a 1080p frame on a
+GitHub Actions runner.
+
+x264 turns such a difference into other decisions, so the decoded pictures
+are not FFmpeg's exactly. With the eight sources at CRF 18 and 23, single
+decoded samples differ by up to 78, and those of FFmpeg's Linux and macOS
+builds by up to 80 from each other. In a sweep of other options it is up to
+87 at CRF 51 and up to 167 for noise with `-b:v 300k`. x264 can also choose
+other picture types. Given CoreAV's converted frames, the pinned FFmpeg
+gives the same packets and pictures, except with `-b:v`. There the packets
+have the same times and the pictures differ. One cause is that x264's rate
+control counts the parameter sets that CoreAV has it write into the stream;
+an FFmpeg encode to a plain H.264 stream also differs from one to MP4.
+
+**Clocks.** The media clock is the rate's numerator, doubled until it is at
+least 10,000, and the movie clock is the numerator, but at least 1,000, as
+in FFmpeg's files. The track lasts as long as the frames, rounded up to the
+movie clock. The edit can be one tick shorter, as in FFmpeg's files, so that
+the last frame ends early: five frames at 30 a second can last 0.166016
+seconds. FFmpeg rounds up both ends of the edit, but moved later. When two
+or more pictures are decoded before the second one shown, they move by that
+picture's delay from decoding to display in a file whose decode times start
+at 0. Otherwise they don't move. This gave FFmpeg's length for 334
+different picture orders at 7, 11, 13 and 14 frames a second and for all 157
+encodes of a sweep of rates, sizes and options. The file states no pixel
+shape and no colour, as FFmpeg's does not.
+
+**The input's end.** Bytes after the last whole frame are left out with a
+warning. An input of less than one frame goes to the fallback, with the
+bytes already read, because FFmpeg writes a file without video then.
+
+**Refusals.** What CoreAV does not take is refused before the first byte is
+read, so the fallback gets the whole pipe and does not wait for its end. The
+parser has a list of the options that this path carries out (`RAW_VIDEO` and
+`RAW_VIDEO_OUTPUT` in `ffmpeg/args.rs`) and refuses every other one. Also
+refused are other pixel formats, an odd size, an output other than an MP4
+file, no `-pix_fmt yuv420p` (FFmpeg would encode 4:4:4), several inputs, and
+a CRF below 1 with a profile: x264 encodes that without loss, which none of
+the profiles allows.
+
+**After the first frame.** A failure ends the command with exit status 1,
+because the fallback would find the pipe already read. Reads wait for the
+pipe for 100 ms at a time and look in between whether the encoder has
+exited, so its failure is reported also while the writer is idle. The time
+limit is seven days instead of one hour, because a program can write to a
+pipe for as long as it runs.
+
+**Signals.** `interrupt::arm` is called just before the first read. The
+first SIGINT or SIGTERM then ends the input like the end of the pipe: whole
+frames are encoded, a part of one is left out, and the exit status is 255,
+as FFmpeg's. FFmpeg does this only when the writer writes or closes the
+pipe, CoreAV at once. A signal more than half a second later has its default
+effect: it ends the process, and the temporary files `.NAME.coreav-PID.part`
+and `.NAME.coreav-PID.spool` can stay beside the output. One within that time
+counts as the same request, because `timeout` of GNU coreutils sends two.
+Without a whole frame no file is written, where FFmpeg writes one without
+video. Once the command has returned, signals have their default effect, and
+the next one in the same process starts anew. The handler comes from the
+`signal-hook` crate, because this crate forbids `unsafe`. Other signals keep
+their effect.
+
+Outside Unix the launcher starts no encoder program, so raw input goes to the
+fallback there before the first byte is read.
+
 ### Seeks and output limits
 
 `-ss S`, before or after `-i`, starts an MP4 encode where the pinned FFmpeg
@@ -1762,7 +1925,8 @@ starts it:
   and `-ss 0.24` presents it at 0.1 s. Before `-i` the distance is taken
   from S rounded to a tick, after it from S itself, so the two can differ
   when S is within a tick of halfway between frames. Video whose frames are
-  not evenly spaced has no such interval and is refused.
+  not evenly spaced has no such interval and is refused. A Matroska source's
+  frames are numbered instead, as described in the next section.
 - The audio starts at the sample nearest S, at time 0.
 
 `Replacement::own_timeline` writes the edit list from these times instead of
@@ -1956,7 +2120,8 @@ output, before the encoder starts:
   180°, also with `-s`), except a matrix that translates or projects,
   which is refused either way, as is a Matroska track with a projection
   or a pose other than zero.
-- **Constant rate.** Without `-fps_mode passthrough`, FFmpeg writes MP4 at
+- **Constant rate.** Of a source in MP4 or MOV: without
+  `-fps_mode passthrough`, FFmpeg writes MP4 at
   a constant rate and duplicates or drops frames to keep it (`vfr.mp4`:
   33 frames in, 50 out). A source whose presented frames are not evenly
   spaced (one interval above zero between every two, in the track's time
@@ -1965,7 +2130,9 @@ output, before the encoder starts:
   frame: FFmpeg repeats the first frame to fill the start, `edit_list.mp4`
   50 frames in, 51 out), is refused without it; otherwise the two give the same
   frames (B9's Q2 pairs every frame with FFmpeg's output of the same
-  command, and fails when the counts differ).
+  command, and fails when the counts differ). Frames of a Matroska source
+  are numbered at FFmpeg's rate instead ("Matroska sources at FFmpeg's
+  rate", below).
 - **Times in decode order.** A source whose frames are reordered
   (`has_b_frames` above 0) but whose container gives no composition
   offsets: FFmpeg derives other times for its frames ("Times in decode

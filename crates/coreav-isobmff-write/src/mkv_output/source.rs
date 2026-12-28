@@ -1,7 +1,7 @@
 use super::{
-    Data, Display, Error, Flags, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
-    Rational, Source, Stored, Track, cadence, charge_next, config, iso, ns, ns_u, origin_ticks,
-    overflow, unsupported,
+    Data, Display, Error, Flags, Held, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
+    Rational, Source, Stored, Track, cadence, config, iso, ns, ns_u, origin_ticks, overflow,
+    unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
@@ -16,7 +16,7 @@ pub(super) fn isobmff<S: Source>(
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
-    total: &mut usize,
+    held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
     let IsoOptions {
@@ -192,6 +192,7 @@ pub(super) fn isobmff<S: Source>(
                 })
             })
             .transpose()?;
+        held.track(mkv_limits)?;
         let mut track = InputTrack {
             index,
             header,
@@ -199,7 +200,7 @@ pub(super) fn isobmff<S: Source>(
             time_base: Rational::new(1, u64::from(t.timescale)).ok_or_else(overflow)?,
             offset,
             prefix: Vec::new(),
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         };
         if replacement.is_some() {
             tracks.push(track);
@@ -234,7 +235,7 @@ pub(super) fn isobmff<S: Source>(
             if sample_duration == 0 || duration == 0 {
                 return Err(unsupported("an ISO sample without a duration"));
             }
-            charge_next(total, mkv_limits)?;
+            held.packets(1, mkv_limits)?;
             track.packets.push(Stored {
                 packet: Packet {
                     track: 0,
@@ -255,7 +256,6 @@ pub(super) fn isobmff<S: Source>(
                 },
                 dts_ns: dts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
         if d.codec == coreav_isobmff::Codec::Opus {
@@ -301,7 +301,7 @@ pub(super) fn matroska<S: Source>(
     options: &OutputOptions<'_>,
     limits: &coreav_mkv::Limits,
     replacements: &[(usize, Track)],
-    total: &mut usize,
+    held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
     let probe_limits = coreav_mkv::Limits {
@@ -434,6 +434,7 @@ pub(super) fn matroska<S: Source>(
         header.language = t.language_iso639.clone().unwrap_or_else(|| "und".into());
         header.name = t.name.clone();
         header.flags.default = t.default;
+        held.track(limits)?;
         tracks.push(InputTrack {
             index,
             header,
@@ -442,7 +443,7 @@ pub(super) fn matroska<S: Source>(
                 .ok_or_else(overflow)?,
             offset: Rational::from_int(0),
             prefix,
-            replaced: replacement.is_some(),
+            data: Data::of(replacement),
         });
     }
     let scale = segment.timestamp_scale.max(1);
@@ -455,7 +456,7 @@ pub(super) fn matroska<S: Source>(
         let original = segment.tracks.get(p.track).ok_or_else(overflow)?;
         for t in tracks
             .iter_mut()
-            .filter(|t| t.index == original.stream_index && !t.replaced)
+            .filter(|t| t.index == original.stream_index && t.data == Data::Source)
         {
             if p.block_additions.is_some() {
                 return Err(unsupported("Matroska block additions in copied output"));
@@ -501,7 +502,7 @@ pub(super) fn matroska<S: Source>(
                 })
                 .transpose()?
                 .or(t.header.default_duration_ns);
-            charge_next(total, limits)?;
+            held.packets(1, limits)?;
             t.packets.push(Stored {
                 packet: Packet {
                     track: 0,
@@ -514,7 +515,6 @@ pub(super) fn matroska<S: Source>(
                 },
                 dts_ns: pts,
                 offset: p.offset,
-                data: Data::Source,
             });
         }
     }

@@ -190,6 +190,8 @@ pub struct AudioRange {
     pub start: Rational,
     /// Where it ends; `None` for the stream's end.
     pub end: Option<AudioEnd>,
+    /// The source's time, in nanoseconds, at which the presentation starts.
+    pub origin_ns: u64,
 }
 
 /// Which samples of a stream are encoded, and where the output has them.
@@ -204,8 +206,8 @@ pub enum AudioPlacement {
     /// several and the media edits after them present none of the first
     /// packets, or one of them in part.
     At(Duration),
-    /// This part of them, from the output's start. A stream whose
-    /// presentation does not start at zero is refused.
+    /// This part of them, from the output's start. A stream that does not
+    /// start where the presentation does is refused.
     Range(AudioRange),
 }
 
@@ -330,6 +332,13 @@ enum Description {
 }
 
 impl EncodedAudio {
+    /// Counts the start from the source's time `origin_ns` instead of 0.
+    pub(crate) fn start_from(&mut self, origin_ns: i64) {
+        let ticks = i128::from(origin_ns) * i128::from(self.timescale);
+        let start = i128::from(self.start) - (ticks + 500_000_000).div_euclid(1_000_000_000);
+        self.start = u64::try_from(start).unwrap_or(0);
+    }
+
     /// PCM the caller decoded, as runs of [`RUN_FRAMES`] frames.
     pub(crate) fn pcm(audio: &PcmAudio) -> Result<Self, Error> {
         let frames = u32::try_from(audio.frames).map_err(|_| {
@@ -1108,9 +1117,11 @@ fn encode_with(
         // The decoded samples would not be the stream's presentation.
         return Err(Error::Unsupported(format!("the audio stream: {warning}")));
     }
-    if part.is_some()
-        && (start_ns != 0 || summary.timeline.start != 0 || !summary.timeline.silence.is_empty())
-    {
+    if part.is_some_and(|part| {
+        start_ns != part.origin_ns
+            || summary.timeline.start != 0
+            || !summary.timeline.silence.is_empty()
+    }) {
         return Err(Error::Unsupported(
             "a seek or an output limit beside audio with empty edits or a later start".into(),
         ));
@@ -2180,12 +2191,35 @@ impl coreav_audio::Sink for Feed<'_> {
         }
     }
 
-    fn jump(&mut self, samples: i64) -> Result<(), coreav_audio::Error> {
-        self.received = self.received.saturating_add_signed(samples);
+    fn jump(&mut self, mut samples: i64) -> Result<(), coreav_audio::Error> {
         let at = self.started.as_ref().map_or(0, |started| {
             let held = self.held.len() / (4 * usize::from(started.channels));
             started.sent.load(Ordering::SeqCst) + held as u64
         });
+        if let Some((send, hold)) = &mut self.bounds {
+            let next = self.received.saturating_add_signed(samples);
+            // The encoder's frames count the samples it gets, so behind a gap
+            // they start at other times, and one begun before it goes on.
+            let end = self.range.and_then(|range| range.end);
+            let framed = matches!(end, Some(AudioEnd::FramesBy(_))) && self.held.is_empty();
+            let frame = u64::from(aac::FRAME_SAMPLES);
+            let rest = at.next_multiple_of(frame) - at;
+            if framed && next <= *hold {
+                let whole = (at + (*hold - next)) / frame * frame;
+                *send = next + rest.max(whole.saturating_sub(at));
+            } else if framed && rest > 0 {
+                *send = next.saturating_add(rest);
+                self.wanted.end = self.wanted.start.saturating_add(*send);
+            } else if next > *hold {
+                let last = hold.saturating_add(1).saturating_sub(self.received);
+                samples = samples.min(i64::try_from(last).unwrap_or(i64::MAX));
+            }
+            if next > *hold {
+                self.past = true;
+                self.held.clear();
+            }
+        }
+        self.received = self.received.saturating_add_signed(samples);
         match self.jumps.last_mut() {
             _ if at == 0 => self.leading = self.leading.saturating_add_signed(samples),
             Some((last, sum)) if *last == at => *sum = sum.saturating_add(samples),
@@ -2479,6 +2513,7 @@ mod tests {
         let range = AudioRange {
             start: Rational::from_int(11),
             end: None,
+            origin_ns: 0,
         };
         let result = encode(
             source,
@@ -3098,6 +3133,7 @@ mod tests {
         let frames = AudioRange {
             start: Rational::from_int(0),
             end: Some(AudioEnd::FramesBy(Rational::new(1, 40).unwrap())),
+            origin_ns: 0,
         };
         // An MP3 encode ends with zeros up to a whole frame of 1152 samples.
         for (encode, range, sent, zeros) in [

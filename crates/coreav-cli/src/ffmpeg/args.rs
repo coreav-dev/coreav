@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub enum Demuxer {
     /// Explicit signed-16 little-endian audio with declared rate and channels.
     S16le(coreav_audio::raw::RawS16Format),
+    /// `rawvideo` with packed 8-bit R, G, B frames.
+    RawVideo(RawVideo),
     /// `mov,mp4,m4a,3gp,3g2,mj2` and its aliases.
     Isobmff,
     /// `matroska,webm` and its aliases.
@@ -27,6 +29,17 @@ pub enum Demuxer {
         /// The demuxer's `safe` option (on unless `-safe 0`).
         safe: bool,
     },
+}
+
+/// The size and rate of raw `rgb24` frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawVideo {
+    /// `-s` or `-video_size`: width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// `-r` or else `-framerate`, in lowest terms.
+    pub rate: (u32, u32),
 }
 
 /// What the output is written as: `-f`, or the output's extension.
@@ -540,6 +553,9 @@ const PER_FILE: &[(&str, Arity)] = &[
     ("-filter:v", Arity::Value),
     ("-s", Arity::Value),
     ("-pix_fmt", Arity::Value),
+    ("-pixel_format", Arity::Value),
+    ("-video_size", Arity::Value),
+    ("-framerate", Arity::Value),
     ("-fps_mode", Arity::Value),
     ("-vsync", Arity::Value),
 ];
@@ -1263,6 +1279,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         .rev()
         .find_map(|(option, value)| (*option == "-f").then_some(*value).flatten());
     let raw = input_format == Some("s16le");
+    let raw_frames = (input_format == Some("rawvideo"))
+        .then(|| raw_video(&input_options, &output_options))
+        .transpose()?;
     let mut input_rate = None;
     let mut input_channels = None;
     let mut safe = None;
@@ -1273,6 +1292,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-t" => command.input_duration = Some(time(option, text)?),
             "-to" => command.input_until = Some(time(option, text)?),
             "-f" => {}
+            _ if raw_frames.is_some() && RAW_VIDEO.contains(&option) => {}
             "-ar" if raw => input_rate = Some(rate(option, text)?),
             "-ac" if raw => {
                 input_channels =
@@ -1317,6 +1337,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             coreav_audio::raw::RawS16Format::new(rate, channels)
                 .map_err(|error| not_native("-f", Some("s16le"), &error.to_string()))?,
         ))
+    } else if let Some(video) = raw_frames {
+        Some(Demuxer::RawVideo(video))
     } else {
         input_format.map(demuxer).transpose()?
     };
@@ -1646,7 +1668,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if command.experimental && raw {
         return Err(Refusal::not_native("-strict with raw PCM input"));
     }
-    if stdin(input) && !matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
+    if stdin(input) && raw_frames.is_none() && !matches!(command.muxer, Muxer::S16le | Muxer::F32le)
+    {
         return Err(Refusal::not_native("an input from a pipe"));
     }
     if (output == "-" || output.starts_with("pipe:"))
@@ -1786,11 +1809,12 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     || matches!((later, spec), (Spec::Kind(a, None), Spec::Kind(b, _)) if a == b)
             })
         });
-    let encoded_limit = command.muxer == Muxer::Mp4
+    let encoded_limit = matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
         && !copied
         && command.frames
             == (FrameOptions {
                 limit: command.frames.limit,
+                rate: command.frames.rate,
                 ..FrameOptions::default()
             });
     if !command.muxer.frames() && command.frames != FrameOptions::default() && !encoded_limit {
@@ -1882,9 +1906,146 @@ fn demuxer(name: &str) -> Result<Demuxer, Refusal> {
         _ => Err(not_native(
             "-f",
             Some(name),
-            "coreav ffmpeg reads MP4/MOV, Matroska, WebM or explicit s16le with -ar and -ac",
+            "coreav ffmpeg reads MP4/MOV, Matroska, WebM, explicit s16le with -ar and -ac, or rawvideo in rgb24",
         )),
     }
+}
+
+/// The input options that describe raw frames.
+const RAW_VIDEO: [&str; 6] = [
+    "-s",
+    "-video_size",
+    "-pix_fmt",
+    "-pixel_format",
+    "-r",
+    "-framerate",
+];
+
+/// The output options that an encode of raw frames carries out, besides
+/// those that choose a codec.
+const RAW_VIDEO_OUTPUT: [&str; 14] = [
+    "-f",
+    "-pix_fmt",
+    "-crf",
+    "-b:v",
+    "-preset",
+    "-g",
+    "-profile:v",
+    "-level",
+    "-level:v",
+    "-threads",
+    "-movflags",
+    "-an",
+    "-sn",
+    "-dn",
+];
+
+/// The raw frames that the options before the input describe: `-r` goes
+/// before `-framerate`, and 25 frames a second are the default. Every other
+/// option is refused here, because a pipe can be read only once.
+fn raw_video(
+    options: &[(&str, Option<&str>)],
+    output_options: &[(&str, Option<&str>)],
+) -> Result<RawVideo, Refusal> {
+    let taken = |option: &str| option == "-f" || RAW_VIDEO.contains(&option);
+    let carried =
+        |option: &str| RAW_VIDEO_OUTPUT.contains(&option) || codec_option(option).is_some();
+    let other = |(option, _): &&(&str, _)| !taken(option);
+    let left = |(option, _): &&(&str, _)| !carried(option);
+    if let Some((option, _)) = options.iter().find(other) {
+        return Err(not_native(
+            option,
+            None,
+            "it is not native before raw video input",
+        ));
+    }
+    if let Some((option, _)) = output_options.iter().find(left) {
+        return Err(not_native(
+            option,
+            None,
+            "it is not native after raw video input",
+        ));
+    }
+    let last = |name: &str| {
+        let mut given = options.iter().rev();
+        given.find_map(|(option, value)| (*option == name).then_some(*value).flatten())
+    };
+    let one = |a, b| match (last(a), last(b)) {
+        (Some(_), Some(_)) => Err(not_native(a, None, "it is given beside its other name")),
+        (Some(value), None) => Ok(Some((a, value))),
+        (None, value) => Ok(value.map(|value| (b, value))),
+    };
+    match one("-pix_fmt", "-pixel_format")? {
+        Some((_, "rgb24")) => {}
+        Some((option, other)) => {
+            return Err(not_native(
+                option,
+                Some(other),
+                "of the pixel formats of raw video input only rgb24 is native",
+            ));
+        }
+        None => {
+            return Err(Refusal::not_native(
+                "raw video input without -pix_fmt rgb24 before it",
+            ));
+        }
+    }
+    let Some((option, size)) = one("-s", "-video_size")? else {
+        return Err(Refusal::not_native("raw video input without its size"));
+    };
+    let side = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse::<u32>().ok()).flatten()
+    };
+    let (width, height) = size
+        .split_once('x')
+        .and_then(|(width, height)| side(width).zip(side(height)))
+        .ok_or_else(|| not_native(option, Some(size), "the size must be WxH in pixels"))?;
+    let (option, rate) = ["-r", "-framerate"]
+        .into_iter()
+        .find_map(|option| last(option).map(|rate| (option, rate)))
+        .unwrap_or(("-framerate", "25"));
+    let rate = raw_rate(rate).ok_or_else(|| {
+        not_native(
+            option,
+            Some(rate),
+            "the rate must be a ratio of whole numbers or a decimal of up to three places",
+        )
+    })?;
+    Ok(RawVideo {
+        width,
+        height,
+        rate,
+    })
+}
+
+/// `N/D` or a decimal in lowest terms, both at most the 1,001,000 to which
+/// FFmpeg rounds a rate's terms.
+fn raw_rate(text: &str) -> Option<(u32, u32)> {
+    let whole = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse::<u64>().ok()).flatten()
+    };
+    let (num, den) = if let Some((num, den)) = text.split_once('/') {
+        (whole(num)?, whole(den)?)
+    } else if let Some((units, places)) = text.split_once('.') {
+        let scale = 10u64.pow(u32::try_from(places.len()).ok().filter(|n| *n <= 3)?);
+        let thousandths = whole(units)?
+            .checked_mul(scale)?
+            .checked_add(whole(places)?)?;
+        (thousandths, scale)
+    } else {
+        (whole(text)?, 1)
+    };
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let term = |n: u64| {
+        let n = u32::try_from(n.checked_div(a)?).ok()?;
+        (1..=1_001_000).contains(&n).then_some(n)
+    };
+    Some((term(num)?, term(den)?))
 }
 
 /// Native boolean values: 0, 1, `true`, `yes`, `false` or `no`.
@@ -1986,6 +2147,86 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn raw_video_input_states_its_size_and_rate() {
+        let video = |options: &str| {
+            let line = format!("-f rawvideo {options} -i - -pix_fmt yuv420p out.mp4");
+            match parse(&args(&line)) {
+                Ok(command) => match command.demuxer {
+                    Some(Demuxer::RawVideo(video)) => Some((video.width, video.height, video.rate)),
+                    other => panic!("{other:?}"),
+                },
+                Err(Refusal::NotNative(_)) => None,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        for (options, expected) in [
+            ("-pix_fmt rgb24 -s 64x48", Some((25, 1))),
+            ("-pixel_format rgb24 -video_size 64x48", Some((25, 1))),
+            ("-pix_fmt rgb24 -s 64x48 -r 50/2", Some((25, 1))),
+            ("-pix_fmt rgb24 -s 64x48 -r 10 -framerate 20", Some((10, 1))),
+            ("-pix_fmt rgb24 -s 64x48 -framerate 12.5", Some((25, 2))),
+            ("-pix_fmt rgb24 -s 64x48 -r 29.97", Some((2_997, 100))),
+            (
+                "-pix_fmt rgb24 -s 64x48 -r 30000/1001",
+                Some((30_000, 1_001)),
+            ),
+            ("-pix_fmt rgb24 -s 64x48 -r 1001000", Some((1_001_000, 1))),
+            ("-pix_fmt rgb24 -s 64x48 -r 1001001", None),
+            ("-pix_fmt rgb24 -s 64x48 -r 0", None),
+            ("-pix_fmt rgb24 -s 64x48 -r 1/0", None),
+            ("-pix_fmt rgb24 -s 64x48 -r ntsc", None),
+            ("-pix_fmt rgb24 -s 64x48 -r 23.9760", None),
+            ("-pix_fmt rgb24 -s 64x48 -video_size 32x24", None),
+            ("-pix_fmt rgb24 -s 64x48 -ss 1", None),
+            ("-pix_fmt rgb24 -s 64x48 -fflags +genpts", None),
+            ("-pix_fmt rgb24 -s 64x48 -threads 2", None),
+            ("-pix_fmt rgb24 -s vga", None),
+            ("-pix_fmt rgb24 -s 64x", None),
+            ("-pix_fmt rgb24", None),
+            ("-pix_fmt bgr24 -s 64x48", None),
+            ("-s 64x48", None),
+        ] {
+            let expected = expected.map(|rate| (64, 48, rate));
+            assert_eq!(video(options), expected, "{options}");
+        }
+    }
+
+    #[test]
+    fn raw_video_takes_only_the_output_options_it_carries_out() {
+        let parsed = |options: &str| {
+            let input = "-f rawvideo -pix_fmt rgb24 -s 64x48 -i -";
+            parse(&args(&format!("{input} {options} out.mp4"))).is_ok()
+        };
+        for options in [
+            "-c:v libx264 -pix_fmt yuv420p -preset fast -crf 20 -g 5",
+            "-vcodec libx264 -b:v 1M -profile:v high -level 4 -threads 2",
+            "-f mp4 -movflags +faststart -an -sn -dn -level:v 4.1",
+        ] {
+            assert!(parsed(options), "{options}");
+        }
+        for options in [
+            "-vn",
+            "-max_muxing_queue_size 64",
+            "-map 0",
+            "-map_metadata -1",
+            "-vf hflip",
+            "-s 32x24",
+            "-r 10",
+            "-t 1",
+            "-ss 1",
+            "-frames:v 1",
+            "-q:v 2",
+            "-b:a 64k",
+            "-ac 2",
+            "-strict -2",
+            "-fps_mode passthrough",
+            "-bsf:v h264_mp4toannexb",
+        ] {
+            assert!(!parsed(options), "{options}");
+        }
     }
 
     #[test]

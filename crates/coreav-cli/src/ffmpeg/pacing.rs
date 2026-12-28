@@ -33,6 +33,8 @@ pub(super) struct Window {
 struct Trim {
     window: Window,
     first: Option<i128>,
+    /// Without a start, frames before 0 are let through.
+    early: bool,
     /// A frame came after the duration.
     ended: bool,
 }
@@ -49,13 +51,14 @@ impl Trim {
         Self {
             window,
             first: None,
+            early: false,
             ended: false,
         }
     }
 
     fn take(&mut self, time: i128) -> Option<Trimmed> {
-        // Before 0 lies what an edit list cuts off.
-        if time < self.window.start.unwrap_or(0) {
+        let start = self.window.start.or((!self.early).then_some(0));
+        if start.is_some_and(|start| time < start) {
             return Some(Trimmed::Before);
         }
         let first = *self.first.get_or_insert(time);
@@ -71,6 +74,8 @@ impl Trim {
 /// What to write when a decoded frame arrives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Writes {
+    /// The number of the first output frame written.
+    pub number: i128,
     /// How often to write the decoded frame before it again.
     pub previous: u64,
     /// How often to write the frame itself; 0 drops it.
@@ -157,6 +162,13 @@ impl Pacer {
         })
     }
 
+    /// Keeps the frames before the input's start, which are otherwise left
+    /// out as what an edit list cuts off.
+    pub fn keep_early(&mut self) {
+        self.input.early = true;
+        self.output.early = true;
+    }
+
     /// Writes every frame in the time windows once, for a source whose rate
     /// is not known. The windows then count from their own starts.
     pub fn write_each_once(&mut self) {
@@ -171,6 +183,12 @@ impl Pacer {
         self.done
     }
 
+    /// The number of the next output frame.
+    #[cfg(feature = "transcode")]
+    pub fn next_number(&self) -> i128 {
+        self.next
+    }
+
     /// Whether a frame came after the `-t` or `-to` before `-i`.
     pub fn input_ended(&self) -> bool {
         self.input.ended
@@ -180,26 +198,8 @@ impl Pacer {
     /// arithmetic overflow, the inner one a frame outside the options' time
     /// windows.
     pub fn take(&mut self, time: i128, duration: i128) -> Option<Option<Writes>> {
-        if self.done {
+        let Some(time) = self.inside(time)? else {
             return Some(None);
-        }
-        let time = match self.input.take(time)? {
-            Trimmed::At(time) => match self
-                .output
-                .take(time.checked_sub(self.input.window.start.unwrap_or(0))?)?
-            {
-                Trimmed::At(time) => time,
-                Trimmed::Before => return Some(None),
-                Trimmed::After => {
-                    self.done = true;
-                    return Some(None);
-                }
-            },
-            Trimmed::Before => return Some(None),
-            Trimmed::After => {
-                self.done = true;
-                return Some(None);
-            }
         };
         if self.each_once {
             let position = time.checked_mul(self.per_tick)?.checked_sub(self.start)?;
@@ -208,6 +208,7 @@ impl Pacer {
                 return Some(None);
             }
             return Some(Some(Writes {
+                number: 0,
                 previous: 0,
                 current: 1,
             }));
@@ -237,12 +238,62 @@ impl Pacer {
         let previous = u64::try_from(previous.min(total)).ok()?;
         let [a, b, _] = self.repeated;
         self.repeated = [previous, a, b];
+        let number = self.next;
         let writes = self.cut(total)?;
         let previous = previous.min(writes);
         Some(Some(Writes {
+            number,
             previous,
             current: writes.checked_sub(previous)?,
         }))
+    }
+
+    /// The number of the output frame that the next frame in presentation
+    /// order becomes in an output that leaves gaps open, as FFmpeg's MP4 and
+    /// Matroska do: the nearest one that is still free, and how many output
+    /// frames it lasts, less what it is too early for a free number. The outer `None` is an arithmetic overflow, the inner
+    /// one a frame outside the options' time windows or one that would end too
+    /// long before the next number.
+    #[cfg(feature = "transcode")]
+    pub fn number(&mut self, time: i128, duration: i128) -> Option<Option<(i128, i128)>> {
+        let Some(time) = self.inside(time)? else {
+            return Some(None);
+        };
+        let position = self.placed(time)?;
+        let next = self.next.checked_mul(self.per_frame)?;
+        let lasts = duration.checked_mul(self.per_tick)?;
+        let reach = position.checked_sub(next)?.checked_add(lasts)?;
+        let late = self.per_frame.checked_div(10)?.checked_mul(6)?;
+        if reach <= late.checked_neg()? {
+            return Some(None);
+        }
+        let number = round(position.max(next), self.per_frame)?;
+        if self.end.is_some_and(|end| number >= end) {
+            self.done = true;
+            return Some(None);
+        }
+        self.next = number.checked_add(1)?;
+        let lasts = round(lasts.min(reach), self.per_frame)?;
+        Some(Some((number, lasts.max(1))))
+    }
+
+    /// The time from the start of both windows of a frame inside them.
+    fn inside(&mut self, time: i128) -> Option<Option<i128>> {
+        if self.done {
+            return Some(None);
+        }
+        let after = match self.input.take(time)? {
+            Trimmed::At(time) => {
+                let start = self.input.window.start.unwrap_or(0);
+                match self.output.take(time.checked_sub(start)?)? {
+                    Trimmed::At(time) => return Some(Some(time)),
+                    outside => outside == Trimmed::After,
+                }
+            }
+            outside => outside == Trimmed::After,
+        };
+        self.done |= after;
+        Some(None)
     }
 
     /// Where a frame lies in the output. FFmpeg rounds its time and the start
@@ -343,6 +394,45 @@ mod tests {
         let gap = [(0, 40), (40, 40), (280, 40), (320, 40)];
         assert_eq!(counts(&gap, None, true), [1, 5, 2, 1]);
         assert_eq!(counts(&gap, Some(200_000), true), [1, 4, 0, 0]);
+    }
+
+    /// The number and length of each frame of a 25 fps output that leaves gaps
+    /// open.
+    #[cfg(feature = "transcode")]
+    fn numbers(frames: &[(i128, i128)], early: bool) -> Vec<Option<(i128, i128)>> {
+        let time_base = Rational::new(1, 1000).unwrap();
+        let (window, rate) = (Window::default(), Rational::from_int(25));
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        if early {
+            pacer.keep_early();
+        }
+        let number = |&(time, duration)| pacer.number(time, duration).unwrap();
+        frames.iter().map(number).collect()
+    }
+
+    #[test]
+    #[cfg(feature = "transcode")]
+    fn a_numbered_frame_takes_the_nearest_free_number_and_leaves_gaps_open() {
+        let frames = [(0, 40), (42, 40), (75, 40), (281, 80), (320, 40)];
+        let numbers = numbers(&frames, false);
+        assert_eq!(numbers, [(0, 1), (1, 1), (2, 1), (7, 2), (8, 1)].map(Some));
+    }
+
+    #[test]
+    #[cfg(feature = "transcode")]
+    fn a_numbered_frame_that_ends_too_early_is_dropped() {
+        // It would end 0.625 and 0.575 frames before the next number.
+        assert_eq!(numbers(&[(0, 40), (5, 10)], false), [Some((0, 1)), None]);
+        let kept = numbers(&[(0, 40), (7, 10)], false);
+        assert_eq!(kept, [(0, 1), (1, 1)].map(Some));
+    }
+
+    #[test]
+    #[cfg(feature = "transcode")]
+    fn frames_before_the_input_starts_are_kept_on_request() {
+        let frames = [(-30, 40), (10, 40)];
+        assert_eq!(numbers(&frames, false), [None, Some((0, 1))]);
+        assert_eq!(numbers(&frames, true), [(0, 1), (1, 1)].map(Some));
     }
 
     #[test]

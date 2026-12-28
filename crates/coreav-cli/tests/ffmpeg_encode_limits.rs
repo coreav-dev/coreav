@@ -328,6 +328,51 @@ fn unlimited_encodes_keep_their_decode_times() {
     assert!(result.status.success(), "{result:?}");
 }
 
+/// The shape can come from the `pasp` box, the track header's size or the
+/// stream, in that order, or from nowhere.
+#[test]
+fn an_ffv1_encode_states_the_pixel_shape_that_ffmpeg_finds() {
+    let fixture = Fixture::new("ffv1-pixel-shape");
+    let dir = &fixture.0;
+    let input = "testsrc2=s=192x144:r=25:d=0.2,setsar";
+    for (name, stream, header, keep_box) in [
+        ("box", "16/11", None, true),
+        ("header", "1/1", Some(256u32), false),
+        ("header-only", "0", Some(256), false),
+        ("stream", "4/3", Some(192), false),
+        ("nowhere", "0", Some(192), false),
+    ] {
+        let source = ["-f", "lavfi", "-i", &format!("{input}={stream}")];
+        let codec = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "in.mp4"];
+        ffmpeg(&[&source[..], &codec].concat(), dir);
+        let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+        let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|found| found == kind);
+        if let Some(width) = header {
+            // Version 0: 76 bytes come before the width in 16.16 fixed point.
+            let at = find(&bytes, b"tkhd").unwrap() + 80;
+            bytes[at..at + 4].copy_from_slice(&(width << 16).to_be_bytes());
+        }
+        if let Some(at) = find(&bytes, b"pasp").filter(|_| !keep_box) {
+            bytes[at..at + 4].copy_from_slice(b"free");
+        }
+        std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+        let result = native(dir, &[], "in.mp4", &["-c:v", "ffv1"], "ours.mkv");
+        assert!(result.status.success(), "{name}: {result:?}");
+        ffmpeg(&["-i", "in.mp4", "-c:v", "ffv1", "theirs.mkv"], dir);
+        let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|file| {
+            let entries = "stream=width,height,sample_aspect_ratio,display_aspect_ratio";
+            probe(dir, &["-show_entries", entries, "-of", "csv=p=0", file])
+        });
+        assert_eq!(ours, theirs, "{name}");
+        let shape = match name {
+            "box" => "16:11,64:33",
+            "nowhere" => "N/A,N/A",
+            _ => "4:3,16:9",
+        };
+        assert_eq!(theirs.trim(), format!("192,144,{shape}"), "{name}");
+    }
+}
+
 /// `-s` is taken where it repeats the size of the container, or the stream's
 /// if the output has it. The Matroska stream leaves out its cropping, as some
 /// encoders do.

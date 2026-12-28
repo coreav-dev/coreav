@@ -26,10 +26,13 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | One audio stream to `.wav` or `-f wav` | Signed 16-bit little-endian PCM, the default codec for WAV |
 | One audio stream with `-f s16le` or `-f f32le` after `-i` | Registered raw PCM paths to a file or standard output |
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |
+| `-f rawvideo -pix_fmt rgb24 -s WxH` before `-i`, with `-pix_fmt yuv420p` to `.mp4` | [Raw RGB frames](#raw-rgb-video-input) from a file or standard input, encoded with libx264 |
 
 In a build with a decoder backend, it also runs a command line that encodes the video with `libx264`, through [`coreav transcode`](/commands/transcode). The build's backends decode the video, and an `x264` program encodes it, or an `ffmpeg` program built with libx264 when no `x264` program is found. In strict-safe mode no `ffmpeg` program runs: the command line needs an `x264` program and a backend other than `ffmpeg-fallback` that decodes the video, and is refused with exit status 4 otherwise ([what strict-safe mode covers](/strict-safe#what-strict-safe-mode-covers)).
 
 `-g N` sets the longest distance between keyframes to N frames, as in FFmpeg: `-i in.mp4 -c:v libx264 -g 48 -c:a aac out.mp4`. N is a whole number from 0 to 2147483647; other spellings, such as `1e2`, are not native, and neither is `-g` with `-fps_mode passthrough` or a concat list. If an encode with `-g`, with `-re` or to FLV fails, it is refused, and `ffmpeg` then starts it again. With `-n`, an encode with `libx264` keeps an existing output and ends with exit status 0, as FFmpeg does.
+
+A copy of the whole of one MP4 or MOV file into MP4 or M4A keeps its chapters. As FFmpeg does, it writes them into a chapter track of their own, which `ffprobe` lists as one more data stream, also when the source has only a Nero chapter list. A chapter track of more than 10,000 chapters or 4 MiB of titles is left out, and a warning says so when the copy has no chapters at all. Cuts with `-ss`, `-t` or `-to` have no chapters.
 
 Copying AAC from Matroska to MP4 requires a qualified source clock. The initial subset is one 32 kHz mono/stereo AAC-LC stream, explicit configuration without SBR, a millisecond transport clock, 32 ms delay and full 1,024-sample frames with matching timestamps and duration declarations. Lacing, padding, source-clock changes and AAC selected beside video remain refused before output staging, with ordinary FFmpeg fallback outside strict-safe mode. A video-only selection from the same source and native `coreav remux` retain their existing behavior. Matroska to the M4A `ipod` muxer remains unsupported; `-f mp4` selects the MP4 rules regardless of the file extension.
 
@@ -139,7 +142,7 @@ A copy also keeps the source's chapters, with their titles and tags, and each st
 
 A copy holds up to 16 MiB of tags, at most about 32,000 of them, and 1 MiB of chapters. Past that, chapters keep their times but not their titles. When something is left out or a title is shortened for a limit, a warning on standard error says so; `-v error` hides it.
 
-A copy subtracts the start of the file from its streams and chapters, as FFmpeg does, so a file that starts late starts at 0. The start of the file is that of its first audio or video stream. If the earliest of its other streams, such as subtitles and timecode, starts less than one second before that, the file starts there. In a fragmented file, chapters never count, and subtitles count only if they are stored near the start of the file. In Matroska a subtitle before 0 does not count, and copies of the video of such a file into MP4 are not native. Copies into MP4, M4A and MPEG-TS do the same; FFmpeg and CoreAV both start MPEG-TS a little after 0. A copy of video from Matroska into MP4 keeps its times where only a subtitle starts at 0. In an M4A copy the last chapter lasts until the end of the file, and chapters stored only as a QuickTime chapter track are left out. [`coreav remux`](/commands/remux) and [`coreav extract-audio`](/commands/extract-audio) keep the file's own times.
+A copy subtracts the start of the file from its streams and chapters, as FFmpeg does, so a file that starts late starts at 0. The start of the file is that of its first audio or video stream. If the earliest of its other streams, such as subtitles and timecode, starts less than one second before that, the file starts there. In a fragmented file, chapters never count, and subtitles count only if they are stored near the start of the file. In Matroska a subtitle before 0 does not count, and copies of the video of such a file into MP4 are not native. Copies into MP4, M4A and MPEG-TS do the same; FFmpeg and CoreAV both start MPEG-TS a little after 0. A copy of video from Matroska into MP4 keeps its times where only a subtitle starts at 0. When every chapter of the file has no length and starts at 0, an MP4 or M4A copy has none of them, or, where a Nero list holds them too, one that lasts until the end of the file. When the audio of an M4A copy starts after the last chapter has ended, a Nero list still keeps that chapter. [`coreav remux`](/commands/remux) and [`coreav extract-audio`](/commands/extract-audio) keep the file's own times.
 
 Attachments and cover pictures are not copied. An encode of the video into Matroska does not keep the source's tags, chapters or dispositions.
 
@@ -179,6 +182,8 @@ CoreAV writes the outputs one after another. Two encodes take as long as two sep
 Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. CoreAV does too when it writes Opus audio as raw PCM or as PCM in MP4. FLAC frames always stay whole, as in FFmpeg.
 
 ### Seek and trim an encode
+
+A libx264 encode of one Matroska or WebM file to MP4 or Matroska keeps the frame rate, frame count and frame times that FFmpeg gives it, also with `-ss`, `-t`, `-to`, `-r` and `-frames:v`. With a seek or a limit, the audio must be encoded as AAC or, without `-frames:v`, as MP3, or be left out with `-an`. A file with video frames before time 0, which `-avoid_negative_ts disabled` can write, goes to `ffmpeg`. The rest of this section is about MP4 sources.
 
 When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with `-t`, before or after `-i`, or an output `-frames:v`.
 
@@ -299,6 +304,22 @@ Raw output keeps the decoder's pixel format unless `-pix_fmt` asks for `rgb24` o
 [The frame-output design note](https://github.com/coreav-dev/coreav/blob/main/docs/design/frame-output.md) records the correctness bars and limits.
 
 Timeout scope depends on the decoder backend. On clock-supported targets the native H.264 backend uses a one-hour decoder-session deadline, set when the decoder opens and reused by later calls. A slow output sink, such as a pipe that is not read, uses up that hour too. Decoded bytes are limited to at least 4 GiB per decoder, and to more for a long video: the limit follows the number of packets and the declared size, so the length alone does not reach it. Past 4 GiB, a stream that gives more frames than it has packets fails. A failed binary-stdout write or final flush fails the command; a closed pipe exits with status 141.
+
+### Raw RGB video input
+
+Programs that draw frames can send them to `coreav ffmpeg` as packed 8-bit red, green and blue samples, and get an H.264 MP4 file. This needs a build with the `transcode` Cargo feature, which every decoder backend turns on, and an `x264` program or an `ffmpeg` program with libx264. No decoder runs. [Strict-safe mode](/strict-safe#what-strict-safe-mode-covers) refuses these commands on macOS and Windows, as it does every libx264 encode there. On Windows they always go to the fallback.
+
+```sh
+draw-frames | coreav ffmpeg -f rawvideo -pix_fmt rgb24 -s 640x480 -r 30 -i - -c:v libx264 -pix_fmt yuv420p output.mp4
+```
+
+Before `-i`, give the size with `-s` or `-video_size`, and the rate with `-r` or `-framerate`. Without a rate it is 25 frames a second. The width and height must be even. After `-i`, `-pix_fmt yuv420p` is required, and `-crf`, `-b:v`, `-preset`, `-g`, `-profile:v`, `-level`, `-threads`, `-movflags +faststart`, `-an`, `-sn` and `-dn` are accepted. Bytes after the last whole frame are left out, with a warning.
+
+The picture is converted to BT.601 with limited range, as FFmpeg does. Converted samples differ from FFmpeg's by at most 1 of 255 in the videos measured, if they are at least 12 rows high. Lower pictures differ more in their chroma: by up to 3 at 10 rows and up to 112 at 2 rows. The decoded pictures are not FFmpeg's exactly either, because x264 makes other choices for such input. At 320x240, single decoded samples differed by up to 78 of 255 at CRF 18 and 23, and by up to 167 for noise with `-b:v 300k`. FFmpeg's own Linux and macOS builds differ from each other by up to 80 at CRF 18 and 23.
+
+Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been read, a failure of the encoder ends the command with exit status 1, because the pipe cannot be read again.
+
+Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once: no finished file is written, and temporary files named `.NAME.coreav-PID.part` and `.NAME.coreav-PID.spool` can stay beside the output.
 
 ### Raw signed-16 input
 

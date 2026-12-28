@@ -3,6 +3,8 @@ mod aac;
 mod exact;
 mod flac;
 mod mp4;
+#[cfg(feature = "transcode")]
+pub(crate) use mp4::encoder_metadata;
 mod record;
 #[cfg(test)]
 mod tests;

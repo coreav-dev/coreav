@@ -714,6 +714,7 @@ impl<'a> Run<'a> {
             samples,
             last_duration: u32::try_from(active.duration.get())
                 .map_err(|_| unsupported("AV1 duration exceeds MP4 fields"))?,
+            durations: Vec::new(),
             presentation_size: active.presentation_size,
             frames: active.frames,
             dropped: 0,

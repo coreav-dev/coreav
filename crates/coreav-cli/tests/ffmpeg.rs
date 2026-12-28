@@ -2448,6 +2448,8 @@ fn the_0_1_0_commands_on_the_fixtures() {
                         ("not taken", json!(text))
                     }
                     Err(Stop::Refused(other)) => panic!("{label}: {other:?}"),
+                    Err(Stop::Consumed(refusal, _)) => panic!("{label}: {refusal:?}"),
+                    Err(Stop::Interrupted) => panic!("{label}: interrupted"),
                     Err(Stop::Failed(failure)) => {
                         assert!(!failure.is_io(), "{label}: {}", failure.to_json());
                         ("rejected", failure.to_json())
@@ -2583,6 +2585,8 @@ fn the_0_1_0_commands_on_listed_pairs() {
                 (if taken { "not taken" } else { "usage" }, json!(text))
             }
             Err(Stop::Refused(other)) => panic!("{args:?}: {other:?}"),
+            Err(Stop::Consumed(refusal, _)) => panic!("{args:?}: {refusal:?}"),
+            Err(Stop::Interrupted) => panic!("{args:?}: interrupted"),
             Err(Stop::Failed(failure)) => (
                 if failure.is_io() { "io" } else { "rejected" },
                 failure.to_json(),
@@ -4326,6 +4330,274 @@ fn copies_keep_the_timecode_as_the_pinned_ffmpeg_does() {
         let copied = bytes("mine.mp4");
         let count = |kind: &[u8; 4]| copied.windows(4).filter(|word| word == kind).count();
         assert_eq!((count(b"vmhd"), count(b"tref")), (copies, kept));
+    }
+}
+
+/// A copy keeps the chapters in a text track as FFmpeg writes it, also those
+/// that only such a track of the source holds.
+#[test]
+fn copies_keep_the_chapters_as_the_pinned_ffmpeg_does() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-copy-chapters");
+    let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect();
+    let run = |args: &[&str], output: &str| {
+        let result = Command::new(&ffmpeg_bin)
+            .args(["-nostdin", "-v", "error"])
+            .args(args)
+            .arg(output)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args:?}: {result:?}");
+    };
+    let list = |chapters: &[(u32, u32, Option<&str>)]| {
+        let mut text = String::from(";FFMETADATA1\n");
+        for (start, end, title) in chapters {
+            text += &format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\n");
+            text += &title.map_or(String::new(), |title| format!("title={title}\n"));
+        }
+        text
+    };
+    let write = |file: &str, text: String| std::fs::write(dir.join(file), text).unwrap();
+    let (one, two, three) = (Some("one"), Some("zw\u{f6}lf"), Some("three"));
+    write(
+        "plain.txt",
+        list(&[(0, 400, one), (400, 1_333, two), (1_333, 1_777, three)]),
+    );
+    write("gaps.txt", list(&[(300, 900, one), (1_200, 1_500, two)]));
+    write("untitled.txt", list(&[(0, 500, None), (500, 1_000, two)]));
+    let mut av = vec!["-f", "lavfi"];
+    av.extend(&audio_inputs);
+    av.extend(["-i", "testsrc2=size=64x48:rate=25:duration=2"]);
+    av.extend(["-f", "lavfi"]);
+    av.extend(&audio_inputs);
+    av.extend(["-i", "sine=frequency=440:sample_rate=48000:duration=2"]);
+    av.extend(["-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p"]);
+    av.extend(["-c:a", "aac"]);
+    run(&av, "av.mp4");
+    let track_only = ["-movflags", "disable_chpl"];
+    let timecode = ["-timecode", "10:00:00:12"];
+    for (chapters, options, output) in [
+        ("plain.txt", &[][..], "both.mp4"),
+        ("plain.txt", &track_only, "track.mp4"),
+        ("gaps.txt", &track_only, "gaps.mp4"),
+        ("untitled.txt", &[], "untitled.mp4"),
+        ("plain.txt", &timecode, "timecode.mp4"),
+        ("plain.txt", &["-map_metadata", "-1"], "nameless.mp4"),
+    ] {
+        let inputs = ["-i", "av.mp4", "-i", chapters, "-map_chapters", "1"];
+        run(
+            &[&inputs[..], &["-map", "0", "-c", "copy"], options].concat(),
+            output,
+        );
+    }
+    // The first chapter ends before the file starts, the next one goes on.
+    let late = ["-itsoffset", "1.25", "-i", "av.mp4", "-i", "plain.txt"];
+    let copy = ["-map_chapters", "1", "-map", "0", "-c", "copy", "-copyts"];
+    run(&[&late[..], &copy].concat(), "late.mp4");
+    let book = ["-i", "track.mp4", "-map", "0:a", "-c", "copy"];
+    run(&[&book[..], &track_only].concat(), "book.m4a");
+    // A list of its own with an empty title among others.
+    let mut stored = std::fs::read(dir.join("untitled.mp4")).unwrap();
+    let references: Vec<_> = (0..stored.len() - 4)
+        .filter(|at| stored[*at..].starts_with(b"chap\0\0\0"))
+        .collect();
+    assert_eq!(references.len(), 2);
+    for at in references {
+        stored[at..at + 4].copy_from_slice(b"free");
+    }
+    std::fs::write(dir.join("listed.mp4"), stored).unwrap();
+
+    let shown = |file: &str| {
+        let entries = "stream=index,codec_type,codec_tag_string,time_base,start_time,duration,nb_frames:\
+                       stream_disposition=default:stream_tags=handler_name,timecode:\
+                       format=start_time,duration:chapter=start_time,end_time:chapter_tags";
+        let result = Command::new(&ffprobe_bin)
+            .args(["-v", "error", "-show_entries", entries, "-of", "compact"])
+            .arg(file)
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{file}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let copy = |input: &str, options: &[&str], output: &str| {
+        let result = Command::new(bin())
+            .args(["ffmpeg", "-v", "error", "-y", "-i", input])
+            .args(options)
+            .args(["-c", "copy", output])
+            .current_dir(&*dir)
+            .env("COREAV_FALLBACK", "none")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{input} {options:?}: {result:?}");
+    };
+    let every: [(&[&str], &str); 3] = [
+        (&["-map", "0:v", "-map", "0:a"], "mp4"),
+        (&["-map", "0:v"], "mp4"),
+        (&["-map", "0:a"], "m4a"),
+    ];
+    let audio = &every[2..];
+    for (input, commands, chapters) in [
+        ("both.mp4", &every[..], 3),
+        ("track.mp4", &every, 3),
+        ("gaps.mp4", &every, 2),
+        ("untitled.mp4", &every, 2),
+        ("listed.mp4", &every, 2),
+        ("nameless.mp4", &every, 3),
+        ("timecode.mp4", &every, 3),
+        ("late.mp4", audio, 2),
+        ("book.m4a", audio, 3),
+        ("av.mp4", &every, 0),
+    ] {
+        for (options, extension) in commands {
+            let theirs = format!("theirs.{extension}");
+            let mine = format!("mine.{extension}");
+            let case = [&["-y", "-i", input], *options, &["-c", "copy"]].concat();
+            run(&case, &theirs);
+            copy(input, options, &mine);
+            let expected = shown(&theirs);
+            assert_eq!(shown(&mine), expected, "{case:?}");
+            let count = expected.lines().filter(|l| l.starts_with("chapter|"));
+            assert_eq!(count.count(), chapters, "{case:?}: {expected}");
+            // A copy of the copy keeps them too.
+            let again = format!("again.{extension}");
+            copy(&mine, options, &again);
+            assert_eq!(shown(&again), expected, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn a_copy_of_a_copy_keeps_chapters_of_hours() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-copy-long-chapters");
+    let run = |command: &mut Command| {
+        let result = command.current_dir(&*dir).output().unwrap();
+        assert!(result.status.success(), "{command:?}: {result:?}");
+        assert!(result.stderr.is_empty(), "{command:?}: {result:?}");
+        result.stdout
+    };
+    let quiet = ["-nostdin", "-v", "error", "-y"];
+    let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect();
+    let mut av = vec!["-f", "lavfi"];
+    av.extend(&audio_inputs);
+    av.extend(["-i", "testsrc2=size=64x48:rate=25:duration=2"]);
+    av.extend(["-f", "lavfi"]);
+    av.extend(&audio_inputs);
+    av.extend(["-i", "sine=frequency=440:sample_rate=48000:duration=2"]);
+    av.extend(["-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p"]);
+    av.extend(["-c:a", "aac", "av.mp4"]);
+    run(Command::new(&ffmpeg_bin).args(quiet).args(av));
+    let shown = |file: &str| {
+        let entries =
+            "stream=codec_tag_string,time_base,nb_frames:chapter=start_time,end_time:chapter_tags";
+        let args = [
+            "-v",
+            "error",
+            "-show_entries",
+            entries,
+            "-of",
+            "compact",
+            file,
+        ];
+        String::from_utf8(run(Command::new(&ffprobe_bin).args(args))).unwrap()
+    };
+    // The last three have as many hours as a long film and as an audiobook.
+    for (count, seconds, map, extension) in [
+        (3, 60, "0", "mp4"),
+        (3, 600, "0", "mp4"),
+        (3, 2_200, "0", "mp4"),
+        (3, 3_600, "0", "mp4"),
+        (20, 1_800, "0", "mp4"),
+        (20, 1_800, "0:a", "m4a"),
+    ] {
+        let mut list = String::from(";FFMETADATA1\n");
+        for n in 0..count {
+            let (start, end) = (n * seconds, (n + 1) * seconds);
+            list += &format!("[CHAPTER]\nTIMEBASE=1/1\nSTART={start}\nEND={end}\ntitle={n}\n");
+        }
+        std::fs::write(dir.join("chapters.txt"), list).unwrap();
+        let source = format!("source.{extension}");
+        let inputs = ["-i", "av.mp4", "-i", "chapters.txt", "-map", map];
+        let options = ["-map_chapters", "1", "-c", "copy", &source];
+        run(Command::new(&ffmpeg_bin)
+            .args(quiet)
+            .args(inputs)
+            .args(options));
+        let first = format!("first.{extension}");
+        let copy = [
+            "ffmpeg", "-v", "error", "-y", "-i", &source, "-c", "copy", &first,
+        ];
+        run(Command::new(bin())
+            .args(copy)
+            .env("COREAV_FALLBACK", "none"));
+        let expected = shown(&source);
+        assert_eq!(shown(&first), expected, "{count} of {seconds} s");
+        assert_eq!(expected.matches("chapter|").count(), count);
+        let every = ["-i", &first, "-map", "0", "-c", "copy", "second.mp4"];
+        run(Command::new(&ffmpeg_bin).args(quiet).args(every));
+        // It writes the mapped track once more, as data of another kind.
+        let mut second = shown("second.mp4");
+        if let Some(at) = second.find("stream|codec_tag_string=gpmd") {
+            let end = second[at..].find('\n').unwrap();
+            second.replace_range(at..=at + end, "");
+        }
+        assert_eq!(second, expected, "{count} of {seconds} s");
+    }
+}
+
+#[test]
+fn a_copy_without_the_chapters_of_a_track_over_the_limits_says_so() {
+    let Some((ffmpeg_bin, _)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-copy-too-many-chapters");
+    let audio_inputs: Vec<&str> = include_str!("../../../scripts/oracle-audio-args.txt")
+        .split_whitespace()
+        .collect();
+    for (count, warned) in [(0, false), (10_000, false), (10_001, true)] {
+        let mut list = String::from(";FFMETADATA1\n");
+        for n in 0..count {
+            let end = n + 1;
+            list += &format!("[CHAPTER]\nTIMEBASE=1/10000\nSTART={n}\nEND={end}\ntitle=x\n");
+        }
+        std::fs::write(dir.join("chapters.txt"), list).unwrap();
+        let made = Command::new(&ffmpeg_bin)
+            .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi"])
+            .args(&audio_inputs)
+            .args(["-i", "sine=duration=1", "-i", "chapters.txt"])
+            .args(["-c:a", "aac", "-movflags", "disable_chpl", "source.m4a"])
+            .current_dir(&*dir)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        for output in ["copy.m4a", "copy.mp4"] {
+            for level in ["warning", "error"] {
+                let result = Command::new(bin())
+                    .args(["ffmpeg", "-v", level, "-y", "-i", "source.m4a"])
+                    .args(["-c", "copy", output])
+                    .current_dir(&*dir)
+                    .env("COREAV_FALLBACK", "none")
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{result:?}");
+                let message = String::from_utf8_lossy(&result.stderr);
+                assert_eq!(
+                    message.contains("the chapters are not in the output"),
+                    warned && level == "warning",
+                    "{count} into {output}: {message}"
+                );
+            }
+        }
     }
 }
 

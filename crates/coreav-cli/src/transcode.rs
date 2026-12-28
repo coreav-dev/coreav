@@ -129,6 +129,9 @@ pub struct Request {
     pub start: Option<coreav_transcode::OutputStart>,
     /// Where the output ends, before the source's end.
     pub limit: Option<coreav_transcode::OutputLimit>,
+    /// The rate and places of the frames of a Matroska source, instead of
+    /// their own times; only `coreav ffmpeg` asks.
+    pub numbered: Option<coreav_transcode::Numbered>,
     /// Optional metadata bitrate for MP4-sourced copied AAC, MP3 and Opus.
     /// `None` preserves metadata rather than normalizing from the source clock.
     pub copied_audio_bit_rate: Option<coreav_isobmff_write::CopiedAudioBitRate>,
@@ -266,6 +269,7 @@ pub fn make<S: Source>(
         aac_mp4_tail: request.aac_mp4_tail,
         start: request.start,
         limit: request.limit,
+        numbered: request.numbered.clone(),
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
         x264: request.x264.clone(),
@@ -308,6 +312,62 @@ pub fn make<S: Source>(
         eprintln!("coreav-diagnostic-decoder-host: {isolation}");
     }
     Ok(document(&summary))
+}
+
+fn raw_options(request: &Request) -> TranscodeOptions {
+    TranscodeOptions {
+        rate: match (request.bitrate, request.crf) {
+            (Some(kbps), _) => RateControl::Bitrate(kbps),
+            (None, crf) => RateControl::Crf(crf.unwrap_or(23.0)),
+        },
+        preset: request.preset.clone(),
+        keyint: request.keyint,
+        constraints: request.constraints,
+        encoder: request.encoder.choice(),
+        x264: request.x264.clone(),
+        ffmpeg: request.ffmpeg.clone(),
+        threads: request.threads,
+        timeout: Duration::from_secs(request.timeout),
+        ..TranscodeOptions::default()
+    }
+}
+
+/// Checks that [`make_raw`] takes the frames and the request, without reading.
+pub(crate) fn check_raw(
+    request: &Request,
+    video: coreav_transcode::RawVideo,
+) -> Result<(), WriteFailure> {
+    video.check(&raw_options(request)).map_err(failure)
+}
+
+/// Encodes `first` and the raw frames after it in `input` as [`make`] encodes
+/// a source.
+pub(crate) fn make_raw(
+    request: &Request,
+    this: &Path,
+    video: coreav_transcode::RawVideo,
+    first: Vec<u8>,
+    input: &mut dyn std::io::Read,
+    output: &Path,
+    out: &mut dyn std::io::Write,
+) -> Result<coreav_transcode::RawSummary, WriteFailure> {
+    let launcher = ExecLauncher {
+        command: WorkerCommand {
+            program: this.to_path_buf(),
+            args: request.strict_safe.entry(EXEC_ARG),
+        },
+    };
+    coreav_transcode::encode_raw(
+        first,
+        input,
+        video,
+        &raw_options(request),
+        vec![crate::ffmpeg::raw_audio::encoder_metadata()],
+        Some(&launcher),
+        output,
+        out,
+    )
+    .map_err(failure)
 }
 
 /// Reads source rates within the transcode budget and returns the time

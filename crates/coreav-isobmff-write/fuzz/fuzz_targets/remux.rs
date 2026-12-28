@@ -10,7 +10,9 @@ use coreav_isobmff::{
     Allowlist, Budget, BufferedSource, Limits, Packet, Rational, SliceSource, Source, TrackKind,
     probe,
 };
-use coreav_isobmff_write::{OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4};
+use coreav_isobmff_write::{
+    Chapter, OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4,
+};
 use libfuzzer_sys::fuzz_target;
 
 fn packets(data: &[u8], limits: &Limits, stream_index: Option<usize>, nth: usize) -> Vec<Packet> {
@@ -66,6 +68,14 @@ fuzz_target!(|data: &[u8]| {
                 stream: 0,
                 timecode: Timecode::parse("01:00:00;02", Rational::from_int(30))
                     .expect("a timecode"),
+            })
+            .into_iter()
+            .collect(),
+        chapters: (choice & 32 != 0)
+            .then(|| Chapter {
+                start_ns: 0,
+                end_ns: 1_500_000_000,
+                title: "chapter".into(),
             })
             .into_iter()
             .collect(),

@@ -74,6 +74,9 @@ pub enum TrackMedia {
     },
     /// A QuickTime timecode track (handler `tmcd`, `nmhd`).
     Timecode,
+    /// A QuickTime text track with the chapters of the others (handler
+    /// `text`, `gmhd`).
+    Chapters,
 }
 
 /// A box written into the output as given: its type and payload. The
@@ -359,6 +362,16 @@ impl Muxer {
         Ok(())
     }
 
+    /// Adds to `track` a reference of this type to the track `to`.
+    pub(crate) fn refer(&mut self, track: usize, kind: [u8; 4], to: usize) -> Result<(), Error> {
+        self.open()?;
+        let id = u32::try_from(to).ok().and_then(|i| i.checked_add(1));
+        let id = id.ok_or_else(overflow)?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        refer(&mut t.header.boxes, kind, id);
+        Ok(())
+    }
+
     /// Sets the boxes written at the end of a track's sample table box.
     pub fn set_sample_table_boxes(
         &mut self,
@@ -535,11 +548,12 @@ impl Muxer {
         }
         self.written = true;
         for track in &mut self.tracks {
-            if track.header.media == TrackMedia::Timecode {
-                // Its one sample comes first, before any priming: as many
-                // seconds ahead in every clock, so that several keep the
-                // order of their tracks.
-                track.tables.decode_start = -(i64::from(track.header.timescale) << 31);
+            if matches!(
+                track.header.media,
+                TrackMedia::Timecode | TrackMedia::Chapters
+            ) {
+                // Its samples come before any priming.
+                track.tables.decode_start = crate::chapters::first(track.header.timescale);
             } else if self.chunking == Chunking::Packets {
                 track.tables.decode_start = crate::moov::edited_decode_start(
                     &track.header.edits,
@@ -598,8 +612,12 @@ impl Muxer {
                         volume,
                     },
                 ),
-                TrackMedia::Timecode => (
-                    Media::Timecode,
+                TrackMedia::Timecode | TrackMedia::Chapters => (
+                    if h.media == TrackMedia::Timecode {
+                        Media::Timecode
+                    } else {
+                        Media::Chapters
+                    },
                     TrackFlags {
                         flags: h.flags,
                         layer: h.layer,
@@ -679,6 +697,18 @@ impl Muxer {
             Ties::SmallerFirst
         };
         interleave(&tables, ties, |track, chunk| f(track, chunk.samples))
+    }
+}
+
+/// Adds a reference to the track `id` to the one `tref` box of `boxes`.
+pub(crate) fn refer(boxes: &mut Vec<RawBox>, kind: [u8; 4], id: u32) {
+    let mut reference = [&[0, 0, 0, 12][..], &kind, &id.to_be_bytes()].concat();
+    match boxes.iter_mut().find(|b| b.kind.0 == *b"tref") {
+        Some(references) => references.payload.append(&mut reference),
+        None => boxes.push(RawBox {
+            kind: FourCc(*b"tref"),
+            payload: reference,
+        }),
     }
 }
 

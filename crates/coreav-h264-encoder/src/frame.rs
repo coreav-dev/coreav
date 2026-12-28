@@ -89,10 +89,10 @@ pub(crate) struct Reference {
 
 /// Where [`Reference::luma`] finds one block's samples for each vector.
 pub(super) struct LumaOffsets<'a> {
-    origin: [i32; 2],
-    last: [i32; 2],
+    pub(super) origin: [i32; 2],
+    pub(super) last: [i32; 2],
     stride: usize,
-    quarter: &'a [[Range<usize>; 2]; 16],
+    pub(super) quarter: &'a [[Range<usize>; 2]; 16],
 }
 
 impl LumaOffsets<'_> {
