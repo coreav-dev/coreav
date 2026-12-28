@@ -11,7 +11,7 @@ MODES = {  # threads, encoders at once, busy loops, qps, arms, rounds
 }
 (out / 'host.txt').write_text(subprocess.run('nproc; lscpu | grep -E "Model name|Thread|L3"', shell=True, capture_output=True, text=True).stdout)
 print((out / 'host.txt').read_text(), flush=True)
-want = {}
+want, coded = {}, set()
 rng = random.Random(int.from_bytes(os.urandom(4), 'big'))
 rows = open(out / 'runs.jsonl', 'w')
 for r in range(30):
@@ -36,7 +36,8 @@ for r in range(30):
                     assert not any(p.returncode for p in ps)
                     for i in range(copies):
                         d = hashlib.sha256(Path(f'/tmp/o{i}.h264').read_bytes()).hexdigest()
-                        assert want.setdefault((label, q, arm), d) == d, (label, q, arm, mode)
+                        assert want.setdefault((label, q), d) == d, (label, q, arm, mode)
+                        coded.add(arm)
                     rows.write(json.dumps(dict(mode=mode, cell=f'{label}{q}', arm=arm, r=r, enc=sum(secs) / len(secs), wall=wall,
                                                cpu=after[2] + after[3] - before[2] - before[3])) + '\n')
         for p in busy:
@@ -44,3 +45,5 @@ for r in range(30):
             p.wait()
     rows.flush()
     print('round', r, flush=True)
+(out / 'streams.json').write_text(json.dumps({'arms': sorted(coded), 'streams': {f'{l}{q}': d for (l, q), d in want.items()}}))
+print('streams identical over', sorted(coded))
