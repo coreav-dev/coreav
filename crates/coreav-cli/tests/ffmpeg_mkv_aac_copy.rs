@@ -249,6 +249,23 @@ fn aac_copy_is_exactly_clocked_or_preserved_fallback() {
     }
 }
 
+/// A native remux of H.264 from Matroska with the brands of `coreav ffmpeg`:
+/// `avc1` before `mp41`, and chunk offsets four bytes further on.
+fn with_avc1_brand(native: &[u8]) -> Vec<u8> {
+    let head = b"\0\0\0\x1cftypisom\0\0\x02\0isomiso2mp41";
+    let rest = native.strip_prefix(head).unwrap();
+    let mut file = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41".to_vec();
+    file.extend_from_slice(rest);
+    let word = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let table = file.windows(4).position(|kind| kind == b"stco").unwrap();
+    for chunk in 0..word(&file, table + 8) as usize {
+        let at = table + 12 + 4 * chunk;
+        let moved = word(&file, at) + 4;
+        file[at..at + 4].copy_from_slice(&moved.to_be_bytes());
+    }
+    file
+}
+
 #[test]
 fn unselected_aac_and_iso_copy_keep_their_native_paths() {
     let oracle = test_oracle::require();
@@ -313,7 +330,7 @@ fn unselected_aac_and_iso_copy_keep_their_native_paths() {
         );
         assert_eq!(
             std::fs::read(&actual).unwrap(),
-            std::fs::read(&native).unwrap()
+            with_avc1_brand(&std::fs::read(&native).unwrap())
         );
     }
     let refused = dir.join("av-refused.mp4");
