@@ -1,7 +1,7 @@
-"""Every integration test file runs at least one test in CI.
+"""Every integration test that isn't ignored runs in CI.
 
-A file behind `#![cfg(feature = "...")]` also builds without the feature. It then
-reports 0 tests, and the job passes."""
+A test behind `cfg(feature = "...")` isn't there in a build without the feature.
+The job then passes without it, also when it was the last test of its file."""
 import collections
 import fnmatch
 import json
@@ -16,7 +16,7 @@ AUTOMATIC = ('pull_request', 'merge_group', 'push', 'schedule')
 SYSTEMS = {'ubuntu': 'linux', 'macos': 'macos', 'windows': 'windows'}
 SELECTORS = ('--lib', '--bins', '--bin', '--doc', '--examples', '--example', '--benches', '--bench')
 VALUES = ('--target', '--target-dir', '--profile', '--message-format', '-j', '--jobs', '--color', '--test-threads')
-# Files that no `cargo test` command of a workflow names, each with the reason.
+# Files whose tests no `cargo test` command of a workflow names, each with the reason.
 EXCEPTIONS = {
     'crates/coreav-frame/tests/speed.rs': 'measures time; run by hand',
     'crates/coreav-thumbnail/tests/speed.rs': 'measures time; run by hand',
@@ -131,52 +131,64 @@ def holds(condition, features, system):
 
 
 def tests(source):
-    """The names of a file's tests and whether each is ignored."""
-    for found in re.finditer(r'((?:^\s*#\[.*\]\s*\n|^\s*///.*\n)+)\s*(?:async )?fn (\w+)', source, re.M):
-        if '#[test]' in found[1]:
-            yield found[2], '#[ignore' in found[1]
+    """A file's tests: the name, whether it is ignored and its `cfg` predicates."""
+    for found in re.finditer(r'((?:^[ \t]*#\[(?:[^\[\]]|\[[^\]]*\])*\][ \t]*\n|^[ \t]*//.*\n)+)[ \t]*(?:async )?fn (\w+)',
+                             source, re.M):
+        attributes = re.sub(r'^[ \t]*//.*\n', '', found[1], flags=re.M)
+        if '#[test]' in attributes:
+            yield found[2], '#[ignore' in attributes, re.findall(r'#\[cfg\((.*?)\)\]', attributes, re.S)
 
 
-def runs(path, source, manifest, command, needs_oracle):
-    """Whether `command` runs a test of the file at `path`."""
+def ran(path, source, manifest, command, needs_oracle):
+    """The tests of the file at `path` that `command` runs."""
     target = path.stem
     package = manifest['package']['name']
     if not (package in command.packages or path.parents[1].name in command.packages
             or command.workspace and not command.packages):
-        return False
+        return set()
     if not any(fnmatch.fnmatch(target, chosen) for chosen in command.targets):
-        return False
+        return set()
     entry = next((t for t in manifest.get('test', []) if t['name'] == target), {})
     features = enabled(manifest, command)
     if not set(entry.get('required-features', [])) <= features:
-        return False
-    conditions = re.findall(r'^#!\[cfg\((.*?)\)\]\s*$', source, re.M | re.S)
-    if not any(all(holds(c, features, system) for c in conditions) for system in command.systems):
-        return False
+        return set()
+    whole = re.findall(r'^#!\[cfg\((.*?)\)\]\s*$', source, re.M | re.S)
+    on = [system for system in command.systems if all(holds(c, features, system) for c in whole)]
     if entry.get('harness') is False:
-        return True
-    return any((not ignored if not command.ignored else ignored or command.ignored == '--include-ignored')
-               and (not command.filters or any(f.split('::')[-1] in name for f in command.filters))
-               and not any(skip in name for skip in command.skips)
-               and (command.oracle or name not in needs_oracle)
-               for name, ignored in tests(source))
+        return {'main'} if on else set()
+    return {name for name, ignored, conditions in tests(source)
+            if any(all(holds(c, features, system) for c in conditions) for system in on)
+            and (not ignored if not command.ignored else ignored or command.ignored == '--include-ignored')
+            and (not command.filters or any(f.split('::')[-1] in name for f in command.filters))
+            and not any(skip in name for skip in command.skips)
+            and (command.oracle or name not in needs_oracle)}
 
 
 def unrun(files, all_commands):
-    """The test files that no command runs a test of."""
+    """The test files that no command runs a test of, and the single tests that
+    none runs in the others. Ignored tests count only for their file."""
     out = []
     # scripts/oracle_free.py leaves these tests out.
     needs_oracle = json.loads((ROOT / 'test-support/oracle-dependent.json').read_text())
     for path in files:
-        named = needs_oracle.get(str(path.relative_to(ROOT)), [])
+        file = str(path.relative_to(ROOT))
         manifest = tomllib.loads((path.parents[1] / 'Cargo.toml').read_text())
         source = path.read_text()
-        if not any(runs(path, source, manifest, command, named) for command in all_commands):
-            out.append(str(path.relative_to(ROOT)))
+        found = set().union(*(ran(path, source, manifest, command, needs_oracle.get(file, []))
+                              for command in all_commands))
+        if not found:
+            out.append(file)
+        elif found != {'main'}:
+            out += [f'{file}: {name}' for name, ignored, _ in tests(source) if not ignored and name not in found]
     return out
 
 
-class EveryTestFileRuns(unittest.TestCase):
+def files(missing):
+    """The whole files of what `unrun` returns."""
+    return [ROOT / entry for entry in missing if ': ' not in entry]
+
+
+class EveryTestRuns(unittest.TestCase):
     def setUp(self):
         self.files = sorted(ROOT.glob('crates/*/tests/*.rs'))
         self.commands = [command for workflow in sorted((ROOT / '.github/workflows').glob('*.yml'))
@@ -197,7 +209,7 @@ class EveryTestFileRuns(unittest.TestCase):
             for event in 'pull_request', 'workflow_dispatch':
                 text = f'on:\n  {event}:\njobs:\n  one:\n    runs-on: {image}\n    steps:\n      - run: {line}\n'
                 expected = missing if event == 'pull_request' else [path]
-                self.assertEqual(unrun([path], list(commands(text))), [str(p.relative_to(ROOT)) for p in expected], text)
+                self.assertEqual(files(unrun([path], list(commands(text)))), expected, text)
 
     def test_a_job_started_by_hand_and_tests_left_out_without_ffmpeg_do_not_count(self):
         path = ROOT / 'crates/coreav-cli/tests/ffmpeg_gop.rs'
@@ -206,16 +218,23 @@ class EveryTestFileRuns(unittest.TestCase):
                                            ('always()', 'python3 -I scripts/oracle_free.py ', [path])):
             text = (f'on:\n  pull_request:\njobs:\n  one:\n    if: {condition}\n    runs-on: ubuntu-24.04\n    steps:\n'
                     f'      - run: {prefix}cargo test -p coreav-cli --features native-h264,aac\n')
-            self.assertEqual(unrun([path], list(commands(text))), [str(p.relative_to(ROOT)) for p in missing], text)
+            self.assertEqual(files(unrun([path], list(commands(text)))), missing, text)
 
-    def test_every_test_file_runs_in_a_workflow(self):
+    def test_a_single_test_without_its_feature_is_named(self):
+        path = ROOT / 'crates/coreav-cli/tests/ffmpeg_matroska.rs'
+        text = ('on: [pull_request]\njobs:\n  one:\n    runs-on: ubuntu-24.04\n    steps:\n'
+                '      - run: cargo test -p coreav-cli --features native-h264\n')
+        self.assertEqual(unrun([path], list(commands(text))), [
+            f'{path.relative_to(ROOT)}: audio_replacements_keep_sample_exact_priming_and_padding_in_matroska'])
+
+    def test_every_test_runs_in_a_workflow(self):
         self.assertGreater(len(self.files), 100)
         self.assertGreater(len(self.commands), 50)
         missing = unrun(self.files, self.commands)
         self.assertEqual(
             [path for path in missing if path not in EXCEPTIONS], [],
-            'No workflow runs a test of these files. Name each with --test in a `cargo test` command'
-            ' that turns on the features its #![cfg(...)] asks for.')
+            'No workflow runs these files or tests. Name the file with --test in a `cargo test` command'
+            ' that turns on the features its #![cfg(...)] and the #[cfg(...)] of the test ask for.')
         self.assertEqual([path for path in EXCEPTIONS if path not in missing], [], 'These run now; remove the exceptions.')
 
 
