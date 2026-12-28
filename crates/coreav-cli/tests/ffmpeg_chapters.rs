@@ -258,3 +258,106 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Chapters never decide that a command is native: one that goes to FFmpeg for
+/// a file without them does for the same file with them.
+#[test]
+fn what_goes_to_ffmpeg_without_chapters_goes_there_with_them() {
+    let pin = test_oracle::require();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("refused-chapters-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let audio_inputs = include_str!("../../../scripts/oracle-audio-args.txt");
+    let make = |args: &str| {
+        let result = Command::new(pin.ffmpeg())
+            .args(["-nostdin", "-v", "error"])
+            .args(args.split_whitespace())
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args}: {result:?}");
+    };
+    // The reason why a command is not native.
+    let refusal = |input: &str, options: &str, output: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-y", "-i", input])
+            .args(options.split_whitespace())
+            .arg(output)
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "off")
+            .env("COREAV_FFMPEG", pin.ffmpeg())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        match result.status.code() {
+            Some(0) => None,
+            Some(4) => Some(stderr.lines().next().unwrap().to_owned()),
+            _ => panic!("{input} {options}: {stderr}"),
+        }
+    };
+    std::fs::write(
+        dir.join("list.txt"),
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=600\ntitle=one\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=600\nEND=1500\ntitle=two\n",
+    )
+    .unwrap();
+    make(&format!(
+        "-f lavfi {audio_inputs} -i testsrc2=size=64x48:rate=25:duration=2 \
+         -f lavfi {audio_inputs} -i sine=frequency=440:sample_rate=48000:duration=2 \
+         -c:v libx264 -g 25 -threads:v 1 -pix_fmt yuv420p -c:a aac both.mp4"
+    ));
+    make("-i both.mp4 -an -c copy video.mp4");
+    let mut refused = Vec::new();
+    for source in ["both", "video"] {
+        for start in ["0", "0.7"] {
+            for (flags, output) in [
+                ("", "mkv"),
+                ("", "mp4"),
+                ("-movflags frag_keyframe", "mp4"),
+                ("-movflags frag_keyframe+empty_moov", "mp4"),
+                ("-movflags frag_keyframe+empty_moov+delay_moov", "mp4"),
+                (
+                    "-movflags frag_keyframe+empty_moov+default_base_moof",
+                    "mp4",
+                ),
+            ] {
+                let input = format!("-itsoffset {start} -i {source}.mp4");
+                let options = format!("-map 0 -c copy -copyts {flags} -y");
+                make(&format!("{input} {options} without.{output}"));
+                make(&format!(
+                    "{input} -i list.txt {options} -map_chapters 1 with.{output}"
+                ));
+                for (command, to) in [
+                    ("-c copy", "mp4"),
+                    ("-map 0:v -c copy", "mp4"),
+                    ("-map 0 -c copy", "mp4"),
+                    ("-t 1 -c copy", "mp4"),
+                    ("-ss 1 -c copy", "mp4"),
+                    ("-i both.mp4 -map 0:v -map 1:a -c copy", "mp4"),
+                    ("-c:v copy -c:a aac", "mp4"),
+                    ("-c:v libx264 -an", "mp4"),
+                    ("-map 0:a? -c:a aac", "m4a"),
+                ] {
+                    if source == "video" && to == "m4a" {
+                        continue;
+                    }
+                    let [without, with] = ["without", "with"].map(|name| {
+                        refusal(&format!("{name}.{output}"), command, &format!("out.{to}"))
+                    });
+                    let case = format!("{source} from {start} s, {flags} {output}: {command}");
+                    if let Some(reason) = without {
+                        assert!(with.is_some(), "{case}: {reason}");
+                        refused.push(reason);
+                    }
+                }
+            }
+        }
+    }
+    for reason in [
+        "an origin of a fragmented source",
+        "does not start at time 0",
+    ] {
+        assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

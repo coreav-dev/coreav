@@ -840,7 +840,12 @@ pub(super) fn probe<S: Source>(
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
-        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .zip(&movie.tracks)
+        .map(|((&(kind, timescale, read, duration), start), track)| {
+            // The start of an unread chapter track counts for no command.
+            let start = start.filter(|_| read.is_some() || !chapter_data(movie, track));
+            (kind, timescale, start, duration)
+        })
         .collect();
     if copied != spans {
         report.copy_timing = Some(super::CopyTiming {

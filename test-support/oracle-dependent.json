@@ -103,7 +103,8 @@
     "nonidentity_and_copy_audio_options_preserve_destinations"
   ],
   "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
-    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does"
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does",
+    "what_goes_to_ffmpeg_without_chapters_goes_there_with_them"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",
