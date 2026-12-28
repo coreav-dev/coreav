@@ -35,7 +35,7 @@ fn admit(command: &Command) -> Result<(), Refusal> {
     if !command.more_inputs.is_empty() {
         return Err(Refusal::not_native("raw video input beside another input"));
     }
-    if command.null || command.muxer != Muxer::Mp4 || command.hls.is_some() {
+    if command.muxer != Muxer::Mp4 || command.hls.is_some() {
         return Err(Refusal::not_native(
             "raw video input with other than an MP4 output",
         ));
