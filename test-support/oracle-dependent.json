@@ -156,6 +156,7 @@
     "a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames",
     "a_seek_reads_the_time_of_a_segment_index_from_the_start_of_the_edit",
     "a_seek_to_0_starts_at_the_pinned_ffmpegs_keyframe",
+    "a_seek_whose_keyframe_is_not_certain_is_left_as_it_was",
     "a_seek_writes_no_frame_shown_before_its_keyframe",
     "a_short_fragmented_file_keeps_a_lower_rate_as_the_pinned_ffmpeg_does",
     "a_slow_stated_matroska_rate_is_not_believed",

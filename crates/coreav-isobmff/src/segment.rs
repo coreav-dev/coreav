@@ -164,11 +164,14 @@ impl IndexedRange {
 /// index whose last reference ends where the file does, or where a closing
 /// `mfra` box starts, and then reads no fragment to look for its times, except
 /// the first of the file.
+///
+/// `None` where it may go by something else: a reference holds several
+/// fragments, or a sample group states which samples are sync samples.
 pub fn indexed_ranges<S: Source>(
     source: &mut S,
     track_id: u32,
     limits: &Limits,
-) -> Result<Vec<IndexedRange>, Error> {
+) -> Result<Option<Vec<IndexedRange>>, Error> {
     let len = source.len()?;
     let mut work = Work::new(limits);
     let mut indexes: Vec<SegmentIndex> = Vec::new();
@@ -184,7 +187,7 @@ pub fn indexed_ranges<S: Source>(
                 indexes.clear();
                 retained = 0;
             }
-            b"mdat" if !found => return Ok(Vec::new()),
+            b"mdat" if !found => break,
             b"mdat" => media = true,
             b"sidx" => {
                 let payload =
@@ -229,14 +232,80 @@ pub fn indexed_ranges<S: Source>(
             let bytes = reference.offset..end;
             let time = Rational::new(ticks, index.timescale.into());
             let time = time.ok_or(Error::Overflow { offset: at })?;
-            if media || !bytes.contains(&at) {
-                ranges.push(IndexedRange { bytes, time });
-            }
+            ranges.push(IndexedRange { bytes, time });
             ticks = ticks.saturating_add(reference.duration.into());
         }
     }
     ranges.sort_by_key(|range| range.bytes.start);
-    Ok(ranges)
+    if holds_sync_group(source, 0, len, 0, &mut work)? || shared(source, &ranges, &mut work)? {
+        return Ok(None);
+    }
+    ranges.retain(|range| media || !range.bytes.contains(&at));
+    Ok(Some(ranges))
+}
+
+/// Whether one of `ranges` holds several fragments.
+fn shared<S: Source>(
+    source: &mut S,
+    ranges: &[IndexedRange],
+    work: &mut Work,
+) -> Result<bool, Error> {
+    let len = source.len()?;
+    let mut last = None;
+    let mut at = ranges.first().map_or(len, |range| range.bytes.start);
+    while at < len {
+        let header = read_header(source, at, len)?;
+        work.add(1)?;
+        if header.kind.0 == *b"moof" {
+            let range = IndexedRange::holding(ranges, at).map(|range| range.bytes.start);
+            if range.is_some() && range == last {
+                return Ok(true);
+            }
+            last = range;
+        }
+        at = header.end();
+    }
+    Ok(false)
+}
+
+/// Whether the boxes from `at` to `end` hold a `sync` sample group
+/// (ISO/IEC 14496-15), in a track or in a fragment.
+fn holds_sync_group<S: Source>(
+    source: &mut S,
+    mut at: u64,
+    end: u64,
+    depth: usize,
+    work: &mut Work,
+) -> Result<bool, Error> {
+    // moov, trak, mdia, minf and stbl, or moof and traf.
+    const NESTED: [&[&[u8; 4]]; 5] = [
+        &[b"moov", b"moof"],
+        &[b"trak", b"traf"],
+        &[b"mdia"],
+        &[b"minf"],
+        &[b"stbl"],
+    ];
+    let nested = NESTED.get(depth).copied().unwrap_or_default();
+    while at < end {
+        let header = read_header(source, at, end)?;
+        work.add(1)?;
+        let kind = &header.kind.0;
+        let start = header.payload_offset();
+        let found = if nested.contains(&kind) {
+            holds_sync_group(source, start, header.end(), depth + 1, work)?
+        } else if matches!(kind, b"sgpd" | b"sbgp") && header.payload_len() >= 8 {
+            let mut fields = [0; 8];
+            source.read_exact_at(start, &mut fields)?;
+            fields.ends_with(b"sync")
+        } else {
+            false
+        };
+        if found {
+            return Ok(true);
+        }
+        at = header.end();
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -374,12 +443,14 @@ mod tests {
 
     #[test]
     fn an_index_up_to_the_end_of_the_file_gives_times() {
-        let fragment = [boxed(b"moof", &[0; 4]), boxed(b"mdat", &[0; 12])].concat();
+        let fragment = [boxed(b"moof", &[]), boxed(b"mdat", &[0; 16])].concat();
         let start = [boxed(b"ftyp", &[0; 8]), boxed(b"moov", &[0; 8])].concat();
-        let ranges = |parts: &[&[u8]], track| {
+        let read = |parts: &[&[u8]], track| {
             let file = [&[&start[..]], parts].concat().concat();
-            let found = indexed_ranges(&mut SliceSource::new(&file), track, &Limits::default());
-            let found = found.unwrap().into_iter();
+            indexed_ranges(&mut SliceSource::new(&file), track, &Limits::default()).unwrap()
+        };
+        let ranges = |parts: &[&[u8]], track| {
+            let found = read(parts, track).unwrap().into_iter();
             found
                 .map(|r| {
                     (
@@ -405,6 +476,9 @@ mod tests {
         assert_eq!(ranges(&[&indexed(0, &[32, 32]), &three], 7), []);
         let nested = indexed(0, &[32, 0x8000_0020, 32]);
         assert_eq!(ranges(&[&nested, &three], 7), []);
+        // A reference to two fragments, the first one too.
+        assert_eq!(read(&[&indexed(0, &[32, 64]), &three], 7), None);
+        assert_eq!(read(&[&indexed(0, &[64, 32]), &three], 7), None);
         // One for each fragment: only the last ends where the file does.
         let (one, two) = (indexed(0, &[32]), indexed(90_000, &[32]));
         let at = (start.len() + one.len() + 32 + two.len()) as u64;
@@ -420,6 +494,7 @@ mod tests {
         let file = [&start[..], &later, &first, &three].concat();
         let limits = Limits::default();
         let found = indexed_ranges(&mut SliceSource::new(&file), 7, &limits).unwrap();
+        let found = found.unwrap();
         let time = |offset| {
             let range = IndexedRange::holding(&found, offset)?;
             Some(range.time.num / i128::from(range.time.den))
@@ -438,6 +513,24 @@ mod tests {
                 ..
             })
         ));
+        // A sample group for sync samples, in the track or in a fragment.
+        let group = |kind: &[u8; 4]| {
+            let payload = [&[0; 4], &kind[..], &[0; 4]].concat();
+            [boxed(b"sgpd", &payload), boxed(b"sbgp", &payload)]
+        };
+        for (kind, stated) in [(b"sync", true), (b"roll", false)] {
+            for of in group(kind) {
+                let table = ["stbl", "minf", "mdia", "trak", "moov"];
+                let track = table.iter().fold(of.clone(), |inner: Vec<u8>, kind| {
+                    boxed(kind.as_bytes().try_into().unwrap(), &inner)
+                });
+                let part = boxed(b"moof", &boxed(b"traf", &of));
+                let media = boxed(b"mdat", &[0; 12]);
+                assert_eq!(read(&[&track, &media], 7).is_none(), stated);
+                assert_eq!(read(&[&media, &track], 7).is_none(), stated);
+                assert_eq!(read(&[&fragment, &part, &media], 7).is_none(), stated);
+            }
+        }
         for end in 0..three.len() {
             let file = [&start[..], &whole, &three[..end]].concat();
             let cut = indexed_ranges(&mut SliceSource::new(&file), 7, &Limits::default());
