@@ -1,27 +1,36 @@
-//! Raw `rgb24` frames from a pipe or a file, encoded with `libx264`
-//! (`docs/design/transcode.md`, "Raw RGB input").
+//! Raw `rgb24` frames from a pipe or a file, and numbered PNG files, encoded
+//! with `libx264` (`docs/design/transcode.md`, "Raw RGB input" and "Numbered
+//! PNG files").
 
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use coreav_thumbnail::PngImage;
 use coreav_transcode::encoder::FrameRate;
-use coreav_transcode::{RawVideo, read_frame};
+use coreav_transcode::{RawSummary, RawVideo, read_frame};
 
-use super::args::{self, Codec, Command, Muxer, Spec};
+use super::args::{self, Codec, Command, Demuxer, Muxer, PngFiles, Spec};
 use super::{Refusal, Stop, TranscodeJob, encode};
 use crate::error::Failure;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
 use crate::interrupt;
 use crate::output::{self, WriteFailure};
+use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use crate::transcode;
 
 /// A pipe can stay open far longer than a file takes to encode, and what was
 /// read from it cannot be handed to FFmpeg.
 const LIMIT: Duration = Duration::from_secs(7 * 24 * 3_600);
+
+/// Most bytes of a PNG file, and of the samples in it.
+const MAX_PNG: u64 = 512 << 20;
+
+/// Numbers from the first allowed one on that the first file can have.
+const FIRST_NUMBERS: usize = 5;
 
 /// Refuses what the encode of raw frames does not take of the options that
 /// [`args::parse`] lets through.
@@ -38,11 +47,13 @@ fn admit(command: &Command) -> Result<(), Refusal> {
         ));
     }
     if !command.more_inputs.is_empty() {
-        return Err(Refusal::not_native("raw video input beside another input"));
+        return Err(Refusal::not_native(
+            "raw video or PNG input beside another input",
+        ));
     }
     if command.muxer != Muxer::Mp4 || command.hls.is_some() {
         return Err(Refusal::not_native(
-            "raw video input with other than an MP4 output",
+            "raw video or PNG input with other than an MP4 output",
         ));
     }
     if !command
@@ -51,12 +62,12 @@ fn admit(command: &Command) -> Result<(), Refusal> {
         .all(|(spec, codec)| *codec == Codec::Libx264 && video(spec))
     {
         return Err(Refusal::not_native(
-            "raw video input with another codec than libx264",
+            "raw video or PNG input with another codec than libx264",
         ));
     }
     if command.encoding.pixel_format.as_deref() != Some("yuv420p") {
         return Err(Refusal::not_native(
-            "raw rgb24 input without -pix_fmt yuv420p after it (ffmpeg would encode 4:4:4)",
+            "raw rgb24 or PNG input without -pix_fmt yuv420p after it (ffmpeg would encode 4:4:4)",
         ));
     }
     Ok(())
@@ -64,11 +75,7 @@ fn admit(command: &Command) -> Result<(), Refusal> {
 
 /// Encodes the frames of the command's input. Everything that can be refused
 /// is, before the first byte of a pipe is read.
-pub(super) fn write(
-    command: &Command,
-    video: args::RawVideo,
-    strict_safe: StrictSafe,
-) -> Result<serde_json::Value, Stop> {
+pub(super) fn write(command: &Command, strict_safe: StrictSafe) -> Result<serde_json::Value, Stop> {
     admit(command)?;
     encode::preflight(command, strict_safe)?;
     let job = TranscodeJob {
@@ -90,23 +97,30 @@ pub(super) fn write(
         timeout: LIMIT.as_secs(),
         ..encode::request(command, &job, encoder, strict_safe)?
     };
+    match command.demuxer {
+        Some(Demuxer::RawVideo(video)) => write_raw(command, video, &request),
+        Some(Demuxer::PngFiles(files)) => write_files(command, files, &request),
+        _ => Err(Refusal::not_native("an input that is not raw frames here").into()),
+    }
+}
+
+fn write_raw(
+    command: &Command,
+    video: args::RawVideo,
+    request: &transcode::Request,
+) -> Result<serde_json::Value, Stop> {
     let video = RawVideo {
         width: video.width,
         height: video.height,
-        rate: FrameRate {
-            num: video.rate.0,
-            den: video.rate.1,
-        },
+        rate: rate(video.rate),
+        aspect: None,
     };
-    transcode::check_raw(&request, video)?;
-    let this = std::env::current_exe()
-        .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
+    transcode::check_raw(request, video)?;
     let piped = args::stdin(&command.input);
     if !piped && !std::fs::metadata(&command.input).is_ok_and(|found| found.is_file()) {
         return Err(Refusal::not_native("an input that is not a regular file").into());
     }
-    let path = Path::new(&command.output);
-    let placement = super::check_output(command, path)?;
+    let place = Place::new(command)?;
     let read = |error| WriteFailure::Rejected(Failure::io(error));
     let _armed = interrupt::arm().map_err(read)?;
     let mut input = Live(if piped {
@@ -130,9 +144,7 @@ pub(super) fn write(
         first.truncate(size);
         return Err(Stop::Consumed(refusal, first));
     }
-    let written = output::to_file(path, placement, |out| {
-        transcode::make_raw(&request, &this, video, first, &mut input, path, out)
-    });
+    let written = place.encode(request, video, first, &mut input);
     let summary = written.map_err(|failure| {
         if piped {
             Stop::Failed(failure)
@@ -149,13 +161,183 @@ pub(super) fn write(
             summary.left_over
         );
     }
-    Ok(serde_json::json!({
+    Ok(document(video, summary))
+}
+
+fn write_files(
+    command: &Command,
+    files: PngFiles,
+    request: &transcode::Request,
+) -> Result<serde_json::Value, Stop> {
+    let armed = interrupt::arm();
+    let _armed = armed.map_err(|error| WriteFailure::Rejected(Failure::io(error)))?;
+    let mut frames = Frames::find(command, files)?;
+    let first = frames
+        .open()?
+        .ok_or_else(|| Refusal::not_native("a PNG file that is gone"))?;
+    let video = RawVideo {
+        width: first.picture.width(),
+        height: first.picture.height(),
+        rate: rate(files.rate),
+        aspect: first.square.then_some((1, 1)),
+    };
+    transcode::check_raw(request, video)?;
+    let place = Place::new(command)?;
+    let samples = packed(first)?;
+    let written = place.encode(request, video, samples, &mut frames);
+    if let Some(refusal) = frames.refused {
+        return Err(refusal.into());
+    }
+    let summary = written?;
+    if interrupt::requested() {
+        return Err(Stop::Interrupted);
+    }
+    Ok(document(video, summary))
+}
+
+fn rate((num, den): (u32, u32)) -> FrameRate {
+    FrameRate { num, den }
+}
+
+fn document(video: RawVideo, summary: RawSummary) -> serde_json::Value {
+    serde_json::json!({
         "frames": summary.frames,
         "encoder": summary.encoder,
         "width": video.width,
         "height": video.height,
         "bytes": summary.bytes_written,
-    }))
+    })
+}
+
+/// Where the output goes, checked before the frames are encoded.
+struct Place<'a> {
+    this: PathBuf,
+    path: &'a Path,
+    placement: output::Placement,
+}
+
+impl<'a> Place<'a> {
+    fn new(command: &'a Command) -> Result<Self, Stop> {
+        let this = std::env::current_exe()
+            .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
+        let path = Path::new(&command.output);
+        let placement = super::check_output(command, path)?;
+        Ok(Self {
+            this,
+            path,
+            placement,
+        })
+    }
+
+    fn encode(
+        self,
+        request: &transcode::Request,
+        video: RawVideo,
+        first: Vec<u8>,
+        input: &mut dyn Read,
+    ) -> Result<RawSummary, WriteFailure> {
+        output::to_file(self.path, self.placement, |out| {
+            transcode::make_raw(request, &self.this, video, first, input, self.path, out)
+        })
+    }
+}
+
+/// The samples of numbered PNG files, one after the other.
+struct Frames {
+    pattern: Pattern,
+    number: u32,
+    size: Option<(u32, u32)>,
+    samples: std::io::Cursor<Vec<u8>>,
+    /// Why a file ended the reading with an error.
+    refused: Option<Refusal>,
+}
+
+impl Frames {
+    /// Finds the first file.
+    fn find(command: &Command, files: PngFiles) -> Result<Self, Refusal> {
+        let named = Path::new(&command.input).file_name();
+        let pattern = named
+            .is_some_and(|name| name.to_string_lossy().contains('%'))
+            .then(|| Pattern::parse(&command.input))
+            .flatten()
+            .filter(|_| std::fs::symlink_metadata(&command.input).is_err())
+            .ok_or_else(|| Refusal::not_native("PNG input without a number in its file name"))?;
+        let mut frames = Self {
+            pattern,
+            number: files.start,
+            size: None,
+            samples: std::io::Cursor::default(),
+            refused: None,
+        };
+        for number in (files.start..).take(FIRST_NUMBERS) {
+            frames.number = number;
+            if std::fs::metadata(frames.path()).is_ok() {
+                return Ok(frames);
+            }
+        }
+        Err(Refusal::not_native(
+            "numbered PNG files of which none exists",
+        ))
+    }
+
+    fn path(&self) -> String {
+        self.pattern.name(self.number as usize)
+    }
+
+    /// The next file, or nothing at the first number without one.
+    fn open(&mut self) -> Result<Option<PngImage>, Refusal> {
+        let path = self.path();
+        let found = match std::fs::metadata(&path) {
+            Ok(found) => found,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Refusal::not_native("a PNG file that cannot be read")),
+        };
+        if !found.is_file() || found.len() > MAX_PNG {
+            return Err(Refusal::not_native(
+                "a PNG file that is not a regular file of up to 512 MiB",
+            ));
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|_| Refusal::not_native("a PNG file that cannot be read"))?;
+        let image = coreav_thumbnail::decode_png(&bytes, MAX_PNG).map_err(Refusal::not_native)?;
+        let size = (image.picture.width(), image.picture.height());
+        if *self.size.get_or_insert(size) != size {
+            return Err(Refusal::not_native("PNG files of different sizes"));
+        }
+        self.number = self.number.saturating_add(1);
+        Ok(Some(image))
+    }
+}
+
+impl Read for Frames {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.samples.read(buffer)?;
+        if count > 0 || buffer.is_empty() {
+            return Ok(count);
+        }
+        if interrupt::requested() {
+            return Ok(0);
+        }
+        let next = self.open().and_then(|image| image.map(packed).transpose());
+        match next {
+            Ok(Some(samples)) => self.samples = std::io::Cursor::new(samples),
+            Ok(None) => return Ok(0),
+            Err(refusal) => {
+                self.refused = Some(refusal);
+                return Err(ErrorKind::InvalidData.into());
+            }
+        }
+        self.samples.read(buffer)
+    }
+}
+
+fn packed(image: PngImage) -> Result<Vec<u8>, Refusal> {
+    let mut samples = Vec::with_capacity(image.picture.packed_len());
+    image
+        .picture
+        .write_packed(&mut samples)
+        .map_err(|_| Refusal::not_native("a PNG file whose samples cannot be read"))?;
+    Ok(samples)
 }
 
 /// How long a read waits before it says that nothing has come yet.

@@ -443,8 +443,12 @@
     "a_file_and_every_name_of_the_pipe_give_the_same_bytes",
     "a_refused_command_does_not_wait_for_the_pipe",
     "a_signal_ends_a_stalled_pipe_with_a_whole_file",
+    "a_signal_ends_png_files_with_a_whole_file",
     "an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback",
     "matroska_output_is_left_to_the_fallback",
+    "numbered_png_files_match_the_pinned_ffmpeg",
+    "png_files_are_numbered_as_in_the_pinned_ffmpeg",
+    "png_files_that_are_not_native_give_the_pinned_ffmpegs_file",
     "raw_rgb_encodes_match_the_pinned_ffmpeg",
     "the_edit_of_raw_noise_is_as_long_as_the_pinned_ffmpegs",
     "what_is_not_native_gives_the_pinned_ffmpegs_file_and_status"

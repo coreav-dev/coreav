@@ -1,5 +1,5 @@
-//! Raw `rgb24` frames from a pipe or a file, encoded with libx264 as the
-//! pinned FFmpeg encodes them.
+//! Raw `rgb24` frames from a pipe or a file, and numbered PNG files, encoded
+//! with libx264 as the pinned FFmpeg encodes them.
 #![cfg(all(feature = "transcode", any(target_os = "linux", target_os = "macos")))]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
 
@@ -582,4 +582,199 @@ fn an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback() {
     let run = bounded::output(&mut command, Some(input), LIMIT).unwrap();
     assert_eq!(run.status.code(), Some(1), "{run:?}");
     assert!(!dir.join("fallback-ran").exists() && !dir.join("out.mp4").exists());
+}
+
+/// `count` numbered PNG files of 64x48 pixels from the pinned FFmpeg, named
+/// by `pattern` from `start` on.
+fn png_files(dir: &Path, options: &[&str], count: usize, start: usize, pattern: &str) {
+    let source = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=64x48:rate=10",
+        "-frames:v",
+    ];
+    let (count, start) = (count.to_string(), start.to_string());
+    let numbers = [&count[..], "-start_number", &start];
+    ffmpeg(&[&source, &numbers[..], options, &[pattern]].concat(), dir);
+}
+
+/// Encodes with both programs and compares everything but the encoder's name.
+fn same(dir: &Path, args: &[&str]) {
+    let none = dir.join("no-fallback");
+    let run = native(dir, &[args, &["mine.mp4"]].concat(), &[], &none);
+    assert!(run.status.success(), "{args:?}: {run:?}");
+    success(reference(dir, &[args, &["ffmpeg.mp4"]].concat(), &[]));
+    assert_eq!(
+        fields(dir, "mine.mp4"),
+        fields(dir, "ffmpeg.mp4"),
+        "{args:?}"
+    );
+    assert_eq!(boxes(dir, "mine.mp4"), boxes(dir, "ffmpeg.mp4"), "{args:?}");
+    // Lossless, so the decoded samples are the converted ones.
+    if args.ends_with(&["-crf", "0"]) {
+        let (a, b) = (samples(dir, "mine.mp4"), samples(dir, "ffmpeg.mp4"));
+        assert_eq!(a.len(), b.len(), "{args:?}");
+        assert!(
+            a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 1),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn numbered_png_files_match_the_pinned_ffmpeg() {
+    let fixture = Fixture::new("png-files-match");
+    let dir = &fixture.0;
+    png_files(dir, &["-pix_fmt", "rgb24"], 7, 1, "rgb-%02d.png");
+    png_files(dir, &["-pix_fmt", "rgba"], 7, 0, "rgba-%d.png");
+    png_files(
+        dir,
+        &["-vf", "setsar=0", "-pix_fmt", "rgb24"],
+        3,
+        1,
+        "plain-%03d.png",
+    );
+    for args in [
+        &[
+            "-framerate",
+            "10",
+            "-i",
+            "rgb-%02d.png",
+            "-pix_fmt",
+            "yuv420p",
+        ][..],
+        &["-framerate", "30000/1001", "-i", "rgb-%02d.png"],
+        &["-framerate", "24", "-r", "10", "-i", "rgb-%02d.png"],
+        &["-f", "image2", "-i", "rgba-%d.png"],
+        &["-framerate", "1/2", "-i", "plain-%03d.png"],
+    ] {
+        for options in [&["-crf", "0"][..], &["-preset", "fast", "-g", "5"]] {
+            same(dir, &[args, &ENCODE, options].concat());
+        }
+    }
+    let shapes = |input| {
+        same(dir, &[&["-i", input], &ENCODE[..]].concat());
+        fields(dir, "mine.mp4").contains(r#"sample_aspect_ratio="1:1""#)
+    };
+    assert!(shapes("rgb-%02d.png") && !shapes("plain-%03d.png"));
+}
+
+/// The first of five numbers that has a file starts the video, and the first
+/// number without one ends it.
+#[test]
+fn png_files_are_numbered_as_in_the_pinned_ffmpeg() {
+    let fixture = Fixture::new("png-files-numbers");
+    let dir = &fixture.0;
+    png_files(dir, &[], 9, 4, "a-%d.png");
+    png_files(dir, &[], 4, 98, "b-%02d.png");
+    std::fs::remove_file(dir.join("a-10.png")).unwrap();
+    let frames = |options: &[&str], input| {
+        same(dir, &[options, &["-i", input], &ENCODE].concat());
+        samples(dir, "mine.mp4").len() / (FRAME / 2)
+    };
+    assert_eq!(frames(&[], "a-%d.png"), 6);
+    assert_eq!(frames(&["-start_number", "6"], "a-%d.png"), 4);
+    assert_eq!(frames(&["-start_number", "10"], "a-%d.png"), 2);
+    assert_eq!(frames(&["-start_number", "95"], "b-%02d.png"), 4);
+}
+
+/// Also when only a later file shows that the command is not native. What was
+/// at the output is kept until the fallback runs.
+#[test]
+fn png_files_that_are_not_native_give_the_pinned_ffmpegs_file() {
+    let fixture = Fixture::new("png-files-fallback");
+    let dir = &fixture.0;
+    let write = |name: &str, options: &[&str]| png_files(dir, options, 3, 1, name);
+    write("late-%d.png", &["-start_number", "5"]);
+    write("gray-%d.png", &["-pix_fmt", "gray"]);
+    write("deep-%d.png", &["-pix_fmt", "rgb48be"]);
+    write("shape-%d.png", &["-vf", "setsar=4/3"]);
+    write(
+        "colour-%d.png",
+        &["-vf", "format=rgb24,setparams=color_trc=bt709"],
+    );
+    write("plain-%d.png", &[]);
+    for (name, options) in [
+        ("size-%d.png", &["-s", "32x24"][..]),
+        ("depth-%d.png", &["-pix_fmt", "gray"]),
+    ] {
+        write(name, options);
+        for number in [1, 2] {
+            let to = name.replace("%d", &number.to_string());
+            std::fs::copy(dir.join(format!("plain-{number}.png")), dir.join(to)).unwrap();
+        }
+    }
+    write("cut-%d.png", &[]);
+    let whole = std::fs::read(dir.join("cut-3.png")).unwrap();
+    std::fs::write(dir.join("cut-3.png"), &whole[..whole.len() / 2]).unwrap();
+    std::fs::copy(dir.join("plain-1.png"), dir.join("named-%d.png")).unwrap();
+    write("named-%d.png", &[]);
+    for (input, options) in [
+        ("late-%d.png", &ENCODE[..]),
+        ("gray-%d.png", &ENCODE),
+        ("deep-%d.png", &ENCODE),
+        ("shape-%d.png", &ENCODE),
+        ("colour-%d.png", &ENCODE),
+        ("size-%d.png", &ENCODE),
+        ("depth-%d.png", &ENCODE),
+        ("cut-%d.png", &ENCODE),
+        ("named-%d.png", &ENCODE),
+        ("none-%d.png", &ENCODE),
+        ("plain-%d.png", &["-c:v", "libx264"]),
+        ("plain-%d.png", &["-pix_fmt", "yuv420p", "-r", "20"]),
+    ] {
+        let args = [&["-i", input], options, &["-threads", "1", "out.mp4"]].concat();
+        std::fs::write(dir.join("out.mp4"), "kept").unwrap();
+        let refused = native(dir, &args, &[], &dir.join("no-fallback"));
+        assert_eq!(refused.status.code(), Some(4), "{args:?}: {refused:?}");
+        assert_eq!(
+            std::fs::read(dir.join("out.mp4")).unwrap(),
+            b"kept",
+            "{args:?}"
+        );
+        let theirs = reference(dir, &args, &[]);
+        let expected = std::fs::read(dir.join("out.mp4")).unwrap();
+        std::fs::write(dir.join("out.mp4"), "kept").unwrap();
+        let run = native(dir, &args, &[], test_oracle::require().ffmpeg());
+        assert_eq!(run.status.code(), theirs.status.code(), "{args:?}: {run:?}");
+        assert!(
+            std::fs::read(dir.join("out.mp4")).unwrap() == expected,
+            "{args:?}"
+        );
+    }
+}
+
+/// The encoder reads nothing for a second, so only the first files are read
+/// before the signal comes.
+#[test]
+fn a_signal_ends_png_files_with_a_whole_file() {
+    let fixture = Fixture::new("png-files-signal");
+    let dir = &fixture.0;
+    png_files(dir, &["-pix_fmt", "rgb24"], 1, 1, "a-%d.png");
+    for number in 2..=100 {
+        std::fs::hard_link(dir.join("a-1.png"), dir.join(format!("a-{number}.png"))).unwrap();
+    }
+    let program = test_oracle::require().ffmpeg().display().to_string();
+    let encoder = script(dir, "encoder", &format!("sleep 1; exec '{program}' \"$@\""));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i", "a-%d.png"])
+        .args(ENCODE)
+        .arg("out.mp4")
+        .current_dir(dir)
+        .env("COREAV_FFMPEG", encoder)
+        .env("COREAV_X264", dir.join("no-x264-program"))
+        .env("COREAV_FALLBACK", dir.join("no-fallback"))
+        .env_remove("COREAV_FALLBACK_ACTIVE")
+        .env_remove("COREAV_STRICT_SAFE")
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    until(|| !temporaries(dir).is_empty());
+    std::thread::sleep(Duration::from_millis(300));
+    signal(&child, "-INT");
+    assert_eq!(ended(&mut child), Some(255));
+    let frames = samples(dir, "out.mp4").len() / (FRAME / 2);
+    assert!((1..100).contains(&frames), "{frames}");
+    assert_eq!(temporaries(dir), [""; 0]);
 }

@@ -2095,6 +2095,41 @@ their effect.
 Outside Unix the launcher starts no encoder program, so raw input goes to the
 fallback there before the first byte is read.
 
+### Numbered PNG files
+
+`[-framerate RATE] [-start_number N] -i NAME-%d.png -c:v libx264
+-pix_fmt yuv420p OUT.mp4` encodes PNG files with 8-bit R'G'B' samples
+(`write_files` in `ffmpeg/raw_video.rs`). Their samples go the way of raw
+R'G'B' frames, so conversion, clocks, options, refusals and signals are those
+of the section above. `png_read.rs` in `coreav-thumbnail` reads the files
+after ISO/IEC 15948. It reads a file whole and holds one picture at a time. Like
+the pinned FFmpeg it doesn't compare the checksums of chunks.
+
+**Which files.** The name holds one `%d` or `%0Nd`; a longer number takes as
+many digits as it needs. The first file has the lowest number that exists from
+0 to 4, or from N to N + 4 with `-start_number N`. The first number without a
+file ends the video. `-r` before `-i` wins over `-framerate`, and without
+either it is 25 frames a second. All of this is as in the pinned FFmpeg.
+
+**What a file can hold.** Native are 8-bit RGB and RGBA without interlacing,
+of one even size, with square pixels or none stated. Alpha is left out, not
+blended, as in FFmpeg. The first file's `pHYs` chunk decides whether the MP4
+file states square pixels. Text and time chunks are passed over.
+
+**Refusals.** Everything else goes to the fallback:
+
+- grey, palette, 16-bit and interlaced files, and files of different sizes;
+- colour, HDR and profile chunks (`cICP`, `gAMA`, `cHRM`, `sRGB`, `iCCP`,
+  `mDCV`, `cLLI`), which FFmpeg passes on to the output;
+- an orientation, as an `eXIf` chunk or as `Raw profile type` text, by which
+  FFmpeg turns the picture;
+- pixels stated not to be square: FFmpeg takes the shape for its inverse;
+- damaged files, unknown chunks and data after the end of a file.
+
+A file that is refused after others have been encoded still leaves the command
+to the fallback, because files can be read again. The output is placed only
+after the last frame, so nothing of the first try stays.
+
 ### Seeks and output limits
 
 `-ss S`, before or after `-i`, starts an MP4 encode where the pinned FFmpeg

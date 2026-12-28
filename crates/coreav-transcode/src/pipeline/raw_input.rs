@@ -20,6 +20,8 @@ pub struct RawVideo {
     pub height: u32,
     /// Frames a second, in lowest terms.
     pub rate: FrameRate,
+    /// The width of a pixel to its height, where the source states it.
+    pub aspect: Option<(u32, u32)>,
 }
 
 /// What [`encode_raw`] wrote.
@@ -69,6 +71,7 @@ impl RawVideo {
             rate: options.rate,
             threads: options.threads,
             keyint: options.keyint,
+            sample_aspect: self.aspect,
             ..EncoderSettings::new(self.width, self.height, PixelFormat::YUV420P, self.rate)
         };
         settings
@@ -317,6 +320,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 rate: FrameRate { num, den },
+                aspect: None,
             };
             assert_eq!(video.clock(), Some((ticks, frame)), "{num}/{den}");
         }

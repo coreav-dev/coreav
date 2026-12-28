@@ -11,7 +11,7 @@ use crate::Error;
 #[cfg(any(feature = "native-h264", test))]
 use crate::image::{BoundedOutput, output_limit};
 
-const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+pub(crate) const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
 
 /// The deflate level (`docs/design/thumbnails.md`, "Formats"): about as
 /// fast as level 1, with files a few percent larger than level 6's.
@@ -237,14 +237,14 @@ fn filter_row(
     cost
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
+pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let (x, y, z) = (i16::from(a), i16::from(b), i16::from(c));
     let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs());
     let above = if pb <= pc { b } else { c };
     if (pa <= pb) & (pa <= pc) { a } else { above }
 }
 
-fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+pub(crate) fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_be_bytes());
     let start = out.len();
     out.extend_from_slice(kind);
