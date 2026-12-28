@@ -863,6 +863,8 @@ struct Sps {
     height: u32,
     sample_aspect_ratio: Option<(u16, u16)>,
     aspect_flag_bit: Option<u64>,
+    /// Where `fixed_frame_rate_flag` stands in the RBSP, when it is 1.
+    fixed_rate_bit: Option<u64>,
     max_num_reorder_frames: Option<u32>,
 }
 
@@ -886,6 +888,30 @@ pub fn sps_aspect_ratio_info(nal: &[u8]) -> Result<Option<SpsAspect>, Error> {
         flag_bit,
         ratio: sps.sample_aspect_ratio,
     }))
+}
+
+/// The SPS NAL unit with `fixed_frame_rate_flag` (E.2.1) 0. Every other bit
+/// stays, and so do the bytes of an SPS that states no 1 there.
+pub(crate) fn without_fixed_frame_rate(nal: &[u8]) -> Result<Vec<u8>, Error> {
+    let Some(bit) = parse_sps(nal)?.fixed_rate_bit else {
+        return Ok(nal.to_vec());
+    };
+    let mut reader = Bits::new(nal.get(1..).unwrap_or_default());
+    let mut out: Vec<u8> = nal.first().copied().into_iter().collect();
+    let mut zeros = 0;
+    for start in (0u64..).step_by(8) {
+        let Ok(mut byte) = reader.byte() else { break };
+        if bit / 8 == start / 8 {
+            byte &= !(0x80 >> (bit % 8));
+        }
+        if zeros >= 2 && byte <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 /// Table A-1: (`level_idc`, `MaxDpbMbs`). Level 1b is 11 or 9.
@@ -1189,7 +1215,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
     let width = u32::try_from(width).map_err(|_| Error::Unsupported("frame width"))?;
     let height = u32::try_from(height).map_err(|_| Error::Unsupported("frame height"))?;
     let mut sample_aspect_ratio = None;
-    let mut max_num_reorder_frames = None;
+    let (mut fixed_rate_bit, mut max_num_reorder_frames) = (None, None);
     let aspect_flag_bit = if r.flag()? { Some(r.position()) } else { None };
     if aspect_flag_bit.is_some() {
         // vui_parameters (E.1.1).
@@ -1210,7 +1236,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         }
         // The rest of the VUI only informs the decode times; a stream
         // whose VUI ends early keeps the configuration it had without it.
-        max_num_reorder_frames = vui_reorder(&mut r).ok().flatten();
+        max_num_reorder_frames = vui_reorder(&mut r, &mut fixed_rate_bit).ok().flatten();
     }
     Ok(Sps {
         raw: nal.to_vec(),
@@ -1230,13 +1256,15 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         height,
         sample_aspect_ratio,
         aspect_flag_bit,
+        fixed_rate_bit,
         max_num_reorder_frames,
     })
 }
 
 /// Reads `vui_parameters` (E.1.1) after `aspect_ratio_info` through
-/// `bitstream_restriction`: its `max_num_reorder_frames`, when stated.
-fn vui_reorder(r: &mut Bits<'_>) -> Result<Option<u32>, Error> {
+/// `bitstream_restriction`: its `max_num_reorder_frames`, when stated. Sets
+/// `fixed_rate_bit` to the position of a `fixed_frame_rate_flag` of 1.
+fn vui_reorder(r: &mut Bits<'_>, fixed_rate_bit: &mut Option<u64>) -> Result<Option<u32>, Error> {
     if r.flag()? {
         r.flag()?;
     }
@@ -1253,7 +1281,8 @@ fn vui_reorder(r: &mut Bits<'_>) -> Result<Option<u32>, Error> {
     if r.flag()? {
         r.bits(32)?;
         r.bits(32)?;
-        r.flag()?;
+        let bit = r.position();
+        *fixed_rate_bit = r.flag()?.then_some(bit);
     }
     let nal_hrd = r.flag()?;
     if nal_hrd {

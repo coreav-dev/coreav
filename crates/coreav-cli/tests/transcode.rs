@@ -2586,6 +2586,89 @@ fn ffmpeg_libx264_crop_matches_the_oracle() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Either encoder program spends `-b:v` as FFmpeg does, so the pictures are
+/// the same. The presets are those without MB-tree, with which the x264
+/// program and libx264 can code a short stream differently on some machines.
+#[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
+#[test]
+fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
+    let Some(tools) = tools() else { return };
+    let dir = dir("bit-rates");
+    let run = |command: &mut Command| {
+        bounded::output(command, None, std::time::Duration::from_secs(90)).unwrap()
+    };
+    let successful = |command: &mut Command| {
+        let output = run(command);
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        output.stdout
+    };
+    let pictures = |file: &Path| {
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-i"]).arg(file);
+        successful(command.args(["-map", "0:v", "-f", "framemd5", "-"]))
+    };
+    // Every field of the parameter sets.
+    let headers = |file: &Path| {
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "trace", "-i"]).arg(file);
+        command.args(["-map", "0:v", "-c", "copy", "-frames:v", "1"]);
+        let output = run(command.args(["-bsf:v", "trace_headers", "-f", "null", "-"]));
+        let text = String::from_utf8(output.stderr).unwrap();
+        let lines = text.lines().filter(|line| line.contains("trace_headers @"));
+        let lines = lines.map(|line| line.split_once("] ").unwrap().1.to_owned());
+        let sets = lines.skip_while(|line| line != "Sequence Parameter Set");
+        let sets: Vec<_> = sets
+            .take_while(|line| !line.starts_with("Packet:"))
+            .collect();
+        for field in ["Picture Parameter Set", "fixed_frame_rate_flag"] {
+            assert!(sets.iter().any(|line| line.contains(field)), "{sets:?}");
+        }
+        sets
+    };
+    for (rate, options) in [
+        ("30000/1001", &["-b:v", "300k", "-preset", "superfast"][..]),
+        ("7.3", &["-b:v", "80k", "-preset", "ultrafast"]),
+        ("50", &["-b:v", "1500k", "-g", "20", "-preset", "superfast"]),
+    ] {
+        let source = dir.join("source.mp4");
+        let filter = format!("testsrc2=size=320x240:rate={rate}:duration=3");
+        let coded = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i", &filter]);
+        successful(command.args(coded).arg(&source));
+        let arguments = |command: &mut Command, output: &Path| {
+            command
+                .args(["-y", "-i"])
+                .arg(&source)
+                .args(["-c:v", "libx264"]);
+            command.args(options).arg(output);
+        };
+        let reference = dir.join("ffmpeg.mp4");
+        let mut command = Command::new(&tools.ffmpeg);
+        arguments(command.args(["-v", "error"]), &reference);
+        successful(&mut command);
+        let expected = pictures(&reference);
+        for encoder in [tools.x264.clone(), dir.join("no-x264-program")] {
+            let output = dir.join("coreav.mp4");
+            let mut command = Command::new(bin());
+            command
+                .arg("ffmpeg")
+                .env("COREAV_FFMPEG", &tools.ffmpeg)
+                .env("COREAV_X264", &encoder)
+                .env("COREAV_FALLBACK", NO_FALLBACK);
+            arguments(&mut command, &output);
+            successful(&mut command);
+            assert!(
+                pictures(&output) == expected,
+                "{rate} {options:?} with {}",
+                encoder.display()
+            );
+            assert_eq!(headers(&output), headers(&reference), "{rate} {options:?}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// An `-s` with the size that the container states cuts the frames of an encode
 /// to it, in every pixel format that a decoder of the build gives. An odd size
 /// leaves the frames of another decoder than the native one whole. Raw video

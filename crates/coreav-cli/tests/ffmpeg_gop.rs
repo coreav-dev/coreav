@@ -15,7 +15,9 @@ mod bounded;
 
 mod encoded_mp4;
 
-use std::path::Path;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -121,8 +123,58 @@ fn unusual_rates_encode_as_the_pinned_ffmpeg_does() {
     }
 }
 
-/// With `-b:v` the pictures differ from FFmpeg's, as they do without `-g`,
-/// but not where the GOPs start.
+/// The parameter sets count in no bit rate, and frames that MP4 or Matroska
+/// times unevenly still have the source's rate or their own times.
+#[test]
+fn bit_rates_are_spent_as_the_pinned_ffmpeg_does() {
+    let fixture = Fixture::new("gop-bit-rates");
+    let dir = &fixture.0;
+    source(dir, "ten.mp4", "10");
+    source(dir, "ntsc.mp4", "30000/1001");
+    ffmpeg(&["-i", "ntsc.mp4", "-c", "copy", "ntsc.mkv"], dir);
+    let uneven = ["-vf", "select='not(eq(mod(n,7),3))'", "-fps_mode", "vfr"];
+    let more = ["-c:v", "libx264", "-an", "uneven.mp4"];
+    ffmpeg(&[&["-i", "ntsc.mp4"], &uneven[..], &more].concat(), dir);
+    ffmpeg(&["-i", "uneven.mp4", "-c", "copy", "uneven.mkv"], dir);
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("ten.mp4", &["-b:v", "60k"], "mp4"),
+        ("ten.mp4", &["-b:v", "200k", "-g", "10"], "flv"),
+        ("ntsc.mp4", &["-b:v", "100k"], "mp4"),
+        ("ntsc.mp4", &["-b:v", "2M", "-threads", "1"], "mkv"),
+        ("ntsc.mp4", &["-b:v", "100k", "-ss", "1", "-t", "2"], "mp4"),
+        ("ntsc.mp4", &["-b:v", "100k", "-frames:v", "1"], "mp4"),
+        ("ntsc.mkv", &["-b:v", "100k"], "mp4"),
+        ("uneven.mkv", &["-b:v", "100k"], "mkv"),
+        (
+            "uneven.mp4",
+            &["-b:v", "100k", "-fps_mode", "passthrough"],
+            "mp4",
+        ),
+    ];
+    for (file, options, extension) in cases {
+        let (output, reference) = (format!("native.{extension}"), format!("oracle.{extension}"));
+        let options = [&["-c:v", "libx264", "-an"], *options].concat();
+        let result = native(dir, &[], file, &options, &output);
+        assert!(result.status.success(), "{file} {options:?}: {result:?}");
+        ffmpeg(&[&["-i", file], &options[..], &[&reference]].concat(), dir);
+        let pictures = |file: &str| {
+            let packets = video(dir, file);
+            assert!(!packets.is_empty());
+            // Sizes, flags and hashes: how far the times agree is not this
+            // test's subject.
+            let parts = packets.iter().map(|line| line.split_once(',').unwrap().1);
+            parts.map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            pictures(&output),
+            pictures(&reference),
+            "{file} {options:?}"
+        );
+    }
+}
+
+/// With `-b:v` too, the GOPs start and the frames are coded as in the pinned
+/// FFmpeg's output.
 #[test]
 fn gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does() {
     let fixture = Fixture::new("gop-bitrate");
@@ -144,6 +196,7 @@ fn gop_lengths_beside_a_bit_rate_start_gops_where_the_pinned_ffmpeg_does() {
         )
     };
     assert_eq!(starts("native.mp4"), starts("oracle.mp4"));
+    assert_eq!(video(dir, "native.mp4"), video(dir, "oracle.mp4"));
     assert_eq!(keyframes(&video(dir, "native.mp4")), 6);
 }
 
@@ -247,11 +300,26 @@ fn an_existing_output_kept_by_n_ends_as_ffmpeg_does() {
     assert_eq!(std::fs::read(dir.join("kept.mp4")).unwrap(), b"kept");
 }
 
+/// A directory that takes no new files until this is dropped.
+struct Locked(PathBuf);
+
+impl Locked {
+    fn new(dir: PathBuf) -> Self {
+        std::fs::set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        std::fs::set_permissions(&self.0, Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
 /// An encode with `-g`, with `-re` or to FLV that fails after its input is
 /// read is refused without a file left, and FFmpeg then finishes it.
 #[test]
 fn encodes_that_fail_after_reading_reach_the_fallback() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = Fixture::new("gop-failed");
     let dir = &fixture.0;
     source(dir, "ten.mp4", "10");
@@ -273,9 +341,9 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
     for file in ["out.mp4", "out.flv"] {
         std::fs::write(locked.join(file), "old").unwrap();
     }
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let locked = Locked::new(locked);
     // The superuser writes there all the same.
-    let unwritable = std::fs::write(locked.join("probe"), "").is_err();
+    let unwritable = std::fs::write(locked.0.join("probe"), "").is_err();
     let run = |input: &[&str], source: &str, options: &[&str], output: &str, broken, fallback| {
         let oracle = test_oracle::require().ffmpeg();
         let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
@@ -290,6 +358,11 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
             .env("COREAV_FFMPEG", oracle)
             .env_remove("COREAV_FALLBACK_ACTIVE")
             .env_remove("COREAV_STRICT_SAFE");
+        if source == "large.mp4" {
+            // A build can have a decoder that runs this FFmpeg and takes the
+            // size.
+            command.env("COREAV_FFMPEG", dir.join("no-ffmpeg-program"));
+        }
         if broken {
             command.env("COREAV_X264", "/usr/bin/false");
         } else {
@@ -310,7 +383,7 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
         let plain = format!("out.{extension}");
         let kept = format!("locked/out.{extension}");
         for (source, output, broken) in [
-            ("large.mp4", &plain, false),
+            ("large.mp4", &plain, true),
             ("ten.mp4", &plain, true),
             ("ten.mp4", &kept, false),
         ] {
@@ -319,6 +392,8 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
             }
             let refused = run(input, source, options, output, broken, false);
             assert_eq!(refused.status.code(), Some(4), "{source}: {refused:?}");
+            let undecoded = String::from_utf8_lossy(&refused.stderr).contains("decoding: ");
+            assert_eq!(undecoded, source == "large.mp4", "{refused:?}");
             assert!(!dir.join(&plain).exists(), "{source} {output}");
             let finished = run(input, source, options, output, broken, true);
             assert!(finished.status.success(), "{source}: {finished:?}");
@@ -326,7 +401,7 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
             let _ = std::fs::remove_file(dir.join(&plain));
             let left = std::fs::read_dir(dir)
                 .unwrap()
-                .chain(std::fs::read_dir(&locked).unwrap())
+                .chain(std::fs::read_dir(&locked.0).unwrap())
                 .filter(|entry| {
                     let name = entry.as_ref().unwrap().file_name();
                     name.to_string_lossy().ends_with(".part")
@@ -335,7 +410,6 @@ fn encodes_that_fail_after_reading_reach_the_fallback() {
             assert_eq!(left, 0, "{source} {output}");
         }
     }
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 /// A concat list from a pipe is left unread for the fallback.

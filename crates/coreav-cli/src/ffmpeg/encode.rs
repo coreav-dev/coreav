@@ -455,6 +455,7 @@ pub fn request(
             .transpose()?,
         shape: PixelShape::Stream(*shape),
         exact_rate: *exact_rate,
+        ffmpeg_bitrate: true,
     };
     let threads = match threads.as_deref() {
         None | Some("auto" | "0") => None,
