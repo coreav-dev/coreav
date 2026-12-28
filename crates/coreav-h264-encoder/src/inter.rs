@@ -742,6 +742,8 @@ struct Probing<'a> {
     stride: usize,
     rates: cabac::MotionRates<'a>,
     weight: u64,
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    kernels: Option<crate::simd::Probes<'a>>,
 }
 
 /// The best vectors of one search, as keys of [`Probed`], 0 where missing.
@@ -774,49 +776,53 @@ impl Best {
     }
 }
 
-/// Points of a search pattern in its step, four to a batch, each as the
-/// indices of its column and row in -2 to 2.
-type Batch = [(u8, u8); 4];
+/// Points of a search pattern in its step, four to a batch: their columns and
+/// their rows.
+type Batch = [[i32; 4]; 2];
 
 const HEXAGON: [Batch; 2] = [
-    [(4, 2), (0, 2), (3, 4), (1, 4)],
-    [(3, 0), (1, 0), (3, 0), (1, 0)],
+    [[2, -2, 1, -1], [0, 0, 2, 2]],
+    [[1, -1, 1, -1], [-2, -2, -2, -2]],
 ];
 /// The points of [`HEXAGON`] not scored before a move in quarter samples.
 const HEXAGON_NEXT: [((i32, i32), [Batch; 1]); 6] = [
-    ((8, 0), [[(4, 2), (3, 4), (3, 0), (4, 2)]]),
-    ((-8, 0), [[(0, 2), (1, 4), (1, 0), (0, 2)]]),
-    ((4, 8), [[(4, 2), (3, 4), (1, 4), (4, 2)]]),
-    ((-4, 8), [[(0, 2), (3, 4), (1, 4), (0, 2)]]),
-    ((4, -8), [[(4, 2), (3, 0), (1, 0), (4, 2)]]),
-    ((-4, -8), [[(0, 2), (3, 0), (1, 0), (0, 2)]]),
+    ((8, 0), [[[2, 1, 1, 2], [0, 2, -2, 0]]]),
+    ((-8, 0), [[[-2, -1, -1, -2], [0, 2, -2, 0]]]),
+    ((4, 8), [[[2, 1, -1, 2], [0, 2, 2, 0]]]),
+    ((-4, 8), [[[-2, 1, -1, -2], [0, 2, 2, 0]]]),
+    ((4, -8), [[[2, 1, -1, 2], [0, -2, -2, 0]]]),
+    ((-4, -8), [[[-2, 1, -1, -2], [0, -2, -2, 0]]]),
 ];
-const CROSS: [Batch; 1] = [[(3, 2), (1, 2), (2, 3), (2, 1)]];
+const CROSS: [Batch; 1] = [[[1, -1, 0, 0], [0, 0, 1, -1]]];
 const SQUARE: [Batch; 2] = [
-    [(3, 2), (1, 2), (2, 3), (2, 1)],
-    [(3, 3), (1, 3), (3, 1), (1, 1)],
+    [[1, -1, 0, 0], [0, 0, 1, -1]],
+    [[1, -1, 1, -1], [1, 1, -1, -1]],
 ];
 /// The points of [`SQUARE`] not scored before a move, by its row and column.
 const SQUARE_NEXT: [&[Batch]; 9] = [
-    &[[(1, 1), (2, 1), (3, 1), (1, 2)], [(1, 3); 4]],
-    &[[(1, 1), (2, 1), (3, 1), (2, 1)]],
-    &[[(1, 1), (2, 1), (3, 1), (3, 2)], [(3, 3); 4]],
-    &[[(1, 1), (1, 2), (1, 3), (1, 2)]],
+    &[[[-1, 0, 1, -1], [-1, -1, -1, 0]], [[-1; 4], [1; 4]]],
+    &[[[-1, 0, 1, 0], [-1, -1, -1, -1]]],
+    &[[[-1, 0, 1, 1], [-1, -1, -1, 0]], [[1; 4], [1; 4]]],
+    &[[[-1, -1, -1, -1], [-1, 0, 1, 0]]],
     &[],
-    &[[(3, 1), (3, 2), (3, 3), (3, 2)]],
-    &[[(1, 3), (2, 3), (3, 3), (1, 2)], [(1, 1); 4]],
-    &[[(1, 3), (2, 3), (3, 3), (2, 3)]],
-    &[[(1, 3), (2, 3), (3, 3), (3, 2)], [(3, 1); 4]],
+    &[[[1, 1, 1, 1], [-1, 0, 1, 0]]],
+    &[[[-1, 0, 1, -1], [1, 1, 1, 0]], [[-1; 4], [-1; 4]]],
+    &[[[-1, 0, 1, 0], [1, 1, 1, 1]]],
+    &[[[-1, 0, 1, 1], [1, 1, 1, 0]], [[1; 4], [-1; 4]]],
 ];
 
 impl Probing<'_> {
-    /// The keys of four vectors, 0 where `bits` is none, with their SADs.
-    fn batch(
-        &self,
-        offsets: [[usize; 2]; 4],
-        mvs: [Mv; 4],
-        bits: [Option<u32>; 4],
-    ) -> Result<[u64; 4]> {
+    /// The keys of four vectors, 0 for a vector outside the range of the level.
+    fn keys(&self, mvs: [Mv; 4]) -> Result<[u64; 4]> {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(kernels) = &self.kernels
+            && let Some(keys) = kernels.keys([mvs.map(|mv| mv.x), mvs.map(|mv| mv.y)])
+        {
+            #[cfg(test)]
+            tests::PROBES.with(|count| count.set(count.get() + 4));
+            return Ok(keys);
+        }
+        let offsets = mvs.map(|mv| self.offsets.of(mv));
         let shape = (self.part.width, self.part.height);
         let plane = |offset: usize| self.planes.get(offset..).ok_or(Error::Internal);
         let [a, b, c, d] = offsets;
@@ -829,10 +835,11 @@ impl Probing<'_> {
             crate::kernels::sad_x4(self.source, STRIDE, blocks, self.stride, shape)?
         };
         let mut keys = [0; 4];
-        for (((key, sad), mv), bits) in keys.iter_mut().zip(sads).zip(mvs).zip(bits) {
-            if let Some(bits) = bits {
+        for ((key, sad), mv) in keys.iter_mut().zip(sads).zip(mvs) {
+            if let Ok(difference) = mv.difference(self.predictor) {
                 #[cfg(test)]
                 tests::PROBES.with(|count| count.set(count.get() + 1));
+                let bits = self.rates.rate(difference.x, difference.y);
                 let score = sad + satd_rate(self.weight, bits);
                 *key = Probed::new(score, bits, mv)?.0.get();
             }
@@ -846,12 +853,8 @@ impl Probing<'_> {
         let mut predicted = None;
         for held in mvs.chunks(4) {
             let first = *held.first().ok_or(Error::Internal)?;
-            let mvs: [Mv; 4] = std::array::from_fn(|i| held.get(i).copied().unwrap_or(first));
-            let bits = mvs.map(|mv| {
-                let d = mv.difference(self.predictor).ok()?;
-                Some(self.rates.rate(d.x, d.y))
-            });
-            let keys = self.batch(mvs.map(|mv| self.offsets.of(mv)), mvs, bits)?;
+            let mvs = std::array::from_fn(|i| held.get(i).copied().unwrap_or(first));
+            let keys = self.keys(mvs)?;
             predicted.get_or_insert(keys[0]);
             for (mv, key) in mvs.into_iter().zip(keys) {
                 best.rank(key);
@@ -866,17 +869,22 @@ impl Probing<'_> {
     /// Scores the points of `batches` around `origin`, `step` quarter samples
     /// apart, and gives the best key.
     fn ring(&self, origin: Mv, step: i32, batches: &[Batch], best: &mut Best) -> Result<u64> {
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+        if let Some(kernels) = &self.kernels
+            && let Some(most) = kernels.ring([origin.x, origin.y], step, batches, &mut best.ranked)
+        {
+            #[cfg(test)]
+            tests::PROBES.with(|count| count.set(count.get() + 4 * batches.len()));
+            return Ok(most);
+        }
         let mut most = 0;
-        for batch in batches {
-            let mvs = batch.map(|(x, y)| Mv {
-                x: origin.x + (i32::from(x) - 2) * step,
-                y: origin.y + (i32::from(y) - 2) * step,
-            });
-            let bits = mvs.map(|mv| {
-                let d = mv.difference(self.predictor).ok()?;
-                Some(self.rates.rate(d.x, d.y))
-            });
-            for key in self.batch(mvs.map(|mv| self.offsets.of(mv)), mvs, bits)? {
+        for [columns, rows] in batches {
+            let mut mvs = [origin; 4];
+            for ((mv, x), y) in mvs.iter_mut().zip(columns).zip(rows) {
+                mv.x += x * step;
+                mv.y += y * step;
+            }
+            for key in self.keys(mvs)? {
                 best.rank(key);
                 most = most.max(key);
             }
@@ -997,23 +1005,46 @@ impl Search<'_> {
 
     fn probing(&self, part: Part, predictor: Mv) -> Result<Probing<'_>> {
         let reference = self.reference()?;
+        let source = self
+            .decision
+            .source
+            .0
+            .get(Tile::at(part.x, part.y)..)
+            .ok_or(Error::Internal)?;
+        let offsets = reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y));
+        let (planes, stride) = (reference.luma_planes(), reference.luma_stride());
+        let rates = self
+            .decision
+            .contexts
+            .motion_rates(self.motion_increments(part));
+        let weight = self.motion_weight()?;
         Ok(Probing {
+            #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+            kernels: crate::kernels::arithmetic()
+                .zip(rates.rows())
+                .and_then(|(simd, rates)| {
+                    simd.probes(crate::simd::Area {
+                        source,
+                        source_stride: STRIDE,
+                        planes,
+                        stride,
+                        shape: (part.width, part.height),
+                        starts: offsets.quarter,
+                        origin: offsets.origin,
+                        last: offsets.last,
+                        predictor: [predictor.x, predictor.y],
+                        rates,
+                        weight,
+                    })
+                }),
             part,
             predictor,
-            source: self
-                .decision
-                .source
-                .0
-                .get(Tile::at(part.x, part.y)..)
-                .ok_or(Error::Internal)?,
-            offsets: reference.luma_offsets((self.mx * 16 + part.x, self.my * 16 + part.y)),
-            planes: reference.luma_planes(),
-            stride: reference.luma_stride(),
-            rates: self
-                .decision
-                .contexts
-                .motion_rates(self.motion_increments(part)),
-            weight: self.motion_weight()?,
+            source,
+            offsets,
+            planes,
+            stride,
+            rates,
+            weight,
         })
     }
 
@@ -3426,6 +3457,36 @@ mod tests {
                     assert_eq!(batched.ranked, single.ranked);
                     assert_eq!(batched.integer, single.integer);
                     compared += 1;
+                }
+                #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+                {
+                    let vector = search.probing(part, predictor).unwrap();
+                    assert_eq!(
+                        vector.kernels.is_some(),
+                        crate::simd::Avx2::detect().is_some()
+                    );
+                    let scalar = Probing {
+                        kernels: None,
+                        ..search.probing(part, predictor).unwrap()
+                    };
+                    for reach in [40, 9000] {
+                        let mut mv = || Mv {
+                            x: (next() % (2 * reach)) as i32 - reach as i32,
+                            y: (next() % (2 * reach)) as i32 - reach as i32,
+                        };
+                        let mvs = [mv(), mv(), mv(), mv()];
+                        assert_eq!(vector.keys(mvs), scalar.keys(mvs));
+                        let (origin, mut a, mut b) = (mv(), Best::default(), Best::default());
+                        for step in [1, 2, 4] {
+                            for batches in [&HEXAGON[..], &CROSS, &SQUARE] {
+                                assert_eq!(
+                                    vector.ring(origin, step, batches, &mut a),
+                                    scalar.ring(origin, step, batches, &mut b)
+                                );
+                                assert_eq!(a.ranked, b.ranked);
+                            }
+                        }
+                    }
                 }
             }
         }
