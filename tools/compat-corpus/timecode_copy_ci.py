@@ -53,13 +53,13 @@ def description(ffprobe, path):
             'file': shown['format'].get('tags', {}).get('timecode')}
 
 
-def references(path):
-    """The `tmcd` references of every track, as positions of tracks."""
+def references(path, kind='tmcd'):
+    """The references of this kind of every track, as positions of tracks."""
     import remux_check
     count = remux_check.trak_count(str(path))
     headers = [remux_check.trak_box(str(path), i, ['tkhd']) for i in range(count)]
     ids = [int.from_bytes(tkhd[at:at + 4], 'big') for tkhd in headers for at in [20 if tkhd[0] == 1 else 12]]
-    found = [remux_check.trak_box(str(path), i, ['tref', 'tmcd']) or b'' for i in range(count)]
+    found = [remux_check.trak_box(str(path), i, ['tref', kind]) or b'' for i in range(count)]
     named = [[int.from_bytes(tref[at:at + 4], 'big') for at in range(0, len(tref), 4)] for tref in found]
     return [[ids.index(n) if n in ids else None for n in names] for names in named]
 
@@ -92,8 +92,12 @@ def header_problems(output, reference, positions):
 
 
 def without_timecode(data):
-    """The file with its timecode tracks and the references to them as free
-    space, so that no other byte moves."""
+    return without_tracks(data, b'tmcd', b'tmcd')
+
+
+def without_tracks(data, handler, reference):
+    """The file with the tracks of this handler and the references to them as
+    free space, so that no other byte moves."""
     data = bytearray(data)
 
     def boxes(at, end):
@@ -109,7 +113,7 @@ def without_timecode(data):
     def visit(at, end):
         for start, stop, kind in boxes(at, end):
             if kind == b'trak' and b'hdlr' in data[start:stop] and data[
-                    data.index(b'hdlr', start, stop) + 12:][:4] == b'tmcd' or kind == b'tmcd':
+                    data.index(b'hdlr', start, stop) + 12:][:4] == handler or kind == reference:
                 data[start + 4:start + 8] = b'free'
             elif kind in PARENTS:
                 visit(start + 8, stop)

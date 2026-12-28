@@ -120,13 +120,15 @@ enum Origin {
 }
 
 fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
-    if !report.chapters.is_empty()
-        || !report.streams.iter().all(|stream| {
-            !stream.attached_pic && matches!(stream.kind, StreamKind::Video | StreamKind::Audio)
-        })
-    {
+    // `ffmpeg` writes no chapters into HLS. Their track is a data stream, which it
+    // selects only when it is mapped.
+    let plain = |stream: &Stream| match stream.kind {
+        StreamKind::Video | StreamKind::Audio => !stream.attached_pic,
+        _ => is_codec(stream, "bin_data"),
+    };
+    if !report.streams.iter().all(plain) {
         return Err(Refusal::not_native(
-            "HLS output of an input with chapters or other streams than video and audio",
+            "HLS output of an input with other streams than video, audio and chapters",
         ));
     }
     let selected = select(command, &report.streams)?;
@@ -165,7 +167,7 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
                 && sound.kind == StreamKind::Audio
                 && few(sound)
                 && (*codec == Codec::Audio(AudioEncoder::Aac)
-                    || *codec == Codec::Copy && is_aac(sound)) =>
+                    || *codec == Codec::Copy && is_codec(sound, "aac")) =>
         {
             true
         }
@@ -178,10 +180,10 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
     Ok(Origin::Encode { audio })
 }
 
-fn is_aac(stream: &Stream) -> bool {
+fn is_codec(stream: &Stream, codec: &str) -> bool {
     let mut entries = stream.entries.iter();
     entries.any(|(name, value)| {
-        *name == "codec_name" && matches!(value, Value::Str(name) if name == "aac")
+        *name == "codec_name" && matches!(value, Value::Str(name) if name == codec)
     })
 }
 

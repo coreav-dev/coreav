@@ -32,6 +32,8 @@ pub(crate) enum Media {
     Audio,
     /// A QuickTime timecode track.
     Timecode,
+    /// A QuickTime text track that holds chapters.
+    Chapters,
 }
 
 /// One edit list entry: a duration in movie ticks, a media time (-1 for an
@@ -435,6 +437,16 @@ pub(crate) fn trak<'a>(track: &'a TrackBox<'_>, tables: Vec<Node<'a>>) -> Node<'
         Media::Video { .. } => Node::full(b"vmhd", 0, 1, &[0; 8]),
         Media::Audio => Node::full(b"smhd", 0, 0, &[0; 4]),
         Media::Timecode => Node::full(b"nmhd", 0, 0, &[]),
+        Media::Chapters => {
+            // graphicsmode 0x40 (dither copy), opcolor grey, balance 0.
+            let base = [0, 0x40, 0x80, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0];
+            let text = Node::Leaf {
+                kind: *b"text",
+                head: matrix(&UNITY),
+                body: crate::boxes::Body::Bytes(Cow::Borrowed(&[])),
+            };
+            Node::parent(b"gmhd", vec![Node::full(b"gmin", 0, 0, &base), text])
+        }
     };
     let minf = Node::parent(
         b"minf",
@@ -524,7 +536,7 @@ fn tkhd(track: &TrackBox<'_>) -> Node<'static> {
     let (volume, values, (width, height)) = match &track.media {
         Media::Video { matrix, size } => (0i16, matrix, *size),
         Media::Audio => (header.volume, &UNITY, (0, 0)),
-        Media::Timecode => (0, &UNITY, (0, 0)),
+        Media::Timecode | Media::Chapters => (0, &UNITY, (0, 0)),
     };
     payload.extend_from_slice(&volume.to_be_bytes());
     payload.extend_from_slice(&[0; 2]);
@@ -583,6 +595,7 @@ fn hdlr(media: &Media, name: Option<&str>) -> Node<'static> {
         Media::Video { .. } => (b"vide", "VideoHandler"),
         Media::Audio => (b"soun", "SoundHandler"),
         Media::Timecode => (b"tmcd", "VideoHandler"),
+        Media::Chapters => (b"text", "SubtitleHandler"),
     };
     let name = name
         .and_then(|n| n.split('\0').next())

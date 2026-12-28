@@ -16,7 +16,7 @@ use coreav_isobmff::{
     Source, Track, probe,
 };
 use coreav_isobmff_write::{
-    ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
+    Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -494,6 +494,7 @@ fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, Extrac
         TrackChoice::FirstAudio,
         HeaderMetadata::Copy,
         origin,
+        &[],
         &mut out,
     )?;
     let movie = probe(
@@ -576,6 +577,7 @@ fn an_origin_moves_the_nero_chapters() {
             TrackChoice::FirstAudio,
             HeaderMetadata::Copy,
             origin,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -618,6 +620,86 @@ fn an_origin_moves_the_nero_chapters() {
         let cut = bx(b"chpl", &stored[8..stored.len() - 3]);
         assert!(holds(&extracted(cut.clone(), start), &cut));
     }
+}
+
+#[test]
+fn chapters_become_a_text_track_beside_the_audio() {
+    let source = aac_movie(50, 20, Some((200, 1_024, 900)), false);
+    let copy = |chapters: &[(u64, u64, &str)], limits: &Limits| {
+        let chapter = |(start, end, title): &(u64, u64, &str)| Chapter {
+            start_ns: start * 1_000_000,
+            end_ns: end.saturating_mul(1_000_000),
+            title: (*title).to_owned(),
+        };
+        let chapters: Vec<_> = chapters.iter().map(chapter).collect();
+        let mut out = Vec::new();
+        let summary = extract_audio_from(
+            SliceSource::new(&source),
+            limits,
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            Rational::from_int(0),
+            &chapters,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(summary.bytes_written, out.len() as u64);
+        out
+    };
+    let limits = Limits::default();
+    let listed = Allowlist::new(&[Codec::Aac, Codec::QuickTimeText]);
+    let parsed = |out: &[u8]| probe(SliceSource::new(out), &limits, &listed).unwrap();
+    let plain = copy(&[], &limits);
+    assert!(plain == extract(&source, TrackChoice::FirstAudio).unwrap().1);
+
+    let chapters = [(100, 300, "one"), (400, 5_000, "")];
+    let out = copy(&chapters, &limits);
+    let movie = parsed(&out);
+    assert_eq!(movie.tracks.len(), 2);
+    assert_eq!(movie.mvhd_duration, 5 * u64::from(movie.timescale));
+    let samples = packets(&movie, &movie.tracks[1], &out);
+    let times: Vec<_> = samples.iter().map(|p| (p.dts, p.duration)).collect();
+    assert_eq!(times, [(0, 19_200), (19_200, 220_800)]);
+    let titles: Vec<_> = samples.iter().map(|p| bytes_of(&out, p)).collect();
+    assert_eq!(titles[0], b"\0\x03one\0\0\0\x0cencd\0\0\x01\0");
+    assert_eq!(titles[1], b"\0\0\0\0\0\x0cencd\0\0\x01\0");
+    let reference = bx(b"tref", &bx(b"chap", &u32s(&[2])));
+    let references = out.windows(reference.len()).filter(|w| *w == reference);
+    assert_eq!(references.count(), 1);
+    let before = parsed(&plain);
+    let (kept, same) = (
+        packets(&movie, &movie.tracks[0], &out),
+        packets(&before, &before.tracks[0], &plain),
+    );
+    assert_eq!(kept.len(), same.len());
+    for (a, b) in kept.iter().zip(&same) {
+        assert!(a.offset > samples[1].offset);
+        assert_eq!((a.dts, a.duration), (b.dts, b.duration));
+        assert_eq!(bytes_of(&out, a), bytes_of(&plain, b));
+    }
+
+    // What does not fit is left out.
+    assert!(copy(&[(0, u64::MAX, "ever")], &limits) == plain);
+    let fits = |limits: &Limits| {
+        let mut out = Vec::new();
+        let source = SliceSource::new(&source);
+        extract_audio(
+            source,
+            limits,
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            &mut out,
+        )
+        .is_ok()
+    };
+    let within = |max_table_bytes: u64| Limits {
+        max_table_bytes,
+        ..Limits::default()
+    };
+    let least = (0..10_000).find(|bytes| fits(&within(*bytes))).unwrap();
+    assert!(copy(&chapters, &within(least)) == plain);
 }
 
 fn packets(movie: &Movie, track: &Track, data: &[u8]) -> Vec<Packet> {

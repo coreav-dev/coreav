@@ -55,7 +55,7 @@ use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spe
 use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::mkv_output::{SourceChapter, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
-    AudioChoice, AudioClipOptions, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
+    AudioChoice, AudioClipOptions, Chapter, ClipOptions, HeaderMetadata, InputStream, JoinAudio,
     JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions, RemuxOptions,
     SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
 };
@@ -190,6 +190,8 @@ pub enum Job {
         left_out_covers: Vec<u64>,
         /// The timecode tracks to write, from an MP4 or MOV input.
         timecodes: Vec<StreamTimecode>,
+        /// The chapters to write, from an MP4 or MOV input.
+        chapters: Vec<Chapter>,
         /// The input is Matroska or WebM.
         matroska: bool,
     },
@@ -201,6 +203,8 @@ pub enum Job {
         metadata: HeaderMetadata,
         /// Source time that becomes 0 in the output.
         origin: Rational,
+        /// The chapters to write.
+        chapters: Vec<Chapter>,
     },
     /// A keyframe-aligned clip, and the range to take where its own holds
     /// nothing.
@@ -276,6 +280,9 @@ pub struct TranscodeJob {
 
 /// Printed when a copy lacks tags or chapters of its source.
 const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
+
+/// Printed when a copy into MP4 or M4A has none of its source's chapters.
+const NO_CHAPTERS: &str = "coreav ffmpeg: warning: the chapters are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
 
 /// Why a clip, a segment or a join of audio selected before its video is
 /// refused: its writer writes the video first, where `ffmpeg` keeps the
@@ -1011,6 +1018,9 @@ fn plan_and_write(
         return audio::write(&command, report, stream, encoder, strict_safe);
     }
     drop(file);
+    let chapters_too_long = report.chapters.is_empty()
+        && report.chapters_incomplete
+        && matches!(job, Job::Remux { .. } | Job::ExtractAudio { .. });
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
@@ -1034,7 +1044,11 @@ fn plan_and_write(
             }
         }
     }
-    write(&command, &job, corrected.as_ref())
+    let written = write(&command, &job, corrected.as_ref())?;
+    if command.warnings && chapters_too_long {
+        let _ = writeln!(std::io::stderr(), "{NO_CHAPTERS}");
+    }
+    Ok(written)
 }
 
 /// Whether `probed` lacks a tag for its size, or failed on a title, and the
@@ -1104,9 +1118,43 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
     }
 }
 
+/// The chapters of an MP4 or M4A copy that starts at `origin`: those with a
+/// title, even an empty one, as `ffmpeg` writes no others into the chapter
+/// track.
+fn titled_chapters(report: &Report, origin: Rational) -> Vec<Chapter> {
+    let chapters = report.chapters.iter().filter_map(|chapter| {
+        let mut tags = chapter.all_tags();
+        let title = tags.find_map(|(key, value)| (key == "title").then(|| value.clone()))?;
+        let (start_ns, end_ns) = chapter_times(chapter, origin)?;
+        Some(Chapter {
+            start_ns,
+            end_ns,
+            title,
+        })
+    });
+    chapters.collect()
+}
+
 /// A chapter with its times in nanoseconds from `origin` on, unless it ends
 /// before that. One that starts before it starts there, as `ffmpeg` has it.
 fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<SourceChapter> {
+    let (start_ns, end_ns) = chapter_times(&chapter, origin)?;
+    let mut entries = chapter.entries.iter();
+    let id = entries.find_map(|(key, value)| match value {
+        Value::Int(id) if *key == "id" => Some(*id),
+        _ => None,
+    });
+    Some(SourceChapter {
+        id: u64::from_ne_bytes(id.unwrap_or_default().to_ne_bytes()),
+        start_ns,
+        end_ns,
+        tags: chapter.tags,
+        shared_tags: chapter.shared_tags,
+    })
+}
+
+/// The start and end of [`source_chapter`].
+fn chapter_times(chapter: &crate::ffprobe::Chapter, origin: Rational) -> Option<(u64, u64)> {
     let entry = |name: &str| {
         let mut entries = chapter.entries.iter();
         entries.find_map(|(key, value)| (*key == name).then_some(value))
@@ -1131,13 +1179,7 @@ fn source_chapter(chapter: crate::ffprobe::Chapter, origin: Rational) -> Option<
     let (start, end) = (i128::from(int("start")?), i128::from(int("end")?));
     let start_ns = ns(start.checked_sub(origin)?.max(0))?;
     let end_ns = ns(end.checked_sub(origin)?)?;
-    (start >= 0 && end >= start).then(|| SourceChapter {
-        id: u64::from_ne_bytes(int("id").unwrap_or_default().to_ne_bytes()),
-        start_ns,
-        end_ns,
-        tags: chapter.tags,
-        shared_tags: chapter.shared_tags,
-    })
+    (start >= 0 && end >= start).then_some((start_ns, end_ns))
 }
 
 fn every_codec(command: &Command, report: &Report, is: fn(&Option<Codec>) -> bool) -> bool {
@@ -1694,11 +1736,17 @@ pub fn plan(
                 "an M4A output of other than one audio stream",
             ));
         }
+        let origin = Some(copy_origin(report))
+            .filter(|origin| origin.num > 0)
+            .unwrap_or(Rational::from_int(0));
         return Ok(Job::ExtractAudio {
             stream: *stream,
-            origin: Some(copy_origin(report))
-                .filter(|origin| origin.num > 0)
-                .unwrap_or(Rational::from_int(0)),
+            origin,
+            // Without metadata `ffmpeg` drops their titles.
+            chapters: match command.map_metadata {
+                MapMetadata::Strip => Vec::new(),
+                _ => titled_chapters(report, origin),
+            },
             metadata: match command.map_metadata {
                 MapMetadata::Default => HeaderMetadata::Copy,
                 MapMetadata::Strip => HeaderMetadata::Clear,
@@ -1764,6 +1812,11 @@ pub fn plan(
         origin,
         left_out_covers: left_out_covers(report, &selected),
         timecodes,
+        chapters: if container == Container::Isobmff {
+            titled_chapters(report, Rational::from_int(0))
+        } else {
+            Vec::new()
+        },
         streams: tracks,
         matroska: container == Container::Matroska,
     })
@@ -3145,6 +3198,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         return Ok(Job::Remux {
             left_out_covers: left_out_covers(first, &first_streams),
             timecodes: timecodes(reports, mapped.into_iter()),
+            chapters: Vec::new(),
             streams: first_streams,
             matroska: false,
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
@@ -3569,6 +3623,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             streams,
             left_out_covers,
             timecodes,
+            chapters,
             matroska: false,
             origin,
         } => {
@@ -3582,6 +3637,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 on_unsupported: OnUnsupported::Fail,
                 left_out_covers: left_out_covers.clone(),
                 timecodes: timecodes.clone(),
+                chapters: chapters.clone(),
                 ..RemuxOptions::default()
             };
             crate::remux::run(input, &options, &allowlist, out)
@@ -3614,12 +3670,14 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             stream,
             metadata,
             origin,
+            chapters,
         } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
             &allowlist,
             *metadata,
             *origin,
+            chapters,
             out,
         )
         .map(|summary| crate::extract::document(&summary)),

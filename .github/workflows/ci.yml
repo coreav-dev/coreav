@@ -602,6 +602,16 @@ jobs:
           cargo test --locked -p coreav-cli --features native-h264 --test ffmpeg_video_quality -- --nocapture --color never --test-threads=1 2>&1 | tee "$RUNNER_TEMP/video-quality-macos.log"
           grep -F 'test h264_video_quality_is_ignored ... ok' "$RUNNER_TEMP/video-quality-macos.log"
           grep -F 'test video_quality_refusals_preserve_destinations ... ok' "$RUNNER_TEMP/video-quality-macos.log"
+      - name: Raw RGB input and its signals on macOS
+        if: env.COREAV_FFMPEG != '' && env.COREAV_FFPROBE != ''
+        env:
+          COREAV_REQUIRE_FFMPEG: '1'
+          COREAV_X264: ${{ runner.temp }}/coreav-test-oracle/x264
+        run: |
+          set -o pipefail
+          cargo test --locked -p coreav-cli --features native-h264 --test ffmpeg_raw_video -- --color never 2>&1 | tee "$RUNNER_TEMP/raw-rgb-macos.log"
+          grep -F 'test raw_rgb_encodes_match_the_pinned_ffmpeg ... ok' "$RUNNER_TEMP/raw-rgb-macos.log"
+          grep -F 'test a_signal_ends_a_stalled_pipe_with_a_whole_file ... ok' "$RUNNER_TEMP/raw-rgb-macos.log"
       - run: cargo test -p coreav-cli --features ffmpeg-fallback --test docs_site --test transcode_selection
       - run: |
           cargo test --release -p coreav-isobmff --test hostile -- --ignored
@@ -1307,6 +1317,7 @@ jobs:
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_late_copy_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_clip_range_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_timecode_copy_ci.py -v
+          COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_chapter_copy_ci.py -v
           COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_enabled_copy_ci.py -v
       - name: Preserve the writers' reports
         if: always()
@@ -1464,7 +1475,7 @@ jobs:
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
             --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_gop --test ffmpeg_matroska_rate --test ffmpeg_mp3_mp4 --test ffmpeg_several_outputs \
-            --test ffmpeg_pcm_mp4_video --test ffmpeg_hls --test ffmpeg_null --target-dir target/fallback
+            --test ffmpeg_pcm_mp4_video --test ffmpeg_hls --test ffmpeg_null --test ffmpeg_raw_video --target-dir target/fallback
       - name: Identity audio options run without whole-command fallback
         env:
           COREAV_REQUIRE_FFMPEG: '1'

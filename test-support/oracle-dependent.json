@@ -48,11 +48,14 @@
     "vp9_hosting_preserves_complete_pixels"
   ],
   "crates/coreav-cli/tests/ffmpeg.rs": [
+    "a_copy_of_a_copy_keeps_chapters_of_hours",
+    "a_copy_without_the_chapters_of_a_track_over_the_limits_says_so",
     "av1_video_concat_compares_every_exposed_sample_entry_field_and_packet_byte",
     "contributing_inputs_preserve_complete_packet_order_and_decoded_output",
     "copied_video_aac_encoding_preserves_destinations_and_exact_fallback",
     "copied_video_reconstructs_conflicting_declared_media_durations",
     "copied_video_refuses_a_later_sample_before_its_first_composition",
+    "copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
