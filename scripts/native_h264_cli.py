@@ -318,6 +318,33 @@ def reshaped(ffmpeg, ffprobe, root, current, previous, options):
             and unshaped_facts(ffprobe, current) == unshaped_facts(ffprobe, previous))
 
 
+def respent(ffmpeg, ffprobe, root, current, previous, options):
+    """Whether a `-b:v` encode has the pinned FFmpeg's pictures where the
+    base's has others, with the base's times, keyframes and stream facts."""
+    if '-b:v' not in options:
+        return False
+    oracle = root / f'respent{current.suffix}'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
+
+    def pictures(path):
+        rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
+                    '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
+        return [row for row in rows if not row.startswith(b'#')]
+
+    def facts(path):
+        info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
+                               '-of', 'json', path]).stdout)
+        for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
+                            *((stream, ('bit_rate',)) for stream in info['streams']),
+                            *((packet, ('size', 'pos')) for packet in info['packets'])):
+            for name in names:
+                part.pop(name, None)
+        return info
+
+    now, before, expected = map(pictures, (current, previous, oracle))
+    return bool(now) and now == expected != before and facts(current) == facts(previous)
+
+
 def rate_argument(command):
     """The driver's rate argument for a native command: its -qp, its -crf,
     or the native default CRF 23."""
@@ -951,6 +978,14 @@ def verify(args):
             reshapes.append(current.name)
         return found
 
+    respends = []
+
+    def respend(current, previous, options):
+        found = respent(tools.ffmpeg, tools.ffprobe, root, current, previous, options)
+        if found:
+            respends.append(current.name)
+        return found
+
     def native(command, group, label, clock=None):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
                     group=group, label=label, groups=baseline_groups, facts=clock or facts)
@@ -1245,9 +1280,10 @@ def verify(args):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
                 newly.append(f'{label}/{name}')
-            elif output.read_bytes() == outputs[0] or not reshape(
-                    root / f'fallback-{label}-{selected}.{container}', output,
-                    ['-i', source_path, '-an', '-c:v', 'libx264', *extra]):
+            elif output.read_bytes() == outputs[0] or not any(
+                    corrected(root / f'fallback-{label}-{selected}.{container}', output,
+                              ['-i', source_path, '-an', '-c:v', 'libx264', *extra])
+                    for corrected in (reshape, respend)):
                 same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
@@ -1392,7 +1428,7 @@ def verify(args):
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
-                   actual_base_reshaped=reshapes,
+                   actual_base_reshaped=reshapes, actual_base_respent=respends,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

@@ -1787,6 +1787,12 @@ beside a file of times, and it takes only whole kilobits, so scaling the times
 is no way around it. Such frames come from `-fps_mode passthrough`, or from a
 Matroska source with gaps and no `-r`.
 
+The x264 program and the libx264 inside FFmpeg can also code a short stream
+differently from each other on some machines, although both are one version and
+get the same settings. This was seen with MB-tree, which the presets
+`ultrafast` and `superfast` leave out, so the test of the x264 program uses
+these two.
+
 `coreav transcode --bitrate` and the native H.264 encoder are unchanged.
 
 ### Matroska sources at FFmpeg's rate

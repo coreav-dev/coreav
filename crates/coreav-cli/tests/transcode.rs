@@ -2587,7 +2587,8 @@ fn ffmpeg_libx264_crop_matches_the_oracle() {
 }
 
 /// Either encoder program spends `-b:v` as FFmpeg does, so the pictures are
-/// the same.
+/// the same. The presets are those without MB-tree, with which the x264
+/// program and libx264 can code a short stream differently on some machines.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
@@ -2607,9 +2608,9 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
         successful(command.args(["-map", "0:v", "-f", "framemd5", "-"]))
     };
     for (rate, options) in [
-        ("30000/1001", &["-b:v", "300k"][..]),
-        ("7.3", &["-b:v", "80k", "-threads", "1"]),
-        ("50", &["-b:v", "1500k", "-g", "20", "-preset", "fast"]),
+        ("30000/1001", &["-b:v", "300k", "-preset", "superfast"][..]),
+        ("7.3", &["-b:v", "80k", "-preset", "ultrafast"]),
+        ("50", &["-b:v", "1500k", "-g", "20", "-preset", "superfast"]),
     ] {
         let source = dir.join("source.mp4");
         let filter = format!("testsrc2=size=320x240:rate={rate}:duration=3");

@@ -773,6 +773,37 @@ class NativeCli(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertFalse(accepts(**change))
 
+    def test_a_bit_rate_excuses_only_the_pictures_of_ffmpeg(self):
+        def accepts(now=b'ours', oracle=b'ours', base=b'other', options=('-b:v', '100k'), **changed):
+            pictures = {'now.mp4': now, 'base.mp4': base, 'respent.mp4': oracle}
+
+            def run(argv, **_):
+                argv = [str(part) for part in argv]
+                name = pathlib.Path(argv[argv.index('-i') + 1] if 'framemd5' in argv else argv[-1]).name
+                if 'framemd5' in argv:
+                    return mock.Mock(stdout=b'#header\n' + pictures[name])
+                if '-show_packets' in argv:
+                    fields = dict(pts=0, flags='K__', level=11, start_time='0.0')
+                    if name == 'now.mp4':
+                        fields.update(changed)
+                    packet = dict(pts=fields['pts'], flags=fields['flags'], size=name, pos=name)
+                    return mock.Mock(stdout=cli.json.dumps(dict(
+                        format=dict(filename=name, size=name, bit_rate=name, start_time=fields['start_time']),
+                        streams=[dict(level=fields['level'], bit_rate=name)], packets=[packet])))
+                return None
+
+            with mock.patch.object(cli, 'run', side_effect=run):
+                root = pathlib.Path('root')
+                return cli.respent('ffmpeg', 'ffprobe', root, root / 'now.mp4', root / 'base.mp4',
+                                   ['-i', 'in.mp4', '-c:v', 'libx264', *options])
+
+        self.assertTrue(accepts())
+        for change in (dict(oracle=b'third'), dict(base=b'ours'), dict(now=b'', oracle=b''),
+                       dict(options=('-crf', '23')), dict(pts=1), dict(flags='___'), dict(level=12),
+                       dict(start_time='0.1')):
+            with self.subTest(change=change):
+                self.assertFalse(accepts(**change))
+
     def test_matroska_display_size_and_unit(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body
