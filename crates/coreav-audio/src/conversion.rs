@@ -135,6 +135,7 @@ impl Writer<'_> {
                 self.at = self.at.saturating_add_signed(samples);
                 if wanted != 0 {
                     self.sink.jump(wanted)?;
+                    self.wanted = self.sink.wanted();
                 }
             }
             let until = self

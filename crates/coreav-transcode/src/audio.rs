@@ -2188,12 +2188,35 @@ impl coreav_audio::Sink for Feed<'_> {
         }
     }
 
-    fn jump(&mut self, samples: i64) -> Result<(), coreav_audio::Error> {
-        self.received = self.received.saturating_add_signed(samples);
+    fn jump(&mut self, mut samples: i64) -> Result<(), coreav_audio::Error> {
         let at = self.started.as_ref().map_or(0, |started| {
             let held = self.held.len() / (4 * usize::from(started.channels));
             started.sent.load(Ordering::SeqCst) + held as u64
         });
+        if let Some((send, hold)) = &mut self.bounds {
+            let next = self.received.saturating_add_signed(samples);
+            // The encoder's frames count the samples it gets, so behind a gap
+            // they start at other times, and one begun before it goes on.
+            let end = self.range.and_then(|range| range.end);
+            let framed = matches!(end, Some(AudioEnd::FramesBy(_))) && self.held.is_empty();
+            let frame = u64::from(aac::FRAME_SAMPLES);
+            let rest = at.next_multiple_of(frame) - at;
+            if framed && next <= *hold {
+                let whole = (at + (*hold - next)) / frame * frame;
+                *send = next + rest.max(whole.saturating_sub(at));
+            } else if framed && rest > 0 {
+                *send = next.saturating_add(rest);
+                self.wanted.end = self.wanted.start.saturating_add(*send);
+            } else if next > *hold {
+                let last = hold.saturating_add(1).saturating_sub(self.received);
+                samples = samples.min(i64::try_from(last).unwrap_or(i64::MAX));
+            }
+            if next > *hold {
+                self.past = true;
+                self.held.clear();
+            }
+        }
+        self.received = self.received.saturating_add_signed(samples);
         match self.jumps.last_mut() {
             _ if at == 0 => self.leading = self.leading.saturating_add_signed(samples),
             Some((last, sum)) if *last == at => *sum = sum.saturating_add(samples),

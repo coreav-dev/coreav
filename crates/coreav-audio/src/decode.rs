@@ -230,14 +230,15 @@ pub trait Sink {
     /// channels, the samples of one call all come from one packet.
     fn write(&mut self, samples: &[u8]) -> Result<(), Error>;
     /// With [`Gaps::Report`]: the samples written next start `samples` per
-    /// channel after the end of those before, or that many before it.
+    /// channel after the end of those before, or that many before it. A gap
+    /// that begins in what the sink takes is reported whole.
     fn jump(&mut self, samples: i64) -> Result<(), Error> {
         let _ = samples;
         Ok(())
     }
-    /// The samples per channel of the output the sink takes, asked once
-    /// after [`Sink::start`]: the others are not written, and are not
-    /// decoded where that cannot change the ones that are
+    /// The samples per channel of the output the sink takes, asked after
+    /// [`Sink::start`] and each [`Sink::jump`]: the others are not written,
+    /// and are not decoded where that cannot change the ones that are
     /// (`docs/design/audio-decode.md`, "Part of a stream").
     fn wanted(&self) -> Range<u64> {
         0..u64::MAX
@@ -787,7 +788,8 @@ fn decode_matroska<'scope, 'env, S: Source>(
     }
 }
 
-/// How much of a jump of `samples` from `at` lies in `wanted`.
+/// How much of a jump of `samples` from `at` lies in `wanted`, or behind its
+/// start when it begins before its end.
 pub(crate) fn jump_in(at: u64, samples: i64, wanted: &Range<u64>) -> i64 {
     let count = samples.unsigned_abs();
     let first = if samples < 0 {
@@ -795,7 +797,12 @@ pub(crate) fn jump_in(at: u64, samples: i64, wanted: &Range<u64>) -> i64 {
     } else {
         at
     };
-    let (_, inside) = part(first, count, wanted);
+    let end = if samples > 0 && at < wanted.end {
+        u64::MAX
+    } else {
+        wanted.end
+    };
+    let (_, inside) = part(first, count, &(wanted.start..end));
     i64::try_from(inside).unwrap_or(i64::MAX) * samples.signum()
 }
 
