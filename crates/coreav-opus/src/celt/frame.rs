@@ -10,9 +10,11 @@ use crate::tables::celt as t;
 
 /// What an encoder decides about a frame; a decoder ignores it. A decision
 /// that the frame has no room to code is taken as the decoder takes it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Decisions {
     pub(super) silence: bool,
+    /// The post-filter (4.3.7.1), off at a gain of 0.
+    pub(super) filter: PostFilter,
     /// Short transforms instead of a long one (4.3.1).
     pub(super) transient: bool,
     /// Energies without the prediction from the last frame (4.3.2.1).
@@ -92,13 +94,17 @@ pub(super) fn code<C: Coder>(
     }
     let mut filter = PostFilter::default();
     if bands.start == 0 && tell + 16 <= total {
-        // The encoder has no pre-filter yet.
-        if coder.code_bit(false, 1) {
-            let octave = coder.code_uint(0, 6);
-            filter.period = ((16u32 << octave) + coder.code_bits(0, 4 + octave) - 1) as usize;
-            let gain = coder.code_bits(0, 3);
+        let wanted = decisions.filter;
+        if coder.code_bit(wanted.gain > 0.0, 1) {
+            // The period plus 1 is from 16 to 1023: its octave above 16, and
+            // the rest.
+            let from = wanted.period as u32 + 1;
+            let octave = coder.code_uint((from | 16).ilog2() - 4, 6);
+            let fine = coder.code_bits(from.saturating_sub(16 << octave), 4 + octave);
+            filter.period = ((16u32 << octave) + fine - 1) as usize;
+            let gain = coder.code_bits((wanted.gain / 0.093_75 - 0.5).max(0.0) as u32, 3);
             if coder.tell() as i32 + 2 <= total {
-                filter.tapset = coder.code_icdf(0, &t::TAPSET_ICDF, 2);
+                filter.tapset = coder.code_icdf(wanted.tapset, &t::TAPSET_ICDF, 2);
             }
             filter.gain = 0.093_75 * (gain + 1) as f32;
         }

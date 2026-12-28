@@ -131,6 +131,32 @@ fn native_files_have_the_packets_and_times_of_libopus_files() {
     }
 }
 
+/// The sizes of variable packets are the encoder's own; their times are not.
+#[test]
+fn variable_rates_are_native_too() {
+    let fixture = fixture("variable");
+    let dir = &fixture.0;
+    let times = |file: &str| -> Vec<String> {
+        let probed = probed(dir, file);
+        let kept = probed
+            .lines()
+            .filter(|line| !line.starts_with("size=") && !line.starts_with("bit_rate="));
+        kept.map(str::to_owned).collect()
+    };
+    for options in [&[][..], &["-vbr", "on"], &["-vbr", "constrained"]] {
+        for source in ["stereo.mkv", "mono.mkv"] {
+            let args = [&["-i", source, "-c:a", "libopus"], options].concat();
+            let mine = encode(dir, &["--native-opus-encoder"], &args, "native.mka");
+            let theirs = encode(dir, &[], &args, "plain.mka");
+            let native = names_the_native_encoder(&mine);
+            // The default rate of a mono file, 48 or 64 kbit/s, decides.
+            assert!(native || source == "mono.mkv", "{options:?}");
+            assert!(native || mine == theirs);
+            assert_eq!(times("native.mka"), times("plain.mka"), "{options:?}");
+        }
+    }
+}
+
 #[test]
 fn every_other_command_keeps_its_bytes() {
     let fixture = fixture("others");
@@ -143,10 +169,8 @@ fn every_other_command_keeps_its_bytes() {
         let mine = encode(dir, &outer, &args, "native.mka");
         assert!(mine == theirs, "{outer:?} {options:?}");
     };
-    let options: [&[&str]; 13] = [
-        &[],
-        &["-vbr", "on"],
-        &["-vbr", "constrained"],
+    let options: [&[&str]; 11] = [
+        &["-b:a", "63999"],
         &["-vbr", "off", "-b:a", "63999"],
         &["-vbr", "off", "-b:a", "512k"],
         &["-vbr", "off", "-ar", "24000"],

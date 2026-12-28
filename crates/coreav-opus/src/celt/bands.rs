@@ -190,6 +190,25 @@ fn haar(x: &mut [f32], n: usize, stride: usize) {
     }
 }
 
+/// Changes the resolution of a band of `blocks` interleaved blocks by `tf`
+/// levels (4.3.4.5): joins blocks for frequency resolution above 0, splits
+/// them for time resolution below, as far as they have an even size.
+pub(super) fn change_resolution(x: &mut [f32], tf: i32, mut blocks: usize) {
+    let n = x.len();
+    for k in 0..tf.max(0) as usize {
+        haar(x, n >> k, 1 << k);
+    }
+    let mut per_block = n / blocks.max(1);
+    for _ in tf..0 {
+        if per_block & 1 == 1 {
+            break;
+        }
+        haar(x, per_block, blocks);
+        blocks <<= 1;
+        per_block >>= 1;
+    }
+}
+
 /// The blocks' order in time for `stride` blocks: the order of the
 /// Hadamard transform's rows, or plain.
 fn block_order(stride: usize, hadamard: bool) -> impl Fn(usize) -> usize {
@@ -507,13 +526,11 @@ impl<C: Coder> Shape<'_, C> {
         let mut blocks = blocks;
         let mut per_block = n / blocks.max(1);
         let mut tf = self.tf_change;
-        // Join blocks for frequency resolution, or split them for time
-        // resolution (4.3.4.5).
+        if let Some(l) = analysed::<C>(x, &mut lowband) {
+            change_resolution(l, tf, blocks);
+        }
         let joins = tf.max(0) as usize;
-        for k in 0..joins {
-            if let Some(l) = analysed::<C>(x, &mut lowband) {
-                haar(l, n >> k, 1 << k);
-            }
+        for _ in 0..joins {
             fill = u32::from(at(&t::FILL_INTERLEAVE, (fill & 0xF) as usize))
                 | u32::from(at(&t::FILL_INTERLEAVE, (fill >> 4) as usize)) << 2;
         }
@@ -521,9 +538,6 @@ impl<C: Coder> Shape<'_, C> {
         per_block <<= joins;
         let mut splits = 0;
         while per_block & 1 == 0 && tf < 0 {
-            if let Some(l) = analysed::<C>(x, &mut lowband) {
-                haar(l, per_block, blocks);
-            }
             fill |= fill << blocks;
             blocks <<= 1;
             per_block >>= 1;

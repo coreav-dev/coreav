@@ -41,12 +41,16 @@
 //!   (`opus_decode`) covers the rest.
 
 mod alloc;
+#[cfg(any(test, feature = "encoder"))]
+mod analysis;
 mod bands;
 #[cfg(any(test, feature = "encoder"))]
 pub(crate) mod encoder;
 mod energy;
 mod frame;
 mod mdct;
+#[cfg(any(test, feature = "encoder"))]
+mod prefilter;
 mod pvq;
 
 use crate::range::RangeDecoder;

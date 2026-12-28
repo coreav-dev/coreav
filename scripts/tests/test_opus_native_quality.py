@@ -406,6 +406,14 @@ class Scoring(unittest.TestCase):
         self.assertIsNone(ended.exception.__context__)
 
 
+class Constants(unittest.TestCase):
+    def test_the_offsets_the_median_and_the_confinement_are_the_registered_ones(self):
+        self.assertEqual(native.OFFSETS, (0, 270, 540, 810))
+        self.assertEqual(native.RATE_MEDIAN, (0.95, 1.05))
+        for option in ('--net', '--reuid=65534', '--regid=65534', '--clear-groups', '--no-new-privs'):
+            self.assertIn(option, native.CONFINED)
+
+
 class Workflow(unittest.TestCase):
     """What the jobs that build and run native encoders can reach."""
 
@@ -433,7 +441,9 @@ class Workflow(unittest.TestCase):
         step = self.steps['native-build'][admission]
         self.assertIn("if: inputs.set != 'generated'\n", step)
         self.assertIn('CANDIDATE: ${{ matrix.arm.commit }}\n', step)
+        self.assertIn("git fetch --quiet --unshallow --no-tags origin '+refs/heads/*:refs/remotes/origin/*'\n", step)
         self.assertIn('test -n "$(git branch -r --contains "$CANDIDATE")"', step)
+        self.assertNotIn('continue-on-error', self.jobs['native-build'])
         self.assertEqual(admission, self.step('native-build', 'actions/checkout@') + 1
                          + self.steps['native-build'][admission - 1].startswith('#'))
         self.assertLess(admission, self.step('native-build', 'cargo build'))
