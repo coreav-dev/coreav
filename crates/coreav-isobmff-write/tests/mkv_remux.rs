@@ -676,6 +676,62 @@ fn aac_from_a_legacy_codec_id_with_laced_frames() {
     assert!(esds.windows(2).any(|w| w == [0x12, 0x10]), "{esds:02x?}");
 }
 
+/// The sample durations of AAC at `rate` whose frames start at `times`, in
+/// milliseconds, with the AudioSpecificConfig `config`.
+fn aac_durations(rate: f64, config: &[u8], times: &[i16]) -> Vec<u32> {
+    let blocks: Vec<_> = (0..times.len())
+        .map(|n| simple_block(1, times[n], true, &frame(n, 12)))
+        .collect();
+    let config = el(CODEC_PRIVATE, config);
+    let track = entry(1, 2, "A_AAC", &audio_el(rate, 2), &config);
+    let children = [info(None), tracks(&[track]), cluster(0, &blocks)];
+    let source = file("matroska", &children);
+    let output = remux(&source).1;
+    let out = coreav_isobmff::probe(
+        SliceSource::new(&output),
+        &coreav_isobmff::Limits::default(),
+        &coreav_isobmff::Allowlist::default(),
+    )
+    .unwrap();
+    let packets = mp4_packets(&output, &out, 0);
+    packets.iter().map(|p| p.duration).collect()
+}
+
+/// A part of a join begins before the last frame of the part before it ends.
+/// The frame then lasts up to that time, and the sound after it keeps its
+/// times. AAC frames last 32 ms at 32 kHz, and those of HE-AAC, whose track
+/// states the 16 kHz of its core, 64 ms.
+#[test]
+fn aac_that_overlaps_at_a_join_keeps_its_later_times() {
+    for (rate, config, ms) in [
+        (32_000.0, &[0x12, 0x90][..], 32),
+        (16_000.0, &[0x2C, 0x0A, 0x88, 0x00][..], 64),
+    ] {
+        let f = ms;
+        let durations = |times: &[i16]| aac_durations(rate, config, times);
+        // Most of a frame, a whole one, and two and a half.
+        let part = f / 4;
+        assert_eq!(
+            durations(&[0, f, f + part, 2 * f + part, 3 * f + part]),
+            [1024, 256, 1024, 1024, 1024]
+        );
+        assert_eq!(
+            durations(&[0, f, f, 2 * f, 3 * f]),
+            [1024, 1, 1024, 1024, 1024]
+        );
+        let back = 5 * f / 2;
+        let times = [0, f, 2 * f, 3 * f, 4 * f - back, 5 * f - back, 6 * f - back];
+        let after = [7 * f - back, 8 * f - back, 9 * f - back];
+        assert_eq!(
+            durations(&[&times[..], &after].concat()),
+            [1024, 1024, 1024, 1, 1, 510, 1024, 1024, 1024, 1024]
+        );
+        // A pause still lasts whole frames, and a shorter shift nothing.
+        assert_eq!(durations(&[0, f, 4 * f, 5 * f]), [1024, 3072, 1024, 1024]);
+        assert_eq!(durations(&[0, f, 2 * f - part, 3 * f]), [1024; 4]);
+    }
+}
+
 #[test]
 fn streams_mp4_cannot_carry_are_dropped_with_a_reason() {
     let source = file(
