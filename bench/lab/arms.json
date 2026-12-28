@@ -5,96 +5,109 @@
 "plain": {
 "BIN": "plain"
 },
-"F5": {
+"TW1": {
 "BIN": "knobs",
-"F": 5
+"TW": 1
 },
-"F15": {
+"TW2": {
 "BIN": "knobs",
-"F": 15
+"TW": 2
 },
-"F30": {
+"TP100": {
 "BIN": "knobs",
-"F": 30
+"TP": 100
 },
-"FB5": {
+"TB100": {
 "BIN": "knobs",
-"FB": 5
+"TB": 100
 },
-"FB15": {
+"TB95": {
 "BIN": "knobs",
-"FB": 15
+"TB": 95
 },
-"FB30": {
+"DT100": {
 "BIN": "knobs",
-"FB": 30
+"DT": 100
 },
-"H100": {
+"DT110": {
 "BIN": "knobs",
-"H": 100
+"DT": 110
 },
-"H96": {
+"IU100": {
 "BIN": "knobs",
-"H": 96
+"IU": 100
 },
-"W": {
+"IU200": {
 "BIN": "knobs",
-"W": 1
+"IU": 200
 },
-"HP": {
+"I4x1": {
 "BIN": "knobs",
-"HP": 1
+"I4": 110
 },
-"HB": {
+"I4x15": {
 "BIN": "knobs",
+"I4": 150
+},
+"I4x2": {
+"BIN": "knobs",
+"I4": 200
+},
+"I4x3": {
+"BIN": "knobs",
+"I4": 300
+},
+"LB": {
+"BIN": "knobs",
+"LB": 1
+},
+"LC1": {
+"BIN": "knobs",
+"LC": 1
+},
+"LC2": {
+"BIN": "knobs",
+"LC": 2
+},
+"b1": {
+"BIN": "knobs",
+"H": 100,
 "HB": 1
 },
-"AG1": {
+"b2": {
 "BIN": "knobs",
-"AG": 1
-},
-"AG2": {
-"BIN": "knobs",
-"AG": 2
-},
-"AG3": {
-"BIN": "knobs",
-"AG": 3
-},
-"SQ1": {
-"BIN": "knobs",
-"SQ": 1
-},
-"SQ2": {
-"BIN": "knobs",
-"SQ": 2
-},
-"KS3": {
-"BIN": "knobs",
-"KS": 3
-},
-"KS8": {
-"BIN": "knobs",
+"H": 100,
+"HB": 1,
 "KS": 8
 },
-"RF": {
+"b3": {
 "BIN": "knobs",
-"RF": 1
+"H": 100,
+"HB": 1,
+"KS": 3,
+"F": 5,
+"FB": 15
 },
-"L1": {
+"b4": {
 "BIN": "knobs",
+"H": 100,
+"HB": 1,
+"KS": 3,
 "L1": 1
 },
-"L2": {
+"b5": {
 "BIN": "knobs",
+"H": 100,
+"HB": 1,
+"KS": 8,
 "L2": 1
 },
-"L3": {
+"b6": {
 "BIN": "knobs",
-"L3": 8
-},
-"EB": {
-"BIN": "knobs",
-"EB": 1
+"H": 100,
+"HB": 1,
+"KS": 3,
+"I4": 200,
+"TB": 100
 }
 }
