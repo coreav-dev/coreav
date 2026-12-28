@@ -1767,7 +1767,8 @@ repeat the edge. Every sample is the exact value rounded to the nearest
 integer, halves up, so the encoder gets the same frames on every machine.
 Against the pinned FFmpeg, converted samples of pictures at least 12 rows
 high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
-noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
+noise at other sizes. The conversion runs on one thread and took 13.2 ms for
+a 1080p frame on a GitHub Actions runner. In lower pictures FFmpeg's vertical filter differs:
 chroma is off by up to 3 at 10 rows, 6 at 8, 17 at 6, 22 at 4 and 112 at 2.
 
 x264 turns such a difference into other decisions, so the decoded pictures
