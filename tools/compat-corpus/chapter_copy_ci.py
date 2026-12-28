@@ -1,16 +1,24 @@
-"""Current fixture CI policy for whole MP4, MOV and M4A copies of a file with
-chapters. Never use this adapter to judge a frozen round.
+"""Current fixture CI policy for MP4, MOV and M4A copies and cuts of a file
+with chapters. Never use this adapter to judge a frozen round.
 
 The registered oracle takes the text track that holds the chapters of an ffmpeg
 copy for a stream too many. Here that track must be the pinned ffmpeg's, and
 the copy without it is judged as every other one. The timecode tracks, which
 come after it, have been judged and taken out before.
+
+Where a map selects the source's chapter track, ffmpeg can write the last
+chapter once more into a data track, so the reference has no data streams. A
+cut that starts at the keyframe before the range counts its chapters from
+there: they start and end that much later than ffmpeg's, but for the first
+one, which starts at 0.
 """
+from fractions import Fraction
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 
+import clip_range_ci
 import copy_check
 import late_copy_ci
 import timecode_copy_ci
@@ -20,6 +28,8 @@ OTHER = ('extradata_size', 'extradata_hash')
 MEDIA = ['mdia', 'minf']
 # The size of the sample entry, which that box is part of.
 ENTRY_SIZE = slice(8, 12)
+# ffprobe prints whole microseconds, and each time is rounded to a tick before.
+ROUNDED = Fraction(1, 10_000)
 
 
 def chapters(ffprobe, path):
@@ -29,7 +39,7 @@ def chapters(ffprobe, path):
 
 
 def applies(record, tools):
-    if (record.get('status') != 'written' or record.get('job') not in ('remux', 'extract-audio')
+    if (record.get('status') != 'written' or record.get('job') not in ('remux', 'extract-audio', 'clip')
             or record['source'].endswith(copy_check.MATROSKA)):
         return False
     args = record['args']
@@ -75,22 +85,41 @@ def header_problems(output, reference, position):
     return found
 
 
+def lead(record):
+    """How long before the range a cut starts."""
+    if record['job'] != 'clip':
+        return Fraction(0)
+    return clip_range_ci.requested_start(record) - clip_range_ci.clip_start(record)
+
+
+def moved_problems(ours, theirs, lead):
+    if [title for *_, title in ours] != [title for *_, title in theirs]:
+        return [f'chapter titles: {ours}, ffmpeg {theirs}']
+    return [f'chapter {n} {key}: {a[at]}, ffmpeg {b[at]} and {float(lead):.6f} s before the range'
+            for n, (a, b) in enumerate(zip(ours, theirs)) for at, key in enumerate(('start', 'end'))
+            if abs(Fraction(a[at]) - (Fraction(b[at]) + lead if n + at else 0)) > ROUNDED]
+
+
 def problems(record, tools, oracle):
     with tempfile.TemporaryDirectory(prefix='chapter-copy-ci-') as temporary:
         name = Path(record['output']).name
         reference, rest = Path(temporary) / f'reference-{name}', Path(temporary) / name
-        late_copy_ci.pinned_copy(record, tools, reference)
+        late_copy_ci.pinned_copy(record, tools, reference, ('-dn',))
         reference.write_bytes(timecode_copy_ci.without_timecode(reference.read_bytes()))
         output = record['output']
+        before = lead(record)
         found = []
-        for key, read in (('tracks', tracks), ('times and titles', chapters)):
+        if before:
+            found = moved_problems(*(chapters(tools['ffprobe'], path) for path in (output, reference)), before)
+        for key, read in () if before else (('tracks', tracks), ('times and titles', chapters)):
             ours, theirs = (read(tools['ffprobe'], path) for path in (output, reference))
             if ours != theirs:
                 found.append(f'chapter {key}: {ours}, ffmpeg {theirs}')
-        ours = tracks(tools['ffprobe'], output)
-        if len(ours) != 1:
+        # A cut after the last chapter has none, in ffmpeg too.
+        ours, wanted = (tracks(tools['ffprobe'], path) for path in (output, reference))
+        if len(ours) != min(len(wanted), 1):
             found.append(f'{len(ours)} chapter tracks')
-        elif not found:
+        elif ours and not found and not before:
             found = header_problems(output, reference, ours[0]['index'])
         rest.write_bytes(timecode_copy_ci.without_tracks(Path(output).read_bytes(), b'text', b'chap'))
         return found + oracle({**record, 'output': str(rest)}, tools)

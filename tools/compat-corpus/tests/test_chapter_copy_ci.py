@@ -1,3 +1,4 @@
+from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -22,15 +23,32 @@ def record(**changes):
 
 
 class Scope(unittest.TestCase):
-    def test_only_whole_iso_copies_with_chapters_leave_the_registered_oracle(self):
+    def test_only_iso_copies_and_cuts_with_chapters_leave_the_registered_oracle(self):
         cleared = ['-i', 'INPUT', '-map_metadata', '-1', '-c', 'copy', 'OUTPUT']
-        cases = [(record(), CHAPTERS, True), (record(job='extract-audio'), CHAPTERS, True), (record(), [], False),
+        cases = [(record(), CHAPTERS, True), (record(job='extract-audio'), CHAPTERS, True),
+                 (record(job='clip'), CHAPTERS, True), (record(), [], False),
                  (record(source='in.mkv'), CHAPTERS, False), (record(status='refused'), CHAPTERS, False),
                  (record(args=cleared), CHAPTERS, False),
-                 *((record(job=job), CHAPTERS, False) for job in ('clip', 'split', 'join'))]
+                 *((record(job=job), CHAPTERS, False) for job in ('split', 'join'))]
         for row, found, expected in cases:
             with self.subTest(record=row, chapters=found), mock.patch.object(checker, 'chapters', return_value=found):
                 self.assertEqual(checker.applies(row, {'ffprobe': 'ffprobe'}), expected)
+
+
+class CutsBeforeTheRange(unittest.TestCase):
+    def test_the_chapters_of_a_cut_count_from_where_it_starts(self):
+        ticks = {'ticks': {'num': 1, 'den': 1}, 'timescale': 1}
+        cut = record(job='clip', args=['-ss', '1.25', '-i', 'INPUT', 'OUTPUT'],
+                     detail={'start': {'requested': {'num': 5, 'den': 4}, 'snapped': ticks}})
+        self.assertEqual(checker.lead(cut), Fraction(1, 4))
+        self.assertEqual(checker.lead(record()), 0)
+        theirs = [('0.000000', '0.500000', 'a'), ('0.500000', '1.000000', 'b')]
+        ours = [('0.000000', '0.750000', 'a'), ('0.750000', '1.250010', 'b')]
+        self.assertEqual(checker.moved_problems(ours, theirs, Fraction(1, 4)), [])
+        for changed in (theirs, ours[:1], [ours[0], (*ours[1][:2], 'c')],
+                        [('0.250000', *ours[0][1:]), ours[1]], [ours[0], ('0.750000', '1.250200', 'b')]):
+            with self.subTest(chapters=changed):
+                self.assertTrue(checker.moved_problems(changed, theirs, Fraction(1, 4)))
 
 
 @unittest.skipUnless(os.environ.get('COREAV_CURRENT_CI_ORACLE') == '1', 'needs generated current-CI records')
@@ -43,7 +61,7 @@ class GeneratedRecords(unittest.TestCase):
         records = json.loads((Path(os.environ['COREAV_FFMPEG_OUT']) / 'records.json').read_text())
         cls.records = [next(r for r in records if r['status'] == 'written' and r['job'] == job
                             and Path(r['source']).name == 'chapters_track_only.mp4')
-                       for job in ('remux', 'extract-audio')]
+                       for job in ('remux', 'extract-audio', 'clip')]
 
     def judge(self, record, data):
         with tempfile.TemporaryDirectory() as temporary:
