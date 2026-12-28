@@ -781,24 +781,34 @@ class NativeCli(unittest.TestCase):
             return box(b'ftyp', b'isom') + box(b'moov', moov) + box(b'mdat', bytes(size + padding)) + tail
 
         def accepts(now=b'ours', oracle=b'ours', base=b'other', options=('-b:v', '100k'), size=40, wanted=40,
-                    suffix='mp4', file=None, **changed):
+                    suffix='mp4', file=None, units=b'units', base_sets='sets', **changed):
             names = [f'{name}.{suffix}' for name in ('now', 'base', 'respent')]
             pictures = dict(zip(names, (now, base, oracle)))
             sizes = dict(zip(names, (size, 90, wanted)))
 
             def run(argv, **_):
                 argv = [str(part) for part in argv]
-                name = pathlib.Path(argv[argv.index('-i') + 1] if 'framemd5' in argv else argv[-1]).name
+                reads = 'framemd5' in argv or '-bsf:v' in argv
+                name = pathlib.Path(argv[argv.index('-i') + 1] if reads else argv[-1]).name
+                if '-bsf:v' in argv:
+                    return mock.Mock(stdout=b'\0\0\0\1\x67' + (units if name == names[0] else b'units'))
                 if 'framemd5' in argv:
                     return mock.Mock(stdout=b'#header\n' + pictures[name])
                 if '-show_packets' in argv:
-                    fields = dict(pts=0, flags='K__', level=11, start_time='0.0')
+                    self.assertEqual(argv[argv.index('-show_data_hash') + 1], 'md5')
+                    fields = dict(pts=0, flags='K__', level=11, start_time='0.0',
+                                  sets=base_sets if name == names[1] else 'sets',
+                                  packet=pictures[name].decode(), sound='sound')
                     if name == names[0]:
                         fields.update(changed)
-                    packet = dict(pts=fields['pts'], flags=fields['flags'], size=str(sizes[name]), pos=name)
+                    packet = dict(stream_index=0, pts=fields['pts'], flags=fields['flags'], pos=name,
+                                  size=str(sizes[name]), data_hash=fields['packet'])
+                    sound = dict(stream_index=1, pts=0, pos=name, size='4', data_hash=fields['sound'])
                     return mock.Mock(stdout=cli.json.dumps(dict(
                         format=dict(filename=name, size=name, bit_rate=name, start_time=fields['start_time']),
-                        streams=[dict(level=fields['level'], bit_rate=name)], packets=[packet])))
+                        streams=[dict(index=0, codec_type='video', level=fields['level'], bit_rate=name,
+                                      extradata_hash=fields['sets']),
+                                 dict(index=1, codec_type='audio', bit_rate=name)], packets=[packet, sound])))
                 return None
 
             with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
@@ -813,7 +823,9 @@ class NativeCli(unittest.TestCase):
         self.assertTrue(accepts())
         for change in (dict(oracle=b'third'), dict(base=b'ours'), dict(now=b'', oracle=b''),
                        dict(options=('-crf', '23')), dict(pts=1), dict(flags='___'), dict(level=12),
-                       dict(start_time='0.1'), dict(size=41), dict(suffix='mkv'),
+                       dict(start_time='0.1'), dict(size=41), dict(suffix='mkv'), dict(sets='a changed flag'),
+                       dict(base_sets='other sets'), dict(units=b'other in-band units'),
+                       dict(packet='another SEI message'), dict(sound='other sound'),
                        dict(file=mp4(40, tail=box(b'free', bytes(1 << 20)))), dict(file=mp4(40, tail=box(b'free'))),
                        dict(file=mp4(40, moov=box(b'free'))), dict(file=mp4(40, padding=1))):
             with self.subTest(change=str(change)[:80]):

@@ -318,11 +318,35 @@ def reshaped(ffmpeg, ffprobe, root, current, previous, options):
             and unshaped_facts(ffprobe, current) == unshaped_facts(ffprobe, previous))
 
 
+def parameter_sets(ffmpeg, path):
+    """The SPS and PPS units of an MP4 file, from its `avcC` and in-band."""
+    return annexb_units(run([ffmpeg, '-v', 'error', '-i', path, '-map', '0:v', '-c', 'copy', '-bsf:v',
+                             'h264_mp4toannexb,filter_units=pass_types=7-8', '-f', 'h264', '-']).stdout)
+
+
+def with_flipped_frame_rate_flag(ffmpeg, path):
+    """The file with `fixed_frame_rate_flag` flipped in its SPS, and no other
+    bit. FFmpeg states where the flag stands in the unit without emulation
+    prevention bytes."""
+    trace = run([ffmpeg, '-v', 'info', '-i', path, '-map', '0:v', '-c', 'copy', '-frames:v', '1',
+                 '-bsf:v', 'trace_headers', '-f', 'null', '-']).stderr
+    bit = int(next(row for row in trace.splitlines() if b'fixed_frame_rate_flag' in row).split(b']')[1].split()[0])
+    old = next(unit for unit in parameter_sets(ffmpeg, path) if unit[0] & 31 == 7)
+    kept = [at for at in range(len(old)) if not (at >= 2 and old[at - 2:at + 1] == b'\0\0\3')]
+    new = bytearray(old)
+    new[kept[bit // 8]] ^= 0x80 >> (bit % 8)
+    return Path(path).read_bytes().replace(old, new)
+
+
 def respent(ffmpeg, ffprobe, root, current, previous, options):
-    """Whether a `-b:v` encode to MP4 has the pinned FFmpeg's pictures, in
-    packets of the same sizes, where the base's has other pictures. The rest
-    is the base's: times, keyframes, stream facts, every box that the coded
-    samples do not decide, and to the byte the size of all but the packets."""
+    """Whether a `-b:v` encode to MP4 has the pinned FFmpeg's coded video,
+    every byte of its `avcC` record and packets, where the base's has other
+    pictures. The rest is the base's: times, keyframes, stream facts, the
+    audio, every box that the coded samples do not decide, and to the byte the
+    size of all but the packets. So are the `avcC` record and every SPS and
+    PPS: the encoder here is the pinned FFmpeg, and for it `-b:v` is meant to
+    change no field of them. Only the x264 program's sets change, which a test
+    in crates/coreav-cli/tests/transcode.rs compares field by field."""
     if '-b:v' not in options or current.suffix != '.mp4':
         return False
     oracle = root / f'respent{current.suffix}'
@@ -334,23 +358,28 @@ def respent(ffmpeg, ffprobe, root, current, previous, options):
         return [row for row in rows if not row.startswith(b'#')]
 
     def facts(path):
-        """The sizes of the packets, and what they do not decide."""
+        """The hashes of the coded video, and what it does not decide."""
         info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
-                               '-of', 'json', path]).stdout)
-        sizes = [int(packet['size']) for packet in info['packets']]
+                               '-show_data_hash', 'md5', '-of', 'json', path]).stdout)
+        data = Path(path).read_bytes()
+        rest = len(data) - sum(int(packet['size']) for packet in info['packets'])
+        video = {stream['index'] for stream in info['streams'] if stream['codec_type'] == 'video'}
+        coded = [stream['extradata_hash'] for stream in info['streams'] if stream['index'] in video]
+        for packet in info['packets']:
+            packet.pop('pos', None)
+            if packet['stream_index'] in video:
+                coded.append((packet.pop('size'), packet.pop('data_hash')))
         for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
-                            *((stream, ('bit_rate',)) for stream in info['streams']),
-                            *((packet, ('size', 'pos')) for packet in info['packets'])):
+                            *((stream, ('bit_rate',)) for stream in info['streams'])):
             for name in names:
                 part.pop(name, None)
-        data = Path(path).read_bytes()
-        return sizes, (info, mp4_structure(data), len(data) - sum(sizes))
+        return coded, (info, mp4_structure(data), rest, parameter_sets(ffmpeg, path))
 
-    now, before, expected = map(pictures, (current, previous, oracle))
-    if not now or now != expected or now == before:
+    now, before = map(pictures, (current, previous))
+    if not now or now == before:
         return False
-    (sizes, kept), (_, base), (wanted, _) = map(facts, (current, previous, oracle))
-    return sizes == wanted and kept == base
+    (coded, kept), (_, base), (wanted, _) = map(facts, (current, previous, oracle))
+    return coded == wanted and kept == base
 
 
 def rate_argument(command):
@@ -992,6 +1021,10 @@ def verify(args):
         found = respent(tools.ffmpeg, tools.ffprobe, root, current, previous, options)
         if found:
             respends.append(current.name)
+            flagged = root / f'flagged-{current.name}'
+            flagged.write_bytes(with_flipped_frame_rate_flag(tools.ffmpeg, current))
+            same(respent(tools.ffmpeg, tools.ffprobe, root, flagged, previous, options), False,
+                 'one changed bit in the parameter sets')
         return found
 
     def native(command, group, label, clock=None):
