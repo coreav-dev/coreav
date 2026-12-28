@@ -18,6 +18,7 @@ pub(crate) use frame::Reference;
 
 #[path = "cabac.rs"]
 mod cabac;
+pub(crate) fn note_sizes() { inter::note_sizes(); crate::note::size("Luma", size_of::<Luma>()); crate::note::size("Chroma", size_of::<Chroma>()); crate::note::size("Candidate", size_of::<Candidate>()); crate::note::size("Tile", size_of::<Tile>()); crate::note::size("Neighbour", size_of::<Neighbour>()); crate::note::size("Strengths", size_of::<deblock::Strengths>()); }
 use cabac::{Bins, Syntax};
 #[path = "eight.rs"]
 mod eight;

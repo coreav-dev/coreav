@@ -1086,7 +1086,10 @@ impl Encoder {
     /// units in decoding order. Later pictures continue the sequence. A
     /// failed call changes no sequence state.
     pub fn finish(&mut self) -> Result<Vec<AccessUnit>> {
-        self.fitting(Self::empty)
+        let units = self.fitting(Self::empty);
+        crate::codec::note_sizes();
+        crate::note::print();
+        units
     }
 
     /// Codes the pictures that wait, as [`Encoder::finish`] does.

@@ -23,6 +23,7 @@ mod kernels;
 mod lookahead;
 #[cfg(feature = "full")]
 mod motion;
+mod note;
 #[cfg(feature = "full")]
 mod rate;
 #[cfg(all(feature = "full", target_arch = "x86_64", not(feature = "scalar")))]

@@ -229,7 +229,17 @@ impl Border<'_> {
     }
 
     #[inline]
+    #[track_caller]
     fn neighbours(self, grid: &Grid, part: Part) -> [Option<Sample>; 3] {
+        let found = self.neighbours_of(grid, part);
+        let mut key = vec![self.list as i32, part.x as i32, part.y as i32, part.width as i32];
+        for s in found { key.extend(s.map_or([i32::MIN; 3], |s| [s.mv.x, s.mv.y, s.reference])); }
+        crate::note::key("neighbours", key, std::panic::Location::caller());
+        found
+    }
+
+    #[inline]
+    fn neighbours_of(self, grid: &Grid, part: Part) -> [Option<Sample>; 3] {
         let (x, y) = (part.x as i32, part.y as i32);
         [
             self.sample(grid, x - 1, y),
@@ -241,6 +251,7 @@ impl Border<'_> {
 
     /// The motion vector predictor of `part` in the list of this border
     /// for the part's reference index in it (clause 8.4.1.3).
+    #[track_caller]
     pub(crate) fn predictor(self, grid: &Grid, part: Part, layout: Layout) -> Result<Mv> {
         let target = i32::from(*part.refs.get(self.list).ok_or(Error::Internal)?);
         let [a, mut b, mut c] = self.neighbours(grid, part);
@@ -276,6 +287,7 @@ impl Border<'_> {
         })
     }
 
+    #[track_caller]
     pub(crate) fn neighbour_vectors(self, grid: &Grid, part: Part) -> Result<[Option<Mv>; 3]> {
         Ok(self.neighbours(grid, part).map(|sample| {
             sample
@@ -284,6 +296,7 @@ impl Border<'_> {
         }))
     }
 
+    #[track_caller]
     pub(crate) fn skip(self) -> Result<Mv> {
         let part = Part {
             width: 16,
@@ -312,6 +325,7 @@ pub(crate) struct Direct {
 }
 
 impl Border<'_> {
+    #[track_caller]
     pub(crate) fn direct(self, colocated: Option<&MotionMb>) -> Result<Direct> {
         let whole = Part {
             width: 16,

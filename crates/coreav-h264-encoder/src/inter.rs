@@ -5,6 +5,14 @@ use crate::api::REFERENCES;
 use crate::motion::{Layout, Part};
 use std::num::NonZeroU64;
 
+pub(super) fn note_sizes() { crate::note::size("Inter", size_of::<Inter>()); crate::note::size("Part", size_of::<Part>()); crate::note::size("Plan", size_of::<Plan>()); crate::note::size("MotionMb", size_of::<MotionMb>()); crate::note::size("Search", size_of::<Search<'static>>()); }
+fn note_inter(i: &Inter) -> Vec<i32> {
+    let mut v = vec![i.layout.code() as i32, i.b.into(), i.direct.into(), i.skip.into()];
+    for p in i.parts.iter().take(i.len) {
+        v.extend([p.x as i32, p.y as i32, p.width as i32, p.height as i32, p.mv.x, p.mv.y, p.back.x, p.back.y, p.lists.into(), p.refs[0].into(), p.refs[1].into()]);
+    }
+    v
+}
 const SPLIT_SATD: u64 = 64;
 const SETTLED_SPLIT_SATD: u64 = 4 * SPLIT_SATD;
 const HEXAGON_ROUNDS: usize = 16;
@@ -48,7 +56,9 @@ pub(super) struct Inter {
 }
 
 impl Inter {
+    #[track_caller]
     pub(super) fn new(layout: Layout) -> Result<Self> {
+        crate::note::key("new", vec![], std::panic::Location::caller());
         let mut inter = Self {
             layout,
             parts: [Part::default(); 16],
@@ -64,6 +74,7 @@ impl Inter {
 
     /// A B slice macroblock of `layout` (16x16, 16x8 or 8x16) whose
     /// partitions predict from `lists` with the vectors `mv` and `back`.
+    #[track_caller]
     pub(super) fn b(layout: Layout, motion: &[(u8, Mv, Mv)]) -> Result<Self> {
         if matches!(layout, Layout::Sub(_)) {
             return Err(Error::Internal);
@@ -90,6 +101,7 @@ impl Inter {
     }
 
     /// B_Skip (`skip`) or B_Direct_16x16 with the derived motion `direct`.
+    #[track_caller]
     pub(super) fn direct(direct: &motion::Direct, skip: bool) -> Result<Self> {
         let mut inter = Self::new(Layout::Sub([0; 4]))?;
         inter.b = true;
@@ -103,7 +115,9 @@ impl Inter {
         Ok(inter)
     }
 
+    #[track_caller]
     fn derive(&mut self, border: Border<'_>) -> Result<()> {
+        crate::note::key("derive", note_inter(self), std::panic::Location::caller());
         if self.direct {
             return Ok(());
         }
@@ -132,7 +146,9 @@ impl Inter {
         Ok(())
     }
 
+    #[track_caller]
     pub(super) fn motion(&self) -> Result<MotionMb> {
+        crate::note::key("motion", note_inter(self), std::panic::Location::caller());
         let mut motion = MotionMb {
             intra: false,
             ..MotionMb::default()
@@ -316,6 +332,7 @@ pub(super) type Refs<'a> = [&'a [&'a Reference]; 2];
 /// Predicts `part` of the macroblock at (`mx`, `my`) into `tile` from the
 /// lists it uses, averaging the two predictions of a bi-predicted part
 /// (Equation 8-273).
+#[track_caller]
 pub(super) fn predict(
     refs: Refs<'_>,
     tile: &mut Tile,
@@ -364,6 +381,7 @@ pub(super) fn predict(
 /// Predicts every partition of `inter` into `luma` and `chroma` when given.
 /// A direct macroblock whose quadrants share one motion is predicted as one
 /// 16x16 part, which gives the same samples.
+#[track_caller]
 pub(super) fn predict_inter(
     refs: Refs<'_>,
     inter: &Inter,
@@ -454,6 +472,7 @@ fn area_satd(tile: &Tile, source: &Tile, part: Part) -> Result<u64> {
 }
 
 /// Predicts the area of `part` from `reference` with the vector `mv`.
+#[track_caller]
 pub(super) fn predict_one(
     reference: &Reference,
     tile: &mut Tile,
@@ -462,6 +481,7 @@ pub(super) fn predict_one(
     (mx, my): (usize, usize),
     component: usize,
 ) -> Result<()> {
+    crate::note::block(crate::note::Block { picture: std::ptr::from_ref(reference) as usize, component, mv: (mv.x, mv.y), at: [part.x, part.y, part.width, part.height] }, std::panic::Location::caller());
     if component == 0 {
         let samples = reference.luma((mx * 16 + part.x, my * 16 + part.y), mv)?;
         let out = tile
@@ -1815,6 +1835,7 @@ impl Search<'_> {
         motions: &mut Motions,
         refusal: &mut Error,
     ) -> Result<IntraScope> {
+        crate::note::clear();
         let mut settled = false;
         let mut coded = None;
         if motion::admitted(self.previous, 1) {
@@ -2242,6 +2263,7 @@ impl Search<'_> {
         {
             return Ok(IntraScope::None);
         }
+        crate::note::clear();
         let direct = self.border.direct(self.colocated)?;
         if motion::admitted(self.previous, 8) {
             let skip = Inter::direct(&direct, true)?;
