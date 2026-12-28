@@ -465,7 +465,10 @@ end with it; it reaps the worker only after the kill, so the group's id
 cannot have been reused. How the worker ended is looked up before the kill
 (`waitid` with `WNOWAIT`, which does not reap it) and reported. (Without
 process groups, on systems other than unix, only the worker is killed.) Dropping a decoder
-returns at once. The worker's CPU limit bounds a
+returns at once. Its writer thread can still be writing to the killed worker
+then, so a caller replaces the process with `exec` only after
+`writers_ended` says yes: `std` gives `SIGPIPE` its default action back just
+before, and the write would end the process. The worker's CPU limit bounds a
 decoder that spins without doing I/O, even if the parent has gone.
 
 **Memory.** Each process of a sandboxed decoder has a memory budget,
