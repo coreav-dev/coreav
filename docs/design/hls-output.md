@@ -12,7 +12,7 @@
 | Options | `-hls_time`, `-hls_list_size`, `-start_number` | Every other option of the muxer, among them `-hls_segment_filename`, `-hls_flags` and `-hls_playlist_type` |
 | Copies | What a copy to MPEG-TS takes | What it refuses |
 | Encodes | H.264 with libx264, with at most one mono or stereo AAC stream, encoded or copied | Other codecs, an encode of the audio beside copied video, more channels |
-| Sources | One file with video and audio only, whose video starts with a keyframe | Files that cannot be read here or are damaged, chapters, subtitles, cover pictures, a title, several inputs, seeks and limits, `-re` |
+| Sources | One file with video and audio only, whose video starts with a keyframe. A `-c copy` leaves out chapters and their track, as FFmpeg does | Files that cannot be read here or are damaged, subtitles, cover pictures, a mapped chapter track, an encode of a file with chapters, a title, several inputs, seeks and limits, `-re` |
 | Names | Any with a stem | A name with `%`, `#`, `?` or a line break, which the playlist cannot state as it is; `file:` names, which FFmpeg repeats in the lines of the playlist; a name without a period after a folder part that has one, such as `dir.test/out`, `./out` or `dir/./out`, which FFmpeg cuts at that period, writing `dir0.ts` for the first |
 | Numbers | `-hls_list_size` up to 2147483647, as in FFmpeg, and `-start_number` up to 4294967295 | What is above, below 0 or an expression |
 

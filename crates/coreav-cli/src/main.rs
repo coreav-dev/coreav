@@ -1675,6 +1675,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         metadata,
         left_out_covers: Vec::new(),
         timecodes: Vec::new(),
+        chapters: Vec::new(),
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,

@@ -502,29 +502,27 @@ fn a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does() {
                     .arg(&expected));
                 let kept = times(&mut Command::new(&ffprobe), &actual).1;
                 let wanted = times(&mut Command::new(&ffprobe), &expected).1;
-                // FFmpeg adds a chapter track to M4A, and CoreAV only a list.
-                let streams = if *output == "m4a" { 1 } else { wanted.len() };
-                assert_eq!(kept.len(), streams, "{actual:?}");
+                assert_eq!(kept.len(), wanted.len(), "{actual:?}");
                 for (kept, wanted) in kept.iter().zip(&wanted) {
                     assert_eq!(kept.len(), wanted.len(), "{actual:?}");
                     let same = |(a, b): (&i64, &i64)| (a - b).abs() <= 1;
                     let same = kept.iter().zip(wanted).all(same);
                     assert!(same, "{actual:?}: {kept:?}, {wanted:?}");
                 }
-                let chapters = |path| chapters_and_flags(&ffprobe, path).0;
-                let (kept, wanted) = (chapters(&actual), chapters(&expected));
-                if *output == "m4a" {
-                    let starts = |chapters: &Value| -> Vec<Value> {
-                        let chapters = chapters.as_array().unwrap().iter();
-                        let start = |c: &Value| c["start_time"].clone();
-                        chapters
-                            .map(|c| Value::from(vec![start(c), c["tags"].clone()]))
-                            .collect()
-                    };
-                    assert_eq!(starts(&kept), starts(&wanted), "{actual:?}");
-                } else {
-                    assert_eq!(kept, wanted, "{actual:?}");
-                }
+                let chapters = |path| {
+                    let mut chapters = chapters_and_flags(&ffprobe, path).0;
+                    if *output == "m4a" {
+                        // The chapter tracks have different clocks.
+                        for chapter in chapters.as_array_mut().unwrap() {
+                            let chapter = chapter.as_object_mut().unwrap();
+                            chapter.retain(|key, _| {
+                                ["id", "start_time", "end_time", "tags"].contains(&key.as_str())
+                            });
+                        }
+                    }
+                    chapters
+                };
+                assert_eq!(chapters(&actual), chapters(&expected), "{actual:?}");
             }
             let native: &[_] = match extension {
                 "mp4" => &[("remux", "mp4"), ("extract-audio", "m4a")],
