@@ -27,4 +27,4 @@ jobs:
           rm -f rust-toolchain.toml
           cargo +nightly install -q cargo-fuzz --locked
           cd crates/coreav-h264-encoder
-          cargo +nightly fuzz run sad -- -max_total_time=600 -max_len=4096 -print_final_stats=1 2>&1 | tail -25
+          cargo +nightly fuzz run transform -- -max_total_time=600 -max_len=4096 -print_final_stats=1 2>&1 | tail -25
