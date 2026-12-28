@@ -327,6 +327,8 @@ mod tests {
         assert!(decode(&file((2, 1), RGB, &[], &[5, 0, 0, 0, 0, 0, 0], &[]), LIMIT).is_err());
         let whole = file((2, 1), RGBA, &[], &[1; 9], &[]);
         assert!(decode(&whole, LIMIT).is_ok());
+        let deep = [16, 6, 0, 0, 0];
+        assert!(decode(&file((2, 1), deep, &[], &[1; 9], &[]), LIMIT).is_err());
         for end in 0..whole.len() {
             assert!(decode(&whole[..end], LIMIT).is_err(), "{end}");
         }
