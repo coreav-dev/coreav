@@ -1337,8 +1337,8 @@ const BLOCK: i64 = 882;
 /// Mono FLAC of 44.1 kHz with a block at each of these times in ms. Block n
 /// holds the value n + 1.
 fn at_times(times: &[i16]) -> Vec<u8> {
-    let frames: Vec<_> = (0..times.len() as u8)
-        .map(|n| constant_frame(n, BLOCK as u16, 1, 16, i64::from(n) + 1))
+    let frames: Vec<_> = (0..times.len())
+        .map(|n| constant_frame((n % 128) as u8, BLOCK as u16, 1, 16, n as i64 + 1))
         .collect();
     let private = flac_private(44_100, 1, 16);
     let padding = Padding {
@@ -1544,9 +1544,9 @@ fn gaps_past_the_output_limit_and_broken_times_are_joined() {
         );
     }
     let (summary, _) = decoded(&[0, 20, 10, 30, 50], Gaps::Fill, u64::MAX);
-    assert!(!summary.mostly_left_out);
+    assert!(!summary.uneven_times);
     let (summary, sink) = decoded(&[0; 5], Gaps::Fill, u64::MAX);
-    assert!(summary.mostly_left_out);
+    assert!(summary.uneven_times);
     assert_eq!(sink.runs.len(), 5);
 }
 
@@ -1593,14 +1593,114 @@ fn an_offset_that_does_not_last_is_joined() {
         .map(|value| (Some(value), BLOCK))
         .collect();
     assert_eq!(runs(&times, Gaps::Fill), kept);
-    // A burst of more than two seconds is not made up for in time. It is
+    // A burst of more than three seconds is not made up for in time. It is
     // joined because the cuts would leave out most of the sound, whatever
     // silence comes after it.
-    let times: Vec<_> = (0..128).map(|n| if n < 120 { 0 } else { n * 20 }).collect();
+    let time = |n| match n {
+        0..10 => n * 20,
+        10..190 => 200,
+        _ => n * 20 + 20_000,
+    };
+    let times: Vec<_> = (0..198).map(time).collect();
     let options = Options {
         gaps: Gaps::Fill,
         ..options(SampleFormat::S16)
     };
     let (summary, _) = at_times_with(&times, &options, &Limits::default(), Runs::default());
-    assert!(summary.mostly_left_out);
+    assert!(summary.uneven_times);
+}
+
+/// A burst of a second or more is told from an overlap or a gap by its times,
+/// which hardly grow.
+#[test]
+fn a_second_of_sound_at_one_time_is_a_burst() {
+    let uneven_in = |count: i16, time: &dyn Fn(i16) -> i16| {
+        let times: Vec<_> = (0..count).map(time).collect();
+        let options = Options {
+            gaps: Gaps::Fill,
+            ..options(SampleFormat::S16)
+        };
+        let limits = Limits::default();
+        let (summary, _) = at_times_with(&times, &options, &limits, Runs::default());
+        summary.uneven_times
+    };
+    let uneven = |time: &dyn Fn(i16) -> i16| uneven_in(120, time);
+    for burst in [53, 64, 96] {
+        assert!(uneven(&|n| n / burst * burst * 20), "{burst}");
+    }
+    // The first segments of a live stream come at once, and nothing makes up
+    // for them.
+    assert!(uneven(&|n| (n - 60).max(0) * 20));
+    // Nothing for 1.2 seconds, then all of it.
+    assert!(uneven(&|n| if (30..90).contains(&n) {
+        1800
+    } else {
+        n * 20
+    }));
+    // Less than a second of sound is not enough, at the start or the end.
+    assert!(!uneven_in(40, &|n| n * 20 - (n - 8).max(0) * 11));
+    assert!(!uneven(&|n| if n >= 118 { 2800 } else { n * 20 }));
+    // Times that grow by a quarter of the sound for a while, by two thirds, and
+    // by twice as much.
+    assert!(uneven(&|n| n * 20 - n.min(60) * 15));
+    assert!(!uneven(&|n| n * 40 / 3));
+    assert!(!uneven(&|n| if n >= 30 { n * 40 } else { n * 20 }));
+    assert!(!uneven(&|n| n * 40));
+    // FFmpeg copies an overlap of joined files as packets at one time. Nothing
+    // makes up for it, or a gap does within ten seconds or later.
+    let joined = |first: i16, gap: i16| {
+        move |n: i16| {
+            let back = n.clamp(first, first + 55) - first;
+            (n - back + if n >= gap { 55 } else { 0 }) * 20
+        }
+    };
+    assert!(!uneven(&joined(9, 120)));
+    assert!(!uneven(&joined(60, 120)));
+    // In the first fifth of a second it is a live stream.
+    assert!(uneven(&joined(8, 120)));
+    assert!(uneven(&joined(9, 119)));
+    assert!(uneven_in(600, &joined(9, 550)));
+    assert!(!uneven_in(600, &joined(9, 580)));
+    // Overlaps and gaps, also a short time apart.
+    assert!(!uneven(&|n| n * 20 - if n >= 30 { 400 } else { 0 }));
+    assert!(!uneven(&|n| n * 20 + if n >= 30 { 400 } else { 0 }));
+    assert!(!uneven(
+        &|n| n * 20 - [0, 200, 400][(n >= 30) as usize + (n >= 50) as usize]
+    ));
+    assert!(!uneven(
+        &|n| n * 20 - if (30..90).contains(&n) { 60 } else { 0 }
+    ));
+}
+
+/// Packets can be so short that a second of them is too many to hold back.
+#[test]
+fn at_most_1024_packets_are_held_back() {
+    const SHORT: i64 = 40;
+    for (off, corrected) in [(1000, false), (1040, true)] {
+        let count = 1100;
+        let place = |n: i64| n * SHORT * 10 / 441;
+        let times: Vec<_> = (0..count)
+            .map(|n| place(n) - if (30..30 + off).contains(&n) { 25 } else { 0 })
+            .map(|time| time as i16)
+            .collect();
+        let frames: Vec<_> = (0..count)
+            .map(|n| constant_frame((n % 128) as u8, SHORT as u16, 1, 16, n + 1))
+            .collect();
+        let private = flac_private(44_100, 1, 16);
+        let padding = Padding {
+            times: &times,
+            ..Padding::default()
+        };
+        let file = matroska_with_padding("A_FLAC", &private, 44_100.0, 1, &frames, Some(padding));
+        let options = Options {
+            gaps: Gaps::Fill,
+            ..options(SampleFormat::S16)
+        };
+        let mut sink = Runs::default();
+        let source = SliceSource::new(&file);
+        decode(source, &options, &Limits::default(), &mut sink).unwrap();
+        let silent = sink.runs.iter().any(|(value, _)| *value == Some(0));
+        assert_eq!(silent, corrected, "{off}");
+        assert_eq!(sink.runs.len() == count as usize, !corrected, "{off}");
+    }
 }
