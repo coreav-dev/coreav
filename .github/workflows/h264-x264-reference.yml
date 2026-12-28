@@ -1,5 +1,5 @@
 name: h264-x264-reference
-run-name: H.264 encoder lab ${{ inputs.candidate }}
+run-name: H.264 encoder stages ${{ inputs.candidate }}
 # workflow-check: not required
 
 on:
@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(startsWith(inputs.candidate, 'two=') && '["T-default-1","T-default-2","T-32-1","T-32-2"]' || startsWith(inputs.candidate, 'copy=') && '["P-default-1","P-default-2","P-32-1","P-32-2"]' || '["A-default","B-default","C-default","D-default","E-default","A-32","B-32","C-32","D-32","E-32","T-default-1","T-default-2","T-32-1","T-32-2"]') }}
+        shard: ["P-default-1","P-default-2","P-32-1","P-32-2"]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -68,52 +68,25 @@ jobs:
           toolchain: stable
       - name: Build
         env:
-          ARMS: ${{ inputs.candidate }}
+          SHA: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
           git worktree add -q "$RUNNER_TEMP/src" HEAD
-          for arm in $ARMS; do
-            name=${arm%%=*} sha=${arm##*=}
-            [ "$name" != two ] || continue
-            git fetch -q origin "$sha"
-            git -C "$RUNNER_TEMP/src" checkout -qf "$sha"
-            mkdir -p "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples"; cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
-            (cd "$RUNNER_TEMP/src" && CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
-            cp "$RUNNER_TEMP/src/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name"
-            case "$ARMS" in two=*)
-              command -v musl-gcc > /dev/null || { sudo apt-get install -y --no-install-recommends musl-tools; (cd "$RUNNER_TEMP/src" && rustup target add x86_64-unknown-linux-musl); }
-              (cd "$RUNNER_TEMP/src"
-               sed -i 's/^\[dev-dependencies\]$/[dev-dependencies]\nmimalloc = { version = "0.1.52", default-features = false }/' crates/coreav-h264-encoder/Cargo.toml
-               printf '\n#[global_allocator]\nstatic ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;\n' >> crates/coreav-h264-encoder/examples/x264_reference.rs
-               CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --profile dist -p coreav-h264-encoder --features full --example x264_reference --target x86_64-unknown-linux-musl
-               git diff --stat Cargo.lock)
-              cp "$RUNNER_TEMP/src/target/x86_64-unknown-linux-musl/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$name-musl"
-              nm "$RUNNER_TEMP/bin/native-$name-musl" | grep -c ' _*mi_' ;;
-            esac
+          git fetch -q origin "$SHA"
+          git -C "$RUNNER_TEMP/src" checkout -qf "$SHA"
+          cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
+          cd "$RUNNER_TEMP/src"
+          for name in stage fp; do
+            [ $name = stage ] && flags= || flags="-C force-frame-pointers=yes"
+            RUSTFLAGS="$flags" CARGO_PROFILE_DIST_DEBUG=1 cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference
+            cp target/dist/examples/x264_reference "$RUNNER_TEMP/bin/native-$name"
           done
       - name: Lab
-        env:
-          ARMS: ${{ inputs.candidate }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/lab"
-          case "${{ matrix.shard }}" in
-            P-*) sudo apt-get install -y --no-install-recommends musl-tools libc6-dbg
-                 F="-O2 -fno-builtin -fno-tree-loop-distribute-patterns -fPIC"
-                 gcc $F -shared -o /tmp/count.so bench/lab/count.c; gcc $F -c -o /tmp/count.o bench/lab/count.c
-                 gcc -O0 -fno-builtin bench/lab/mem_test.c /tmp/count.o -o /tmp/t-count && /tmp/t-count
-                 for v in musl musl-count; do
-                   git -C "$RUNNER_TEMP/src" checkout -qf "$(echo "$ARMS" | tr ' ' '\n' | sed -n 's/^copy=//p')"
-                   cp bench/h264-x264-reference/encode.rs "$RUNNER_TEMP/src/crates/coreav-h264-encoder/examples/x264_reference.rs"
-                   link=(); [ "$v" = musl ] || { mkdir -p /tmp/wrap; printf '#!/bin/sh\nexec /usr/bin/cc /tmp/count.o "$@"\n' > /tmp/wrap/cc; chmod +x /tmp/wrap/cc; link=(-- -C linker=/tmp/wrap/cc); }
-                   (cd "$RUNNER_TEMP/src" && rustup target add x86_64-unknown-linux-musl && CARGO_PROFILE_DIST_DEBUG=1 cargo rustc -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference --target x86_64-unknown-linux-musl "${link[@]}")
-                   cp "$RUNNER_TEMP/src/target/x86_64-unknown-linux-musl/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$v"
-                 done
-                 python3 -I bench/lab/copies.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" ${{ contains(matrix.shard, 'default') && '250' || '32' }} ;;
-            T-*) case "$ARMS" in two=*) names=$(echo "$ARMS" | tr ' ' '\n' | sed 's/=.*//' | grep -v two); LAB_ARMS="$(echo $names $(printf '%s-musl ' $names))"; export LAB_ARMS; (cd "$RUNNER_TEMP/bin"; sha256sum native-*; ls -l native-*) > "$RUNNER_TEMP/lab/binaries.txt" ;; esac
-                 python3 -I bench/lab/spin.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" ${{ contains(matrix.shard, 'default') && '250' || '32' }} ;;
-            *) "$RUNNER_TEMP/venv/bin/python" -I bench/lab/runs.py run "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "${{ matrix.shard }}" "$RUNNER_TEMP/lab" ;;
-          esac
+          "$RUNNER_TEMP/venv/bin/python" -I bench/lab/stage.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/work" "$RUNNER_TEMP/lab" ${{ contains(matrix.shard, 'default') && 'default' || '32' }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
