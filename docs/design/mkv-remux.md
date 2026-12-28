@@ -145,17 +145,20 @@ sources. No sample is decoded or re-encoded.
   Chrome's MediaRecorder writes 60 ms Opus frames at times that jitter by up
   to about 8 ms, so their differences would give 52 to 68 ms frames that do
   not match the audio. Times are accumulated from the first frame's, and
-  the source's times are followed only when the next frame's time is more
-  than half a frame away from where this one ends (a pause in a recording,
-  a lost frame, times that do not follow the frames), unless the frame
-  states its own count (an Apple Lossless packet's): then the frame lasts
-  up to that time, at least one sample; for Opus in steps of 2.5 ms, at least
-  one. A frame can so last less than it decodes to, where the next one starts
-  before its end, as at a join of two recordings. Whole frames there would
-  leave the rest of the sound later at each join, and up to half a frame off
-  after each pause. Each output time therefore stays within half a frame of
-  the source's, except after the source's times go backwards: frames then
-  last one sample (Opus one step) each until the source's times catch up.
+  the source's times are followed only when the next frame's time is
+  further away from where this one ends than a tolerance (a pause in a
+  recording, a lost frame, times that do not follow the frames), unless the
+  frame states its own count (an Apple Lossless packet's): then the frame
+  lasts up to that time, at least one sample; for Opus in steps of 2.5 ms, at
+  least one. The tolerance is half a frame for Opus and FLAC. For AAC, Apple
+  Lossless, AC-3 and E-AC-3 it is two steps of `TimestampScale`, at least 2 ms
+  and at most half a frame: rounding to that scale moves two times by at most
+  one step against each other. A frame can so last less than it decodes to,
+  where the next one starts before its end, as at a join of two recordings.
+  Whole frames there would leave the rest of the sound later at each join.
+  Each output time therefore stays within the tolerance of the source's,
+  except after the source's times go backwards: frames then last one sample
+  (Opus one step) each until the source's times catch up.
   Frames without a timestamp (later frames of a lace without
   `DefaultDuration`) last what they decode to, and only the source's own
   times can move a frame; a frame whose duration is unknown

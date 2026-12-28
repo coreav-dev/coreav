@@ -679,6 +679,11 @@ fn aac_from_a_legacy_codec_id_with_laced_frames() {
 /// The sample durations of AAC at `rate` whose frames start at `times`, in
 /// milliseconds, with the AudioSpecificConfig `config`.
 fn aac_durations(rate: f64, config: &[u8], times: &[i64]) -> Vec<u32> {
+    aac_durations_at(1_000_000, rate, config, times)
+}
+
+/// The same with `times` in steps of `scale` nanoseconds.
+fn aac_durations_at(scale: u64, rate: f64, config: &[u8], times: &[i64]) -> Vec<u32> {
     let clusters = times.chunks(500).map(|times| {
         let start = times.iter().min().unwrap();
         let blocks: Vec<_> = (0..times.len())
@@ -688,7 +693,7 @@ fn aac_durations(rate: f64, config: &[u8], times: &[i64]) -> Vec<u32> {
     });
     let config = el(CODEC_PRIVATE, config);
     let track = entry(1, 2, "A_AAC", &audio_el(rate, 2), &config);
-    let mut children = vec![info(None), tracks(&[track])];
+    let mut children = vec![info_scale(scale), tracks(&[track])];
     children.extend(clusters);
     let output = remux(&file("matroska", &children)).1;
     let out = coreav_isobmff::probe(
@@ -738,15 +743,25 @@ fn aac_keeps_its_times_after_an_overlap_and_a_pause() {
             durations(&[0, f, f + part, 3 * f, 4 * f]),
             [1024, 256, 1792, 1024, 1024]
         );
-        // Less than half a frame moves nothing.
-        assert_eq!(durations(&[0, f, 2 * f - part, 3 * f]), [1024; 4]);
+        // Two pauses in a row, the second of less than half a frame.
+        assert_eq!(
+            durations(&[0, f, 2 * f + 3 * part, 3 * f + 3 * part, 4 * f + 4 * part]),
+            [1024, 1792, 1024, 1280, 1024]
+        );
+        // Up to 2 ms is what rounding can do, and moves nothing.
+        assert_eq!(durations(&[0, f, 2 * f - 2, 3 * f + 2]), [1024; 4]);
     }
+    // Pauses of 24 and 15 ms: both stay as long as they are.
+    assert_eq!(
+        aac_durations(32_000.0, &[0x12, 0x90], &[0, 32, 88, 120, 167, 199, 231]),
+        [1024, 1792, 1024, 1504, 1024, 1024, 1024]
+    );
 }
 
 /// Matroska rounds these times to milliseconds, which alone changes no
-/// duration: each frame but the last before a jump lasts 1,024 samples. The
-/// frames stay within half a frame of their times however many jumps there
-/// are.
+/// duration: each frame but the last before a jump lasts 1,024 samples. A
+/// frame lies within 2 ms of its time however many jumps there are, but for one
+/// whose time goes back behind the frame before it.
 #[test]
 fn aac_times_do_not_drift_over_many_joins_and_pauses() {
     const RATE: i64 = 44_100;
@@ -754,6 +769,13 @@ fn aac_times_do_not_drift_over_many_joins_and_pauses() {
     let rounded = |ticks: i64| (ticks * 1000 + RATE / 2) / RATE;
     let even: Vec<_> = (0..5000).map(|n| rounded(n * 1024)).collect();
     let durations = aac_durations(RATE as f64, &config, &even);
+    assert!(durations.iter().all(|d| *d == 1024));
+
+    // In steps of 10 ms rounding moves the times by more.
+    let coarse: Vec<_> = (0..500)
+        .map(|n| (n * 1024 * 100 + 24_000) / 48_000)
+        .collect();
+    let durations = aac_durations_at(10_000_000, 48_000.0, &[0x11, 0x90], &coarse);
     assert!(durations.iter().all(|d| *d == 1024));
 
     // One pause of 12 ms, just over half a frame.
@@ -781,7 +803,8 @@ fn aac_times_do_not_drift_over_many_joins_and_pauses() {
     let mut at = 0;
     for (n, (duration, time)) in durations.iter().zip(&times).enumerate() {
         let off = at - time * RATE / 1000;
-        assert!(off.abs() <= 512 + 45, "frame {n} is {off} samples off");
+        let back = n > 0 && *time <= times[n - 1];
+        assert!(back || off.abs() <= 90, "frame {n} is {off} samples off");
         at += i64::from(*duration);
     }
 }

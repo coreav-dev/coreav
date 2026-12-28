@@ -242,6 +242,8 @@ struct Plan {
     timescale: u32,
     /// Frame quantum for audio durations, in media ticks.
     quantum: u64,
+    /// The segment's `TimestampScale`, in nanoseconds.
+    timestamp_scale: u64,
     /// H.264 without `CodecPrivate`: Annex B samples.
     annex_b: bool,
     /// Annex B: a later keyframe has other parameter sets than the first
@@ -1156,6 +1158,7 @@ fn plan(track: &Track) -> Result<Plan, &'static str> {
         media,
         timescale,
         quantum,
+        timestamp_scale: 0,
         annex_b,
         avc3: false,
         prefix,
@@ -1181,6 +1184,7 @@ fn replaced_plan(track: &Track, codec: Codec) -> Plan {
         media: Media::Video,
         timescale: 0,
         quantum: 1,
+        timestamp_scale: 0,
         annex_b: false,
         avc3: false,
         prefix: Vec::new(),
@@ -1206,6 +1210,7 @@ fn audio_plan(track: &Track, codec: Codec, timescale: u32) -> Plan {
         media: Media::Audio,
         timescale,
         quantum: 1,
+        timestamp_scale: 0,
         annex_b: false,
         avc3: false,
         prefix: Vec::new(),
@@ -1423,6 +1428,7 @@ fn list_samples<S: Source>(
 ) -> Result<Option<u64>, MatroskaRemuxError> {
     let video = video_timescale(segment);
     for plan in plans.iter_mut() {
+        plan.timestamp_scale = segment.timestamp_scale;
         if plan.media == Media::Video {
             plan.timescale = video;
         }
@@ -1957,10 +1963,10 @@ fn stream_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxErro
 }
 
 /// Audio times: each frame lasts what it decodes to (see [`Record::frame`]),
-/// unless the next frame's time is more than half a frame away
-/// from where this one ends (a pause, a lost frame, timestamps that do not
-/// follow the frames, a join of two recordings that overlap): then it lasts
-/// up to that time, at least one tick, as Matroska's times are the
+/// unless the next frame's time is further away from where this one ends
+/// than the tolerance (a pause, a lost frame, timestamps that do not follow
+/// the frames, a join of two recordings that overlap): then it lasts up to
+/// that time, at least one tick, as Matroska's times are the
 /// presentation; for Opus in steps of 2.5 ms, at least one. Frames whose
 /// duration is unknown last up to the next frame's time in the same way.
 fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError> {
@@ -1969,6 +1975,12 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
     let q = i128::from(plan.quantum.max(1));
     // An Opus packet lasts a multiple of 2.5 ms (RFC 6716 2.1.4).
     let step = if plan.codec == Codec::Opus { q } else { 1 };
+    // Rounding to `TimestampScale` moves two times by at most one step against
+    // each other. Opus times jitter by more (docs/design/mkv-remux.md).
+    let tolerance = match plan.codec {
+        Codec::Opus | Codec::Flac => i128::MAX,
+        _ => ticks(2 * i128::from(plan.timestamp_scale.max(1_000_000)), ts),
+    };
     let n = plan.samples.len();
     // Targets in media ticks of each frame's block time (before
     // CodecDelay); frames without one are spread evenly up to the next
@@ -2028,7 +2040,7 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
             (Some(f), Some(&next))
                 if !record.stated
                     && timed.get(k + 1) == Some(&true)
-                    && (next - (time + f)).abs() * 2 > f =>
+                    && (next - (time + f)).abs() > tolerance.min(f / 2) =>
             {
                 to_next(next)
             }
