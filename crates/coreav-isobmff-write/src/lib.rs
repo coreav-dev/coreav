@@ -311,7 +311,7 @@ pub struct RemuxOptions {
     /// source track's flags.
     pub enable_first_tracks: bool,
     /// List the compatible brands that `ffmpeg` lists for the tracks, in its
-    /// order, then `Opus` for such a track. The default keeps the native list.
+    /// order. The default keeps the native list.
     pub ffmpeg_brands: bool,
     /// Subtract this positive time from the presentation of every kept
     /// stream of one unfragmented source: a file's start, for a copy that

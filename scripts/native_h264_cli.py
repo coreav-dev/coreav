@@ -36,14 +36,16 @@ def same(actual, expected, label):
 
 def rebrand(path):
     """Gives a base binary's MP4 the compatible brands that FFmpeg lists for
-    H.264, `avc1` before `mp41`. A copy from Matroska listed no `avc1`: the
-    four bytes move its chunk offsets. Every other file stays as it is."""
+    H.264, `avc1` before `mp41` and no `Opus`. A copy from Matroska listed no
+    `avc1`. A list of another length moves the chunk offsets. Every other file
+    stays as it is."""
     data = path.read_bytes()
     if data[4:28] != b'ftypisom\0\0\2\0isomiso2mp41':
         return
     size = track_boxes.u32(data, 0)
-    others = data[28:size].replace(b'avc1', b'', 1)
-    ftyp = data[4:24] + b'avc1mp41' + others
+    if data[28:size] not in (b'', b'avc1', b'avc1Opus'):
+        return
+    ftyp = data[4:24] + b'avc1mp41'
     grown = len(ftyp) + 4 - size
     moved = bytearray(data)
     if grown:

@@ -637,11 +637,12 @@ class NativeCli(unittest.TestCase):
 
         wanted = b'isomiso2avc1mp41'
         copied, matroska = movie(b'isomiso2mp41avc1'), movie(b'isomiso2mp41')
-        cases = [(movie(wanted), copied, True), (movie(wanted + b'Opus'), movie(b'isomiso2mp41avc1Opus'), True),
+        cases = [(movie(wanted), copied, True), (movie(wanted, shift=-4), movie(b'isomiso2mp41avc1Opus'), True),
                  (movie(wanted, shift=4), matroska, True), (movie(wanted), movie(wanted), True),
                  (movie(wanted), matroska, False), (movie(wanted, b'other'), copied, False),
                  (copied, copied, False), (copied, movie(wanted), False), (matroska, matroska, False),
-                 (movie(b'isomavc1iso2mp41'), copied, False)]
+                 (movie(b'isomavc1iso2mp41'), copied, False),
+                 (movie(wanted + b'Opus'), movie(b'isomiso2mp41avc1Opus'), False)]
         with tempfile.TemporaryDirectory() as directory:
             output = pathlib.Path(directory) / 'out.mp4'
             for index, (candidate, base, passes) in enumerate(cases):

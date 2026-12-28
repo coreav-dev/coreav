@@ -209,7 +209,7 @@ pub struct MatroskaRemuxOptions {
     /// that a video never silently becomes an audio-only file.
     pub drop_video: bool,
     /// List the compatible brands that `ffmpeg` lists for the tracks, in its
-    /// order, then `Opus` for such a track. The default keeps the native list.
+    /// order. The default keeps the native list.
     pub ffmpeg_brands: bool,
 }
 
