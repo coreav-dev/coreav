@@ -22,13 +22,15 @@
 //! copies with; never the size of the media.
 
 use crate::boxes::Node;
+use crate::chapters::ChapterTrack;
 use crate::copy::{COPY_BUFFER, Window};
+use crate::m4a::remove_chapters;
 use crate::moov::{
     CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, overflow,
     rescale, write_head, write_readable_head,
 };
 use crate::tables::Tables;
-use crate::{CopiedAudioBitRate, ExtractError};
+use crate::{Chapters, CopiedAudioBitRate, ExtractError};
 use coreav_isobmff::{Error, FourCc, LimitKind, Limits, Source};
 use std::borrow::Cow;
 use std::io::Write;
@@ -323,6 +325,15 @@ impl Muxer {
         Ok(())
     }
 
+    /// Adds the track of these chapters after all others, for which 1,000
+    /// ticks per second is the default, unless it does not fit the limits.
+    /// Returns its samples, the first bytes to write after the head.
+    pub fn add_chapters(&mut self, chapters: &Chapters) -> Result<Vec<u8>, Error> {
+        let timescale = self.movie.timescale;
+        let track = ChapterTrack::add_that_fits(chapters, self, 1_000, timescale)?;
+        Ok(track.map_or(Vec::new(), |track| track.data))
+    }
+
     /// Sets the file type box of an MP4 with the tracks added so far: major
     /// brand `isom`, and as compatible ones those FFmpeg lists for their
     /// codecs, in its order.
@@ -415,6 +426,22 @@ impl Muxer {
         self.open()?;
         self.movie.boxes = boxes;
         Ok(())
+    }
+
+    /// Writes the Nero list of this user data box, or none, in place of any
+    /// that the movie boxes have.
+    pub(crate) fn replace_nero_list(&mut self, list: Option<RawBox>) {
+        let mut boxes = self.movie.boxes.iter_mut();
+        for user_data in boxes.by_ref().filter(|b| b.kind.0 == *b"udta") {
+            remove_chapters(&mut user_data.payload);
+        }
+        let Some(list) = list else { return };
+        let mut boxes = self.movie.boxes.iter_mut();
+        match boxes.find(|b| b.kind == list.kind) {
+            // In front, as a terminator can follow the boxes.
+            Some(user_data) => drop(user_data.payload.splice(..0, list.payload)),
+            None => self.movie.boxes.push(list),
+        }
     }
 
     /// Sets the movie timescale, the unit of the edits and track durations

@@ -90,7 +90,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut out = Vec::new();
     let source = BufferedSource::new(SliceSource::new(input));
-    if let Ok(summary) = clip_audio_mp4(source, &limits, &Allowlist::default(), &alone, &mut out) {
+    if let Ok(summary) = clip_audio_mp4(source, &limits, &Allowlist::default(), &alone, &[], &mut out) {
         assert_eq!(summary.bytes_written, out.len() as u64);
         check(input, &out, &limits, &summary.audio, 0);
     }

@@ -60,6 +60,8 @@
     "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
+    "cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "first_input_only_maps_reuse_ordinary_copy_timing",
     "leading_negative_maps_preserve_destinations_and_match_pinned_fallback",
     "mapped_inputs_agree_with_the_pinned_ffmpeg",

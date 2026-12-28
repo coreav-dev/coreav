@@ -293,6 +293,8 @@ pub struct TranscodeOptions {
     /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
     /// source.
     pub enable_first_tracks: bool,
+    /// The chapters of MP4 output, on its timeline.
+    pub chapters: coreav_isobmff_write::Chapters,
     /// As `RemuxOptions::ffmpeg_brands`, for MP4 output.
     pub ffmpeg_brands: bool,
     /// Which encoder program.
@@ -375,6 +377,7 @@ impl Default for TranscodeOptions {
             copied_audio_bit_rate: None,
             left_out_covers: Vec::new(),
             enable_first_tracks: false,
+            chapters: coreav_isobmff_write::Chapters::default(),
             ffmpeg_brands: false,
             encoder: EncoderChoice::Auto,
             x264: None,
@@ -1315,7 +1318,7 @@ fn execute<S: Source, W: Write>(
                         metadata: Metadata::Copy,
                         left_out_covers: options.left_out_covers.clone(),
                         timecodes: Vec::new(),
-                        chapters: Vec::new(),
+                        chapters: options.chapters.clone(),
                     },
                     replacements,
                     out,
@@ -1337,6 +1340,7 @@ fn execute<S: Source, W: Write>(
                         // Another video stream that MP4 cannot carry is dropped
                         // and listed: the replaced one is the output's video.
                         drop_video: true,
+                        chapters: options.chapters.clone(),
                         ffmpeg_brands: options.ffmpeg_brands,
                     },
                     replacements,

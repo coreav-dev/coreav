@@ -58,6 +58,7 @@ mod tables;
 mod timecode;
 pub mod ts_output;
 
+pub use chapters::chapters_within;
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range};
 pub use join::join_mp4;
 pub use m4a::{extract_audio, extract_audio_from};
@@ -351,8 +352,44 @@ pub struct RemuxOptions {
     pub timecodes: Vec<StreamTimecode>,
     /// Chapters to write as a text track after the others, in order of their
     /// starts. The track is left out when it does not fit the limits beside
-    /// the copied streams. Replacements are not accepted beside it.
-    pub chapters: Vec<Chapter>,
+    /// the copied streams.
+    pub chapters: Chapters,
+}
+
+/// The chapters of an output, in order of their starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Chapters {
+    /// The chapters.
+    pub list: Vec<Chapter>,
+    /// Ticks per second of their track, which are halved for a chapter of 2^31
+    /// ticks or more. `None` for those that FFmpeg's copy of the same streams
+    /// has. An encode can state those of its encoders with [`Chapters::beside`].
+    pub clock: Option<u32>,
+    /// Writes them as a Nero list (`chpl`) too, unless the track is left out,
+    /// and leaves out one that an MP4 source has. The list has the first 255,
+    /// and at most 255 bytes of a title.
+    pub nero_list: bool,
+}
+
+impl Chapters {
+    /// The chapters of an encode, with the clock that FFmpeg gives their
+    /// track beside streams with these clocks, and a Nero list.
+    pub fn beside(list: Vec<Chapter>, streams: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            clock: Some(chapters::clock(streams)),
+            nero_list: !list.is_empty(),
+            list,
+        }
+    }
+}
+
+impl FromIterator<Chapter> for Chapters {
+    fn from_iter<T: IntoIterator<Item = Chapter>>(chapters: T) -> Self {
+        Self {
+            list: chapters.into_iter().collect(),
+            ..Self::default()
+        }
+    }
 }
 
 /// A chapter to write into a copy. The first starts at 0 there, and one that
@@ -363,8 +400,9 @@ pub struct Chapter {
     pub start_ns: u64,
     /// End in nanoseconds.
     pub end_ns: u64,
-    /// The title, which can be empty. What does not fit 65,535 bytes is cut off.
-    pub title: String,
+    /// The title, which can be empty. What does not fit 65,535 bytes is cut
+    /// off. The track has only chapters with a title, a Nero list all.
+    pub title: Option<String>,
 }
 
 /// A timecode track to write for one video stream.
@@ -406,6 +444,8 @@ pub struct RemuxInputsOptions {
     pub origins: Vec<Rational>,
     /// As [`RemuxOptions::timecodes`].
     pub timecodes: Vec<StreamTimecode>,
+    /// As [`RemuxOptions::chapters`].
+    pub chapters: Chapters,
     /// The output's movie timescale, a multiple of input zero's, instead of
     /// input zero's; the other inputs' must divide it. The output may still
     /// need a multiple of it. One above 2^31 - 1, which FFmpeg reads as

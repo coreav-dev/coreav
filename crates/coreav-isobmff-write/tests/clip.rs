@@ -19,7 +19,7 @@ use coreav_isobmff::{
 };
 use coreav_isobmff_write::hls::{HlsOptions, build_index};
 use coreav_isobmff_write::{
-    AudioChoice, AudioClipOptions, AudioClipSummary, ClipOptions, ClipSummary, ClipTrack,
+    AudioChoice, AudioClipOptions, AudioClipSummary, Chapter, ClipOptions, ClipSummary, ClipTrack,
     ExtractError, JoinAudio, JoinError, JoinOptions, Keep, LeftOutReason, Placement, RemuxOptions,
     SplitAt, SplitOptions, TrackChoice, VideoChoice, clip_audio_mp4, clip_mp4, clip_mp4_input_seek,
     clip_mp4_range, join_mp4, remux_mp4, sanitize_mp4, split_mp4,
@@ -73,6 +73,7 @@ fn audio_clip(
         &Limits::default(),
         &Allowlist::default(),
         &AudioClipOptions { audio, start, end },
+        &[],
         &mut out,
     )?;
     assert_eq!(summary.bytes_written, out.len() as u64);
@@ -723,6 +724,7 @@ fn range(source: &[u8], options: &ClipOptions) -> (ClipSummary, Vec<u8>, Vec<(f6
         &Allowlist::default(),
         options,
         options,
+        &[],
         &mut out,
     )
     .unwrap();
@@ -810,6 +812,7 @@ fn a_range_from_the_start_of_the_audio_keeps_its_priming() {
             &Allowlist::default(),
             &options,
             &options,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -886,7 +889,7 @@ fn a_range_past_a_limit_is_the_clip() {
         let input = || SliceSource::new(&source);
         let all = Allowlist::default();
         let (mut out, mut video) = (Vec::new(), Vec::new());
-        let range = clip_mp4_range(input(), &limits, &all, &options, &options, &mut out);
+        let range = clip_mp4_range(input(), &limits, &all, &options, &options, &[], &mut out);
         let clip = clip_mp4(input(), &limits, &all, &options, &mut video);
         assert_eq!(range.is_ok(), clip.is_ok(), "{max_sample_work}: {range:?}");
         let kind = match range {
@@ -899,6 +902,200 @@ fn a_range_past_a_limit_is_the_clip() {
         seen[kind] += 1;
     }
     assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+}
+
+/// Chapters of these times in milliseconds.
+fn chapters(listed: &[(u64, u64, &str)]) -> Vec<Chapter> {
+    let chapter = |(start, end, title): &(u64, u64, &str)| Chapter {
+        start_ns: start * 1_000_000,
+        end_ns: end * 1_000_000,
+        title: Some((*title).to_owned()),
+    };
+    listed.iter().map(chapter).collect()
+}
+
+/// The chapter track of a cut, as start and length in microseconds and title.
+/// All else must be as in `plain`, the cut without chapters.
+fn chapter_track(out: &[u8], plain: &[u8]) -> Vec<(i64, u32, String)> {
+    let limits = Limits::default();
+    let listed = Allowlist::new(&[Codec::H264, Codec::Aac, Codec::QuickTimeText]);
+    let read = |data: &[u8]| probe(SliceSource::new(data), &limits, &listed).unwrap();
+    let (movie, before) = (read(out), read(plain));
+    let others = before.tracks.len();
+    assert_eq!(movie.tracks.len(), others + 1);
+    let text = &movie.tracks[others];
+    assert_eq!(movie.chapter_tracks, [text.track_id]);
+    let reference = [
+        b"tref",
+        &[0, 0, 0, 12][..],
+        b"chap",
+        &text.track_id.to_be_bytes(),
+    ]
+    .concat();
+    let references = out.windows(reference.len()).filter(|w| *w == reference);
+    assert_eq!(references.count(), others);
+    let samples = packets(out, &movie, others);
+    // The Nero list has the same number of them.
+    let list = out.windows(4).position(|w| w == b"chpl").unwrap();
+    assert_eq!(usize::from(out[list + 12]), samples.len());
+    let last = samples.iter().map(|p| p.offset).max().unwrap();
+    for track in 0..others {
+        let (kept, same) = (packets(out, &movie, track), packets(plain, &before, track));
+        assert_eq!(movie.tracks[track].edits, before.tracks[track].edits);
+        assert_eq!(kept.len(), same.len());
+        for (a, b) in kept.iter().zip(&same) {
+            assert!(a.offset > last);
+            assert_eq!((a.dts, a.cts, a.duration), (b.dts, b.cts, b.duration));
+            assert_eq!(bytes(out, a), bytes(plain, b));
+        }
+    }
+    let end: u64 = text.edits.iter().map(|e| e.segment_duration).sum();
+    assert_eq!(movie.mvhd_duration, before.mvhd_duration.max(end));
+    let title = |p: &Packet| {
+        let sample = bytes(out, p);
+        let length = usize::from(u16::from_be_bytes([sample[0], sample[1]]));
+        String::from_utf8(sample[2..2 + length].to_vec()).unwrap()
+    };
+    let shown = samples.iter().map(|p| (p.dts, p.duration, title(p)));
+    shown.collect()
+}
+
+#[test]
+fn a_range_keeps_the_chapters_in_it() {
+    let source = movie(&[ibbp_video(100, 25), aac_audio(200, vec![(4000, 2112)])]);
+    let run = |options: &ClipOptions, chapters: &[Chapter], limits: &Limits| {
+        let mut out = Vec::new();
+        let (source, all) = (SliceSource::new(&source), Allowlist::default());
+        clip_mp4_range(source, limits, &all, options, options, chapters, &mut out).map(|summary| {
+            assert_eq!(summary.bytes_written, out.len() as u64);
+            (summary.snapped_start, out)
+        })
+    };
+    let limits = Limits::default();
+    // Those that only touch the range stay, with no length of their own.
+    let listed = chapters(&[
+        (0, 900, "before"),
+        (900, 1_000, "ends"),
+        (1_000, 1_200, "first"),
+        (1_300, 2_000, "gap"),
+        (2_000, 2_500, ""),
+        (2_500, 9_000, "starts"),
+        (2_501, 9_000, "after"),
+    ]);
+    let shown = |start, end| {
+        let options = options(start, end);
+        let (zero, out) = run(&options, &listed, &limits).unwrap();
+        let plain = run(&options, &[], &limits).unwrap().1;
+        assert_eq!(zero, Rational::from_int(start.num / i128::from(start.den)));
+        chapter_track(&out, &plain)
+    };
+    // From milliseconds to the common clock of 12,800 and 48,000.
+    let own = |listed: &[(i64, u32, &str)]| -> Vec<_> {
+        let owned = listed
+            .iter()
+            .map(|(at, length, t)| (at * 192, length * 192, (*t).into()));
+        owned.collect()
+    };
+    // The times count from the sync sample before the start.
+    let cut = own(&[
+        (0, 0, "ends"),
+        (0, 300, "first"),
+        (300, 700, "gap"),
+        (1_000, 500, ""),
+        (1_500, 0, "starts"),
+    ]);
+    assert_eq!(shown(q(3, 2), Some(q(5, 2))), cut);
+    assert_eq!(shown(q(1, 1), Some(q(5, 2))), cut);
+    let begun = own(&[(0, 900, "before"), (900, 100, "ends"), (1_000, 0, "first")]);
+    assert_eq!(shown(q(0, 1), Some(q(1, 1))), begun);
+    let rest = own(&[
+        (0, 0, "gap"),
+        (0, 500, ""),
+        (500, 1, "starts"),
+        (501, 6_499, "after"),
+    ]);
+    assert_eq!(shown(q(5, 2), None), rest);
+
+    // What does not fit is left out.
+    let options = options(q(0, 1), Some(q(1, 1)));
+    let plain = run(&options, &[], &limits).unwrap().1;
+    for listed in [
+        vec![],
+        chapters(&[(1_001, 2_000, "later")]),
+        chapters(&[(0, 0, "none")]),
+    ] {
+        assert_eq!(run(&options, &listed, &limits).unwrap().1, plain);
+    }
+    let tables = |max_table_bytes| Limits {
+        max_table_bytes,
+        ..Limits::default()
+    };
+    let least = (0..20_000).find(|n| run(&options, &[], &tables(*n)).is_ok());
+    let many: Vec<_> = (0..1_000).map(|n| (n, n + 1, "x")).collect();
+    let least = tables(least.unwrap());
+    assert_eq!(run(&options, &chapters(&many), &least).unwrap().1, plain);
+}
+
+#[test]
+fn a_range_keeps_its_chapters_from_where_it_starts() {
+    let late = TrackSpec {
+        edits: vec![(500, -1), (2000, 1024)],
+        ..ibbp_video(50, 25)
+    };
+    let source = movie(&[late, aac_audio(120, vec![(2500, 2112)])]);
+    let run = |range: &ClipOptions, otherwise: &ClipOptions, chapters: &[Chapter]| {
+        let mut out = Vec::new();
+        let (source, limits) = (SliceSource::new(&source), Limits::default());
+        let all = Allowlist::default();
+        clip_mp4_range(source, &limits, &all, range, otherwise, chapters, &mut out).unwrap();
+        out
+    };
+    let listed = chapters(&[(0, 600, "one"), (600, 2_000, "two")]);
+    // The video starts after the range, or not in it, so that the other counts.
+    let (early, none) = (
+        options(q(1, 10), Some(q(1, 1))),
+        options(q(0, 1), Some(q(1, 4))),
+    );
+    let other = options(q(3, 2), Some(q(7, 4)));
+    for (range, otherwise, wanted) in [
+        (
+            &early,
+            &early,
+            vec![(0, 96_000, "one"), (96_000, 76_800, "two")],
+        ),
+        (&none, &other, vec![(0, 48_000, "two")]),
+    ] {
+        let read = chapter_track(&run(range, otherwise, &listed), &run(range, otherwise, &[]));
+        let read: Vec<_> = read.iter().map(|(a, b, t)| (*a, *b, t.as_str())).collect();
+        assert_eq!(read, wanted);
+    }
+}
+
+#[test]
+fn a_clip_of_audio_alone_keeps_the_chapters_in_it() {
+    let source = movie(&[aac_audio(200, vec![(4000, 2112)])]);
+    let run = |chapters: &[Chapter]| {
+        let mut out = Vec::new();
+        let (start, end) = (q(1, 2), Some(q(3, 2)));
+        let summary = clip_audio_mp4(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &AudioClipOptions {
+                audio: TrackChoice::FirstAudio,
+                start,
+                end,
+            },
+            chapters,
+            &mut out,
+        );
+        assert_eq!(summary.unwrap().bytes_written, out.len() as u64);
+        out
+    };
+    let listed = chapters(&[(0, 700, "one"), (700, 1_600, "two"), (1_600, 1_700, "")]);
+    let read = chapter_track(&run(&listed), &run(&[]));
+    let read: Vec<_> = read.iter().map(|(a, b, t)| (*a, *b, t.as_str())).collect();
+    assert_eq!(read, [(0, 9_600, "one"), (9_600, 38_400, "two")]);
 }
 
 #[test]
@@ -916,6 +1113,7 @@ fn a_range_with_damaged_audio_after_the_video_is_the_clip() {
             &Allowlist::default(),
             &options,
             &options,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -994,6 +1192,7 @@ fn a_range_reports_a_failed_read_and_never_starts_again_after_writing() {
             &Allowlist::default(),
             &options,
             &options,
+            &[],
             &mut out,
         );
         assert!(matches!(result, Err(ExtractError::Source(_))), "{result:?}");
@@ -1054,7 +1253,8 @@ fn a_range_reports_a_failure_of_any_read() {
             };
             let (limits, all) = (Limits::default(), Allowlist::default());
             let range = options(q(0, 1), None);
-            let result = clip_mp4_range(source, &limits, &all, &range, &range, &mut Vec::new());
+            let result =
+                clip_mp4_range(source, &limits, &all, &range, &range, &[], &mut Vec::new());
             if calls.get().1 <= fails {
                 result.unwrap();
                 break;
@@ -1084,7 +1284,7 @@ fn a_range_without_video_is_read_once_for_each_range() {
         };
         let mut out = Vec::new();
         let result = match otherwise {
-            Some(other) => clip_mp4_range(input, &limits, &all, range, other, &mut out),
+            Some(other) => clip_mp4_range(input, &limits, &all, range, other, &[], &mut out),
             None => clip_mp4(input, &limits, &all, range, &mut out),
         };
         (result, calls.get(), out)
@@ -1378,6 +1578,7 @@ fn an_hevc_window_that_leaves_no_picture_is_refused_by_every_writer() {
         &limits,
         &allowlist,
         &audio,
+        &[],
         &mut out,
     )
     .unwrap();

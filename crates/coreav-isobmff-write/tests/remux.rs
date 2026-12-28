@@ -17,9 +17,9 @@ use coreav_isobmff::{
     SliceSource, Source, TrackKind, probe,
 };
 use coreav_isobmff_write::{
-    BoxDropReason, Chapter, Cleared, ClearedField, ExtractError, Keep, Metadata, MetadataKind,
-    OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode, TrackDropReason,
-    remux_mp4, sanitize_mp4,
+    BoxDropReason, Chapter, Chapters, Cleared, ClearedField, ExtractError, Keep, Metadata,
+    MetadataKind, OnUnsupported, RemuxOptions, RemuxSummary, StreamTimecode, Timecode,
+    TrackDropReason, remux_mp4, sanitize_mp4,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -1580,7 +1580,7 @@ fn chapters_become_a_text_track_before_the_timecodes() {
                 .map(|(start, end, title)| Chapter {
                     start_ns: start * 1_000,
                     end_ns: end.saturating_mul(1_000),
-                    title: (*title).to_owned(),
+                    title: Some((*title).to_owned()),
                 })
                 .collect(),
             timecodes: vec![timecode; timecodes],
@@ -1700,6 +1700,98 @@ fn chapters_become_a_text_track_before_the_timecodes() {
     let many: Vec<_> = (0..2_000).map(|n| (n, n + 1, "x")).collect();
     assert!(within(&many, 0, tables(least.unwrap())).unwrap() == plain);
     assert_eq!(parsed(&copy(&many, 0, 4)).chapter_tracks, [3]);
+}
+
+/// The payload of a Nero list of these starts in 100 ns and titles.
+fn nero_payload(chapters: &[(u64, &str)]) -> Vec<u8> {
+    let mut list = vec![1, 0, 0, 0, 0, 0, 0, 0, chapters.len() as u8];
+    for (start, title) in chapters {
+        list.extend(start.to_be_bytes());
+        list.push(title.len() as u8);
+        list.extend(title.as_bytes());
+    }
+    list
+}
+
+#[test]
+fn a_nero_list_of_the_chapters_replaces_the_source_s() {
+    let name = bx(b"name", b"kept");
+    let stale = bx(b"chpl", &nero_payload(&[(7, "stale")]));
+    let user_data = |boxes: &[Vec<u8>]| bx(b"udta", &boxes.concat());
+    let spec = |extra: Option<Vec<u8>>| {
+        let mut spec = file(vec![video(50, 25)]);
+        spec.moov_extra.extend(extra);
+        build(&spec)
+    };
+    let ends = [0; 4].to_vec();
+    let tagged = spec(Some(user_data(&[
+        stale.clone(),
+        name.clone(),
+        stale,
+        ends.clone(),
+    ])));
+    let plain = spec(None);
+    let chapter = |n: u64, title: Option<&str>| Chapter {
+        start_ns: n * 1_000 + 99,
+        end_ns: (n + 1) * 1_000,
+        title: title.map(str::to_owned),
+    };
+    let copy = |source: &[u8], list: Vec<Chapter>, nero_list: bool, max_tracks: u32| {
+        let options = RemuxOptions {
+            chapters: Chapters {
+                list,
+                nero_list,
+                clock: None,
+            },
+            ..RemuxOptions::default()
+        };
+        let limits = Limits {
+            max_tracks,
+            ..Limits::default()
+        };
+        let mut output = Vec::new();
+        let allowlist = Allowlist::default();
+        let source = SliceSource::new(source);
+        remux_mp4(source, &limits, &allowlist, &options, &mut output).unwrap();
+        output
+    };
+    let count = |output: &[u8], what: &[u8]| {
+        let found = output.windows(what.len()).filter(|w| *w == what);
+        found.count()
+    };
+    let listed = |chapters: &[(u64, &str)]| bx(b"chpl", &nero_payload(chapters));
+    let two = || vec![chapter(0, Some("one")), chapter(40, None)];
+    let list = listed(&[(0, "one"), (400, "")]);
+    let kept = [name, ends].concat();
+    for (source, expected) in [
+        (&tagged, user_data(&[list.clone(), kept.clone()])),
+        (&plain, user_data(&[list])),
+    ] {
+        let output = copy(source, two(), true, 2);
+        assert_eq!((count(&output, &expected), count(&output, b"chpl")), (1, 1));
+        assert_eq!(count(&output, b"trak"), 2);
+    }
+    // Without a title they are in the list alone, which holds 255 of them.
+    let untitled: Vec<_> = (0..300).map(|n| chapter(n, None)).collect();
+    let output = copy(&tagged, untitled, true, 2);
+    let all: Vec<_> = (0..255).map(|n| (n * 10, "")).collect();
+    assert_eq!(
+        (count(&output, &listed(&all)), count(&output, b"trak")),
+        (1, 1)
+    );
+    // A title is cut between characters.
+    let long = "\u{e9}".repeat(200);
+    let output = copy(&plain, vec![chapter(0, Some(&long))], true, 2);
+    assert_eq!(count(&output, &listed(&[(0, &"\u{e9}".repeat(127))])), 1);
+    // The source's list is stale also when no chapter is left, or no track of
+    // them fits.
+    for (chapters, max_tracks) in [(vec![], 2), (two(), 1)] {
+        let output = copy(&tagged, chapters, true, max_tracks);
+        assert_eq!(count(&output, &user_data(&[kept.clone()])), 1);
+        assert_eq!((count(&output, b"chpl"), count(&output, b"trak")), (0, 1));
+    }
+    let output = copy(&tagged, two(), false, 2);
+    assert_eq!((count(&output, b"chpl"), count(&output, b"trak")), (2, 2));
 }
 
 #[test]

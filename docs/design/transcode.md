@@ -1041,8 +1041,9 @@ of the first 64 packets, or begin inside one: their silence is the whole
 output.
 
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, video encoder settings, trim options, chapters or source metadata
-that this writer does not preserve are refused before encoding. M4A accepts
+streams, video encoder settings, trim options or source metadata
+that this writer does not preserve are refused before encoding, and so are
+chapters in another output than MP4, M4A or MP3. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
 to FFmpeg's, since CoreAV writes the container and decodes the source.
@@ -1437,6 +1438,10 @@ documented by the [LAME technical FAQ](https://lame.sourceforge.io/tech-FAQ.txt)
 it is not counted twice in the stored encoder-delay field. ID3 text uses
 the [ID3v2.4 structure](https://id3.org/id3v2.4.0-structure) and
 [frame specification](https://id3.org/id3v2.4.0-frames).
+Chapters are `CHAP` frames with their titles, and a `CTOC` frame lists them
+([Chapter Frame Addendum](https://id3.org/id3v2-chapters-1.0)). The table
+counts its entries in one byte. With more than 255 chapters it is left out,
+where FFmpeg writes a wrong count.
 The raw output's `Lavf` software identity is retained in ID3. The real
 encoding command's bounded standard-error tail supplies its declared
 `Lavc` encoder identity for the information tag. Progress statistics are
@@ -2328,9 +2333,13 @@ output, before the encoder starts:
   0.77 dB below FFmpeg against the source). `TranscodeOptions::one_size`
   refuses such a stream when the first other size comes, before anything
   is written.
-- **Chapters and timecodes.** FFmpeg writes a source's chapters as a text
-  track and its timecode as a `tmcd` track; this pipeline writes neither.
-  A source with chapters, or a stream with a `timecode` tag, is refused.
+- **Chapters.** MP4 output has them as FFmpeg writes them, in a text track
+  and a Nero list ([remux.md](remux.md#chapter-tracks)). The track's clock is
+  the least common multiple of the encoders' clocks: the numerator of the
+  video's frame rate and the audio's sample rate, or the source's clock for a
+  copied stream. A source with chapters is refused for other outputs.
+- **Timecodes.** FFmpeg writes a source's timecode as a `tmcd` track; this
+  pipeline does not. A stream with a `timecode` tag is refused.
 - **Stream order.** FFmpeg writes the selected video first, then the
   audio; this pipeline keeps the source's order. A source whose selected
   audio comes before its video is refused.

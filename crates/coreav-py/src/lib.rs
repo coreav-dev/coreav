@@ -848,12 +848,13 @@ fn run_remux(
         metadata,
         left_out_covers: Vec::new(),
         timecodes: Vec::new(),
-        chapters: Vec::new(),
+        chapters: coreav_isobmff_write::Chapters::default(),
     };
     let mkv_options = MatroskaRemuxOptions {
         streams,
         on_unsupported,
         drop_video: args.drop_unsupported,
+        chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
     };
     let (allow, strict, force, private_network) =

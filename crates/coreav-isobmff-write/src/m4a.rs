@@ -224,15 +224,12 @@ fn extract<S: Source, W: Write>(
     };
     adjust(&mut header, &mut described)?;
     let left = limits.max_table_bytes.saturating_sub(tables.used());
-    let chapters = match ChapterTrack::with_tables(
+    let chapters = ChapterTrack::with_tables_that_fit(
         chapters,
         chapters::clock([track.timescale]),
         header.movie_timescale,
         left,
-    ) {
-        Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => None,
-        chapters => chapters?,
-    };
+    )?;
     if chapters.is_some() {
         refer(&mut described.track, *b"chap", CHAPTERS_ID);
     }
@@ -548,28 +545,38 @@ fn described<'m, S: Source>(
 /// 100 ns earlier. A chapter that ends before `origin` is left out, and one
 /// that starts before it starts at 0.
 fn move_chapters(user_data: &mut Vec<u8>, origin: u64) {
+    let Some((list, head)) = chapter_list(user_data).filter(|_| origin > 0) else {
+        return;
+    };
+    let moved = user_data
+        .get(list.start + head..list.end)
+        .and_then(|payload| moved_chapters(payload, origin))
+        .and_then(|payload| Some((u32::try_from(payload.len() + 8).ok()?, payload)));
+    if let Some((size, payload)) = moved {
+        let size = size.to_be_bytes().into_iter();
+        user_data.splice(list, size.chain(*b"chpl").chain(payload));
+    }
+}
+
+/// Removes the Nero chapter lists of a user data box.
+pub(crate) fn remove_chapters(user_data: &mut Vec<u8>) {
+    while let Some((list, _)) = chapter_list(user_data) {
+        user_data.drain(list);
+    }
+}
+
+/// Where the first Nero chapter list (`chpl`) of a user data box is, and the
+/// size of its header.
+fn chapter_list(user_data: &[u8]) -> Option<(std::ops::Range<usize>, usize)> {
     let mut at = 0usize;
-    while let Some(rest) = user_data.get(at..) {
-        let header = parse_box_header(rest, 0, rest.len() as u64);
-        let Ok(Parsed::Done(header)) = header else {
-            return;
+    loop {
+        let rest = user_data.get(at..)?;
+        let Ok(Parsed::Done(header)) = parse_box_header(rest, 0, rest.len() as u64) else {
+            return None;
         };
-        let end = usize::try_from(header.size)
-            .ok()
-            .and_then(|n| at.checked_add(n));
-        let Some(end) = end else {
-            return;
-        };
-        if origin > 0 && header.kind.0 == *b"chpl" {
-            let moved = user_data
-                .get(at + usize::from(header.header_len)..end)
-                .and_then(|list| moved_chapters(list, origin))
-                .and_then(|list| Some((u32::try_from(list.len() + 8).ok()?, list)));
-            if let Some((size, list)) = moved {
-                let size = size.to_be_bytes().into_iter();
-                user_data.splice(at..end, size.chain(*b"chpl").chain(list));
-            }
-            return;
+        let end = at.checked_add(usize::try_from(header.size).ok()?)?;
+        if header.kind.0 == *b"chpl" {
+            return (end <= user_data.len()).then_some((at..end, header.header_len.into()));
         }
         at = end;
     }

@@ -6,7 +6,7 @@ use crate::native::{rational, time};
 use crate::output::WriteFailure;
 use coreav_isobmff::{Allowlist, BufferedSource, FileSource, Limits, Rational, SliceSource};
 use coreav_isobmff_write::{
-    AudioClipOptions, AudioClipSummary, ClipOptions, ClipSummary, ClipTrack, LeftOut,
+    AudioClipOptions, AudioClipSummary, Chapter, ClipOptions, ClipSummary, ClipTrack, LeftOut,
     LeftOutReason, clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range,
 };
 use serde_json::{Value, json};
@@ -71,6 +71,7 @@ pub fn run_range<W: Write>(
     path: &Path,
     options: &ClipOptions,
     otherwise: &ClipOptions,
+    chapters: &[Chapter],
     allowlist: &Allowlist,
     out: W,
 ) -> Result<ClipSummary, ClipFailure> {
@@ -81,6 +82,7 @@ pub fn run_range<W: Write>(
         allowlist,
         options,
         otherwise,
+        chapters,
         out,
     )?)
 }
@@ -107,6 +109,7 @@ pub fn run_input_seek<W: Write>(
 pub fn run_audio<W: Write>(
     path: &Path,
     options: &AudioClipOptions,
+    chapters: &[Chapter],
     allowlist: &Allowlist,
     out: W,
 ) -> Result<AudioClipSummary, ClipFailure> {
@@ -116,6 +119,7 @@ pub fn run_audio<W: Write>(
         &Limits::default(),
         allowlist,
         options,
+        chapters,
         out,
     )?)
 }

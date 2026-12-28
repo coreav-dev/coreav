@@ -1,6 +1,7 @@
 use super::args::{AudioEncoder, Command, Encoding, MapMetadata, Muxer};
 use super::{Job, Refusal};
 use crate::ffprobe::{Report, Stream, StreamKind};
+use coreav_isobmff_write::mkv_output::SourceChapter;
 
 pub(super) fn plan(
     command: &Command,
@@ -64,8 +65,11 @@ pub(super) fn plan(
             "video encoder options on an audio-only encode",
         ));
     }
-    if !report.chapters.is_empty() {
-        return Err(Refusal::not_native("chapters on an audio-only encode"));
+    let has_chapters = matches!(command.muxer, Muxer::Mp3 | Muxer::Mp4 | Muxer::Ipod);
+    if !has_chapters && !report.chapters.is_empty() {
+        return Err(Refusal::not_native(
+            "chapters on an audio-only encode other than MP3, MP4 or M4A",
+        ));
     }
     if matches!(command.map_metadata, MapMetadata::Stream(_)) {
         return Err(Refusal::not_native(
@@ -99,6 +103,16 @@ pub(super) fn plan(
     Ok(Job::AudioEncode {
         stream: *index,
         encoder: *encoder,
+        chapters: super::source_chapters(report, super::copy_origin(report))
+            .map(|chapter| match command.map_metadata {
+                MapMetadata::Strip => SourceChapter {
+                    tags: Vec::new(),
+                    shared_tags: None,
+                    ..chapter
+                },
+                _ => chapter,
+            })
+            .collect(),
     })
 }
 
@@ -170,6 +184,7 @@ pub(super) fn write(
     report: &Report,
     stream: usize,
     encoder: AudioEncoder,
+    chapters: &[SourceChapter],
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> Result<serde_json::Value, super::Stop> {
     use crate::error::Failure;
@@ -278,7 +293,7 @@ pub(super) fn write(
                 report.format_tags.as_slice()
             };
             encoded
-                .write_mp3(tags, deadline, out)
+                .write_mp3(tags, chapters, deadline, out)
                 .map_err(crate::transcode::failure)?;
             return Ok(serde_json::Value::Null);
         }
@@ -324,7 +339,13 @@ pub(super) fn write(
             }
         };
         encoded
-            .write_mp4(file_type, &limits.isobmff, deadline, out)
+            .write_mp4(
+                file_type,
+                chapters.iter().map(super::mp4_chapter).collect(),
+                &limits.isobmff,
+                deadline,
+                out,
+            )
             .map_err(crate::transcode::failure)?;
         Ok(serde_json::Value::Null)
     };
