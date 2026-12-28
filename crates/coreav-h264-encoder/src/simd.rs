@@ -881,7 +881,7 @@ mod tests {
         // of 32 bits.
         let (mut admitted, mut refused, mut steps) = (0, 0, 0);
         for _ in 0..60_000 {
-            let bits = rng.below(21);
+            let bits = rng.below(33);
             let rates = [row(&mut rng, 1 << bits), row(&mut rng, 1 << bits)];
             let predictor = [
                 rng.below(16384) as i32 - 8192,
