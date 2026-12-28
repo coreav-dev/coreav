@@ -236,29 +236,39 @@ def holds(condition, features, system):
     return predicate(0)[0]
 
 
-def tests(source):
-    """Each test: its name with its modules, and its attributes with theirs."""
-    file, modules, given, attribute = [], [], [], ''
-    for line in source.splitlines():
+def tests(source, file=''):
+    """Each test: its name with its modules, and its attributes with theirs.
+    A `#[test]` or `#[cfg_attr(...)]` that this doesn't read is an error."""
+    whole, modules, given, attribute, begun, pending, read = [], [], [], '', 0, [], set()
+    lines = source.splitlines()
+    for number, line in enumerate(lines, 1):
         text, indent = line.strip(), len(line) - len(line.lstrip())
         if attribute or re.match(r'#!?\[', text):
+            begun = begun if attribute else number
             attribute += text
             if attribute.count('[') == attribute.count(']'):
-                (file if attribute.startswith('#!') else given).append(attribute.partition('[')[2][:-1])
+                (whole if attribute.startswith('#!') else given).append(attribute.partition('[')[2][:-1])
+                changes = re.search(r'cfg_attr\(.*,\s*cfg\(', attribute)
+                if attribute.endswith(']') and '#[' not in attribute[1:] and not changes:
+                    pending.append(begun)
                 attribute = ''
             continue
         if not text or text.startswith('//'):
             continue
         found = re.match(r'(?:pub(?:\([^)]*\))? )?(?:async )?(mod|fn) (\w+)', text)
-        if 'test' in given:
-            if not found:
-                raise ValueError(f'the check reads no function after #[test]: {text}')
-            yield '::'.join([m[1] for m in modules] + [found[2]]), [*file, *(a for m in modules for a in m[2]), *given]
+        if found or 'test' not in given:
+            read.update(pending)
+        if found and 'test' in given:
+            yield '::'.join([m[1] for m in modules] + [found[2]]), [*whole, *(a for m in modules for a in m[2]), *given]
         elif found and found[1] == 'mod' and text.endswith('{'):
             modules.append((indent, found[2], given))
         elif text == '}' and modules and modules[-1][0] == indent:
             modules.pop()
-        given = []
+        given, pending = [], []
+    for number, line in enumerate(lines, 1):
+        if re.search(r'#\[(test|cfg_attr)\b', line.partition('//')[0]) and number not in read:
+            raise ValueError(f'{file}:{number}: the check cannot read this. Write #[test] on a line of its own above'
+                             f' the function, and a cfg_attr that sets a cfg as a plain cfg: {line.strip()}')
 
 
 def state(given, features, system):
@@ -269,8 +279,6 @@ def state(given, features, system):
         if kind == 'cfg' and not holds(rest, features, system):
             return None
         if kind == 'cfg_attr' and holds(rest, features, system):
-            if re.search(r',\s*cfg\(', rest):
-                return None
             kind = 'ignore' if re.search(r',\s*ignore\b', rest) else ''
         if re.match(r'ignore\b', kind):
             out = 'ignored'
@@ -320,7 +328,7 @@ def unrun(files, all_commands):
     for path in files:
         file = str(path.relative_to(ROOT))
         manifest = tomllib.loads((crate(path) / 'Cargo.toml').read_text())
-        found = list(tests(path.read_text()))
+        found = list(tests(path.read_text(), file))
         run = set().union(*(ran(path, found, manifest, command, needs_oracle.get(file, []))
                             for command in all_commands))
         if not run:
@@ -370,8 +378,12 @@ class EveryTestRuns(unittest.TestCase):
         for test, missing in ('cases', []), ('main', ['']):
             workflow = self.workflow(f'run: cargo test -p demo --test {test}')
             self.assertEqual(self.missing(source, workflow, name='crates/demo/tests/cases/main.rs'), missing, test)
-        with self.assertRaises(ValueError):
-            list(tests('#[test]\nunsafe fn d() {}\n'))
+
+    def test_a_test_that_is_not_read_is_named_with_its_line(self):
+        for line in ('#[test] // why', '#[test] fn b() {}', '#[ignore] #[test]', '#[cfg_attr(unix, cfg(unix))]',
+                     '#[cfg_attr(unix, ignore)] // why', '#[test]\n#[ignore]\nunsafe'):
+            with self.assertRaisesRegex(ValueError, r'^a\.rs:4: '):
+                list(tests(f'#[test]\nfn a() {{}}\n\n{line}\nfn b() {{}}\n', 'a.rs'))
 
     def test_a_condition_counts_only_when_it_holds(self):
         for condition, runner, holding in (
@@ -384,8 +396,9 @@ class EveryTestRuns(unittest.TestCase):
                            f'#[cfg({condition})]\nmod b {{\n    #[test]\n    fn a() {{}}\n}}\n'):
                 self.assertEqual(self.missing(source, self.workflow('run: cargo test -p demo', runner)),
                                  [] if holding else [''], (source, runner))
-        removed = '#[test]\n#[cfg_attr(unix, cfg(windows))]\nfn a() {}\n'
-        self.assertEqual(self.missing(removed, self.workflow('run: cargo test -p demo')), [''])
+        ignored = '#[test]\n#[cfg_attr(unix, ignore = "why")]\nfn a() {}\n'
+        for runner, missing in ('ubuntu-24.04', ['']), ('windows-2025', []):
+            self.assertEqual(self.missing(ignored, self.workflow('run: cargo test -p demo', runner)), missing, runner)
         with self.assertRaisesRegex(ValueError, 'target_env'):
             self.missing('#[test]\n#[cfg(not(target_env = "musl"))]\nfn a() {}\n', self.workflow('run: cargo test -p demo'))
 
