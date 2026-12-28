@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::indexing_slicing)]
 
 use super::*;
 use crate::motion::Layout;
@@ -282,11 +283,11 @@ pub(super) struct Contexts {
     /// variables before each of [`FLAGS`], and with each, what a significant
     /// coefficient adds to that rate when it is not the last and when it is.
     zeros: [u32; FLAGS + 1],
-    flags: [[u32; 2]; FLAGS],
+    flags: [[u32; 2]; FLAGS + 3],
     /// The rate of a coeff_abs_level_minus1 of each value up to 13, and of
     /// the prefix of larger values, with its sign, for each category and each
     /// state of [`LevelState`].
-    levels: [[[u32; 15]; LevelState::COUNT]; 6],
+    levels: [[u32; 128]; 6],
     /// The same sums as `zeros` and additions as `flags` for the positions
     /// of an 8x8 block, whose last coefficient has no flags.
     eight_zeros: [u32; 64],
@@ -337,8 +338,8 @@ impl Contexts {
             rates: states.map(bin_rates),
             mvd: [[[0; 10]; 3]; 2],
             zeros: [0; FLAGS + 1],
-            flags: [[0; 2]; FLAGS],
-            levels: [[[0; 15]; LevelState::COUNT]; 6],
+            flags: [[0; 2]; FLAGS + 3],
+            levels: [[0; 128]; 6],
             eight_zeros: [0; 64],
             eight_flags: [[0; 2]; 64],
             stale: 0x7f,
@@ -398,18 +399,19 @@ impl Contexts {
             }
             let base = LEVEL + level_offset(cat);
             let limit = level_limit(cat);
-            for (state, values) in states.iter_mut().enumerate() {
+            for (state, values) in states.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                 let (first, rest) = LevelState(state).increments(limit);
                 let pair = |context: usize| self.rates.get(context).copied().unwrap_or([0, 0]);
                 let [zero, one] = pair(base + first).map(u32::from);
                 let [stop, more] = pair(base + 5 + rest).map(u32::from);
                 let mut prefix = one + BIT;
-                for (value, rate) in values.iter_mut().enumerate() {
-                    *rate = match value {
+                for (value, rate) in values.iter_mut().enumerate().take(15) {
+                    let sum = match value {
                         0 => zero + BIT,
                         14 => prefix,
                         _ => prefix + stop,
                     };
+                    *rate = sum << 8 | (LevelState(state).next(value as u32, limit).0 as u32) << 4;
                     if value != 0 {
                         prefix += more;
                     }
@@ -467,29 +469,60 @@ impl Contexts {
         }
     }
 
-    /// The rate of the coeff_abs_level_minus1 and signs of `levels`, whose
-    /// levels that are not 0 are the bits of `rest`.
+    /// The rate of the significance map and levels of a block whose levels
+    /// that are not 0 are the bits of `mask`, the last at `last`: what each
+    /// adds to the map, from `flags`, and its coeff_abs_level_minus1 and sign.
     #[inline(always)]
-    fn level_rate(&self, cat: usize, mut rest: u64, levels: &[i32]) -> u32 {
-        let Some(table) = self.levels.get(cat) else {
+    fn level_rate<const N: usize>(
+        table: &[u32; 128],
+        flags: &[[u32; 2]; N],
+        mut rest: u64,
+        value: impl Fn(usize) -> u32,
+    ) -> u32 {
+        let mut rate = 0u32;
+        let mut state = 0;
+        loop {
+            let i = (63 - (rest | 1).leading_zeros()) as usize;
+            rest &= !(1 << i);
+            let value = value(i).wrapping_sub(1);
+            let entry = table[(state | value.min(14) as usize) & 127];
+            rate = rate.wrapping_add(entry >> 8);
+            if value >= 14 {
+                rate = rate.wrapping_add(golomb_bins(value - 14, 0) * BIT);
+            }
+            state = (entry & 0x70) as usize;
+            if rest == 0 {
+                return rate;
+            }
+            let next = (63 - (rest | 1).leading_zeros()) as usize;
+            rate = rate.wrapping_add(flags[next % N][0]);
+        }
+    }
+
+    /// The rate of the significance map and levels of a block of `len`
+    /// levels of the category `cat` other than chroma DC, whose levels that
+    /// are not 0 are the bits of `mask`.
+    #[inline(always)]
+    fn block_rate(&self, cat: usize, len: usize, mask: u64, value: impl Fn(usize) -> u32) -> u32 {
+        let first = usize::from(
+            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+                .get(cat)
+                .unwrap_or(&0),
+        );
+        let last = (63 - (mask | 1).leading_zeros()) as usize;
+        let (Some(&from), Some(&to), Some(flags), Some(table)) = (
+            self.zeros.get(first),
+            self.zeros.get(first + last),
+            self.flags.get(first..).and_then(|f| f.first_chunk::<16>()),
+            self.levels.get(cat),
+        ) else {
             return 0;
         };
-        let limit = level_limit(cat);
-        let mut state = LevelState::FIRST;
-        let mut rate = 0;
-        while rest != 0 {
-            let i = (63 - rest.leading_zeros()) as usize;
-            rest &= !(1 << i);
-            let value = levels.get(i).map_or(1, |level| level.unsigned_abs()) - 1;
-            let rates = table.get(state.0).unwrap_or(&[0; 15]);
-            rate += if value < 14 {
-                rates.get(value as usize).copied().unwrap_or(0)
-            } else {
-                rates.last().copied().unwrap_or(0) + golomb_bins(value - 14, 0) * BIT
-            };
-            state = state.next(value, limit);
+        let mut rate = to.wrapping_sub(from);
+        if last + 1 < len {
+            rate = rate.wrapping_add(flags[last % 16][1]);
         }
-        rate
+        rate.wrapping_add(Self::level_rate(table, flags, mask, value))
     }
 
     /// The rate of the significance map and levels of an 8x8 luma block in
@@ -499,16 +532,14 @@ impl Contexts {
             return 0;
         }
         let last = (63 - mask.leading_zeros()) as usize;
-        let flag = |i: usize| self.eight_flags.get(i).copied().unwrap_or([0; 2]);
-        let mut rate = self.eight_zeros.get(last).copied().unwrap_or(0);
-        let mut below = mask & !(1 << last);
-        while below != 0 {
-            let i = below.trailing_zeros() as usize;
-            below &= below - 1;
-            rate = rate.wrapping_add(flag(i)[0]);
-        }
-        rate = rate.wrapping_add(flag(last)[1]);
-        rate + self.level_rate(EIGHT, mask, levels)
+        let rate = self.eight_zeros.get(last).copied().unwrap_or(0);
+        let end = self.eight_flags.get(last).map_or(0, |f| f[1]);
+        rate.wrapping_add(end).wrapping_add(Self::level_rate(
+            &self.levels[EIGHT],
+            &self.eight_flags,
+            mask,
+            |i| levels[i % 64].unsigned_abs(),
+        ))
     }
 
     /// Adapts the state of `context` to `bin`, leaving its rates to
@@ -732,12 +763,13 @@ impl Bins for Estimate<'_> {
         let last = (31 - mask.leading_zeros()) as usize;
         let cat = category.index();
         let contexts = self.contexts;
-        let first = usize::from(
-            *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
-                .get(cat)
-                .unwrap_or(&0),
-        );
+        let value = |i: usize| levels.get(i).map_or(1, |level| level.unsigned_abs());
         if category == Category::ChromaDc {
+            let first = usize::from(
+                *tables::BLOCK_CAT_OFFSET_SIGNIFICANT_COEFF_FLAG
+                    .get(cat)
+                    .unwrap_or(&0),
+            );
             for i in 0..levels.len() - 1 {
                 let inc = first + i.min(2);
                 let significant = mask >> i & 1 == 1;
@@ -749,25 +781,15 @@ impl Bins for Estimate<'_> {
                     }
                 }
             }
+            self.rate += Contexts::level_rate(
+                &contexts.levels[cat],
+                &[[0; 2]; 4],
+                u64::from(mask),
+                value,
+            );
         } else {
-            let (Some(&from), Some(&to)) =
-                (contexts.zeros.get(first), contexts.zeros.get(first + last))
-            else {
-                return;
-            };
-            let mut rate = to.wrapping_sub(from);
-            let mut below = mask & !(1 << last);
-            while below != 0 {
-                let i = below.trailing_zeros() as usize;
-                below &= below - 1;
-                rate = rate.wrapping_add(contexts.flags.get(first + i).map_or(0, |f| f[0]));
-            }
-            if last + 1 < levels.len() {
-                rate = rate.wrapping_add(contexts.flags.get(first + last).map_or(0, |f| f[1]));
-            }
-            self.rate += rate;
+            self.rate += contexts.block_rate(cat, levels.len(), u64::from(mask), value);
         }
-        self.rate += contexts.level_rate(cat, u64::from(mask), levels);
     }
 
     fn eight(&mut self, levels: &[i32; 64]) {
