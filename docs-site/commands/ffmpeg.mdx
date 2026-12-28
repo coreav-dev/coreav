@@ -311,9 +311,11 @@ draw-frames | coreav ffmpeg -f rawvideo -pix_fmt rgb24 -s 640x480 -r 30 -i - -c:
 
 Before `-i`, give the size with `-s` or `-video_size`, and the rate with `-r` or `-framerate`. Without a rate it is 25 frames a second. The width and height must be even. After `-i`, `-pix_fmt yuv420p` is required, and `-crf`, `-b:v`, `-preset`, `-g`, `-profile:v`, `-level`, `-threads`, `-movflags +faststart`, `-an`, `-sn` and `-dn` are accepted. Bytes after the last whole frame are left out, with a warning.
 
-The picture is converted to BT.601 with limited range, as FFmpeg does. In the videos measured, converted samples differ from FFmpeg's by at most 1 of 255. The decoded pictures are not FFmpeg's exactly: x264 makes other choices for such input, and single decoded samples differed by up to 78 of 255 at CRF 18 and 23. FFmpeg's own Linux and macOS builds differ from each other by up to 80 there.
+The picture is converted to BT.601 with limited range, as FFmpeg does. Converted samples differ from FFmpeg's by at most 1 of 255 in the videos measured, if they are at least 12 rows high. Lower pictures differ more in their chroma: by up to 3 at 10 rows and up to 112 at 2 rows. The decoded pictures are not FFmpeg's exactly either, because x264 makes other choices for such input. At 320x240, single decoded samples differed by up to 78 of 255 at CRF 18 and 23, and by up to 167 for noise with `-b:v 300k`. FFmpeg's own Linux and macOS builds differ from each other by up to 80 at CRF 18 and 23.
 
-Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been encoded, a failure ends the command, because the pipe cannot be read again.
+Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been read, a failure of the encoder ends the command with exit status 1, because the pipe cannot be read again.
+
+Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once without a file. On Windows, Ctrl-C ends the command at once.
 
 ### Raw signed-16 input
 
