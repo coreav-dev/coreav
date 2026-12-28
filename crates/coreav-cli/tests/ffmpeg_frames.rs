@@ -1557,6 +1557,81 @@ fn very_short_windows_choose_the_pinned_ffmpegs_frames() {
     }
 }
 
+/// FFmpeg reads both times to whole microseconds and stops before it writes
+/// anything when `-to` is then no later than `-ss`, unless `-t` is given too.
+#[test]
+fn a_window_that_ends_by_its_start_writes_nothing_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("empty-windows") else {
+        return;
+    };
+    let outputs: [&[&str]; 6] = [
+        &["-f", "rawvideo", "kept.yuv"],
+        &["-pix_fmt", "rgb24", "-f", "rawvideo", "kept.rgb"],
+        &["kept.y4m"],
+        &["-frames:v", "1", "kept.png"],
+        &["-frames:v", "1", "kept.bmp"],
+        &["-c", "copy", "kept.mp4"],
+    ];
+    let empty: [&[&str]; 4] = [
+        &["-to", "0"],
+        &["-ss", "1", "-to", "1"],
+        &["-ss", "1", "-to", "0.5"],
+        &["-ss", "1", "-to", "1.0000009"],
+    ];
+    for name in ["even.mp4", "even.mkv"] {
+        let input = even_clip(&f, name, &["-an"]);
+        for window in empty {
+            for output in outputs {
+                let kept = f.dir.join(output.last().unwrap());
+                let copy = output.contains(&"copy");
+                for before in [true, false] {
+                    if copy && (before || name == "even.mkv") {
+                        continue;
+                    }
+                    let run = |command: &mut Command| {
+                        std::fs::write(&kept, "kept").unwrap();
+                        let (first, second) = if before {
+                            (window, &[][..])
+                        } else {
+                            (&[][..], window)
+                        };
+                        let ended = command
+                            .current_dir(&f.dir)
+                            .args(["-v", "error", "-y"])
+                            .args(first)
+                            .arg("-i")
+                            .arg(&input)
+                            .args(second)
+                            .args(output)
+                            .output()
+                            .unwrap();
+                        assert_eq!(std::fs::read(&kept).unwrap(), b"kept", "{command:?}");
+                        ended
+                    };
+                    let reference = run(&mut Command::new(f.oracle.ffmpeg()));
+                    assert_eq!(reference.status.code(), Some(234), "{reference:?}");
+                    let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+                        .arg("ffmpeg")
+                        .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
+                    assert_eq!(
+                        native.status.code(),
+                        Some(2),
+                        "{window:?} {output:?} {native:?}"
+                    );
+                }
+            }
+        }
+        for window in [
+            &["-ss", "1", "-to", "1.000001"][..],
+            &["-ss", "1", "-to", "1", "-t", "0.5"],
+            &["-to", "0", "-t", "0.5"],
+        ] {
+            assert!(same_raw_frames(&f, &input, window, &[]) > 0);
+            assert!(same_raw_frames(&f, &input, &[], window) > 0);
+        }
+    }
+}
+
 /// An H.264 stream that states one frame a second, but whose frames are
 /// closer together before a long gap: the gap is filled at the stated rate.
 #[test]

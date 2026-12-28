@@ -941,6 +941,7 @@ fn plan_and_write(
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
+    command.windows_end_after_they_start()?;
     if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
     }

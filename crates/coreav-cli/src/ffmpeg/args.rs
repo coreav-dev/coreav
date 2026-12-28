@@ -455,6 +455,23 @@ impl Command {
         }
         Ok(threads)
     }
+
+    /// Fails as `ffmpeg` does where a `-to` without a `-t` ends no later than
+    /// the `-ss` on the same side of `-i`, whatever the output is.
+    pub(super) fn windows_end_after_they_start(&self) -> Result<(), Refusal> {
+        for (start, duration, until) in [
+            (self.input_seek, self.input_duration, self.input_until),
+            (self.seek, self.duration, self.until),
+        ] {
+            let start = whole_micros(start.unwrap_or(Rational::from_int(0)));
+            if duration.is_none()
+                && until.is_some_and(|until| start.checked_lt(whole_micros(until)) == Some(false))
+            {
+                return Err(usage("-to value smaller than -ss; aborting."));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What `-map_metadata` asks of the output's metadata.
@@ -833,6 +850,15 @@ fn time(option: &str, value: &str) -> Result<Rational, Refusal> {
             ))
         }
     })
+}
+
+/// A time as `ffmpeg` reads it: to whole microseconds, dropping the rest.
+pub(super) fn whole_micros(seconds: Rational) -> Rational {
+    seconds
+        .num
+        .checked_mul(1_000_000)
+        .and_then(|us| Rational::new(us / i128::from(seconds.den), 1_000_000))
+        .unwrap_or(seconds)
 }
 
 fn audio_rate(text: &str) -> Option<u32> {

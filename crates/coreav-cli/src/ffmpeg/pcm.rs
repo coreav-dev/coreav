@@ -180,11 +180,6 @@ pub(super) fn plan(
         let time = match (duration, until) {
             (Some(time), _) if input && time.num == 0 => continue,
             (Some(time), _) => time,
-            (None, Some(time)) if time.num == 0 => {
-                return Err(Refusal::Usage(
-                    "-to must be greater than the start time.".to_owned(),
-                ));
-            }
             (None, Some(time)) => time,
             (None, None) => continue,
         };
