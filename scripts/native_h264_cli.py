@@ -365,6 +365,33 @@ def with_flipped_frame_rate_flag(ffmpeg, path):
     return Path(path).read_bytes().replace(old, new)
 
 
+def pictures_of(ffmpeg, path):
+    """The hash of every decoded picture with its time."""
+    rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
+                '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
+    return [row for row in rows if not row.startswith(b'#')]
+
+
+def coded_video(ffprobe, path):
+    """The hashes of a file's coded video, and what it does not decide."""
+    info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
+                           '-show_data_hash', 'md5', '-of', 'json', path]).stdout)
+    data = Path(path).read_bytes()
+    rest = len(data) - sum(int(packet['size']) for packet in info['packets'])
+    video = {stream['index'] for stream in info['streams'] if stream['codec_type'] == 'video'}
+    coded = [stream['extradata_hash'] for stream in info['streams'] if stream['index'] in video]
+    for packet in info['packets']:
+        packet.pop('pos', None)
+        if packet['stream_index'] in video:
+            coded.append((packet.pop('size'), packet.pop('data_hash')))
+    for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
+                        *((stream, ('bit_rate',)) for stream in info['streams'])):
+        for name in names:
+            part.pop(name, None)
+    structure = mp4_structure(data) if Path(path).suffix == '.mp4' else (matroska.parts(data), matroska.display(data))
+    return coded, info, structure, rest
+
+
 def respent(ffmpeg, ffprobe, root, current, previous, options):
     """Whether a `-b:v` encode to MP4 has the pinned FFmpeg's coded video,
     every byte of its `avcC` record and packets, where the base's has other
@@ -378,35 +405,57 @@ def respent(ffmpeg, ffprobe, root, current, previous, options):
         return False
     oracle = root / f'respent{current.suffix}'
     run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
-
-    def pictures(path):
-        rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
-                    '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
-        return [row for row in rows if not row.startswith(b'#')]
-
-    def facts(path):
-        """The hashes of the coded video, and what it does not decide."""
-        info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
-                               '-show_data_hash', 'md5', '-of', 'json', path]).stdout)
-        data = Path(path).read_bytes()
-        rest = len(data) - sum(int(packet['size']) for packet in info['packets'])
-        video = {stream['index'] for stream in info['streams'] if stream['codec_type'] == 'video'}
-        coded = [stream['extradata_hash'] for stream in info['streams'] if stream['index'] in video]
-        for packet in info['packets']:
-            packet.pop('pos', None)
-            if packet['stream_index'] in video:
-                coded.append((packet.pop('size'), packet.pop('data_hash')))
-        for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
-                            *((stream, ('bit_rate',)) for stream in info['streams'])):
-            for name in names:
-                part.pop(name, None)
-        return coded, (info, mp4_structure(data), rest, parameter_sets(ffmpeg, path))
-
-    now, before = map(pictures, (current, previous))
+    now, before = (pictures_of(ffmpeg, path) for path in (current, previous))
     if not now or now == before:
         return False
-    (coded, kept), (_, base), (wanted, _) = map(facts, (current, previous, oracle))
-    return coded == wanted and kept == base
+    (coded, *kept), (_, *base), (wanted, *_) = (coded_video(ffprobe, path) for path in (current, previous, oracle))
+    return (coded == wanted and kept == base
+            and parameter_sets(ffmpeg, current) == parameter_sets(ffmpeg, previous))
+
+
+# What libx264 derives from the frame rate in an SPS: the level, the limits
+# that the level sets, and the VUI's timing.
+RATE_FIELDS = {b'level_idc', b'num_units_in_tick', b'time_scale',
+               b'log2_max_mv_length_horizontal', b'log2_max_mv_length_vertical'}
+
+
+def rateless_sets(ffmpeg, path):
+    """Every field of a file's SPS and PPS, from the codec's header and
+    in-band, but for `RATE_FIELDS`."""
+    trace = run([ffmpeg, '-v', 'info', '-i', path, '-map', '0:v', '-c', 'copy', '-bsf:v',
+                 'h264_mp4toannexb,filter_units=pass_types=7-8,trace_headers', '-f', 'null', '-']).stderr
+    rows = (row.split(b'] ', 1)[1].split() for row in trace.splitlines()
+            if row.startswith(b'[trace_headers') and b' = ' in row)
+    # A field that ends elsewhere moves the ones behind it and the padding.
+    fields = [row[1:] for row in rows if row[1] not in RATE_FIELDS | {b'rbsp_alignment_zero_bit'}]
+    if not fields:
+        raise ValueError(f'no parameter sets read from {path}')
+    return fields
+
+
+def retimed(ffmpeg, ffprobe, root, current, previous, options):
+    """Whether an encode without `-b:v` was told the source's frame rate where
+    the base left the encoder to find one from the times. The coded video is
+    the pinned FFmpeg's, every byte of its header and packets, and the base's
+    header is not. The parameter sets differ from the base's in `RATE_FIELDS`
+    alone. The rest is the base's, as for `respent`."""
+    if '-b:v' in options or current.suffix not in ('.mp4', '.mkv'):
+        return False
+    oracle = root / f'retimed{current.suffix}'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
+
+    def facts(path):
+        coded, info, structure, rest = coded_video(ffprobe, path)
+        for stream in info['streams']:
+            if stream['codec_type'] == 'video':
+                rest -= stream.pop('extradata_size')
+                for name in ('extradata_hash', 'level', 'mime_codec_string'):
+                    stream.pop(name, None)
+        return coded, (info, structure, rest)
+
+    (coded, kept), (old, base), (wanted, _) = map(facts, (current, previous, oracle))
+    return (coded == wanted and coded[0] != old[0] and kept == base
+            and rateless_sets(ffmpeg, current) == rateless_sets(ffmpeg, previous))
 
 
 def rate_argument(command):
@@ -1055,6 +1104,18 @@ def verify(args):
                  'one changed bit in the parameter sets')
         return found
 
+    retimes = []
+
+    def retime(current, previous, options):
+        found = retimed(tools.ffmpeg, tools.ffprobe, root, current, previous, options)
+        if found:
+            retimes.append(current.name)
+            flagged = root / f'flagged-{current.name}'
+            flagged.write_bytes(with_flipped_frame_rate_flag(tools.ffmpeg, current))
+            same(retimed(tools.ffmpeg, tools.ffprobe, root, flagged, previous, options), False,
+                 'one changed bit in the parameter sets')
+        return found
+
     def native(command, group, label, clock=None):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
                     group=group, label=label, groups=baseline_groups, facts=clock or facts)
@@ -1353,7 +1414,7 @@ def verify(args):
             elif output.read_bytes() == outputs[0] or not any(
                     corrected(root / f'fallback-{label}-{selected}.{container}', output,
                               ['-i', source_path, '-an', '-c:v', 'libx264', *extra])
-                    for corrected in (reshape, respend)):
+                    for corrected in (reshape, respend, retime)):
                 same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
@@ -1498,7 +1559,7 @@ def verify(args):
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
-                   actual_base_reshaped=reshapes, actual_base_respent=respends,
+                   actual_base_reshaped=reshapes, actual_base_respent=respends, actual_base_retimed=retimes,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

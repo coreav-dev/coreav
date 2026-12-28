@@ -2612,8 +2612,7 @@ impl Run<'_> {
             even_rate: rate.filter(|rate| {
                 let constraints = self.options.constraints;
                 constraints.exact_rate
-                    || constraints.ffmpeg_bitrate
-                        && matches!(self.options.rate, RateControl::Bitrate(_))
+                    || constraints.ffmpeg_rates
                         && self.presented.follows(*rate, self.video.time_base)
             }),
             uneven_rate: rate.filter(|_| self.options.numbered.is_some() && interval.is_none()),

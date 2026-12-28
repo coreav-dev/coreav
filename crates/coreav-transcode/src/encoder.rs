@@ -250,11 +250,11 @@ pub struct Constraints {
     /// Whether FFmpeg times the frames by the source's rate
     /// ([`EncoderSettings::even_rate`]).
     pub exact_rate: bool,
-    /// Whether a [`RateControl::Bitrate`] is spent as FFmpeg's libx264
-    /// spends it in a file: the parameter sets don't count, and evenly
-    /// spaced frames have the source's rate. No stream states a fixed frame
-    /// rate then, with any [`RateControl`].
-    pub ffmpeg_bitrate: bool,
+    /// Whether the rates are those of FFmpeg's libx264 in a file: evenly
+    /// spaced frames have the source's rate, and the parameter sets don't
+    /// count in a [`RateControl::Bitrate`]. No stream states a fixed frame
+    /// rate then.
+    pub ffmpeg_rates: bool,
 }
 
 /// The largest width and height (`docs/design/transcode.md`, "Limits").
@@ -305,8 +305,8 @@ pub struct EncoderSettings {
     /// The rate that FFmpeg times the frames by with [`Timing::Timestamps`],
     /// in place of their times. They must then be evenly spaced. Without it,
     /// FFmpeg finds a rate from the times, a wrong one for some rates and few
-    /// frames. x264 is told it only with [`Constraints::ffmpeg_bitrate`] and
-    /// a bit rate: beside frame times it takes 25 frames a second.
+    /// frames. x264 is told it only with [`Constraints::ffmpeg_rates`]:
+    /// beside frame times it takes 25 frames a second.
     pub even_rate: Option<FrameRate>,
     /// The source's rate, for frames with [`Timing::Timestamps`] that keep
     /// their own, uneven times. FFmpeg finds another one from the times.
@@ -385,16 +385,10 @@ impl EncoderSettings {
         }
     }
 
-    /// Whether the encoder keeps the parameter sets out of the stream whose
-    /// bits it counts.
+    /// Whether FFmpeg keeps the parameter sets out of the stream whose bits
+    /// it counts, as x264's Matroska output does.
     fn sets_apart(&self) -> bool {
-        self.constraints.ffmpeg_bitrate && matches!(self.rate, RateControl::Bitrate(_))
-    }
-
-    /// Whether x264 writes Matroska, whose reader also clears the fixed frame
-    /// rate that x264 states when it is told a rate and FFmpeg does not.
-    fn x264_writes_matroska(&self) -> bool {
-        self.sets_apart() || self.constraints.ffmpeg_bitrate && self.timing == Timing::Constant
+        self.constraints.ffmpeg_rates && matches!(self.rate, RateControl::Bitrate(_))
     }
 
     /// The sample aspect ratio that the H.264 stream states.
@@ -655,8 +649,8 @@ fn color_options(
 
 /// x264's arguments for `settings` (`docs/design/transcode.md`, "The
 /// encoder program"): raw frames on standard input, an Annex B stream or,
-/// with [`Constraints::ffmpeg_bitrate`] and a bit rate or
-/// [`Timing::Constant`], Matroska ([`crate::x264mkv`]) on standard output.
+/// with [`Constraints::ffmpeg_rates`], Matroska ([`crate::x264mkv`]) on
+/// standard output.
 pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
     settings.validate()?;
     let (chroma, depth) = input_format(settings.format)?;
@@ -681,7 +675,9 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
         s("--input-res"),
         format!("{}x{}", settings.width, settings.height),
     ];
-    let even_rate = settings.even_rate.filter(|_| settings.sets_apart());
+    let even_rate = settings
+        .even_rate
+        .filter(|_| settings.constraints.ffmpeg_rates);
     match (&settings.timing, even_rate) {
         (Timing::Constant, _) => args.extend([
             s("--fps"),
@@ -747,7 +743,9 @@ pub fn x264_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
             .into_iter()
             .map(s),
     );
-    args.push(s(if settings.x264_writes_matroska() {
+    // The reader of the Matroska output also clears the fixed frame rate that
+    // x264 states when it is told a rate and FFmpeg does not.
+    args.push(s(if settings.constraints.ffmpeg_rates {
         "mkv"
     } else {
         "raw"
@@ -1295,7 +1293,7 @@ impl<S: Sink> Encoder<S> {
             limits,
             deadline,
         );
-        let apart = matches!(program, EncoderProgram::X264(_)) && settings.x264_writes_matroska();
+        let apart = matches!(program, EncoderProgram::X264(_)) && settings.constraints.ffmpeg_rates;
         let sink = ByteStream {
             sink,
             // More than a coded picture and its headers take.
@@ -2444,7 +2442,7 @@ mod tests {
                 level,
                 shape: PixelShape::File,
                 exact_rate: false,
-                ffmpeg_bitrate: false,
+                ffmpeg_rates: false,
             },
             ..settings()
         };
@@ -2522,7 +2520,7 @@ mod tests {
 
     #[test]
     fn bit_rates_spent_as_ffmpeg_does_leave_the_parameter_sets_out() {
-        let with = |ffmpeg_bitrate, rate, even_rate| EncoderSettings {
+        let with = |ffmpeg_rates, rate, even_rate| EncoderSettings {
             timing: Timing::Timestamps {
                 num: 1,
                 den: 12_800,
@@ -2530,7 +2528,7 @@ mod tests {
                 timecodes: Some(PathBuf::from("times")),
             },
             constraints: Constraints {
-                ffmpeg_bitrate,
+                ffmpeg_rates,
                 ..Constraints::default()
             },
             rate,
@@ -2542,27 +2540,25 @@ mod tests {
             args.unwrap().join(" ").contains(wanted)
         };
         let global = "-flags:v +global_header -bsf:v dump_extra=freq=keyframe -f h264";
-        for (rate, even_rate, input) in [
-            (RateControl::Bitrate(300), film, "--fps 24/1"),
-            (RateControl::Bitrate(300), None, "--tcfile-in times"),
+        for (rate, apart) in [
+            (RateControl::Bitrate(300), true),
+            (RateControl::Crf(23.0), false),
         ] {
-            let s = with(true, rate, even_rate);
-            assert!(has(x264_args(&s), input) && has(x264_args(&s), "--muxer mkv"));
-            assert!(has(ffmpeg_args(&s), global));
-        }
-        for s in [
-            with(true, RateControl::Crf(23.0), film),
-            with(false, RateControl::Bitrate(300), film),
-        ] {
+            for (even_rate, input) in [(film, "--fps 24/1"), (None, "--tcfile-in times")] {
+                let s = with(true, rate, even_rate);
+                assert!(has(x264_args(&s), input) && has(x264_args(&s), "--muxer mkv"));
+                assert_eq!(has(ffmpeg_args(&s), global), apart);
+            }
+            let s = with(false, rate, film);
             assert!(has(x264_args(&s), "--tcfile-in times"));
             assert!(has(x264_args(&s), "--muxer raw"));
             assert!(!has(ffmpeg_args(&s), "global_header"));
         }
         // Raw frames have a rate and no times.
-        for (ffmpeg_bitrate, output) in [(true, "--muxer mkv"), (false, "--muxer raw")] {
+        for (ffmpeg_rates, output) in [(true, "--muxer mkv"), (false, "--muxer raw")] {
             let s = EncoderSettings {
                 timing: Timing::Constant,
-                ..with(ffmpeg_bitrate, RateControl::Crf(23.0), None)
+                ..with(ffmpeg_rates, RateControl::Crf(23.0), None)
             };
             assert!(has(x264_args(&s), "--fps ") && has(x264_args(&s), output));
             assert!(!has(ffmpeg_args(&s), "global_header"));

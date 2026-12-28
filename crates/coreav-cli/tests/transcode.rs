@@ -2649,9 +2649,10 @@ fn raw_rgb_encodes_state_the_pinned_ffmpegs_header_fields() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Either encoder program spends `-b:v` as FFmpeg does, so the pictures are
-/// the same. The presets are those without MB-tree, with which the x264
-/// program and libx264 can code a short stream differently on some machines.
+/// Either encoder program is told the source's rate and spends `-b:v` as
+/// FFmpeg does, so the pictures and the header fields are the same. The presets
+/// are those without MB-tree, with which the x264 program and libx264 can code a
+/// short stream differently on some machines.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
@@ -2674,6 +2675,9 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
         ("30000/1001", &["-b:v", "300k", "-preset", "superfast"][..]),
         ("7.3", &["-b:v", "80k", "-preset", "ultrafast"]),
         ("50", &["-b:v", "1500k", "-g", "20", "-preset", "superfast"]),
+        ("7.3", &["-crf", "28", "-preset", "superfast"]),
+        ("60", &["-preset", "ultrafast"]),
+        ("50", &["-frames:v", "1", "-preset", "superfast"]),
     ] {
         let source = dir.join("source.mp4");
         let filter = format!("testsrc2=size=320x240:rate={rate}:duration=3");

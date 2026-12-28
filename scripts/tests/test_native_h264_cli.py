@@ -862,6 +862,57 @@ class NativeCli(unittest.TestCase):
             with self.subTest(change=str(change)[:80]):
                 self.assertFalse(accepts(**change))
 
+    def test_a_stated_rate_excuses_only_the_header_of_ffmpeg(self):
+        def box(kind, body=b''):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def accepts(sets='new', wanted='new', base_sets='old', options=('-crf', '23'), suffix='mp4', rows=(),
+                    file=None, **changed):
+            names = [f'{name}.{suffix}' for name in ('now', 'base', 'retimed')]
+            headers = dict(zip(names, (sets, base_sets, wanted)))
+
+            def run(argv, **_):
+                argv = [str(part) for part in argv]
+                if '-bsf:v' in argv:
+                    now = argv[argv.index('-i') + 1].endswith(names[0])
+                    fields = {**dict(level_idc=13 if now else 62, time_scale=2002 if now else 9, sps_id=0,
+                                     rbsp_alignment_zero_bit=0), **dict(rows if now else ())}
+                    return mock.Mock(stderr=''.join(f'[trace_headers @ 0x1] {8 if now else 9}  {name} 01 = {value}\n'
+                                                    for name, value in fields.items()).encode())
+                if '-show_packets' not in argv:
+                    return None
+                name = pathlib.Path(argv[-1]).name
+                fields = dict(pts=0, flags='K__', packet='coded', sound='sound', extra=48)
+                if name == names[0]:
+                    fields.update(changed)
+                video = dict(stream_index=0, pts=fields['pts'], flags=fields['flags'], size='40',
+                             data_hash=fields['packet'])
+                return mock.Mock(stdout=cli.json.dumps(dict(
+                    format=dict(filename=name),
+                    streams=[dict(index=0, codec_type='video', level=name, extradata_size=fields['extra'],
+                                  extradata_hash=headers[name]), dict(index=1, codec_type='audio')],
+                    packets=[video, dict(stream_index=1, size='4', data_hash=fields['sound'])])))
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
+                root = pathlib.Path(directory)
+                for name in names:
+                    (root / name).write_bytes(box(b'ftyp', b'isom') + box(b'mdat', bytes(40)))
+                if file is not None:
+                    (root / names[0]).write_bytes(file)
+                return cli.retimed('ffmpeg', 'ffprobe', root, root / names[0], root / names[1],
+                                   ['-i', 'in.mp4', '-c:v', 'libx264', *options])
+
+        self.assertTrue(accepts())
+        for change in (dict(options=('-b:v', '100k')), dict(suffix='flv'), dict(wanted='other'), dict(base_sets='new'),
+                       dict(rows=[('sps_id', 1)]), dict(rows=[('fixed_frame_rate_flag', 1)]), dict(pts=1),
+                       dict(flags='___'), dict(packet='other pictures'), dict(sound='other sound'), dict(extra=47),
+                       dict(file=box(b'ftyp', b'isom') + box(b'free') + box(b'mdat', bytes(40)))):
+            with self.subTest(change=str(change)[:80]):
+                self.assertFalse(accepts(**change))
+        with mock.patch.object(cli, 'run', return_value=mock.Mock(stderr=b'')):
+            with self.assertRaisesRegex(ValueError, 'no parameter sets'):
+                cli.rateless_sets('ffmpeg', 'now.mp4')
+
     def test_matroska_display_size_and_unit(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body
