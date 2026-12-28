@@ -1825,9 +1825,13 @@ effect: it ends the process, and the temporary files `.NAME.coreav-PID.part`
 and `.NAME.coreav-PID.spool` can stay beside the output. One within that time
 counts as the same request, because `timeout` of GNU coreutils sends two.
 Without a whole frame no file is written, where FFmpeg writes one without
-video. The handler
-comes from the `signal-hook` crate, because this crate forbids `unsafe`.
-Other signals, and signals on Windows, keep their effect.
+video. Once the command has returned, signals have their default effect, and
+the next one in the same process starts anew. The handler comes from the
+`signal-hook` crate, because this crate forbids `unsafe`. Other signals keep
+their effect.
+
+Outside Unix the launcher starts no encoder program, so raw input goes to the
+fallback there before the first byte is read.
 
 ### Seeks and output limits
 

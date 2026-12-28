@@ -32,6 +32,11 @@ fn admit(command: &Command) -> Result<(), Refusal> {
             Spec::All | Spec::Index(0) | Spec::Kind(Kind2::Video, None | Some(0))
         )
     };
+    if cfg!(not(unix)) {
+        return Err(Refusal::not_native(
+            "raw video input on this system, where no encoder can be started",
+        ));
+    }
     if !command.more_inputs.is_empty() {
         return Err(Refusal::not_native("raw video input beside another input"));
     }
@@ -102,7 +107,7 @@ pub(super) fn write(
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let read = |error| WriteFailure::Rejected(Failure::io(error));
-    interrupt::arm().map_err(read)?;
+    let _armed = interrupt::arm().map_err(read)?;
     let mut input = Live(if piped {
         standard_input().map_err(read)?
     } else {

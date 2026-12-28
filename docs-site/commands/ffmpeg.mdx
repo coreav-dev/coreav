@@ -303,7 +303,7 @@ Timeout scope depends on the decoder backend. On clock-supported targets the nat
 
 ### Raw RGB video input
 
-Programs that draw frames can send them to `coreav ffmpeg` as packed 8-bit red, green and blue samples, and get an H.264 MP4 file. This needs a build with the `transcode` Cargo feature, which every decoder backend turns on, and an `x264` program or an `ffmpeg` program with libx264. No decoder runs. [Strict-safe mode](/strict-safe#what-strict-safe-mode-covers) refuses these commands on macOS and Windows, as it does every libx264 encode there.
+Programs that draw frames can send them to `coreav ffmpeg` as packed 8-bit red, green and blue samples, and get an H.264 MP4 file. This needs a build with the `transcode` Cargo feature, which every decoder backend turns on, and an `x264` program or an `ffmpeg` program with libx264. No decoder runs. [Strict-safe mode](/strict-safe#what-strict-safe-mode-covers) refuses these commands on macOS and Windows, as it does every libx264 encode there. On Windows they always go to the fallback.
 
 ```sh
 draw-frames | coreav ffmpeg -f rawvideo -pix_fmt rgb24 -s 640x480 -r 30 -i - -c:v libx264 -pix_fmt yuv420p output.mp4
@@ -315,7 +315,7 @@ The picture is converted to BT.601 with limited range, as FFmpeg does. Converted
 
 Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been read, a failure of the encoder ends the command with exit status 1, because the pipe cannot be read again.
 
-Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once: no finished file is written, and temporary files named `.NAME.coreav-PID.part` and `.NAME.coreav-PID.spool` can stay beside the output. On Windows, Ctrl-C ends the command at once.
+Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once: no finished file is written, and temporary files named `.NAME.coreav-PID.part` and `.NAME.coreav-PID.spool` can stay beside the output.
 
 ### Raw signed-16 input
 

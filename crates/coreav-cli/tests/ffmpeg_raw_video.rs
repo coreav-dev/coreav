@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use coreav_cli::ffmpeg::Stop;
 use encoded_mp4::{Fixture, ffmpeg, policy, probe, success};
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -337,6 +338,47 @@ fn until(mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < end);
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+#[ignore = "subprocess target of a_signal_ends_only_the_command_it_came_in"]
+fn two_commands_in_one_process() {
+    let run = |input: &str| {
+        let size = ["-s", "640x480", "-i", input];
+        let args = [&["-y"], &RGB[..], &size, &ENCODE, &["out.mp4"]].concat();
+        let args: Vec<_> = args.iter().map(ToString::to_string).collect();
+        coreav_cli::ffmpeg::run(&args, coreav_cli::strict_safe::StrictSafe::new(false))
+    };
+    assert!(matches!(run("-"), Err(Stop::Interrupted)));
+    assert!(matches!(run("short.rgb"), Err(Stop::Refused(_))));
+    std::fs::write("both-ran", "").unwrap();
+    std::thread::sleep(LIMIT);
+}
+
+/// The second command reads its own input to the end, and a signal after both
+/// has its default effect.
+#[test]
+fn a_signal_ends_only_the_command_it_came_in() {
+    let fixture = Fixture::new("raw-video-two-commands");
+    let dir = &fixture.0;
+    std::fs::write(dir.join("short.rgb"), "less than a frame").unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "two_commands_in_one_process"])
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    // More than a pipe holds, so the command has begun to read.
+    pipe.write_all(&[0; 400_000]).unwrap();
+    signal(&child, "-INT");
+    until(|| dir.join("both-ran").exists());
+    // Later than the time in which it would belong to the first.
+    std::thread::sleep(Duration::from_millis(600));
+    signal(&child, "-INT");
+    assert_eq!(ended(&mut child), None);
+    assert_eq!(child.wait().unwrap().signal(), Some(2));
 }
 
 /// The pinned FFmpeg writes the same file, but only once the writer goes on.
