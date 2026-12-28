@@ -1690,6 +1690,29 @@ impl Presented {
         let step = steps.next()?.filter(|step| *step > 0)?;
         steps.all(|s| s == Some(step)).then_some(step)
     }
+
+    /// Whether every frame is presented within half a frame of its place at
+    /// a constant `rate`, as frames timed in milliseconds are.
+    fn follows(&self, rate: FrameRate, time_base: Rational) -> bool {
+        let Some(first) = self.times.first().map(|time| i128::from(*time)) else {
+            return false;
+        };
+        let seconds = i128::from(time_base.den).checked_mul(i128::from(rate.den));
+        let frames = time_base.num.checked_mul(i128::from(rate.num));
+        let (Some(den), Some(num)) = (seconds, frames) else {
+            return false;
+        };
+        frames != Some(0)
+            && den > 0
+            && (0i128..).zip(&self.times).all(|(index, time)| {
+                let place = index.checked_mul(den);
+                let at = (i128::from(*time) - first).checked_mul(num);
+                place
+                    .zip(at)
+                    .and_then(|(place, at)| at.checked_sub(place)?.checked_abs()?.checked_mul(2))
+                    .is_some_and(|off| off < den)
+            })
+    }
 }
 
 /// `seconds` in ticks of `time_base`.
@@ -2583,7 +2606,13 @@ impl Run<'_> {
             threads: self.options.threads,
             keyint: self.options.keyint,
             min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
-            even_rate: rate.filter(|_| self.options.constraints.exact_rate),
+            even_rate: rate.filter(|rate| {
+                let constraints = self.options.constraints;
+                constraints.exact_rate
+                    || constraints.ffmpeg_bitrate
+                        && matches!(self.options.rate, RateControl::Bitrate(_))
+                        && self.presented.follows(*rate, self.video.time_base)
+            }),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]
