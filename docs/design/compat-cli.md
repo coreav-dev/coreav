@@ -2794,7 +2794,7 @@ exit code. It does the same on Unix if a thread still writes to a killed
 decoder after one second, because `SIGPIPE` could then end CoreAV just before
 the program takes its place (`decode.md`, "Time"). The program then reads the
 same standard input. Ctrl-C reaches both, as they share a process group, but
-CoreAV can end first. A signal sent to CoreAV alone ends only CoreAV, and the
+CoreAV can end first. SIGTERM sent to CoreAV alone ends only CoreAV, and the
 program runs to its end. A program that a signal ends gives the exit code 128
 plus the signal's number. Either way the exit status of a fallback is the program's.
 

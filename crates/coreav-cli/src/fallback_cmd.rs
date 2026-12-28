@@ -243,17 +243,6 @@ fn log(tool: Tool, args: &[String], reason: &fallback::Reason, ran: Result<&str,
     }
 }
 
-/// Whether `exec` may replace this process. Just before, `std` gives
-/// `SIGPIPE` its default action back, so a thread that still writes to a
-/// killed decoder could end the process. Such threads end in a moment.
-#[cfg(unix)]
-fn replaceable() -> bool {
-    #[cfg(feature = "thumbnail")]
-    return coreav_worker::writers_ended(std::time::Duration::from_secs(1));
-    #[cfg(not(feature = "thumbnail"))]
-    true
-}
-
 /// The exit code of a child, 128 and the signal's number for one that a
 /// signal ended, as a shell reports it.
 fn exit_code(status: std::process::ExitStatus) -> i32 {
@@ -266,7 +255,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 
 /// Runs inherited stdin and complete replay through Unix `exec`. A live
 /// prefix needs a spawned child and relay. Other platforms, and a process
-/// that is not [`replaceable`], also wait for the child and preserve its
+/// that is not [`fallback::replaceable`], also wait for the child and preserve its
 /// full exit code.
 /// Returns only when the program could not start.
 fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
@@ -318,7 +307,7 @@ fn run(path: &Path, args: &[String], input: Option<Input>) -> std::io::Error {
         std::process::exit(exit_code(status));
     }
     #[cfg(unix)]
-    if replaceable() {
+    if fallback::replaceable() {
         use std::os::unix::process::CommandExt;
         let error = command.exec();
         drop(command);
@@ -345,10 +334,10 @@ mod tests {
 
     #[test]
     fn a_process_with_a_writer_left_is_not_replaced() {
-        let writing = coreav_worker::Writing::start();
-        assert!(!replaceable());
+        let writing = fallback::Writing::start();
+        assert!(!fallback::replaceable());
         drop(writing);
-        assert!(replaceable());
+        assert!(fallback::replaceable());
     }
 
     /// Not a test of its own: the process that hands over in
@@ -356,7 +345,7 @@ mod tests {
     #[test]
     fn hands_over_with_a_writer_left() {
         if let Some(program) = std::env::var_os("COREAV_TEST_HAND_OVER") {
-            let _writing = coreav_worker::Writing::start();
+            let _writing = fallback::Writing::start();
             panic!("{}", run(Path::new(&program), &[], None));
         }
     }
