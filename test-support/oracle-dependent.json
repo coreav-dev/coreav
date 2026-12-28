@@ -20,6 +20,7 @@
     "a_stream_over_the_limits_is_refused_before_a_packet",
     "an_interlaced_stream_is_left_to_another_backend_before_a_packet",
     "every_frame_of_a_stream_with_b_frames_matches_ffmpeg",
+    "packets_without_a_picture_drop_none_that_waits",
     "skipping_the_non_reference_access_units_leaves_the_later_frames_alone",
     "the_keyframe_mode_returns_the_keyframes_of_the_full_run"
   ],

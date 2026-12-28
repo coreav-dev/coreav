@@ -261,6 +261,44 @@ fn every_frame_of_a_stream_with_b_frames_matches_ffmpeg() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Packets that hold only an SEI unit give no picture. However many follow
+/// each other, the pictures that wait for their output keep their times.
+#[test]
+#[ignore = "needs ffmpeg"]
+fn packets_without_a_picture_drop_none_that_waits() {
+    let dir = std::env::temp_dir().join(format!("coreav-native-sei-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let (stream, aus) = read(&fixture(&dir));
+    // user_data_unregistered (clause D.1.7): a UUID of 16 bytes.
+    let unit = [&[6, 5, 16][..], &[7; 16], &[0x80]].concat();
+    let mut data = vec![0; length_size(&stream)];
+    *data.last_mut().expect("a length") = u8::try_from(unit.len()).expect("a short unit");
+    data.extend(unit);
+    for at in 8..12 {
+        let empty = Au {
+            data: data.clone(),
+            pts: -1,
+            keyframe: false,
+            ..aus[at].clone()
+        };
+        let mut mixed = aus.clone();
+        mixed.splice(at..at, std::iter::repeat_n(empty, 300));
+        for threads in [1, 3, 8] {
+            let options = NativeOptions {
+                threads: Some(threads),
+                ..NativeOptions::default()
+            };
+            let whole = decode(&stream, &aus, options, |_| false);
+            assert_eq!(whole.len(), aus.len());
+            assert!(
+                decode(&stream, &mixed, options, |_| false) == whole,
+                "{threads} threads lose frames behind packet {at}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Frames as a test compares them: each one's timestamp and its packed
 /// samples.
 type Frames = Vec<(Option<i64>, Vec<u8>)>;

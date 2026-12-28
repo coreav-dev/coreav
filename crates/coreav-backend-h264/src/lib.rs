@@ -54,9 +54,8 @@ pub type OneIdrAdmission = fn(OneIdrGeometry, &Limits) -> coreav_h264::Result<()
 /// for each picture the decoder decodes at once. A decoded picture waits
 /// for output behind at most a full decoded picture buffer (16 frames,
 /// Annex C.4.5.3), and with threads it comes out up to one picture per
-/// thread later still, so an older entry than this belongs to a packet
-/// that produced no picture of its own: a parameter set, or a picture the
-/// decoder skipped.
+/// thread later still, so an older entry than this belongs to a picture the
+/// decoder skipped. A packet without a slice keeps no entry.
 const MAX_PENDING_MARKS: usize = 64;
 
 /// How the native backend decodes.
@@ -635,11 +634,14 @@ impl NativeDecoder {
             self.collect();
             return Ok(());
         }
+        let slice = |unit| coreav_h264::NalHeader::parse(unit).is_ok_and(|h| h.is_slice());
+        let mut slices = false;
         match self.length_size {
             Some(size) => {
                 for unit in coreav_h264::length_prefixed(data, size) {
                     match unit {
                         Ok(unit) => {
+                            slices |= slice(unit);
                             let result = self.decoder.decode_nal(unit);
                             self.note(result);
                         }
@@ -654,6 +656,7 @@ impl NativeDecoder {
             }
             None => {
                 for unit in coreav_h264::annex_b(data) {
+                    slices |= slice(unit);
                     let result = self.decoder.decode_nal(unit);
                     self.note(result);
                 }
@@ -664,6 +667,11 @@ impl NativeDecoder {
         // it.
         let result = self.decoder.end_access_unit();
         self.note(result);
+        // No picture will ask for the mark, and it would push out those of
+        // pictures that still wait.
+        if !slices {
+            self.take_mark(packet);
+        }
         Ok(())
     }
 }
