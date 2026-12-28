@@ -149,10 +149,11 @@ pub struct IndexedRange {
 }
 
 /// The fragments of track `track_id` that the pinned `ffmpeg` finds by the
-/// times of a segment index, in file order (`docs/design/frame-output.md`,
-/// "Where an input seek starts"). It trusts an index whose last reference
-/// ends where the file does, or where a closing `mfra` box starts, and then
-/// reads no fragment to look for its times, except the first of the file.
+/// times of a segment index, in the order of their first byte
+/// (`docs/design/frame-output.md`, "Where an input seek starts"). It trusts an
+/// index whose last reference ends where the file does, or where a closing
+/// `mfra` box starts, and then reads no fragment to look for its times, except
+/// the first of the file.
 pub fn indexed_ranges<S: Source>(
     source: &mut S,
     track_id: u32,
@@ -161,6 +162,7 @@ pub fn indexed_ranges<S: Source>(
     let len = source.len()?;
     let mut work = Work::new(limits);
     let mut indexes: Vec<SegmentIndex> = Vec::new();
+    let mut retained = 0u64;
     let (mut found, mut complete, mut media) = (false, false, false);
     let mut at = 0u64;
     while at < len {
@@ -168,7 +170,10 @@ pub fn indexed_ranges<S: Source>(
         work.add(1)?;
         match &header.kind.0 {
             b"moof" if complete => break,
-            b"moof" => indexes.clear(),
+            b"moof" => {
+                indexes.clear();
+                retained = 0;
+            }
             b"mdat" if !found => return Ok(Vec::new()),
             b"mdat" => media = true,
             b"sidx" => {
@@ -185,17 +190,29 @@ pub fn indexed_ranges<S: Source>(
                         next.kind == FourCc(*b"mfra") && next.end() == len
                     };
                 }
-                indexes.push(index);
+                if index.reference_id == track_id && !index.references.iter().any(|r| r.is_index) {
+                    let each = size_of::<SegmentReference>() + size_of::<IndexedRange>();
+                    let bytes = index.references.len().saturating_mul(each);
+                    let bytes = bytes.saturating_add(size_of::<SegmentIndex>());
+                    retained = retained.saturating_add(bytes as u64);
+                    let refused = Error::LimitExceeded {
+                        limit: LimitKind::RetainedBytes,
+                        offset: at,
+                    };
+                    if retained > limits.max_retained_bytes || indexes.try_reserve(1).is_err() {
+                        return Err(refused);
+                    }
+                    indexes.push(index);
+                }
             }
             _ => {}
         }
         at = header.end();
     }
     let mut ranges = Vec::new();
-    let own = |index: &&SegmentIndex| {
-        index.reference_id == track_id && !index.references.iter().any(|r| r.is_index)
-    };
-    for index in indexes.iter().filter(own) {
+    let count = indexes.iter().map(|index| index.references.len()).sum();
+    crate::planning::reserve_exact(None, &mut ranges, count, at)?;
+    for index in &indexes {
         let mut ticks = i128::from(index.earliest_presentation_time);
         for reference in &index.references {
             let end = reference.offset.saturating_add(reference.size.into());
@@ -208,6 +225,7 @@ pub fn indexed_ranges<S: Source>(
             ticks = ticks.saturating_add(reference.duration.into());
         }
     }
+    ranges.sort_by_key(|range| range.bytes.start);
     Ok(ranges)
 }
 
@@ -383,6 +401,18 @@ mod tests {
         let each = [&one[..], &fragment, &two, &fragment];
         assert_eq!(ranges(&each, 7), [(at, at + 32, 1)]);
         assert_eq!(ranges(&each[1..], 7), []);
+        let few = Limits {
+            max_retained_bytes: 100,
+            ..Limits::default()
+        };
+        let file = [&start[..], &whole, &three].concat();
+        assert!(matches!(
+            indexed_ranges(&mut SliceSource::new(&file), 7, &few),
+            Err(Error::LimitExceeded {
+                limit: crate::LimitKind::RetainedBytes,
+                ..
+            })
+        ));
         for end in 0..three.len() {
             let file = [&start[..], &whole, &three[..end]].concat();
             let cut = indexed_ranges(&mut SliceSource::new(&file), 7, &Limits::default());

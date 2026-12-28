@@ -2415,6 +2415,17 @@ fn a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames() {
         std::fs::write(&input, bytes).unwrap();
         same_raw_frames(&f, &input, &["-ss", seek], &[]);
     }
+    // The first fragment's frames last ten times as long, and its second one
+    // has the time of the last frame of the file. That one keeps its own
+    // duration.
+    let mut bytes = whole.clone();
+    let header = whole.windows(4).position(|w| w == b"tfhd").unwrap() + 4;
+    assert_eq!(whole[header..header + 4], [0, 2, 0, 0x38]);
+    bytes[header + 8..header + 12].copy_from_slice(&5_120_u32.to_be_bytes());
+    let offset = runs[0] + 16 + 8 + 4;
+    bytes[offset..offset + 4].copy_from_slice(&33_792_u32.to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    same_raw_frames(&f, &input, &["-ss", "2.1"], &[]);
 }
 
 /// The frames left out are still taken from the decoder. Waiting for them in

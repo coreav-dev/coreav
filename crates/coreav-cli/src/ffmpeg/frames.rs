@@ -404,7 +404,7 @@ fn started_before_zero(video: &VideoStream, file_start: i128) -> i128 {
 /// have the same; the inner `None` when one has no known time, the outer
 /// when a number is out of range. `start_pts` is what `ffprobe` prints for
 /// the stream, and `stated` the rate its own clock gives. `as_listed` keeps
-/// the times of the packet list.
+/// the times of the packet list. Packets before `first` give no frame.
 fn frame_times(
     video: &VideoStream,
     file_start: Rational,
@@ -412,6 +412,7 @@ fn frame_times(
     rate: Rational,
     stated: Option<(u64, u64)>,
     as_listed: bool,
+    first: usize,
 ) -> Option<Option<FrameTimes>> {
     let time_base = video.time_base;
     let one_frame = ticks(
@@ -467,8 +468,8 @@ fn frame_times(
     let mut times = FrameTimes::new();
     let mut closed = 0_i128;
     let mut expected = None;
-    let listed = video.packets.iter().skip(unread).zip(durations);
-    for (packet, duration) in listed.filter(|(p, _)| p.presented) {
+    let listed = (video.packets.iter().enumerate().skip(unread)).zip(durations);
+    for ((index, packet), duration) in listed.filter(|((_, p), _)| p.presented) {
         let Some(time) = packet.time else {
             return Some(None);
         };
@@ -495,6 +496,9 @@ fn frame_times(
             }
         }
         expected = Some(start.checked_add(duration)?);
+        if index < first {
+            continue;
+        }
         times.entry(packet.pts).or_default().push_back(FrameTime {
             start,
             duration,
@@ -722,6 +726,7 @@ pub(super) fn write(
         source_rate,
         stated,
         each_once,
+        first,
     ))?
     .ok_or_else(|| unsupported("a video without known presentation times"))?;
     times = times.split_off(&shown_from(&video.packets, first));
@@ -948,7 +953,9 @@ fn first_decoded(
         None => (0, 0),
     };
     let found = |packet: &StreamPacket| {
-        let range = indexed.iter().find(|r| r.bytes.contains(&packet.offset));
+        let after = indexed.partition_point(|r| r.bytes.start <= packet.offset);
+        let range = indexed.get(..after).and_then(<[_]>::last);
+        let range = range.filter(|r| r.bytes.contains(&packet.offset));
         range.is_none_or(|range| {
             let time = ticks(range.time, video.time_base);
             time.and_then(|time| time.checked_add(index_shift))
