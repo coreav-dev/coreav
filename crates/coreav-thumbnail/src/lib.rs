@@ -30,6 +30,7 @@ mod bmp;
 #[cfg(feature = "native-h264")]
 mod bounded;
 mod color;
+mod cut;
 mod image;
 mod jpeg;
 mod mkv;

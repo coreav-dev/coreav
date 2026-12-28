@@ -101,6 +101,8 @@ pub struct Request {
     pub scale: Option<Scale>,
     /// The literal crop selected by the `ffmpeg` adapter.
     pub crop: Option<coreav_frame::Rect>,
+    /// The size asked for without a scaler; only `coreav ffmpeg` asks.
+    pub asked_size: Option<(u32, u32)>,
     /// `--audio none`.
     pub no_audio: bool,
     /// The audio streams to copy (source stream indices), instead of every
@@ -229,6 +231,7 @@ pub fn make<S: Source>(
         constraints: request.constraints,
         scale: request.scale,
         crop: request.crop,
+        asked_size: request.asked_size,
         pixel_format: request.pixel_format,
         frame_size: request.frame_size,
         one_size: request.one_size,

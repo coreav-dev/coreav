@@ -930,6 +930,11 @@ impl Picture {
             .saturating_sub(self.crop[3])
     }
 
+    /// Whether the cropping keeps the top left corner of the coded picture.
+    pub fn keeps_corner(&self) -> bool {
+        self.crop[0] == 0 && self.crop[2] == 0
+    }
+
     /// The picture order count, which gives the output order (clause 8.2.1).
     ///
     /// In [`crate::Mode::KeyframesOnly`] it counts from the keyframe the
@@ -1493,6 +1498,7 @@ mod tests {
             *s = 7;
         }
         assert_eq!(p.width(), 30);
+        assert!(!p.keeps_corner());
         assert_eq!(p.height(), 26);
         assert_eq!(p.luma().rows().count(), 26);
         assert_eq!(p.luma().rows().next().and_then(|r| r.first()), Some(&7));
