@@ -903,6 +903,8 @@ fn admit(
         return Ok(());
     }
     let intra16 = prediction.is_none() && luma.mode.is_some();
+    #[cfg(test)]
+    assert_eq!(packed.coded, pack(luma, chroma, intra16).coded);
     let header = layer_bound(prediction, context.active)?;
     if enabled(Shortcut::Bounds)
         && (grouped_bound(packed, luma, chroma, intra16)

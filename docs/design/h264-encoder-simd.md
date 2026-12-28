@@ -155,7 +155,7 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 | 32 | EPYC 9V45 | 0.969 | 1.002 | 0.974 | 1.003 |
 | 32 | Xeon 6973P-C | 0.970 | 1.000 | 0.962 | 0.997 |
 
-Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 240 streams of the change equal main's.
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 120 streams of the change equal main's.
 
 ## Packed levels for the rate estimate
 
@@ -178,5 +178,7 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 | 32 | EPYC 7763 | 0.971 | 1.002 | 0.983 | 0.999 |
 | 32 | EPYC 9V45 | 0.949 | 0.987 | 0.971 | 0.994 |
 | 32 | EPYC 9V74 | 0.975 | 1.001 | 0.978 | 0.999 |
+
+The whole call, with the driver's reading and writing, takes 0.952 to 0.978 of the time at one thread and 0.974 to 0.984 at default threads.
 
 Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 120 streams are the same.
