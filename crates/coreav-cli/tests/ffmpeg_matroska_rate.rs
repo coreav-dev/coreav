@@ -86,6 +86,13 @@ fn compare_in(dir: &Path, input: &[&str], file: &str, options: &[&str], kind: &s
     let whole = kind == "mp4" && options.ends_with(&["-c:a", "copy"]);
     let most = if whole { AUDIO_FRAME } else { 0.0 };
     assert!((lengths.0 - lengths.1).abs() <= most, "{case}: {lengths:?}");
+    if kind == "mp4" {
+        let brands = |file: &str| {
+            let shown = "format_tags=major_brand,minor_version,compatible_brands";
+            probe(dir, &["-show_entries", shown, "-of", "csv", file])
+        };
+        assert_eq!(brands(&ours), brands(&theirs), "{case}");
+    }
     let (ours, theirs) = (observed(dir, &ours), observed(dir, &theirs));
     assert_eq!(ours.0, theirs.0, "{case}");
     assert_eq!(ours.1, theirs.1, "{case}");

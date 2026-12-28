@@ -597,6 +597,7 @@ fn remux_document<S: Source, W: Write>(
             streams: options.streams.clone(),
             on_unsupported,
             drop_video: options.drop_unsupported,
+            ffmpeg_brands: false,
         };
         let summary = remux_matroska(
             source,
@@ -616,6 +617,7 @@ fn remux_document<S: Source, W: Write>(
             origin: None,
             rebuild_durations: false,
             enable_first_tracks: false,
+            ffmpeg_brands: false,
             streams: options.streams.clone(),
             on_unsupported,
             metadata,

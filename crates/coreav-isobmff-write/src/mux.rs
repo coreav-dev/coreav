@@ -323,6 +323,32 @@ impl Muxer {
         Ok(())
     }
 
+    /// Sets the file type box of an MP4 with the tracks added so far: major
+    /// brand `isom`, and as compatible ones those FFmpeg lists for their
+    /// codecs, in its order.
+    pub(crate) fn set_ffmpeg_file_type(&mut self) -> Result<(), Error> {
+        let has = |kinds: &[&[u8; 4]]| {
+            let mut entries = self.tracks.iter().map(|t| t.header.sample_entry.get(4..8));
+            entries.any(|entry| kinds.iter().any(|kind| entry == Some(kind.as_slice())))
+        };
+        let brands = [
+            (b"isom", true),
+            (b"av01", has(&[b"av01"])),
+            (b"dby1", has(&[b"ac-3", b"ec-3"])),
+            (b"iso2", true),
+            (b"avc1", has(&[b"avc1", b"avc3"])),
+            (b"mp41", true),
+        ];
+        self.set_file_type(FileType {
+            major: FourCc(*b"isom"),
+            minor: 0x200,
+            compatible: brands
+                .into_iter()
+                .filter_map(|(brand, listed)| listed.then_some(FourCc(*brand)))
+                .collect(),
+        })
+    }
+
     /// Number of tracks.
     pub fn track_count(&self) -> usize {
         self.tracks.len()
@@ -1562,6 +1588,33 @@ mod tests {
         // The copied box ends the movie box.
         let udta = out.windows(4).position(|w| w == b"udta").unwrap();
         assert_eq!(&out[udta + 4..udta + 8], b"\0\0\0\x0c");
+    }
+
+    /// The lists that FFmpeg writes for these codecs.
+    #[test]
+    fn an_mp4_lists_the_brands_of_its_codecs_in_the_order_of_ffmpeg() {
+        let cases: [(&[&[u8; 4]], &str); 7] = [
+            (&[b"mp4a"], "isomiso2mp41"),
+            (&[b"avc1", b"mp4a"], "isomiso2avc1mp41"),
+            (&[b"mp4a", b"avc3"], "isomiso2avc1mp41"),
+            (&[b"avc1", b"ac-3"], "isomdby1iso2avc1mp41"),
+            (&[b"av01", b"ec-3"], "isomav01dby1iso2mp41"),
+            (&[b"hvc1", b"mp4a"], "isomiso2mp41"),
+            (&[b"avc1", b"Opus", b"Opus"], "isomiso2avc1mp41"),
+        ];
+        for (kinds, expected) in cases {
+            let mut muxer = pcm_muxer(false, &Limits::default());
+            for kind in kinds {
+                let mut header = pcm_header();
+                header.sample_entry[4..8].copy_from_slice(*kind);
+                muxer.add_track(header).unwrap();
+            }
+            muxer.set_ffmpeg_file_type().unwrap();
+            let listed = muxer.file_type.compatible.iter().map(|brand| brand.0);
+            assert_eq!(listed.collect::<Vec<_>>().concat(), expected.as_bytes());
+            assert_eq!(muxer.file_type.major, FourCc(*b"isom"));
+            assert_eq!(muxer.file_type.minor, 512);
+        }
     }
 
     fn pcm_muxer(contiguous: bool, limits: &Limits) -> Muxer {

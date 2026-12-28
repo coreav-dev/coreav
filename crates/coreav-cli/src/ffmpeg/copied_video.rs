@@ -435,6 +435,7 @@ fn encode_and_copy(
         round_delays: false,
         rebuild_durations: job.encode.is_none(),
         enable_first_tracks: true,
+        ffmpeg_brands: true,
         origins,
         timecodes: Vec::new(),
         movie_timescale: Some(movie.timescale),

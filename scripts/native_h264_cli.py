@@ -34,10 +34,36 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
+def rebrand(path):
+    """Gives a base binary's MP4 the compatible brands that FFmpeg lists for
+    H.264, `avc1` before `mp41` and no `Opus`. A copy from Matroska listed no
+    `avc1`. A list of another length moves the chunk offsets. Every other file
+    stays as it is."""
+    data = path.read_bytes()
+    if data[4:28] != b'ftypisom\0\0\2\0isomiso2mp41':
+        return
+    size = track_boxes.u32(data, 0)
+    if data[28:size] not in (b'', b'avc1', b'avc1Opus'):
+        return
+    ftyp = data[4:24] + b'avc1mp41'
+    grown = len(ftyp) + 4 - size
+    moved = bytearray(data)
+    if grown:
+        for start, end in track_boxes.children(data, (0, len(data)), b'moov'):
+            for trak in track_boxes.children(data, (start, end), b'trak'):
+                table = trak
+                for kind in (b'mdia', b'minf', b'stbl', b'stco'):
+                    table = track_boxes.child(data, table, kind)
+                for at in range(table[0] + 8, table[1], 4):
+                    struct.pack_into('>I', moved, at, track_boxes.u32(data, at) + grown)
+    path.write_bytes(struct.pack('>I', len(ftyp) + 4) + ftyp + moved[size:])
+
+
 def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
     """Runs one native command with the candidate and the base binary and
     compares the MP4 files: whole bytes, or, when the encoder's own output
-    changed, `facts` of each file that exclude the coded H.264 samples."""
+    changed, `facts` of each file that exclude the coded H.264 samples. The
+    base's file is compared with FFmpeg's brands (`rebrand`)."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -45,6 +71,7 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups, fact
             run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
+    rebrand(previous)
     if facts is None:
         same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
     else:
@@ -604,6 +631,7 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 selected_environment = fallback_environment if container == 'mkv' else environment
                 for binary, output in ((baseline, previous), (candidate, current)):
                     run([binary, 'ffmpeg', '-i', source_path, *command, output], env=selected_environment)
+                rebrand(previous)
                 actual, expected, compared = current.read_bytes(), previous.read_bytes(), 'whole bytes'
                 if actual != expected and (container, label) == ('mkv', 'default-copy'):
                     actual, expected = map(matroska.without_tags, (actual, expected))
@@ -1317,6 +1345,7 @@ def verify(args):
                           '-y', '-i', source_path, '-an', '-c:v', 'libx264', *extra, output],
                          env=comparison_environment, success=False)
             same(result.returncode, statuses[0], f'actual-base/fallback/{label}/{name}/status')
+            rebrand(output)
             if output.read_bytes() != outputs[0] and newly_native(binary, selected, source_path, extra, container):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
