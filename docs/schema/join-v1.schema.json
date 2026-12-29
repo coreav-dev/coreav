@@ -11,7 +11,8 @@
     "duration",
     "edits",
     "inputs",
-    "boxes_left_out"
+    "boxes_left_out",
+    "warnings"
   ],
   "properties": {
     "schema": {
@@ -58,6 +59,12 @@
       }
     },
     "boxes_left_out": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "warnings": {
       "type": "array",
       "items": {
         "type": "string"

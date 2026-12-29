@@ -23,6 +23,7 @@ media ticks on the output's presentation timeline.
 | `edits.video`, `edits.audio` | integer | Entries of the output's video and audio edit lists, empty edits included; 0 for a track without one. One media edit per track when the inputs meet exactly (the segments of a split), else up to one per input. |
 | `inputs` | array of input | The inputs, in order. |
 | `boxes_left_out` | array of strings | Types of the child boxes of the first input's video sample entry that the output does not copy, at most 16. |
+| `warnings` | array of strings | One for each input that states another rotation than the first input, with its path. Its video is shown with the first input's rotation. |
 
 ## Input
 

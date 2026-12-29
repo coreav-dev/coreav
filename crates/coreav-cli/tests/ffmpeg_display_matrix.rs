@@ -319,7 +319,27 @@ fn coreavs_own_commands_keep_the_turn_of_the_movie_header() {
         matrices(&dir.join("cleared.mp4")),
         (IDENTITY_MATRIX, IDENTITY_MATRIX)
     );
-    let mixed = run(&["join", "-o", "mixed.mp4", "in.mp4", "plain.mp4"]);
-    assert_eq!(mixed.status.code(), Some(1));
-    assert!(!dir.join("mixed.mp4").exists());
+    // Track headers that agree join with the first input's turn.
+    let mixed = run(&["join", "-o", "mixed.mp4", "in.mp4", "plain.mp4", "in.mp4"]);
+    assert!(mixed.status.success());
+    assert_eq!(
+        matrices(&dir.join("mixed.mp4")),
+        (expected, IDENTITY_MATRIX)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&mixed.stdout).unwrap();
+    let warnings = summary["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().starts_with("plain.mp4 "));
+    // Track headers that differ join only where the products agree.
+    let same = turned(&source, expected, IDENTITY_MATRIX);
+    std::fs::write(dir.join("same.mp4"), same).unwrap();
+    let same = run(&["join", "-o", "same-out.mp4", "in.mp4", "same.mp4"]);
+    assert!(same.status.success());
+    let summary: serde_json::Value = serde_json::from_slice(&same.stdout).unwrap();
+    assert_eq!(summary["warnings"], serde_json::json!([]));
+    let other = turned(&source, TURN_90, IDENTITY_MATRIX);
+    std::fs::write(dir.join("other.mp4"), other).unwrap();
+    let refused = run(&["join", "-o", "refused.mp4", "in.mp4", "other.mp4"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(!dir.join("refused.mp4").exists());
 }
