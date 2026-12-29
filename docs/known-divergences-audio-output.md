@@ -99,6 +99,14 @@ For a generated 0.24-second mono Opus MP4 whose single rate-1 edit is changed to
 
 `iso_opus_edit_starting_before_preskip_keeps_its_leading_samples` in [`ffmpeg_matroska.rs`](../crates/coreav-cli/tests/ffmpeg_matroska.rs) checks the source's edit and PreSkip before the change, requires the native output to equal the first 11,520 samples of the complete decode, keeps the unchanged media-time-312 control, and requires the oracle copy to equal the native output without its first 312 samples. Oracle agreement or a different offset fails the assertion.
 
+## Apple's gapless item counts before another track
+
+Apple's encoders can state the priming and the padding of AAC in the `iTunSMPB` metadata item alone, without an edit list. For such a file whose sound comes first and is followed by a chapter or video track, compare `coreav ffmpeg -i input.m4a -vn output.mp3` with `ffmpeg -i input.m4a -vn reference.mp3`. CoreAV writes the item's samples only. FFmpeg 9.0.2 ignores the item there and writes the priming and the padding as sound; with the same tracks in the other order it applies the item.
+
+The item's layout is Apple's convention, not part of a cited specification, so the file's own numbers decide: CoreAV applies the item only when its delay, padding and length add up to the samples of the file's one audio track. Apple's decoder also gives the item's samples for such a file. The [decoder design](design/audio-decode.md#edit-lists) states the complete rule.
+
+`encoded_audio_leaves_the_sources_gapless_item_out` in [`ffmpeg_late_audio.rs`](../crates/coreav-cli/tests/ffmpeg_late_audio.rs) generates sound followed by video at 48 and 44.1 kHz, requires CoreAV's MP3 output to hold exactly the item's length, and requires the oracle's to hold the whole track. Oracle agreement or a different count fails the assertion.
+
 ## MP3 output keeps the original boundary length
 
 For a supported lossless source containing `N` samples per channel, compare `coreav ffmpeg -i input.mp4 output.mp3` with `ffmpeg -i input.mp4 reference.mp3`. Explicit `-c:a libmp3lame` selects the same encoder path. Let `F` be the codec frame length: 1,152 samples at 32, 44.1, and 48 kHz, and 576 at the lower supported rates. When `r = N mod F` is from 1 through 46, the pinned FFmpeg clamps final discard padding and presents `N + 47 - r` samples. CoreAV presents exactly `N`.

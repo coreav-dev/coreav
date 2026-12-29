@@ -2,7 +2,7 @@
 
 use crate::PlanningBudget;
 use crate::bytes::Bytes;
-use crate::codec::{EntryLayout, parse_sample_entry};
+use crate::codec::{EntryLayout, lossless_config, parse_sample_entry};
 use crate::error::{LimitKind, Warning};
 use crate::fragment::{Fragment, TrackDefaults, Trex, parse_trex};
 use crate::gapless::{self, ItunesGapless};
@@ -338,6 +338,48 @@ impl Track {
             bytes: self.stsz_bytes?,
             duration: self.stts_duration,
         })
+    }
+
+    /// The sample rate of AAC or ALAC whose packets each last as long as the
+    /// samples their frame decodes to, except that the last may be shorter.
+    /// AAC with an unknown frame length has at most 2,048 samples a frame.
+    fn rate_of_whole_frames(&self) -> Option<u32> {
+        let description = &self.description;
+        let (rate, frame) = match description.codec {
+            Codec::Aac => {
+                let rate = description.configured_sample_rate;
+                let rate = rate.or(description.sample_rate)?;
+                (rate, description.aac_frame_length)
+            }
+            Codec::Alac => {
+                let config = description.codec_config.as_ref()?;
+                let config = lossless_config(config.kind, &config.data)?;
+                (config.sample_rate, Some(config.frame_length))
+            }
+            _ => return None,
+        };
+        let mut runs = self.tables.stts.as_ref()?.entries.chunks_exact(8).rev();
+        let mut next = || {
+            let run = u64::from_be_bytes(runs.next()?.try_into().ok()?);
+            Some((run >> 32, run & u64::from(u32::MAX)))
+        };
+        // The last run first: one packet, or as long as those before it.
+        let (count, last) = next()?;
+        let before = next();
+        let ticks = before.filter(|_| count == 1).map_or(last, |(_, d)| d);
+        while let Some((_, duration)) = next() {
+            if duration != ticks {
+                return None;
+            }
+        }
+        let same = before.is_none_or(|(_, duration)| duration == ticks);
+        let lasts = u128::from(ticks) * u128::from(rate);
+        let samples = |frame: u32| u128::from(frame) * u128::from(self.timescale);
+        let whole = match frame {
+            Some(frame) => lasts == samples(frame),
+            None => lasts <= samples(2048),
+        };
+        (same && whole && (1..=ticks).contains(&last)).then_some(rate)
     }
 
     /// The track box's `udta` and `meta` boxes (ISO/IEC 14496-12 8.10.1
@@ -777,9 +819,18 @@ impl Movie {
         Ok(gapless::read(&mut source, &self.tag_boxes)?.map(|(values, at)| (values, Some(at))))
     }
 
+    /// Whether the file has exactly one audio track, dropped streams
+    /// included: an `iTunSMPB` item doesn't say which track it describes.
+    pub fn has_one_audio_track(&self) -> bool {
+        let kept = self.tracks.iter().map(|t| t.kind);
+        let kinds = kept.chain(self.dropped.iter().map(|t| t.kind));
+        kinds.filter(|kind| *kind == TrackKind::Audio).count() == 1
+    }
+
     /// The `iTunSMPB` item of an audio `track` without an edit list, when it
     /// stands for one: the track is the only audio track of a movie without
-    /// fragments, dropped streams included, and the item's delay, padding and content length add up
+    /// fragments, dropped streams included, its packets are AAC or ALAC and last as long as
+    /// their frames, and the item's delay, padding and content length add up
     /// exactly to its decode durations. The presentation is then
     /// `original_samples` media ticks from `encoder_delay` on.
     ///
@@ -794,24 +845,22 @@ impl Movie {
         if track.kind != TrackKind::Audio
             || track.edit_list != EditList::None
             || self.has_fragments()
-            || self
-                .tracks
-                .iter()
-                .map(|t| t.kind)
-                .chain(self.dropped.iter().map(|t| t.kind))
-                .filter(|kind| *kind == TrackKind::Audio)
-                .count()
-                != 1
+            || !self.has_one_audio_track()
         {
             return Ok(None);
         }
+        let Some(rate) = track.rate_of_whole_frames() else {
+            return Ok(None);
+        };
         let Some(item) = self.itunes_gapless(source)? else {
             return Ok(None);
         };
         let total = u64::from(item.encoder_delay)
             .checked_add(u64::from(item.padding))
             .and_then(|t| t.checked_add(item.original_samples));
-        Ok((item.original_samples > 0 && total == Some(track.sample_duration)).then_some(item))
+        let content = u128::from(item.original_samples) * u128::from(rate);
+        let heard = content >= u128::from(track.timescale.max(1));
+        Ok((heard && total == Some(track.sample_duration)).then_some(item))
     }
 
     /// Whether [`Movie::scan_fragments`] would tell more than probe: the

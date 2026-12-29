@@ -871,6 +871,12 @@ fn remux<S: Source, R: Source, W: Write>(
         Metadata::Sanitize(keep) => Some(keep),
     };
     let mut described = file.boxes;
+    // Apple's gapless item describes the packets of the first input. Readers
+    // would cut any other audio by it, beside its own edit list.
+    let gapless = kept
+        .iter()
+        .filter(|k| k.track.kind == TrackKind::Audio)
+        .all(|k| k.input == 0 && k.replaced.is_none());
     for (index, k) in kept.iter_mut().enumerate() {
         retained.report = k.input == 0;
         let source = if k.input == 0 {
@@ -894,7 +900,20 @@ fn remux<S: Source, R: Source, W: Write>(
             )?;
             muxer.set_boxes(index, rewrite(&rewritten)?.into_iter().collect())?;
         } else {
-            let tags = copy_boxes(stream, trak_path, &k.trak.tags, &mut *source, &mut retained)?;
+            // A copied track's own item describes its packets.
+            let copied = k.track.kind == TrackKind::Audio && k.replaced.is_none();
+            let tags = tags_without(
+                stream,
+                trak_path,
+                &k.trak.tags,
+                Exclude::Values {
+                    values: &[],
+                    gapless: gapless || copied,
+                },
+                &mut *source,
+                &mut retained,
+                &mut |g| note(&mut k.gone, &mut k.gone_more, g),
+            )?;
             muxer.set_boxes(index, tags)?;
         }
         // Per-sample information stays valid when every sample is copied in
@@ -943,7 +962,10 @@ fn remux<S: Source, R: Source, W: Write>(
             None,
             Path::top().with(FourCc(*b"moov")),
             &file.tags,
-            Exclude::Values(&options.left_out_covers),
+            Exclude::Values {
+                values: &options.left_out_covers,
+                gapless,
+            },
             &mut source,
             &mut retained,
             &mut |g| note(&mut movie_gone, &mut movie_more, g),
@@ -1518,9 +1540,10 @@ impl Retained {
 /// Which item list entries [`tags_without`] leaves out.
 #[derive(Clone, Copy)]
 pub(crate) enum Exclude<'a> {
-    /// The `data` values that start at these offsets (the cover pictures
-    /// of streams a remux does not carry), each of which must be found.
-    Values(&'a [u64]),
+    /// The `data` values that start at the offsets `values` (the cover
+    /// pictures of streams a remux does not carry), each of which must be
+    /// found, and without `gapless` every `iTunSMPB` item.
+    Values { values: &'a [u64], gapless: bool },
     /// Every cover entry ([`metadata::is_cover_entry`]: `covr`, or keyed
     /// artwork), whole, and the item box that starts at `item`. A `meta`
     /// box whose `keys` box does not hold every key it counts is left out.
@@ -1563,7 +1586,9 @@ pub(crate) fn tags_without<S: Source>(
             let at = header.payload_offset();
             let inside = |offset: &u64| at < *offset && *offset < header.end();
             let edited = match exclude {
-                Exclude::Values(left_out) if !left_out.iter().any(inside) => Edited::Same,
+                Exclude::Values { values, gapless } if gapless && !values.iter().any(inside) => {
+                    Edited::Same
+                }
                 _ => without_covers(
                     Level::of(tag.kind),
                     &tag.payload,
@@ -1594,14 +1619,14 @@ pub(crate) fn tags_without<S: Source>(
             });
         }
     }
-    if let Exclude::Values(left_out) = exclude {
+    if let Exclude::Values { values, .. } = exclude {
         // A cover inside a box too large to copy is left out with it.
         let too_large = |offset: u64| {
             retained.too_large.iter().any(|(s, skipped)| {
                 *s == stream && skipped.header.offset < offset && offset < skipped.header.end()
             })
         };
-        if left_out
+        if values
             .iter()
             .any(|o| !left.found.contains(o) && !too_large(*o))
         {
@@ -1694,8 +1719,8 @@ struct Left<'g> {
 /// The payload of a box at `level` that starts at `at` in the file
 /// (under `path`, its own type included), without the item list entries
 /// `exclude` names: with [`Exclude::Values`], the `data` boxes whose
-/// values start at one of its offsets, and an item left with no `data`
-/// box; with [`Exclude::Extraction`], whole items, a list's entries keyed
+/// values start at one of its offsets, an item left with no `data` box, and
+/// `iTunSMPB` items unless it keeps them; with [`Exclude::Extraction`], whole items, a list's entries keyed
 /// by `keys` (its `meta` box's) as [`metadata::is_cover_entry`] reads
 /// them. Each offset it leaves out is added to `left.found`, and each box
 /// to `left.gone`: the item, or the `data` box of an item that stays. A child
@@ -1753,9 +1778,14 @@ fn without_covers(
     let (mut changed, mut data_kept) = (false, false);
     for (child, bytes) in children {
         let edited = match exclude {
-            Exclude::Values(left_out) if level == Level::Item && child.kind.0 == *b"data" => {
+            Exclude::Values { gapless: false, .. }
+                if level == Level::List && is_gapless_item(&child, bytes) =>
+            {
+                Edited::Removed
+            }
+            Exclude::Values { values, .. } if level == Level::Item && child.kind.0 == *b"data" => {
                 let value = child.payload_offset().saturating_add(8);
-                if left_out.contains(&value) {
+                if values.contains(&value) {
                     left.found.push(value);
                     Edited::Removed
                 } else {
@@ -1815,6 +1845,29 @@ fn without_covers(
         out.extend_from_slice(tail);
     }
     Ok(Edited::Changed(out))
+}
+
+/// Whether the item list entry `item`, stored in `bytes`, is a free-form
+/// item (`----`) with the name `iTunSMPB`, whatever its value.
+fn is_gapless_item(item: &BoxHeader, bytes: &[u8]) -> bool {
+    let mut rest = bytes
+        .get(usize::from(item.header_len)..)
+        .filter(|_| item.kind.0 == *b"----")
+        .unwrap_or_default();
+    while let Ok(Parsed::Done(part)) = parse_box_header(rest, 0, rest.len() as u64) {
+        let Some((part_bytes, after)) = usize::try_from(part.size)
+            .ok()
+            .and_then(|size| rest.split_at_checked(size))
+        else {
+            return false;
+        };
+        let value = usize::from(part.header_len) + 4;
+        if part.kind.0 == *b"name" && part_bytes.get(value..) == Some(b"iTunSMPB") {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 /// A required box's payload as stored (a sample entry child): it is copied
