@@ -91,6 +91,7 @@ SPEED_ANCHOR = 'medium'
 BD_ANCHOR = 'medium-psnr'
 AVX2_ONLY = 'MMX2,SSE2Fast,SSSE3,SSE4.2,AVX,FMA3,BMI2,AVX2'
 TIMED_X264 = ('matched', 'medium', 'medium-psnr', 'matched-avx2', 'medium-avx2')
+PROFILED_X264 = ('matched', 'medium')
 RETAINED = 5
 # The RECON of a native call that nothing checks: the driver then neither asks
 # the encoder for its reconstruction nor writes it.
@@ -319,7 +320,7 @@ def profile(bins, work, natives, out, cells, calls, gop):
     for label in INPUTS:
         source = work / f'{label}.yuv'
         for q in TIMING_QPS:
-            for arm in [*natives, 'x264-matched', 'x264-medium']:
+            for arm in [*natives, *(f'x264-{a}' for a in PROFILED_X264)]:
                 keep = arm.startswith('native-')
                 argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, UNREAD, gop)[3:]
                 record = reports / f'{arm}-{label}-{q}.callgrind'
@@ -403,9 +404,22 @@ def bd(cells, reference, candidate, threads, label, plane):
         return None
 
 
+def require(kind, found, wanted):
+    missing = [key for key in wanted if key not in found]
+    if missing:
+        more = f' ({len(missing)} cells missing)' if len(missing) > 1 else ''
+        raise RuntimeError(f"no {kind} result for {' '.join(map(str, missing[0]))}{more}")
+
+
 def compare(results, candidate, others):
-    """BD-rate, whole-call time and instructions of one native arm against the other arms."""
-    cells = results['quality']
+    """BD-rate, whole-call time and instructions of one native arm against the other arms.
+
+    A missing arm or cell stops the summary, because a mean over the others would hide it.
+    """
+    cells, arms = results['quality'], [candidate, *others]
+    require('quality', {(c['arm'], c['input'], c['q'], c['threads']) for c in cells},
+            [(arm, label, q, threads) for arm in arms if not arm.endswith('-avx2')
+             for label in INPUTS for q in QUALITY_QPS for threads in THREADS])
     out = dict(bd_rate={}, speed={}, instructions={})
     for arm in others:
         if arm.endswith('-avx2'):
@@ -420,20 +434,20 @@ def compare(results, candidate, others):
     retained = {}
     for call in results['timing']:
         if not call['warmup']:
-            retained.setdefault((call['input'], call['q'], call['threads'], call['arm']), []).append(call['wall'])
+            retained.setdefault((call['arm'], call['input'], call['q'], call['threads']), []).append(call['wall'])
+    require('timing', retained, [(arm, label, q, threads) for arm in arms for label in INPUTS for q in TIMING_QPS for threads in THREADS])
     for threads in THREADS:
         for arm in sorted(others):
-            walls = [statistics.median(retained[(label, q, threads, candidate)]) / statistics.median(retained[(label, q, threads, arm)])
-                     for label in INPUTS for q in TIMING_QPS
-                     if (label, q, threads, candidate) in retained and (label, q, threads, arm) in retained]
-            if walls:
-                out['speed'][f'{arm}@{threads}'] = dict(wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
-    counts = {(r['input'], r['q'], r['arm']): r['instructions'] for r in results.get('instructions', [])}
-    for arm in sorted(others):
-        ratios = [counts[(label, q, candidate)] / counts[(label, q, arm)] for label in INPUTS for q in TIMING_QPS
-                  if (label, q, candidate) in counts and (label, q, arm) in counts]
-        if ratios:
-            out['instructions'][arm] = statistics.mean(ratios)
+            walls = [statistics.median(retained[(candidate, label, q, threads)]) / statistics.median(retained[(arm, label, q, threads)])
+                     for label in INPUTS for q in TIMING_QPS]
+            out['speed'][f'{arm}@{threads}'] = dict(wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
+    if 'instructions' in results:
+        counts = {(r['arm'], r['input'], r['q']): r['instructions'] for r in results['instructions']}
+        profiled = [arm for arm in others if arm.startswith('native-') or arm.removeprefix('x264-') in PROFILED_X264]
+        require('instruction', counts, [(arm, label, q) for arm in [candidate, *profiled] for label in INPUTS for q in TIMING_QPS])
+        for arm in sorted(profiled):
+            out['instructions'][arm] = statistics.mean(
+                counts[(candidate, label, q)] / counts[(arm, label, q)] for label in INPUTS for q in TIMING_QPS)
     return out
 
 

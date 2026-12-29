@@ -287,19 +287,27 @@ class Timing(unittest.TestCase):
 
 
 def x264_results():
-    timing = []
+    """Every arm has its own time, size and count, so a figure read from another arm differs."""
+    timing, quality = [], []
     for label in ('A', 'B', 'C', 'D', 'E'):
         for q in (22, 28):
-            for threads in ('1', 'default'):
-                for arm, wall in (('native-candidate-crf', 2.0), ('native-candidate', 1.5), ('x264-medium', 1.0), ('x264-matched', 0.5)):
+            for threads, slower in (('1', 1.0), ('default', 1.25)):
+                for arm, wall in (('native-candidate-crf', 2.0 * slower), ('native-candidate', 1.5), ('x264-medium', 1.0),
+                                  ('x264-medium-psnr', 0.8), ('x264-matched', 0.5), ('x264-medium-avx2', 1.1),
+                                  ('x264-matched-avx2', 0.6)):
                     for warmup in (True, False, False):
                         timing.append({'input': label, 'q': q, 'threads': threads, 'arm': arm, 'wall': wall,
                                        'encode': None, 'warmup': warmup, 'stream_matches': True})
+        for q in (22, 28, 34, 40):
+            for arm, size in (('native-candidate-crf', 1.2), ('native-candidate', 1.5), ('x264-medium', 1.0),
+                              ('x264-medium-psnr', 0.8), ('x264-matched', 2.0)):
+                quality += [{'input': label, 'q': q, 'arm': arm, 'threads': threads, 'bytes': round(1e6 * size * 2 ** (-q / 6)),
+                             'planes': {p: {'sse': 1, 'psnr': 60 - q / 2} for p in 'yuv'}} for threads in ('1', 'default')]
     instructions = [{'input': label, 'q': q, 'arm': arm, 'instructions': count}
                     for label in 'ABCDE' for q in (22, 28)
-                    for arm, count in (('native-candidate-crf', 300), ('native-candidate', 200), ('x264-medium', 100))]
+                    for arm, count in (('native-candidate-crf', 300), ('native-candidate', 200), ('x264-medium', 100), ('x264-matched', 50))]
     return {'candidate': 'a' * 40, 'baseline': None, 'host': {'cpu': 'Test CPU', 'logical_cpus': 4},
-            'quality': [], 'timing': timing, 'instructions': instructions, 'gop': 'default', 'complete': True}
+            'quality': quality, 'timing': timing, 'instructions': instructions, 'gop': 'default', 'complete': True}
 
 
 def timing_doc():
@@ -346,7 +354,13 @@ class Document(unittest.TestCase):
                           'vs_matched_1t': {'ratio': 3.0, 'rate': 'fixed QP on both sides'}})
         compression = rows['h264-encode-native']['compression']
         self.assertEqual((compression['rate'], compression['fixed_qp']['rate']), ('CRF on both sides', 'fixed QP on both sides'))
-        self.assertIn('| h264-encode-native | 2.000 | 1 | 2.000 | CRF on both sides |', cs.table(doc))
+        for figures, percent in ((compression['bd_rate_pct'], 50), (compression['vs_medium_default_pct'], 20),
+                                 (compression['fixed_qp']['vs_matched_pct'], -25)):
+            self.assertEqual(set(figures), {'y', 'u', 'v', 'weighted'})
+            for value in figures.values():
+                self.assertAlmostEqual(value, percent, delta=0.1)
+        self.assertEqual(rows['h264-encode-native']['speed']['ratio_vs_medium_psnr_1t'], 2.5)
+        self.assertIn('| h264-encode-native | 2.000 | 1 | 2.500 | CRF on both sides |', cs.table(doc))
         self.assertEqual(rows['h264-decode-native']['speed']['ratio'], 0.9)
         self.assertEqual(rows['h264-decode-native']['speed']['threads'], 1)
         self.assertEqual(rows['h264-decode-native']['speed']['ratio_default_threads'], 0.8)
@@ -355,9 +369,10 @@ class Document(unittest.TestCase):
         self.assertEqual(rows['h264-decode-native']['latest_run'], RUN)
         self.assertNotIn('vp8-decode-libvpx', rows)
         metrics = sorted((h['metric'], h['codec'], str(h.get('threads'))) for h in doc['history'])
-        self.assertEqual(metrics, [('speed_vs_ffmpeg', 'H.264', '1'), ('speed_vs_ffmpeg', 'H.264', 'default'),
+        self.assertEqual(metrics, [('bd_rate_pct_vs_x264_medium_psnr_y', 'H.264', 'None'), ('speed_vs_ffmpeg', 'H.264', '1'), ('speed_vs_ffmpeg', 'H.264', 'default'),
                                    ('speed_vs_x264_medium_1t', 'H.264', 'None')])
         self.assertEqual(rows['h264-encode-native']['speed']['timed'], cs.X264_TIMED)
+        self.assertEqual([h['rate'] for h in doc['history'] if h['metric'].startswith('bd_rate')], [cs.X264_RATE])
         self.assertEqual([(h.get('timed'), h.get('rate')) for h in doc['history'] if h['metric'] == 'speed_vs_x264_medium_1t'],
                          [(cs.X264_TIMED, cs.X264_RATE)])
         for h in doc['history']:
@@ -388,13 +403,13 @@ class Document(unittest.TestCase):
         self.assertEqual((merged['main_sha'], merged['weekly_run_id']), ('c' * 40, 99))
         earlier = [h for h in merged['history'] if h.get('basis') == 'earlier measurement']
         self.assertEqual([(h['ratio'], h['date']) for h in earlier], [(0.959, '2026-11-04')])
-        self.assertEqual(len(merged['history']), 1 + 1 + 3)
+        self.assertEqual(len(merged['history']), 1 + 1 + 4)
         self.assertEqual([h.get('timed') for h in merged['history'] if h['metric'] == 'speed_vs_x264_medium_1t'],
                          [None, cs.X264_TIMED])
         again = cs.merge(merged, status)
         self.assertEqual(again['history'], merged['history'])
         later = cs.merge(merged, self.assemble(run_id=100))
-        self.assertEqual(len(later['history']), len(merged['history']) + 3)
+        self.assertEqual(len(later['history']), len(merged['history']) + 4)
 
     def test_merge_marks_a_weekly_row_without_a_new_result_stale(self):
         merged = cs.merge(self.dashboard(), self.assemble())
@@ -405,7 +420,7 @@ class Document(unittest.TestCase):
         for part in ('speed', 'compression'):
             carried = later['h264-encode-native'][part]
             self.assertIs(carried['stale'], True)
-            self.assertEqual(carried['stale_reason'], f"codec-status run 100 at main {'c' * 8} has no result")
+            self.assertEqual(carried['stale_reason'], f"codec-status run 100 at main {'c' * 8}: the run against x264 left no results")
             self.assertEqual({**carried, 'stale': False, 'stale_reason': None},
                              {**merged['rows'][1][part], 'stale': False, 'stale_reason': None})
         self.assertIs(later['h264-decode-native']['speed']['stale'], False)
@@ -414,6 +429,31 @@ class Document(unittest.TestCase):
         self.assertIs(renewed['h264-encode-native']['speed']['stale'], False)
         self.assertNotIn('stale_reason', renewed['h264-encode-native']['speed'])
         self.assertNotIn('stale', renewed['h264-encode-native']['compression'])
+
+    def test_a_result_with_a_missing_cell_leaves_the_row_out_and_says_which(self):
+        def without(kind, arm):
+            results = x264_results()
+            results[kind] = [c for c in results[kind] if not (c['arm'] == arm and c['input'] == 'E')]
+            return results
+
+        apart = x264_results()
+        for c in apart['quality']:
+            if c['arm'] == 'x264-medium-psnr' and c['input'] == 'B':
+                c['planes'] = {p: {'sse': 1, 'psnr': 200 - c['q']} for p in 'yuv'}
+        for results, reason in [
+                (without('timing', 'native-candidate-crf'), 'no timing result for native-candidate-crf E 22 1 (4 cells missing)'),
+                (without('quality', 'native-candidate-crf'), 'no quality result for native-candidate-crf E 22 1 (8 cells missing)'),
+                (without('instructions', 'native-candidate-crf'), 'no instruction result for native-candidate-crf E 22 (2 cells missing)'),
+                (apart, 'no BD-rate against x264-medium-psnr@1 for B')]:
+            with self.subTest(reason=reason):
+                (self.dir / 'y.json').write_text(json.dumps(results))
+                doc = self.assemble(run_id=100, x264=str(self.dir / 'y.json'))
+                self.assertNotIn('h264-encode-native', [r['id'] for r in doc['rows']])
+                self.assertFalse([h for h in doc['history'] if 'x264' in h['metric']])
+                self.assertIn(f'h264-encode-native has no new result: {reason}.', cs.table(doc))
+                carried = cs.merge(cs.merge(self.dashboard(), self.assemble()), doc)['rows'][1]
+                self.assertEqual((carried['speed']['ratio'], carried['speed']['stale']), (2.0, True))
+                self.assertIn(reason, carried['speed']['stale_reason'])
 
     def test_merge_refuses_rows_it_cannot_place(self):
         status = self.assemble()

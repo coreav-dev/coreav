@@ -27,7 +27,7 @@ latest correctness runs, and one codec-status JSON document
         ids: replaces measured speed and compression, sets each row's latest
         correctness run, keeps the dashboard's history and appends the new
         entries. A row this run measures weekly but brought no result for
-        keeps its older figures, marked stale.
+        keeps its older figures, marked stale with the reason.
 
 Reference numbers only: nothing here judges a bar. Python 3.11 standard
 library.
@@ -585,9 +585,7 @@ X264_ROW = 'h264-encode-native'
 def x264_row(results, source, commit):
     import h264_x264_reference as reference
     s = reference.summarize(results)
-    speed1, speed_default = s['speed'].get('x264-medium@1'), s['speed'].get('x264-medium@default')
-    if speed1 is None:
-        return None, []
+    speed1, speed_default = s['speed']['x264-medium@1'], s['speed']['x264-medium@default']
     measured, fixed = results.get('measured_utc') or now(), s['fixed_qp']
 
     def mean(key, side=s):
@@ -597,7 +595,7 @@ def x264_row(results, source, commit):
              'inputs': 'A-E reference sequences, CRF 22 and 28, 60 pictures each',
              'ffmpeg': 'x264 core 165 --preset medium (the libx264 encoder FFmpeg uses)',
              'measured_utc': measured, 'source': source, 'stale': False,
-             'ratio_default_threads': round(speed_default['wall'], 3) if speed_default else None,
+             'ratio_default_threads': round(speed_default['wall'], 3),
              'ratio_instructions': round(s['instructions']['x264-medium'], 3) if 'x264-medium' in s['instructions'] else None,
              'ratio_vs_medium_psnr_1t': round(s['speed']['x264-medium-psnr@1']['wall'], 3) if 'x264-medium-psnr@1' in s['speed'] else None,
              'fixed_qp': {name: {'ratio': round(fixed['speed'][anchor]['wall'], 3), 'rate': rate}
@@ -606,6 +604,10 @@ def x264_row(results, source, commit):
                           if anchor in fixed['speed']},
              'host': s['host'].get('cpu')}
     bd = mean('x264-medium-psnr@1')
+    if None in bd.values():
+        raise RuntimeError('no BD-rate against x264-medium-psnr@1 for '
+                           + ', '.join(label for label, row in s['bd_rate']['x264-medium-psnr@1'].items()
+                                       if label != 'mean' and None in row.values()))
     compression = {'anchor': 'x264 --preset medium --tune psnr (CRF 22/28/34/40)', 'bd_rate_pct': bd,
                    'vs_medium_default_pct': mean('x264-medium@1'), 'rate': X264_RATE,
                    'fixed_qp': {'vs_matched_pct': mean('x264-matched@1', fixed), 'rate': FIXED_RATE},
@@ -654,12 +656,15 @@ def timing_rows(timing, source):
 def assemble(args):
     short = args.main_sha[:8]
     source = f'codec-status run {args.run_id} at main {short}'
-    rows, history = {}, []
-    if args.x264 and Path(args.x264).exists():
+    rows, history, missing = {}, [], {}
+    try:
+        if not args.x264 or not Path(args.x264).exists():
+            raise RuntimeError('the run against x264 left no results')
         row, h = x264_row(json.loads(Path(args.x264).read_text(encoding='utf-8')), source, short)
-        if row:
-            rows[row['id']] = row
-            history += h
+        rows[row['id']] = row
+        history += h
+    except RuntimeError as error:
+        missing[X264_ROW] = str(error)
     if args.timing and Path(args.timing).exists():
         r, h = timing_rows(json.loads(Path(args.timing).read_text(encoding='utf-8')), source)
         rows.update({row['id']: row for row in r})
@@ -674,7 +679,7 @@ def assemble(args):
     for h in history:
         h.update(date=date[:10], source=source, commit=short, run_id=args.run_id, main_sha=args.main_sha)
     doc = {'schema': SCHEMA, 'updated_utc': date, 'main_sha': args.main_sha, 'run_id': args.run_id,
-           'rows': list(rows.values()), 'history': history}
+           'rows': list(rows.values()), 'history': history, 'missing': missing}
     Path(args.out).write_text(json.dumps(doc, indent=1) + '\n', encoding='utf-8')
     return doc
 
@@ -694,6 +699,7 @@ def table(doc):
             '' if speed.get('coreav_s') is None else f"{speed['coreav_s']:.4f}",
             '' if speed.get('ffmpeg_s') is None else f"{speed['ffmpeg_s']:.4f}" + (' (near start-up)' if speed.get('near_startup') else ''),
             f"{run['workflow']} {run['conclusion']} ({run['event']}, {run['head_sha'][:8]})" if run else '']) + ' |')
+    lines += [f'\n{id} has no new result: {reason}.' for id, reason in doc.get('missing', {}).items()]
     return '\n'.join(lines) + '\n'
 
 
@@ -735,7 +741,8 @@ def merge(dashboard, status):
     for id, part in weekly - fresh:
         old = by_id.get(id, {}).get(part)
         if old and (old.get('ratio') is not None or 'bd_rate_pct' in old):
-            old.update(stale=True, stale_reason=f"codec-status run {status['run_id']} at main {status['main_sha'][:8]} has no result")
+            reason = status.get('missing', {}).get(id, 'no input of this row was timed')
+            old.update(stale=True, stale_reason=f"codec-status run {status['run_id']} at main {status['main_sha'][:8]}: {reason}")
     seen = {history_key(h) for h in history if h.get('run_id') is not None}
     history.extend(h for h in status['history'] if history_key(h) not in seen)
     out['updated_utc'] = status['updated_utc']

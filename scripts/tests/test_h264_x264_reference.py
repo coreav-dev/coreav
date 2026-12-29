@@ -115,7 +115,7 @@ class X264Commands(unittest.TestCase):
     def test_the_driver_names_crf_in_its_usage_and_reads_it(self):
         driver = (SCRIPTS.parent / 'bench/h264-x264-reference/encode.rs').read_text(encoding='utf-8')
         self.assertIn('crf:', re.search(r'"(usage: .*)"', driver).group(1))
-        self.assertIn('strip_prefix("crf:")', driver)
+        self.assertRegex(driver, r'strip_prefix\("crf:"\) \{\s*Some\(crf\) => RateMode::Crf\(crf\.parse\(\)\?\)')
         with tempfile.TemporaryDirectory() as temp:
             for usage, takes in [('QP|crf:CRF FRAMES', True), ('QP FRAMES', False)]:
                 path = pathlib.Path(temp) / 'driver'
@@ -172,7 +172,7 @@ class Summary(unittest.TestCase):
 
     def test_every_figure_names_both_rate_modes_and_crf_on_both_sides_comes_first(self):
         results = synthetic()
-        for kind in ('quality', 'timing'):
+        for kind in ('quality', 'timing', 'instructions'):
             results[kind] += [dict(c, arm=c['arm'].replace('candidate', 'baseline')) for c in results[kind]
                               if c['arm'].startswith('native-')]
         summary = reference.summarize(results)
@@ -195,15 +195,65 @@ class Summary(unittest.TestCase):
 
     def test_a_baseline_without_crf_is_compared_at_fixed_qp_only(self):
         results = synthetic()
-        for kind in ('quality', 'timing'):
+        for kind in ('quality', 'timing', 'instructions'):
             results[kind] += [dict(c, arm='native-baseline') for c in results[kind] if c['arm'] == 'native-candidate']
         summary = reference.summarize(results)
         self.assertFalse([key for key in summary['speed'] if key.startswith('native-')])
         self.assertAlmostEqual(summary['fixed_qp']['speed']['native-baseline@1']['wall'], 1.0)
 
-    def test_missing_quality_points_leave_the_mean_undefined(self):
+    def test_a_missing_arm_or_cell_stops_the_summary_and_is_named(self):
+        for kind, arm, where in [
+                ('quality', 'native-candidate-crf', 'E 22 1'), ('quality', 'native-candidate', 'E 22 1'),
+                ('quality', 'x264-medium-psnr', 'E 22 1'), ('timing', 'native-candidate-crf', 'E 22 1'),
+                ('timing', 'native-candidate', 'E 22 1'), ('timing', 'x264-medium', 'E 22 1'),
+                ('timing', 'x264-medium-avx2', 'E 22 1'), ('instructions', 'native-candidate-crf', 'E 22'),
+                ('instructions', 'native-candidate', 'E 22'), ('instructions', 'x264-medium', 'E 22')]:
+            for gone in ('E', 'ABCDE'):
+                with self.subTest(kind=kind, arm=arm, gone=gone):
+                    results = synthetic()
+                    results[kind] = [c for c in results[kind] if not (c['arm'] == arm and c['input'] in gone)]
+                    with self.assertRaisesRegex(RuntimeError, f"no {kind.removesuffix('s')} result for {arm} {where.replace('E', gone[0])}"):
+                        reference.summarize(results)
         results = synthetic()
-        results['quality'] = [c for c in results['quality'] if not (c['input'] == 'C' and c['q'] == 40)]
+        results['timing'] = [c for c in results['timing'] if (c['arm'], c['input'], c['q'], c['threads'])
+                             != ('native-candidate-crf', 'C', 28, 'default')]
+        with self.assertRaisesRegex(RuntimeError, 'no timing result for native-candidate-crf C 28 default$'):
+            reference.summarize(results)
+
+    def test_a_run_without_a_profile_has_no_instruction_figures(self):
+        results = synthetic()
+        del results['instructions']
+        summary = reference.summarize(results)
+        self.assertEqual((summary['instructions'], summary['fixed_qp']['instructions']), ({}, {}))
+
+    def test_a_warmup_never_counts(self):
+        results = synthetic()
+        for c in results['timing']:
+            if c['arm'] == 'native-candidate-crf':
+                c['wall'] = 100.0 if c['warmup'] else 1.0
+        for label in reference.INPUTS:
+            for q in reference.TIMING_QPS:
+                calls = [c for c in results['timing'] if (c['input'], c['q'], c['threads'], c['arm'], c['warmup'])
+                         == (label, q, '1', 'native-candidate-crf', False)]
+                for c in calls[3:]:
+                    c['wall'] = 9.0
+        row = reference.summarize(results)['speed']
+        self.assertAlmostEqual(row['x264-medium@1']['wall'], row['x264-medium@default']['wall'])
+
+    def test_bd_rate_at_default_threads_reads_the_stream_of_that_thread_count(self):
+        results = synthetic(native_rate=1.1)
+        for c in results['quality']:
+            if c['arm'].startswith('x264-') and c['threads'] == 'default':
+                c['bytes'] *= 2
+        rows = reference.summarize(results)['bd_rate']
+        self.assertAlmostEqual(rows['x264-medium@1']['mean']['y'], 10.0, delta=0.05)
+        self.assertAlmostEqual(rows['x264-medium@default']['mean']['y'], -45.0, delta=0.05)
+
+    def test_curves_without_a_common_quality_leave_the_mean_undefined(self):
+        results = synthetic()
+        for c in results['quality']:
+            if c['input'] == 'C' and c['arm'] == 'x264-matched':
+                c['planes'] = {p: dict(sse=1, psnr=v['psnr'] + 40) for p, v in c['planes'].items()}
         row = reference.summarize(results)['fixed_qp']['bd_rate']['x264-matched@1']
         self.assertIsNone(row['C']['y'])
         self.assertIsNone(row['mean']['y'])
@@ -249,21 +299,26 @@ class MeasurementBoundaries(unittest.TestCase):
         self.source = self.work / 'A.yuv'
         self.source.write_bytes((bytes([16]) * 256 + bytes([128]) * 128) * reference.FRAMES)
         self.enterContext(mock.patch.multiple(reference, INPUTS={'A': ('', '', 16, 16, '')}, QUALITY_QPS=(22,),
-                                              TIMING_QPS=(22,), ANCHORS=(), TIMED_X264=()))
+                                              TIMING_QPS=(22,), ANCHORS=(), CRF_ANCHORS=(), TIMED_X264=()))
         self.enterContext(mock.patch.object(reference, 'plane_errors',
                                             return_value={p: dict(sse=0, psnr=None) for p in 'yuv'}))
         self.enterContext(mock.patch.object(reference, 'host', return_value=dict(cpu='test', logical_cpus=2)))
         self.real_timing = reference.timing
-        self.timing = self.enterContext(mock.patch.object(reference, 'timing', return_value=[]))
+        self.timing = self.enterContext(mock.patch.object(reference, 'timing', side_effect=self.timed))
         self.enterContext(mock.patch.object(reference.subprocess, 'run', side_effect=self.oracle))
         self.missing = set()
-        self.usage = 'usage: QP|crf:CRF'
+        self.usage = self.baseline_usage = 'usage: QP|crf:CRF'
+
+    def timed(self, bins, work, natives, cells, seed, gop):
+        return [dict(input='A', q=22, arm=arm, threads=threads, warmup=False, wall=1.0, stream_matches=True)
+                for arm in natives for threads in reference.THREADS]
 
     def oracle(self, argv, *args, **kwargs):
         if argv[-1] == '--version':
             return subprocess.CompletedProcess(argv, 0, stdout='x264 test\n')
         if len(argv) == 1:
-            return subprocess.CompletedProcess(argv, 1, stderr=self.usage)
+            usage = self.usage if argv[0].endswith('native-candidate') else self.baseline_usage
+            return subprocess.CompletedProcess(argv, 1, stderr=usage)
         stream = pathlib.Path(argv[argv.index('-i') + 1])
         if not stream.is_file():
             raise subprocess.CalledProcessError(1, argv)
@@ -302,6 +357,28 @@ class MeasurementBoundaries(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'without CRF'):
             self.measure()
         self.timing.assert_not_called()
+
+    def test_a_baseline_runs_at_a_crf_only_when_its_driver_takes_one(self):
+        self.args.baseline = SHA
+        candidate = ['native-candidate-crf', 'native-candidate']
+        self.measure()
+        self.assertEqual(self.timing.call_args.args[2], [*candidate, 'native-baseline-crf', 'native-baseline'])
+        self.baseline_usage = 'usage: QP'
+        self.measure()
+        self.assertEqual(self.timing.call_args.args[2], [*candidate, 'native-baseline'])
+
+    def test_a_stream_that_changes_with_the_worker_count_stops_every_native_arm(self):
+        encode = self.encode
+        for quality in ('crf:22', '22'):
+            def changed(argv, timeout=900):
+                call = encode(argv, timeout)
+                if quality in argv and argv[-1] == '0':
+                    pathlib.Path(argv[-4]).write_bytes(b'other')
+                return call
+            with self.subTest(quality=quality), mock.patch.object(self, 'encode', changed), \
+                    self.assertRaisesRegex(SystemExit, 'failed verification in 1 cells'):
+                self.measure()
+            self.timing.assert_not_called()
 
     def test_only_quality_calls_ask_for_the_reconstruction(self):
         asked = []
