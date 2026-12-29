@@ -620,6 +620,16 @@ pub(crate) fn rescale(value: u64, from: u32, to: u32) -> Result<u64, Error> {
     u64::try_from(scaled).map_err(|_| overflow())
 }
 
+/// [`rescale`] to the next tick instead of the nearest: a length that must
+/// not end before what it covers.
+pub(crate) fn rescale_up(value: u64, from: u32, to: u32) -> Result<u64, Error> {
+    let scaled = u128::from(value) * u128::from(to);
+    if from == 0 {
+        return Err(overflow());
+    }
+    u64::try_from(scaled.div_ceil(from.into())).map_err(|_| overflow())
+}
+
 /// The language as an ISO 639-2/T code, `und` when the source has none.
 pub(crate) fn language(code: Option<[u8; 3]>) -> [u8; 3] {
     code.filter(|l| l.iter().all(u8::is_ascii_lowercase))

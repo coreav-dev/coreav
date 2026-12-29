@@ -12,7 +12,7 @@ use crate::audio;
 use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::moov::UNITY;
-use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale};
+use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale, rescale_up};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, visual_sample_entry,
@@ -607,12 +607,12 @@ fn remux<S: Source, R: Source, W: Write>(
         let listed = match (plan.replaced, &replacement, &audio) {
             (Some(Replaced::Video), Some(r), _) => {
                 list_replaced(&mut muxer, index, r.samples, r.last_duration)
-                    .map(|first| (first, 0, None))
+                    .map(|first| (first, 0, 0, None))
             }
             (Some(Replaced::Audio), _, Some(a)) => {
                 list_audio(&mut muxer, index, a)?;
                 muxer.finish_track(index);
-                Ok((0, 0, None))
+                Ok((0, 0, 0, None))
             }
             (Some(_), _, _) => Err(overflow().into()),
             (None, _, _) => list(
@@ -629,7 +629,7 @@ fn remux<S: Source, R: Source, W: Write>(
             ),
         };
         match listed {
-            Ok((first_dts, composition_end, composition_start)) => {
+            Ok((first_dts, composition_end, shown_end, composition_start)) => {
                 cleared.extend(plan.cleared);
                 let codec = match (plan.replaced, replaced_codec) {
                     (Some(Replaced::Video), Some(codec)) => codec.isobmff(),
@@ -648,6 +648,7 @@ fn remux<S: Source, R: Source, W: Write>(
                     edits: plan.edits,
                     first_dts,
                     composition_end,
+                    shown_end,
                     composition_start,
                     codec,
                     replaced: plan.replaced,
@@ -792,6 +793,22 @@ fn remux<S: Source, R: Source, W: Write>(
             movie_timescale = lcm(movie_timescale, a.timescale).unwrap_or(movie_timescale);
         }
     }
+    // The lengths of edits to the end of the fragments come last: they may
+    // round, and the timescale that every other time got stays a factor.
+    for k in kept.iter().filter(|k| k.replaced.is_none()) {
+        let Some(length) = open_length(&movie, &k.edits, k.first_dts, k.shown_end) else {
+            continue;
+        };
+        let rounds = u128::from(length)
+            .saturating_mul(u128::from(movie_timescale))
+            .checked_rem(u128::from(k.track.timescale))
+            .is_some_and(|r| r != 0);
+        if rounds {
+            movie_timescale = lcm(movie_timescale, k.track.timescale)
+                .filter(|common| !capped || i32::try_from(*common).is_ok())
+                .unwrap_or(movie_timescale);
+        }
+    }
     if capped && i32::try_from(movie_timescale).is_err() {
         return Err(unsupported("a movie timescale above 31 bits").into());
     }
@@ -838,7 +855,6 @@ fn remux<S: Source, R: Source, W: Write>(
             muxer.set_edits(index, edits)?;
             continue;
         }
-        let sum = muxer.duration(index).ok_or_else(overflow)?;
         let source_edits = k
             .edits
             .iter()
@@ -858,7 +874,7 @@ fn remux<S: Source, R: Source, W: Write>(
             movie_timescale,
             &source_edits,
             k.first_dts,
-            sum,
+            k.shown_end,
             k.composition_end,
         );
         muxer.set_edits(index, edits?)?;
@@ -1440,6 +1456,9 @@ struct Kept<'m> {
     /// Where the frame presented last ends, in media ticks from the first
     /// decode time (0 for a replacement's samples).
     composition_end: u64,
+    /// The same with [`shown_last`]'s duration for that frame, for an edit
+    /// that lasts to the end of the fragments.
+    shown_end: u64,
     composition_start: Option<i64>,
     /// The output's codec: the source's, or the replacement's.
     codec: Codec,
@@ -2542,7 +2561,7 @@ fn list<S: Source>(
     source: &mut S,
     limits: &Limits,
     budget: &mut Budget,
-) -> Result<(i64, u64, Option<i64>), ExtractError> {
+) -> Result<(i64, u64, u64, Option<i64>), ExtractError> {
     let mut first_dts = None;
     let mut first_cts = None;
     let mut last_cts = None;
@@ -2551,6 +2570,10 @@ fn list<S: Source>(
     // The latest composition end, a frame's composition time plus its
     // duration (ISO/IEC 14496-12 8.6.1.3).
     let mut end: Option<i64> = None;
+    // The sample with the greatest composition time, and the last duration
+    // above 0.
+    let mut latest: Option<(i64, u32)> = None;
+    let mut decoded = 0;
     let mut left = track.table_samples();
     for packet in movie.packets(track.index, &mut *source, limits, budget)? {
         let packet = packet?;
@@ -2581,6 +2604,12 @@ fn list<S: Source>(
             .checked_add(i64::from(packet.duration))
             .ok_or_else(overflow)?;
         end = Some(end.map_or(ends, |e| e.max(ends)));
+        if latest.is_none_or(|(cts, _)| cts <= packet.cts) {
+            latest = Some((packet.cts, packet.duration));
+        }
+        if packet.duration > 0 {
+            decoded = packet.duration;
+        }
         muxer.push_sample(
             index,
             Sample {
@@ -2608,11 +2637,15 @@ fn list<S: Source>(
     // Frames that all end before the first decode time (offsets below
     // the durations) present nothing; the decode durations' sum stands in
     // rather than a media edit of length 0.
-    let composition_end = end
-        .and_then(|e| e.checked_sub(first))
-        .and_then(|e| u64::try_from(e).ok())
-        .filter(|e| *e > 0)
-        .unwrap_or(sum);
+    let from_first = |end: Option<i64>| {
+        end.and_then(|e| e.checked_sub(first))
+            .and_then(|e| u64::try_from(e).ok())
+            .filter(|e| *e > 0)
+            .unwrap_or(sum)
+    };
+    let composition_end = from_first(end);
+    let shown_end =
+        from_first(latest.and_then(|(cts, own)| cts.checked_add(shown_last(own, decoded).into())));
     if rebuild_durations
         && let EditList::Simple {
             media_time,
@@ -2657,7 +2690,7 @@ fn list<S: Source>(
         movie.timescale,
         source_edits,
         first,
-        sum,
+        shown_end,
         composition_end,
     )?;
     // The declared media and track durations are copied, also when they
@@ -2670,7 +2703,35 @@ fn list<S: Source>(
         }
         muxer.set_duration(index, declared)?;
     }
-    Ok((first, composition_end, start))
+    Ok((first, composition_end, shown_end, start))
+}
+
+/// How long the frame presented last is shown, in media ticks: an estimate
+/// where another frame is decoded after it. The composition ends with the
+/// composition duration of the sample with the greatest composition time
+/// (ISO/IEC 14496-12 8.6.1.4), of which a file states only `own`, the time to
+/// the next sample's decoding. With reordered frames that is the time between
+/// two earlier frames, and a gap between those is not how long this one is
+/// shown; a last sample may also state 0. The duration of the sample decoded
+/// last, `decoded`, then stands in. At a constant rate the two differ by the
+/// rounding, at most a tick.
+fn shown_last(own: u32, decoded: u32) -> u32 {
+    if own == 0 || (decoded > 0 && own > decoded.saturating_add(1)) {
+        decoded
+    } else {
+        own
+    }
+}
+
+/// The length, in media ticks, of a last edit of duration 0 in a source with
+/// fragments, which lasts to the end of the media: up to `shown_end`.
+fn open_length(movie: &Movie, edits: &[Edit], first_dts: i64, shown_end: u64) -> Option<u64> {
+    let last = edits.last()?;
+    if !movie.has_fragments() || last.duration != 0 || last.media_time < 0 {
+        return None;
+    }
+    let start = u64::try_from(last.media_time.checked_sub(first_dts)?).ok()?;
+    Some(shown_end.saturating_sub(start))
 }
 
 /// The media durations a fragmented stream's output turns into movie ticks
@@ -2827,14 +2888,14 @@ fn shifted_edits(
 /// source presents every frame at its composition time, and with B-frames
 /// that runs past the sum of the decode durations. A last edit of
 /// duration 0 in a source with fragments, which lasts to the end of the
-/// media, gets that length.
+/// media, gets the length up to `shown_end`.
 fn edits(
     movie: &Movie,
     track: &Track,
     movie_timescale: u32,
     entries: &[Edit],
     first_dts: i64,
-    sample_sum: u64,
+    shown_end: u64,
     composition_end: u64,
 ) -> Result<Vec<Edit>, Error> {
     let first = u64::try_from(first_dts).map_err(|_| overflow())?;
@@ -2869,12 +2930,10 @@ fn edits(
             .checked_sub(first_dts)
             .filter(|t| *t >= 0)
             .ok_or(unsupported("an edit starts before the first sample"))?;
-        let duration = if i == last && e.duration == 0 && movie.has_fragments() {
-            let rest =
-                sample_sum.saturating_sub(u64::try_from(media_time).map_err(|_| overflow())?);
-            rescale(rest, track.timescale, movie_timescale)?
-        } else {
-            e.duration
+        let open = open_length(movie, entries, first_dts, shown_end).filter(|_| i == last);
+        let duration = match open {
+            Some(length) => rescale_up(length, track.timescale, movie_timescale)?,
+            None => e.duration,
         };
         out.push(Edit {
             duration,

@@ -2852,7 +2852,7 @@ fn fragmented_late_start_with_b_frames_presents_every_frame() {
     // Decoded from 0 the source needs no edit list, and neither does the
     // output: a composition end that would round in the movie timescale
     // (2,592 ticks at 12,800 Hz are 202.5 ms) leaves that timescale alone.
-    let source = fragmented_reordered_with(0, [512, 1568, 0, 0]);
+    let source = fragmented_reordered_with(0, [512, 1568, 0, 0], None);
     let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
     assert_round_trip(&source, &output, &summary);
     let out = probe(
@@ -2865,37 +2865,194 @@ fn fragmented_late_start_with_b_frames_presents_every_frame() {
     assert_eq!(out.tracks[0].edit_list, EditList::None);
 }
 
+#[test]
+fn an_edit_to_the_end_of_fragments_with_b_frames_presents_every_frame() {
+    // The edit skips the composition offset of 512 ticks, as `ffmpeg` writes
+    // it for a recording. The frames end at 2,560, 512 ticks after the
+    // decode durations do. A start inside a frame moves only the start.
+    for (media_time, segment) in [(512, 160), (640, 150), (0, 200)] {
+        let source = fragmented_reordered_with(0, [512, 1536, 0, 0], Some((0, media_time)));
+        let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        assert_round_trip(&source, &output, &summary);
+        let out = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(out.timescale, 1_000);
+        assert_eq!(
+            out.tracks[0].edit_list,
+            EditList::Simple {
+                empty: 0,
+                media_time: media_time.into(),
+                segment,
+            }
+        );
+    }
+}
+
+#[test]
+fn the_frame_shown_last_ends_an_edit_to_the_end_of_fragments() {
+    // Sample durations and composition offsets of an I, P, B, B order, and
+    // where the edit ends in media ticks. The decode durations around a gap
+    // are not how long the last frame is shown, and one of 0 still shows it.
+    for (durations, offsets, media_time, end) in [
+        ([512, 512, 5120, 512], [512, 6144, 2048, 0], 512, 7168),
+        ([512, 5120, 512, 512], [512, 6656, 512, 512], 512, 7680),
+        ([512, 512, 512, 5120], [512, 1536, 0, 0], 512, 2560),
+        ([512, 512, 512, 0], [0; 4], 0, 2048),
+        ([512, 512, 512, 5120], [0; 4], 0, 6656),
+    ] {
+        let source = fragmented_with(0, durations, offsets, Some((0, media_time)));
+        let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        assert_round_trip(&source, &output, &summary);
+        let out = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            out.tracks[0].edit_list,
+            EditList::Simple {
+                empty: 0,
+                media_time: media_time.into(),
+                segment: (end - media_time as u64) * 1_000 / 12_800,
+            },
+            "{durations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_length_that_no_movie_timescale_holds_is_rounded_up() {
+    // The first stream's delay needs 64,000 ticks a second, and no 32-bit
+    // multiple holds the second's length: it ends past its last frame's start.
+    let edited = fragmented_reordered_with(0, [512, 1536, 0, 0], Some((0, 512)));
+    let source = both_fragmented([(&fragmented_reordered(5), 12_800), (&edited, 999_983)]);
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let out = probe(
+        SliceSource::new(&output),
+        &Limits::default(),
+        &Allowlist::default(),
+    )
+    .unwrap();
+    assert_eq!(out.timescale, 64_000);
+    let edits: Vec<_> = out
+        .tracks
+        .iter()
+        .map(|t| t.edits[0].segment_duration)
+        .collect();
+    assert_eq!(edits, [25, 132]);
+}
+
+#[test]
+fn a_length_to_the_end_of_fragments_gets_a_finer_movie_timescale() {
+    use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
+    // The decode durations would end both edits exactly at the movie
+    // timescale; the frame presented last does not. A chosen timescale grows
+    // only up to 31 bits, and the length is rounded up beyond.
+    for (durations, offsets, chosen, timescale, length) in [
+        ([512; 4], [512, 1537, 0, 0], None, 64_000, 2_049 * 5),
+        (
+            [512, 512, 512, 11_776],
+            [512, 12_000, 0, 0],
+            Some(50_001_000),
+            50_001_000,
+            48_875_978,
+        ),
+    ] {
+        let source = fragmented_with(0, durations, offsets, Some((0, 512)));
+        let (limits, allowlist) = (Limits::default(), Allowlist::default());
+        let mut output = Vec::new();
+        remux_mp4_inputs_with_options(
+            vec![SliceSource::new(&source)],
+            &[InputStream {
+                input: 0,
+                stream: 0,
+            }],
+            &[],
+            &limits,
+            &allowlist,
+            &RemuxInputsOptions {
+                movie_timescale: chosen,
+                ..RemuxInputsOptions::default()
+            },
+            &mut output,
+        )
+        .unwrap();
+        let out = probe(SliceSource::new(&output), &limits, &allowlist).unwrap();
+        assert_eq!(out.timescale, timescale);
+        assert_eq!(out.tracks[0].edits[0].segment_duration, length);
+    }
+}
+
+/// One movie of the tracks of two fragmented movies, with these media
+/// timescales.
+fn both_fragmented(movies: [(&[u8], u32); 2]) -> Vec<u8> {
+    let part = |movie: &[u8], kind: &[u8; 4]| {
+        let at = movie.windows(4).position(|w| w == kind).unwrap() - 4;
+        let size = u32::from_be_bytes(movie[at..at + 4].try_into().unwrap());
+        movie[at..at + size as usize].to_vec()
+    };
+    let set = |mut bytes: Vec<u8>, kind: &[u8; 4], at: usize, value: u32| {
+        let start = bytes.windows(4).position(|w| w == kind).unwrap() + at;
+        bytes[start..start + 4].copy_from_slice(&value.to_be_bytes());
+        bytes
+    };
+    let (mut head, mut defaults, mut fragments) =
+        (part(movies[0].0, b"mvhd"), Vec::new(), Vec::new());
+    for (id, (movie, timescale)) in (1..).zip(movies) {
+        head.extend(set(
+            set(part(movie, b"trak"), b"tkhd", 16, id),
+            b"mdhd",
+            16,
+            timescale,
+        ));
+        defaults.extend(set(part(movie, b"trex"), b"trex", 8, id));
+        fragments.extend(set(part(movie, b"moof"), b"tfhd", 8, id));
+        fragments.extend(part(movie, b"mdat"));
+    }
+    head.extend(bx(b"mvex", &defaults));
+    cat(&[part(movies[0].0, b"ftyp"), bx(b"moov", &head), fragments])
+}
+
 /// `common::fragmented_movie`'s movie with its one fragment decoded from
 /// `base` (`tfdt`) and composition offsets of an I, P, B, B order: decode
 /// times 0, 512, 1,024 and 1,536 after `base`, composition times 512,
 /// 2,048, 1,024 and 1,536, so the frames end at 2,560 while the decode
 /// durations add up to 2,048.
 fn fragmented_reordered(base: u32) -> Vec<u8> {
-    fragmented_reordered_with(base, [512, 1536, 0, 0])
+    fragmented_reordered_with(base, [512, 1536, 0, 0], None)
 }
 
-/// `fragmented_reordered` with other composition offsets.
-fn fragmented_reordered_with(base: u32, offsets: [u32; 4]) -> Vec<u8> {
-    let movie = common::fragmented_movie(None, None);
+/// `fragmented_reordered` with other composition offsets and an edit list,
+/// in movie and media ticks.
+fn fragmented_reordered_with(base: u32, offsets: [u32; 4], edit: Option<(u32, i32)>) -> Vec<u8> {
+    fragmented_with(base, [512; 4], offsets, edit)
+}
+
+/// `fragmented_reordered_with` with other sample durations.
+fn fragmented_with(
+    base: u32,
+    durations: [u32; 4],
+    offsets: [u32; 4],
+    edit: Option<(u32, i32)>,
+) -> Vec<u8> {
+    let movie = common::fragmented_movie(None, edit);
     let at = movie.windows(4).position(|w| w == b"moof").expect("a moof") - 4;
     let tfhd = full(b"tfhd", 0, 0x02_0000, &u32s(&[1]));
     let tfdt = full(b"tfdt", 0, 0, &u32s(&[base]));
-    // trun: data offset and one composition offset per sample.
-    let traf_len = 8 + tfhd.len() + tfdt.len() + 36;
+    // trun: data offset, a duration and a composition offset per sample.
+    let traf_len = 8 + tfhd.len() + tfdt.len() + 52;
     let moof_len = 8 + 16 + traf_len;
-    let trun = full(
-        b"trun",
-        0,
-        0x801,
-        &u32s(&[
-            4,
-            (moof_len + 8) as u32,
-            offsets[0],
-            offsets[1],
-            offsets[2],
-            offsets[3],
-        ]),
-    );
+    let samples = durations.iter().zip(offsets).flat_map(|(d, o)| [*d, o]);
+    let fields: Vec<u32> = [4, (moof_len + 8) as u32]
+        .into_iter()
+        .chain(samples)
+        .collect();
+    let trun = full(b"trun", 0, 0x901, &u32s(&fields));
     let moof = bx(
         b"moof",
         &cat(&[
