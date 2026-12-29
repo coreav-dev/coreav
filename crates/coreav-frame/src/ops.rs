@@ -1,7 +1,7 @@
 //! Frame operations on CPU pictures: crop, rotate, resize, conversion to
 //! RGB and the thumbnail path that resizes and converts in one pass.
 
-use crate::color::{Levels, Matrix, row_to_rgb8};
+use crate::color::{Levels, Lookup, Matrix, row_to_rgb8};
 use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
@@ -316,7 +316,10 @@ impl Picture {
         self.resize_to_rgb_with_parallelism(width, height, filter, color, chroma, false)
     }
 
-    fn resize_to_rgb_with_parallelism(
+    /// [`Self::resize_to_rgb`], on the caller's thread alone unless
+    /// `parallel`.
+    #[doc(hidden)]
+    pub fn resize_to_rgb_with_parallelism(
         &self,
         width: u32,
         height: u32,
@@ -329,7 +332,7 @@ impl Picture {
         if let PixelFormat::SemiPlanar { .. } = format {
             return self
                 .to_planar()?
-                .resize_to_rgb(width, height, filter, color, chroma);
+                .resize_to_rgb_with_parallelism(width, height, filter, color, chroma, parallel);
         }
         if matches!(format, PixelFormat::Rgb24 | PixelFormat::Rgba) {
             let resized = self.resize(width, height, filter, None)?;
@@ -340,6 +343,11 @@ impl Picture {
             };
         }
         let mut out = Picture::zeroed(width, height, PixelFormat::Rgb24)?;
+        let unscaled = width == self.width() && height == self.height();
+        if unscaled && chroma == ChromaUpsampling::FfmpegCompatible && self.look_up(color, &mut out)
+        {
+            return Ok(out);
+        }
         let compatible = chroma == ChromaUpsampling::FfmpegCompatible
             && !matches!(format, PixelFormat::Gbr { .. });
         let siting = if compatible {
@@ -352,7 +360,6 @@ impl Picture {
         let lw = f64::from(self.width()) / f64::from(width);
         let lh = f64::from(self.height()) / f64::from(height);
         let (dst_w, dst_h) = (to_usize(width)?, to_usize(height)?);
-        let unscaled = width == self.width() && height == self.height();
         // In the FFmpeg-compatible mode chroma has half the output width.
         let chroma_w = if compatible && !unscaled {
             dst_w.div_ceil(2)
@@ -444,6 +451,37 @@ impl Picture {
             }
         }
         Ok(out)
+    }
+
+    /// Fills `out`, of the same size, where each chroma sample is repeated
+    /// over the pixels it covers and every sample has 8 bits. `false`
+    /// elsewhere, with `out` as it was.
+    fn look_up(&self, color: &ColorInfo, out: &mut Picture) -> bool {
+        let format = self.format();
+        if !matches!(format, PixelFormat::Yuv { depth: 8, .. }) || self.height() % 2 != 0 {
+            return false;
+        }
+        let levels = Levels::new(8, color.full_range.unwrap_or(false));
+        let Some(lookup) = Lookup::new(Matrix::from_code(color.matrix), levels) else {
+            return false;
+        };
+        let (sx, sy) = subsampling(format);
+        // Monochrome has no chroma planes: neutral chroma.
+        let neutral = vec![
+            128;
+            if format.plane_count() == 1 {
+                self.row(0, 0).map_or(0, <[u8]>::len)
+            } else {
+                0
+            }
+        ];
+        for (y, luma) in self.rows(0).enumerate() {
+            let chroma = |plane| self.row(plane, y >> sy).unwrap_or(&neutral);
+            if let Some(row) = out.row_mut(0, y) {
+                lookup.row((luma, chroma(1), chroma(2)), 1 << sx, row);
+            }
+        }
+        true
     }
 
     fn drop_alpha(&self) -> Result<Picture, FrameError> {

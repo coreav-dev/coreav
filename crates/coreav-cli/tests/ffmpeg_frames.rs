@@ -1631,6 +1631,80 @@ fn images_repeat_held_frames_as_the_pinned_ffmpeg_does() {
     }
 }
 
+/// The files that `ffmpeg -threads THREADS` writes for `input`, by name, with
+/// standard output, the exit status and the messages. Without a count the
+/// host's is used.
+fn written(
+    f: &Fixture,
+    threads: Option<&str>,
+    input: &Path,
+    args: &[&str],
+) -> (Output, Vec<(String, Vec<u8>)>) {
+    let dir = f.dir.join("written");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let output = (f.native("ffmpeg").arg("-i").arg(input))
+        .args(threads.iter().flat_map(|n| ["-threads", n]))
+        .args(args)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let mut files: Vec<_> = (std::fs::read_dir(&dir).unwrap())
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, std::fs::read(entry.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    (output, files)
+}
+
+/// Images made on several threads are those of one, in the same order, also
+/// where a held frame is written again and where a damaged packet ends them.
+#[test]
+fn images_are_the_same_at_every_thread_count() {
+    let Some(f) = fixture("image-threads") else {
+        return;
+    };
+    let held = uneven_clips(&f).swap_remove(0);
+    let (damaged, packets) = large_clip(&f, "0");
+    let mut bytes = std::fs::read(&damaged).unwrap();
+    bytes[packets[7].place] = 0x7f;
+    std::fs::write(&damaged, bytes).unwrap();
+    let colours = ["-f", "rawvideo", "-pix_fmt"];
+    for (input, code, images) in [(&held, 0, 127), (&damaged, 1, 7)] {
+        for args in [
+            &["%d.png"][..],
+            &["%d.bmp"],
+            &["-update", "1", "last.png"],
+            &["-frames:v", "5", "%d.png"],
+            &[colours[0], colours[1], colours[2], "rgb24", "-"],
+            &[colours[0], colours[1], colours[2], "bgr24", "-"],
+        ] {
+            let case = format!("{} {args:?}", input.display());
+            let one = written(&f, Some("1"), input, args);
+            let limited = args.contains(&"-frames:v");
+            assert_eq!(
+                one.0.status.code(),
+                Some(if limited { 0 } else { code }),
+                "{case}: {}",
+                String::from_utf8_lossy(&one.0.stderr)
+            );
+            match args[0] {
+                "%d.png" | "%d.bmp" => assert_eq!(one.1.len(), images, "{case}"),
+                "-frames:v" => assert_eq!(one.1.len(), 5, "{case}"),
+                "-update" => assert_eq!(one.1.len(), 1, "{case}"),
+                _ => assert!(!one.0.stdout.is_empty(), "{case}"),
+            }
+            for threads in [None, Some("2"), Some("40")] {
+                let several = written(&f, threads, input, args);
+                assert!(several == one, "{case}, -threads {threads:?}");
+            }
+        }
+    }
+}
+
 /// Constant video that starts after its audio: the first frame fills the
 /// time before it.
 #[test]

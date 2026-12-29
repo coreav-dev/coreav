@@ -35,6 +35,16 @@ RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::Ff
 
 `-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
 
+## Threads
+
+One thread reads and decodes the video, places its frames and writes every output byte. The images themselves (the turn, the conversion to RGB and the PNG or BMP) are made on other threads, for image files and for raw `rgb24` and `bgr24`. `ffmpeg/in_order.rs` starts a thread for each of the first images, up to the number of CPUs or the `-threads` after `-i`, and at most 16. Raw video in the decoded format, a single image (`-frames:v 1`) and `-threads 1` start none. `-threads` doesn't limit the H.264 and VP9 decoders.
+
+- **Order.** Images are written in the order of their frames, so the files, a pipe's bytes and their number are those of one thread. Before the command ends with an error, it writes the images of the frames before it.
+- **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone.
+- **Several times.** An image that is written again because FFmpeg repeats its frame is made once.
+
+A pixel's three values are sums of what each sample adds, so 8-bit pictures at their own size are converted from tables of those addends in units of 2^-40 of a level, except where chroma is interpolated ("RGB values" below). A unit test compares every one of the 2^24 colours with the equations, for each matrix and range. The PNG row filters and their costs are computed in loops without branches, which the compiler turns into SIMD instructions; the filter chosen for each row is the same.
+
 ## Constant output rate
 
 Images and raw video carry no times, so FFmpeg repeats and drops frames to keep the output at a constant rate, and so does CoreAV. The rules below were found by running the pinned FFmpeg on crafted clips.

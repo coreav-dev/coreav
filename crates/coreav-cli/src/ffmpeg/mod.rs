@@ -25,6 +25,7 @@ mod frames;
 mod hls;
 #[cfg(feature = "input-capture")]
 mod image_capture;
+mod in_order;
 #[cfg(feature = "native-h264-encoder")]
 pub mod native_h264;
 mod null;

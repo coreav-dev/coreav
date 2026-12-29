@@ -175,6 +175,7 @@
     "image_names_limits_seeking_and_update_are_codec_independent",
     "image_output_inherits_h264_container_colour_without_vui_signalling",
     "images_and_raw_output_never_replace_the_input",
+    "images_are_the_same_at_every_thread_count",
     "images_repeat_held_frames_as_the_pinned_ffmpeg_does",
     "late_video_beside_opus_starts_as_in_the_pinned_ffmpeg",
     "matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg",

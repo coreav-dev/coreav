@@ -33,8 +33,10 @@ pub fn encode(picture: &Picture) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&[0; 16]);
     for y in (0..usize::try_from(picture.height()).map_err(|_| bad())?).rev() {
         let data = picture.row(0, y).ok_or_else(bad)?;
-        for rgb in data.chunks_exact(3) {
-            out.extend(rgb.iter().rev());
+        let start = out.len();
+        out.extend_from_slice(data);
+        for pixel in out.get_mut(start..).unwrap_or(&mut []).chunks_exact_mut(3) {
+            pixel.reverse();
         }
         out.extend((row..stride).map(|_| 0));
     }

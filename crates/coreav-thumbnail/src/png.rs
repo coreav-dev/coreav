@@ -102,15 +102,11 @@ fn filtered(picture: &Picture, step: usize, packed: Option<&[u8]>) -> Result<Vec
         let mut best_type = 0u8;
         let mut best_cost = u64::MAX;
         for filter in 0..5u8 {
-            apply(filter, row, previous, &mut candidate, step);
-            let cost: u64 = candidate
-                .iter()
-                .map(|b| u64::from(b.unsigned_abs_i8()))
-                .sum();
+            let cost = apply(filter, row, previous, &mut candidate, step);
             if cost < best_cost {
                 best_cost = cost;
                 best_type = filter;
-                best.copy_from_slice(&candidate);
+                std::mem::swap(&mut best, &mut candidate);
             }
         }
         filtered.push(best_type);
@@ -176,11 +172,8 @@ fn write_chunk(out: &mut impl Write, kind: &[u8; 4], data: &[u8]) -> std::io::Re
     out.write_all(&len.to_be_bytes())?;
     out.write_all(kind)?;
     out.write_all(data)?;
-    let mut crc = 0xFFFF_FFFFu32;
-    for byte in kind.iter().chain(data) {
-        crc = crc_byte(crc, *byte);
-    }
-    out.write_all(&(!crc).to_be_bytes())
+    let crc = !crc_bytes(crc_bytes(u32::MAX, kind), data);
+    out.write_all(&crc.to_be_bytes())
 }
 
 trait AbsI8 {
@@ -194,42 +187,61 @@ impl AbsI8 for u8 {
     }
 }
 
-/// Filters `row` with filter type `filter` (12.2, 9.2) into `out`.
-fn apply(filter: u8, row: &[u8], previous: &[u8], out: &mut [u8], step: usize) {
-    for (i, ((o, x), b)) in out.iter_mut().zip(row).zip(previous).enumerate() {
-        let a = i
-            .checked_sub(step)
-            .and_then(|j| row.get(j))
-            .copied()
-            .unwrap_or(0);
-        let c = i
-            .checked_sub(step)
-            .and_then(|j| previous.get(j))
-            .copied()
-            .unwrap_or(0);
-        let predictor = match filter {
-            1 => a,
-            2 => *b,
-            3 => u8::try_from((u16::from(a) + u16::from(*b)) / 2).unwrap_or(0),
-            4 => paeth(a, *b, c),
-            _ => 0,
-        };
-        *o = x.wrapping_sub(predictor);
+/// Filters `row` with filter type `filter` (12.2, 9.2) into `out`, and sums
+/// the absolute differences.
+fn apply(filter: u8, row: &[u8], previous: &[u8], out: &mut [u8], step: usize) -> u64 {
+    let rows = (row, previous);
+    match filter {
+        1 => filter_row(rows, out, step, |a, _, _| a),
+        2 => filter_row(rows, out, step, |_, b, _| b),
+        3 => filter_row(rows, out, step, |a, b, _| (a & b) + ((a ^ b) >> 1)),
+        4 => filter_row(rows, out, step, paeth),
+        _ => filter_row(rows, out, step, |_, _, _| 0),
     }
 }
 
-fn paeth(a: u8, b: u8, c: u8) -> u8 {
-    let p = i16::from(a) + i16::from(b) - i16::from(c);
-    let pa = (p - i16::from(a)).abs();
-    let pb = (p - i16::from(b)).abs();
-    let pc = (p - i16::from(c)).abs();
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
-        c
+/// [`apply`] for one `predictor` of a byte from those left of it, above it,
+/// and above and left. The loop has no branches, so that the compiler works
+/// on many bytes at once.
+#[inline(always)]
+fn filter_row(
+    (row, previous): (&[u8], &[u8]),
+    out: &mut [u8],
+    step: usize,
+    predictor: impl Fn(u8, u8, u8) -> u8,
+) -> u64 {
+    // A sum of this many differences fits a `u32`.
+    const BLOCK: usize = 1 << 12;
+    let left = [0; 8];
+    let left = left.get(..step).unwrap_or(&left);
+    let (first, rest) = out.split_at_mut(step.min(out.len()));
+    let (above, row_rest) = (previous.get(step..), row.get(step..));
+    let mut cost = 0u64;
+    let mut run = |out: &mut [u8], x: &[u8], a: &[u8], b: &[u8], c: &[u8]| {
+        let mut sum = 0u32;
+        for ((((o, x), a), b), c) in out.iter_mut().zip(x).zip(a).zip(b).zip(c) {
+            *o = x.wrapping_sub(predictor(*a, *b, *c));
+            sum += u32::from(o.unsigned_abs_i8());
+        }
+        cost += u64::from(sum);
+    };
+    run(first, row, left, previous, left);
+    let blocks = (rest.chunks_mut(BLOCK))
+        .zip(row_rest.unwrap_or(&[]).chunks(BLOCK))
+        .zip(row.chunks(BLOCK))
+        .zip(above.unwrap_or(&[]).chunks(BLOCK))
+        .zip(previous.chunks(BLOCK));
+    for ((((out, x), a), b), c) in blocks {
+        run(out, x, a, b, c);
     }
+    cost
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (x, y, z) = (i16::from(a), i16::from(b), i16::from(c));
+    let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs());
+    let above = if pb <= pc { b } else { c };
+    if (pa <= pb) & (pa <= pc) { a } else { above }
 }
 
 fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -243,21 +255,55 @@ fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
 
 /// CRC-32 of ISO 3309 as PNG uses it (annex D).
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for b in data {
-        crc = crc_byte(crc, *b);
-    }
-    !crc
+    !crc_bytes(u32::MAX, data)
 }
 
-fn crc_byte(mut crc: u32, byte: u8) -> u32 {
-    crc ^= u32::from(byte);
-    for _ in 0..8 {
-        crc = if crc & 1 != 0 {
-            (crc >> 1) ^ 0xEDB8_8320
-        } else {
-            crc >> 1
-        };
+/// What each value of a byte adds to a CRC, by how many bytes follow it in a
+/// block of eight.
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
+    let mut following = 0;
+    let mut rest: &mut [[u32; 256]] = &mut tables;
+    while let Some((table, more)) = rest.split_first_mut() {
+        let mut value = 0u32;
+        let mut entries: &mut [u32] = table;
+        while let Some((entry, next)) = entries.split_first_mut() {
+            let (mut crc, mut bit) = (value, 0);
+            while bit < 8 * (following + 1) {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            *entry = crc;
+            entries = next;
+            value += 1;
+        }
+        rest = more;
+        following += 1;
+    }
+    tables
+}
+
+fn crc_bytes(mut crc: u32, data: &[u8]) -> u32 {
+    let entry = |table: &[u32; 256], byte: u8| table.get(usize::from(byte)).copied().unwrap_or(0);
+    let [one, ..] = &CRC_TABLES;
+    let blocks = data.chunks_exact(8);
+    let rest = blocks.remainder();
+    for block in blocks {
+        let start = crc.to_le_bytes();
+        let bytes = block.iter().zip(start.iter().chain(&[0; 4]));
+        crc = (bytes.zip(CRC_TABLES.iter().rev())).fold(0, |crc, ((byte, start), table)| {
+            crc ^ entry(table, byte ^ start)
+        });
+    }
+    for byte in rest {
+        let [low, ..] = crc.to_le_bytes();
+        crc = (crc >> 8) ^ entry(one, low ^ byte);
     }
     crc
 }
@@ -270,6 +316,65 @@ mod tests {
     fn crc_of_iend() {
         // The CRC every PNG ends with.
         assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    /// The CRC of annex D, a bit at a time, for data of every length up to
+    /// four blocks.
+    #[test]
+    fn crc_of_blocks_is_the_crc_of_their_bits() {
+        let data: Vec<u8> = (0..32u8).map(|n| n.wrapping_mul(151) ^ 0x5A).collect();
+        for end in 0..=data.len() {
+            let mut crc = u32::MAX;
+            for byte in &data[..end] {
+                crc ^= u32::from(*byte);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 * (crc & 1));
+                }
+            }
+            assert_eq!(crc32(&data[..end]), !crc, "{end} bytes");
+        }
+    }
+
+    /// Filters of a byte (9.2), as the specification states them.
+    #[test]
+    fn filters_are_those_of_the_specification() {
+        let specified = |filter: u8, a: u8, b: u8, c: u8| {
+            let (x, y, z) = (i32::from(a), i32::from(b), i32::from(c));
+            let distance = |value: i32| (x + y - z - value).abs();
+            let nearest = [a, b, c]
+                .into_iter()
+                .min_by_key(|v| distance(i32::from(*v)))
+                .unwrap();
+            [0, a, b, ((x + y) / 2) as u8, nearest][usize::from(filter)]
+        };
+        let sample = |n: usize| (n * n * 29 + n * 7) as u8 ^ (n >> 3) as u8;
+        for step in [1, 2, 3, 4] {
+            for pixels in [1, 2, 7, 33, 3000] {
+                let len = step * pixels;
+                let row: Vec<u8> = (0..len).map(sample).collect();
+                let previous: Vec<u8> = (0..len).map(|n| sample(n + 5) / 3).collect();
+                for filter in 0..5 {
+                    let mut got = vec![0; len];
+                    let cost = apply(filter, &row, &previous, &mut got, step);
+                    let left = |row: &[u8], i: usize| i.checked_sub(step).map_or(0, |i| row[i]);
+                    let want: Vec<u8> = (0..len)
+                        .map(|i| {
+                            let around = (left(&row, i), previous[i], left(&previous, i));
+                            row[i].wrapping_sub(specified(filter, around.0, around.1, around.2))
+                        })
+                        .collect();
+                    assert!(
+                        got == want,
+                        "filter {filter}, {step} bytes, {pixels} pixels"
+                    );
+                    let sum: u64 = want
+                        .iter()
+                        .map(|b| u64::from((*b as i8).unsigned_abs()))
+                        .sum();
+                    assert_eq!(cost, sum);
+                }
+            }
+        }
     }
 
     #[test]
