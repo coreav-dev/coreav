@@ -1318,6 +1318,7 @@ fn the_display_size_gives_the_pixel_shape() {
     let cropped = |right: u64, bottom: u64, display: Vec<u8>| {
         cat(&[uint(0x54DD, right), uint(0x54AA, bottom), display])
     };
+    let stereo = |mode: u64, display: Vec<u8>| cat(&[uint(0x53B8, mode), display]);
     for (extra, shape) in [
         (Vec::new(), Some((1, 1))),
         (display(None, None, 0), Some((1, 1))),
@@ -1352,6 +1353,13 @@ fn the_display_size_gives_the_pixel_shape() {
             ]),
             None,
         ),
+        // One eye's size, side by side and one above the other.
+        (stereo(1, display(None, None, 0)), Some((2, 1))),
+        (stereo(11, display(Some(160), Some(240), 0)), Some((1, 1))),
+        (stereo(9, display(Some(16), Some(9), 3)), Some((8, 3))),
+        (stereo(3, display(None, None, 0)), Some((1, 2))),
+        (stereo(6, display(Some(320), Some(120), 0)), Some((1, 1))),
+        (stereo(13, display(None, None, 0)), Some((1, 1))),
         // Sizes whose products pass 64 bits, and FFmpeg's fractions for ratios
         // whose terms pass 31.
         (display(Some(32 << 58), Some(18 << 58), 1), Some((4, 3))),

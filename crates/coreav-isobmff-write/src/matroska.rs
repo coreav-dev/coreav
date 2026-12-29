@@ -2469,9 +2469,16 @@ fn sample_entry(track: &Track, plan: &Plan) -> Result<Vec<u8>, MatroskaRemuxErro
         1..=3 => (video.display_width, video.display_height),
         _ => (None, None),
     };
+    // It is one eye's, which has half of the columns or of the rows where the
+    // picture holds both (RFC 9559 5.1.4.1.28.3 and 18.10).
+    let (across, down) = match video.stereo_mode {
+        1 | 8 | 9 | 11 => (2, 1),
+        2 | 3 | 6 | 7 => (1, 2),
+        _ => (1, 1),
+    };
     if let (Some(dw), Some(dh)) = display {
-        let h_spacing = u128::from(cropped_h) * u128::from(dw);
-        let v_spacing = u128::from(cropped_w) * u128::from(dh);
+        let h_spacing = u128::from(cropped_h) * u128::from(dw) * across;
+        let v_spacing = u128::from(cropped_w) * u128::from(dh) * down;
         if let Some((h_spacing, v_spacing)) = spacing(h_spacing, v_spacing) {
             let mut pasp = h_spacing.to_be_bytes().to_vec();
             pasp.extend_from_slice(&v_spacing.to_be_bytes());

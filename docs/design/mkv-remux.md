@@ -64,7 +64,9 @@ sources. No sample is decoded or re-encoded.
   12.1.4) with the shape that `DisplayWidth` and `DisplayHeight` give, square
   pixels included, as in FFmpeg's copy. They are the size of the picture after
   `PixelCrop`, which is also what a size in pixels that isn't stated defaults
-  to (RFC 9559 5.1.4.1.28.12 and 13). A ratio whose terms pass 31 bits becomes
+  to (RFC 9559 5.1.4.1.28.12 and 13). Where `StereoMode` puts both eyes into
+  one picture, they are one eye's, which has half of the columns or rows (RFC
+  9559 18.10). A ratio whose terms pass 31 bits becomes
   the closest one that fits, as in FFmpeg. Without a `pasp`, a reader knows no
   shape unless the stream's header states one. Where the display unit is
   unknown, a size is 0, the cropping leaves nothing or the closest ratio is 0,
