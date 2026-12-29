@@ -568,17 +568,18 @@ fn local_path(input: &str) -> &Path {
 
 /// The local file `input` and its size. What can be read only once, such as a
 /// named pipe, is refused before it is opened: the fallback has to read it.
-fn open_local(input: &str) -> Result<(FileSource, u64), Failure> {
+fn open_local(input: &str, options: &ffprobe::args::Options) -> Result<(FileSource, u64), Failure> {
     let path = local_path(input);
     let found = std::fs::metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound
+        if options.force.is_none()
+            && error.kind() == std::io::ErrorKind::NotFound
             && fallback::numbered_images(&path.to_string_lossy())
         {
             return Failure::Unsupported("a sequence of images is not supported".to_owned());
         }
         Failure::io(error)
     })?;
-    if !found.is_file() {
+    if !found.is_file() && !found.is_dir() {
         return Err(Failure::Unsupported(
             "an input that is not a regular file is not supported".to_owned(),
         ));
@@ -592,7 +593,7 @@ fn summary_local(
     options: &ffprobe::args::Options,
     index: usize,
 ) -> Result<SummaryOutput, Failure> {
-    let (mut source, size) = open_local(input)?;
+    let (mut source, size) = open_local(input, options)?;
     summary_source(&mut source, size, input, options, index)
 }
 
@@ -717,7 +718,7 @@ fn describe(failure: &Failure) -> (i64, String) {
 }
 
 fn local(input: &str, options: &ffprobe::args::Options) -> Result<(), Outcome> {
-    let (file, size) = open_local(input).map_err(Outcome::Read)?;
+    let (file, size) = open_local(input, options).map_err(Outcome::Read)?;
     run(file, size, input, options)
 }
 

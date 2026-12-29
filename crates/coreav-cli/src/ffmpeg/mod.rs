@@ -646,18 +646,29 @@ fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static st
     let WriteFailure::Rejected(failure) = failure else {
         return None;
     };
-    let forced = matches!(command.demuxer, Some(Demuxer::Isobmff | Demuxer::Matroska));
-    // The fallback would find a list from a pipe already read.
-    let list = matches!(command.demuxer, Some(Demuxer::Concat { .. }));
-    let replayable = !list || Path::new(&command.input).is_file();
-    if failure.is_unrecognized() && !forced && replayable {
-        return Some(fallback::UNREAD_INPUT);
-    }
-    if !matches!(failure, Failure::Io(std::io::ErrorKind::NotFound)) {
+    let input = Path::new(&command.input);
+    let listed = match command.demuxer {
+        Some(Demuxer::Isobmff | Demuxer::Matroska) => return None,
+        // The fallback would find a list from a pipe already read.
+        Some(Demuxer::Concat { .. }) if !input.is_file() => return None,
+        Some(Demuxer::Concat { safe }) => crate::concat::read(input, safe).ok()?,
+        _ => Vec::new(),
+    };
+    // FFmpeg would write over a file that it joins.
+    let output = Path::new(&command.output);
+    if listed.iter().any(|path| output::same_file(path, output)) {
         return None;
     }
-    std::iter::once(&command.input)
-        .chain(&command.more_inputs)
+    if failure.is_unrecognized() {
+        return Some(fallback::UNREAD_INPUT);
+    }
+    if !failure.is_not_found() {
+        return None;
+    }
+    std::iter::once(input)
+        .chain(command.more_inputs.iter().map(Path::new))
+        .chain(listed.iter().map(PathBuf::as_path))
+        .map(Path::to_string_lossy)
         .find(|input| fallback::is_missing(input))
         .filter(|input| fallback::numbered_images(input))
         .map(|_| "a sequence of images as an input")

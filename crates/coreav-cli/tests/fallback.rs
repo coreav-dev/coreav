@@ -1483,6 +1483,12 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         cut.extend([0x1f, 0xff, 0x10]);
         cut.extend([0xff; 184]);
     }
+    // One sync byte is enough in a file too short for three packets, and
+    // each of these holds a `G`.
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n".to_owned();
+    let playlist = playlist + &"#EXTINF:2.000000,\nout0.ts\n".repeat(8);
+    let subtitles = "1\n00:00:01,000 --> 00:00:02,000\nGood\n\n".repeat(8);
+    let packet = [&[0x47, 0x1f, 0xff, 0x10][..], &[0xff; 184]].concat();
     let output = work.join("out.mp4");
     std::fs::write(&output, b"kept").unwrap();
     let written = output.to_str().unwrap();
@@ -1494,6 +1500,10 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         ("empty.mkv", b"", 7),
         ("chance.wmv", &chance, 7),
         ("cut.ts", &cut, 1),
+        ("short.m3u8", playlist.as_bytes(), 7),
+        ("short.srt", subtitles.as_bytes(), 7),
+        ("two.ts", &packet.repeat(2), 7),
+        ("three.ts", &packet.repeat(3), 1),
     ] {
         let input = path(name);
         std::fs::write(&input, bytes).unwrap();
@@ -1530,6 +1540,7 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         "frame%d.png",
         "file:frame%d.png",
         "100%%-%012d.png",
+        "%d-100%%.png",
     ] {
         let input = match name.strip_prefix("file:") {
             Some(name) => format!("file:{}", path(name)),
@@ -1541,6 +1552,17 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         ] {
             let run = coreav(args, &[stand_in()], &[]);
             assert_eq!(run.code, 7, "{args:?}: {}", run.stderr);
+        }
+    }
+    // Names that FFmpeg finds no numbered images for.
+    for name in ["two%d%d.png", "other%s%d.png", "malformed%2%%d.png"] {
+        let input = path(name);
+        for args in [
+            &["ffprobe", "-show_streams", &input][..],
+            &["ffmpeg", "-y", "-i", &input, written],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, 3, "{args:?}: {}", run.stderr);
         }
     }
     let [plain, escaped, images] = ["100%.png", "100%%d.png", "frame%d.png"].map(path);
@@ -1556,6 +1578,64 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
     }
     assert_eq!(std::fs::read(&output).unwrap(), b"kept");
+}
+
+/// `-f` names the reader, which reads neither images nor a directory.
+#[test]
+fn a_format_named_for_an_input_and_a_directory_keep_their_own_errors() {
+    let work = tmp("named-format");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let [images, other, output] = ["frame%03d.png", "a.avi", "out.mp4"].map(path);
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
+    let directory = work.to_str().unwrap();
+    for strict in [&[][..], &[("COREAV_STRICT_SAFE", "1")]] {
+        for (args, code) in [
+            (&["ffprobe", "-f", mp4, "-show_format", &images][..], 3),
+            (&["ffprobe", "-f", mp4, "-show_format", &other], 1),
+            (&["ffmpeg", "-f", mp4, "-i", &images, &output], 3),
+            (&["ffmpeg", "-f", "mp4", "-i", &images, &output], 3),
+            (&["ffmpeg", "-f", mp4, "-i", &other, &output], 1),
+            (&["ffprobe", "-show_format", directory], 3),
+        ] {
+            let run = coreav(args, &[stand_in()], strict);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+        }
+    }
+}
+
+/// FFmpeg would write over a file that it joins.
+#[test]
+fn a_concat_list_is_handed_on_unless_the_output_is_one_of_its_files() {
+    let work = tmp("listed");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let avi = &b"RIFF\0\0\0\0AVI LIST"[..];
+    std::fs::write(path("a.avi"), avi).unwrap();
+    std::fs::write(path("b.avi"), avi).unwrap();
+    std::fs::hard_link(path("b.avi"), path("link.avi")).unwrap();
+    let missing = ["frame%03d.png", "gone.png"].map(|name| format!("file {name}\n"));
+    for (list, output, code) in [
+        ("file a.avi\nfile b.avi\n".to_owned(), "out.mp4", 7),
+        ("file a.avi\nfile b.avi\n".to_owned(), "b.avi", 1),
+        ("file a.avi\nfile b.avi\n".to_owned(), "link.avi", 1),
+        (
+            format!("ffconcat version 1.0\n{}", missing[0]),
+            "out.mp4",
+            7,
+        ),
+        (missing.concat(), "out.mp4", 7),
+        (format!("{}file b.avi\n", missing[0]), "b.avi", 3),
+        (format!("{}{}", missing[1], missing[0]), "out.mp4", 3),
+    ] {
+        std::fs::write(path("list.txt"), &list).unwrap();
+        let args = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i"];
+        let files = [path("list.txt"), path(output)];
+        let args = [&args[..], &[&files[0], "-c", "copy", &files[1]]].concat();
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{list}{output}: {}", run.stderr);
+        assert!(!Path::new(&path("out.mp4")).exists());
+        assert_eq!(std::fs::read(path("b.avi")).unwrap(), avi, "{list}{output}");
+    }
 }
 
 /// FFmpeg would find the list already read.

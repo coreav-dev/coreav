@@ -109,6 +109,15 @@ impl Failure {
         matches!(self, Self::Library(Error::NotIsobmff))
     }
 
+    /// The file isn't there.
+    pub fn is_not_found(&self) -> bool {
+        use std::io::ErrorKind::NotFound;
+        matches!(
+            self,
+            Self::Io(NotFound) | Self::Library(Error::Io(NotFound))
+        )
+    }
+
     /// Strict-safe mode's refusal: exit status 4.
     pub fn is_strict_safe(&self) -> bool {
         matches!(self, Self::StrictSafe(_))

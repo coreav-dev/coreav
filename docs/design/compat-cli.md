@@ -2803,14 +2803,22 @@ rest, or gives its own error. The first bytes decide, not the name:
   or 204 bytes, and may start after other bytes. In a mebibyte of compressed
   data three such bytes stand in a row by chance in one file of six. So a stream
   that starts after 204 bytes or more, longer than the rest of a cut packet,
-  and that cannot be read is no transport stream.
+  and that cannot be read is no transport stream. Neither is one too short for
+  three packets: one such byte then makes a stream, and it is the letter `G`,
+  which `#EXT-X-TARGETDURATION` puts into every short playlist. A short stream
+  that can be read stays native.
 - **`-f` before `-i`.** The command names the format, so a file in another one
-  keeps exit 1.
-- **Numbered images.** A name with `%d` or `%03d` that is no file is a refusal
-  too, because FFmpeg looks for the images it stands for. Any other missing
-  file keeps exit 3.
-- **Pipes.** Neither tool opens an input that is not a regular file, such as a
-  named pipe: FFmpeg gets it unread. Only a concat list is read from one, which
+  keeps exit 1, and a missing one exit 3, whatever its name. An `ffprobe`
+  command without sections hands every failure on, this one too.
+- **Numbered images.** A name with one `%d` or `%03d` that is no file is a
+  refusal too, because FFmpeg looks for the images it stands for, also as an
+  entry of a concat list. `%%` is a percent sign, and FFmpeg finds no images for
+  a name with a second number or with any other `%`. Any other missing file
+  keeps exit 3.
+- **Concat lists.** With an output that is one of the listed files the command
+  keeps exit 1 or 3: FFmpeg would write over its own input.
+- **Pipes.** Neither tool opens a named pipe or a device as an input: FFmpeg
+  gets it unread. Only a concat list is read from one, which
   is why a listed file in an unknown format then keeps exit 1.
 
 ### Running it

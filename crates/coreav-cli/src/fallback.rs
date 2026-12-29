@@ -402,13 +402,24 @@ pub use coreav_worker::Writing;
 pub const UNREAD_INPUT: &str = "an input in no format that CoreAV reads";
 
 /// Whether `input` names no file but numbered images (`img%03d.png`), which
-/// FFmpeg's image demuxer looks for. `%%` stands for a percent sign.
+/// FFmpeg's image demuxer looks for. It reads a name with one number, in which
+/// every other percent sign is written `%%`.
 pub fn numbered_images(input: &str) -> bool {
-    let numbered = input.replace("%%", "").split('%').skip(1).any(|rest| {
-        rest.trim_start_matches(|c: char| c.is_ascii_digit())
-            .starts_with('d')
-    });
-    numbered && is_missing(input)
+    let mut numbers = 0;
+    let mut rest = input;
+    while let Some((_, after)) = rest.split_once('%') {
+        if let Some(after) = after.strip_prefix('%') {
+            rest = after;
+            continue;
+        }
+        let digits = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        let Some(after) = digits.strip_prefix('d') else {
+            return false;
+        };
+        numbers += 1;
+        rest = after;
+    }
+    numbers == 1 && is_missing(input)
 }
 
 /// Whether the local file `input` isn't there.

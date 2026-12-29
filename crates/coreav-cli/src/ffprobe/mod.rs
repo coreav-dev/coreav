@@ -726,11 +726,15 @@ fn read<'a, S: Source>(
     if wanted(args::Container::Mpegts) {
         let limits = limits::mpegts(limits);
         match coreav_mpegts::detect(&mut buffered, &limits) {
-            Ok((_, start)) => {
+            Ok((packet, start)) => {
                 let probed = ts::probe(buffered, size, name, limits);
-                // Three sync bytes far from the start can be other data by
-                // chance: in one of six files of a mebibyte or more.
-                let chance = |failure: &Failure| start >= LONGEST_TS_PACKET && !failure.is_io();
+                // Sync bytes can be other data by chance: three far from the
+                // start in one of six files of a mebibyte or more, and the one
+                // or two that a file too short for three packets needs, each a
+                // `G`, in half of the short playlists and subtitle files.
+                let short = start.saturating_add(3 * packet.stride()) > size;
+                let chance =
+                    |failure: &Failure| (short || start >= LONGEST_TS_PACKET) && !failure.is_io();
                 if force.is_none() && probed.as_ref().err().is_some_and(chance) {
                     return Err(Failure::Library(coreav_isobmff::Error::NotIsobmff));
                 }
