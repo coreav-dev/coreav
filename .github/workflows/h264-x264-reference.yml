@@ -1,5 +1,5 @@
 name: h264-x264-reference
-run-name: H.264 CRF lab
+run-name: H.264 CRF scale lab
 # workflow-check: not required
 
 on:
@@ -14,17 +14,11 @@ permissions:
   contents: read
 
 jobs:
-  crf:
+  pick:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        gop: [default, '32']
-        part: [quality, timing-1, timing-2, timing-3]
-    env:
-      GOP: ${{ matrix.gop }}
-      PART: ${{ matrix.part }}
+    timeout-minutes: 60
+    outputs:
+      specs: ${{ steps.pick.outputs.specs }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -40,27 +34,73 @@ jobs:
           python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/bin"
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet 'boto3==1.35.36' 'numpy==2.1.3'
-      - name: Prepare the reference inputs
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: 1.101.0
+      - name: Build
+        run: |
+          set -euo pipefail
+          cp bench/h264-x264-reference/encode.rs crates/coreav-h264-encoder/examples/x264_reference.rs
+          cargo build --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference
+          mkdir -p "$RUNNER_TEMP/native" && cp target/dist/examples/x264_reference "$RUNNER_TEMP/native/native"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native
+          path: ${{ runner.temp }}/native
+          retention-days: 7
+      - name: Choose the clips
+        id: pick
         env:
           R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
-        run: '"$RUNNER_TEMP/venv/bin/python" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"'
-      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        run: '"$RUNNER_TEMP/venv/bin/python" -I bench/lab/eye_lab.py pick "$GITHUB_OUTPUT.lab" && cat "$GITHUB_OUTPUT.lab" >> "$GITHUB_OUTPUT"'
+  clip:
+    needs: pick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        spec: ${{ fromJSON(needs.pick.outputs.specs) }}
+    env:
+      SPEC: ${{ matrix.spec }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          toolchain: 1.101.0
-      - name: Build and measure
+          persist-credentials: false
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned black-box tools
         run: |
           set -euo pipefail
-          cp bench/h264-x264-reference/encode.rs crates/coreav-h264-encoder/examples/x264_reference.rs
-          cargo build --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference
-          cp target/dist/examples/x264_reference "$RUNNER_TEMP/bin/native"
-          SEED="${PART#timing-}" "$RUNNER_TEMP/venv/bin/python" -I bench/lab/crf_lab.py "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" "$GOP" "${PART%-*}"
-          git rev-parse HEAD > "$RUNNER_TEMP/out/commit.txt"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends nasm
+          scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/bin"
+          scripts/install-x264.sh "$RUNNER_TEMP/bin"
+          python3 -I scripts/oracle_pin.py --verify-bin "$RUNNER_TEMP/bin"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'boto3==1.35.36' 'numpy==2.1.3'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: native
+          path: ${{ runner.temp }}/native
+      - name: Measure
+        env:
+          R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/native/native" "$RUNNER_TEMP/bin/native" && chmod +x "$RUNNER_TEMP/bin/native"
+          PY="$RUNNER_TEMP/venv/bin/python"
+          if [ "$SPEC" = ref ]; then "$PY" -I scripts/h264_x264_reference.py prepare "$RUNNER_TEMP/work" --oracle-bin "$RUNNER_TEMP/bin"; fi
+          "$PY" -I bench/lab/eye_lab.py clip "$SPEC" "$RUNNER_TEMP/work" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out"
+          echo "SAFE=${SPEC/:/-}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: crf-${{ matrix.gop }}-${{ matrix.part }}
+          name: eye-${{ env.SAFE }}
           path: ${{ runner.temp }}/out
           if-no-files-found: error
           retention-days: 90
