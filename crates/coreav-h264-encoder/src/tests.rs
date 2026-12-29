@@ -1418,22 +1418,94 @@ fn crf_activity_bands_offsets_clamps_and_quality_order() {
             }
         }
         let plane = Plane::new(&raw, 19, 18, 18).unwrap();
+        let activity = Some(crate::rate::activity(plane).unwrap());
         for idr in [false, true] {
             let mut previous = 0;
             for crf in 10..=51 {
-                let qp = crate::rate::picture_qp(RateMode::Crf(crf), plane, idr, 0).unwrap();
+                let qp = crate::rate::picture_qp(RateMode::Crf(crf), activity, idr, 0).unwrap();
                 let expected =
                     (i16::from(crf) + (correction - i16::from(idr)).max(-1)).clamp(10, 51) as u8;
                 assert_eq!(qp, expected);
                 assert!(qp >= previous);
                 previous = qp;
                 assert_eq!(
-                    crate::rate::picture_qp(RateMode::FixedQp(crf), plane, idr, 0).unwrap(),
+                    crate::rate::picture_qp(RateMode::FixedQp(crf), None, idr, 0).unwrap(),
                     crf
                 );
             }
         }
     }
+}
+
+#[test]
+fn crf_activity_matches_the_sample_by_sample_definition() {
+    fn defined(luma: Plane<'_>) -> u64 {
+        let mut sad = 0;
+        for top in (0..luma.height).step_by(8) {
+            for left in (0..luma.width).step_by(8) {
+                let mut block = Vec::new();
+                for y in top..(top + 8).min(luma.height) {
+                    for x in left..(left + 8).min(luma.width) {
+                        block.push(u64::from(luma.sample(x, y).unwrap()));
+                    }
+                }
+                let mean = block.iter().sum::<u64>() / block.len() as u64;
+                sad += block.iter().map(|s| s.abs_diff(mean)).sum::<u64>();
+            }
+        }
+        sad / (luma.width * luma.height) as u64
+    }
+    let mut seed = 1u32;
+    let mut seen = std::collections::BTreeSet::new();
+    for (width, height) in [
+        (1, 1),
+        (7, 9),
+        (8, 8),
+        (9, 7),
+        (16, 16),
+        (18, 18),
+        (23, 40),
+        (64, 15),
+        (130, 34),
+        (256, 8),
+        (300, 17),
+        (531, 24),
+    ] {
+        for padding in [0, 1, 13] {
+            let stride = width + padding;
+            for swing in [0u32, 1, 12, 24, 60, 100, 255] {
+                for cell in [1, 3, 8] {
+                    let levels: Vec<u8> = (0..stride * height)
+                        .map(|_| {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            ((seed >> 16) % (swing + 1) + (255 - swing) / 2) as u8
+                        })
+                        .collect();
+                    let mut raw: Vec<u8> = (0..stride * height)
+                        .map(|at| levels[at / stride / cell * stride + at % stride / cell])
+                        .collect();
+                    for (at, sample) in raw.iter_mut().enumerate() {
+                        if at % stride >= width {
+                            *sample = if at % 2 == 0 { 0 } else { 255 };
+                        }
+                    }
+                    raw.truncate((height - 1) * stride + width);
+                    let luma = Plane::new(&raw, stride, width, height).unwrap();
+                    let activity = crate::rate::activity(luma).unwrap();
+                    assert_eq!(
+                        activity,
+                        defined(luma),
+                        "{width}x{height}, stride {stride}, swing {swing}, cell {cell}"
+                    );
+                    seen.insert(activity);
+                }
+            }
+        }
+    }
+    assert!(
+        seen.contains(&0) && seen.iter().any(|&a| a > 60),
+        "{seen:?}"
+    );
 }
 
 #[test]
@@ -1473,6 +1545,108 @@ fn leaving_the_reconstruction_out_keeps_the_stream() {
         check(whole.finish().unwrap(), bare.finish().unwrap());
         assert_eq!(order.len(), 40);
         assert!(!order.is_sorted(), "B pictures were coded");
+    }
+}
+
+/// The QP of a CABAC slice of a sequence with B pictures and no flashes.
+fn cabac_slice_qp(nal: &[u8]) -> u8 {
+    let (idr, reference) = (nal[0] & 31 == 5, nal[0] >> 5 != 0);
+    let mut r = nal_reader(nal);
+    r.ue();
+    let b = r.ue() == 6;
+    assert_eq!(r.ue(), 0, "a CABAC picture parameter set");
+    r.u(4);
+    if idr {
+        r.ue();
+    }
+    r.u(crate::syntax::POC_LSB_BITS);
+    if b {
+        r.u(1);
+    }
+    if idr {
+        r.u(2);
+    } else {
+        if r.u(1) == 1 {
+            r.ue();
+            if b {
+                r.ue();
+            }
+        }
+        for _ in 0..if b { 2 } else { 1 } {
+            if r.u(1) == 1 {
+                while r.ue() != 3 {
+                    r.ue();
+                }
+            }
+        }
+        if reference && r.u(1) == 1 {
+            while r.ue() != 0 {
+                r.ue();
+            }
+        }
+        r.ue();
+    }
+    let code = r.ue() as i32;
+    let delta = (code + 1) / 2 * if code % 2 == 0 { -1 } else { 1 };
+    (26 + delta) as u8
+}
+
+#[test]
+fn each_picture_of_a_crf_run_takes_the_qp_of_its_own_activity() {
+    let (width, height) = (64, 48);
+    let crf = 26;
+    for b_pictures in 1..=3 {
+        B_PICTURES.set(b_pictures);
+        for threads in [1, 3] {
+            let mut s = settings(width, height, 26);
+            s.rate_mode = RateMode::Crf(crf);
+            s.gop = Gop::Fixed { idr_interval: 20 };
+            let mut encoder = Encoder::with_threads(s, Limits::default(), threads).unwrap();
+            let amplitude = |frame: usize| 7 + [0u8, 1, 1, 0, 1, 0, 0, 0, 1, 1, 0][frame % 11];
+            let mut calls = Vec::new();
+            for frame in 0..47 {
+                let raw: Vec<u8> = (0..width * height * 3 / 2)
+                    .map(|at| {
+                        let (x, y) = (at % width, at / width);
+                        // One macroblock changes slightly, for long runs.
+                        let mean = match (x / 8 + y / 8) % 2 {
+                            _ if y >= height => return 128,
+                            0 if x < 16 && y < 16 => 100 + (frame * 2 % 60) as u8,
+                            0 => 100,
+                            _ => 140,
+                        };
+                        if at % 2 == 0 {
+                            mean - amplitude(frame)
+                        } else {
+                            mean + amplitude(frame)
+                        }
+                    })
+                    .collect();
+                calls.push(encoder.encode(raw_picture(&raw, width, height)).unwrap());
+            }
+            calls.push(encoder.finish().unwrap());
+            let mut lengths = std::collections::BTreeSet::new();
+            for units in calls.iter().filter(|units| !units.is_empty()) {
+                lengths.insert(units.len());
+                let offsets: &[i16] = match units.len() {
+                    4 => &[0, 5, 6, 6],
+                    3 => &[0, 4, 4],
+                    2 => &[0, 4],
+                    _ => &[0],
+                };
+                for (unit, offset) in units.iter().zip(offsets) {
+                    let presentation = unit.presentation as usize;
+                    let offset = if presentation % 20 == 0 { -3 } else { *offset };
+                    let correction = i16::from(amplitude(presentation)) - 8;
+                    assert_eq!(
+                        i16::from(cabac_slice_qp(unit.nals.last().unwrap())),
+                        i16::from(crf) + correction + offset,
+                        "picture {presentation}, runs of {b_pictures}"
+                    );
+                }
+            }
+            assert!(lengths.contains(&(b_pictures + 1)), "{lengths:?}");
+        }
     }
 }
 
@@ -2733,6 +2907,39 @@ fn flashes_kept_at_any_point_of_a_sequence_decode_to_the_reconstruction() {
         }
     }
     assert!(kept > 300, "{kept}");
+}
+
+#[test]
+fn flashes_that_wait_keep_their_activity_for_a_crf() {
+    let mut frames = changing_frames(&[Step::Same; 33]);
+    let flash = changing_frames(&[Step::Flash]).remove(1);
+    for at in [5, 11, 12, 18, 19, 20, 27] {
+        frames[at].clone_from(&flash);
+    }
+    for raw in [&frames[0], &flash] {
+        let activity = crate::rate::activity(raw_picture(raw, 96, 64).y).unwrap();
+        assert!(activity >= 24, "both pictures add 2 to a CRF: {activity}");
+    }
+    let mut held = Marked::default();
+    let mut kept = 0;
+    let [fixed, crf] = [RateMode::FixedQp(26), RateMode::Crf(24)].map(|mode| {
+        let mut s = settings(96, 64, 26);
+        s.rate_mode = mode;
+        s.gop = Gop::Fixed { idr_interval: 32 };
+        let mut encoder = Encoder::with_threads(s, Limits::default(), 2).unwrap();
+        let mut nals = Vec::new();
+        for raw in &frames {
+            let units = encoder.encode(raw_picture(raw, 96, 64)).unwrap();
+            nals.extend(units.into_iter().map(|unit| unit.nals));
+        }
+        nals.extend(encoder.finish().unwrap().into_iter().map(|unit| unit.nals));
+        nals
+    });
+    for nals in &crf {
+        kept += usize::from(held.mark(nals.last().unwrap()));
+    }
+    assert!(kept > 2, "{kept}");
+    assert_eq!(fixed, crf);
 }
 
 /// Asserts that the nearest earlier reference picture of no B picture in

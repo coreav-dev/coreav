@@ -2,7 +2,7 @@
 
 ## Goal
 
-The opt-in native H.264 encoder should reach the speed of x264's medium preset at the same thread count and x264 medium's PSNR BD-rate, with one default configuration and output that does not depend on the thread count. Speed is judged against x264 medium with its defaults (CABAC, B pictures, several reference pictures, the 8x8 transform, weighted prediction, lookahead-driven quantization) and BD-rate against x264 medium with PSNR tuning, the objective the native encoder optimises. Settings matched to the native encoder (Main profile with CABAC and the 4x4 transform only, one reference picture, no B pictures, fixed QP, PSNR tuning) are measured at every step as well, but phase 2 does not wait for parity there. Output may change on the way.
+The opt-in native H.264 encoder should reach the speed of x264's medium preset at the same thread count and x264 medium's PSNR BD-rate, with one default configuration and output that does not depend on the thread count. Speed is judged against x264 medium with its defaults, both encoders at a CRF, which is what a command without a rate option uses (x264's defaults include CABAC, B pictures, several reference pictures, the 8x8 transform, weighted prediction, lookahead-driven quantization) and BD-rate against x264 medium with PSNR tuning, the objective the native encoder optimises. Settings matched to the native encoder (Main profile with CABAC and the 4x4 transform only, one reference picture, no B pictures, fixed QP, PSNR tuning) are measured at every step as well, but phase 2 does not wait for parity there. Output may change on the way.
 
 This note measures where the encoder stands, explains why further tuning of the current design will not reach either target, and plans a staged rebuild of the encoder core. It replaces the roadmap section of [h264-encoder-pipeline.md](h264-encoder-pipeline.md). Inputs are the specification, published literature, black-box runs of the x264 program and analysis of its output; no other encoder's source is used.
 
@@ -20,7 +20,7 @@ One thread means `--threads 1` and `Encoder::with_threads(.., 1)`, both pinned t
 
 ### Speed
 
-Native time divided by x264 time; higher means the native encoder is slower.
+Native time divided by x264 time; higher means the native encoder is slower. The native encoder and x264 matched run at a fixed QP, x264 medium at a CRF. With a CRF on both sides the native encoder takes longer: see [the CRF activity pass](#the-crf-activity-pass).
 
 | Anchor | Threads | Host 1 wall | Host 2 wall | Host 1 encode-only | Host 2 encode-only |
 |---|---|---:|---:|---:|---:|
@@ -903,7 +903,7 @@ Every access unit carried a packed copy of its reconstructed picture, which only
 
 The reference driver also wrote the reconstruction of all sixty pictures to a file inside each timed call and copied it once more inside its own encoding time. x264 does neither, so the figures against x264 above are too high. Timed and profiled calls now leave the reconstruction out, and the native encoding time covers reading the input picture by picture and writing the stream; so the summary compares whole calls only and no longer has an encode-only column. The builds still differ in how they read and write, in the bytes they write, in how they choose their default thread count, and in rate control: the native arms use a fixed QP and x264 its CRF. The weekly codec status takes its ratio against x264 from the same summary; its history entries from here on carry `timed`, and the entries without it used the old driver. The quality calls still compare every reconstruction with the pinned FFmpeg's decode.
 
-One run timed the reference drivers of main and this change, the old and the new one, beside x264 medium, twelve calls per arm and cell in shuffled order, on two hosts per interval. Times are divided by those of x264 medium, whole calls unless the column says otherwise, as the arithmetic mean of the ten per-cell ratios; the last column is this change against main with the new driver on both sides, with its 95% interval over repeated calls. It times the library through the driver, raw pictures in and an Annex B stream out:
+One run timed the reference drivers of main and this change, the old and the new one, beside x264 medium, twelve calls per arm and cell in shuffled order, on two hosts per interval. The native encoder runs at a fixed QP and x264 medium at a CRF, so these ratios leave out what the native encoder does only at a CRF ([the CRF activity pass](#the-crf-activity-pass)). Times are divided by those of x264 medium, whole calls unless the column says otherwise, as the arithmetic mean of the ten per-cell ratios; the last column is this change against main with the new driver on both sides, with its 95% interval over repeated calls. It times the library through the driver, raw pictures in and an Annex B stream out:
 
 | IDR interval | Host | Threads | Main, old driver | Main, new driver | This change, new driver | This change, x264 limited to AVX2 | This change, encode only | This change against main |
 |---:|---|---|---:|---:|---:|---:|---:|---|
@@ -1049,10 +1049,39 @@ Weighted BD-rate against the encoder without these two rules, percent:
 
 Single blinking clips move by up to 48% down and 34% up, because the groups after a flash start at another picture.
 
+### The CRF activity pass
+
+A CRF run measures the activity of every picture ([CRF](h264-encoder-crf.md)). A fixed QP skips that, and the timed calls above use a fixed QP, so they do not show it. On main the pass takes 2 to 27% of a call: it reads each luma sample twice through a checked accessor, which costs 1.8 to 2.4 ns a sample. A command without a rate option uses a CRF.
+
+The pass now reads eight rows as slices, up to 256 samples wide: once for the means of the 8x8 blocks, which it writes out as a row of bytes, and once for the distances from them. It is safe code with the same result for every picture. Two small functions stay out of line, because inlined into the encoder the compiler turns them back into sample-by-sample code. The new code costs 0.09 to 0.12 ns a sample. The activity is measured when a picture arrives instead of when it is coded, up to four pictures later. Measured when coded, the new code takes about a quarter longer, 1.18% instead of 0.93% of the call at an interval of 250 and default threads.
+
+Six jobs, three per interval, timed main and this change at CRF 22 and 28 in ten shuffled calls per arm and cell. Share of the pass in the whole call, and the call's time against main, arithmetic means over the ten cells and three jobs:
+
+| IDR interval | Threads | Share on main | Share now | Time against main (A / B / C / D / E) | Mean |
+|---:|---|---:|---:|---|---:|
+| 250 | 1 | 10.4% | 0.6% | 0.859 / 0.812 / 0.905 / 0.960 / 0.978 | 0.903 |
+| 250 | default | 15.1% | 0.9% | 0.794 / 0.745 / 0.848 / 0.925 / 0.952 | 0.853 |
+| 32 | 1 | 9.6% | 0.6% | 0.849 / 0.827 / 0.908 / 0.958 / 0.979 | 0.904 |
+| 32 | default | 15.0% | 0.9% | 0.791 / 0.763 / 0.841 / 0.915 / 0.951 | 0.852 |
+
+These are glibc builds. A musl build with mimalloc takes 0.899 and 0.853 of main's time at 250, and 0.899 and 0.851 at 32. The pass costs the same for every picture of a size and runs on one thread, so inputs that encode quickly gain most, and its share is larger at default threads. The largest share in one cell is now 1.9%, on B. The streams of A to E are identical to main's at every CRF from 10 to 51, at both intervals, with one thread and default threads.
+
+The same jobs timed x264 medium with its defaults. Native time divided by x264 time, a CRF on both sides, arithmetic mean over the ten cells and three jobs, glibc:
+
+| IDR interval | Threads | Main | This change | This change, fastest and slowest input |
+|---:|---|---:|---:|---|
+| 250 | 1 | 1.183 | 1.076 | 0.76 (B) to 1.42 (E) |
+| 250 | default | 1.274 | 1.091 | 0.83 (B) to 1.38 (E) |
+| 32 | 1 | 1.240 | 1.126 | 0.89 (B) to 1.42 (E) |
+| 32 | default | 1.338 | 1.142 | 0.96 (B) to 1.38 (E) |
+
+At the same CRF the native files are larger and score a higher PSNR, so these ratios do not compare equal quality.
+
 ## Comparison basis
 
-- Speed: x264 medium with its defaults, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.
-- BD-rate: x264 medium with PSNR tuning (`--tune psnr`), per plane and on the weighted-PSNR curve. Against x264 medium's defaults, adaptive quantization and psychovisual options lower x264's PSNR, so a PSNR comparison with them measures a difference of objectives as well as coding efficiency.
+- Speed: x264 medium with its defaults, both encoders at a CRF, at one thread and at the default thread count, as x264 runs on the measuring host (AVX-512 included); the AVX2-limited figure is reported beside it.
+- Every figure names how each side chooses its quantizers. A native time at a fixed QP divided by x264's at a CRF is not the gap to x264: it leaves out the work that only a CRF needs, and the two streams differ in size.
+- BD-rate: x264 medium with PSNR tuning (`--tune psnr`), both encoders at a CRF, per plane and on the weighted-PSNR curve. Against x264 medium's defaults, adaptive quantization and psychovisual options lower x264's PSNR, so a PSNR comparison with them measures a difference of objectives as well as coding efficiency.
 - Order: phase 2 starts once phase 1 is built, without waiting for parity at the matched settings; the matched basis is measured at every step. The matched gap is now mostly speed, which phase 1 addresses, while the gap to x264 medium comes from tools only phase 2 adds.
 - Moving the default output to High profile with B pictures follows from this basis and needs no separate configuration.
 - The reference codes the native encoder with an IDR picture every 32 pictures and x264 with its own default of up to 250, which for sixty pictures means one. Most of the weighted BD-rate against x264 medium with PSNR tuning comes from that difference: in one lab run, the native encoder at main was +42.2% against x264 medium, +14.7% when it also coded one IDR picture, and +15.1% against x264 medium with an IDR picture every 32 pictures.
@@ -1065,6 +1094,10 @@ Single blinking clips move by up to 48% down and 34% up, because the groups afte
 gh workflow run h264-x264-reference.yml -f candidate=<full sha> -f baseline=<full sha of main>
 ```
 
-Each run measures two IDR interval bases in parallel jobs; `-f gop32=false` measures only `default`, as the weekly codec status does. `default` codes the native arms with 250 pictures from one IDR picture to the next, the interval `coreav ffmpeg` uses without `-g` and the one libx264 uses under FFmpeg, and runs x264 medium at its default keyint, also 250, so each 60-picture input holds one IDR picture in the native stream and, unless x264 detects a scene cut, in x264's. `32` codes the native arms with an interval of 32 and x264 medium with `--keyint 32` and its other defaults, as `ffmpeg -c:v libx264 -g 32` would; earlier runs coded the native arms this way against x264 at keyint 250, so their native-against-native figures carry over and their figures against x264 do not. The matched anchor always uses the native interval, without scene cuts. The `default` artifact keeps the name `h264-x264-reference-<sha>`; the other is `h264-x264-reference-<sha>-gop32`. Both bases match the configured interval, not where x264 puts its I pictures: x264 keeps scene-cut detection, so it may code an I picture earlier. Each summary lists the presented positions of x264's I pictures per input, read with the pinned `ffprobe`.
+Each run measures two IDR interval bases in parallel jobs; `-f gop32=false` measures only `default`, as the weekly codec status does. `default` codes the native arms with 250 pictures from one IDR picture to the next, the interval `coreav ffmpeg` uses without `-g` and the one libx264 uses under FFmpeg, and runs x264 medium at its default keyint, also 250, so each 60-picture input holds one IDR picture in the native stream and, unless x264 detects a scene cut, in x264's. `32` codes the native arms with an interval of 32 and x264 medium with `--keyint 32` and its other defaults, as `ffmpeg -c:v libx264 -g 32` would; earlier runs coded the native arms this way against x264 at keyint 250, so their native-against-native figures carry over and their figures against x264 do not. The matched anchor always uses the native interval, without scene cuts.
+
+The native encoder runs at CRF Q and at fixed QP Q in the same job. The arm at a CRF is compared with the two medium anchors, which also use a CRF, and gives the figures at the top level of `summary.json`; the arm at a fixed QP is compared with all three anchors under `fixed_qp`. The tables name both rate modes in every row. A baseline whose driver takes no CRF is measured at a fixed QP only.
+
+The `default` artifact keeps the name `h264-x264-reference-<sha>`; the other is `h264-x264-reference-<sha>-gop32`. Both bases match the configured interval, not where x264 puts its I pictures: x264 keeps scene-cut detection, so it may code an I picture earlier. Each summary lists the presented positions of x264's I pictures per input, read with the pinned `ffprobe`.
 
 It builds each commit's own `bench/h264-x264-reference/encode.rs`, so a commit that changes the encoder API is measured beside one that does not, prepares A to E, measures with `scripts/h264_x264_reference.py` and uploads `results.json`, `summary.json`, `summary.md` and the native function reports. Timed and profiled calls of both encoders read the input, encode it and write the stream; the native driver returns and writes its reconstruction only in the quality calls. Beside a commit whose driver predates `Encoder::without_reconstruction`, the older arm still copies its reconstruction, so its time is not comparable. Every call starts with its outputs removed and must write them, and the pinned FFmpeg decodes without pixel-format conversion and stops on any decoding error. The run stops when a native stream does not decode to its reconstruction or changes with the worker count. An instruction count is kept only when the profiled call writes the same stream as its arm outside Valgrind; x264 is profiled capped at AVX2, because Valgrind exposes no AVX-512. Figures from it are shared-host reference figures: compare arms within one run, not across runs.
