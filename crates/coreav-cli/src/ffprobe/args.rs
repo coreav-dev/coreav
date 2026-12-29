@@ -79,10 +79,10 @@ pub struct Interval {
 /// The end of an interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntervalEnd {
-    /// An absolute time in seconds.
-    At(f64),
-    /// A duration after the start.
-    After(f64),
+    /// An absolute time in microseconds.
+    At(i64),
+    /// A duration after the start, in microseconds.
+    After(i64),
     /// A number of packets after the start (`+#N`).
     Packets(u64),
 }
@@ -718,6 +718,17 @@ fn parse_time(text: &str) -> Option<f64> {
         .then_some(if negative { -seconds } else { seconds })
 }
 
+/// [`parse_time`] in microseconds, without the digits past the sixth after the
+/// point of the seconds: `ffprobe` drops them.
+fn parse_micros(text: &str) -> Option<i64> {
+    let fraction = text.split_once('.').map_or("", |(_, digits)| digits);
+    let past = match fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        true => fraction.len().saturating_sub(6),
+        false => 0,
+    };
+    parse_time(text.get(..text.len() - past)?).map(super::micros)
+}
+
 /// `-read_intervals INTERVAL[,INTERVAL...]`, each
 /// `[START|+START_OFFSET][%[END|+END_OFFSET|+#PACKETS]]`.
 fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
@@ -746,7 +757,7 @@ fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
             Some(e) => Some(if let Some(n) = e.strip_prefix("+#") {
                 IntervalEnd::Packets(n.parse().map_err(|_| bad())?)
             } else if let Some(d) = e.strip_prefix('+') {
-                IntervalEnd::After(parse_time(d).ok_or_else(bad)?)
+                IntervalEnd::After(parse_micros(d).ok_or_else(bad)?)
             } else if e.starts_with('#') {
                 return Err(unsupported(
                     "-read_intervals",
@@ -756,7 +767,7 @@ fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
                     ),
                 ));
             } else {
-                IntervalEnd::At(parse_time(e).ok_or_else(bad)?)
+                IntervalEnd::At(parse_micros(e).ok_or_else(bad)?)
             }),
         };
         // A start needs a seek, which is not emulated: `ffprobe` seeks to
@@ -800,6 +811,33 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn interval_ends_are_read_whole_and_cut_to_microseconds() {
+        for (end, micros) in [
+            ("0.0500009", Some(50_000)),
+            ("0.05", Some(50_000)),
+            ("50", Some(50_000_000)),
+            ("0:01.0500009", Some(1_050_000)),
+            ("1:00:01.0500009", Some(3_601_050_000)),
+            ("0.05000001:01", Some(4_000_001)),
+            ("0.0500009e0", Some(50_001)),
+            ("-0.0500009", Some(-50_000)),
+            ("0.0500009ms", None),
+            ("50000.0000009us", None),
+            ("0.0500009s", None),
+            ("0.0500009junk", None),
+            ("0.0500009 ", None),
+            ("0.050000.", None),
+            ("0.0500000-", None),
+        ] {
+            let read = |text: String| parse_intervals(&text).ok().map(|read| read[0].end);
+            let at = micros.map(|end| Some(IntervalEnd::At(end)));
+            let after = micros.map(|end| Some(IntervalEnd::After(end)));
+            assert_eq!(read(format!("%{end}")), at, "{end}");
+            assert_eq!(read(format!("%+{end}")), after, "{end}");
+        }
     }
 
     #[test]

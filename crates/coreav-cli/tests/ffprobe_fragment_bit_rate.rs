@@ -3,6 +3,8 @@
 
 #[path = "../../coreav-isobmff/tests/common/mod.rs"]
 mod common;
+#[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
+mod text_movie;
 
 use common::fragments::{Fragmented, Track};
 use common::{bx, cat, full, u32s};
@@ -89,6 +91,10 @@ fn movie(indexed: bool, start: u64, explicit: bool, first_duration: u32) -> Vec<
 }
 
 fn stream(name: &str, bytes: &[u8]) -> serde_json::Value {
+    streams(name, bytes)[0].clone()
+}
+
+fn streams(name: &str, bytes: &[u8]) -> serde_json::Value {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "fragment-bit-rate-{}-{}",
@@ -119,7 +125,7 @@ fn stream(name: &str, bytes: &[u8]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    value["streams"][0].clone()
+    value["streams"].clone()
 }
 
 fn hybrid(indexed: bool) -> Vec<u8> {
@@ -176,6 +182,81 @@ fn fragment_bit_rates_pair_bytes_with_their_encoded_duration() {
             }
         }
     }
+}
+
+/// The durations are the pinned `ffprobe`'s for the same files.
+#[test]
+fn a_fragmented_track_lasts_to_the_latest_end_of_its_fragments() {
+    let first = fragment(1, 0, &[(1024, 300); 2], true);
+    let follows = |start| fragment(2, start, &[(2048, 400); 3], true);
+    let mut untimed = follows(9_000);
+    let tfdt = untimed.windows(4).position(|w| w == b"tfdt").unwrap();
+    untimed[tfdt..tfdt + 4].copy_from_slice(b"free");
+    let mut after_movie_box = hybrid(false);
+    let tfdt = after_movie_box
+        .windows(4)
+        .position(|w| w == b"tfdt")
+        .unwrap();
+    after_movie_box[tfdt..tfdt + 4].copy_from_slice(b"free");
+    for (name, header, fragments, ticks) in [
+        (
+            "gap",
+            header(&[Track::AAC]),
+            vec![first.clone(), follows(10_000)],
+            16_144,
+        ),
+        (
+            "untimed",
+            header(&[Track::AAC]),
+            vec![first.clone(), untimed],
+            8_192,
+        ),
+        (
+            "overlap",
+            header(&[Track::AAC]),
+            vec![first.clone(), fragment(2, 1_024, &[(512, 300)], true)],
+            2_048,
+        ),
+        (
+            "two-gaps",
+            header(&[Track::AAC]),
+            vec![
+                first.clone(),
+                follows(10_000),
+                fragment(3, 20_000, &[(1024, 300)], true),
+            ],
+            21_024,
+        ),
+        (
+            "movie-box-first",
+            hybrid(false),
+            vec![follows(10_000)],
+            16_144,
+        ),
+        ("movie-box-untimed", after_movie_box, vec![], 4_096),
+    ] {
+        let bytes = [header, fragments.concat()].concat();
+        let result = stream(&format!("fragment-duration-{name}.m4a"), &bytes);
+        assert_eq!(result["duration_ts"], ticks, "{name}");
+    }
+}
+
+/// A gap between fragments lengthens the video, not the subtitles beside it.
+#[test]
+fn a_gap_in_the_video_does_not_lengthen_subtitles() {
+    let video = text_movie::TrackSpec::video(1, &[40, 40]);
+    let text = text_movie::text_sample(b"A", &[]);
+    let subtitles = text_movie::TrackSpec::tx3g(2, vec![(text.clone(), 1000), (text, 1500)]);
+    let mut bytes = text_movie::movie(&[video, subtitles]);
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let defaults = [1, 2].map(|id| full(b"trex", 0, 0, &u32s(&[id, 1, 40, 100, 0])));
+    bytes.extend(bx(b"mvex", &defaults.concat()));
+    let size = (bytes.len() - moov) as u32;
+    bytes[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+    bytes.extend(fragment(1, 3_920, &[(40, 100); 2], true));
+    let streams = streams("subtitles.mp4", &bytes);
+    assert_eq!(streams[0]["duration_ts"], 4_000);
+    assert_eq!(streams[1]["duration_ts"], 2_500);
 }
 
 #[test]

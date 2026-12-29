@@ -2250,7 +2250,7 @@ pub(super) fn stream(
             }
         } else {
             let own = if video || audio {
-                span.or_else(|| media_duration(movie, track))
+                span.or_else(|| media_duration(movie, track, whole_duration))
             } else {
                 span
             }?;
@@ -2483,12 +2483,20 @@ fn hdr_boxes(entry_boxes: &[coreav_isobmff::CodecConfig]) -> Option<Vec<SideData
     Some(out)
 }
 
-/// The durations of all samples of a track in a movie with fragments. With
-/// fragments only, the first of them decoded from a later time (`tfdt`), that
-/// start plus the samples' durations (the development set: 9 files whose
-/// duration differed now agree, none that agreed changed). A later jump of
-/// `tfdt` between fragments, which `ffprobe` follows, is not counted.
-fn whole_duration(track: &Track) -> Option<i64> {
+/// How long a track of a movie with fragments lasts: to the latest decode time
+/// at which its movie box's samples or one of its fragments end, whatever its
+/// edit list. Gaps between fragments count, as Chromium's recordings have them.
+fn whole_duration(movie: &Movie, track: &Track) -> Option<i64> {
+    let mut tracks = movie.tracks.iter().zip(movie.decode_ends());
+    let (_, end) = tracks.find(|(t, _)| t.stream_index == track.stream_index)?;
+    end.filter(|end| *end > 0 && track.sample_duration > 0)
+}
+
+/// What stands for [`whole_duration`] where `ffprobe` states a data or
+/// subtitle track's length: the durations of all samples, after the first
+/// fragment's `tfdt` when the movie box holds no samples. How far `ffprobe`
+/// stretches such a track in a file with a fragment for every frame is unknown.
+fn summed_duration(_: &Movie, track: &Track) -> Option<i64> {
     let samples = i64::try_from(track.sample_duration)
         .ok()
         .filter(|d| *d > 0)?;
@@ -2505,8 +2513,13 @@ fn whole_duration(track: &Track) -> Option<i64> {
 /// and repeats included, whatever their rate and order, each rounded to the
 /// nearest tick (crafted lists of 2 to 9 random entries); otherwise the
 /// probe's ([`Track::duration`], which the stream oracle checks, is what
-/// the edit list presents).
-fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
+/// the edit list presents). `whole` gives the duration of a track in fragments
+/// without an edit list.
+fn media_duration(
+    movie: &Movie,
+    track: &Track,
+    whole: fn(&Movie, &Track) -> Option<i64>,
+) -> Option<i64> {
     let edited = track.duration.and_then(crate::time::rounded);
     let header = i64::try_from(track.mdhd_duration).ok().filter(|d| *d > 0);
     let samples = i64::try_from(track.sample_duration).ok().filter(|d| *d > 0);
@@ -2514,7 +2527,7 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
         (coreav_isobmff::EditList::None, Some(samples)) if !movie.has_fragments() => {
             Some(header.map_or(samples, |h| h.min(samples)))
         }
-        (coreav_isobmff::EditList::None, Some(_)) => whole_duration(track),
+        (coreav_isobmff::EditList::None, Some(_)) => whole(movie, track),
         (_, Some(samples)) if !movie.has_fragments() && movie.timescale > 0 => {
             let den = edit_timescale(movie);
             let listed = track.edits.iter().try_fold(0u128, |sum, edit| {
@@ -2556,10 +2569,14 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
 fn stream_duration(movie: &Movie, track: &Track) -> Option<i64> {
     // Only an edit list without fragments states a duration of 0.
     let listed = !track.edits.is_empty() && !movie.has_fragments();
-    let own = media_duration(movie, track).filter(|d| *d > 0 || listed);
-    if !matches!(track.kind, TrackKind::Data | TrackKind::Subtitle)
-        || track.edit_list != coreav_isobmff::EditList::None
-    {
+    let timed = matches!(track.kind, TrackKind::Data | TrackKind::Subtitle);
+    let whole = if timed {
+        summed_duration
+    } else {
+        whole_duration
+    };
+    let own = media_duration(movie, track, whole).filter(|d| *d > 0 || listed);
+    if !timed || track.edit_list != coreav_isobmff::EditList::None {
         return own;
     }
     let longest = movie
@@ -2567,7 +2584,7 @@ fn stream_duration(movie: &Movie, track: &Track) -> Option<i64> {
         .iter()
         .filter_map(|t| {
             Some((
-                i128::from(media_duration(movie, t)?),
+                i128::from(media_duration(movie, t, whole)?),
                 i128::from(t.timescale.max(1)),
             ))
         })
@@ -3080,7 +3097,11 @@ fn printed_spans<S: Source>(
     if !movie.has_fragments() || !movie.tracks.iter().all(known) {
         return Ok([spans.to_vec(), spans.to_vec()]);
     }
-    let whole: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
+    let whole: Vec<_> = movie
+        .tracks
+        .iter()
+        .map(|track| whole_duration(movie, track))
+        .collect();
     let mut opened = whole.clone();
     if !movie.segment_indexes.is_empty() {
         let indexed = match indexed_durations(movie, source, limits) {

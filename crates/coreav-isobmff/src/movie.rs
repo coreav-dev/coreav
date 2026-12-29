@@ -739,6 +739,9 @@ pub struct Movie {
     /// read while it was in memory.
     pub(crate) inflated_gapless: Option<Option<ItunesGapless>>,
     pub(crate) first_fragment: Option<u64>,
+    /// For each track, once the fragments are scanned: where the last of them
+    /// ends decoding, and the latest end.
+    pub(crate) fragment_ends: Vec<Option<(i64, i64)>>,
     pub(crate) file_len: u64,
     /// Fragment defaults of every track, dropped ones included.
     pub(crate) all_trex: Vec<Trex>,
@@ -759,6 +762,17 @@ impl Movie {
     /// Its header durations then describe only the movie box samples.
     pub fn has_fragments(&self) -> bool {
         self.fragmented && self.first_fragment.is_some()
+    }
+
+    /// For each of [`Movie::tracks`], once [`Movie::scan_fragments`] has read
+    /// the fragments, the latest time at which the samples of the movie box or
+    /// of one of the fragments end decoding, in media ticks. A fragment starts
+    /// at its `tfdt`, else where the one before ends, so gaps and overlaps
+    /// between fragments count as they are. Empty before; `None` when a time
+    /// overflows.
+    pub fn decode_ends(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        let ends = self.fragment_ends.iter();
+        ends.map(|end| end.map(|(_, latest)| latest))
     }
 
     /// Offset of the first movie fragment's `moof` box, when the movie has
@@ -1146,6 +1160,11 @@ impl Movie {
         // that fragment has none), and whether it was seen.
         let mut starts: Vec<(bool, Option<i64>)> =
             crate::planning::filled(planning, (false, None), self.tracks.len(), 0)?;
+        // Where each track's last fragment ends decoding, and the latest end.
+        let mut ends = crate::planning::filled(planning, None, self.tracks.len(), 0)?;
+        for (end, track) in ends.iter_mut().zip(&self.tracks) {
+            *end = i64::try_from(track.stts_duration).ok().map(|e| (e, e));
+        }
         let mut bytes = crate::planning::filled(planning, Some(0u64), self.tracks.len(), 0)?;
         let mut first_totals: Vec<Option<SampleTotals>> =
             crate::planning::filled(planning, None, self.tracks.len(), 0)?;
@@ -1189,7 +1208,7 @@ impl Movie {
                     planning,
                 )?;
                 let boxes = Cell::new(0u64);
-                for (((((track, total), sum), first_offset), first_start), first_sum) in self
+                for ((((((track, total), sum), first_offset), first_start), first_sum), end) in self
                     .tracks
                     .iter()
                     .zip(totals.iter_mut())
@@ -1197,6 +1216,7 @@ impl Movie {
                     .zip(first_offsets.iter_mut())
                     .zip(starts.iter_mut())
                     .zip(first_totals.iter_mut())
+                    .zip(ends.iter_mut())
                 {
                     let Some(trex) = track.trex else { continue };
                     // A track whose media is in another file gets no
@@ -1228,6 +1248,14 @@ impl Movie {
                         .checked_add(duration)
                         .ok_or(Error::Overflow { offset: at })?;
                     total.1 = total.1.saturating_add(samples);
+                    if samples > 0 {
+                        *end = end.and_then(|(last, latest)| {
+                            let last = start
+                                .unwrap_or(last)
+                                .checked_add(i64::try_from(duration).ok()?)?;
+                            Some((last, latest.max(last)))
+                        });
+                    }
                     // Sum the sample sizes run by run, with the
                     // work accounting of packet iteration. Walking runs also
                     // advances data positions and decode times; when those
@@ -1373,6 +1401,7 @@ impl Movie {
             // the scan, which for a fragmented movie is unknown.
             finish_duration(track, self.timescale, true, !track.external_data, planning)?;
         }
+        self.fragment_ends = ends;
         Ok(())
     }
 }
@@ -1963,6 +1992,7 @@ fn parse_moov<S: Source>(
         compressed: false,
         inflated_gapless: None,
         first_fragment: None,
+        fragment_ends: Vec::new(),
         file_len: 0,
         all_trex: trex,
         tag_boxes,

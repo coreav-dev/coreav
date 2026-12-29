@@ -194,6 +194,17 @@ impl Writer {
                         .last()
                         .map(|f| f.prefix.clone())
                         .unwrap_or_default();
+                    // The list of a program's streams starts with the
+                    // separator, streams or not, after an entry or a
+                    // section of tags (found black box).
+                    if sid == Sid::ProgramStreams {
+                        if let Some(program) = self.stack.last_mut() {
+                            if program.items > 0 || program.elements > 0 {
+                                out.push(sep);
+                                program.items = 0;
+                            }
+                        }
+                    }
                 } else if (parent_array && !def.typed) || at_root {
                     frame.element = true;
                     if self.owner().is_some_and(|o| o.items > 0) {
