@@ -171,10 +171,7 @@ fn run(args: &[String]) -> Result<Value, String> {
     if max_memory.is_some() {
         worker.address_space = max_memory;
     }
-    let sandboxed = SandboxedBackend {
-        backend,
-        options: worker,
-    };
+    let sandboxed = SandboxedBackend::new(backend, worker);
     let native_backend = native_h264()?;
     let native_vp9_backend = native_vp9();
     let native_av1_backend = native_av1();
@@ -335,9 +332,9 @@ fn run_thumbnail(args: &[String]) -> Result<Value, String> {
         coreav_thumbnail::ImageFormat::Png
     };
     let program = std::env::current_exe().map_err(|e| e.to_string())?;
-    let sandboxed = SandboxedBackend {
+    let sandboxed = SandboxedBackend::new(
         backend,
-        options: WorkerOptions {
+        WorkerOptions {
             ffmpeg: (backend == WorkerBackend::Ffmpeg && !in_process)
                 .then(|| test_oracle::try_require().map(|oracle| oracle.ffmpeg().to_path_buf()))
                 .transpose()?,
@@ -346,7 +343,7 @@ fn run_thumbnail(args: &[String]) -> Result<Value, String> {
                 args: vec![coreav_worker::WORKER_ARG.into()],
             })
         },
-    };
+    );
     let in_process_backend = in_process_dav1d_backend()?;
     let backends: [&dyn Backend; 1] = if in_process {
         if backend != WorkerBackend::Dav1d {

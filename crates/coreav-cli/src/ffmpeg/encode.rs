@@ -584,6 +584,7 @@ pub fn request(
         threads,
         timeout: super::ENCODE_LIMIT.as_secs(),
         strict_safe,
+        reported: Some(command.reported.clone()),
     })
 }
 

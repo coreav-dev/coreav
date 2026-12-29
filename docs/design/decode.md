@@ -634,7 +634,7 @@ untrusted file, and the decoder is chosen by name, so a hostile file
 cannot steer FFmpeg to a decoder that is not allowlisted. The command is
 fixed:
 
-    ffmpeg -nostdin -hide_banner -nostats -loglevel info -max_alloc <bytes>
+    ffmpeg -nostdin -hide_banner -nostats -loglevel repeat+level+info -max_alloc <bytes>
       [-threads <n>] [-strict 1]
       -flags unaligned -protocol_whitelist pipe -nofind_stream_info -copyts
       -f matroska -c:v <decoder> -i pipe:0
@@ -685,6 +685,16 @@ fixed:
   reference, the frame is not wanted) has its frame read from the pipe
   into a scratch buffer and dropped, not copied to shared memory and the
   parent.
+- `-loglevel repeat+level+info` tags each line with its level. An error in a
+  context of the decoder (`[h264 @ ...]`, `[dec:h264 @ ...]`) is one of the
+  source that the decoder went on after. The worker sends it to the parent,
+  before the next frame, in a `DecodeErrors` message. The errors of FFmpeg's
+  demuxer, filters and output are about the pipes between CoreAV and FFmpeg,
+  so they are only kept for the report of a failure, as the other lines are.
+  The text may repeat bytes of the source, and the worker may be compromised:
+  worker and parent each keep 5 lines of at most 240 printable ASCII
+  characters and count the rest. `SandboxedBackend::errors` holds them.
+  The text of a failed decode goes through the same filter in the parent.
 
 Rejected: elementary streams per codec (Annex B for H.264 and HEVC, IVF
 for VP8, VP9 and AV1): one format per codec, timestamps lost, and no form

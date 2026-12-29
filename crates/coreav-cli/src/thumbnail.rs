@@ -278,26 +278,17 @@ pub(crate) fn backends(
         #[cfg(feature = "dav1d")]
         out.push_sandboxed(
             strict_safe,
-            SandboxedBackend {
-                backend: WorkerBackend::Dav1d,
-                options: options.clone(),
-            },
+            SandboxedBackend::new(WorkerBackend::Dav1d, options.clone()),
         );
         #[cfg(feature = "libvpx")]
         out.push_sandboxed(
             strict_safe,
-            SandboxedBackend {
-                backend: WorkerBackend::Libvpx,
-                options: options.clone(),
-            },
+            SandboxedBackend::new(WorkerBackend::Libvpx, options.clone()),
         );
         #[cfg(feature = "ffmpeg-fallback")]
         out.push_ffmpeg(
             strict_safe,
-            SandboxedBackend {
-                backend: WorkerBackend::Ffmpeg,
-                options,
-            },
+            SandboxedBackend::new(WorkerBackend::Ffmpeg, options),
         );
     }
     out

@@ -1249,6 +1249,7 @@ fn run_transcode(
         threads: args.threads,
         timeout: args.timeout,
         strict_safe,
+        reported: None,
     };
     if args.output.as_os_str() == "-" {
         return usage("the output must be a file: the MP4 is written with its movie box first");

@@ -48,6 +48,8 @@ pub(super) fn run(
             encode(Command {
                 output: path.to_str().ok_or_else(unnameable)?.to_owned(),
                 overwrite: Overwrite::No,
+                // The HLS output's own run prints them.
+                errors: false,
                 encoding: Encoding {
                     exact_rate: true,
                     ..command.encoding.clone()

@@ -125,7 +125,7 @@ fn depth_le(s: &str) -> Option<u8> {
 pub fn parse_line(line: &str) -> Option<Result<FrameInfo, String>> {
     let body = line.strip_prefix("[Parsed_showinfo_0 @ ")?;
     let (_, rest) = body.split_once("] ")?;
-    let rest = rest.trim_start();
+    let rest = rest.strip_prefix("[info] ").unwrap_or(rest).trim_start();
     if !rest.starts_with("n:") {
         return None;
     }
@@ -186,6 +186,65 @@ fn parse_fields(rest: &str) -> Result<FrameInfo, String> {
     })
 }
 
+/// A line of FFmpeg's log at `-loglevel level`: `[h264 @ 0x...] [error]
+/// text`, with any number of contexts before the level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogLine<'a> {
+    /// The contexts, each with the space after it.
+    pub contexts: &'a str,
+    /// The level, where the line states one.
+    pub level: Option<&'a str>,
+    /// The message.
+    pub text: &'a str,
+}
+
+impl<'a> LogLine<'a> {
+    /// Splits `line`. A line without a level is all text.
+    pub fn parse(line: &'a str) -> Self {
+        const LEVELS: [&str; 8] = [
+            "panic", "fatal", "error", "warning", "info", "verbose", "debug", "trace",
+        ];
+        let mut rest = line;
+        while let Some((bracket, after)) = rest
+            .strip_prefix('[')
+            .and_then(|inner| inner.split_once("] "))
+        {
+            if LEVELS.contains(&bracket) {
+                let contexts = line.len() - rest.len();
+                return Self {
+                    contexts: line.get(..contexts).unwrap_or(""),
+                    level: Some(bracket),
+                    text: after,
+                };
+            }
+            if !bracket.contains(" @ ") {
+                break;
+            }
+            rest = after;
+        }
+        Self {
+            contexts: "",
+            level: None,
+            text: line,
+        }
+    }
+
+    /// The error this line reports of the decoder that FFmpeg names
+    /// `decoder`, without the addresses of its contexts. FFmpeg's other
+    /// parts read what CoreAV writes and write what CoreAV reads, so their
+    /// errors say nothing about the source.
+    pub fn decode_error(&self, decoder: &str) -> Option<String> {
+        if !matches!(self.level, Some("panic" | "fatal" | "error")) {
+            return None;
+        }
+        self.contexts
+            .split('[')
+            .filter_map(|context| context.split_once(" @ "))
+            .any(|(name, _)| name.strip_prefix("dec:").unwrap_or(name) == decoder)
+            .then(|| format!("[{decoder}] {}", self.text.trim()))
+    }
+}
+
 /// At most `max` bytes of `s`, cut at a character boundary.
 pub fn truncate(s: &str, max: usize) -> &str {
     let mut end = s.len().min(max);
@@ -225,6 +284,45 @@ mod tests {
         assert!(matches!(parse_line(odd), Some(Err(_))));
         let bad = "[Parsed_showinfo_0 @ 0x1] n: 1 pts: x fmt:yuv420p s:2x2";
         assert!(matches!(parse_line(bad), Some(Err(_))));
+    }
+
+    #[test]
+    fn frame_lines_with_a_level() {
+        let line = "[Parsed_showinfo_0 @ 0x11a904710] [info] n:   1 pts:    640 pts_time:0.64    duration:     40 duration_time:0.04    fmt:yuv420p cl:unspecified sar:1/1 s:64x64 i:P iskey:0 type:P ";
+        let info = parse_line(line).expect("frame line").expect("parses");
+        assert_eq!((info.n, info.pts, info.width), (1, 640, 64));
+        let config = "[Parsed_showinfo_0 @ 0x11a904710] [info] config in time_base: 1/1000";
+        assert!(parse_line(config).is_none());
+    }
+
+    #[test]
+    fn only_errors_of_the_decoder_are_decode_errors() {
+        let error = |line| LogLine::parse(line).decode_error("h264");
+        assert_eq!(
+            error("[h264 @ 0x12] [error] left block unavailable\n").as_deref(),
+            Some("[h264] left block unavailable")
+        );
+        assert_eq!(
+            error("[vist#0:0/h264 @ 0x1] [dec:h264 @ 0x2] [error] Decoding error: [x] y")
+                .as_deref(),
+            Some("[h264] Decoding error: [x] y")
+        );
+        for other in [
+            "[h264 @ 0x12] [warning] Increasing reorder buffer to 2",
+            "[h264 @ 0x12] left block unavailable",
+            "[matroska,webm @ 0x12] [error] File ended prematurely",
+            "[rawvideo @ 0x12] [error] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 3 >= 3",
+            "[error] Error opening input files",
+            "[h264] [error] no address",
+            "",
+        ] {
+            assert_eq!(error(other), None, "{other}");
+        }
+        let line = LogLine::parse("[a @ 0x1] [b @ 0x2] [fatal] text [error] more");
+        assert_eq!(
+            (line.contexts, line.level, line.text),
+            ("[a @ 0x1] [b @ 0x2] ", Some("fatal"), "text [error] more")
+        );
     }
 
     #[test]

@@ -18,7 +18,9 @@ use std::time::Instant;
 
 #[cfg(target_os = "linux")]
 use coreav_decode::{BufferLease, SharedFrame};
-use coreav_decode::{Decoder, DecoderInfo, Error, ErrorKind, Packet, PictureAllocator};
+use coreav_decode::{
+    Decoder, DecoderInfo, Error, ErrorKind, Packet, PictureAllocator, SharedDecodeErrors,
+};
 use coreav_frame::{ColorInfo, Picture, PixelFormat};
 
 #[cfg(target_os = "linux")]
@@ -265,7 +267,8 @@ enum Hosted {
     Dav1d(Box<coreav_backend_dav1d::Dav1dDecoder>),
     #[cfg(feature = "libvpx")]
     Libvpx(Box<coreav_backend_libvpx::LibvpxDecoder>),
-    Frames(Box<dyn Decoder>),
+    /// A decoder and the errors it reports while it goes on.
+    Frames(Box<dyn Decoder>, SharedDecodeErrors),
 }
 
 impl Hosted {
@@ -275,7 +278,7 @@ impl Hosted {
             Self::Dav1d(decoder) => decoder.info(),
             #[cfg(feature = "libvpx")]
             Self::Libvpx(decoder) => decoder.info(),
-            Self::Frames(decoder) => decoder.info(),
+            Self::Frames(decoder, _) => decoder.info(),
         }
     }
 
@@ -293,7 +296,7 @@ impl Hosted {
             Self::Libvpx(decoder) => decoder.send_packet_lending(packet, &mut |frame| {
                 output.emit(frame, Some(frame.pts), frame.color, out)
             }),
-            Self::Frames(decoder) => decoder.send_packet(packet),
+            Self::Frames(decoder, _) => decoder.send_packet(packet),
         }
     }
 
@@ -303,11 +306,11 @@ impl Hosted {
             Self::Dav1d(decoder) => decoder.send_eof(),
             #[cfg(feature = "libvpx")]
             Self::Libvpx(decoder) => decoder.send_eof(),
-            Self::Frames(decoder) => decoder.send_eof(),
+            Self::Frames(decoder, _) => decoder.send_eof(),
         }
     }
 
-    /// Sends on the frames the backend has ready.
+    /// Sends on the frames the backend has ready and the errors it reported.
     fn drain(&mut self, output: &mut Output, out: &mut impl Write) -> Result<(), Error> {
         #[cfg(feature = "dav1d")]
         if let Self::Dav1d(decoder) = self {
@@ -316,19 +319,36 @@ impl Hosted {
             })? {}
             return Ok(());
         }
-        let decoder: &mut dyn Decoder = match self {
+        let (decoder, errors): (&mut dyn Decoder, Option<&SharedDecodeErrors>) = match self {
             #[cfg(feature = "dav1d")]
-            Self::Dav1d(decoder) => decoder.as_mut(),
+            Self::Dav1d(decoder) => (decoder.as_mut(), None),
             #[cfg(feature = "libvpx")]
-            Self::Libvpx(decoder) => decoder.as_mut(),
-            Self::Frames(decoder) => decoder.as_mut(),
+            Self::Libvpx(decoder) => (decoder.as_mut(), None),
+            Self::Frames(decoder, errors) => (decoder.as_mut(), Some(errors)),
         };
+        // The errors before a frame go before it: the parent may want no
+        // frame after it.
         while let Some(frame) = decoder.receive_frame()? {
+            send_errors(errors, out)?;
             let picture = frame.to_cpu()?;
             output.emit(picture.as_ref(), frame.pts, frame.color, out)?;
         }
-        Ok(())
+        send_errors(errors, out)
     }
+}
+
+/// Sends on the errors the decoder reported since the last call.
+fn send_errors(errors: Option<&SharedDecodeErrors>, out: &mut impl Write) -> Result<(), Error> {
+    let errors = errors
+        .and_then(|errors| errors.lock().ok())
+        .map(|mut errors| std::mem::take(&mut *errors))
+        .unwrap_or_default();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    WorkerMessage::DecodeErrors(errors)
+        .write(out)
+        .map_err(io_error)
 }
 
 /// A frame the worker sends, which it writes with its planes packed.
@@ -671,14 +691,16 @@ impl Output {
 
 fn make_decoder(open: &Open, allocator: Option<PictureAllocator>) -> Result<Hosted, Error> {
     match open.backend {
-        WorkerBackend::Ffmpeg => ffmpeg_decoder(open).map(Hosted::Frames),
+        WorkerBackend::Ffmpeg => {
+            ffmpeg_decoder(open).map(|(decoder, errors)| Hosted::Frames(decoder, errors))
+        }
         WorkerBackend::Dav1d => dav1d_decoder(open, allocator),
         WorkerBackend::Libvpx => libvpx_decoder(open, allocator),
     }
 }
 
 #[cfg(feature = "ffmpeg")]
-fn ffmpeg_decoder(open: &Open) -> Result<Box<dyn Decoder>, Error> {
+fn ffmpeg_decoder(open: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors), Error> {
     use coreav_backend_ffmpeg::{FfmpegDecoder, FfmpegOptions};
     let program = open
         .ffmpeg
@@ -688,15 +710,13 @@ fn ffmpeg_decoder(open: &Open) -> Result<Box<dyn Decoder>, Error> {
         program: program.into(),
         threads: (open.threads > 0).then_some(open.threads),
     };
-    Ok(Box::new(FfmpegDecoder::open(
-        &options,
-        &open.stream,
-        &open.limits,
-    )?))
+    let decoder = FfmpegDecoder::open(&options, &open.stream, &open.limits)?;
+    let errors = decoder.errors();
+    Ok((Box::new(decoder), errors))
 }
 
 #[cfg(not(feature = "ffmpeg"))]
-fn ffmpeg_decoder(_: &Open) -> Result<Box<dyn Decoder>, Error> {
+fn ffmpeg_decoder(_: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors), Error> {
     Err(Error::new(
         ErrorKind::Unsupported,
         "this worker was built without the FFmpeg fallback",
