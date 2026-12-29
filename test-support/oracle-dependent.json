@@ -120,6 +120,7 @@
     "a_concat_turns_every_input_as_the_first",
     "a_copy_through_matroska_and_back_keeps_the_turn",
     "a_movie_matrix_of_zeros_leaves_the_track_as_it_is",
+    "a_size_asked_for_is_that_of_the_turned_picture",
     "a_turned_stereo_or_spherical_track_goes_to_matroska_through_the_fallback",
     "copies_turn_the_picture_as_the_pinned_ffmpeg_does",
     "coreavs_own_commands_keep_the_turn_of_the_movie_header",

@@ -333,6 +333,36 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
     }
 }
 
+/// A sample entry may state fewer rows than the video stream, here by more
+/// than FFmpeg cuts off.
+#[test]
+#[cfg(feature = "native-h264")]
+fn a_size_asked_for_is_that_of_the_turned_picture() {
+    let scratch = Scratch::new("asked");
+    let dir = &scratch.0;
+    let mut source = source(dir);
+    let entry = (0..source.len() - 4)
+        .find(|at| &source[*at..*at + 4] == b"avc1" && source[*at + 4..*at + 10] == [0; 6])
+        .unwrap();
+    source[entry + 30..entry + 32].copy_from_slice(&32_u16.to_be_bytes());
+    for matrix in [TURN_90, TURN_180, MIRROR] {
+        std::fs::write(dir.join("in.mp4"), turned(&source, matrix, IDENTITY_MATRIX)).unwrap();
+        for size in ["64x32", "64x48"] {
+            let args = |out| ["-i", "in.mp4", "-t", "0.4", "-s", size, out];
+            oracle(dir, &args("theirs.mp4"));
+            let done = encode(dir, &args("ours.mp4"));
+            let case = format!("{matrix:?}, {size}");
+            assert!(
+                done.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            let (ours, theirs) = (stated(dir, "ours.mp4"), stated(dir, "theirs.mp4"));
+            assert_eq!(ours, theirs, "{case}");
+        }
+    }
+}
+
 #[test]
 #[cfg(feature = "native-h264")]
 fn encodes_leave_other_angles_of_the_track_to_the_fallback() {

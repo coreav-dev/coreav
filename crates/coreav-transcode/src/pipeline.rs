@@ -1057,7 +1057,6 @@ fn execute<S: Source, W: Write>(
     let native = opened.decoder.info().backend == BackendKind::Native;
     let asked = options
         .asked_size
-        .filter(|_| !orientation.swaps_sides())
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
     let decoder = video.cut(&mut source, opened.decoder, asked);
     #[cfg(not(feature = "av1-measurement"))]
@@ -2630,7 +2629,7 @@ impl Run<'_> {
         let (width, height) = (frame.width(), frame.height());
         // A size asked for is that of the turned picture.
         let turned_to = (self.options.frame_size.or(self.options.asked_size))
-            .filter(|_| self.orientation.swaps_sides())
+            .filter(|_| !self.orientation.is_upright())
             .filter(|asked| *asked != (width, height));
         if turned_to.is_none()
             && (self.options.frame_size).is_some_and(|wanted| wanted != (width, height))
