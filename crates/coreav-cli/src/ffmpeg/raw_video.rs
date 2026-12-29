@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use coreav_frame::Picture;
-use coreav_thumbnail::{PngImage, PngReader};
+use coreav_thumbnail::{PngImage, decode_png};
 use coreav_transcode::encoder::FrameRate;
 use coreav_transcode::{Frames, Idle, RawFrames, RawSummary, RawVideo};
 
@@ -191,7 +191,7 @@ fn encode_files(
         path: frames.path().ok_or_else(gone)?,
         most: MAX_PNG,
     };
-    let first = file.read(&mut PngReader::default())?.ok_or_else(gone)?;
+    let first = file.read()?.ok_or_else(gone)?;
     frames.size = (first.picture.width(), first.picture.height());
     if first.picture.height() < LEAST_ROWS {
         return Err(Refusal::not_native("PNG files of less than 12 rows").into());
@@ -299,6 +299,16 @@ impl Sequence {
         })
     }
 
+    fn pixels(&self) -> u64 {
+        u64::from(self.size.0) * u64::from(self.size.1)
+    }
+
+    /// The bytes of the samples and of the converted picture, which takes less
+    /// than 2 bytes a pixel.
+    fn made_bytes(&self) -> u64 {
+        6 * self.pixels()
+    }
+
     /// The path of the next file, or nothing after the last.
     fn path(&mut self) -> Option<String> {
         let number = self.number;
@@ -315,7 +325,7 @@ struct PngFile {
 
 impl PngFile {
     /// Reads the file, or nothing when it is gone.
-    fn read(&self, reader: &mut PngReader) -> Result<Option<PngImage>, Refusal> {
+    fn read(&self) -> Result<Option<PngImage>, Refusal> {
         let found = match std::fs::metadata(&self.path) {
             Ok(found) => found,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -326,9 +336,9 @@ impl PngFile {
                 "a PNG file that is not a regular file of up to 512 MiB",
             ));
         }
-        let bytes = std::fs::read(&self.path)
+        let mut bytes = std::fs::read(&self.path)
             .map_err(|_| Refusal::not_native("a PNG file that cannot be read"))?;
-        let image = reader.read(&bytes, self.most);
+        let image = decode_png(&mut bytes, self.most);
         image.map(Some).map_err(Refusal::not_native)
     }
 }
@@ -336,23 +346,25 @@ impl PngFile {
 impl Frames for Sequence {
     type Job = PngFile;
     type Made = Result<Option<Picture>, Refusal>;
-    type Worker = PngReader;
 
     fn take(&mut self, _: &mut Idle<'_>) -> std::io::Result<Option<(PngFile, u64)>> {
         let path = self.path().filter(|_| !interrupt::requested());
         Ok(path.map(|path| {
-            let pixels = u64::from(self.size.0) * u64::from(self.size.1);
             let file = std::fs::metadata(&path).map_or(0, |found| found.len());
-            let most = 4 * pixels;
-            // The compressed samples are kept beside the file. The converted
-            // picture takes less than 2 bytes a pixel.
-            let bytes = file.saturating_mul(2).saturating_add(most + 2 * pixels);
-            (PngFile { path, most }, bytes)
+            let most = 4 * self.pixels();
+            (
+                PngFile { path, most },
+                file.saturating_add(self.made_bytes()),
+            )
         }))
     }
 
-    fn make(reader: &mut PngReader, file: PngFile) -> Self::Made {
-        let image = file.read(reader)?;
+    fn usual_bytes(&self) -> Option<u64> {
+        Some(self.made_bytes())
+    }
+
+    fn make(file: PngFile) -> Self::Made {
+        let image = file.read()?;
         image.as_ref().map(converted).transpose()
     }
 

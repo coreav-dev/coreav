@@ -70,7 +70,7 @@ pub use color::frame_color;
 pub use image::{BuiltinEncoder, ImageEncoder, ImageFormat};
 pub use png::encode as encode_png;
 pub use png::encode_with_aspect as encode_png_with_aspect;
-pub use png_read::{PngImage, PngReader};
+pub use png_read::{PngImage, decode_png};
 use select::{Choice, Sample};
 pub use starts::Start;
 

@@ -69,84 +69,84 @@ fn square(data: &[u8]) -> Result<bool, &'static str> {
     Ok(true)
 }
 
-/// Reads PNG files one after the other. The memory of a picture is used again
-/// once the picture is dropped.
-#[derive(Debug, Default)]
-pub struct PngReader {
-    /// The rows of the last file, each led by its filter type.
-    rows: Arc<Vec<u8>>,
-    compressed: Vec<u8>,
+/// Reads a whole PNG file whose samples take at most `max_bytes`, or says why
+/// it is not taken. Checksums of chunks are not compared. The compressed
+/// samples are joined in `bytes`, so that they take no memory of their own.
+pub fn decode_png(bytes: &mut [u8], max_bytes: u64) -> Result<PngImage, &'static str> {
+    let (header, square) = chunks(bytes, max_bytes)?;
+    let picture = samples(joined(bytes), &header).ok_or("a damaged PNG file")?;
+    Ok(PngImage { picture, square })
 }
 
-impl PngReader {
-    /// Reads a whole PNG file whose samples take at most `max_bytes`, or says
-    /// why it is not taken. Checksums of chunks are not compared.
-    pub fn read(&mut self, bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
-        self.compressed.clear();
-        let (header, square) = chunks(bytes, max_bytes, &mut self.compressed)?;
-        let picture = self.samples(&header).ok_or("a damaged PNG file")?;
-        Ok(PngImage { picture, square })
-    }
-
-    fn samples(&mut self, header: &Header) -> Option<Picture> {
-        let width = usize::try_from(header.width).ok()?;
-        let height = usize::try_from(header.height).ok()?;
-        let row = width.checked_mul(header.step)?;
-        let line = row.checked_add(1)?;
-        let size = line.checked_mul(height)?;
-        if Arc::get_mut(&mut self.rows).is_none() {
-            self.rows = Arc::default();
-        }
-        let rows = Arc::get_mut(&mut self.rows)?;
-        rows.resize(size, 0);
-        let stream = std::iter::once(self.compressed.as_slice());
-        let read = miniz_oxide::inflate::decompress_slice_iter_to_slice(rows, stream, true, false);
-        if read != Ok(size) {
-            return None;
-        }
-        let first = vec![0; row];
-        let mut previous: &[u8] = &first;
-        for line in rows.chunks_exact_mut(line) {
-            let (filter, line) = line.split_first_mut()?;
-            restore(*filter, line, previous, header.step)?;
-            previous = line;
-        }
-        let format = if header.step == 3 {
-            PixelFormat::Rgb24
-        } else {
-            PixelFormat::Rgba
-        };
-        let planes = vec![Plane::shared(self.rows.clone(), 1..size, line)];
-        Picture::new(header.width, header.height, format, planes).ok()
-    }
+/// The type and the data of the first chunk, and what follows it.
+fn split_chunk(bytes: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let length = usize::try_from(word(bytes, 0)?).ok()?;
+    let end = length.checked_add(8)?;
+    let (kind, data) = bytes.get(4..end)?.split_at_checked(4)?;
+    Some((kind, data, bytes.get(end..)?.get(4..)?))
 }
 
-/// Reads all chunks, puts the compressed samples into `compressed`, and
-/// returns the header and whether the file states square pixels.
-fn chunks(
-    bytes: &[u8],
-    max_bytes: u64,
-    compressed: &mut Vec<u8>,
-) -> Result<(Header, bool), &'static str> {
+/// Moves the data of all `IDAT` chunks to the start.
+fn joined(bytes: &mut [u8]) -> &[u8] {
+    let (mut at, mut end) = (SIGNATURE.len(), 0);
+    while let Some((kind, data, _)) = bytes.get(at..).and_then(split_chunk) {
+        let (samples, start) = (kind == b"IDAT", at + 8);
+        at = start + data.len();
+        if samples {
+            bytes.copy_within(start..at, end);
+            end += at - start;
+        }
+        at += 4;
+    }
+    bytes.get(..end).unwrap_or_default()
+}
+
+fn samples(compressed: &[u8], header: &Header) -> Option<Picture> {
+    let width = usize::try_from(header.width).ok()?;
+    let height = usize::try_from(header.height).ok()?;
+    let row = width.checked_mul(header.step)?;
+    let line = row.checked_add(1)?;
+    let size = line.checked_mul(height)?;
+    let stream = std::iter::once(compressed);
+    let mut rows = vec![0; size];
+    let read = miniz_oxide::inflate::decompress_slice_iter_to_slice(&mut rows, stream, true, false);
+    if read != Ok(size) {
+        return None;
+    }
+    let first = vec![0; row];
+    let mut previous: &[u8] = &first;
+    for line in rows.chunks_exact_mut(line) {
+        let (filter, line) = line.split_first_mut()?;
+        restore(*filter, line, previous, header.step)?;
+        previous = line;
+    }
+    let format = if header.step == 3 {
+        PixelFormat::Rgb24
+    } else {
+        PixelFormat::Rgba
+    };
+    let planes = vec![Plane::shared(Arc::new(rows), 1..size, line)];
+    Picture::new(header.width, header.height, format, planes).ok()
+}
+
+/// Checks all chunks, and returns the header and whether the file states
+/// square pixels.
+fn chunks(bytes: &[u8], max_bytes: u64) -> Result<(Header, bool), &'static str> {
     let cut = "a damaged PNG file";
     let mut rest = bytes
         .strip_prefix(&SIGNATURE)
         .ok_or("a file that is not PNG")?;
     let mut found: Option<Header> = None;
     let mut stated = None;
+    let mut compressed = false;
     let header = loop {
-        let length = word(rest, 0)
-            .and_then(|length| usize::try_from(length).ok())
-            .ok_or(cut)?;
-        let kind = rest.get(4..8).ok_or(cut)?;
-        let end = length.checked_add(8).ok_or(cut)?;
-        let data = rest.get(8..end).ok_or(cut)?;
-        rest = rest.get(end..).and_then(|r| r.get(4..)).ok_or(cut)?;
+        let (kind, data, following) = split_chunk(rest).ok_or(cut)?;
+        rest = following;
         match (kind, &found) {
             (b"IHDR", None) => found = Some(header(data)?),
             (b"IHDR", Some(_)) | (_, None) => return Err(cut),
-            (b"IDAT", _) => compressed.extend_from_slice(data),
-            (b"pHYs", _) if compressed.is_empty() && stated.is_none() => {
+            (b"IDAT", _) => compressed |= !data.is_empty(),
+            (b"pHYs", _) if !compressed && stated.is_none() => {
                 stated = Some(square(data)?);
             }
             // FFmpeg reads an orientation from such text.
@@ -231,10 +231,10 @@ mod tests {
     const LIMIT: u64 = 1 << 20;
 
     fn decode(bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
-        PngReader::default().read(bytes, max_bytes)
+        decode_png(&mut bytes.to_vec(), max_bytes)
     }
 
-    /// A PNG file of `rows`, each led by its filter type, with `extra` chunks
+    /// A PNG file of `rows`, each led by its filter type, with other chunks
     /// before and after the samples.
     fn file(
         size: (u32, u32),
@@ -243,6 +243,18 @@ mod tests {
         rows: &[u8],
         after: &[(&[u8; 4], &[u8])],
     ) -> Vec<u8> {
+        split_file(size, kind, before, rows, after, 9)
+    }
+
+    /// The same with `part` bytes of samples in a chunk.
+    fn split_file(
+        size: (u32, u32),
+        kind: [u8; 5],
+        before: &[(&[u8; 4], &[u8])],
+        rows: &[u8],
+        after: &[(&[u8; 4], &[u8])],
+        part: usize,
+    ) -> Vec<u8> {
         let mut out = SIGNATURE.to_vec();
         let sides = [size.0.to_be_bytes(), size.1.to_be_bytes()].concat();
         chunk(&mut out, b"IHDR", &[&sides, &kind[..]].concat());
@@ -250,7 +262,7 @@ mod tests {
             .iter()
             .for_each(|(kind, data)| chunk(&mut out, kind, data));
         let data = miniz_oxide::deflate::compress_to_vec_zlib(rows, 6);
-        data.chunks(9)
+        data.chunks(part)
             .for_each(|part| chunk(&mut out, b"IDAT", part));
         after
             .iter()
@@ -296,6 +308,20 @@ mod tests {
         }
     }
 
+    /// Also between the last sample and the checksum that follows it.
+    #[test]
+    fn samples_can_be_split_anywhere() {
+        let rows: Vec<u8> = (0..14)
+            .map(|n| if n % 7 == 0 { 0 } else { n * 17 })
+            .collect();
+        for part in 1..40 {
+            let bytes = split_file((2, 2), RGB, &[(b"tEXt", b"a")], &rows, &[], part);
+            let picture = decode(&bytes, LIMIT).unwrap().picture;
+            assert_eq!(picture.row(0, 0).unwrap(), &rows[1..7], "{part}");
+            assert_eq!(picture.row(0, 1).unwrap(), &rows[8..], "{part}");
+        }
+    }
+
     #[test]
     fn the_predictor_is_that_of_the_specification() {
         for a in 0..=255 {
@@ -326,27 +352,6 @@ mod tests {
             let mut packed = Vec::new();
             read.picture.write_packed(&mut packed).unwrap();
             assert_eq!(packed, samples);
-        }
-    }
-
-    /// Also after a larger file, and while an earlier picture is still kept.
-    #[test]
-    fn one_reader_reads_files_of_any_size() {
-        let mut reader = PngReader::default();
-        let mut kept = Vec::new();
-        for (size, fill) in [((9, 7), 1), ((2, 1), 2), ((2, 1), 3), ((5, 9), 4)] {
-            let line = [&[0][..], &vec![fill; size.0 as usize * 3]].concat();
-            let rows = line.repeat(size.1 as usize);
-            let bytes = file(size, RGB, &[], &rows, &[]);
-            let picture = reader.read(&bytes, LIMIT).unwrap().picture;
-            assert_eq!((picture.width(), picture.height()), size);
-            if fill != 2 {
-                kept.push((picture, fill));
-            }
-            assert!(reader.read(&bytes[..bytes.len() - 13], LIMIT).is_err());
-        }
-        for (picture, fill) in kept {
-            assert!(picture.rows(0).flatten().all(|sample| *sample == fill));
         }
     }
 

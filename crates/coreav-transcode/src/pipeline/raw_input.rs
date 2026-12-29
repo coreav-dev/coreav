@@ -125,10 +125,14 @@ impl<'a> RawFrames<'a> {
     }
 }
 
+/// The bytes of a frame and of the converted picture, which takes half as much.
+fn with_converted(frame: u64) -> u64 {
+    frame.saturating_add(frame / 2)
+}
+
 impl Frames for RawFrames<'_> {
     type Job = (RawVideo, Vec<u8>);
     type Made = (Result<Picture, FrameError>, Option<Vec<u8>>);
-    type Worker = ();
 
     fn take(&mut self, idle: &mut Idle<'_>) -> std::io::Result<Option<(Self::Job, u64)>> {
         let size = self.video.frame_bytes().ok_or(IoKind::InvalidInput)?;
@@ -147,16 +151,16 @@ impl Frames for RawFrames<'_> {
                 Err(error) => return Err(error),
             }
         }
-        // The converted picture takes half as much.
-        let bytes = u64::try_from(size).unwrap_or(u64::MAX);
-        Ok(Some(((self.video, frame), bytes.saturating_add(bytes / 2))))
+        let bytes = u64::try_from(size).map_or(u64::MAX, with_converted);
+        Ok(Some(((self.video, frame), bytes)))
     }
 
-    fn live(&self) -> bool {
-        self.live
+    fn usual_bytes(&self) -> Option<u64> {
+        let frame = self.video.frame_bytes().filter(|_| !self.live)?;
+        u64::try_from(frame).ok().map(with_converted)
     }
 
-    fn make((): &mut (), (video, frame): Self::Job) -> Self::Made {
+    fn make((video, frame): Self::Job) -> Self::Made {
         let (size, frame) = (frame.len(), Arc::new(frame));
         let stride = PixelFormat::Rgb24.row_bytes(0, video.width, video.height);
         let plane = Plane::shared(frame.clone(), 0..size, stride.unwrap_or_default());
