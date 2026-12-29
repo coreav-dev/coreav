@@ -1092,9 +1092,6 @@ struct Exit {
     /// It exited by itself, before any kill; otherwise the keeper killed it
     /// (the deadline, an error, a drop).
     by_itself: bool,
-    /// The keeper killed it because its limit was reached. Output that is
-    /// still on its way can start the time again after that.
-    late: bool,
 }
 
 /// State the caller and the threads share.
@@ -1104,7 +1101,8 @@ struct Shared {
     /// Signalled when a frame is queued or taken, the queue stops, or the
     /// encoder's exit is known.
     changed: Condvar,
-    /// The first failure a thread saw (the sink's error).
+    /// Why the encode ends: the sink's error or the limit, whichever came
+    /// first.
     failure: Mutex<Option<Error>>,
     /// The tail of the encoder's standard error.
     stderr: Mutex<Vec<u8>>,
@@ -1150,6 +1148,8 @@ impl Queue {
 }
 
 impl Shared {
+    /// Records why the encode ends. The first cause stays: what a killed encoder
+    /// or its output does later says nothing about the source.
     fn record(&self, error: Error) {
         if let Ok(mut failure) = self.failure.lock() {
             failure.get_or_insert(error);
@@ -1769,7 +1769,7 @@ impl<S: Sink> Process<S> {
             let limit = limit.clone();
             let started = spawn_thread("coreav-encoder-keeper", move || {
                 if let Some(child) = kept.lock().ok().and_then(|mut c| c.take()) {
-                    keep(child, &limit, &orders, &shared);
+                    keep(child, name, &limit, &orders, &shared);
                 }
             });
             if let Err(e) = started {
@@ -1930,12 +1930,10 @@ impl<S: Sink> Process<S> {
             Some(Exit {
                 status: Some(status),
                 by_itself: true,
-                ..
             }) => status,
             Some(Exit {
                 status: None,
                 by_itself: true,
-                ..
             }) => {
                 return Err(self.fail(Error::new(
                     ErrorKind::Backend,
@@ -1953,7 +1951,7 @@ impl<S: Sink> Process<S> {
             .stderr_done
             .recv_timeout(REPORT_PATIENCE.min(self.shared.left(&self.limit)));
         if let Some(e) = self.shared.failure() {
-            return Err(e);
+            return Err(self.fail(e));
         }
         let (sink, read) = match outcome {
             Ok(outcome) => outcome,
@@ -1999,10 +1997,16 @@ impl<S: Sink> Process<S> {
     }
 
     /// Ends the encode with `error`: stops the writer, kills the encoder,
-    /// and adds how it ended and the end of its messages. A failure a
-    /// thread saw first (the sink's error) wins, then the encoder's own
-    /// failing exit.
+    /// and adds how it ended and the end of its messages. The recorded cause
+    /// wins (the sink's error or the limit), then the encoder's own failing
+    /// exit.
     fn fail(&mut self, error: Error) -> Error {
+        let failed = self.shared.wait_exit(Duration::ZERO).is_some_and(|exit| {
+            exit.by_itself && exit.status.is_some_and(|status| !status.success())
+        });
+        if error.kind == ErrorKind::Timeout && !failed {
+            self.shared.record(error.clone());
+        }
         self.shared.stop();
         // A failed write usually means the encoder is exiting: its pipes
         // close before the system reports the exit. Give the keeper a few
@@ -2017,19 +2021,18 @@ impl<S: Sink> Process<S> {
         let exit = self.shared.wait_exit(REPORT_PATIENCE);
         let error = match self.shared.failure() {
             // The sink's own error says what went wrong.
-            Some(first) => first,
-            None => {
-                let error = match exit {
-                    Some(Exit {
-                        status: Some(status),
-                        by_itself: true,
-                        ..
-                    }) if !status.success() => exit_error(self.name, status),
-                    // The keeper's kill at the limit can wake a waiting
-                    // caller before the caller sees the limit itself.
-                    Some(Exit { late: true, .. }) => self.limit.error(self.name),
-                    _ if self.shared.left(&self.limit).is_zero() => self.limit.error(self.name),
-                    _ => error,
+            Some(first) if first.kind != ErrorKind::Timeout => first,
+            limit => {
+                let error = match (limit, exit) {
+                    (Some(limit), _) => limit,
+                    (
+                        None,
+                        Some(Exit {
+                            status: Some(status),
+                            by_itself: true,
+                        }),
+                    ) if !status.success() => exit_error(self.name, status),
+                    (None, _) => error,
                 };
                 let _ = self.stderr_done.recv_timeout(REPORT_PATIENCE);
                 self.describe(error)
@@ -2097,19 +2100,22 @@ fn exit_error(name: &str, status: ExitStatus) -> Error {
 /// or at the limit, or when told, it kills the encoder's process group
 /// and only then reaps it, so the group's id cannot have been reused, and
 /// records how it ended ([`Shared::ended`]), which stops the session.
-fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared) {
+fn keep(mut child: Child, name: &str, limit: &Limit, orders: &Receiver<()>, shared: &Shared) {
     let mut stopped_at = None;
-    let late = loop {
+    loop {
         let remaining = shared.left(limit);
         if remaining.is_zero() {
+            if !exec::has_exited(&mut child) {
+                shared.record(limit.error(name));
+            }
             if !matches!(limit, Limit::Deadline(_)) {
                 // What the kill empties is not taken.
                 shared.stop();
             }
-            break true;
+            break;
         }
         match orders.recv_timeout(remaining.min(EXIT_POLL)) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
             Err(RecvTimeoutError::Timeout) => {}
         }
         if exec::has_exited(&mut child) {
@@ -2120,16 +2126,15 @@ fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared)
             shared.ended(Exit {
                 status,
                 by_itself: true,
-                late: false,
             });
             return;
         }
         if shared.queue.lock().is_ok_and(|queue| queue.stopped)
             && stopped_at.get_or_insert_with(Instant::now).elapsed() >= EXIT_SETTLE
         {
-            break false;
+            break;
         }
-    };
+    }
     let exited = exec::has_exited(&mut child);
     exec::kill_group(&child);
     let _ = child.kill();
@@ -2138,11 +2143,7 @@ fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared)
     // closed, its exit not yet reported) keeps its own status: only the kill
     // ends a process with `SIGKILL`.
     let by_itself = exited || status.is_some_and(|s| !killed(s));
-    shared.ended(Exit {
-        status,
-        by_itself,
-        late,
-    });
+    shared.ended(Exit { status, by_itself });
 }
 
 /// Whether `status` is that of a process ended by `SIGKILL`, the keeper's
@@ -2485,7 +2486,6 @@ mod tests {
         shared.ended(Exit {
             status: None,
             by_itself: true,
-            late: false,
         });
         assert!(
             leases.iter().all(|lease| lease.upgrade().is_none()),
@@ -2623,38 +2623,69 @@ mod tests {
         }
     }
 
-    /// The sink is still taking output when the limit ends the encoder, and
-    /// what it returns then starts the time again.
+    /// The error of a session whose encoder runs `script`. `sink` takes its
+    /// output once the encoder has ended if `late`, else at once, and the caller
+    /// asks once the sink is done and the limit has passed.
     #[cfg(unix)]
-    #[test]
-    fn output_that_arrives_after_the_limit_leaves_a_timeout() {
+    fn ends(script: &str, late: bool, sink: fn(&TimeLimit) -> Result<bool, Error>) -> Error {
         let program = Path::new("/bin/sh");
         let limit = TimeLimit::progress(Duration::from_secs(1)).unwrap();
         let clock = limit.clone();
-        let (moved, started_again) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
         let mut process = Process::spawn(
             "a stand-in",
             "blocks",
-            exec::direct_command(program, &["-c".into(), "echo; exec sleep 60".into()]),
+            exec::direct_command(program, &["-c".into(), script.into()]),
             program,
-            limit,
+            limit.clone(),
             move |_: &[u8]| {
-                while !clock.reached() {
-                    std::thread::sleep(Duration::from_millis(1));
+                if late {
+                    let _ = wait.recv();
                 }
-                std::thread::sleep(Duration::from_millis(300));
-                clock.moved();
-                let _ = moved.send(());
-                Ok(true)
+                sink(&clock)
             },
         )
         .unwrap();
         process.enqueue(vec![0; 1]).unwrap();
-        started_again.recv().unwrap();
-        let Err(error) = process.finish() else {
-            panic!("an encoder that hangs finished");
+        assert!(process.shared.wait_exit(Duration::from_secs(30)).is_some());
+        while !limit.reached() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(go);
+        let sink = process.reader_done.recv_timeout(Duration::from_secs(30));
+        assert!(sink.is_ok());
+        process.finish().err().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_first_cause_decides_how_an_encode_ends() {
+        let moves = |clock: &TimeLimit| {
+            clock.moved();
+            Ok(true)
         };
-        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        let fails = |_: &TimeLimit| Err(Error::new(ErrorKind::InvalidData, "the sink"));
+        let hangs = "echo; exec sleep 60";
+        let closed = "echo; cat >/dev/null; exit 3";
+        for (script, late, sink, wanted) in [
+            (
+                hangs,
+                true,
+                moves as fn(&TimeLimit) -> _,
+                ErrorKind::Timeout,
+            ),
+            (hangs, true, fails, ErrorKind::Timeout),
+            (closed, true, fails, ErrorKind::Timeout),
+            (closed, true, moves, ErrorKind::Timeout),
+            (hangs, false, fails, ErrorKind::InvalidData),
+            ("exit 3", false, moves, ErrorKind::Backend),
+        ] {
+            let error = ends(script, late, sink);
+            assert_eq!(error.kind, wanted, "{script}, {late}: {error}");
+            if script == "exit 3" {
+                assert!(error.message.contains("exit status: 3"), "{error}");
+            }
+        }
     }
 
     #[test]
