@@ -337,12 +337,14 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     };
     let dir = scratch("rate");
     // Frames after a gap, one frame half a millisecond late, one frame shown
-    // late, a last frame twice as long, and every other frame a tick late.
+    // late, a last frame twice as long, every other frame a tick late, and
+    // half of the frames a tick longer.
     let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
     let late = "setts=ts='TS+if(eq(N,10),45,0)'";
     let shown = "setts=pts='PTS+if(eq(N,10),900,0)'";
     let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
     let uneven = "setts=ts='TS+mod(N,2)'";
+    let slower = "setts=ts='TS+min(N,15)'";
     for (rate, clock, frames, times, reordered, stated) in [
         ("30", "15360", 30, "null", "0", Some(33_333_333)),
         ("30", "15360", 30, "null", "2", Some(33_333_333)),
@@ -355,6 +357,7 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         ("25", "1000", 30, uneven, "0", None),
         ("25", "1000", 29, uneven, "0", None),
         ("25", "90000", 30, uneven, "0", Some(40_000_000)),
+        ("25", "90000", 30, slower, "0", Some(40_000_000)),
         ("30", "90000", 30, gap, "0", None),
         ("30", "90000", 30, late, "0", None),
         ("30", "90000", 30, shown, "0", None),
@@ -383,6 +386,14 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         let source = coreav_mkv::SliceSource::new(&bytes);
         let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
         assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
+        if times == last {
+            let packets = run(Command::new(&ffprobe)
+                .args(["-v", "error", "-of", "csv=p=0"])
+                .args(["-show_entries", "packet=duration"])
+                .arg(&mine));
+            let packets = String::from_utf8(packets).unwrap();
+            assert_eq!(packets.lines().last(), Some("67"), "{name}");
+        }
         // FFmpeg counts a longer last frame in its average, and writes 40 ms
         // for some frames of 41, so uneven ones are compared with the source.
         if stated.is_some() && times == "null" || stated.is_none() && times == uneven {
