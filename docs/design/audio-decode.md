@@ -278,6 +278,17 @@ video presentation times those commands give.
   warning for unsupported lists. This is not a claim that such files
   satisfy the mapping's required edit-list structure. See
   [Opus MP4 presentation](opus-mp4-presentation.md).
+- **Apple's gapless item**: Apple's encoders can state the priming and the
+  padding in the `iTunSMPB` metadata item alone, without an edit list. The
+  item stands for one under the rule that the writers use
+  (`Movie::gapless_edit`): the track is the only audio track of a movie
+  without fragments, and the item's delay, padding and length add up to the
+  track's decode durations. The output then holds the item's samples only.
+  Beside a video track the priming stays, because the item says nothing
+  about the video, and without the priming the sound would come early; a
+  caller that places the stream itself (`skip_leading_silence`) gets the
+  item's samples. An edit list always decides alone, and an item that
+  doesn't add up is ignored.
 - **Missing media is not padded**: the clock holds while the media covers
   each window. A window that starts before the first packet, or reaches
   past the last sample, writes only the samples there are, so the output

@@ -9,8 +9,7 @@
 
 use crate::clip::{
     AudioPlan, Cut, CutAudio, Run, Scaled, Timeline, VideoPlan, WindowEdits, copy_cut,
-    exact_timescale, gapless, select_audio, select_video, tables_of, video_sample_entry,
-    write_cut_head,
+    exact_timescale, select_audio, select_video, tables_of, video_sample_entry, write_cut_head,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::cut::{CutPoints, latest_accepted};
@@ -119,7 +118,7 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
     }
     let audio = match selected_audio {
         Some(track) => {
-            let gapless = gapless(&movie, track, &mut source)?;
+            let gapless = movie.gapless_edit(track, &mut source)?;
             let timeline = Timeline::with_several(track, &movie, gapless)?;
             let planned = plan_audio(
                 &movie,

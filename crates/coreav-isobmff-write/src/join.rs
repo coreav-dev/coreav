@@ -17,7 +17,7 @@ mod flac;
 use crate::audio;
 use crate::boxes::Node;
 use crate::clip::{
-    Scaled, Timeline, VisualLabels, gapless, movie_timescale, select_audio, select_video,
+    Scaled, Timeline, VisualLabels, movie_timescale, select_audio, select_video,
     video_sample_entry, visual_sample_entry,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
@@ -1449,7 +1449,7 @@ fn audio_span<'a, S: Source>(
             "bitstream filters: an audio object type that is not read as AAC",
         ));
     }
-    let gapless = gapless(movie, track, &mut Shared(source))?;
+    let gapless = movie.gapless_edit(track, &mut Shared(source))?;
     let timeline = Timeline::with_several(track, movie, gapless)?;
     let scaled = Scaled::of(&timeline)?;
     let mut listed = Listed {

@@ -442,6 +442,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
         config
     };
     let timescale = u64::from(track.timescale.max(1));
+    let gapless = movie.gapless_edit(track, &mut source)?;
     let mut budget = mp4::Budget::new(&limits.isobmff);
     let mut packets = movie.packets(track.index, &mut source, &limits.isobmff, &mut budget)?;
     let mut data = Vec::new();
@@ -473,12 +474,24 @@ fn decode_mp4<'scope, 'env, S: Source>(
     match track.edit_list {
         // Without an edit list to present, the codec's priming samples are
         // still dropped: Opus's pre-skip, which the Opus-in-ISOBMFF mapping
-        // leaves to the edit list.
+        // leaves to the edit list, and the priming and padding that Apple's
+        // encoders state in the iTunes gapless item alone. Beside video that
+        // priming stays, unless the caller places the audio itself: without
+        // it the sound would come early.
         mp4::EditList::None => {
-            stream.out.plan = VecDeque::from([Piece::Media {
-                from: stream.pre_skip,
-                to: u64::MAX,
-            }]);
+            let window = gapless.map(|item| {
+                let at = |ticks| samples(ticks, u128::from(rate), u128::from(timescale));
+                let start = u128::from(item.encoder_delay);
+                let kept = movie.tracks.iter().map(|t| t.kind);
+                let mut kinds = kept.chain(movie.dropped.iter().map(|d| d.kind));
+                let placed = !options.skip_leading_silence
+                    && kinds.any(|kind| kind == mp4::TrackKind::Video);
+                let end = at(start + u128::from(item.original_samples));
+                (if placed { 0 } else { at(start) }, end)
+            });
+            stream.end = window.map(|(_, to)| to);
+            let (from, to) = window.unwrap_or((stream.pre_skip, u64::MAX));
+            stream.out.plan = VecDeque::from([Piece::Media { from, to }]);
         }
         mp4::EditList::Simple { .. } | mp4::EditList::Multiple => {
             let edits = track

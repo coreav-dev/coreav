@@ -303,7 +303,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
     };
     let audio_plan = match selected_audio {
         Some(track) => {
-            let gapless = gapless(&movie, track, &mut source)?;
+            let gapless = movie.gapless_edit(track, &mut source)?;
             let timeline = Timeline::with_several(track, &movie, gapless)?;
             let ta = track.timescale;
             plan_audio(
@@ -537,7 +537,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
     let ta = track.timescale;
 
     // Listing 1: the samples presented in the range, with counters only.
-    let gapless = gapless(&movie, track, &mut source)?;
+    let gapless = movie.gapless_edit(track, &mut source)?;
     let timeline = Timeline::with_several(track, &movie, gapless)?;
     let Some(plan) = plan_audio(
         &movie,
@@ -1882,7 +1882,7 @@ impl Iterator for WindowsIter<'_> {
 
 impl<'a> Timeline<'a> {
     /// From the track's edit list, or from the `iTunSMPB` item when it
-    /// stands for one (see [`gapless`]).
+    /// stands for one (see [`Movie::gapless_edit`]).
     pub(crate) fn of(
         track: &Track,
         movie: &Movie,
@@ -2229,35 +2229,6 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
         (a, b) = (b, a.checked_rem(b).unwrap_or(0));
     }
     a.max(1)
-}
-
-/// The `iTunSMPB` item of an audio track without an edit list, when it
-/// stands for one: the track starts at decode time 0, is the movie's only
-/// audio track, and the item's delay, padding and content length add up
-/// exactly to its decode durations.
-pub(crate) fn gapless<S: Source>(
-    movie: &Movie,
-    track: &Track,
-    source: &mut S,
-) -> Result<Option<ItunesGapless>, Error> {
-    if track.edit_list != EditList::None
-        || movie.has_fragments()
-        || movie
-            .tracks
-            .iter()
-            .filter(|t| t.kind == TrackKind::Audio)
-            .count()
-            != 1
-    {
-        return Ok(None);
-    }
-    let Some(item) = movie.itunes_gapless(source)? else {
-        return Ok(None);
-    };
-    let total = u64::from(item.encoder_delay)
-        .checked_add(u64::from(item.padding))
-        .and_then(|t| t.checked_add(item.original_samples));
-    Ok((item.original_samples > 0 && total == Some(track.sample_duration)).then_some(item))
 }
 
 /// Where the video run starts and ends.

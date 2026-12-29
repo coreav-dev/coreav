@@ -125,8 +125,13 @@ pub(super) fn isobmff<S: Source>(
             .language
             .and_then(|l| String::from_utf8(l.to_vec()).ok())
             .unwrap_or_else(|| "und".into());
-        let media = match t.edit_list {
-            EditList::Simple { media_time, .. } => media_time,
+        let gapless = match replacement {
+            None => movie.gapless_edit(t, &mut *source).map_err(iso)?,
+            Some(_) => None,
+        };
+        let media = match (t.edit_list, gapless) {
+            (EditList::Simple { media_time, .. }, _) => media_time,
+            (_, Some(item)) => i64::from(item.encoder_delay),
             _ => 0,
         };
         let mut trim =
@@ -150,7 +155,12 @@ pub(super) fn isobmff<S: Source>(
             }
             trim = ticks / 48_000;
         }
-        let mut shift = Rational::from_int(-i128::from(trim));
+        // The gapless item trims the audio where it stands; an edit list also
+        // moves it to the start.
+        let mut shift = Rational::from_int(match gapless {
+            Some(_) => 0,
+            None => -i128::from(trim),
+        });
         if replacement.is_none() && t.kind == TrackKind::Audio {
             let scale = u64::from(t.timescale);
             if d.codec == coreav_isobmff::Codec::Opus && t.edit_list != EditList::None && scale != 0
@@ -178,10 +188,18 @@ pub(super) fn isobmff<S: Source>(
             .presentation_offset(movie.timescale)
             .and_then(|v| v.checked_add(shift))
             .ok_or_else(overflow)?;
-        let end = t
-            .presentation(movie.timescale)
-            .map(|(_, end)| {
-                ns(end.num, end.den).and_then(|end| {
+        let end = match gapless {
+            Some(item) => Some((
+                i128::from(u64::from(item.encoder_delay) + item.original_samples),
+                u64::from(t.timescale),
+            )),
+            None => t
+                .presentation(movie.timescale)
+                .map(|(_, end)| (end.num, end.den)),
+        };
+        let end = end
+            .map(|(num, den)| {
+                ns(num, den).and_then(|end| {
                     end.checked_sub(
                         ns_u(trim.saturating_sub(media as u64), u64::from(t.timescale))? as i64,
                     )

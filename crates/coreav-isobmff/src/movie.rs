@@ -777,6 +777,41 @@ impl Movie {
         Ok(gapless::read(&mut source, &self.tag_boxes)?.map(|(values, at)| (values, Some(at))))
     }
 
+    /// The `iTunSMPB` item of an audio `track` without an edit list, when it
+    /// stands for one: the track is the only audio track of a movie without
+    /// fragments, and the item's delay, padding and content length add up
+    /// exactly to its decode durations. The presentation is then
+    /// `original_samples` media ticks from `encoder_delay` on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when `source` fails to read.
+    pub fn gapless_edit<S: Source>(
+        &self,
+        track: &Track,
+        source: S,
+    ) -> Result<Option<ItunesGapless>, Error> {
+        if track.kind != TrackKind::Audio
+            || track.edit_list != EditList::None
+            || self.has_fragments()
+            || self
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Audio)
+                .count()
+                != 1
+        {
+            return Ok(None);
+        }
+        let Some(item) = self.itunes_gapless(source)? else {
+            return Ok(None);
+        };
+        let total = u64::from(item.encoder_delay)
+            .checked_add(u64::from(item.padding))
+            .and_then(|t| t.checked_add(item.original_samples));
+        Ok((item.original_samples > 0 && total == Some(track.sample_duration)).then_some(item))
+    }
+
     /// Whether [`Movie::scan_fragments`] would tell more than probe: the
     /// movie has fragments, and a kept stream's duration or sample bytes, or
     /// a dropped stream's fragment duration (for its timing; when the movie
