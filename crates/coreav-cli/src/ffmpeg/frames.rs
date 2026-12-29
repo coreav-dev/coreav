@@ -1907,7 +1907,13 @@ impl Image {
                 coreav_thumbnail::encode_png_with_aspect(&picture, aspect).map_err(image_error)?,
             ),
             Content::Bmp => {
-                Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
+                let headers = coreav_thumbnail::encode_bmp_in_place(&mut picture);
+                match headers.map_err(image_error)? {
+                    Some(headers) => Encoded::Bmp(headers, picture),
+                    None => {
+                        Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
+                    }
+                }
             }
             Content::Samples => Encoded::Raw(picture),
             Content::BlueFirst => {
@@ -1924,6 +1930,8 @@ impl Image {
 
 enum Encoded {
     Bytes(Vec<u8>),
+    /// The headers of a bitmap and the samples that follow them.
+    Bmp([u8; 54], Picture),
     Raw(Picture),
 }
 
@@ -1931,24 +1939,33 @@ impl Encoded {
     fn write<E>(&self, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         match self {
             Self::Bytes(bytes) => write(bytes),
-            Self::Raw(picture) => {
-                for (index, plane) in picture.planes().iter().enumerate() {
-                    if let Some((rows, bytes)) = picture.plane_rows(index) {
-                        if plane.stride() == bytes {
-                            if let Some(packed) = plane.data().get(..rows.saturating_mul(bytes)) {
-                                write(packed)?;
-                                continue;
-                            }
-                        }
-                        for row in picture.rows(index) {
-                            write(row)?;
-                        }
-                    }
+            Self::Bmp(headers, picture) => {
+                write(headers)?;
+                write_samples(picture, write)
+            }
+            Self::Raw(picture) => write_samples(picture, write),
+        }
+    }
+}
+
+fn write_samples<E>(
+    picture: &Picture,
+    mut write: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    for (index, plane) in picture.planes().iter().enumerate() {
+        if let Some((rows, bytes)) = picture.plane_rows(index) {
+            if plane.stride() == bytes {
+                if let Some(packed) = plane.data().get(..rows.saturating_mul(bytes)) {
+                    write(packed)?;
+                    continue;
                 }
-                Ok(())
+            }
+            for row in picture.rows(index) {
+                write(row)?;
             }
         }
     }
+    Ok(())
 }
 
 struct Continuous {
@@ -2340,7 +2357,7 @@ mod tests {
             let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
             match written(args, VideoEncoder::Rawvideo, quarter_turns, &pixels) {
                 Encoded::Raw(picture) => picture,
-                Encoded::Bytes(_) => panic!("no raw picture"),
+                _ => panic!("no raw picture"),
             }
         };
         assert!(raw(1) == raw(0).rotate(1).unwrap());
@@ -2392,6 +2409,11 @@ mod tests {
             Encoded::Bytes(bytes) => bytes,
             Encoded::Raw(picture) => {
                 let mut bytes = Vec::new();
+                picture.write_packed(&mut bytes).unwrap();
+                bytes
+            }
+            Encoded::Bmp(headers, picture) => {
+                let mut bytes = headers.to_vec();
                 picture.write_packed(&mut bytes).unwrap();
                 bytes
             }
