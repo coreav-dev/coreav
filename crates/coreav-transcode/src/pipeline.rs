@@ -3495,6 +3495,28 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Packets alone are no progress, however many the source has.
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn an_ffv1_encode_without_frames_ends_at_the_limit() {
+        let data = movie(25, 12);
+        let output = std::env::temp_dir().join(format!("coreav-ffv1-{}.mkv", std::process::id()));
+        let encode = |stuck| {
+            let options = crate::ffv1::Options {
+                progressive: true,
+                time: Some(TimeLimit::progress(Duration::from_secs(2)).unwrap()),
+                ..crate::ffv1::Options::default()
+            };
+            let each = Duration::from_millis(300);
+            let source = coreav_isobmff::SliceSource::new(&data);
+            let backend = Slow { each, stuck };
+            crate::ffv1::transcode(source, &options, &[&backend], &output, Vec::new())
+        };
+        encode(None).unwrap();
+        let ended = encode(Some(2)).unwrap_err();
+        assert!(matches!(ended, crate::ffv1::Error::Timeout), "{ended:?}");
+    }
+
     /// Takes `waits` as long as the clock lasts, each in one write.
     #[cfg(feature = "h264-native")]
     struct Stalled {

@@ -1092,6 +1092,9 @@ struct Exit {
     /// It exited by itself, before any kill; otherwise the keeper killed it
     /// (the deadline, an error, a drop).
     by_itself: bool,
+    /// The keeper killed it because its limit was reached. Output that is
+    /// still on its way can start the time again after that.
+    late: bool,
 }
 
 /// State the caller and the threads share.
@@ -1927,10 +1930,12 @@ impl<S: Sink> Process<S> {
             Some(Exit {
                 status: Some(status),
                 by_itself: true,
+                ..
             }) => status,
             Some(Exit {
                 status: None,
                 by_itself: true,
+                ..
             }) => {
                 return Err(self.fail(Error::new(
                     ErrorKind::Backend,
@@ -2018,9 +2023,11 @@ impl<S: Sink> Process<S> {
                     Some(Exit {
                         status: Some(status),
                         by_itself: true,
+                        ..
                     }) if !status.success() => exit_error(self.name, status),
                     // The keeper's kill at the limit can wake a waiting
                     // caller before the caller sees the limit itself.
+                    Some(Exit { late: true, .. }) => self.limit.error(self.name),
                     _ if self.shared.left(&self.limit).is_zero() => self.limit.error(self.name),
                     _ => error,
                 };
@@ -2092,17 +2099,17 @@ fn exit_error(name: &str, status: ExitStatus) -> Error {
 /// records how it ended ([`Shared::ended`]), which stops the session.
 fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared) {
     let mut stopped_at = None;
-    loop {
+    let late = loop {
         let remaining = shared.left(limit);
         if remaining.is_zero() {
             if !matches!(limit, Limit::Deadline(_)) {
                 // What the kill empties is not taken.
                 shared.stop();
             }
-            break;
+            break true;
         }
         match orders.recv_timeout(remaining.min(EXIT_POLL)) {
-            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break false,
             Err(RecvTimeoutError::Timeout) => {}
         }
         if exec::has_exited(&mut child) {
@@ -2113,15 +2120,16 @@ fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared)
             shared.ended(Exit {
                 status,
                 by_itself: true,
+                late: false,
             });
             return;
         }
         if shared.queue.lock().is_ok_and(|queue| queue.stopped)
             && stopped_at.get_or_insert_with(Instant::now).elapsed() >= EXIT_SETTLE
         {
-            break;
+            break false;
         }
-    }
+    };
     let exited = exec::has_exited(&mut child);
     exec::kill_group(&child);
     let _ = child.kill();
@@ -2130,7 +2138,11 @@ fn keep(mut child: Child, limit: &Limit, orders: &Receiver<()>, shared: &Shared)
     // closed, its exit not yet reported) keeps its own status: only the kill
     // ends a process with `SIGKILL`.
     let by_itself = exited || status.is_some_and(|s| !killed(s));
-    shared.ended(Exit { status, by_itself });
+    shared.ended(Exit {
+        status,
+        by_itself,
+        late,
+    });
 }
 
 /// Whether `status` is that of a process ended by `SIGKILL`, the keeper's
@@ -2473,6 +2485,7 @@ mod tests {
         shared.ended(Exit {
             status: None,
             by_itself: true,
+            late: false,
         });
         assert!(
             leases.iter().all(|lease| lease.upgrade().is_none()),
@@ -2608,6 +2621,40 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::Timeout, "{script}: {error}");
             assert!(time < Duration::from_secs(30), "{script}: {time:?}");
         }
+    }
+
+    /// The sink is still taking output when the limit ends the encoder, and
+    /// what it returns then starts the time again.
+    #[cfg(unix)]
+    #[test]
+    fn output_that_arrives_after_the_limit_leaves_a_timeout() {
+        let program = Path::new("/bin/sh");
+        let limit = TimeLimit::progress(Duration::from_secs(1)).unwrap();
+        let clock = limit.clone();
+        let (moved, started_again) = mpsc::channel();
+        let mut process = Process::spawn(
+            "a stand-in",
+            "blocks",
+            exec::direct_command(program, &["-c".into(), "echo; exec sleep 60".into()]),
+            program,
+            limit,
+            move |_: &[u8]| {
+                while !clock.reached() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                clock.moved();
+                let _ = moved.send(());
+                Ok(true)
+            },
+        )
+        .unwrap();
+        process.enqueue(vec![0; 1]).unwrap();
+        started_again.recv().unwrap();
+        let Err(error) = process.finish() else {
+            panic!("an encoder that hangs finished");
+        };
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
     }
 
     #[test]

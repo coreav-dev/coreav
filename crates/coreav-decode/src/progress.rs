@@ -23,6 +23,8 @@ struct Clock {
     patience: Duration,
     /// Milliseconds that count since the last progress.
     idle: AtomicU64,
+    /// Milliseconds that counted in all.
+    counted: AtomicU64,
 }
 
 impl Progress {
@@ -31,6 +33,7 @@ impl Progress {
         let clock = Arc::new(Clock {
             patience,
             idle: AtomicU64::new(0),
+            counted: AtomicU64::new(0),
         });
         let counted = Arc::downgrade(&clock);
         std::thread::Builder::new()
@@ -44,9 +47,13 @@ impl Progress {
         self.0.idle.store(0, Ordering::Relaxed);
     }
 
-    /// Leaves out `waited`, which went to something else than the work.
-    pub fn leave_out(&self, waited: Duration) {
-        let waited = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+    /// Leaves out the part of the time that `work` takes which it returns: that
+    /// went to something else. Time that didn't count stays that way.
+    pub fn leave_out(&self, work: impl FnOnce() -> Duration) {
+        let before = self.0.counted.load(Ordering::Relaxed);
+        let waited = u64::try_from(work().as_millis()).unwrap_or(u64::MAX);
+        let counted = self.0.counted.load(Ordering::Relaxed);
+        let waited = waited.min(counted.saturating_sub(before));
         let mut idle = self.0.idle.load(Ordering::Relaxed);
         while let Err(now) = self.0.idle.compare_exchange_weak(
             idle,
@@ -105,6 +112,7 @@ impl Clock {
     fn add(&self, passed: Duration) {
         let counted = passed.min(LONGEST_TICK).as_millis();
         let counted = u64::try_from(counted).unwrap_or(u64::MAX);
+        self.counted.fetch_add(counted, Ordering::Relaxed);
         self.idle.fetch_add(counted, Ordering::Relaxed);
     }
 }
@@ -117,11 +125,25 @@ mod tests {
     #[test]
     fn a_finished_step_and_time_left_out_give_time_back() {
         let progress = Progress::new(Duration::from_secs(5)).unwrap();
-        for _ in 0..5 {
-            progress.0.add(Duration::from_secs(1));
-        }
-        assert!(progress.left().is_zero());
-        progress.leave_out(Duration::from_secs(4));
+        let seconds = |count| {
+            for _ in 0..count {
+                progress.0.add(Duration::from_secs(1));
+            }
+        };
+        seconds(1);
+        progress.leave_out(|| {
+            seconds(4);
+            assert!(progress.left().is_zero());
+            Duration::from_secs(4)
+        });
+        let left = progress.left();
+        assert!(left > Duration::from_secs(2) && left <= Duration::from_secs(4));
+        // Of two hours in which the process was stopped, a second counted.
+        progress.leave_out(|| {
+            let stopped = Duration::from_secs(7200);
+            progress.0.add(stopped);
+            stopped
+        });
         let left = progress.left();
         assert!(left > Duration::from_secs(2) && left <= Duration::from_secs(4));
         progress.clone().moved();

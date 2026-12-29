@@ -2570,7 +2570,8 @@ last, the output is complete and the command succeeds.
 
 A time limit reached always ends the command with exit status 1. FFmpeg never
 gets the command then, because it would start again after all that time
-(`ffmpeg::handed_over`).
+(`ffmpeg::handed_over`). An encoder that the system ends at its limit on
+processor time, days later, isn't told apart from one that fails.
 
 An encoder or a sandboxed decoder that hangs is killed after the hour. A decoder
 in this process has a deadline that moves with the clock between its calls

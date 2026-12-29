@@ -862,9 +862,11 @@ impl Decoder for SandboxedDecoder {
     }
 
     fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
-        let waited = work();
-        if let Some(clock) = &self.clock {
-            clock.leave_out(waited);
+        match &self.clock {
+            Some(clock) => clock.leave_out(work),
+            None => {
+                work();
+            }
         }
     }
 }

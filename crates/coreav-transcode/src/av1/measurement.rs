@@ -91,11 +91,13 @@ pub(super) struct Driver {
     deadline: TimeLimit,
 }
 
-struct Writer(OutputSink);
+struct Writer(OutputSink, TimeLimit);
 
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(bytes).map_err(io::Error::other)?;
+        if self.0.write(bytes).map_err(io::Error::other)? {
+            self.1.moved();
+        }
         Ok(bytes.len())
     }
 
@@ -119,7 +121,7 @@ impl Driver {
             .name("coreav-av1-measurement".into())
             .spawn(move || {
                 let _keep_alive = keep_alive;
-                let mut writer = Writer(sink);
+                let mut writer = Writer(sink, limit.clone());
                 let mut buffer = Vec::new();
                 let encoded = worker::measurement_encode(request, &mut writer, || {
                     let pixels = match received(&frames, &limit) {

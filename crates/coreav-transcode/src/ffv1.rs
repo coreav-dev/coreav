@@ -659,7 +659,9 @@ pub fn transcode<S: Source, W: Write>(
     };
     let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
-        step(&time)?;
+        if time.reached() {
+            return Err(Error::Timeout);
+        }
         let data = match video.read_packet(&mut source, index, decode_limits.max_packet_bytes) {
             Ok(data) => data,
             Err(error) => {

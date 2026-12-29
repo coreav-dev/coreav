@@ -5,7 +5,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 pub use coreav_decode::Progress;
-use coreav_decode::{Decoder, DecoderInfo, Error, ErrorKind, Frame, Isolation, Packet};
+use coreav_decode::{Decoder, DecoderInfo, Error, ErrorKind, Frame, Isolation, Limits, Packet};
 
 /// When the work on one output ends. Clones share the clock.
 #[derive(Clone, Debug)]
@@ -115,7 +115,9 @@ impl<W: Write> Write for Steps<W> {
             self.late = true;
             return Err(std::io::ErrorKind::TimedOut.into());
         }
-        self.out.write(bytes)
+        let written = self.out.write(bytes)?;
+        self.limit.step();
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -184,9 +186,18 @@ pub fn followed(decoder: Box<dyn Decoder>, limit: &TimeLimit) -> Box<dyn Decoder
     Box::new(Followed {
         decoder,
         progress: progress.clone(),
-        end: Instant::now() + progress.left(),
+        end: end(progress),
         due: 0,
     })
+}
+
+/// When `progress` ends the work if nothing finishes from now on.
+fn end(progress: &Progress) -> Instant {
+    Limits {
+        timeout: progress.left(),
+        ..Limits::default()
+    }
+    .deadline()
 }
 
 struct Followed {
@@ -202,7 +213,7 @@ impl Followed {
     /// The decoder, with the time that is left now.
     fn ready(&mut self) -> &mut dyn Decoder {
         if self.decoder.info().isolation == Isolation::InProcess {
-            let end = Instant::now() + self.progress.left();
+            let end = end(&self.progress);
             let later = end.saturating_duration_since(self.end);
             self.decoder.hold(&mut || later);
             self.end += later;
@@ -251,7 +262,7 @@ impl Decoder for Followed {
             waited += work();
             waited
         });
-        self.end += waited;
+        self.end = self.end.checked_add(waited).unwrap_or(self.end);
         self.progress.moved();
     }
 }
@@ -313,6 +324,50 @@ mod tests {
         sent
     }
 
+    /// Work and writes that are each shorter than the limit, and both together
+    /// longer; then a write that is longer.
+    #[test]
+    fn a_write_within_the_limit_is_progress_once_it_has_ended() {
+        struct Slow(Duration);
+        impl Write for Slow {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                std::thread::sleep(self.0);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let limit = TimeLimit::progress(Duration::from_secs(2)).unwrap();
+        let written = |each, pause| {
+            limit.moved();
+            let work = |out: &mut Steps<_>| {
+                for _ in 0..2 {
+                    out.write_all(b"a packet")?;
+                    std::thread::sleep(pause);
+                }
+                Ok(())
+            };
+            limit.while_writing(Slow(each), work, std::io::Error::other)
+        };
+        let short = Duration::from_millis(1200);
+        written(short, short).unwrap();
+        assert!(written(Duration::from_millis(2500), Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn a_limit_too_long_to_represent_is_no_end() {
+        let limit = TimeLimit::progress(Duration::MAX).unwrap();
+        let info = DecoderInfo {
+            backend: coreav_decode::BackendKind::Native,
+            isolation: Isolation::InProcess,
+            decoder: "a stand-in".into(),
+        };
+        let mut decoder = followed(Box::new(Timed(info, Instant::now())), &limit);
+        decoder.hold(&mut || Duration::MAX);
+        assert!(decoder.receive_frame().unwrap().is_none());
+    }
+
     /// A reader that pauses for longer than the limit between two parts, and
     /// work that takes as long between two writes.
     #[test]
@@ -361,7 +416,7 @@ mod tests {
             &self.0
         }
         fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
-            self.1 += work();
+            self.1 = self.1.checked_add(work()).unwrap_or(self.1);
         }
     }
 
