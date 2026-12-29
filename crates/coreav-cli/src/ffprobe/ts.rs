@@ -1735,12 +1735,9 @@ fn video_entries(st: &coreav_mpegts::Stream, head: &Head, facts: &Facts, e: &mut
         named(crate::names::primaries, colour.map(|c| c.0)),
     ));
     let location = match st.codec {
-        Codec::H264 => sps.map(|sps| {
-            sps.vui
-                .chroma_location
-                .and_then(chroma_location)
-                .unwrap_or("left")
-        }),
+        Codec::H264 => sps
+            .and_then(|sps| sps.vui.chroma_location)
+            .and_then(chroma_location),
         Codec::Hevc => sps.map(|sps| {
             sps.vui.chroma_location.and_then(chroma_location).unwrap_or(
                 if sps.chroma_format_idc == 1 {

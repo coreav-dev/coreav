@@ -728,19 +728,35 @@ pub(super) fn write(
     result
 }
 
-/// The degrees that the header of this MP4 track turns the pictures by itself.
-fn track_turn(source: &mut BufferedSource<FileSource>, stream: usize) -> u16 {
-    coreav_isobmff::probe(
-        source,
-        &coreav_isobmff::Limits::default(),
-        &coreav_isobmff::Allowlist::listing(),
-    )
-    .ok()
-    .and_then(|movie| {
-        let track = movie.tracks.iter().find(|t| t.stream_index == stream);
-        track.and_then(|t| t.rotation)
-    })
-    .unwrap_or(0)
+/// The degrees that the track itself turns the pictures, when it states exactly
+/// a quarter turn without a mirror.
+fn track_turn(source: &mut BufferedSource<FileSource>, video: &VideoStream) -> u16 {
+    let turn = if video.container == Container::Mp4 {
+        let movie = coreav_isobmff::probe(
+            source,
+            &coreav_isobmff::Limits::default(),
+            &coreav_isobmff::Allowlist::listing(),
+        );
+        movie.ok().and_then(|movie| {
+            let mut tracks = movie.tracks.iter();
+            let track = tracks.find(|t| t.stream_index == video.stream_index);
+            track.and_then(|t| t.rotation)
+        })
+    } else {
+        let segment = coreav_mkv::probe(
+            source,
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        );
+        segment.ok().and_then(|segment| {
+            let mut tracks = segment.tracks.iter();
+            let track = tracks.find(|t| t.stream_index == video.stream_index);
+            track
+                .and_then(|t| t.video.as_ref())
+                .and_then(|v| v.rotation())
+        })
+    };
+    turn.unwrap_or(0)
 }
 
 /// The end of a command that writes images to a pipe, whose first byte decides
@@ -807,7 +823,7 @@ fn decode(
     if command.muxer == Muxer::Yuv4mpeg
         && video.orientation.is_none()
         && !command.noautorotate
-        && track_turn(&mut source, stream) != 0
+        && track_turn(&mut source, &video) != 0
     {
         return Err(unsupported(
             "YUV4MPEG from a turned track in a movie shown at another angle",
@@ -823,18 +839,14 @@ fn decode(
         return Err(unsupported("YUV4MPEG without known progressive frames"));
     }
     let shown = video.orientation.unwrap_or_default();
-    let own_turn =
-        if command.noautorotate || !shown.swaps_sides() && command.encoding.size.is_none() {
-            Orientation::UPRIGHT
-        } else if video.container == Container::Mp4 {
-            Orientation::clockwise((track_turn(&mut source, stream) / 90) as u8)
-        } else {
-            let turns = [1, 2, 3].map(Orientation::clockwise);
-            turns
-                .into_iter()
-                .find(|turn| *turn == shown)
-                .unwrap_or_default()
-        };
+    let yuv4mpeg = command.muxer == Muxer::Yuv4mpeg;
+    let needed = shown.swaps_sides() || command.encoding.size.is_some() || yuv4mpeg;
+    let own_turn = if command.noautorotate || !needed {
+        Orientation::UPRIGHT
+    } else {
+        Orientation::clockwise((track_turn(&mut source, &video) / 90) as u8)
+    };
+    let turned = !command.noautorotate && !(shown.is_upright() && own_turn.is_upright());
     let delayed = video
         .packets
         .iter()
@@ -946,6 +958,7 @@ fn decode(
             video.orientation.unwrap_or_default()
         },
         own_turn,
+        listed: listed.filter(|_| turned),
         choice,
         rate,
         last: None,
@@ -1455,6 +1468,9 @@ struct Run<'a> {
     /// The turn without a mirror that the track itself states, for raw video
     /// that can't be shown in `orientation`. Set where that can happen.
     own_turn: Orientation,
+    /// The stream as `ffprobe` lists it, when the file states a turn. FFmpeg
+    /// takes the header of YUV4MPEG2 from it.
+    listed: Option<&'a Stream>,
     choice: Choice,
     rate: Rational,
     last: Option<Last>,
@@ -1715,8 +1731,18 @@ impl Run<'_> {
             };
             (self.command.encoding.size.as_ref()).is_none_or(|asked| *asked == size)
         };
-        if color.is_none() && (sideways || !asked(self.orientation) && asked(self.own_turn)) {
+        // With a size, FFmpeg changes the chroma of 4:2:2 on its side before it
+        // converts the colours.
+        let sized = self.command.encoding.size.is_some();
+        if raw_rgb.is_some() && sideways && sized && self.orientation != self.own_turn {
+            return Err(unsupported("a size for the colours of 4:2:2 on its side"));
+        }
+        // YUV4MPEG2 takes only pictures that this leaves as stored.
+        let taken = self.command.muxer != Muxer::Yuv4mpeg || self.own_turn.is_upright();
+        let instead = sideways || !asked(self.orientation) && asked(self.own_turn);
+        if color.is_none() && taken && instead {
             self.orientation = self.own_turn;
+            self.listed = None;
         }
         #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
         let mut image = Image {
@@ -1885,7 +1911,36 @@ impl Run<'_> {
             } => "mono",
             _ => return Err(unsupported("a pixel format outside 8-bit planar YUV4MPEG")),
         };
-        let (a, b) = self.aspect().unwrap_or((0, 0));
+        let mut chroma = chroma.to_owned();
+        let (mut a, mut b) = self.aspect().unwrap_or((0, 0));
+        if let Some(listed) = self.listed {
+            if chroma.starts_with("420") {
+                let location = listed.entries.iter().find_map(|(key, value)| match value {
+                    Value::Str(text) if *key == "chroma_location" => Some(text.as_str()),
+                    Value::Unset(text) if *key == "chroma_location" => Some(*text),
+                    _ => None,
+                });
+                let codec = self.stream.codec;
+                let jpeg = matches!(
+                    codec,
+                    coreav_decode::Codec::H264 | coreav_decode::Codec::Hevc
+                ) && color.full_range == Some(true);
+                chroma = match location {
+                    _ if jpeg => "420jpeg",
+                    Some("left") => "420mpeg2",
+                    Some("center" | "unspecified") => "420jpeg",
+                    _ => return Err(unsupported("turned YUV4MPEG with this chroma location")),
+                }
+                .to_owned();
+            }
+            (a, b) = super::shape(listed).unwrap_or((0, 0));
+            if self.orientation.swaps_sides() {
+                (a, b) = (b, a);
+            }
+            if chroma != "mono" {
+                chroma = format!("{chroma} XYSCSS={}", chroma.to_uppercase());
+            }
+        }
         let range = match color.full_range {
             Some(true) => " XCOLORRANGE=FULL",
             Some(false) => " XCOLORRANGE=LIMITED",
@@ -2563,6 +2618,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
             own_turn: Orientation::UPRIGHT,
+            listed: None,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
                 left_out: BTreeMap::new(),
@@ -2626,6 +2682,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::clockwise(quarter_turns),
             own_turn: Orientation::clockwise(quarter_turns),
+            listed: None,
             choice: Choice {
                 times: BTreeMap::new(),
                 left_out: BTreeMap::new(),
@@ -2928,6 +2985,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
             own_turn: Orientation::UPRIGHT,
+            listed: None,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
                 left_out: BTreeMap::new(),

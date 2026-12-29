@@ -2766,13 +2766,7 @@ fn chroma_location(track: &Track, info: &Info) -> Option<&'static str> {
         _ => {}
     }
     match track.codec {
-        Codec::H264 => {
-            let p = params?;
-            match p.chroma_loc {
-                Some(loc) => video::chroma_location(loc),
-                None => Some("left"),
-            }
-        }
+        Codec::H264 => video::chroma_location(params?.chroma_loc?),
         // 4:2:0 only: the VUI's location of the first SPS, else left.
         Codec::Hevc => hevc_info(track.codec_private.as_deref()?)?.chroma_location,
         // MPEG-1 sites chroma in the middle, MPEG-2 to the left.

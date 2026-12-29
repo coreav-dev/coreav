@@ -15,7 +15,8 @@ pub struct Params {
     pub full_range: Option<bool>,
     /// Colour primaries, transfer and matrix code points, when stored.
     pub colour: Option<(u32, u32, u32)>,
-    /// `chroma_sample_loc_type_top_field`, when stored.
+    /// `chroma_sample_loc_type_top_field`, when stored. In an H.264 VUI
+    /// without it, 0.
     pub chroma_loc: Option<u32>,
     /// `max_num_reorder_frames` (H.264) or `sps_max_num_reorder_pics` of
     /// the highest sub-layer (H.265), when stored.
@@ -376,6 +377,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
         return Some(p);
     }
     // vui_parameters (E.1.1); a VUI cut short keeps what was read.
+    p.chroma_loc = Some(0);
     let _ = h264_vui(&mut bits, &mut p);
     Some(p)
 }

@@ -2778,27 +2778,34 @@ pub fn disposition(default: bool) -> Entries {
     .collect()
 }
 
-/// The sample aspect ratio a track header's size gives, scaled by a matrix
-/// that only scales, over the picture's size: none when they are the
-/// same size. Found black box on entries without `pasp`: a 640×240
-/// header over a 320×240 picture is 2:1, a 400×300 one 1:1, a matrix
-/// that doubles the width 2:1, and only whole pixels of the size count.
+/// The sample aspect ratio that a track's matrix or the size in its header
+/// gives. Found black box on entries without `pasp`: a matrix whose scales
+/// across and down differ by more than a hundredth gives their ratio, however
+/// it turns the picture. With any other matrix, the size over the picture's
+/// size does: a 640×240 header over a 320×240 picture is 2:1, a 400×300 one
+/// 1:1, and the picture's own size none. Only whole pixels of it count.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
     w: Option<u32>,
     h: Option<u32>,
 ) -> Option<(u32, u32)> {
-    let [sx, 0, _, 0, sy, ..] = *matrix else {
-        return None;
-    };
-    let (w, h) = (u128::from(w?), u128::from(h?));
-    let dw = u128::from(size.0 >> 16) * u128::from(sx.unsigned_abs());
-    let dh = u128::from(size.1 >> 16) * u128::from(sy.unsigned_abs());
-    if dw == 0 || dh == 0 || (dw == w << 16 && dh == h << 16) {
+    let square = |v: i32| u64::from(v.unsigned_abs()).pow(2);
+    let [a, b, _, c, d, ..] = matrix.map(square);
+    let (across, down) = ((a + c).isqrt(), (b + d).isqrt());
+    if across != 0 && down != 0 && 100 * across.abs_diff(down) > down {
+        let exact = across * across == a + c && down * down == b + d;
+        return exact.then(|| lowest(across, down)).flatten();
+    }
+    let (w, h) = (w?, h?);
+    let (dw, dh) = (size.0 >> 16, size.1 >> 16);
+    if dw == 0 || dh == 0 || (dw, dh) == (w, h) {
         return None;
     }
-    let (n, m) = (dw * h, dh * w);
+    lowest(u64::from(dw) * u64::from(h), u64::from(dh) * u64::from(w))
+}
+
+fn lowest(n: u64, m: u64) -> Option<(u32, u32)> {
     let (mut a, mut b) = (n, m);
     while b != 0 {
         (a, b) = (b, a % b);
@@ -5799,6 +5806,32 @@ mod tests {
     }
 
     /// The rotations the pinned `ffprobe` printed for these matrices.
+    #[test]
+    fn the_scales_of_a_matrix_give_the_pixel_shape() {
+        const ONE: i32 = 0x1_0000;
+        let shape = |size: (u32, u32), [a, b, c, d]: [i32; 4]| {
+            let matrix = [a, b, 0, c, d, 0, 0, 0, 0x4000_0000];
+            let size = (size.0 << 16, size.1 << 16);
+            header_aspect(size, &matrix, Some(64), Some(48))
+        };
+        for (size, matrix, expected) in [
+            ((64, 48), [ONE, 0, 0, ONE], None),
+            ((64, 48), [2 * ONE, 0, 0, 2 * ONE], None),
+            ((64, 48), [-2 * ONE, 0, 0, -2 * ONE], None),
+            ((64, 48), [2 * ONE, 0, 0, ONE], Some((2, 1))),
+            ((64, 48), [0, 2 * ONE, -ONE, 0], Some((1, 2))),
+            ((80, 48), [0, 2 * ONE, -ONE, 0], Some((1, 2))),
+            ((80, 48), [0, -2 * ONE, 2 * ONE, 0], Some((5, 4))),
+            ((80, 48), [66_191, 0, 0, ONE], Some((5, 4))),
+            ((80, 48), [66_197, 0, 0, ONE], Some((66_197, 65_536))),
+            ((80, 48), [0; 4], Some((5, 4))),
+            ((400, 300), [ONE, 0, 0, ONE], Some((1, 1))),
+            ((0, 48), [ONE, 0, 0, ONE], None),
+        ] {
+            assert_eq!(shape(size, matrix), expected, "{size:?} {matrix:?}");
+        }
+    }
+
     #[test]
     fn rotation_is_that_of_the_matrix() {
         let w = 0x4000_0000;
