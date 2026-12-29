@@ -102,6 +102,8 @@ pub struct IsoMeta {
     /// The cover pictures of the movie's item list (`covr`), which
     /// `ffprobe` lists as attached-picture streams after the tracks.
     pub covers: Vec<Cover>,
+    /// Those that the reader's limits leave out.
+    pub large_covers: Vec<super::CoverPlace>,
     /// The video tracks of the chapter list ([`chapter_list`]), by
     /// `track_ID`: chapter pictures, whose first picture `ffprobe` lists
     /// again as an attached picture before every other packet.
@@ -157,6 +159,20 @@ fn covers(meta: &metadata::Metadata) -> Vec<Cover> {
         .map(|data| Cover {
             data: data.value.clone(),
             offset: data.offset,
+        })
+        .collect()
+}
+
+/// The same pictures over the reader's limits, without what their bytes say.
+fn large_covers(meta: &metadata::Metadata) -> Vec<super::CoverPlace> {
+    let covers = meta.large_covers.iter();
+    let covers = covers.filter(|cover| matches!(cover.type_indicator, 13 | 14));
+    covers
+        .map(|cover| super::CoverPlace {
+            offset: cover.offset,
+            size: cover.size,
+            in_file: !meta.compressed,
+            srgb: false,
         })
         .collect()
 }
@@ -330,6 +346,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             .then(|| set_once && meta.complete_but_covers && meta.items.iter().all(is_plain)),
         stream_group_count: stream_group_count(&meta),
         covers: covers(&meta),
+        large_covers: large_covers(&meta),
         format_tags: format.entries,
         chapters: listed,
         chapters_incomplete,

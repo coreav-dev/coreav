@@ -678,6 +678,23 @@ fn cluster_boundaries_keep_large_and_negative_relative_times() {
 }
 
 #[test]
+fn a_still_image_does_not_hide_the_audio_from_the_index() {
+    let audio = |second: i64| packet(1, second * 1_000_000_000, true);
+    let packets = [packet(0, 0, true), audio(0), audio(3), audio(6), audio(12)];
+    for (codec, times) in [
+        (CodecId::Mjpeg, &[0, 6007, 12_007][..]),
+        (CodecId::Vp9, &[0]),
+    ] {
+        let data = output(&[video(codec), opus()], &packets, Options::default());
+        let limits = Limits::default();
+        let segment = probe(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
+        let index = segment.index(SliceSource::new(&data), &limits).unwrap();
+        let indexed: Vec<_> = index.points.iter().map(|p| p.time).collect();
+        assert_eq!(indexed, times, "{codec:?}");
+    }
+}
+
+#[test]
 fn webm_refuses_wrong_codecs_and_nonmonotonic_times() {
     for codec in [CodecId::H264, CodecId::Aac] {
         let track = if codec == CodecId::Aac {

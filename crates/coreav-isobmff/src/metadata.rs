@@ -72,7 +72,24 @@ pub struct Metadata {
     pub complete: bool,
     /// The same, except that cover pictures over a bound may be left out.
     pub complete_but_covers: bool,
+    /// The movie's cover pictures that `items` leaves out for a bound, in
+    /// file order.
+    pub large_covers: Vec<LargeCover>,
 }
+
+/// A cover picture over a bound: where it is, not its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LargeCover {
+    /// As [`ItemData::type_indicator`].
+    pub type_indicator: u32,
+    /// As [`ItemData::offset`].
+    pub offset: u64,
+    /// The size of the value.
+    pub size: u64,
+}
+
+/// The most entries of [`Metadata::large_covers`].
+const MAX_LARGE_COVERS: usize = 1_024;
 
 impl Metadata {
     /// The movie's cover pictures, one per nonempty data value of each
@@ -358,6 +375,7 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
         large_tags: 0,
         complete: true,
         cover_left_out: false,
+        large_covers: Vec::new(),
         inflated: false,
     };
     let mut out = Metadata::default();
@@ -390,6 +408,7 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
     }
     out.complete = reader.complete && !reader.cover_left_out;
     out.complete_but_covers = reader.complete;
+    out.large_covers = reader.large_covers;
     Ok(out)
 }
 
@@ -412,6 +431,7 @@ struct Reader<'a, S> {
     large_tags: u64,
     complete: bool,
     cover_left_out: bool,
+    large_covers: Vec<LargeCover>,
     /// The walk is in the movie box a compressed movie box held, which may
     /// not hold another.
     inflated: bool,
@@ -531,6 +551,25 @@ impl<S: Source> Reader<'_, S> {
         Ok(Some(data))
     }
 
+    /// Notes where the cover picture in a `data` box over a bound is.
+    fn large_cover(&mut self, data: &BoxHeader) -> Result<(), Error> {
+        let Some(size) = data.payload_len().checked_sub(8).filter(|size| *size > 0) else {
+            return Ok(());
+        };
+        if self.large_covers.len() >= MAX_LARGE_COVERS {
+            return Ok(());
+        }
+        let head = self.read(data.payload_offset(), 4)?;
+        if let Some(type_indicator) = head.and_then(|head| be_u32(&head, 0)) {
+            self.large_covers.push(LargeCover {
+                type_indicator,
+                offset: data.payload_offset().saturating_add(8),
+                size,
+            });
+        }
+        Ok(())
+    }
+
     /// Whether `part` states its size in 32 bits. A size of zero, which
     /// stands for the rest of the enclosing box, does not.
     fn stated(&mut self, part: &BoxHeader, entry: &BoxHeader) -> Result<bool, Error> {
@@ -595,6 +634,7 @@ impl<S: Source> Reader<'_, S> {
             large_tags: self.large_tags,
             complete: self.complete,
             cover_left_out: self.cover_left_out,
+            large_covers: std::mem::take(&mut self.large_covers),
             inflated: true,
         };
         out.compressed = true;
@@ -611,6 +651,7 @@ impl<S: Source> Reader<'_, S> {
         self.large_tags = inner.large_tags;
         self.complete = inner.complete;
         self.cover_left_out = inner.cover_left_out;
+        self.large_covers = inner.large_covers;
         Ok(())
     }
 
@@ -845,6 +886,9 @@ impl<S: Source> Reader<'_, S> {
                                 next = part.end();
                             }
                         } else if cover {
+                            if track.is_none() && place != (ListPlace::Meta { handler: None }) {
+                                self.large_cover(&part)?;
+                            }
                             self.complete = complete;
                             self.cover_left_out = true;
                         }
@@ -1513,6 +1557,45 @@ mod tests {
             assert_eq!(found, lengths, "{large}");
             assert!(!read.complete, "{large}");
             assert_eq!(read.complete_but_covers, large == 616, "{large}");
+        }
+    }
+
+    #[test]
+    fn covers_over_a_bound_are_placed() {
+        let data = |kind: u32, value: &[u8]| {
+            let head = [kind.to_be_bytes(), [0; 4]].concat();
+            boxed(b"data", &[&head[..], value].concat())
+        };
+        let (small, large) = ([1; 50], [2; 300]);
+        let cover = [data(14, &large), data(13, &small), data(13, &large)].concat();
+        let list = boxed(b"ilst", &boxed(b"covr", &cover));
+        let hdlr = boxed(b"hdlr", &[&[0u8; 8][..], b"mdir", &[0; 13]].concat());
+        let meta = |parts: &[&[u8]]| boxed(b"meta", &[&[0u8; 4][..], &parts.concat()].concat());
+        let limits = Limits {
+            max_box_bytes: 128,
+            ..Limits::default()
+        };
+        let file = boxed(b"moov", &boxed(b"udta", &meta(&[&hdlr, &list])));
+        let found = read(SliceSource::new(&file), &limits).unwrap();
+        assert_eq!(found.covers().count(), 1);
+        assert!(found.complete_but_covers && !found.complete);
+        let kinds: Vec<_> = found
+            .large_covers
+            .iter()
+            .map(|c| c.type_indicator)
+            .collect();
+        assert_eq!(kinds, [14, 13]);
+        for cover in &found.large_covers {
+            let at = usize::try_from(cover.offset).unwrap();
+            assert_eq!(cover.size, 300);
+            assert_eq!(file[at..at + 300], large);
+        }
+        // Neither a track's covers nor a list without a handler is the movie's.
+        let udta = boxed(b"udta", &meta(&[&hdlr, &list]));
+        for moov in [boxed(b"trak", &udta), boxed(b"udta", &meta(&[&list]))] {
+            let file = boxed(b"moov", &moov);
+            let found = read(SliceSource::new(&file), &limits).unwrap();
+            assert!(!found.complete && found.large_covers.is_empty());
         }
     }
 

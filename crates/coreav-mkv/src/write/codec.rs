@@ -7,6 +7,10 @@ use crate::{DocType, Error};
 pub enum CodecId {
     /// FFV1 version 3 with its Configuration Record.
     Ffv1,
+    /// JPEG images.
+    Mjpeg,
+    /// PNG images, with a `BITMAPINFOHEADER` that names them.
+    Png,
     /// AVC configuration record and length-prefixed NAL units.
     H264,
     /// HEVC configuration record and length-prefixed NAL units.
@@ -43,9 +47,16 @@ impl CodecId {
         self.mapping().0
     }
 
+    /// Whether its packets are still images, such as cover pictures.
+    pub fn is_image(self) -> bool {
+        matches!(self, Self::Mjpeg | Self::Png)
+    }
+
     fn mapping(self) -> (&'static str, bool, bool, bool) {
         match self {
             Self::Ffv1 => ("V_FFV1", true, true, false),
+            Self::Mjpeg => ("V_MJPEG", true, false, false),
+            Self::Png => ("V_MS/VFW/FOURCC", true, true, false),
             Self::H264 => ("V_MPEG4/ISO/AVC", true, true, false),
             Self::Hevc => ("V_MPEGH/ISO/HEVC", true, true, false),
             Self::Av1 => ("V_AV1", true, true, true),

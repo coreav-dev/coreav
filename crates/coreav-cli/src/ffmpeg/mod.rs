@@ -55,7 +55,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
-use coreav_isobmff_write::mkv_output::{SourceChapter, SourceMetadata, SourceStream};
+use coreav_isobmff_write::mkv_output::{SourceChapter, SourceCover, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, Chapter, Chapters, ClipOptions, HeaderMetadata, InputStream,
     JoinAudio, JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions,
@@ -1025,7 +1025,12 @@ fn plan_and_write(
             _ => {}
         }
     }
-    let report = probed.map_err(probe_failure)?;
+    let mut report = probed.map_err(probe_failure)?;
+    let mut covers = Vec::new();
+    if list.is_none() && command.more_inputs.is_empty() {
+        covers = list_covers(&command, &mut report, long_tags.as_mut(), &mut file)
+            .map_err(WriteFailure::from)?;
+    }
     let mut reports = vec![report];
     for path in &command.more_inputs {
         let size = std::fs::metadata(path).map_err(io)?.len();
@@ -1165,6 +1170,19 @@ fn plan_and_write(
         Job::Remux { .. } | Job::ExtractAudio { .. } | Job::Clip(..) | Job::AudioClip(..)
     );
     let missing = missing_chapters(report).filter(|_| mp4);
+    for (job, first) in [(Some(&mut job), true), (corrected.as_mut(), false)] {
+        if let Some(Job::MatroskaOutput { streams, .. }) = job {
+            let left_out = bound_covers(report, streams);
+            if streams.is_empty() {
+                return Err(Refusal::not_native("cover pictures over 16 MiB alone").into());
+            }
+            if first {
+                covers.extend(left_out);
+            }
+        } else if first {
+            covers.clear();
+        }
+    }
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
@@ -1190,6 +1208,7 @@ fn plan_and_write(
     }
     let written = write(&command, &job, corrected.as_ref())?;
     warn_of_missing_chapters(&command, missing);
+    warn_of_covers(&command, &covers);
     Ok(written)
 }
 
@@ -1298,7 +1317,7 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
 
 /// The tags of the source, and what its streams are for.
 fn source_tags(report: &Report) -> SourceMetadata {
-    let streams = report.streams.iter().map(|stream| {
+    let streams = report.streams.iter().enumerate().map(|(index, stream)| {
         let set = |name: &str| {
             let mut flags = stream.disposition.iter();
             flags.any(|(key, value)| *key == name && matches!(value, Value::Int(1)))
@@ -1319,12 +1338,159 @@ fn source_tags(report: &Report) -> SourceMetadata {
             },
             size: picture(stream),
             shape: shape(stream),
+            cover: source_cover(report, index),
         }
     });
     SourceMetadata {
         streams: streams.collect(),
         tags: report.format_tags.clone(),
         chapters: Vec::new(),
+    }
+}
+
+/// Where the stream at `index` is a cover picture that a copy can take from the
+/// file.
+fn source_cover(report: &Report, index: usize) -> Option<SourceCover> {
+    let mut covers = report.covers.iter();
+    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file)?;
+    let png = codec_name(report.streams.get(index)?) == Some("png");
+    Some(SourceCover {
+        codec: if png {
+            coreav_mkv::write::CodecId::Png
+        } else {
+            coreav_mkv::write::CodecId::Mjpeg
+        },
+        offset: place.offset,
+        size: place.size,
+        colour: coreav_isobmff::Color {
+            primaries: place.srgb.then_some(1),
+            transfer: place.srgb.then_some(13),
+            matrix: Some(if png { 0 } else { 5 }),
+            full_range: Some(true),
+        },
+    })
+}
+
+fn codec_name(stream: &Stream) -> Option<&str> {
+    let mut entries = stream.entries.iter();
+    entries.find_map(|(key, value)| match value {
+        Value::Str(name) if *key == "codec_name" => Some(name.as_str()),
+        _ => None,
+    })
+}
+
+/// The most bytes of cover pictures in one Matroska output.
+const COVER_BYTES: u64 = 16 << 20;
+
+/// Lists the cover pictures over the reader's limits in the reports where the
+/// output is a Matroska copy, which holds them. Returns those that another
+/// Matroska or WebM output leaves out though the command selects them.
+fn list_covers(
+    command: &Command,
+    report: &mut Report,
+    long_tags: Option<&mut Report>,
+    source: &mut impl coreav_isobmff::Source,
+) -> Result<Vec<LeftOutCover>, coreav_isobmff::Error> {
+    if report.large_covers.is_empty() || command.muxer.matroska().is_none() {
+        return Ok(Vec::new());
+    }
+    let large = report.large_covers.clone();
+    let mut listed = report.clone();
+    crate::ffprobe::list_large_covers(&mut listed, source)?;
+    if command.muxer.matroska() == Some(coreav_mkv::DocType::Matroska)
+        && copies_to_matroska(command, &listed)
+    {
+        *report = listed;
+        if let Some(report) = long_tags {
+            crate::ffprobe::list_large_covers(report, source)?;
+        }
+        return Ok(Vec::new());
+    }
+    // The command is refused where a picture that it selects has no codec.
+    let selected = select(command, &listed.streams).ok();
+    let covers = listed.covers.iter().filter(|(stream, place)| {
+        let selected = selected.as_ref();
+        selected.is_none_or(|selected| selected.contains(stream))
+            && large.iter().any(|cover| cover.offset == place.offset)
+    });
+    let why = "only a copy of every stream into Matroska keeps it";
+    Ok(covers
+        .filter_map(|(stream, _)| LeftOutCover::of(&listed, *stream, why))
+        .collect())
+}
+
+/// Takes the cover pictures past [`COVER_BYTES`] out of `streams`.
+fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> {
+    let mut left = COVER_BYTES;
+    let mut left_out = Vec::new();
+    streams.retain(|index| {
+        let Some((_, place)) = report.covers.iter().find(|(i, _)| i == index) else {
+            return true;
+        };
+        let rest = left.checked_sub(place.size);
+        left = rest.unwrap_or(left);
+        if rest.is_none() {
+            let why = "the output holds up to 16 MiB of pictures";
+            left_out.extend(LeftOutCover::of(report, *index, why));
+        }
+        rest.is_some()
+    });
+    left_out
+}
+
+/// A cover picture that the command selects and the output lacks.
+struct LeftOutCover {
+    stream: usize,
+    codec: String,
+    width: i64,
+    height: i64,
+    bytes: u64,
+    why: &'static str,
+}
+
+impl LeftOutCover {
+    fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
+        let picture = report.streams.get(stream)?;
+        let (_, place) = report.covers.iter().find(|(i, _)| *i == stream)?;
+        Some(Self {
+            stream,
+            codec: codec_name(picture)?.to_owned(),
+            width: int(picture, "width"),
+            height: int(picture, "height"),
+            bytes: place.size,
+            why,
+        })
+    }
+}
+
+/// The most cover pictures that warnings name.
+const NAMED_COVERS: usize = 5;
+
+fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
+    if !command.warnings {
+        return;
+    }
+    let mut out = std::io::stderr();
+    for cover in covers.iter().take(NAMED_COVERS) {
+        let LeftOutCover {
+            stream,
+            codec,
+            width,
+            height,
+            bytes,
+            why,
+        } = cover;
+        let _ = writeln!(
+            out,
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({codec}, {width}x{height}, {bytes} bytes) is not in the output: {why}"
+        );
+    }
+    let more = covers.len().saturating_sub(NAMED_COVERS);
+    if more > 0 {
+        let _ = writeln!(
+            out,
+            "coreav ffmpeg: warning: {more} more cover pictures are not in the output"
+        );
     }
 }
 
@@ -2059,7 +2225,7 @@ fn left_out_covers(report: &Report, selected: &[usize]) -> Vec<u64> {
         .covers
         .iter()
         .filter(|(i, _)| !selected.contains(i))
-        .map(|(_, at)| *at)
+        .map(|(_, cover)| cover.offset)
         .collect()
 }
 
@@ -3168,7 +3334,9 @@ fn select_sources(
                         .iter()
                         .filter(|(_, s)| s.kind == kind && !disabled(s))
                         .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
-                            let value = (!s.attached_pic, is_default(s), score(s));
+                            // Of several cover pictures, `ffmpeg` takes the first.
+                            let score = if s.attached_pic { 0 } else { score(s) };
+                            let value = (!s.attached_pic, is_default(s), score);
                             match best {
                                 Some((_, top)) if top >= value => best,
                                 _ => Some((*i, value)),
@@ -4897,6 +5065,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
+            large_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };
@@ -4971,6 +5140,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
+            large_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };
