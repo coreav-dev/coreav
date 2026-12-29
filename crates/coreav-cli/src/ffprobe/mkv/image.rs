@@ -3,6 +3,8 @@
 //! headers, the PNG `IHDR` chunk (ISO/IEC 15948 11.2.2). Bounded by the
 //! input; `None` on anything else.
 
+use coreav_isobmff::{Error, Source};
+
 /// An attached picture's codec and layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picture {
@@ -31,6 +33,146 @@ impl Picture {
             ..coreav_isobmff::Color::default()
         }
     }
+}
+
+/// Reads of a picture's headers in one file ([`header`]).
+pub const HEADER_READS: u32 = 4_096;
+
+/// Bytes of one of them.
+const WINDOW: usize = 4_096;
+
+/// Part of a picture of `size` bytes at `offset` of the source.
+struct Window<'a, S> {
+    source: &'a mut S,
+    offset: u64,
+    size: u64,
+    at: u64,
+    bytes: Vec<u8>,
+    reads: &'a mut u32,
+}
+
+impl<S: Source> Window<'_, S> {
+    /// `N` bytes of the picture, `None` past its end or the last read.
+    fn get<const N: usize>(&mut self, at: u64) -> Result<Option<[u8; N]>, Error> {
+        let held = |at: u64, window: &Self| {
+            let from = usize::try_from(at.checked_sub(window.at)?).ok()?;
+            window.bytes.get(from..)?.first_chunk().copied()
+        };
+        if let Some(bytes) = held(at, self) {
+            return Ok(Some(bytes));
+        }
+        let left = self.size.saturating_sub(at);
+        let Some(offset) = self.offset.checked_add(at).filter(|_| left >= N as u64) else {
+            return Ok(None);
+        };
+        let Some(reads) = self.reads.checked_sub(1) else {
+            return Ok(None);
+        };
+        *self.reads = reads;
+        let len = usize::try_from(left).map_or(WINDOW, |left| left.min(WINDOW));
+        self.bytes.resize(len, 0);
+        self.at = at;
+        self.source.read_exact_at(offset, &mut self.bytes)?;
+        Ok(held(at, self))
+    }
+}
+
+/// What [`jpeg`] and [`png`] read of the picture of `size` bytes at `offset`,
+/// without the segments and chunks between: a JPEG up to its first frame header
+/// (T.81 B.1.1.4), a PNG up to its image data (ISO/IEC 15948 5.3). It takes
+/// from `reads`, and ends with what it has when none is left.
+pub fn header<S: Source>(
+    source: &mut S,
+    offset: u64,
+    size: u64,
+    reads: &mut u32,
+) -> Result<Vec<u8>, Error> {
+    let mut picture = Window {
+        source,
+        offset,
+        size,
+        at: 0,
+        bytes: Vec::new(),
+        reads,
+    };
+    match picture.get::<4>(0)? {
+        Some([0xFF, 0xD8, ..]) => jpeg_header(&mut picture),
+        Some([0x89, b'P', b'N', b'G']) => png_header(&mut picture),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn jpeg_header<S: Source>(picture: &mut Window<'_, S>) -> Result<Vec<u8>, Error> {
+    let mut out = vec![0xFF, 0xD8];
+    let mut density = false;
+    let mut at = 2u64;
+    while let Some([0xFF, marker]) = picture.get(at)? {
+        match marker {
+            0xFF => {
+                at += 1;
+                continue;
+            }
+            0x01 | 0xD0..=0xD7 => {
+                at += 2;
+                continue;
+            }
+            0xD9 | 0xDA => break,
+            _ => {}
+        }
+        let Some(len) = picture.get(at + 2)?.map(u16::from_be_bytes) else {
+            break;
+        };
+        let end = at + 2 + u64::from(len);
+        if len < 2 || end > picture.size {
+            break;
+        }
+        let frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        let jfif = marker == 0xE0 && !density && picture.get(at + 4)? == Some(*b"JFIF\0");
+        if frame || jfif {
+            density |= jfif;
+            // Three components take 15 bytes, the densities 12.
+            let len = len.min(2 + 15);
+            out.extend([0xFF, marker]);
+            out.extend(len.to_be_bytes());
+            for byte in 0..u64::from(len) - 2 {
+                out.extend(picture.get::<1>(at + 4 + byte)?.into_iter().flatten());
+            }
+        }
+        if frame {
+            break;
+        }
+        at = end;
+    }
+    Ok(out)
+}
+
+fn png_header<S: Source>(picture: &mut Window<'_, S>) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    // The signature and `IHDR`.
+    out.extend(picture.get::<33>(0)?.into_iter().flatten());
+    let mut wanted = vec![*b"sRGB", *b"pHYs"];
+    let mut at = 8u64;
+    while !wanted.is_empty() {
+        let Some([a, b, c, d, name @ ..]) = picture.get::<8>(at)? else {
+            break;
+        };
+        let len = u32::from_be_bytes([a, b, c, d]);
+        if name == *b"IDAT" || name == *b"IEND" {
+            break;
+        }
+        let end = at + 12 + u64::from(len);
+        if let Some(found) = wanted.iter().position(|kind| *kind == name) {
+            wanted.remove(found);
+            // `sRGB` has 1 byte, `pHYs` 9.
+            if len <= 9 && end <= picture.size {
+                for byte in at..end {
+                    out.extend(picture.get::<1>(byte)?.into_iter().flatten());
+                }
+            }
+        }
+        at = end;
+    }
+    Ok(out)
 }
 
 /// Reads a JPEG's first frame header.
@@ -221,5 +363,54 @@ mod tests {
         data.extend_from_slice(&[0, 0, 0, 64, 0, 0, 0, 48, 8, 6, 0, 0, 0]);
         let p = png(&data).unwrap();
         assert_eq!((p.width, p.height, p.pix_fmt), (64, 48, Some("rgba")));
+    }
+
+    /// What lies between the headers is skipped, and the reads are bounded.
+    #[test]
+    fn headers_after_other_data() {
+        use coreav_isobmff::SliceSource;
+        let find = |data: &[u8], size: usize, mut reads: u32| {
+            let file = [&[0; 7], data].concat();
+            let mut source = SliceSource::new(&file);
+            let head = header(&mut source, 7, size as u64, &mut reads).unwrap();
+            assert!(head.len() < 100, "{}", head.len());
+            (jpeg(&head).or_else(|| png(&head)), reads)
+        };
+        let jfif = b"\xFF\xE0\0\x10JFIF\0\x01\x02\0\0\x02\0\x01\0\0";
+        let frame = b"\xFF\xFF\xC2\0\x11\x08\0\x30\0\x40\x03\x01\x21\0\x02\x11\x01\x03\x11\x01";
+        let long = [&b"\xFF\xE2\xFF\xFF"[..], &[0xFF; 65_533]].concat();
+        let picture = [b"\xFF\xD8", &jfif[..], &long.repeat(20), frame].concat();
+        let whole = jpeg(&picture).unwrap();
+        assert_eq!((whole.width, whole.height), (64, 48));
+        assert_eq!(whole.aspect, Some((2, 1)));
+        let (found, left) = find(&picture, picture.len(), 100);
+        assert_eq!(found, Some(whole));
+        assert!((70..90).contains(&left), "{left}");
+        assert_eq!(find(&picture, picture.len() - 1, 100).0, None);
+        assert_eq!(find(&picture, picture.len(), 5), (None, 0));
+        let short = [b"\xFF\xD8", &b"\xFF\xE2\0\x02".repeat(5_000)[..], frame].concat();
+        assert_eq!(find(&short, short.len(), 4), (None, 0));
+        assert!(find(&short, short.len(), 6).0.is_some());
+
+        let chunk = |name: &[u8; 4], data: &[u8]| {
+            let len = u32::try_from(data.len()).unwrap().to_be_bytes();
+            [&len, name, data, &[0; 4]].concat()
+        };
+        let picture = [
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            chunk(b"IHDR", &[0, 0, 0, 64, 0, 0, 0, 48, 8, 6, 0, 0, 0]),
+            chunk(b"tEXt", &[0; 2_000_000]),
+            chunk(b"pHYs", &[0, 0, 0, 2, 0, 0, 0, 4, 1]),
+            chunk(b"sRGB", &[0]).repeat(9),
+            chunk(b"IDAT", &[0; 9]),
+        ];
+        let picture = picture.concat();
+        let whole = png(&picture).unwrap();
+        assert!(whole.srgb && whole.aspect == Some((1, 2)));
+        assert_eq!(find(&picture, picture.len(), 2), (Some(whole), 0));
+        let (found, _) = find(&picture, 1_000, 9);
+        assert_eq!(found.map(|p| (p.width, p.srgb)), Some((64, false)));
+        assert_eq!(find(b"BM\0\0\0\0", 6, 9).0, None);
+        assert_eq!(find(b"\xFF\xD8", 2, 9).0, None);
     }
 }

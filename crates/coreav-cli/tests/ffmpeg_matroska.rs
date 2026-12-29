@@ -1066,6 +1066,111 @@ fn a_copy_to_matroska_keeps_cover_pictures_as_the_oracle_does() {
     }
 }
 
+/// The frame header of a JPEG and the colour of a PNG can follow more than
+/// 1 MiB of other data, as Pillow writes them for a large colour profile and
+/// for text before `sRGB`.
+#[test]
+fn a_cover_picture_can_state_what_it_is_after_a_mebibyte() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-late-header");
+    let image = |name: &str| {
+        let path = dir.join(name);
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+            .args(["-frames:v", "1", "-y"])
+            .arg(&path));
+        std::fs::read(path).unwrap()
+    };
+    let jpeg = image("small.jpg");
+    let mut late = jpeg[..2].to_vec();
+    for part in 1..=18u8 {
+        late.extend([0xFF, 0xE2, 0xFF, 0xFF]);
+        late.extend(b"ICC_PROFILE\0");
+        late.extend([part, 18]);
+        late.extend([0; 65_519]);
+    }
+    late.extend(&jpeg[2..]);
+    let small = image("small.png");
+    let srgb = b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+    let early = [&small[..33], srgb, &small[33..]].concat();
+    let text = png(&small, 1_100_000);
+    let after = text.len() - (small.len() - 33);
+    let text = [&text[..after], srgb, &text[after..]].concat();
+    let (jpeg, png) = (dir.join("late.jpg"), dir.join("late.png"));
+    let before = dir.join("early.png");
+    std::fs::write(&jpeg, late).unwrap();
+    std::fs::write(&png, text).unwrap();
+    std::fs::write(&before, early).unwrap();
+    for (name, cover) in [("jpeg", &jpeg), ("png", &png), ("early", &before)] {
+        let input = dir.join(format!("{name}.m4a"));
+        covered(&ffmpeg, &input, &[cover]);
+        let output = dir.join(format!("{name}.mkv"));
+        let args = ["-map", "0", "-c", "copy", "-y"];
+        let result = core(&input, &output, &args, &ffmpeg, true);
+        assert!(result.stderr.is_empty(), "{name}");
+        success(result);
+        let expected = dir.join(format!("{name}-expected.mkv"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&input)
+            .args(args)
+            .arg(&expected));
+        let written = streams_and_data(&ffprobe, &output);
+        assert_eq!(written, streams_and_data(&ffprobe, &expected), "{name}");
+        let colour = |stream: &Value| stream["color_transfer"] == "iec61966-2-1";
+        let coloured = written.0.as_array().unwrap().iter().any(colour);
+        assert_eq!(coloured, name != "jpeg", "{name}");
+    }
+}
+
+/// FFmpeg writes no file for these.
+#[test]
+fn a_copy_names_a_cover_picture_that_cannot_be_read() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-unread");
+    let picture = dir.join("picture.jpg");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&picture));
+    let input = dir.join("in.m4a");
+    for size in [2_000, 1_100_000] {
+        let mut data = std::fs::read(&picture).unwrap();
+        data.resize(size.max(data.len()), 0);
+        std::fs::write(dir.join("padded.jpg"), &data).unwrap();
+        covered(&ffmpeg, &input, &[&dir.join("padded.jpg")]);
+        let mut file = std::fs::read(&input).unwrap();
+        let at = file.windows(64).rposition(|w| w == &data[..64]).unwrap();
+        // Its first segment is now a scan, which no frame header precedes.
+        file[at + 3] = 0xDA;
+        std::fs::write(&input, file).unwrap();
+        let warning = format!(
+            "coreav ffmpeg: warning: the cover picture in stream #0:1 ({} bytes) \
+             is not in the output: it could not be read\n",
+            data.len()
+        );
+        for (args, output, warned) in [
+            (&["-c", "copy"][..], "out.mkv", true),
+            (&["-map", "0", "-c", "copy"], "out.mkv", true),
+            (&["-map", "0:a", "-c", "copy"], "out.mkv", false),
+            (&["-c:a", "copy"], "out.mkv", true),
+        ] {
+            let output = dir.join(output);
+            let args = [args, &["-y"]].concat();
+            let result = core(&input, &output, &args, &ffmpeg, true);
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{args:?}: {stderr}");
+            assert_eq!(stderr, if warned { &*warning } else { "" }, "{args:?}");
+            let (streams, _) = streams_and_data(&ffprobe, &output);
+            assert_eq!(streams.as_array().unwrap().len(), 1, "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn a_copy_that_leaves_a_cover_picture_out_names_it() {
     let Some((ffmpeg, ffprobe)) = tools() else {

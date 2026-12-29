@@ -36,7 +36,7 @@ use std::sync::Arc;
 use writer::{Shown, Style, Writer};
 
 pub use frames::Setup;
-pub use iso::list_large_covers;
+pub use iso::list_all_covers;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
 pub use limits::{LARGE_TAG_BYTES, element_too_large, large_tags};
 
@@ -464,9 +464,9 @@ pub struct Report {
     /// The streams that are cover pictures of an ISO base media file's item
     /// lists, not tracks, by its index in `streams`.
     pub covers: Vec<(usize, CoverPlace)>,
-    /// The others, which the reader's limits leave out of `streams`, in file
-    /// order.
-    pub large_covers: Vec<CoverPlace>,
+    /// The others, which `streams` lacks: those over the reader's limits and
+    /// those without a JPEG or PNG header.
+    pub unlisted_covers: Vec<CoverPlace>,
     /// ISO clean aperture is present or a visual child layout is incomplete.
     pub iso_clean_aperture: bool,
     /// The stream and offset of the first sample of a file on a pipe whose
@@ -484,6 +484,8 @@ pub struct CoverPlace {
     pub size: u64,
     /// Whether the file holds it as it is, not in a compressed movie box.
     pub in_file: bool,
+    /// Whether its JPEG or PNG header could be read.
+    pub readable: bool,
     /// Whether it is a PNG in the sRGB colour space.
     pub srgb: bool,
 }

@@ -172,6 +172,7 @@ fn large_covers(meta: &metadata::Metadata) -> Vec<super::CoverPlace> {
             offset: cover.offset,
             size: cover.size,
             in_file: !meta.compressed,
+            readable: true,
             srgb: false,
         })
         .collect()

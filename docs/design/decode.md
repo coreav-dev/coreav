@@ -694,7 +694,8 @@ fixed:
   The text may repeat bytes of the source, and the worker may be compromised:
   worker and parent each keep 5 lines of at most 240 bytes and count the
   rest. `SandboxedBackend::errors` holds them. Control, format and
-  bidirectional characters, line separators and invalid UTF-8 are left out.
+  bidirectional characters, line separators, invalid UTF-8 and U+FFFD, which
+  stands for it, are left out.
   The text of a failed decode goes through the same filter in the parent.
 
 Rejected: elementary streams per codec (Annex B for H.264 and HEVC, IVF

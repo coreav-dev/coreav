@@ -1054,7 +1054,9 @@ fn plan_and_write(
         && image_capture.is_none()
         && let Some(job) = copied_video::plan(&command, reports)?
     {
-        return copied_video::write(&command, reports, &job, strict_safe);
+        let written = copied_video::write(&command, reports, &job, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, reports)? else {
@@ -1133,7 +1135,7 @@ fn plan_and_write(
             return Err(Refusal::not_native("input capture without a native AAC encode").into());
         }
         let encoder = encode::encoder(transcode, strict_safe)?;
-        return encode::write_inner(
+        let written = encode::write_inner(
             &command,
             report,
             transcode,
@@ -1142,7 +1144,9 @@ fn plan_and_write(
             capture,
             #[cfg(feature = "native-h264-encoder")]
             attempt,
-        );
+        )?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() {
@@ -1153,7 +1157,9 @@ fn plan_and_write(
     }
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
-        return ffv1::write(&command, report, video, strict_safe);
+        let written = ffv1::write(&command, report, video, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     #[cfg(feature = "transcode")]
     if let Job::AudioEncode {
@@ -1162,7 +1168,9 @@ fn plan_and_write(
         chapters,
     } = job
     {
-        return audio::write(&command, report, stream, encoder, &chapters, strict_safe);
+        let written = audio::write(&command, report, stream, encoder, &chapters, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     drop(file);
     let mp4 = matches!(
@@ -1174,7 +1182,10 @@ fn plan_and_write(
         if let Some(Job::MatroskaOutput { streams, .. }) = job {
             let left_out = bound_covers(report, streams);
             if streams.is_empty() {
-                return Err(Refusal::not_native("cover pictures over 16 MiB alone").into());
+                return Err(Refusal::not_native(
+                    "only cover pictures that cannot be read or are over 16 MiB",
+                )
+                .into());
             }
             if first {
                 covers.extend(left_out);
@@ -1352,7 +1363,7 @@ fn source_tags(report: &Report) -> SourceMetadata {
 /// file.
 fn source_cover(report: &Report, index: usize) -> Option<SourceCover> {
     let mut covers = report.covers.iter();
-    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file)?;
+    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file && place.readable)?;
     let png = codec_name(report.streams.get(index)?) == Some("png");
     Some(SourceCover {
         codec: if png {
@@ -1379,30 +1390,33 @@ fn codec_name(stream: &Stream) -> Option<&str> {
     })
 }
 
+/// Why an output lacks a cover picture without a JPEG or PNG header.
+const UNREADABLE: &str = "it could not be read";
+
 /// The most bytes of cover pictures in one Matroska output.
 const COVER_BYTES: u64 = 16 << 20;
 
-/// Lists the cover pictures over the reader's limits in the reports where the
-/// output is a Matroska copy, which holds them. Returns those that another
-/// Matroska or WebM output leaves out though the command selects them.
+/// Lists every cover picture in the reports where the output is a Matroska
+/// copy, which holds them. Returns those that another Matroska or WebM output
+/// leaves out though the command selects them.
 fn list_covers(
     command: &Command,
     report: &mut Report,
     long_tags: Option<&mut Report>,
     source: &mut impl coreav_isobmff::Source,
 ) -> Result<Vec<LeftOutCover>, coreav_isobmff::Error> {
-    if report.large_covers.is_empty() || command.muxer.matroska().is_none() {
+    if report.unlisted_covers.is_empty() || command.muxer.matroska().is_none() {
         return Ok(Vec::new());
     }
-    let large = report.large_covers.clone();
+    let unlisted = report.unlisted_covers.clone();
     let mut listed = report.clone();
-    crate::ffprobe::list_large_covers(&mut listed, source)?;
+    crate::ffprobe::list_all_covers(&mut listed, source)?;
     if command.muxer.matroska() == Some(coreav_mkv::DocType::Matroska)
         && copies_to_matroska(command, &listed)
     {
         *report = listed;
         if let Some(report) = long_tags {
-            crate::ffprobe::list_large_covers(report, source)?;
+            crate::ffprobe::list_all_covers(report, source)?;
         }
         return Ok(Vec::new());
     }
@@ -1411,7 +1425,7 @@ fn list_covers(
     let covers = listed.covers.iter().filter(|(stream, place)| {
         let selected = selected.as_ref();
         selected.is_none_or(|selected| selected.contains(stream))
-            && large.iter().any(|cover| cover.offset == place.offset)
+            && unlisted.iter().any(|cover| cover.offset == place.offset)
     });
     let why = "only a copy of every stream into Matroska keeps it";
     Ok(covers
@@ -1419,7 +1433,8 @@ fn list_covers(
         .collect())
 }
 
-/// Takes the cover pictures past [`COVER_BYTES`] out of `streams`.
+/// Takes the cover pictures that cannot be read and those past [`COVER_BYTES`]
+/// out of `streams`.
 fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> {
     let mut left = COVER_BYTES;
     let mut left_out = Vec::new();
@@ -1427,6 +1442,10 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
         let Some((_, place)) = report.covers.iter().find(|(i, _)| i == index) else {
             return true;
         };
+        if !place.readable {
+            left_out.extend(LeftOutCover::of(report, *index, UNREADABLE));
+            return false;
+        }
         let rest = left.checked_sub(place.size);
         left = rest.unwrap_or(left);
         if rest.is_none() {
@@ -1441,9 +1460,8 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
 /// A cover picture that the command selects and the output lacks.
 struct LeftOutCover {
     stream: usize,
-    codec: String,
-    width: i64,
-    height: i64,
+    /// Its codec and size, unless it cannot be read.
+    shape: Option<String>,
     bytes: u64,
     why: &'static str,
 }
@@ -1452,13 +1470,15 @@ impl LeftOutCover {
     fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
         let picture = report.streams.get(stream)?;
         let (_, place) = report.covers.iter().find(|(i, _)| *i == stream)?;
+        let codec = codec_name(picture)?;
+        let (width, height) = (int(picture, "width"), int(picture, "height"));
         Some(Self {
             stream,
-            codec: codec_name(picture)?.to_owned(),
-            width: int(picture, "width"),
-            height: int(picture, "height"),
+            shape: place
+                .readable
+                .then(|| format!("{codec}, {width}x{height}, ")),
             bytes: place.size,
-            why,
+            why: if place.readable { why } else { UNREADABLE },
         })
     }
 }
@@ -1474,15 +1494,14 @@ fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
     for cover in covers.iter().take(NAMED_COVERS) {
         let LeftOutCover {
             stream,
-            codec,
-            width,
-            height,
+            shape,
             bytes,
             why,
         } = cover;
+        let shape = shape.as_deref().unwrap_or_default();
         let _ = writeln!(
             out,
-            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({codec}, {width}x{height}, {bytes} bytes) is not in the output: {why}"
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
         );
     }
     let more = covers.len().saturating_sub(NAMED_COVERS);
@@ -5065,7 +5084,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
-            large_covers: vec![],
+            unlisted_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };
@@ -5140,7 +5159,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
-            large_covers: vec![],
+            unlisted_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };
