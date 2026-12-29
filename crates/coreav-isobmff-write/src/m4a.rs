@@ -11,13 +11,13 @@ use crate::moov::{
 };
 use crate::mux::{RawBox, copied, refer};
 use crate::remux::{Exclude, Retained, tags_without};
-use crate::scan::Path;
 use crate::tables::Tables;
 use crate::{Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice};
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, Error, FourCc, ItunesGapless, Limits, Movie, Parsed,
-    Profile, Rational, Source, Track, TrackKind, parse_box_header, probe,
+    Allowlist, Budget, Codec, EditList, Error, ItunesGapless, Limits, Movie, Parsed, Profile,
+    Rational, Source, Track, TrackKind, parse_box_header, probe,
 };
+use std::collections::BTreeSet;
 use std::io::Write;
 
 /// The output's only track.
@@ -524,7 +524,10 @@ fn described<'m, S: Source>(
     let movie_boxes = tags_without(
         None,
         movie.tag_boxes(),
-        Exclude::Extraction { item: smpb, keep },
+        Exclude::Extraction {
+            item: smpb,
+            keep: &keep.iter().copied().collect(),
+        },
         source,
         &mut retained,
         &mut covers,
@@ -535,7 +538,7 @@ fn described<'m, S: Source>(
         track.tag_boxes(),
         Exclude::Extraction {
             item: None,
-            keep: &[],
+            keep: &BTreeSet::new(),
         },
         source,
         &mut retained,

@@ -35,6 +35,7 @@ pub fn run<W: Write>(
 
 /// [`run`] with the source's time `origin`, in seconds, at 0, and with the cover
 /// pictures `covers` of the source.
+#[allow(clippy::too_many_arguments)]
 pub fn run_from<W: Write>(
     path: &Path,
     choice: TrackChoice,

@@ -35,6 +35,7 @@ use coreav_isobmff::{
     Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, multiplied,
     parse_box_header, probe,
 };
+use std::collections::BTreeSet;
 use std::io::Write;
 
 /// Reads at least this large are handed straight to the caller's buffer by
@@ -926,7 +927,7 @@ fn remux<S: Source, R: Source, W: Write>(
                 stream,
                 &k.trak.tags,
                 Exclude::Values {
-                    values: &[],
+                    values: &BTreeSet::new(),
                     gapless: !matches!(k.replaced, Some(Replaced::Audio)),
                 },
                 &mut *source,
@@ -983,7 +984,7 @@ fn remux<S: Source, R: Source, W: Write>(
             None,
             &file.tags,
             Exclude::Values {
-                values: &options.left_out_covers,
+                values: &options.left_out_covers.iter().copied().collect(),
                 gapless,
             },
             &mut source,
@@ -1569,7 +1570,10 @@ pub(crate) enum Exclude<'a> {
     /// The `data` values that start at the offsets `values` (the cover
     /// pictures of streams a remux does not carry), each of which must be
     /// found, and without `gapless` every `iTunSMPB` item.
-    Values { values: &'a [u64], gapless: bool },
+    Values {
+        values: &'a BTreeSet<u64>,
+        gapless: bool,
+    },
     /// Every cover entry ([`metadata::is_cover_entry`]: `covr`, or keyed
     /// artwork), whole, and the item box that starts at `item`. A `meta`
     /// box whose `keys` box does not hold every key it counts is left out.
@@ -1578,7 +1582,10 @@ pub(crate) enum Exclude<'a> {
     /// unseen, and a box `item` lies in is left out when the walk does not
     /// reach the item. A cover whose value starts at an offset of `keep`
     /// stays.
-    Extraction { item: Option<u64>, keep: &'a [u64] },
+    Extraction {
+        item: Option<u64>,
+        keep: &'a BTreeSet<u64>,
+    },
 }
 
 impl Exclude<'_> {
@@ -1611,7 +1618,7 @@ pub(crate) fn tags_without<S: Source>(
     let parent = stream.map_or(movie, |_| movie.with(FourCc(*b"trak")));
     let mut boxes = Vec::new();
     let mut left = Left {
-        found: Vec::new(),
+        found: BTreeSet::new(),
         cut: 0,
         gone,
     };
@@ -1776,7 +1783,7 @@ enum Edited {
 /// What a walk of [`without_covers`] leaves out: the offsets it found, and
 /// each box, given to `gone`.
 struct Left<'g> {
-    found: Vec<u64>,
+    found: BTreeSet<u64>,
     /// How much shorter the markers so far are than their `data` boxes.
     cut: u64,
     gone: &'g mut dyn FnMut(Gone),
@@ -1868,10 +1875,12 @@ fn without_covers(
             Exclude::Extraction { item, .. }
                 if level == Level::List && item == Some(stored.offset) =>
             {
-                left.found.push(stored.offset);
+                left.found.insert(stored.offset);
                 Edited::Removed(BoxDropReason::NotCarried)
             }
-            Exclude::Extraction { keep: [], .. } if covers.is_none() && cover_item() => {
+            Exclude::Extraction { keep, .. }
+                if keep.is_empty() && covers.is_none() && cover_item() =>
+            {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
             _ if level == Level::Item && stored.kind.0 == *b"data" => {
@@ -1883,7 +1892,7 @@ fn without_covers(
                     data_kept = true;
                     Edited::Same
                 } else {
-                    left.found.push(value);
+                    left.found.insert(value);
                     let over = marker.is_some_and(|place| place.over);
                     Edited::Removed(if over {
                         BoxDropReason::TooLarge
@@ -3205,7 +3214,7 @@ fn report(
             add(stream, s, reason, kind, name);
         }
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for (stream, s) in &retained.too_large {
         if (stream.is_none() || kept.iter().any(|k| Some(k.track.stream_index) == *stream))
             && seen.insert((*stream, s.header.offset))

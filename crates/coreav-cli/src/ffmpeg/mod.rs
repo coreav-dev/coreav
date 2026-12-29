@@ -1389,8 +1389,8 @@ fn source_tags(report: &Report) -> SourceMetadata {
 /// Where the stream at `index` is a cover picture that a copy can take from the
 /// file.
 fn source_cover(report: &Report, index: usize) -> Option<SourceCover> {
-    let mut covers = report.covers.iter();
-    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file && place.readable)?;
+    let place = report.cover(index);
+    let place = place.filter(|place| place.in_file && place.readable)?;
     let png = codec_name(report.streams.get(index)?) == Some("png");
     Some(SourceCover {
         codec: if png {
@@ -1438,7 +1438,8 @@ fn list_covers(
     if report.unlisted_covers.is_empty() || command.muxer.matroska().is_none() {
         return Ok(Vec::new());
     }
-    let unlisted = report.unlisted_covers.clone();
+    let unlisted = report.unlisted_covers.iter().map(|cover| cover.offset);
+    let unlisted: HashSet<u64> = unlisted.collect();
     let mut listed = report.clone();
     crate::ffprobe::list_all_covers(&mut listed, source)?;
     if command.muxer.matroska() == Some(coreav_mkv::DocType::Matroska)
@@ -1455,7 +1456,7 @@ fn list_covers(
     let covers = listed.covers.iter().filter(|(stream, place)| {
         let selected = selected.as_ref();
         selected.is_none_or(|selected| selected.contains(stream))
-            && unlisted.iter().any(|cover| cover.offset == place.offset)
+            && unlisted.contains(&place.offset)
     });
     let why = "only a copy of every stream into Matroska keeps it";
     Ok(covers
@@ -1469,7 +1470,7 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
     let mut left = COVER_BYTES;
     let mut left_out = Vec::new();
     streams.retain(|index| {
-        let Some((_, place)) = report.covers.iter().find(|(i, _)| i == index) else {
+        let Some(place) = report.cover(*index) else {
             return true;
         };
         if !place.readable {
@@ -1675,7 +1676,10 @@ struct LeftOutCover {
 
 impl LeftOutCover {
     fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
-        let index = report.covers.iter().position(|(i, _)| *i == stream)?;
+        let index = report
+            .covers
+            .binary_search_by_key(&stream, |(i, _)| *i)
+            .ok()?;
         let (_, place) = report.covers.get(index)?;
         let why = if place.readable { why } else { UNREADABLE };
         Self::at(std::slice::from_ref(report), (0, index), why)
@@ -2033,7 +2037,7 @@ pub fn plan(
             "an image or raw codec in this container",
         ));
     }
-    let cover = |i: usize| report.covers.iter().any(|(c, _)| *c == i);
+    let cover = |i: usize| report.cover(i).is_some();
     let kind = |i: usize| streams.get(i).map(|s| s.kind);
     let of = |k: StreamKind| {
         selected
@@ -2669,7 +2673,7 @@ fn transcode_job(
             "a selection that maps a stream twice or out of the input's order",
         ));
     }
-    let cover = |i: usize| report.covers.iter().any(|(c, _)| *c == i);
+    let cover = |i: usize| report.cover(i).is_some();
     if encoded
         .iter()
         .chain(audio.iter().map(|(i, _)| i))
