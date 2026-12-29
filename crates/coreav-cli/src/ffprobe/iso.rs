@@ -804,7 +804,7 @@ pub(super) fn probe<S: Source>(
     let mut decoded = spans.clone();
     let starts = movie.tracks.iter().zip(shown_starts);
     for ((track, shown), (.., start, _)) in starts.zip(&mut decoded) {
-        if start_lost(movie, track, &mut *source, limits) {
+        if start_lost(movie, track, &mut *source, limits).map_err(Failure::library)? {
             *start = None;
         } else if shown.is_some() {
             *start = shown;
@@ -1269,50 +1269,66 @@ pub(super) struct Head {
 /// AC-3 and E-AC-3 start only from the second packet, and stops looking once
 /// it has read five seconds of video. It reads packets by decode time, but
 /// takes those stored earlier in the file first, up to one second ahead.
-fn start_lost<S: Source>(movie: &Movie, track: &Track, source: &mut S, limits: &Limits) -> bool {
+fn start_lost<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<bool, coreav_isobmff::Error> {
     if !matches!(track.description.codec, Codec::Ac3 | Codec::Eac3) {
-        return false;
+        return Ok(false);
     }
     let mut budget = Budget::new(limits);
-    let second = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-        Ok(mut packets) => match packets.nth(1) {
-            Some(Ok(packet)) => Some((packet.dts, packet.offset)),
-            Some(Err(_)) => return false,
-            None => None,
-        },
-        Err(_) => return false,
+    let second = match movie
+        .packets(track.index, &mut *source, limits, &mut budget)
+        .and_then(|mut packets| packets.nth(1).transpose())
+    {
+        Ok(packet) => packet.map(|p| (p.dts, p.offset)),
+        Err(error) => return quiet(error).map(|()| false),
     };
     let ticks = |seconds: i64, track: &Track| seconds.checked_mul(track.timescale.into());
     // Before four seconds it is read in time wherever it is stored.
     if second.is_some_and(|(dts, _)| ticks(4, track).is_none_or(|early| dts < early)) {
-        return false;
+        return Ok(false);
     }
-    movie
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Video)
-        .any(|video| {
-            let Some(enough) = ticks(5, video) else {
-                return false;
+    let read_before = |dts: i64, offset: u64, video: &Track| {
+        let Some((second, stored)) = second else {
+            return true;
+        };
+        let behind = i128::from(dts) * i128::from(track.timescale);
+        let ahead = i128::from(second) + i128::from(track.timescale);
+        offset < stored && behind <= ahead * i128::from(video.timescale)
+    };
+    for video in movie.tracks.iter().filter(|t| t.kind == TrackKind::Video) {
+        let Some(enough) = ticks(5, video) else {
+            continue;
+        };
+        let mut budget = Budget::new(limits);
+        let packets = match movie.packets(video.index, &mut *source, limits, &mut budget) {
+            Ok(packets) => packets,
+            Err(error) => {
+                quiet(error)?;
+                continue;
+            }
+        };
+        let mut first = None;
+        for packet in packets {
+            let packet = match packet {
+                Ok(packet) => packet,
+                Err(error) => {
+                    quiet(error)?;
+                    break;
+                }
             };
-            let mut budget = Budget::new(limits);
-            let Ok(packets) = movie.packets(video.index, &mut *source, limits, &mut budget) else {
-                return false;
-            };
-            let read_before = |dts: i64, offset: u64| {
-                let Some((second, stored)) = second else {
-                    return true;
-                };
-                let behind = i128::from(dts) * i128::from(track.timescale);
-                let ahead = i128::from(second) + i128::from(track.timescale);
-                offset < stored && behind <= ahead * i128::from(video.timescale)
-            };
-            let mut first = None;
-            packets
-                .map_while(Result::ok)
-                .find(|p| p.dts.saturating_sub(*first.get_or_insert(p.dts)) >= enough)
-                .is_some_and(|p| read_before(p.dts, p.offset))
-        })
+            if packet.dts.saturating_sub(*first.get_or_insert(packet.dts)) >= enough {
+                if read_before(packet.dts, packet.offset, video) {
+                    return Ok(true);
+                }
+                break;
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn head<S: Source>(
@@ -1402,16 +1418,17 @@ fn shown_start<S: Source>(
         Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
         Err(error) => return quiet(error).map(|()| None),
     };
-    let skipped = packets
-        .iter()
-        .skip(1)
-        .take_while(|p| {
-            let size = usize::try_from(p.size.min(FIELD_ORDER_BYTES)).unwrap_or(0);
-            let mut sample = vec![0; size];
-            source.read_exact_at(p.offset, &mut sample).is_ok()
-                && super::video::hevc_skipped_leading(&hvcc.data, &sample)
-        })
-        .count();
+    let mut skipped = 0;
+    for packet in packets.iter().skip(1) {
+        let read =
+            |at: u64, head: &mut [u8]| source.read_exact_at(packet.offset.saturating_add(at), head);
+        let leading = super::video::hevc_leading_at(&hvcc.data, packet.size.into(), read);
+        let leading = leading.or_else(|error| quiet(error).map(|()| None))?;
+        if leading != Some(super::video::Leading::Skipped) {
+            break;
+        }
+        skipped += 1;
+    }
     let decoded = packets
         .iter()
         .take(1)
@@ -5488,6 +5505,60 @@ mod tests {
                 limit: LimitKind::PacketBytes,
                 ..
             })
+        ));
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_start_of_an_h265_cut_passes_on_a_read_error() {
+        use crate::test_isobmff::fragments::{Fragmented, Track};
+
+        struct Failing {
+            inner: Fragmented,
+            at: Option<u64>,
+        }
+
+        impl Source for Failing {
+            fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+                self.inner.len()
+            }
+
+            fn read_exact_at(
+                &mut self,
+                offset: u64,
+                buf: &mut [u8],
+            ) -> Result<(), coreav_isobmff::Error> {
+                if Some(offset) == self.at {
+                    return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
+                }
+                self.inner.read_exact_at(offset, buf)
+            }
+        }
+
+        let limits = Limits::default();
+        let mut source = Failing {
+            inner: Fragmented::new(&[Track::H264], 1),
+            at: None,
+        };
+        let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+        let track = movie.tracks.first_mut().unwrap();
+        track.description.codec = Codec::Hevc;
+        track.description.codec_config.as_mut().unwrap().data =
+            super::super::video::hevc_test_record();
+        let track = movie.tracks.first().unwrap();
+        let mut budget = Budget::new(&limits);
+        let second = movie
+            .packets(track.index, &mut source, &limits, &mut budget)
+            .unwrap()
+            .nth(1)
+            .unwrap()
+            .unwrap();
+        assert!(shown_start(&movie, track, Some(-1), &mut source, &limits).is_ok());
+        source.at = Some(second.offset);
+        assert!(matches!(
+            shown_start(&movie, track, Some(-1), &mut source, &limits),
+            Err(coreav_isobmff::Error::Io(_))
         ));
     }
 

@@ -958,8 +958,12 @@ impl Engine {
             }
         }
         let encoded = (out as u32).to_be_bytes();
-        self.bytes
-            .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+        if count == 4 {
+            self.bytes.extend_from_slice(&encoded);
+        } else {
+            self.bytes
+                .extend_from_slice(encoded.get(4 - count..).unwrap_or(&[]));
+        }
     }
 
     /// Shifts `count` bits, at most 8, out of codILow.
@@ -1432,12 +1436,7 @@ pub(super) trait Syntax: Bins {
         n: Neighbours<'_>,
         mb: &mut Mb,
     ) -> Result<()> {
-        for (part, difference) in inter
-            .parts
-            .iter()
-            .zip(inter.differences(list))
-            .take(inter.len)
-        {
+        for (part, difference) in inter.iter().zip(inter.differences(list)) {
             if part.lists >> list & 1 == 0 {
                 continue;
             }

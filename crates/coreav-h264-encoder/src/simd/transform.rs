@@ -18,40 +18,37 @@ impl Avx2 {
         Some(unsafe { forward4(source, predicted, stride) })
     }
 
-    /// The forward core transforms of the 4x4 blocks of a `W` by `W` area
-    /// (`W` 8 or 16), in raster order of the blocks.
-    pub(crate) fn forward_blocks<const W: usize, const N: usize>(
+    /// The forward core transforms of the four 4x4 blocks of a 16 by 4 band
+    /// (`W` 16) or an 8 by 8 area (`W` 8) into `out`, in raster order.
+    #[inline]
+    pub(crate) fn forward_four<const W: usize>(
         self,
         source: &[u8],
         predicted: &[u8],
         at: usize,
         stride: usize,
-    ) -> Option<[[i32; 16]; N]> {
-        if !matches!((W, N), (8, 4) | (16, 16)) || stride < W {
+        out: &mut [Forward; 4],
+    ) -> Option<()> {
+        let rows = match W {
+            8 => 8,
+            16 => 4,
+            _ => return None,
+        };
+        if stride < W {
             return None;
         }
-        let extent = stride.checked_mul(W - 1)?.checked_add(W)?;
+        let extent = stride.checked_mul(rows - 1)?.checked_add(W)?;
         let source = source.get(at..)?.get(..extent)?;
         let predicted = predicted.get(at..)?.get(..extent)?;
-        let mut out = [[0; 16]; N];
-        if W == 16 {
-            for band in 0..4 {
-                let start = band * 4 * stride;
-                let rows = unsafe {
-                    forward_band16(
-                        source.as_ptr().add(start),
-                        predicted.as_ptr().add(start),
-                        stride,
-                    )
-                };
-                let blocks = out.get_mut(band * 4..band * 4 + 4)?;
-                unsafe { store_blocks(rows, blocks) };
+        let rows = unsafe {
+            if W == 16 {
+                forward_band16(source.as_ptr(), predicted.as_ptr(), stride)
+            } else {
+                forward_band8x2(source.as_ptr(), predicted.as_ptr(), stride)
             }
-        } else {
-            let rows = unsafe { forward_band8x2(source.as_ptr(), predicted.as_ptr(), stride) };
-            unsafe { store_blocks(rows, &mut out) };
-        }
-        Some(out)
+        };
+        unsafe { store_blocks(rows, Forward::rows(out)) };
+        Some(())
     }
 
     pub(crate) fn zero(self, coefficients: &Forward, quant: &Quant, separate_dc: bool) -> bool {
@@ -231,10 +228,7 @@ unsafe fn forward_band8x2(source: *const u8, predicted: *const u8, stride: usize
 /// Writes the coefficients of the blocks of `rows`, laid out as
 /// [`forward_band16`] gives them, as 32-bit raster rows of `blocks`.
 #[target_feature(enable = "avx2")]
-unsafe fn store_blocks(rows: [__m256i; 4], blocks: &mut [[i32; 16]]) {
-    if blocks.len() < 4 {
-        return;
-    }
+unsafe fn store_blocks(rows: [__m256i; 4], mut blocks: [&mut [i32; 16]; 4]) {
     for (i, row) in rows.into_iter().enumerate() {
         let low = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(row));
         let high = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(row));

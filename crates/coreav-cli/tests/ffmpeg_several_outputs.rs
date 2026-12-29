@@ -212,6 +212,7 @@ fn a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves() {
         (false, &["b.mp4"], "-i in.mp4 a.mp4 b.mp4"),
         (false, &["b.mp4"], "-n -i in.mp4 a.mp4 b.mp4"),
         (false, &["a.mp4"], "-n -i in.mp4 a.mp4 b.mp4"),
+        (false, &["a.mp4"], "-n -i in.mp4 a.mp4 -to 0 b.mp4"),
         (false, &[], "-y -i in.mp4 a.mp4 -frames:v 1 b.png"),
         (
             false,
@@ -249,6 +250,38 @@ fn a_failure_leaves_nothing_and_the_fallback_leaves_what_ffmpeg_leaves() {
         let (expected, wanted, _) = left(dir, *broken, kept, reference.args(&arguments));
         assert_eq!(result.status.code(), expected.status.code(), "{line}");
         assert!(after == wanted, "{line}: {result:?}");
+    }
+}
+
+/// FFmpeg has emptied the first file by the time it refuses the second one's
+/// window, so the command must not reach it.
+#[test]
+fn an_empty_window_of_any_output_leaves_every_file() {
+    let fixture = Fixture::new("several-outputs-window");
+    let dir = &fixture.0;
+    source(dir);
+    let oracle = test_oracle::require().ffmpeg().to_path_buf();
+    for line in [
+        "-y -i in.mp4 -c copy a.mp4 -ss 1 -to 1.0000006 -c copy b.mp4",
+        "-y -i in.mp4 -to 0 -c copy a.mp4 -c copy b.mp4",
+        "-y -ss 1 -to 1 -i in.mp4 -c copy a.mp4 -c copy b.mp4",
+        "-y -i in.mp4 -c copy a.mp4 -to 0 -vf scale=32:24 -c:v libx264 b.mp4",
+    ] {
+        let arguments: Vec<&str> = line.split(' ').collect();
+        let kept = ["a.mp4", "b.mp4"];
+        let mut reference = Command::new(&oracle);
+        let (expected, _, _) = left(dir, false, &kept, reference.args(&arguments));
+        assert_eq!(expected.status.code(), Some(234), "{line}: {expected:?}");
+        let mut program = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        program
+            .arg("ffmpeg")
+            .args(&arguments)
+            .env("COREAV_FALLBACK", &oracle)
+            .env_remove("COREAV_FALLBACK_ACTIVE")
+            .env_remove("COREAV_STRICT_SAFE");
+        let (result, _, untouched) = left(dir, false, &kept, &mut program);
+        assert_eq!(result.status.code(), Some(2), "{line}: {result:?}");
+        assert!(untouched, "{line}: {result:?}");
     }
 }
 
