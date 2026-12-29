@@ -774,6 +774,42 @@ fn a_copy_of_fragments_with_b_frames_shows_the_last_pictures() {
     assert!(shown("native.mp4") == shown("oracle.mp4"));
 }
 
+/// Without fragments, the edit lasts to the latest end of a frame, as
+/// FFmpeg's does, also where a pause makes that a frame before the last.
+#[test]
+fn a_copy_of_uneven_frames_without_an_edit_list_ends_as_ffmpegs() {
+    let files = Files::new("uneven");
+    let [whole, plain] = ["whole.mp4", "plain.mp4"].map(|name| files.path(name));
+    let uneven = "setpts=PTS+if(gte(N\\,15)\\,20\\,0)";
+    let mut args = vec!["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10"];
+    args.extend(["-vf", uneven, "-fps_mode", "passthrough", "-frames:v", "20"]);
+    args.extend([
+        "-c:v",
+        "libx264",
+        "-threads:v",
+        "1",
+        "-g",
+        "100",
+        "-bf",
+        "2",
+    ]);
+    args.extend(["-x264-params", "b-adapt=0", &whole]);
+    oracle(&args);
+    oracle(&["-i", &whole, "-c", "copy", "-use_editlist", "0", &plain]);
+    let edit = |name: &str| {
+        let bytes = std::fs::read(files.path(name)).unwrap();
+        let word = |kind: &[u8; 4], at: usize| {
+            let at = bytes.windows(4).position(|name| name == kind).unwrap() + at;
+            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap())
+        };
+        let ticks = u64::from(word(b"mvhd", 16));
+        assert_eq!(word(b"elst", 8), 1, "{name}");
+        u64::from(word(b"elst", 12)) * 1_000 / ticks
+    };
+    files.both(&["plain.mp4"], &["-c", "copy"]);
+    assert_eq!([edit("native.mp4"), edit("oracle.mp4")], [5_900; 2]);
+}
+
 #[cfg(unix)]
 #[test]
 fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {

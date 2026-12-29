@@ -1,9 +1,10 @@
 """Current CI policy for the lengths of whole copies of fragmented MP4 files.
 Never use this adapter to judge a frozen round.
 
-The registered remux oracle ends the last edit of such a copy with the decode
-durations, which leaves out the last frames of a stream with B-frames. Here it
-ends where the frame presented last does, computed from the source's samples.
+A last edit of duration 0 lasts to the end of the fragments. The registered
+remux oracle ends it with the decode durations, which leaves out the last frames
+of a stream with B-frames. Here it ends where the frame presented last does,
+computed from the source's samples.
 Where another frame is decoded after that one, the samples do not state how long
 it is shown: the length must reach past its start and is an estimate beyond it.
 The estimate here is the writer's own, so the test also compares with lengths
@@ -17,6 +18,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import remux_check
 from remux_check import _boxes, media_header, movie_header, trak_box, trak_fields
+
+registered = remux_check.fragmented_edits
 
 
 def fragment_samples(path, stream_index):
@@ -77,35 +80,19 @@ def presented_end(samples):
 
 
 def fragmented_edits(src, index, out, i):
-    """The edit list a copy of a fragmented source's track must have, in the
-    output's movie ticks, as (duration, media time, rate, exact): the source's
-    entries with media times moved by the first decode time; a last entry of
-    duration 0 lasts to the end of the frame presented last, and without an
-    edit list a first decode time above 0 becomes an empty edit, then the
-    media up to there. Those ends are rounded up."""
-    source = trak_fields(src, index)
-    s_movie, o_movie, media = movie_header(src), movie_header(out), media_header(out, i)
+    """The registered oracle's edit list for a copy of a fragmented source's
+    track, with another length for a last entry of duration 0: up to the end of
+    the frame presented last, rounded up to the output's movie ticks."""
+    expected = registered(src, index, out, i)
+    entries = (trak_fields(src, index) or {}).get('edits')
     samples = fragment_samples(src, index)
-    if not source or not s_movie or not o_movie or not media or not samples:
-        return None
-    m_src, m_out, ts = s_movie[0], o_movie[0], media[0]
-    if m_out % m_src:
-        return [('movie timescale', m_src, m_out)]
-    d0 = remux_check.first_decode_time(src, index)
-    end = presented_end(samples) - d0
-    entries = source['edits'] or []
-    if not entries:
-        if d0 == 0:
-            return []
-        empty = (d0 * m_out + ts // 2) // ts, -1, 0x10000, d0 * m_out % ts == 0
-        return [empty, (-(-end * m_out // ts), 0, 0x10000, True)]
-    expected = []
-    for n, (duration, media_time, rate) in enumerate(entries):
-        moved = media_time if media_time == -1 else media_time - d0
-        if n == len(entries) - 1 and duration == 0 and media_time >= 0:
-            expected.append((-(-(end - moved) * m_out // ts), moved, rate, True))
-        else:
-            expected.append((duration * (m_out // m_src), moved, rate, True))
+    if not expected or not entries or not samples or len(expected) != len(entries):
+        return expected
+    duration, media_time, _ = entries[-1]
+    if duration == 0 and media_time >= 0:
+        rest = presented_end(samples) - media_time
+        ticks = -(-rest * movie_header(out)[0] // media_header(out, i)[0])
+        expected[-1] = (ticks, *expected[-1][1:3], True)
     return expected
 
 

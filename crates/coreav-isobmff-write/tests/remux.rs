@@ -2802,11 +2802,11 @@ fn the_frame_shown_last_ends_an_edit_to_the_end_of_fragments() {
 }
 
 #[test]
-fn a_fragmented_delay_stays_exact_beside_a_length_that_cannot() {
-    // No 32-bit movie timescale holds both: the first stream's length is
-    // rounded up, past the start of its last frame.
+fn a_length_that_no_movie_timescale_holds_is_rounded_up() {
+    // The first stream's delay needs 64,000 ticks a second, and no 32-bit
+    // multiple holds the second's length: it ends past its last frame's start.
     let edited = fragmented_reordered_with(0, [512, 1536, 0, 0], Some((0, 512)));
-    let source = both_fragmented([(&edited, 999_983), (&fragmented_reordered(5), 12_800)]);
+    let source = both_fragmented([(&fragmented_reordered(5), 12_800), (&edited, 999_983)]);
     let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
     let out = probe(
         SliceSource::new(&output),
@@ -2820,7 +2820,48 @@ fn a_fragmented_delay_stays_exact_beside_a_length_that_cannot() {
         .iter()
         .map(|t| t.edits[0].segment_duration)
         .collect();
-    assert_eq!(edits, [132, 25]);
+    assert_eq!(edits, [25, 132]);
+}
+
+#[test]
+fn a_length_to_the_end_of_fragments_gets_a_finer_movie_timescale() {
+    use coreav_isobmff_write::{InputStream, RemuxInputsOptions, remux_mp4_inputs_with_options};
+    // The decode durations would end both edits exactly at the movie
+    // timescale; the frame presented last does not. A chosen timescale grows
+    // only up to 31 bits, and the length is rounded up beyond.
+    for (durations, offsets, chosen, timescale, length) in [
+        ([512; 4], [512, 1537, 0, 0], None, 64_000, 2_049 * 5),
+        (
+            [512, 512, 512, 11_776],
+            [512, 12_000, 0, 0],
+            Some(50_001_000),
+            50_001_000,
+            48_875_978,
+        ),
+    ] {
+        let source = fragmented_with(0, durations, offsets, Some((0, 512)));
+        let (limits, allowlist) = (Limits::default(), Allowlist::default());
+        let mut output = Vec::new();
+        remux_mp4_inputs_with_options(
+            vec![SliceSource::new(&source)],
+            &[InputStream {
+                input: 0,
+                stream: 0,
+            }],
+            &[],
+            &limits,
+            &allowlist,
+            &RemuxInputsOptions {
+                movie_timescale: chosen,
+                ..RemuxInputsOptions::default()
+            },
+            &mut output,
+        )
+        .unwrap();
+        let out = probe(SliceSource::new(&output), &limits, &allowlist).unwrap();
+        assert_eq!(out.timescale, timescale);
+        assert_eq!(out.tracks[0].edits[0].segment_duration, length);
+    }
 }
 
 /// One movie of the tracks of two fragmented movies, with these media

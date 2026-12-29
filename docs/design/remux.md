@@ -233,27 +233,30 @@ round (below), so:
   frame at its composition time, which with reordered frames runs past
   the decode durations' sum (a media edit of that sum left the last
   presented frame out); a last edit of duration 0, which in
-  a fragmented file lasts to the end of the media, ends where that frame
-  does too. Where that frame is not the last one decoded, the samples do not
-  state how long it is shown, only how long after it the next one is decoded,
-  which with reordered frames is the time between two earlier frames. The
-  length then reaches past the start of that frame and is an estimate beyond
-  it: the frame's own decode duration, or the last decoded sample's if its own
-  is 0 or longer than that by more than a tick. For example, of 19 frames 100
-  ms apart one follows 1 ms after the frame before it, and the frame presented
-  last has that 1 ms as its decode duration: the copy, like `ffmpeg`'s, states
-  1.801 s where the source's segment index says 1.900 s. The segment index is
-  not read for this. These
+  a fragmented file lasts to the end of the media, ends where the frame
+  presented last does too. These
   and the track durations are computed. Where one would round in the
   source's movie timescale, the movie timescale becomes the least common
   multiple of it and that stream's media timescale, when it fits 32 bits
   (the source's edits are scaled exactly); otherwise it is kept, so most
-  files keep 32-bit headers. The empty edits of streams without an edit list
-  are served first, because the order of the packets needs them exactly; a
-  length that still rounds is rounded up, so that the last frame stays in. Rounded to a coarse movie timescale (often
+  files keep 32-bit headers. Rounded to a coarse movie timescale (often
   1,000 or 600), the computed values shifted presentation by up to half a
   tick, which the corpus found (ffmpeg trimmed a last frame to a rounded
   edit; MediaInfo reported durations a millisecond off).
+- **How long the frame presented last is shown** is an estimate for such an
+  edit to the end of the fragments, where that frame is not the last one
+  decoded. The samples state only how long after it the next one is decoded,
+  which with reordered frames is the time between two earlier frames. The
+  length always reaches past the start of the frame. Beyond it counts the
+  frame's own decode duration, or the last decoded sample's if its own is 0 or
+  longer than that by more than a tick. For example, of 19 frames 100 ms apart
+  one follows 1 ms after the frame before it, and the frame presented last has
+  that 1 ms as its decode duration: the copy, like `ffmpeg`'s, states 1.801 s
+  where the source's segment index says 1.900 s. The segment index is not read
+  for this. This length gets its movie timescale after every other computed
+  time, so that none of them loses its exact value to it, and is rounded up
+  where it is still not exact. Every other edit, with or without fragments,
+  ends as before at the latest composition time plus that frame's own duration.
 - FFmpeg reads the movie timescale as a signed number and takes one above 31
   bits for 1, so every start and duration in the file for seconds. A timescale
   that a writer chose is therefore halved in the head when it is that large
