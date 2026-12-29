@@ -1989,7 +1989,7 @@ struct Continuous {
 
 enum Sink {
     File(BufWriter<File>),
-    Stdout(BufWriter<Box<dyn Write>>),
+    Stdout(BufWriter<Box<dyn Write + Send>>),
 }
 
 #[cfg(feature = "transcode")]
