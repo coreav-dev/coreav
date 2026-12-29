@@ -291,13 +291,13 @@ def x264_results():
     for label in ('A', 'B', 'C', 'D', 'E'):
         for q in (22, 28):
             for threads in ('1', 'default'):
-                for arm, wall in (('native-candidate', 2.0), ('x264-medium', 1.0), ('x264-matched', 0.5)):
+                for arm, wall in (('native-candidate-crf', 2.0), ('native-candidate', 1.5), ('x264-medium', 1.0), ('x264-matched', 0.5)):
                     for warmup in (True, False, False):
                         timing.append({'input': label, 'q': q, 'threads': threads, 'arm': arm, 'wall': wall,
                                        'encode': None, 'warmup': warmup, 'stream_matches': True})
     instructions = [{'input': label, 'q': q, 'arm': arm, 'instructions': count}
                     for label in 'ABCDE' for q in (22, 28)
-                    for arm, count in (('native-candidate', 300), ('x264-medium', 100))]
+                    for arm, count in (('native-candidate-crf', 300), ('native-candidate', 200), ('x264-medium', 100))]
     return {'candidate': 'a' * 40, 'baseline': None, 'host': {'cpu': 'Test CPU', 'logical_cpus': 4},
             'quality': [], 'timing': timing, 'instructions': instructions, 'gop': 'default', 'complete': True}
 
@@ -340,7 +340,9 @@ class Document(unittest.TestCase):
         rows = {r['id']: r for r in doc['rows']}
         self.assertEqual(rows['h264-encode-native']['speed']['ratio'], 2.0)
         self.assertEqual(rows['h264-encode-native']['speed']['ratio_instructions'], 3.0)
-        self.assertEqual(rows['h264-encode-native']['speed']['ratio_vs_matched_1t'], 4.0)
+        self.assertEqual(rows['h264-encode-native']['speed']['ratio_vs_matched_1t'], 3.0)
+        self.assertEqual(rows['h264-encode-native']['speed']['ratio_fixed_qp_1t'], 1.5)
+        self.assertEqual(rows['h264-encode-native']['speed']['rate'], cs.X264_RATE)
         self.assertEqual(rows['h264-decode-native']['speed']['ratio'], 0.9)
         self.assertEqual(rows['h264-decode-native']['speed']['threads'], 1)
         self.assertEqual(rows['h264-decode-native']['speed']['ratio_default_threads'], 0.8)
@@ -352,7 +354,8 @@ class Document(unittest.TestCase):
         self.assertEqual(metrics, [('speed_vs_ffmpeg', 'H.264', '1'), ('speed_vs_ffmpeg', 'H.264', 'default'),
                                    ('speed_vs_x264_medium_1t', 'H.264', 'None')])
         self.assertEqual(rows['h264-encode-native']['speed']['timed'], cs.X264_TIMED)
-        self.assertEqual([h.get('timed') for h in doc['history'] if h['metric'] == 'speed_vs_x264_medium_1t'], [cs.X264_TIMED])
+        self.assertEqual([(h.get('timed'), h.get('rate')) for h in doc['history'] if h['metric'] == 'speed_vs_x264_medium_1t'],
+                         [(cs.X264_TIMED, cs.X264_RATE)])
         for h in doc['history']:
             self.assertEqual((h['run_id'], h['main_sha'], h['commit']), (99, 'c' * 40, 'c' * 8))
 

@@ -573,6 +573,9 @@ def runs(args):
 # What a speed ratio against x264 times. History entries without it also
 # timed the native driver writing its reconstruction.
 X264_TIMED = 'whole call: read the input, encode, write the stream'
+# How both encoders choose their quantizers. History entries without it had
+# the native encoder at a fixed QP and x264 at CRF.
+X264_RATE = 'CRF on both sides'
 
 
 def x264_row(results, source, commit):
@@ -581,30 +584,31 @@ def x264_row(results, source, commit):
     speed1, speed_default = s['speed'].get('x264-medium@1'), s['speed'].get('x264-medium@default')
     if speed1 is None:
         return None, []
-    measured = results.get('measured_utc') or now()
+    measured, fixed = results.get('measured_utc') or now(), s['fixed_qp']
 
-    def mean(key):
-        row = s['bd_rate'].get(key, {}).get('mean', {})
+    def mean(key, side=s):
+        row = side['bd_rate'].get(key, {}).get('mean', {})
         return {p: None if row.get(p) is None else round(row[p], 2) for p in ('y', 'u', 'v', 'weighted')}
-    speed = {'ratio': round(speed1['wall'], 3), 'threads': 1, 'timed': X264_TIMED,
-             'inputs': 'A-E reference sequences, QP 22 and 28, 60 pictures each',
+    speed = {'ratio': round(speed1['wall'], 3), 'threads': 1, 'timed': X264_TIMED, 'rate': X264_RATE,
+             'inputs': 'A-E reference sequences, CRF 22 and 28, 60 pictures each',
              'ffmpeg': 'x264 core 165 --preset medium (the libx264 encoder FFmpeg uses)',
              'measured_utc': measured, 'source': source, 'stale': False,
              'ratio_default_threads': round(speed_default['wall'], 3) if speed_default else None,
              'ratio_instructions': round(s['instructions']['x264-medium'], 3) if 'x264-medium' in s['instructions'] else None,
              'ratio_vs_medium_psnr_1t': round(s['speed']['x264-medium-psnr@1']['wall'], 3) if 'x264-medium-psnr@1' in s['speed'] else None,
-             'ratio_vs_matched_1t': round(s['speed']['x264-matched@1']['wall'], 3) if 'x264-matched@1' in s['speed'] else None,
+             'ratio_vs_matched_1t': round(fixed['speed']['x264-matched@1']['wall'], 3) if 'x264-matched@1' in fixed['speed'] else None,
+             'ratio_fixed_qp_1t': round(fixed['speed']['x264-medium@1']['wall'], 3) if 'x264-medium@1' in fixed['speed'] else None,
              'host': s['host'].get('cpu')}
     bd = mean('x264-medium-psnr@1')
     compression = {'anchor': 'x264 --preset medium --tune psnr (CRF 22/28/34/40)', 'bd_rate_pct': bd,
-                   'vs_medium_default_pct': mean('x264-medium@1'), 'vs_matched_pct': mean('x264-matched@1'),
+                   'vs_medium_default_pct': mean('x264-medium@1'), 'vs_matched_pct': mean('x264-matched@1', fixed), 'rate': X264_RATE,
                    'idr_interval_basis': s['gop'], 'source': source, 'measured_utc': measured,
                    'note': 'positive = native needs more bits; PCHIP on log rate'}
     history = [{'codec': 'H.264', 'direction': 'encode', 'metric': 'speed_vs_x264_medium_1t', 'ratio': speed['ratio'],
-                'instructions_ratio': speed['ratio_instructions'], 'timed': X264_TIMED}]
+                'instructions_ratio': speed['ratio_instructions'], 'timed': X264_TIMED, 'rate': X264_RATE}]
     if bd['y'] is not None:
         history.append({'codec': 'H.264', 'direction': 'encode', 'metric': 'bd_rate_pct_vs_x264_medium_psnr_y',
-                        'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop']})
+                        'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop'], 'rate': X264_RATE})
     return {'id': 'h264-encode-native', 'codec': 'H.264', 'direction': 'encode', 'speed': speed,
             'compression': compression}, history
 

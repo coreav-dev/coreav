@@ -18,7 +18,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [
         width,
         height,
-        qp,
+        quality,
         frames,
         input,
         stream,
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] = args.as_slice()
     else {
         return Err(
-            "usage: x264_reference WIDTH HEIGHT QP FRAMES INPUT STREAM RECON INTERVAL THREADS (0 = automatic)"
+            "usage: x264_reference WIDTH HEIGHT QP|crf:CRF FRAMES INPUT STREAM RECON INTERVAL THREADS (0 = automatic)"
                 .into(),
         );
     };
@@ -40,7 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sample_aspect_ratio: Default::default(),
         width: w,
         height: h,
-        rate_mode: RateMode::FixedQp(qp.parse()?),
+        rate_mode: match quality.strip_prefix("crf:") {
+            Some(crf) => RateMode::Crf(crf.parse()?),
+            None => RateMode::FixedQp(quality.parse()?),
+        },
         deblocking: Deblocking::Enabled,
         gop: Gop::Fixed {
             idr_interval: interval.parse()?,

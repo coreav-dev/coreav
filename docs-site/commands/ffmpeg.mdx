@@ -28,7 +28,6 @@ import Help from '/snippets/help/ffmpeg.mdx';
 | `-f s16le -ar RATE -ac CHANNELS` before `-i`, to WAV or raw S16 | Explicit mono/stereo raw input, with optional output rate conversion |
 | The same raw input to `-f mp3 -` | [MP3 on standard output](#mp3-from-raw-pcm-in-a-pipe) while the input arrives |
 | `-f rawvideo -pix_fmt rgb24 -s WxH` before `-i`, with `-pix_fmt yuv420p` to `.mp4` | [Raw RGB frames](#raw-rgb-video-input) from a file or standard input, encoded with libx264 |
-| `-i NAME-%d.png`, with `-pix_fmt yuv420p` to `.mp4` | [Numbered PNG files](#numbered-png-files) with 8-bit RGB or RGBA samples, encoded with libx264 |
 
 In a build with a decoder backend, it also runs a command line that encodes the video with `libx264`, through [`coreav transcode`](/commands/transcode). The build's backends decode the video, and an `x264` program encodes it, or an `ffmpeg` program built with libx264 when no `x264` program is found. In strict-safe mode no `ffmpeg` program runs: the command line needs an `x264` program and a backend other than `ffmpeg-fallback` that decodes the video, and is refused with exit status 4 otherwise ([what strict-safe mode covers](/strict-safe#what-strict-safe-mode-covers)).
 
@@ -330,23 +329,11 @@ draw-frames | coreav ffmpeg -f rawvideo -pix_fmt rgb24 -s 640x480 -r 30 -i - -c:
 
 Before `-i`, give the size with `-s` or `-video_size`, and the rate with `-r` or `-framerate`. Without a rate it is 25 frames a second. The width and height must be even. After `-i`, `-pix_fmt yuv420p` is required, and `-crf`, `-b:v`, `-preset`, `-g`, `-profile:v`, `-level`, `-threads`, `-movflags +faststart`, `-an`, `-sn` and `-dn` are accepted. Bytes after the last whole frame are left out, with a warning.
 
-The picture is converted to BT.601 with limited range, as FFmpeg does. Converted samples differ from FFmpeg's by at most 1 of 255 in the videos measured, if they are at least 12 rows high. Lower pictures differ more in their chroma: by up to 4 at 10 rows and up to 112 at 2 rows. The decoded pictures are not FFmpeg's exactly either, because x264 makes other choices for such input. At 320x240, single decoded samples differed by up to 78 of 255 at CRF 18 and 23, and by up to 167 for noise with `-b:v 300k`. FFmpeg's own Linux and macOS builds differ from each other by up to 80 at CRF 18 and 23.
+The picture is converted to BT.601 with limited range, as FFmpeg does. Converted samples differ from FFmpeg's by at most 1 of 255 in the videos measured, if they are at least 12 rows high. Lower pictures differ more in their chroma: by up to 3 at 10 rows and up to 112 at 2 rows. The decoded pictures are not FFmpeg's exactly either, because x264 makes other choices for such input. At 320x240, single decoded samples differed by up to 78 of 255 at CRF 18 and 23, and by up to 167 for noise with `-b:v 300k`. FFmpeg's own Linux and macOS builds differ from each other by up to 80 at CRF 18 and 23.
 
 Other pixel formats, such as `bgr24`, other outputs, a CRF below 1 together with a profile, a second input and every other option go to the fallback before the pipe is read. Once frames from a pipe have been read, a failure of the encoder ends the command with exit status 1, because the pipe cannot be read again.
 
 Ctrl-C (`SIGINT`) or `SIGTERM` ends the input: the whole frames read so far become a finished file, and the exit status is 255, as with FFmpeg. This also works while the writer of the pipe is idle, where FFmpeg waits for it. A second signal, more than half a second later, ends the command at once: no finished file is written, and temporary files named `.NAME.coreav-PID.part` and `.NAME.coreav-PID.spool` can stay beside the output.
-
-### Numbered PNG files
-
-A program that writes each frame as a PNG file gets an H.264 MP4 file from them, with the same requirements, options, conversion and exit status as [raw RGB frames](#raw-rgb-video-input).
-
-```sh
-coreav ffmpeg -framerate 10 -i frame-%02d.png -c:v libx264 -pix_fmt yuv420p output.mp4
-```
-
-The name holds one `%d` or `%0Nd`. The first file has the lowest number that exists from 0 to 4, or from `-start_number N` to N + 4, and the first missing number ends the video. Without `-framerate` or `-r` it is 25 frames a second.
-
-The files must be 8-bit RGB or RGBA without interlacing, all of one even size and at least 12 rows high. Alpha is ignored, as in FFmpeg. Lower pictures, grey, palette and 16-bit files, files that state colours, an ICC profile, an orientation or pixels that aren't square, and damaged files go to the fallback, also when only a later file is like that.
 
 ### Raw signed-16 input
 
