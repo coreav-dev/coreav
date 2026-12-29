@@ -1,0 +1,262 @@
+//! Cover pictures in MP4 and M4A output, against the pinned FFmpeg.
+#![cfg(all(feature = "native-h264", feature = "aac"))]
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+
+#[path = "../../../test-support/oracle.rs"]
+mod test_oracle;
+
+#[path = "support/covers.rs"]
+mod covers;
+
+use covers::{covered, png, run, streams_and_data};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ffmpeg-mp4-covers-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A PNG of 66x50 pixels, and others of these sizes in bytes.
+fn pictures(ffmpeg: &Path, dir: &Path, sizes: &[usize]) -> (PathBuf, Vec<PathBuf>) {
+    let small = dir.join("small.png");
+    run(Command::new(ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    let bytes = std::fs::read(&small).unwrap();
+    let large = sizes.iter().map(|size| {
+        let path = dir.join(format!("{size}.png"));
+        std::fs::write(&path, png(&bytes, *size)).unwrap();
+        path
+    });
+    let large = large.collect();
+    (small, large)
+}
+
+/// `covered` with a title and an artist, and any video first.
+fn tagged(ffmpeg: &Path, path: &Path, covers: &[&Path]) {
+    let bare = path.with_file_name(format!("bare-{}", path.file_name().unwrap().display()));
+    covered(ffmpeg, &bare, covers);
+    let mut command = Command::new(ffmpeg);
+    command.args(["-v", "error", "-i"]).arg(&bare);
+    let video = path.extension().is_some_and(|name| name == "mp4");
+    if video {
+        command.args(["-map", "0:v:0"]);
+    }
+    command.args(["-map", "0:a"]);
+    for index in 0..covers.len() {
+        command.args(["-map", &format!("0:v:{}", index + usize::from(video))]);
+    }
+    run(command
+        .args(["-c", "copy", "-metadata", "title=Song"])
+        .args(["-metadata", "artist=Me", "-y"])
+        .arg(path));
+}
+
+/// Runs the command natively. Returns what it prints.
+fn native(ffmpeg: &Path, input: &Path, args: &[&str], output: &Path) -> String {
+    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i"])
+        .arg(input)
+        .args(args)
+        .arg(output)
+        .env("COREAV_FFMPEG", ffmpeg)
+        .env("COREAV_FALLBACK", "off")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{input:?} {args:?}: {printed}");
+    printed
+}
+
+fn tags(ffprobe: &Path, path: &Path) -> Value {
+    let shown = run(Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries", "format_tags=title,artist"])
+        .args(["-of", "json"])
+        .arg(path));
+    serde_json::from_slice::<Value>(&shown).unwrap()["format"]["tags"].take()
+}
+
+fn warning(stream: &str, bytes: usize, why: &str) -> String {
+    format!(
+        "coreav ffmpeg: warning: the cover picture in stream #{stream} (png, 66x50, {bytes} \
+         bytes) is not in the output: {why}\n"
+    )
+}
+
+#[test]
+fn copies_and_encodes_keep_the_covers_that_they_select() {
+    let oracle = test_oracle::require();
+    let (ffmpeg, ffprobe) = (oracle.ffmpeg(), oracle.ffprobe());
+    let dir = scratch("kept");
+    let (small, large) = pictures(ffmpeg, &dir, &[1_100_000, 2_000_000]);
+    let [one, two] = [&*large[0], &*large[1]];
+    let encode = [
+        "-map", "0", "-c:v:0", "libx264", "-c:v:1", "copy", "-c:a", "copy",
+    ];
+    let aac = ["-map", "0", "-c:v", "copy", "-c:a", "aac"];
+    let bytes = |path: &Path| streams_and_data(ffprobe, path).1;
+    for (name, covers) in [
+        ("small.m4a", &[&*small][..]),
+        ("large.m4a", &[one]),
+        ("three.m4a", &[one, &small, two]),
+        ("large.mp4", &[one]),
+        ("two.mp4", &[two, &small]),
+    ] {
+        let input = dir.join(name);
+        tagged(ffmpeg, &input, covers);
+        let video = name.ends_with("mp4");
+        for (args, output, compared) in [
+            (&["-c", "copy"][..], "out.m4a", !video),
+            (&["-map", "0", "-c", "copy"], "out.m4a", !video),
+            (&["-map", "0:a", "-c", "copy"], "out.m4a", true),
+            (
+                &["-map", "0:a", "-map", "0:v:1", "-c", "copy"],
+                "out.m4a",
+                name == "three.m4a",
+            ),
+            (&["-c", "copy"], "out.mp4", video),
+            (&["-map", "0", "-c", "copy"], "out.mp4", true),
+            (&["-map", "0:a", "-c", "copy"], "out.mp4", true),
+            (&encode, "out.mp4", name == "large.mp4"),
+            (&aac, "out.mp4", name == "large.mp4"),
+        ] {
+            if !compared {
+                continue;
+            }
+            let (actual, expected) = (dir.join(output), dir.join(format!("expected-{output}")));
+            let printed = native(ffmpeg, &input, args, &actual);
+            assert_eq!(printed, "", "{name} {args:?}");
+            run(Command::new(ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&input)
+                .args(args)
+                .arg(&expected));
+            let pictures = |path: &Path| -> Vec<Value> {
+                let (streams, packets) = streams_and_data(ffprobe, path);
+                let attached = |packet: &&Value| {
+                    let index = usize::try_from(packet["stream_index"].as_u64().unwrap()).unwrap();
+                    streams[index]["disposition"]["attached_pic"] == 1
+                };
+                let covers = packets.iter().filter(attached);
+                covers.map(|packet| packet["data_hash"].clone()).collect()
+            };
+            assert_eq!(pictures(&actual), pictures(&expected), "{name} {args:?}");
+            assert_eq!(
+                tags(ffprobe, &actual),
+                tags(ffprobe, &expected),
+                "{name} {args:?}"
+            );
+            if args.contains(&"-c") {
+                assert_eq!(bytes(&actual), bytes(&expected), "{name} {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn covers_past_the_limit_are_named_and_the_tags_stay() {
+    let oracle = test_oracle::require();
+    let (ffmpeg, ffprobe) = (oracle.ffmpeg(), oracle.ffprobe());
+    let dir = scratch("limit");
+    let most = 16 << 20;
+    let (small, large) = pictures(ffmpeg, &dir, &[most, most + 1]);
+    let bytes = usize::try_from(std::fs::metadata(&small).unwrap().len()).unwrap();
+    let why = "the output holds up to 16 MiB of pictures";
+    for name in ["in.m4a", "in.mp4"] {
+        let input = dir.join(name);
+        tagged(ffmpeg, &input, &[&large[1], &large[0], &small]);
+        let first = if name == "in.mp4" { 2 } else { 1 };
+        let at = |place: usize| format!("0:{}", first + place);
+        let both = warning(&at(0), most + 1, why) + &warning(&at(2), bytes, why);
+        for output in ["out.m4a", "out.mp4"] {
+            if output == "out.m4a" && name == "in.mp4" {
+                continue;
+            }
+            let output = dir.join(output);
+            let printed = native(ffmpeg, &input, &["-map", "0", "-c", "copy"], &output);
+            assert_eq!(printed, both, "{name} {output:?}");
+            let (streams, _) = streams_and_data(ffprobe, &output);
+            assert_eq!(streams.as_array().unwrap().len(), first + 1);
+            let kept = std::fs::read(&output).unwrap();
+            let picture = std::fs::read(&large[0]).unwrap();
+            let start = kept.windows(4).position(|w| w == b"\x89PNG").unwrap();
+            assert!(kept[start..].starts_with(&picture));
+            let tags = tags(ffprobe, &output);
+            assert_eq!(
+                (&tags["title"], &tags["artist"]),
+                (&"Song".into(), &"Me".into())
+            );
+            let quiet = ["-v", "error", "-map", "0", "-c", "copy"];
+            assert_eq!(native(ffmpeg, &input, &quiet, &output), "");
+        }
+    }
+}
+
+#[test]
+fn a_command_that_keeps_no_cover_names_it() {
+    let oracle = test_oracle::require();
+    let ffmpeg = oracle.ffmpeg();
+    let dir = scratch("named");
+    let (_, large) = pictures(ffmpeg, &dir, &[1_100_000]);
+    let [sound, video, plain] = ["in.m4a", "in.mp4", "plain.mp4"].map(|name| dir.join(name));
+    covered(ffmpeg, &sound, &[&large[0]]);
+    covered(ffmpeg, &video, &[&large[0]]);
+    covered(ffmpeg, &plain, &[]);
+    let second = sound.to_str().unwrap();
+    let cut = "a cut copy keeps none";
+    for (input, args, output, named) in [
+        (
+            &sound,
+            &["-c", "copy", "-t", "0.5"][..],
+            "out.mp4",
+            Some(("0:1", cut)),
+        ),
+        (
+            &sound,
+            &["-map", "0:a", "-c", "copy", "-t", "0.5"],
+            "out.mp4",
+            None,
+        ),
+        (&video, &["-c", "copy", "-t", "0.5"], "out.mp4", None),
+        (
+            &sound,
+            &["-c", "copy", "-map_metadata", "-1"],
+            "out.m4a",
+            Some(("0:1", "the copy leaves the source's metadata out")),
+        ),
+        (
+            &sound,
+            &["-map", "0", "-c:v", "copy", "-c:a", "aac"],
+            "out.m4a",
+            Some(("0:1", "an audio encode keeps none")),
+        ),
+        (
+            &sound,
+            &["-map", "0", "-c:v", "copy", "-c:a", "aac"],
+            "out.mp4",
+            Some(("0:1", "an audio encode keeps none")),
+        ),
+        (&sound, &["-map", "0:a", "-c:a", "aac"], "out.m4a", None),
+        (
+            &plain,
+            &["-i", second, "-map", "0:v", "-map", "1", "-c", "copy"],
+            "out.mp4",
+            Some(("1:1", "the output has the metadata of the first input")),
+        ),
+        (
+            &plain,
+            &["-i", second, "-map", "0:v", "-map", "1:a", "-c", "copy"],
+            "out.mp4",
+            None,
+        ),
+    ] {
+        let printed = native(ffmpeg, input, args, &dir.join(output));
+        let expected = named.map(|(stream, why)| warning(stream, 1_100_000, why));
+        assert_eq!(printed, expected.unwrap_or_default(), "{args:?}");
+    }
+}
