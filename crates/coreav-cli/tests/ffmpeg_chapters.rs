@@ -417,18 +417,23 @@ fn chapters_change_neither_the_program_nor_the_media() {
          [CHAPTER]\nTIMEBASE=1/1000\nSTART=900\nEND=1500\ntitle=two\n",
     )
     .unwrap();
-    for (title, list) in [
-        (*b"four", "list.txt"),
-        (*b"fo\xe2\x82", "list.txt"),
-        (*b"\xfe\xff\0A", "list.txt"),
-        (*b"four", "untitled.txt"),
+    for (title, list, lists) in [
+        (*b"four", "list.txt", 1),
+        (*b"fo\xe2\x82", "list.txt", 1),
+        (*b"\xfe\xff\0A", "list.txt", 1),
+        (*b"four", "untitled.txt", 2),
     ] {
         let list_text = std::fs::read_to_string(dir.join(list)).unwrap();
         std::fs::write(dir.join("four.txt"), list_text.replace("one", "four")).unwrap();
+        let flags = if lists == 1 {
+            "-movflags disable_chpl"
+        } else {
+            ""
+        };
         for start in ["0", "0.7"] {
             ffmpeg(&format!(
                 "-itsoffset {start} -i both.mp4 -i four.txt -map 0 -c copy -copyts \
-                 -map_chapters 1 -y with.mp4"
+                 {flags} -map_chapters 1 -y with.mp4"
             ));
             let mut bytes = std::fs::read(dir.join("with.mp4")).unwrap();
             let mut titles = 0;
@@ -438,7 +443,7 @@ fn chapters_change_neither_the_program_nor_the_media() {
                     titles += 1;
                 }
             }
-            assert_eq!(titles, 2);
+            assert_eq!(titles, lists);
             std::fs::write(dir.join("with.mp4"), bytes).unwrap();
             for command in [
                 "-c copy",

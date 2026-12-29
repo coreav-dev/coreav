@@ -1770,6 +1770,29 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]
+    fn a_nero_title_that_is_not_utf_8_is_marked() {
+        fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(payload.len() + 8).unwrap().to_be_bytes();
+            [&size[..], kind, payload].concat()
+        }
+        for (title, converted) in [(b"one", false), (b"o\xe2\x82", true)] {
+            let mvhd = [0u32, 0, 0, 1000, 2000].map(u32::to_be_bytes).concat();
+            let list = [&[0, 0, 0, 0, 1][..], &[0; 8], &[3], title].concat();
+            let user_data = boxed(b"udta", &boxed(b"chpl", &list));
+            let bytes = boxed(b"moov", &[boxed(b"mvhd", &mvhd), user_data].concat());
+            let mut source = coreav_isobmff::SliceSource::new(&bytes);
+            let limits = Limits::default();
+            let listing = coreav_isobmff::Allowlist::listing();
+            let movie = coreav_isobmff::probe(&mut source, &limits, &listing).unwrap();
+            let result =
+                read(&movie, &mut source, &limits).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            assert_eq!(result.chapters.len(), 1);
+            assert_eq!(result.chapters_converted, converted);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
     fn unsupported_user_data_names_never_certify_summary_metadata() {
         fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
             let mut out = u32::try_from(payload.len() + 8)
