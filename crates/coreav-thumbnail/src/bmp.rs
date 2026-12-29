@@ -79,9 +79,8 @@ pub fn encode_in_place(picture: &mut Picture) -> Result<Option<[u8; HEADER]>, Er
         blue_first(&mut above);
         blue_first(&mut below);
         for (y, from) in [(y, &below), (last, &above)] {
-            if let Some(to) = picture.row_mut(0, y) {
-                to.copy_from_slice(from);
-            }
+            let to = picture.row_mut(0, y).ok_or_else(missing)?;
+            to.copy_from_slice(from);
         }
     }
     Ok(Some(header))

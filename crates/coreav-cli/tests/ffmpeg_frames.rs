@@ -1626,7 +1626,6 @@ fn a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg() {
 #[cfg(unix)]
 #[test]
 fn a_refusal_while_the_last_frame_repeats_starts_no_fallback() {
-    use std::os::unix::fs::PermissionsExt as _;
     let Some(f) = fixture("refused-tail") else {
         return;
     };
@@ -1644,6 +1643,14 @@ fn a_refusal_while_the_last_frame_repeats_starts_no_fallback() {
     let frames = same_raw_frames(&f, &input, &[], &[]);
     // The last frame starts at 1.4 seconds, as the 36th.
     assert!(frames > 36, "{frames}");
+    images_before_a_link(&f, &input, frames, &[]);
+}
+
+/// Writes `input` as images with a link where the `refused` one belongs, and
+/// checks that the images before it are there and that no fallback started.
+#[cfg(unix)]
+fn images_before_a_link(f: &Fixture, input: &Path, refused: usize, args: &[&str]) {
+    use std::os::unix::fs::PermissionsExt as _;
     let marker = f.dir.join("fallback-ran");
     let fallback = f.dir.join("ffmpeg");
     std::fs::write(
@@ -1652,21 +1659,42 @@ fn a_refusal_while_the_last_frame_repeats_starts_no_fallback() {
     )
     .unwrap();
     std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(f.dir.join("kept"), b"kept").unwrap();
-    std::os::unix::fs::symlink("kept", f.dir.join(format!("{frames}.png"))).unwrap();
+    let images = f.dir.join("images");
+    let _ = std::fs::remove_dir_all(&images);
+    std::fs::create_dir(&images).unwrap();
+    std::fs::write(images.join("kept"), b"kept").unwrap();
+    std::os::unix::fs::symlink("kept", images.join(format!("{refused}.png"))).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args(["ffmpeg", "-y", "-i"])
-        .arg(&input)
-        .arg(f.dir.join("%d.png"))
+        .arg(input)
+        .args(args)
+        .arg(images.join("%d.png"))
         .env_remove("COREAV_FALLBACK_ACTIVE")
         .env_remove("COREAV_STRICT_SAFE")
         .env("COREAV_FALLBACK", &fallback)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1), "{output:?}");
-    assert!(f.dir.join(format!("{}.png", frames - 1)).exists());
-    assert!(!marker.exists());
-    assert_eq!(std::fs::read(f.dir.join("kept")).unwrap(), b"kept");
+    assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+    assert!(images.join(format!("{}.png", refused - 1)).exists());
+    assert!(!marker.exists(), "{args:?}");
+    assert_eq!(std::fs::read(images.join("kept")).unwrap(), b"kept");
+}
+
+/// Nor may FFmpeg start when the refused image still waits as a damaged packet
+/// ends the video.
+#[cfg(unix)]
+#[test]
+fn a_refusal_behind_a_damaged_packet_starts_no_fallback() {
+    let Some(f) = fixture("refused-damaged") else {
+        return;
+    };
+    let (input, packets) = large_clip(&f, "0");
+    let mut bytes = std::fs::read(&input).unwrap();
+    bytes[packets[3].place] = 0x7f;
+    std::fs::write(&input, bytes).unwrap();
+    for args in [&[][..], &["-threads", "1"], &["-threads", "8"]] {
+        images_before_a_link(&f, &input, 3, args);
+    }
 }
 
 /// A `-t` of no whole tick limits nothing when FFmpeg chooses frames, and

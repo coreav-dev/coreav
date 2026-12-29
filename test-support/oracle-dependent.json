@@ -152,6 +152,7 @@
     "a_late_seek_does_not_wait_for_the_frames_it_leaves_out",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
+    "a_refusal_behind_a_damaged_packet_starts_no_fallback",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
     "a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe",
     "a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames",

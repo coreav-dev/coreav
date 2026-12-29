@@ -40,7 +40,7 @@ RGB conversion uses `resize_to_rgb` at the coded size with `ChromaUpsampling::Ff
 One thread reads and decodes the video, places its frames and writes every output byte. The images themselves (the turn, the conversion to RGB and the PNG or BMP) are made on other threads, for image files and for raw `rgb24` and `bgr24`. `ffmpeg/in_order.rs` starts a thread for each of the first images, up to the number of CPUs or the `-threads` after `-i`, and at most 16. Raw video in the decoded format, a single image (`-frames:v 1`) and `-threads 1` start none. `-threads` doesn't limit the H.264 and VP9 decoders.
 
 - **Order.** Images are written in the order of their frames, so the files, a pipe's bytes and their number are those of one thread. Before the command ends with an error, it writes the images of the frames before it.
-- **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone.
+- **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone. The filtered rows and the compressor's buffers are not in that count, so detailed large images take more: 4K noise as PNG on 18 CPUs peaks at 1,061 MiB.
 - **Reuse.** The RGB picture of a written image becomes that of a later one. A bitmap whose rows need no padding is made in its RGB picture.
 - **Several times.** An image that is written again because FFmpeg repeats its frame is made once.
 

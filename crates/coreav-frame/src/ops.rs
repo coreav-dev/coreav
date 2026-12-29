@@ -470,6 +470,10 @@ impl Picture {
         let Some(lookup) = Lookup::new(Matrix::from_code(color.matrix), levels) else {
             return false;
         };
+        // Shared rows are copied before the first write, which can lack memory.
+        if out.row_mut(0, 0).is_none() {
+            return false;
+        }
         let (sx, sy) = subsampling(format);
         // Monochrome has no chroma planes: neutral chroma.
         let neutral = vec![

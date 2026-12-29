@@ -878,7 +878,8 @@ pub(super) fn write(
         capture: capture.map(super::image_capture::Recorder::new),
     };
     if let Err(stop) = decode(&video, &mut source, &mut decoder, &options, &mut run) {
-        run.write_images(true)?;
+        let written = run.write_images(true);
+        run.kept_from_ffmpeg(written)?;
         return Err(stop);
     }
     drop(decoder);
@@ -1398,8 +1399,7 @@ impl Run<'_> {
         if self.last.is_none() {
             return Ok(());
         }
-        let times = checked(self.choice.pacer.finish())?;
-        let written = self.write_last(times);
+        let written = checked(self.choice.pacer.finish()).and_then(|times| self.write_last(times));
         self.after_images(written)?;
         // A frame shown too briefly to be written still gives the header, but
         // FFmpeg refuses an output that `-to` ends where it starts.
