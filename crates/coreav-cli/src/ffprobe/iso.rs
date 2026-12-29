@@ -1281,7 +1281,7 @@ fn start_lost<S: Source>(
     let mut budget = Budget::new(limits);
     let second = match movie
         .packets(track.index, &mut *source, limits, &mut budget)
-        .and_then(|mut packets| packets.nth(1).transpose())
+        .and_then(|mut packets| packets.next().transpose()?.and(packets.next()).transpose())
     {
         Ok(packet) => packet.map(|p| (p.dts, p.offset)),
         Err(error) => return quiet(error).map(|()| false),
@@ -1414,10 +1414,15 @@ fn shown_start<S: Source>(
         return Ok(start);
     };
     let mut budget = Budget::new(limits);
-    let packets: Vec<_> = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-        Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
+    let mut packets = Vec::new();
+    let listed = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(listed) => listed.take(START_PACKETS).try_for_each(|packet| {
+            packets.push(packet?);
+            Ok(())
+        }),
         Err(error) => return quiet(error).map(|()| None),
     };
+    listed.or_else(quiet)?;
     let mut skipped = 0;
     for packet in packets.iter().skip(1) {
         let read =
@@ -5508,38 +5513,95 @@ mod tests {
         ));
     }
 
+    /// Fails the read at `at`, and keeps where all of them were.
+    #[cfg(feature = "transcode")]
+    struct Failing {
+        inner: crate::test_isobmff::fragments::Fragmented,
+        at: Option<u64>,
+        reads: Vec<u64>,
+    }
+
+    #[cfg(feature = "transcode")]
+    impl Source for Failing {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.inner.len()
+        }
+
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            self.reads.push(offset);
+            if Some(offset) == self.at {
+                return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
+            }
+            self.inner.read_exact_at(offset, buf)
+        }
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_first_packets_of_ac3_and_h265_pass_on_every_error() {
+        use crate::test_isobmff::fragments::{Fragmented, Track};
+        use coreav_isobmff::{Error, LimitKind};
+
+        type Search = fn(&Movie, &mut Failing, &Limits) -> Result<(), Error>;
+        let searches: [(TrackKind, Codec, Search); 2] = [
+            (TrackKind::Audio, Codec::Ac3, |movie, source, limits| {
+                let track = movie.tracks.first().unwrap();
+                start_lost(movie, track, source, limits).map(|_| ())
+            }),
+            (TrackKind::Video, Codec::Hevc, |movie, source, limits| {
+                let track = movie.tracks.first().unwrap();
+                shown_start(movie, track, Some(-1), source, limits).map(|_| ())
+            }),
+        ];
+        let limits = Limits::default();
+        let mut source = Failing {
+            inner: Fragmented::new(&[Track::H264], 2),
+            at: None,
+            reads: Vec::new(),
+        };
+        let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+        let record = super::super::video::hevc_test_record();
+        let track = movie.tracks.first_mut().unwrap();
+        track.description.codec_config.as_mut().unwrap().data = record;
+        for (kind, codec, search) in searches {
+            let track = movie.tracks.first_mut().unwrap();
+            (track.kind, track.description.codec) = (kind, codec);
+            source.at = None;
+            source.reads.clear();
+            search(&movie, &mut source, &limits).unwrap();
+            assert!(!source.reads.is_empty());
+            for at in std::mem::take(&mut source.reads) {
+                source.at = Some(at);
+                let found = search(&movie, &mut source, &limits);
+                assert!(matches!(found, Err(Error::Io(_))), "{at}: {found:?}");
+            }
+            source.at = None;
+            let small = Limits {
+                max_packet_bytes: 1,
+                ..Limits::default()
+            };
+            let found = search(&movie, &mut source, &small);
+            let limit = LimitKind::PacketBytes;
+            assert!(matches!(found, Err(Error::LimitExceeded { limit: l, .. }) if l == limit));
+        }
+    }
+
     #[cfg(feature = "transcode")]
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_start_of_an_h265_cut_passes_on_a_read_error() {
         use crate::test_isobmff::fragments::{Fragmented, Track};
 
-        struct Failing {
-            inner: Fragmented,
-            at: Option<u64>,
-        }
-
-        impl Source for Failing {
-            fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
-                self.inner.len()
-            }
-
-            fn read_exact_at(
-                &mut self,
-                offset: u64,
-                buf: &mut [u8],
-            ) -> Result<(), coreav_isobmff::Error> {
-                if Some(offset) == self.at {
-                    return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
-                }
-                self.inner.read_exact_at(offset, buf)
-            }
-        }
-
         let limits = Limits::default();
         let mut source = Failing {
             inner: Fragmented::new(&[Track::H264], 1),
             at: None,
+            reads: Vec::new(),
         };
         let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
         let track = movie.tracks.first_mut().unwrap();
