@@ -51,6 +51,29 @@ impl DecodeErrors {
         self.add_more(other.more);
     }
 
+    /// Adds the errors of `other` that are not among these, for two decodes
+    /// that can report the same. FFmpeg's threads can write into each other's
+    /// lines, so one of two equal decodes can lack a line. The number of the
+    /// errors is that of the decode with more of them, or of the different
+    /// lines known where that is higher.
+    pub fn merge(&mut self, other: &Self) {
+        let count = |errors: &Self| errors.more.saturating_add(errors.lines.len() as u64);
+        let most = count(self).max(count(other));
+        let mut different = self.lines.len() as u64;
+        let mut same = self.lines.clone();
+        for line in &other.lines {
+            if let Some(at) = same.iter().position(|known| known == line) {
+                same.swap_remove(at);
+                continue;
+            }
+            different += 1;
+            if self.lines.len() < Self::MAX_LINES {
+                self.lines.push(line.clone());
+            }
+        }
+        self.more = most.max(different).saturating_sub(self.lines.len() as u64);
+    }
+
     /// The first errors, a line each.
     pub fn lines(&self) -> &[String] {
         &self.lines
@@ -93,5 +116,52 @@ mod tests {
         assert_eq!(all.more(), 8);
         all.add_more(u64::MAX);
         assert_eq!(all.more(), u64::MAX);
+    }
+
+    #[test]
+    fn decodes_that_report_the_same_count_once() {
+        let reported = |lines: &[&str], more| {
+            let mut errors = DecodeErrors::default();
+            for line in lines {
+                errors.add(line);
+            }
+            errors.add_more(more);
+            errors
+        };
+        let five = ["a", "b", "c", "d", "e"];
+        for (first, second, all) in [
+            (reported(&[], 0), reported(&["a"], 0), reported(&["a"], 0)),
+            (
+                reported(&["a", "b", "a"], 0),
+                reported(&["a", "b", "a"], 0),
+                reported(&["a", "b", "a"], 0),
+            ),
+            (
+                reported(&["a", "b", "c"], 0),
+                reported(&["a", "c"], 0),
+                reported(&["a", "b", "c"], 0),
+            ),
+            (
+                reported(&["a", "c"], 0),
+                reported(&["a", "b", "c"], 0),
+                reported(&["a", "c", "b"], 0),
+            ),
+            (
+                reported(&["a"], 0),
+                reported(&["a", "a"], 0),
+                reported(&["a", "a"], 0),
+            ),
+            (reported(&five, 7), reported(&five, 9), reported(&five, 9)),
+            (
+                reported(&["a", "b", "c"], 0),
+                reported(&["d", "e", "f", "g"], 0),
+                reported(&five, 2),
+            ),
+            (reported(&five, 0), reported(&["f"], 0), reported(&five, 1)),
+        ] {
+            let mut merged = first.clone();
+            merged.merge(&second);
+            assert_eq!(merged, all, "{first:?} {second:?}");
+        }
     }
 }
