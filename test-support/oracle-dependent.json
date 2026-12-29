@@ -169,6 +169,7 @@
     "a_video_past_the_limit_of_a_thumbnail_decodes_whole",
     "a_window_that_ends_by_its_start_writes_nothing_as_in_the_pinned_ffmpeg",
     "ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg",
+    "ac3_whose_first_packet_is_damaged_keeps_the_pinned_ffmpegs_frames",
     "an_empty_window_beside_a_part_of_a_sample_runs_no_ffmpeg",
     "an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg",
     "an_h265_cut_copied_to_mp4_keeps_every_frame_of_the_pinned_ffmpeg",

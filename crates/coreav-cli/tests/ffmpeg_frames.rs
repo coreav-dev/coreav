@@ -1337,6 +1337,37 @@ fn ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg() 
     }
 }
 
+/// The first AC-3 packet lies past the end of the file, and the video starts
+/// late and is long enough for FFmpeg to stop looking for the next one.
+#[test]
+fn ac3_whose_first_packet_is_damaged_keeps_the_pinned_ffmpegs_frames() {
+    let Some(f) = fixture("ac3-damaged") else {
+        return;
+    };
+    for codec in ["ac3", "eac3"] {
+        for late in ["0.105", "0.5"] {
+            let input = f.dir.join(format!("{codec}-{late}.mp4"));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg("sine=r=48000:duration=8")
+                    .args(["-itsoffset", late, "-f", "lavfi", "-i"])
+                    .arg("testsrc2=size=64x48:rate=15:duration=8")
+                    .args(["-map", "1:v", "-map", "0:a", "-c:v", "libx264"])
+                    .args(["-threads", "1", "-pix_fmt", "yuv420p", "-c:a", codec])
+                    .args(["-movflags", "+faststart"])
+                    .arg(&input),
+            );
+            let mut bytes = std::fs::read(&input).unwrap();
+            // The sound's table is the last one: version, count, first offset.
+            let table = bytes.windows(4).rposition(|kind| kind == b"stco").unwrap();
+            bytes[table + 12..table + 16].copy_from_slice(&0x7fff_ffff_u32.to_be_bytes());
+            std::fs::write(&input, bytes).unwrap();
+            same_raw_frames(&f, &input, &[], &[]);
+        }
+    }
+}
+
 /// FFmpeg counts the delay of an Opus track at the input rate it states, so
 /// a file with sound from 8 kHz starts 32 ms later.
 #[test]
