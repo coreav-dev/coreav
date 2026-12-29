@@ -974,9 +974,9 @@ The second row also carries the rule for few dense blocks, whose first form kept
 
 ### Fewer candidates scored exactly
 
-Scoring a candidate exactly codes its residual, reconstructs it and counts its bits. Two of these trials are left out where the search's estimates already say that they lose:
+Scoring a candidate exactly codes its residual, reconstructs it and counts its bits. Two of these trials are left out where the search's estimates rank them behind another candidate. The estimates are not exact, so a trial that would have won is left out now and then; the figures below include that loss:
 
-- **B_Direct_16x16 with a residual.** It was scored for every B macroblock whose skip candidate leaves something to code. It is now scored after the search, and only when the SATD of its prediction is at most the lowest estimate (SATD, vector and header rate) of the searched plans. Its own header costs next to nothing, so the SATD stands for its estimate.
+- **B_Direct_16x16 with a residual.** It was scored for every B macroblock whose skip candidate leaves something to code. It is now scored after the search, and only when its estimate is at most the lowest estimate (SATD, vector and header rate) of the searched plans. Its own header costs next to nothing, so its estimate is the SATD, less half of the absolute difference between the sums of the 16x16 luma samples of source and prediction. That is what an even change of brightness adds to the SATD, and such a change is coded as DC levels alone. Without this term, 120 clips with one flash grew by 1.3% on average, and 18 of them by more than 3%.
 - **The second finalist in P.** The two plans with the lowest estimates were both scored. The second is now left out when its estimate is more than 5% above the lowest and the best candidate so far codes no chroma. The estimates measure luma alone, so they say little about a macroblock whose chroma changed.
 
 Both rules act only once another candidate has been admitted, so neither can leave a macroblock without one.
@@ -985,33 +985,35 @@ Encode time against main at `7bc0255c8`, mean over the ten timing cells of the r
 
 | C library | One thread | Default threads |
 |---|---:|---:|
-| glibc | 0.987 (0.980 to 0.992) | 0.989 (0.985 to 0.993) |
-| musl with mimalloc | 0.984 (0.978 to 0.987) | 0.986 (0.982 to 0.990) |
+| glibc | 0.987 (0.977 to 0.995) | 0.990 (0.985 to 0.995) |
+| musl with mimalloc | 0.987 (0.980 to 0.991) | 0.989 (0.981 to 0.995) |
 
-In eight other jobs the first rule alone took 0.990 and 0.992 with glibc. Instructions at one thread, with both rules, are 0.986 of main's at an interval of 250 and 0.987 at 32.
+In eight other jobs the first rule alone, without the term for brightness, took 0.990 and 0.992 with glibc. Instructions at one thread, with both rules, are 0.988 of main's at an interval of 250 and 0.989 at 32.
 
 BD-rate against main at QP 22, 28, 34 and 40, percent, Y / U / V:
 
 | IDR interval | A | B | C | D | E | Weighted mean |
 |---:|---|---|---|---|---|---:|
-| 250 | +0.03 / +0.10 / 0.00 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / +0.02 | +0.06 / +0.20 / −0.08 | −0.09 / +0.34 / −0.18 | +0.01 |
-| 32 | +0.03 / +0.15 / +0.38 | 0.00 / 0.00 / 0.00 | +0.02 / +0.03 / +0.06 | +0.08 / +0.20 / −0.33 | −0.13 / −0.28 / +0.04 | 0.00 |
+| 250 | +0.02 / +0.02 / 0.00 | 0.00 / 0.00 / 0.00 | +0.03 / +0.05 / +0.07 | +0.08 / +0.19 / −0.19 | −0.10 / +0.34 / −0.16 | +0.01 |
+| 32 | +0.01 / +0.06 / −0.01 | 0.00 / 0.00 / 0.00 | −0.02 / −0.01 / +0.01 | +0.07 / +0.18 / −0.37 | −0.13 / −0.28 / +0.05 | −0.02 |
 
-At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 the weighted mean is at most +0.02. One plane loses more than 0.5% there: E's U at the second set and an interval of 32, by 0.81%.
+At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 the weighted mean is at most +0.02. One plane loses more than 0.5% there: E's U at the second set and an interval of 32, by 0.83%.
 
 Generated clips of 320x192, weighted BD-rate and size at the same QP against main, percent, mean over the kind:
 
 | Clips | Interval 250 | Interval 32 |
 |---|---:|---:|
-| Fades, 50 | 0.00 / −0.01 | 0.00 / 0.00 |
+| Fades, 50 | −0.01 / −0.01 | 0.00 / 0.00 |
 | Scrolling, 21 | +0.20 / +0.23 | +0.13 / +0.09 |
 | Typed text, 5 | 0.00 / 0.00 | 0.00 / 0.00 |
-| Flashes and strobes, 66 | +0.17 / +0.11 | +0.15 / +0.11 |
-| Motion in chroma, isolated motion, 20 | +0.07 / +0.24 | +0.07 / +0.22 |
-| Captions and cuts, 16 | +0.02 / −0.01 | +0.02 / +0.01 |
-| Blinking lights, slides and text, 288 | +0.10 | +0.08 |
+| Flashes and strobes, 66 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Motion in chroma, isolated motion, 20 | −0.01 / +0.03 | −0.03 / +0.04 |
+| Captions and cuts, 16 | +0.01 / +0.03 | +0.01 / 0.00 |
+| Blinking lights, slides and text, 288 | +0.02 | +0.02 |
 
-In the first six rows the worst BD-rate is +2.8%, on a photograph with flashes, and the largest growth in size +2.7%, on scrolling text. Among the 576 results of the last row six lose more than 3%: +12.6%, +4.8%, +4.6% and +3.8% at 250, and +4.8% and +3.6% at 32. In each of them the size jumps at one of the four QPs. Whether such a clip keeps an earlier flash as a reference, or finds the same picture again, turns on small differences: main itself codes the worst one in 24,070 bytes at QP 27 and in 15,900 at QP 28.
+In the first six rows the worst BD-rate is +1.6% and the largest growth in size +2.7%, both on scrolling. Among the 576 results of the last row two lose more than 3%: +12.6% at 250 and +4.8% at 32. In both the size jumps at one of the four QPs. Whether such a clip keeps an earlier flash as a reference, or finds the same picture again, turns on small differences: main itself codes the worst one in 17,824 bytes at QP 26, 24,070 at QP 27 and 15,900 at QP 28.
+
+Photographs of 480x272 with a moving crop and exposure that drifts, steps or flickers, 129 clips, average +0.03%, and the 120 clips with one flash 0.00%. One kind loses more: four clips whose exposure wobbles slowly average +0.87% at 250 and +1.23% at 32, with +6.7% and +4.1% on one of them. Its size does not fall evenly with QP on main either, which grows by 14.4% from QP 35 to 36. Over five sets of QPs, starting at 20 to 24 in steps of 6, the four clips average +0.67% and +0.26%.
 
 Other rules measured with these, each alone at an interval of 250. None is built: every one breaks 0.5% on a plane or 3% on a clip, or saves nothing. Instructions are against the same build without a rule.
 
