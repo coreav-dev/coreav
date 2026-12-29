@@ -18,6 +18,7 @@ const BLOCK: Block = Block {
     y: 8,
     w: 8,
     h: 4,
+    to_y: 8,
 };
 
 fn wiener(src: &Source<'_, u8>, coeffs: [[i32; 3]; 2]) -> Option<Vec<u8>> {
@@ -114,6 +115,7 @@ fn blocks_outside_the_planes_are_refused() {
         y: 8,
         w: 8,
         h: 4,
+        to_y: 8,
     };
     assert_eq!(
         wiener_filter(&src, &mut dst, outside, [[0; 3]; 2], DEPTH),

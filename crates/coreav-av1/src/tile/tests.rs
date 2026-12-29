@@ -71,9 +71,9 @@ pub(crate) mod coverage {
         /// Inter frames and frames shown again given out with film grain
         /// (7.18.3).
         pub(crate) grain_outputs: u32,
-        /// Predictions from a reference in runs of rows: from one of them,
-        /// and from several.
-        pub(crate) run_reads: [u32; 2],
+        /// Predictions that find only the rows they ask for, and those of
+        /// them that ask for fewer than the reference has.
+        pub(crate) exact_reads: [u32; 2],
         /// Compound and inter-intra luma predictions by `compound_type`.
         pub(crate) blends: [u32; 5],
         /// Inter-intra luma predictions by `interintra_mode`.
@@ -197,8 +197,11 @@ pub(crate) mod coverage {
         update(|c| c.grain_outputs += 1);
     }
 
-    pub(crate) fn run_read(several: bool) {
-        update(|c| c.run_reads[usize::from(several)] += 1);
+    pub(crate) fn exact_read(fewer: bool) {
+        update(|c| {
+            c.exact_reads[0] += 1;
+            c.exact_reads[1] += u32::from(fewer);
+        });
     }
 
     /// The counts since the last call, which it clears.

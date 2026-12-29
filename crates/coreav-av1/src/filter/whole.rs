@@ -28,7 +28,7 @@ impl Frame<'_> {
                 }
             }
         }
-        let mut cdef = curr.try_clone()?;
+        let mut cdef = curr.clone();
         let mut source = Band::new(&curr, 0)?;
         for plane in 0..self.num_planes {
             let rows = (mi_rows * MI_SIZE) >> self.subsampling(plane).1;
@@ -46,7 +46,7 @@ impl Frame<'_> {
             curr = self.upscale_whole(&curr)?;
             cdef = self.upscale_whole(&cdef)?;
         }
-        let mut lr = cdef.try_clone()?;
+        let mut lr = cdef.clone();
         for plane in 0..self.num_planes {
             if at(&self.hdr.loop_restoration.types, plane) != RestorationType::None {
                 self.restore_plane(&curr, &cdef, &mut lr, plane)?;
@@ -106,6 +106,7 @@ impl Frame<'_> {
                 self.cdef_source(source, plane)?,
                 &mut cdef.plane_mut(plane).ok_or(FILTER_ERROR)?,
                 (c * MI_SIZE) >> sub_x,
+                (r * MI_SIZE) >> sub_y,
                 (r * MI_SIZE) >> sub_y,
                 8 >> sub_x,
                 8 >> sub_y,
@@ -272,6 +273,7 @@ impl Frame<'_> {
                         y,
                         w: (end - x).min(64),
                         h,
+                        to_y: y,
                     };
                     let done = match usize::from(unit.lr_type) {
                         RESTORE_WIENER => wiener_filter(

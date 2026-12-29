@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use crate::error::Result;
-use crate::recon::Samples;
+use crate::recon::SharedFrame;
 use crate::stored::{Final, Stored};
 use crate::threads::Order;
 
@@ -119,8 +119,8 @@ impl Picture {
         }
         self.wait().ok()?;
         Some(match &***self.samples.get()? {
-            Samples::Eight(p) => Row::Eight(p.row(plane, y, width)?),
-            Samples::High(p) => Row::High(p.row(plane, y, width)?),
+            SharedFrame::Eight(p) => Row::Eight(p.row(plane, y, width)?),
+            SharedFrame::High(p) => Row::High(p.row(plane, y, width)?),
         })
     }
 }

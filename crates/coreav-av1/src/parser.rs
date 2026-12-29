@@ -15,7 +15,7 @@ use crate::metadata::Metadata;
 use crate::mfmv::{MotionField, motion_field_estimation, stored_mvs};
 use crate::obu::{ObuHeader, ObuType};
 use crate::picture::Picture;
-use crate::recon::Samples;
+use crate::recon::{Samples, SharedFrame};
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference};
 use crate::sequence::SequenceHeader;
 #[cfg(test)]
@@ -190,7 +190,7 @@ impl Frame {
         header: &FrameHeader,
         sequence: &SequenceHeader,
         sources: &Sources,
-        idle: Samples,
+        idle: Option<SharedFrame>,
     ) -> Result<Frame> {
         let primary = match &sources.primary {
             Some(p) => Some((&p.slot, p.stored.saved()?)),
@@ -232,7 +232,7 @@ impl Frame {
                     usize::from(sequence.color.subsampling_y),
                 ),
             )?,
-            samples: idle.renew(sequence, header)?,
+            samples: Samples::renewed(idle, sequence, header)?,
             cdfs,
             saved_cdfs: None,
             refs,
@@ -361,10 +361,6 @@ pub struct Parser {
     handed: Vec<Weak<Stored>>,
     /// With threads, the error that ended the stream.
     failed: Option<Error>,
-    /// Whether frames read their references in runs of rows, as from frames
-    /// still being decoded.
-    #[cfg(test)]
-    pub(crate) in_runs: bool,
 }
 
 impl Parser {
@@ -387,8 +383,6 @@ impl Parser {
             threads: None,
             handed: Vec::new(),
             failed: None,
-            #[cfg(test)]
-            in_runs: false,
         }
     }
 
@@ -671,12 +665,7 @@ impl Parser {
                     if self.threads.is_some() {
                         Tiles::Queued(Box::new(sources), QueuedTiles::default())
                     } else {
-                        Tiles::Decoded(Box::new(Frame::new(
-                            &frame,
-                            &sequence,
-                            &sources,
-                            Samples::none(),
-                        )?))
+                        Tiles::Decoded(Box::new(Frame::new(&frame, &sequence, &sources, None)?))
                     }
                 } else {
                     Tiles::Skipped
@@ -830,7 +819,7 @@ impl Parser {
             if threads.admit(sequence, &pending.header, tiles.len() + sz, room)? {
                 tiles.reserve((tg_end - tg_start + 1) as usize, sz)?;
             } else {
-                let mut frame = Frame::new(&pending.header, sequence, sources, Samples::none())?;
+                let mut frame = Frame::new(&pending.header, sequence, sources, None)?;
                 for (tile_num, tile) in tiles.iter() {
                     frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
                 }
@@ -899,11 +888,7 @@ impl Parser {
             Tiles::Decoded(frame) => {
                 let (saved, samples) = frame.finish(&header, sequence)?;
                 stored.save(saved);
-                stored.finish(Final::frame(samples, None));
-                #[cfg(test)]
-                if self.in_runs {
-                    stored.split(usize::from(sequence.color.subsampling_y));
-                }
+                stored.finish(Final::frame(samples.finish(), None));
                 if let Some(grain) = grain {
                     grain.run()?;
                 }

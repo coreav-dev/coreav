@@ -208,7 +208,7 @@ fn wiener<P: Pixel>(
     let (half, shift) = (_mm256_set1_epi32(1 << (round1 - 1)), count(round1));
     let max = _mm256_set1_epi16(bit_depth.max() as i16);
     for y in 0..b.h {
-        let row = dst.row_mut(b.x, b.y + y, b.w);
+        let row = dst.row_mut(b.x, b.to_y + y, b.w);
         for (to, x) in row.chunks_mut(WORDS).zip((0..).step_by(WORDS)) {
             let at = |k: usize| load(&intermediate, (y + k) * stride + x);
             let v = [at(0), at(1), at(2), at(3), at(4), at(5), at(6)];
@@ -265,7 +265,7 @@ fn self_guided<P: Pixel>(
     let max = _mm256_set1_epi16(bit_depth.max() as i16);
     for y in 0..b.h {
         let from = window.row(y + BORDER) + BORDER;
-        let row = dst.row_mut(b.x, b.y + y, b.w);
+        let row = dst.row_mut(b.x, b.to_y + y, b.w);
         for (to, x) in row.chunks_mut(WORDS).zip((0..).step_by(WORDS)) {
             let filtered = |x: usize| {
                 let u = _mm256_cvtepu16_epi32(load_half(&window.data, from + x));

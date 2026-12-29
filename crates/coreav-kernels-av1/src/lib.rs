@@ -37,8 +37,6 @@
 //! assert_eq!(samples, [101u8; 16]);
 //! ```
 
-#![cfg_attr(feature = "scalar", forbid(unsafe_code))]
-
 #[forbid(unsafe_code)]
 mod cdef;
 #[forbid(unsafe_code)]
@@ -55,6 +53,8 @@ mod intra;
 mod palette;
 #[forbid(unsafe_code)]
 mod restoration;
+#[allow(unsafe_code)]
+mod rows;
 #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
 #[allow(unsafe_code)]
 mod simd;
@@ -78,6 +78,7 @@ pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_predicti
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
 pub use palette::predict_palette;
 pub use restoration::{Block as RestorationBlock, Source, self_guided_filter, wiener_filter};
+pub use rows::{SampleWriter, SharedSamples};
 pub use superres::{Upscale, superres_upscale};
 #[cfg(feature = "conformance")]
 pub use transform::conformance_broken;

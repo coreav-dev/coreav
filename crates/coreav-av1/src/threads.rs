@@ -20,7 +20,7 @@ use crate::frame::FrameHeader;
 use crate::parser::{Frame, Sources, frame_bytes};
 use crate::recon::{Samples, Scratch};
 use crate::sequence::SequenceHeader;
-use crate::stored::{Buffers, Final, Stored};
+use crate::stored::{Buffers, EVERY_ROW, Final, Stored};
 use crate::tile::ParsedFrame;
 
 const PANICKED: Error = Error::Invalid("the decoding of a frame panicked");
@@ -115,9 +115,9 @@ pub(crate) struct Grain {
 
 impl Grain {
     pub(crate) fn run(&self) -> Result<()> {
-        let mut samples = self.source.samples()?.try_clone()?;
+        let mut samples = self.source.samples()?.try_copy()?;
         add_film_grain(&self.sequence, &self.header, &mut samples)?;
-        self.output.finish(Final::frame(samples, None));
+        self.output.finish(Final::frame(samples.finish(), None));
         #[cfg(test)]
         if self.header.show_existing_frame || !self.header.frame_type.is_intra() {
             crate::tile::tests::coverage::grain_output();
@@ -198,14 +198,14 @@ impl FrameTask {
     /// the frames it reads are finished.
     fn run_in_order(&self) -> Result<()> {
         let (seq, hdr) = (&self.sequence, &self.header);
-        let mut frame = Frame::new(hdr, seq, &self.sources, Samples::none())?;
+        let mut frame = Frame::new(hdr, seq, &self.sources, None)?;
         for (tile_num, data) in self.tiles.iter() {
             frame.decode_tile(hdr, seq, tile_num, data)?;
         }
         if self.is_whole() {
             let (saved, samples) = frame.finish(hdr, seq)?;
             self.output.save(saved);
-            self.output.finish(Final::frame(samples, None));
+            self.output.finish(Final::frame(samples.finish(), None));
         }
         Ok(())
     }
@@ -243,7 +243,8 @@ impl FrameTask {
         } = frame;
         scratch.start_frame(&refs);
         let mut filter = RowFilter::new(seq, hdr, &blocks, &samples)?;
-        let mut published = 0;
+        self.output
+            .start(Final::frame(filter.shared(&samples), Some(&worker.buffers)));
         let mi_rows = hdr.size.mi_rows as usize;
         parsed.reconstruct(
             (seq, hdr),
@@ -257,16 +258,14 @@ impl FrameTask {
                 }
                 let last = filter.advance(samples, end)?;
                 if self.output.is_referenced() && end < mi_rows {
-                    let rows = core::mem::replace(&mut published, last)..last;
-                    self.output
-                        .publish(filter.run(samples, rows, &worker.buffers)?)?;
+                    filter.finish_rows(samples, last)?;
+                    self.output.publish(last);
                 }
                 Ok(())
             },
         )?;
-        let samples = filter.finish(samples)?;
-        self.output
-            .finish(Final::frame(samples, Some(&worker.buffers)));
+        filter.finish(samples)?.finish();
+        self.output.publish(EVERY_ROW);
         lock(&worker.records).push(parsed);
         Ok(())
     }
@@ -317,21 +316,13 @@ pub(crate) struct Threads {
     threads: Vec<JoinHandle<()>>,
     records: Arc<Records>,
     buffers: Arc<Buffers>,
-    /// The number of the next frame, what the last one admitted needs and
-    /// what the ones before it that may still be in flight do.
+    /// The number of the next frame, the bytes the last one admitted needs
+    /// and those the ones before it that may still be in flight do.
     next: u64,
-    last: Need,
-    recent: VecDeque<Need>,
+    last: u64,
+    recent: VecDeque<u64>,
     /// How many frames the last one may be in flight with, itself included.
     depth: usize,
-}
-
-/// The bytes a frame needs while it is in flight, beside what it leaves.
-#[derive(Clone, Copy, Debug, Default)]
-struct Need {
-    all: u64,
-    /// `all` but the runs of its final rows.
-    but_runs: u64,
 }
 
 impl Threads {
@@ -365,7 +356,7 @@ impl Threads {
             records,
             buffers,
             next: 0,
-            last: Need::default(),
+            last: 0,
             recent: VecDeque::new(),
         };
         (started.threads.len() > 1).then_some(started)
@@ -416,7 +407,8 @@ impl Threads {
 
     /// The bytes a frame with `tiles` bytes of tiles needs while it is in
     /// flight, beside what it leaves: what one thread needs, the row the
-    /// filters keep back, its records and its tiles.
+    /// filters keep back, its records and its tiles. The samples it leaves
+    /// are those it decodes, or with superres those it upscales them to.
     pub(crate) fn bytes(seq: &SequenceHeader, hdr: &FrameHeader, tiles: usize) -> u64 {
         let ranges = u64::from(hdr.tile_info.num_tiles()) * size_of::<Range<usize>>() as u64;
         [
@@ -427,6 +419,7 @@ impl Threads {
         ]
         .iter()
         .fold(frame_bytes(seq, hdr), |sum, &n| sum.saturating_add(n))
+        .saturating_sub(Samples::bytes_for(seq, hdr))
     }
 
     /// Whether the next frame can be in flight, with `tiles` bytes of tiles
@@ -440,20 +433,15 @@ impl Threads {
         tiles: usize,
         room: u64,
     ) -> Result<bool> {
-        let all = Threads::bytes(seq, hdr, tiles);
-        let but_runs = all.saturating_sub(Samples::bytes_for(seq, hdr));
-        self.make_room(Need { all, but_runs }, room)?;
+        self.make_room(Threads::bytes(seq, hdr, tiles), room)?;
         lock(&self.records).retain(|r| r.is_for(seq, hdr));
         Ok(self.depth > 1)
     }
 
-    fn make_room(&mut self, need: Need, room: u64) -> Result<()> {
+    fn make_room(&mut self, need: u64, room: u64) -> Result<()> {
         self.last = need;
-        let most = self.recent.iter().fold(need, |most, n| Need {
-            all: most.all.max(n.all),
-            but_runs: most.but_runs.max(n.but_runs),
-        });
-        let fit = usize::try_from(room / most.all.max(1)).unwrap_or(usize::MAX);
+        let most = self.recent.iter().fold(need, |most, &n| most.max(n));
+        let fit = usize::try_from(room / most.max(1)).unwrap_or(usize::MAX);
         self.depth = fit.clamp(1, self.threads.len());
         self.order
             .wait((self.next + 1).saturating_sub(self.depth as u64))?;
@@ -464,19 +452,17 @@ impl Threads {
                 .saturating_sub(self.order.unfinished(self.next) as usize)
         };
         lock(&self.records).truncate(records);
-        self.buffers
-            .set_limit(self.kept_at_most(most.but_runs, room));
+        self.buffers.set_limit(self.kept_at_most(most, room));
         Ok(())
     }
 
-    /// The most bytes that the runs in use and samples nothing reads may have
-    /// with `room` bytes for all the frames in flight, none of which needs
-    /// more than `but_runs` beside its runs.
-    fn kept_at_most(&self, but_runs: u64, room: u64) -> u64 {
+    /// The most bytes that samples nothing reads may have with `room` bytes
+    /// for all the frames in flight, none of which needs more than `most`.
+    fn kept_at_most(&self, most: u64, room: u64) -> u64 {
         if self.depth == 1 {
             return 0;
         }
-        room.saturating_sub((self.depth as u64).saturating_mul(but_runs))
+        room.saturating_sub((self.depth as u64).saturating_mul(most))
     }
 
     /// Decodes `task`, which [`Threads::admit`] admitted. Its result goes to
@@ -488,8 +474,7 @@ impl Threads {
     /// Makes the copy `grain` describes, with `room` bytes for all the frames
     /// in flight.
     pub(crate) fn grain(&mut self, grain: Grain, room: u64) -> Result<()> {
-        let all = grain.output.bytes();
-        self.make_room(Need { all, but_runs: all }, room)?;
+        self.make_room(grain.output.bytes(), room)?;
         self.give(Work::Grain(Box::new(grain)));
         Ok(())
     }
@@ -571,19 +556,14 @@ mod tests {
         assert!(threads.order.is_finished(5));
     }
 
-    fn need(all: u64, runs: u64) -> Need {
-        let but_runs = all - runs;
-        Need { all, but_runs }
-    }
-
     #[test]
     fn the_largest_frame_in_flight_decides_how_many_may_be() {
         let mut threads = Threads::start(4).unwrap();
-        threads.make_room(need(50, 0), 100).unwrap();
+        threads.make_room(50, 100).unwrap();
         assert_eq!(threads.depth(), 2);
         for small_after in 1..5 {
             threads.give(Work::Panic);
-            let _ = threads.make_room(need(1, 0), 100);
+            let _ = threads.make_room(1, 100);
             let depth = if small_after < 4 { 2 } else { 4 };
             assert_eq!(threads.depth(), depth, "{small_after}");
         }
@@ -592,26 +572,23 @@ mod tests {
     #[test]
     fn samples_are_kept_in_what_the_frames_that_may_be_in_flight_leave() {
         let mut threads = Threads::start(4).unwrap();
-        // The bytes of the next frame, those of its runs, the room, and the
-        // limit.
-        for (all, runs, room, limit) in [
-            (50, 30, 100, 60),
-            (50, 30, 149, 109),
-            (30, 30, 90, 90),
-            (20, 0, 90, 10),
-            (50, 30, 1000, 920),
-            (50, 30, 99, 0),
+        // The bytes the next frame needs, the room, how many frames may be in
+        // flight, and the limit.
+        for (need, room, depth, limit) in [
+            (20, 100, 4, 20),
+            (20, 79, 3, 19),
+            (50, 149, 2, 49),
+            (50, 100, 2, 0),
+            (50, 99, 1, 0),
+            (0, 90, 4, 90),
         ] {
-            threads.make_room(need(all, runs), room).unwrap();
-            assert_eq!(threads.buffers().limit(), limit, "{all} {runs} {room}");
+            threads.make_room(need, room).unwrap();
+            assert_eq!((threads.depth(), threads.buffers().limit()), (depth, limit));
         }
-        // A frame before it that has more beside its runs, though it needs
-        // no more in all, and one that needs more in all.
-        for (before, limit) in [(need(50, 10), 40), (need(60, 40), 80)] {
-            threads.recent = [before].into();
-            threads.make_room(need(50, 30), 120).unwrap();
-            assert_eq!((threads.depth(), threads.buffers().limit()), (2, limit));
-        }
+        // A frame before it that needs more.
+        threads.recent = [50].into();
+        threads.make_room(20, 120).unwrap();
+        assert_eq!((threads.depth(), threads.buffers().limit()), (2, 20));
     }
 
     #[test]

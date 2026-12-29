@@ -9,9 +9,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use coreav_kernels_av1::{
-    BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, TxSize, TxType,
-    block_inter_prediction, inverse_transform_add, predict_cfl, predict_intra, predict_palette,
-    write_prediction,
+    BitDepth, Cfl, InterBlock, Intra, IntraMode, Pixel, Plane, PlaneMut, SampleWriter,
+    SharedSamples, TxSize, TxType, block_inter_prediction, inverse_transform_add, predict_cfl,
+    predict_intra, predict_palette, write_prediction,
 };
 
 use crate::blocks::TileBlocks;
@@ -22,7 +22,7 @@ use crate::palette::color_map_size;
 use crate::parsed::{Level, ParsedTransform, Superblock};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
-use crate::stored::{Buffers, Run, View};
+use crate::stored::View;
 use crate::tables::{
     AC_QLOOKUP, ANGLE_STEP, D67_PRED, DC_PRED, DC_QLOOKUP, H_PRED, IDTX, II_DC_PRED, II_H_PRED,
     II_SMOOTH_PRED, II_V_PRED, INTRA_FRAME, MI_SIZE, MODE_TO_ANGLE, PAETH_PRED, QM_OFFSET,
@@ -32,77 +32,84 @@ use crate::tables::{
 };
 use crate::tile::{Block, at, at2};
 
-/// The planes of a frame of samples of type `P`, each `stride` samples
-/// wide and `rows` high: the decoded area (`MiCols * MI_SIZE` by `MiRows *
-/// MI_SIZE` luma samples) rounded up to 64 luma samples, which holds every
-/// transform block that starts inside it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The planes of a frame of samples of type `P` while the frame is made, each
+/// `stride` samples wide and `rows` high: the decoded area (`MiCols *
+/// MI_SIZE` by `MiRows * MI_SIZE` luma samples) rounded up to 64 luma samples,
+/// which holds every transform block that starts inside it. Its first rows
+/// may be final: those are only read, here and by later frames.
+#[derive(Debug)]
 pub(crate) struct Planes<P> {
-    data: [Vec<P>; 3],
+    data: [SampleWriter<P>; 3],
     stride: [usize; 3],
     rows: [usize; 3],
+    /// How many rows are final.
+    done: [usize; 3],
 }
 
 impl<P: Pixel> Planes<P> {
     pub(crate) fn new(sizes: [(usize, usize); 3]) -> Result<Self> {
-        let mut data: [Vec<P>; 3] = Default::default();
-        for (plane, &(w, h)) in data.iter_mut().zip(&sizes) {
-            let len = w.checked_mul(h).ok_or(Error::Limit(LimitKind::Memory))?;
-            plane
-                .try_reserve_exact(len)
-                .map_err(|_| Error::Limit(LimitKind::Memory))?;
-            plane.resize(len, P::default());
-        }
+        let too_large = Error::Limit(LimitKind::Memory);
+        let plane = |(w, h): (usize, usize)| {
+            SampleWriter::new(w.checked_mul(h).ok_or(too_large)?).map_err(|_| too_large)
+        };
+        let [y, u, v] = sizes;
         Ok(Planes {
-            data,
+            data: [plane(y)?, plane(u)?, plane(v)?],
             stride: sizes.map(|s| s.0),
             rows: sizes.map(|s| s.1),
+            done: [0; 3],
         })
     }
 
-    fn empty() -> Self {
-        Planes {
-            data: Default::default(),
-            stride: [0; 3],
-            rows: [0; 3],
+    /// The planes, for later frames to read as their rows become final.
+    pub(crate) fn shared(&self) -> SharedPlanes<P> {
+        SharedPlanes {
+            data: self.data.each_ref().map(SampleWriter::shared),
+            stride: self.stride,
+            rows: self.rows,
         }
     }
 
-    pub(crate) fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
-        let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
-        PlaneMut::new(self.data.get_mut(plane)?, stride, stride, rows)
+    /// Makes the first `rows` rows of each plane final.
+    pub(crate) fn finish_rows(&mut self, rows: [usize; 3]) {
+        for (plane, data) in self.data.iter_mut().enumerate() {
+            let rows = at(&rows, plane)
+                .min(at(&self.rows, plane))
+                .max(at(&self.done, plane));
+            data.finish(rows * at(&self.stride, plane));
+            if let Some(done) = self.done.get_mut(plane) {
+                *done = rows;
+            }
+        }
     }
 
-    /// The bytes of the samples.
-    pub(crate) fn bytes(&self) -> u64 {
-        let samples: usize = self.data.iter().map(Vec::len).sum();
-        samples as u64 * size_of::<P>() as u64
+    /// Makes every row final.
+    pub(crate) fn finish(mut self) -> SharedPlanes<P> {
+        self.finish_rows(self.rows);
+        self.shared()
     }
 
-    /// Every plane to write, or `None` when a plane's size is not its
-    /// samples'.
+    /// The rows of `plane` that are not final, to write, and the number of
+    /// the first of them.
+    pub(crate) fn open(&mut self, plane: usize) -> Option<(PlaneMut<'_, P>, usize)> {
+        let rows = (*self.done.get(plane)?, *self.rows.get(plane)?);
+        open(self.data.get_mut(plane)?, *self.stride.get(plane)?, rows)
+    }
+
+    /// Every plane to write, or `None` when a row is final.
     pub(crate) fn planes_mut(&mut self) -> Option<[PlaneMut<'_, P>; 3]> {
         let [y, u, v] = &mut self.data;
-        let [sy, su, sv] = self.stride;
-        let [ry, ru, rv] = self.rows;
-        Some([
-            PlaneMut::new(y, sy, sy, ry)?,
-            PlaneMut::new(u, su, su, ru)?,
-            PlaneMut::new(v, sv, sv, rv)?,
-        ])
+        let whole = |data, plane| {
+            let rows = (at(&self.done, plane), at(&self.rows, plane));
+            let (view, first) = open(data, at(&self.stride, plane), rows)?;
+            (first == 0).then_some(view)
+        };
+        Some([whole(y, 0)?, whole(u, 1)?, whole(v, 2)?])
     }
 
     /// The first `width` samples of the first `height` rows of `plane`.
     pub(crate) fn plane(&self, plane: usize, width: usize, height: usize) -> Option<Plane<'_, P>> {
-        if height > *self.rows.get(plane)? {
-            return None;
-        }
-        Plane::new(
-            self.data.get(plane)?,
-            *self.stride.get(plane)?,
-            width,
-            height,
-        )
+        self.band(plane, 0..height, width)
     }
 
     /// The first `width` samples of the rows `rows` of `plane`, the first of
@@ -114,107 +121,37 @@ impl<P: Pixel> Planes<P> {
         width: usize,
     ) -> Option<Plane<'_, P>> {
         let stride = *self.stride.get(plane)?;
-        let data = self.data.get(plane)?;
-        Plane::new(
-            data.get(rows.start * stride..rows.end * stride)?,
-            stride,
-            width,
-            rows.len(),
-        )
+        let height = rows.len();
+        Plane::new(self.rows(plane, rows)?, stride, width, height)
     }
 
-    /// The rows `rows` of `plane` to write, the first of them row 0.
+    /// The rows `rows` of `plane` to write, the first of them row 0, or `None`
+    /// when one is final.
     pub(crate) fn band_mut(&mut self, plane: usize, rows: Range<usize>) -> Option<PlaneMut<'_, P>> {
         let stride = *self.stride.get(plane)?;
-        let data = self.data.get_mut(plane)?;
-        PlaneMut::new(
-            data.get_mut(rows.start * stride..rows.end * stride)?,
-            stride,
-            stride,
-            rows.len(),
-        )
+        let height = rows.len();
+        PlaneMut::new(self.rows_mut(plane, rows)?, stride, stride, height)
     }
 
-    /// Makes `copy` one of the rows `rows` of each plane, the first of them
-    /// row 0, or gives `Error::Limit(LimitKind::Memory)` when it cannot be
-    /// allocated. The memory of planes as wide is used again.
-    fn copy_rows(&self, rows: [Range<usize>; 3], copy: &mut Self) -> Result<()> {
-        if copy.stride != self.stride {
-            *copy = Planes::empty();
-            copy.stride = self.stride;
-        }
-        for (plane, ((data, height), rows)) in copy
-            .data
-            .iter_mut()
-            .zip(&mut copy.rows)
-            .zip(rows)
-            .enumerate()
-        {
-            data.clear();
-            if at(&self.rows, plane) == 0 {
-                continue;
-            }
-            *height = rows.len();
-            let from = self.rows(plane, rows).ok_or(ROWS_ERROR)?;
-            data.try_reserve_exact(from.len())
-                .map_err(|_| Error::Limit(LimitKind::Memory))?;
-            data.extend_from_slice(from);
-        }
-        Ok(())
-    }
-
-    /// The bytes of the rows `rows` of each plane.
-    fn rows_bytes(&self, rows: &[Range<usize>; 3]) -> u64 {
-        let samples: usize = self.stride.iter().zip(rows).map(|(s, r)| s * r.len()).sum();
-        samples as u64 * size_of::<P>() as u64
-    }
-
-    /// The bytes allocated for samples.
-    fn allocated(&self) -> u64 {
-        let samples: usize = self.data.iter().map(Vec::capacity).sum();
-        samples as u64 * size_of::<P>() as u64
-    }
-
-    /// Row `y` of `plane` to write.
+    /// Row `y` of `plane` to write, or `None` when it is final.
     pub(crate) fn row_mut(&mut self, plane: usize, y: usize) -> Option<&mut [P]> {
+        self.rows_mut(plane, y..y + 1)
+    }
+
+    fn rows_mut(&mut self, plane: usize, rows: Range<usize>) -> Option<&mut [P]> {
         let stride = *self.stride.get(plane)?;
-        self.data
-            .get_mut(plane)?
-            .get_mut(y * stride..(y + 1) * stride)
-    }
-
-    /// Leaves `plane` with no row, and room in each for `width` samples and
-    /// for what the inter prediction kernels load past a block.
-    fn start_window(&mut self, plane: usize, width: usize) -> Option<()> {
-        self.data.get_mut(plane)?.clear();
-        *self.rows.get_mut(plane)? = 0;
-        *self.stride.get_mut(plane)? = width + LOADED_PAST;
-        Some(())
-    }
-
-    /// Appends the columns `cols` of row `y` of `plane` of `from`.
-    fn push_row(
-        &mut self,
-        plane: usize,
-        from: &Planes<P>,
-        y: usize,
-        cols: Range<usize>,
-    ) -> Option<()> {
-        let row = from.row(plane, y, cols.end)?.get(cols)?;
         let data = self.data.get_mut(plane)?;
-        data.extend_from_slice(row);
-        let rows = self.rows.get_mut(plane)?;
-        *rows += 1;
-        data.resize(*rows * *self.stride.get(plane)?, P::default());
-        Some(())
+        let first = data.first_open();
+        let (start, end) = (rows.start * stride, rows.end * stride);
+        data.open()
+            .get_mut(start.checked_sub(first)?..end.checked_sub(first)?)
     }
 
     /// The samples of the rows `rows` of `plane`.
     pub(crate) fn rows(&self, plane: usize, rows: Range<usize>) -> Option<&[P]> {
         let stride = *self.stride.get(plane)?;
-        self.data
-            .get(plane)?
-            .get(rows.start * stride..rows.end * stride)
+        let data = self.data.get(plane)?;
+        data.all().get(rows.start * stride..rows.end * stride)
     }
 
     /// Each plane's row length and row count.
@@ -222,61 +159,128 @@ impl<P: Pixel> Planes<P> {
         std::array::from_fn(|i| (at(&self.stride, i), at(&self.rows, i)))
     }
 
-    /// A copy, or `Error::Limit(LimitKind::Memory)` when it cannot be
-    /// allocated.
-    pub(crate) fn try_clone(&self) -> Result<Self> {
-        let mut data: [Vec<P>; 3] = Default::default();
-        for (copy, plane) in data.iter_mut().zip(&self.data) {
-            copy.try_reserve_exact(plane.len())
-                .map_err(|_| Error::Limit(LimitKind::Memory))?;
-            copy.extend_from_slice(plane);
-        }
-        Ok(Planes {
-            data,
-            stride: self.stride,
-            rows: self.rows,
-        })
-    }
-
-    /// The chroma plane `plane` to write and the luma plane to read.
-    fn chroma_and_luma(&mut self, plane: usize) -> Option<(PlaneMut<'_, P>, Plane<'_, P>)> {
+    /// The rows of the chroma plane `plane` that are not final, to write, the
+    /// number of the first of them, and the luma plane from the row beside it
+    /// on to read.
+    fn chroma_and_luma(
+        &mut self,
+        plane: usize,
+        sub_y: bool,
+    ) -> Option<(PlaneMut<'_, P>, usize, Plane<'_, P>)> {
         let [y, u, v] = &mut self.data;
         let chroma = match plane {
             1 => u,
             2 => v,
             _ => return None,
         };
-        let luma = Plane::new(y, self.stride[0], self.stride[0], self.rows[0])?;
-        let (stride, rows) = (*self.stride.get(plane)?, *self.rows.get(plane)?);
-        Some((PlaneMut::new(chroma, stride, stride, rows)?, luma))
+        let rows = (*self.done.get(plane)?, *self.rows.get(plane)?);
+        let (chroma, first) = open(chroma, *self.stride.get(plane)?, rows)?;
+        let first_luma = first << u8::from(sub_y);
+        let luma = Plane::new(
+            y.all().get(first_luma * self.stride[0]..)?,
+            self.stride[0],
+            self.stride[0],
+            self.rows[0].checked_sub(first_luma)?,
+        )?;
+        Some((chroma, first, luma))
     }
 
     /// The width and height of `plane`.
     pub(crate) fn size(&self, plane: usize) -> Option<(usize, usize)> {
         Some((*self.stride.get(plane)?, *self.rows.get(plane)?))
     }
+}
 
-    /// Row `y` of `plane`, its first `width` samples.
+/// The rows of `data` that are not final, from row `first` to `rows`, each
+/// of `stride` samples, and `first`.
+fn open<P: Pixel>(
+    data: &mut SampleWriter<P>,
+    stride: usize,
+    (first, rows): (usize, usize),
+) -> Option<(PlaneMut<'_, P>, usize)> {
+    let view = PlaneMut::new(data.open(), stride, stride, rows.checked_sub(first)?)?;
+    Some((view, first))
+}
+
+/// [`Planes`] as later frames and pictures read them: only the rows that are
+/// final.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedPlanes<P> {
+    data: [Arc<SharedSamples<P>>; 3],
+    stride: [usize; 3],
+    rows: [usize; 3],
+}
+
+impl<P: Pixel> SharedPlanes<P> {
+    /// The first `rows` rows of `plane`, when they are final.
+    pub(crate) fn plane(&self, plane: usize, rows: usize) -> Option<Plane<'_, P>> {
+        let stride = *self.stride.get(plane)?;
+        Plane::new(self.data.get(plane)?.done(), stride, stride, rows)
+    }
+
+    /// Row `y` of `plane`, its first `width` samples, when it is final.
     pub(crate) fn row(&self, plane: usize, y: usize, width: usize) -> Option<&[P]> {
         let stride = *self.stride.get(plane)?;
-        if width > stride || y >= *self.rows.get(plane)? {
+        if width > stride {
             return None;
         }
-        self.data.get(plane)?.get(y * stride..y * stride + width)
+        let done = self.data.get(plane)?.done();
+        done.get(y * stride..y * stride + width)
+    }
+
+    /// The bytes of the samples.
+    pub(crate) fn bytes(&self) -> u64 {
+        let samples: usize = self.data.iter().map(|plane| plane.len()).sum();
+        samples as u64 * size_of::<P>() as u64
+    }
+
+    /// Each plane's row length and row count.
+    pub(crate) fn sizes(&self) -> [(usize, usize); 3] {
+        std::array::from_fn(|i| (at(&self.stride, i), at(&self.rows, i)))
+    }
+
+    /// The planes to write again, none of their rows final, or `None` when
+    /// something still reads them.
+    fn again(self) -> Option<Planes<P>> {
+        let [y, u, v] = self.data;
+        Some(Planes {
+            data: [
+                SampleWriter::again(y)?,
+                SampleWriter::again(u)?,
+                SampleWriter::again(v)?,
+            ],
+            stride: self.stride,
+            rows: self.rows,
+            done: [0; 3],
+        })
+    }
+
+    /// A copy to write, or `Error::Limit(LimitKind::Memory)` when it cannot be
+    /// allocated.
+    fn try_copy(&self) -> Result<Planes<P>> {
+        let mut copy = Planes::new(self.sizes())?;
+        for (to, from) in copy.data.iter_mut().zip(&self.data) {
+            let from = from.done();
+            to.open()
+                .get_mut(..from.len())
+                .ok_or(ROWS_ERROR)?
+                .copy_from_slice(from);
+        }
+        Ok(copy)
     }
 }
 
 /// The type of the samples of [`Samples`]' planes.
 pub(crate) trait Held: Pixel {
-    fn planes(samples: Samples) -> Option<Planes<Self>>;
+    fn planes(samples: SharedFrame) -> Option<SharedPlanes<Self>>;
     fn samples_of(planes: Planes<Self>) -> Samples;
 }
 
 impl Held for u8 {
-    fn planes(samples: Samples) -> Option<Planes<u8>> {
+    fn planes(samples: SharedFrame) -> Option<SharedPlanes<u8>> {
         match samples {
-            Samples::Eight(planes) => Some(planes),
-            Samples::High(_) => None,
+            SharedFrame::Eight(planes) => Some(planes),
+            SharedFrame::High(_) => None,
         }
     }
 
@@ -286,10 +290,10 @@ impl Held for u8 {
 }
 
 impl Held for u16 {
-    fn planes(samples: Samples) -> Option<Planes<u16>> {
+    fn planes(samples: SharedFrame) -> Option<SharedPlanes<u16>> {
         match samples {
-            Samples::High(planes) => Some(planes),
-            Samples::Eight(_) => None,
+            SharedFrame::High(planes) => Some(planes),
+            SharedFrame::Eight(_) => None,
         }
     }
 
@@ -299,35 +303,17 @@ impl Held for u16 {
 }
 
 impl<P: Held> Planes<P> {
-    /// A copy of the luma rows `rows`, which are the rows `planes` of each
-    /// plane.
-    pub(crate) fn run(
-        &self,
-        rows: Range<usize>,
-        planes: [Range<usize>; 3],
-        buffers: &Arc<Buffers>,
-    ) -> Result<Run> {
-        let mut samples = buffers.take_run(self.rows_bytes(&planes));
-        samples.fill(|idle| {
-            let rows = planes.each_ref().map(|rows| rows.len());
-            let lengths = std::array::from_fn(|i| at(&self.stride, i) * at(&rows, i));
-            let same =
-                P::planes(idle).filter(|copy| copy.data.each_ref().map(Vec::capacity) == lengths);
-            let mut copy = same.unwrap_or_else(Planes::empty);
-            self.copy_rows(planes, &mut copy)?;
-            Ok(P::samples_of(copy))
-        })?;
-        Ok(Run { rows, samples })
-    }
-
     /// Planes of `sizes` whose samples are 0, in the memory of `idle` when
-    /// its planes have them.
-    pub(crate) fn zeroed(idle: Samples, sizes: [(usize, usize); 3]) -> Result<Samples> {
-        let same = P::planes(idle).filter(|planes| planes.sizes() == sizes);
+    /// its planes have them and nothing reads it.
+    pub(crate) fn zeroed(idle: Option<SharedFrame>, sizes: [(usize, usize); 3]) -> Result<Samples> {
+        let same = idle
+            .and_then(P::planes)
+            .filter(|planes| planes.sizes() == sizes)
+            .and_then(SharedPlanes::again);
         Ok(P::samples_of(match same {
             Some(mut planes) => {
                 for plane in &mut planes.data {
-                    plane.fill(P::default());
+                    plane.open().fill(P::default());
                 }
                 planes
             }
@@ -336,13 +322,10 @@ impl<P: Held> Planes<P> {
     }
 }
 
-/// The most samples a kernel loads past the columns a prediction reads.
-const LOADED_PAST: usize = 24;
-
 const ROWS_ERROR: Error = Error::Invalid("rows outside the frame");
 
 /// `CurrFrame`: 8-bit samples, or 10- and 12-bit ones.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Samples {
     /// `BitDepth` 8.
     Eight(Planes<u8>),
@@ -350,80 +333,49 @@ pub(crate) enum Samples {
     High(Planes<u16>),
 }
 
-impl Samples {
-    /// The samples of a frame of `hdr`'s size in `seq`'s format, or
-    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
-    /// A copy, or `Error::Limit(LimitKind::Memory)` when it cannot be
+/// [`Samples`] as later frames and pictures read them.
+#[derive(Clone, Debug)]
+pub(crate) enum SharedFrame {
+    /// `BitDepth` 8.
+    Eight(SharedPlanes<u8>),
+    /// `BitDepth` 10 or 12.
+    High(SharedPlanes<u16>),
+}
+
+impl SharedFrame {
+    /// A copy to write, or `Error::Limit(LimitKind::Memory)` when it cannot be
     /// allocated.
-    pub(crate) fn try_clone(&self) -> Result<Samples> {
+    pub(crate) fn try_copy(&self) -> Result<Samples> {
         Ok(match self {
-            Samples::Eight(planes) => Samples::Eight(planes.try_clone()?),
-            Samples::High(planes) => Samples::High(planes.try_clone()?),
+            SharedFrame::Eight(planes) => Samples::Eight(planes.try_copy()?),
+            SharedFrame::High(planes) => Samples::High(planes.try_copy()?),
         })
     }
 
     /// The bytes of the samples.
     pub(crate) fn bytes(&self) -> u64 {
         match self {
-            Samples::Eight(planes) => planes.bytes(),
-            Samples::High(planes) => planes.bytes(),
+            SharedFrame::Eight(planes) => planes.bytes(),
+            SharedFrame::High(planes) => planes.bytes(),
         }
     }
+}
 
-    /// Each plane's row length and row count.
-    #[cfg(test)]
-    pub(crate) fn sizes(&self) -> [(usize, usize); 3] {
+impl Samples {
+    /// The samples, for later frames to read as their rows become final.
+    pub(crate) fn shared(&self) -> SharedFrame {
         match self {
-            Samples::Eight(planes) => planes.sizes(),
-            Samples::High(planes) => planes.sizes(),
+            Samples::Eight(planes) => SharedFrame::Eight(planes.shared()),
+            Samples::High(planes) => SharedFrame::High(planes.shared()),
         }
     }
 
-    /// No plane.
-    pub(crate) fn none() -> Samples {
-        Samples::Eight(Planes::empty())
-    }
-
-    /// The bytes allocated for samples.
-    pub(crate) fn allocated(&self) -> u64 {
+    /// Makes every row final.
+    pub(crate) fn finish(self) -> SharedFrame {
         match self {
-            Samples::Eight(planes) => planes.allocated(),
-            Samples::High(planes) => planes.allocated(),
+            Samples::Eight(planes) => SharedFrame::Eight(planes.finish()),
+            Samples::High(planes) => SharedFrame::High(planes.finish()),
         }
-    }
-
-    /// Planes of the same sample type with no sample.
-    pub(crate) fn empty(&self) -> Samples {
-        match self {
-            Samples::Eight(_) => Samples::Eight(Planes::empty()),
-            Samples::High(_) => Samples::High(Planes::empty()),
-        }
-    }
-
-    /// Makes `plane` a window of rows of `width` samples, none yet.
-    pub(crate) fn start_window(&mut self, plane: usize, width: usize) -> Result<()> {
-        match self {
-            Samples::Eight(planes) => planes.start_window(plane, width),
-            Samples::High(planes) => planes.start_window(plane, width),
-        }
-        .ok_or(ROWS_ERROR)
-    }
-
-    /// Appends the columns `cols` of row `y` of `plane` of `from` to the
-    /// window.
-    pub(crate) fn push_row(
-        &mut self,
-        plane: usize,
-        from: &Samples,
-        y: usize,
-        cols: Range<usize>,
-    ) -> Result<()> {
-        match (self, from) {
-            (Samples::Eight(window), Samples::Eight(from)) => window.push_row(plane, from, y, cols),
-            (Samples::High(window), Samples::High(from)) => window.push_row(plane, from, y, cols),
-            _ => None,
-        }
-        .ok_or(ROWS_ERROR)
     }
 
     /// The bytes of one row of every plane of a frame of `hdr`, upscaled when
@@ -459,13 +411,18 @@ impl Samples {
 
     #[cfg(test)]
     pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
-        Samples::none().renew(seq, hdr)
+        Samples::renewed(None, seq, hdr)
     }
 
     /// The samples of a frame of `hdr`'s size in `seq`'s format, all 0, in
-    /// the memory of `self` where that is of the same size and format, or
-    /// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
-    pub(crate) fn renew(self, seq: &SequenceHeader, hdr: &FrameHeader) -> Result<Samples> {
+    /// the memory of `idle` where that is of the same size and format and
+    /// nothing reads it, or `Error::Limit(LimitKind::Memory)` when they cannot
+    /// be allocated.
+    pub(crate) fn renewed(
+        idle: Option<SharedFrame>,
+        seq: &SequenceHeader,
+        hdr: &FrameHeader,
+    ) -> Result<Samples> {
         let align = |mi: u32| {
             (mi as usize)
                 .checked_mul(MI_SIZE)
@@ -484,9 +441,80 @@ impl Samples {
         };
         let sizes = [(w, h), chroma, chroma];
         if c.bit_depth == 8 {
-            Planes::<u8>::zeroed(self, sizes)
+            Planes::<u8>::zeroed(idle, sizes)
         } else {
-            Planes::<u16>::zeroed(self, sizes)
+            Planes::<u16>::zeroed(idle, sizes)
+        }
+    }
+}
+
+#[cfg(test)]
+mod whole_frames {
+    use super::*;
+
+    impl<P: Pixel> Planes<P> {
+        /// `plane` to write, none of whose rows is final.
+        pub(crate) fn plane_mut(&mut self, plane: usize) -> Option<PlaneMut<'_, P>> {
+            self.open(plane)
+                .filter(|(_, first)| *first == 0)
+                .map(|(view, _)| view)
+        }
+
+        pub(crate) fn bytes(&self) -> u64 {
+            self.shared().bytes()
+        }
+
+        fn samples(&self) -> [&[P]; 3] {
+            self.data.each_ref().map(SampleWriter::all)
+        }
+    }
+
+    /// The samples alone: no row of the copy is final.
+    impl<P: Pixel> Clone for Planes<P> {
+        fn clone(&self) -> Self {
+            let mut copy = Planes::new(self.sizes()).unwrap();
+            for (to, from) in copy.data.iter_mut().zip(self.samples()) {
+                to.open().copy_from_slice(from);
+            }
+            copy
+        }
+    }
+
+    impl<P: Pixel> PartialEq for Planes<P> {
+        fn eq(&self, other: &Self) -> bool {
+            self.sizes() == other.sizes() && self.samples() == other.samples()
+        }
+    }
+
+    impl Clone for Samples {
+        fn clone(&self) -> Self {
+            match self {
+                Samples::Eight(planes) => Samples::Eight(planes.clone()),
+                Samples::High(planes) => Samples::High(planes.clone()),
+            }
+        }
+    }
+
+    impl PartialEq for Samples {
+        fn eq(&self, other: &Self) -> bool {
+            match (self, other) {
+                (Samples::Eight(a), Samples::Eight(b)) => a == b,
+                (Samples::High(a), Samples::High(b)) => a == b,
+                _ => false,
+            }
+        }
+    }
+
+    impl Samples {
+        pub(crate) fn bytes(&self) -> u64 {
+            self.shared().bytes()
+        }
+
+        pub(crate) fn sizes(&self) -> [(usize, usize); 3] {
+            match self {
+                Samples::Eight(planes) => planes.sizes(),
+                Samples::High(planes) => planes.sizes(),
+            }
         }
     }
 }
@@ -585,8 +613,6 @@ pub(crate) struct Scratch {
     pub(crate) local_warp: Option<[i64; 6]>,
     /// What is final of each reference, from `LAST_FRAME` on.
     pub(crate) views: Vec<View>,
-    /// The samples of a prediction that lie in several runs of rows.
-    pub(crate) window: Option<Samples>,
 }
 
 impl Default for Scratch {
@@ -600,7 +626,6 @@ impl Default for Scratch {
             mask_stride: 0,
             local_warp: None,
             views: Vec::new(),
-            window: None,
         }
     }
 }
@@ -636,7 +661,6 @@ impl Scratch {
     /// Lets go of the references.
     pub(crate) fn end_frame(&mut self) {
         self.views.clear();
-        self.window = None;
     }
 }
 
@@ -1007,10 +1031,12 @@ impl<'a> Reconstruction<'a> {
         let map = map.get(start..).unwrap_or_default();
         let (x, y) = (p.start_x, p.start_y);
         let done = match &mut *self.samples {
-            Samples::Eight(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
+            Samples::Eight(planes) => planes.open(p.plane).and_then(|(mut plane, first)| {
+                let y = y.checked_sub(first)?;
                 predict_palette(&mut plane, x, y, w, h, palette, map, stride, bit_depth)
             }),
-            Samples::High(planes) => planes.plane_mut(p.plane).and_then(|mut plane| {
+            Samples::High(planes) => planes.open(p.plane).and_then(|(mut plane, first)| {
+                let y = y.checked_sub(first)?;
                 predict_palette(&mut plane, x, y, w, h, palette, map, stride, bit_depth)
             }),
         };
@@ -1087,14 +1113,16 @@ impl<'a> Reconstruction<'a> {
         let lossless = b.lossless;
         let dequant = &self.scratch.dequant;
         let done = match &mut *self.samples {
-            Samples::Eight(planes) => planes.plane_mut(plane).and_then(|mut plane| {
+            Samples::Eight(planes) => planes.open(plane).and_then(|(mut plane, first)| {
+                let y = at.1.checked_sub(first)?;
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
+                    &mut plane, at.0, y, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
-            Samples::High(planes) => planes.plane_mut(plane).and_then(|mut plane| {
+            Samples::High(planes) => planes.open(plane).and_then(|(mut plane, first)| {
+                let y = at.1.checked_sub(first)?;
                 inverse_transform_add(
-                    &mut plane, at.0, at.1, tx_size, tx_type, lossless, dequant, bit_depth,
+                    &mut plane, at.0, y, tx_size, tx_type, lossless, dequant, bit_depth,
                 )
             }),
         };
@@ -1158,9 +1186,11 @@ pub(crate) fn inter<P: Pixel>(
 ) -> Option<()> {
     let w = block.w.min(planes.stride.get(plane)?.checked_sub(x)?);
     let h = block.h.min(planes.rows.get(plane)?.checked_sub(y)?);
-    let mut samples = planes.plane_mut(plane)?;
     let pred = room(pred, block.w * block.h);
-    block_inter_prediction(&samples.as_plane(), block, bit_depth, pred)?;
+    let (width, height) = planes.size(plane)?;
+    block_inter_prediction(&planes.plane(plane, width, height)?, block, bit_depth, pred)?;
+    let (mut samples, first) = planes.open(plane)?;
+    let y = y.checked_sub(first)?;
     write_prediction(&mut samples, x, y, w, h, pred, block.w, bit_depth)
 }
 
@@ -1181,10 +1211,21 @@ fn predict<P: Pixel>(
     cfl: Option<&Cfl>,
     bit_depth: BitDepth,
 ) -> Option<()> {
-    predict_intra(&mut planes.plane_mut(plane)?, intra, bit_depth)?;
+    let (mut samples, first) = planes.open(plane)?;
+    let intra = Intra {
+        y: intra.y.checked_sub(first)?,
+        max_y: intra.max_y.checked_sub(first)?,
+        ..*intra
+    };
+    predict_intra(&mut samples, &intra, bit_depth)?;
     if let Some(cfl) = cfl {
-        let (mut chroma, luma) = planes.chroma_and_luma(plane)?;
-        predict_cfl(&mut chroma, &luma, cfl, bit_depth)?;
+        let (mut chroma, first, luma) = planes.chroma_and_luma(plane, cfl.sub_y)?;
+        let cfl = Cfl {
+            y: cfl.y.checked_sub(first)?,
+            max_luma_h: cfl.max_luma_h.checked_sub(first << u8::from(cfl.sub_y))?,
+            ..*cfl
+        };
+        predict_cfl(&mut chroma, &luma, &cfl, bit_depth)?;
     }
     Some(())
 }

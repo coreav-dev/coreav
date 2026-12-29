@@ -357,12 +357,14 @@ fn cdef<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         damping: random.range(2, 6) + i64::from(shift),
         dir: random.range(0, 7) as usize,
     };
-    let context = format!("cdef {w}x{h} at {x},{y} of {width}x{height} {bit_depth:?} {strength:?}");
+    let to_y = around(random);
+    let context =
+        format!("cdef {w}x{h} at {x},{y} to {to_y} of {width}x{height} {bit_depth:?} {strength:?}");
     same(&context, || {
-        let mut to = vec![P::default(); data.len()];
+        let mut to = vec![P::default(); stride * (to_y + h)];
         let src = Plane::new(&data, stride, width, height).unwrap();
-        let mut dst = PlaneMut::new(&mut to, stride, width, height).unwrap();
-        cdef_filter(src, &mut dst, x, y, w, h, strength, bit_depth).unwrap();
+        let mut dst = PlaneMut::new(&mut to, stride, width, to_y + h).unwrap();
+        cdef_filter(src, &mut dst, x, y, to_y, w, h, strength, bit_depth).unwrap();
         to
     });
     if (w, h) == (8, 8) {
@@ -524,10 +526,11 @@ fn restoration<P: Pixel>(random: &mut Random, bit_depth: BitDepth) {
         y: small(random),
         w,
         h,
+        to_y: small(random),
     };
     let (width, height) = (
         (block.x + w + small(random)).max(1),
-        (block.y + h + small(random)).max(1),
+        (block.y.max(block.to_y) + h + small(random)).max(1),
     );
     let stride = width + small(random);
     // Samples close to each other, a flat area, or any.

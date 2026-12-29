@@ -65,6 +65,8 @@ pub struct Block {
     pub w: usize,
     /// `h`, at most 64.
     pub h: usize,
+    /// The row of the plane written that is row `y` of the planes read.
+    pub to_y: usize,
 }
 
 const MAX_W: usize = 256;
@@ -74,7 +76,7 @@ fn checks<P: Pixel>(src: &Source<'_, P>, dst: &PlaneMut<'_, P>, b: Block) -> boo
     b.w <= MAX_W
         && b.h <= MAX_H
         && src.holds()
-        && dst.holds(b.x, b.y, b.w, b.h)
+        && dst.holds(b.x, b.to_y, b.w, b.h)
         && src.cdef.holds(b.x, b.y, b.w, b.h)
 }
 
@@ -144,7 +146,7 @@ pub fn wiener_filter<P: Pixel>(
                 s += f * intermediate.get((r + t) * b.w + c).copied().unwrap_or(0);
             }
             let v = clip1(round2(s, inter_round1), bit_depth);
-            dst.put(b.x + c, b.y + r, P::clip(v, bit_depth));
+            dst.put(b.x + c, b.to_y + r, P::clip(v, bit_depth));
         }
     }
     Some(())
@@ -193,7 +195,7 @@ pub fn self_guided_filter<P: Pixel>(
                     .as_ref()
                     .map_or(u, |f| f.get(i * b.w + j).copied().unwrap_or(0));
             let s = round2(v, (SGRPROJ_RST_BITS + SGRPROJ_PRJ_BITS) as u32);
-            dst.put(b.x + j, b.y + i, P::clip(clip1(s, bit_depth), bit_depth));
+            dst.put(b.x + j, b.to_y + i, P::clip(clip1(s, bit_depth), bit_depth));
         }
     }
     Some(())

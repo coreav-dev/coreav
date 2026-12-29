@@ -12,7 +12,7 @@ use crate::limits::Limits;
 use crate::parser::{Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
-use crate::stored::Stored;
+use crate::stored::{EXACT_ROWS, Stored};
 use crate::threads::{Grain, Threads};
 
 const THREADS: [usize; 4] = [2, 3, 8, 16];
@@ -178,15 +178,14 @@ fn records_of_finished_frames_are_kept_for_the_next_ones_within_the_budget() {
 
 #[test]
 fn samples_nothing_reads_are_kept_for_later_frames_within_the_budget() {
-    let (mut frames, mut runs, mut lowered) = (0, 0, 0);
+    let (mut frames, mut lowered) = (0, 0);
     for stream in streams(19, 12) {
         let mut parser = within(ROOM).with_threads(4);
         for unit in &stream.units {
             read(&mut parser, unit).unwrap();
         }
         parser.finish().unwrap();
-        frames += parser.buffers().kept().0;
-        runs += parser.buffers().kept().1;
+        frames += parser.buffers().kept();
         for n in (0..128).rev() {
             parser.set_max_memory_bytes(n << 18);
             if read(&mut parser, &stream.units[0]).is_err() {
@@ -194,17 +193,13 @@ fn samples_nothing_reads_are_kept_for_later_frames_within_the_budget() {
             }
             let depth = parser.frames_in_flight() as u64;
             parser.finish().unwrap();
-            let (kept, used) = parser.buffers().bytes();
-            assert_eq!(used, 0);
+            let kept = parser.buffers().bytes();
             let limit = if depth == 1 { 0 } else { n << 18 };
             assert!(kept <= limit, "{kept} {depth} {limit}");
             lowered += usize::from((2..4).contains(&depth) && kept > 0);
         }
     }
-    assert!(
-        frames > 0 && runs > 0 && lowered > 0,
-        "{frames} {runs} {lowered}"
-    );
+    assert!(frames > 0 && lowered > 0, "{frames} {lowered}");
 }
 
 /// Whatever the size of the frame admitted before it.
@@ -218,15 +213,13 @@ fn the_samples_kept_leave_room_for_what_the_frames_in_flight_need() {
             read(&mut parser, unit).unwrap();
             let (hdr, _) = parser.last_frame().unwrap();
             let seq = parser.sequence_header().unwrap();
-            let samples = Samples::bytes_for(seq, &hdr);
-            let all = Threads::bytes(seq, &hdr, 100);
+            let need = Threads::bytes(seq, &hdr, 100);
             for frames in 2..=4 {
-                threads.admit(seq, &hdr, 100, frames * all).unwrap();
+                threads.admit(seq, &hdr, 100, frames * need + 5).unwrap();
                 assert_eq!(threads.depth() as u64, frames);
-                assert_eq!(threads.buffers().limit(), frames * samples);
+                assert_eq!(threads.buffers().limit(), 5);
             }
-            sizes.insert(samples);
-            // A film grain copy has no runs.
+            sizes.insert(need);
             let mut threads = Threads::start(4).unwrap();
             let source = Stored::of(Samples::new(seq, &hdr).unwrap());
             let grain = Grain {
@@ -329,21 +322,21 @@ fn the_room_for_frames_in_flight_leaves_out_all_that_is_held() {
     );
 }
 
-/// Every reference read in runs of rows, whatever the threads would find.
+/// No prediction reads past the rows it waits for, whatever the threads
+/// would find.
 #[test]
-fn references_in_runs_of_rows_give_the_same_frames() {
+fn references_that_end_with_the_last_row_asked_for_give_the_same_frames() {
     let streams: Vec<Stream> = streams(14, 60);
     coverage::take();
+    EXACT_ROWS.set(true);
     for stream in &streams {
-        let mut parser = within(ROOM);
-        parser.in_runs = true;
-        let (frames, error) = outcome(parser, &stream.units);
+        let (frames, error) = outcome(within(ROOM), &stream.units);
         assert_eq!(error, None);
         assert!(frames == stream.outputs);
     }
     let seen = coverage::take();
-    let [one, several] = seen.run_reads;
-    assert!(one > 500 && several > 200, "{seen:?}");
+    let [all, fewer] = seen.exact_reads;
+    assert!(all > 700 && fewer > 200, "{seen:?}");
     assert!(seen.scaled_predictions > 0, "{seen:?}");
     assert!(seen.warps.iter().all(|&n| n > 0), "{seen:?}");
 }
@@ -389,7 +382,7 @@ fn threads_that_end_keep_no_samples_for_the_frames_still_held() {
             let buffers = Arc::downgrade(&parser.shared_buffers());
             let parser = again.then(|| parser.with_threads(1));
             pictures.truncate(1);
-            let kept = buffers.upgrade().map_or(0, |b| b.bytes().0);
+            let kept = buffers.upgrade().map_or(0, |b| b.bytes());
             assert_eq!(kept, 0, "threads set again: {again}");
             drop(parser);
         }
@@ -411,7 +404,7 @@ fn a_picture_that_outlives_the_decoder_keeps_no_other_samples() {
         let buffers = parser.shared_buffers();
         drop(parser);
         pictures.truncate(1);
-        most = most.max(buffers.bytes().0);
+        most = most.max(buffers.bytes());
     }
     assert_eq!(most, 0);
 }

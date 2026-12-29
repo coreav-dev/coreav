@@ -18,12 +18,13 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
         damping: input.range(0, if any { 20 } else { 10 }),
         dir: input.size(0, 7),
     };
+    let to_y = input.size(0, 5);
     let data = input.samples::<P>(stride * height, bit_depth);
     same(|| {
-        let mut to = vec![P::default(); data.len()];
+        let mut to = vec![P::default(); stride * (to_y + h)];
         let src = Plane::new(&data, stride, width, height).unwrap();
-        let mut dst = PlaneMut::new(&mut to, stride, width, height).unwrap();
-        cdef_filter(src, &mut dst, x, y, w, h, strength, bit_depth).unwrap();
+        let mut dst = PlaneMut::new(&mut to, stride, width, to_y + h).unwrap();
+        cdef_filter(src, &mut dst, x, y, to_y, w, h, strength, bit_depth).unwrap();
         to
     });
     same(|| {

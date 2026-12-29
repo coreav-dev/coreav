@@ -13,7 +13,7 @@ publish = false
 # Records the 7.13.2 range requirements a stream breaks, for test tools
 # that keep only conforming streams (`conformance_broken`).
 conformance = []
-# Builds only the scalar kernels, without unsafe code.
+# Builds only the scalar kernels, whose only unsafe code is that of `rows`.
 scalar = []
 # `without_simd`, for tests and fuzz targets that compare the kernels.
 test-support = []
@@ -21,7 +21,7 @@ test-support = []
 [dependencies]
 
 # The workspace's lints with `unsafe_code` denied, not forbidden, so that the
-# private `simd` module can allow it (docs/unsafe-sites.md).
+# private `simd` and `rows` modules can allow it (docs/unsafe-sites.md).
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

@@ -29,7 +29,7 @@ impl Avx2 {
         self,
         src: &Plane<'_, P>,
         dst: &mut PlaneMut<'_, P>,
-        (x, y): (usize, usize),
+        (x, y, to_y): (usize, usize, usize),
         (w, h): (usize, usize),
         strength: CdefStrength,
         bit_depth: BitDepth,
@@ -44,8 +44,8 @@ impl Avx2 {
         // SAFETY: `self` proves that the CPU has AVX2.
         unsafe {
             match (w, h) {
-                (8, 4 | 8) => filter::<P, 8>(src, dst, (x, y), h, strength, bit_depth),
-                (4, 4 | 8) => filter::<P, 4>(src, dst, (x, y), h, strength, bit_depth),
+                (8, 4 | 8) => filter::<P, 8>(src, dst, (x, y), to_y, h, strength, bit_depth),
+                (4, 4 | 8) => filter::<P, 4>(src, dst, (x, y), to_y, h, strength, bit_depth),
                 _ => return None,
             }
         }
@@ -146,6 +146,7 @@ fn filter<P: Pixel, const W: usize>(
     src: &Plane<'_, P>,
     dst: &mut PlaneMut<'_, P>,
     (x, y): (usize, usize),
+    to_y: usize,
     h: usize,
     strength: CdefStrength,
     bit_depth: BitDepth,
@@ -209,7 +210,7 @@ fn filter<P: Pixel, const W: usize>(
         );
         let v = _mm256_add_epi16(middle, _mm256_srai_epi16::<4>(rounded));
         let v = _mm256_max_epi16(_mm256_min_epi16(v, high), low);
-        put_rows::<P, W>(dst, (x, y + r), v);
+        put_rows::<P, W>(dst, (x, to_y + r), v);
     }
 }
 

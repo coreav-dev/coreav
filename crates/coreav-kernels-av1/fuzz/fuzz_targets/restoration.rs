@@ -10,9 +10,10 @@ fn run<P: Pixel>(input: &mut Input<'_>, bit_depth: BitDepth) {
         y: input.size(0, 9),
         w: input.size(0, 70),
         h: input.size(0, 12),
+        to_y: input.size(0, 9),
     };
     let width = (block.x + block.w + input.size(0, 9)).max(1);
-    let height = (block.y + block.h + input.size(0, 9)).max(1);
+    let height = (block.y.max(block.to_y) + block.h + input.size(0, 9)).max(1);
     let stride = width + input.size(0, 9);
     // No stream has a block outside its stripe or past the plane's end.
     let outside = if input.byte() & 3 == 0 { 3 } else { 0 };
