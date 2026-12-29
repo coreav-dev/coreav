@@ -15,6 +15,7 @@ use coreav_mkv::write::{
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
 use crate::encoder::PixelShape;
+use crate::progress::{TimeLimit, followed};
 
 /// Source admission and independent resource limits for one encode.
 #[derive(Clone, Debug)]
@@ -45,6 +46,8 @@ pub struct Options {
     pub encoder: coreav_ffv1::Limits,
     /// Maximum size of the temporary encoded-packet file.
     pub max_spool_bytes: u64,
+    /// When the work ends, in place of the decoder's `timeout`.
+    pub time: Option<TimeLimit>,
 }
 
 impl Default for Options {
@@ -61,6 +64,7 @@ impl Default for Options {
             default: true,
             encoder: coreav_ffv1::Limits::default(),
             max_spool_bytes: crate::pipeline::MAX_SPOOL_BYTES,
+            time: None,
         }
     }
 }
@@ -152,11 +156,13 @@ fn checked<T>(value: Option<T>) -> Result<T, Error> {
     value.ok_or(Error::Limit)
 }
 
-fn deadline(at: Instant) -> Result<(), Error> {
-    if Instant::now() >= at {
-        return Err(Error::Timeout);
+/// Ends a step, or the work.
+fn step(time: &TimeLimit) -> Result<(), Error> {
+    if time.step() {
+        Ok(())
+    } else {
+        Err(Error::Timeout)
     }
-    Ok(())
 }
 
 fn io(error: std::io::Error) -> Error {
@@ -369,7 +375,7 @@ struct Run<'a> {
     stream_colour: ColorInfo,
     spool: std::fs::File,
     bytes: u64,
-    deadline: Instant,
+    time: TimeLimit,
 }
 
 impl Run<'_> {
@@ -394,7 +400,7 @@ impl Run<'_> {
     }
 
     fn take(&mut self, frame: Frame) -> Result<(), Error> {
-        deadline(self.deadline)?;
+        step(&self.time)?;
         let pts = frame
             .pts
             .ok_or_else(|| self.refused("decoded frame has no timestamp"))?;
@@ -477,7 +483,7 @@ impl Run<'_> {
             .encoder
             .as_mut()
             .ok_or(Error::Limit)?
-            .encode(&picture, self.deadline)
+            .encode_while(&picture, || !self.time.reached())
             .map_err(encode_error)?;
         let end = checked(self.bytes.checked_add(data.len() as u64))?;
         if end > self.options.max_spool_bytes
@@ -497,7 +503,7 @@ impl Run<'_> {
             invisible: false,
             discard_padding_ns: None,
         });
-        deadline(self.deadline)
+        step(&self.time)
     }
 }
 
@@ -516,10 +522,13 @@ pub fn transcode<S: Source, W: Write>(
             "source scan structure is not known progressive",
         ));
     }
-    let end = checked(Instant::now().checked_add(options.source.decode_limits.timeout))?;
+    let time = match &options.time {
+        Some(time) => time.clone(),
+        None => checked(Instant::now().checked_add(options.source.decode_limits.timeout))?.into(),
+    };
     let video =
         coreav_thumbnail::video_stream(&mut source, &options.source).map_err(Error::Source)?;
-    deadline(end)?;
+    step(&time)?;
     if !matches!(
         video.stream.codec,
         coreav_decode::Codec::H264
@@ -621,7 +630,7 @@ pub fn transcode<S: Source, W: Write>(
     }
     let spool = crate::pipeline::Spool::create(output, "ffv1").map_err(Error::Storage)?;
     let mut decode_limits = options.source.decode_limits.clone();
-    decode_limits.timeout = end.saturating_duration_since(Instant::now());
+    decode_limits.timeout = time.left();
     let mut policy = options.source.policy.clone();
     policy.order.retain(|backend| {
         matches!(
@@ -633,7 +642,7 @@ pub fn transcode<S: Source, W: Write>(
     });
     let opened = coreav_decode::open(&video.stream, &policy, &decode_limits, backends)
         .map_err(Error::Decode)?;
-    let mut decoder = video.cut(&mut source, opened.decoder, None);
+    let mut decoder = video.cut(&mut source, followed(opened.decoder, &time), None);
     let mut run = Run {
         options,
         expected: &expected,
@@ -646,11 +655,13 @@ pub fn transcode<S: Source, W: Write>(
         stream_colour: video.stream.color,
         spool: spool.handle().map_err(Error::Storage)?,
         bytes: 0,
-        deadline: end,
+        time: time.clone(),
     };
     let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
-        deadline(end)?;
+        if time.reached() {
+            return Err(Error::Timeout);
+        }
         let data = match video.read_packet(&mut source, index, decode_limits.max_packet_bytes) {
             Ok(data) => data,
             Err(error) => {
@@ -734,36 +745,37 @@ pub fn transcode<S: Source, W: Write>(
         &writer_limits,
     )
     .map_err(Error::Matroska)?;
-    let bytes_written = plan
-        .write(&mut out, |index, destination| {
-            let expired = || coreav_mkv::Error::Io(std::io::ErrorKind::TimedOut);
-            let invalid = || coreav_mkv::Error::Overflow { offset: 0 };
-            deadline(end).map_err(|_| expired())?;
-            let offset = run.offsets.get(index).ok_or_else(invalid)?;
-            let packet = run.packets.get(index).ok_or_else(invalid)?;
-            run.spool
-                .seek(SeekFrom::Start(*offset))
-                .map_err(|e| coreav_mkv::Error::Io(e.kind()))?;
-            let mut remaining = packet.size;
-            let mut buffer = [0u8; 65_536];
-            while remaining != 0 {
-                deadline(end).map_err(|_| expired())?;
-                let length =
-                    usize::try_from(remaining.min(buffer.len() as u64)).map_err(|_| invalid())?;
-                let bytes = buffer.get_mut(..length).ok_or_else(invalid)?;
+    let bytes_written = time.while_writing(
+        &mut out,
+        |out| {
+            plan.write(out, |index, destination| {
+                let invalid = || coreav_mkv::Error::Overflow { offset: 0 };
+                let offset = run.offsets.get(index).ok_or_else(invalid)?;
+                let packet = run.packets.get(index).ok_or_else(invalid)?;
                 run.spool
-                    .read_exact(bytes)
+                    .seek(SeekFrom::Start(*offset))
                     .map_err(|e| coreav_mkv::Error::Io(e.kind()))?;
-                destination
-                    .write_all(bytes)
-                    .map_err(|e| coreav_mkv::Error::Io(e.kind()))?;
-                remaining -= length as u64;
-            }
-            Ok(())
-        })
-        .map_err(Error::Matroska)?;
+                let mut remaining = packet.size;
+                let mut buffer = [0u8; 65_536];
+                while remaining != 0 {
+                    let length = usize::try_from(remaining.min(buffer.len() as u64))
+                        .map_err(|_| invalid())?;
+                    let bytes = buffer.get_mut(..length).ok_or_else(invalid)?;
+                    run.spool
+                        .read_exact(bytes)
+                        .map_err(|e| coreav_mkv::Error::Io(e.kind()))?;
+                    destination
+                        .write_all(bytes)
+                        .map_err(|e| coreav_mkv::Error::Io(e.kind()))?;
+                    remaining -= length as u64;
+                }
+                Ok(())
+            })
+            .map_err(Error::Matroska)
+        },
+        |_| Error::Timeout,
+    )?;
     out.flush().map_err(io)?;
-    deadline(end)?;
     Ok(Summary {
         frames: count as u64,
         bytes_written,
@@ -810,6 +822,74 @@ mod tests {
         let mut collapsed = [packet(0, None), packet(1, None)];
         collapsed[1].time = Rational::new(1, 10_000);
         assert!(expected(&collapsed, Rational::new(1, 1000).unwrap(), budget).is_err());
+    }
+
+    /// The end isn't fixed when a picture starts: the clock may leave out time
+    /// in which this process was stopped.
+    #[test]
+    fn a_picture_that_takes_longer_than_the_limit_follows_the_clock() {
+        use std::time::Duration;
+
+        let options = Options {
+            progressive: true,
+            ..Options::default()
+        };
+        let times = [Expected {
+            pts: 0,
+            time_ns: 0,
+            duration_ns: None,
+        }];
+        let path = std::env::temp_dir().join(format!("coreav-ffv1-clock-{}", std::process::id()));
+        let spool = crate::pipeline::Spool::create(&path, "test").unwrap();
+        let mut seed = 1_u32;
+        let planes = [(4096, 2160), (2048, 1080), (2048, 1080)].map(|(stride, rows)| {
+            let noise = (0..stride * rows).map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            });
+            coreav_frame::Plane::new(noise.collect(), stride)
+        });
+        let format = PixelFormat::YUV420P;
+        let picture = coreav_frame::Picture::new(4096, 2160, format, planes.into()).unwrap();
+        let encode = |patience: Duration, moves: bool| {
+            let limit = TimeLimit::progress(patience).unwrap();
+            let mut run = Run {
+                options: &options,
+                expected: &times,
+                packets: reserve(1).unwrap(),
+                offsets: reserve(1).unwrap(),
+                encoder: None,
+                track: None,
+                shape: None,
+                aspect: Some((1, 1)),
+                stream_colour: ColorInfo::default(),
+                spool: spool.handle().unwrap(),
+                bytes: 0,
+                time: limit.clone(),
+            };
+            let frame = Frame {
+                pts: Some(0),
+                color: ColorInfo::default(),
+                pixels: picture.clone().into(),
+            };
+            let (done, ended) = std::sync::mpsc::channel::<()>();
+            let mover = std::thread::spawn(move || {
+                while moves && ended.recv_timeout(patience / 20).is_err() {
+                    limit.moved();
+                }
+            });
+            let started = Instant::now();
+            let taken = run.take(frame);
+            let time = started.elapsed();
+            let _ = done.send(());
+            mover.join().unwrap();
+            (taken, time)
+        };
+        let (taken, whole) = encode(Duration::from_secs(600), false);
+        taken.unwrap();
+        println!("one picture takes {whole:?}");
+        encode(whole / 3, true).0.unwrap();
+        assert!(encode(whole / 3, false).0.is_err());
     }
 
     #[test]
@@ -880,7 +960,7 @@ mod tests {
             stream_colour: ColorInfo::default(),
             spool: spool.handle().unwrap(),
             bytes: 0,
-            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            time: (Instant::now() + std::time::Duration::from_secs(5)).into(),
         };
         let frame = |pts, width| Frame {
             pts: Some(pts),
@@ -932,7 +1012,7 @@ mod tests {
             stream_colour: ColorInfo::default(),
             spool: spool.handle().unwrap(),
             bytes: 0,
-            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            time: (Instant::now() + std::time::Duration::from_secs(5)).into(),
         };
         assert!(matches!(run.take(frame(0, 4)), Err(Error::Limit)));
         assert_eq!(run.packets.len(), 0);
@@ -1002,7 +1082,7 @@ mod tests {
                 stream_colour: original,
                 spool: spool.handle().unwrap(),
                 bytes: 0,
-                deadline: Instant::now() + std::time::Duration::from_secs(5),
+                time: (Instant::now() + std::time::Duration::from_secs(5)).into(),
             };
             let frame = |pts, width, format, color| Frame {
                 pts: Some(pts),

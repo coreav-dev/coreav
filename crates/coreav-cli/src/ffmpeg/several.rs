@@ -141,24 +141,24 @@ fn may_be_one_file(a: &Path, b: &Path) -> bool {
             && (x.eq_ignore_ascii_case(&y) || !x.is_ascii() || !y.is_ascii())
 }
 
-fn refused(stop: Stop) -> Stop {
-    let message = match stop {
-        Stop::Refused(Refusal::Usage(message) | Refusal::Exists(message)) => message,
-        Stop::Failed(failure) if !failure.is_strict_safe() => failure
-            .to_json()
-            .get("message")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        stop => return stop,
-    };
-    Stop::Refused(stopped(&message))
+pub(super) fn refused(stop: Stop) -> Stop {
+    match stop {
+        Stop::Refused(Refusal::Usage(message) | Refusal::Exists(message)) => {
+            Stop::Refused(stopped(&message))
+        }
+        Stop::Failed(failure) if !failure.is_strict_safe() => {
+            super::handed_over(FAILED, "with several outputs", failure)
+        }
+        stop => stop,
+    }
 }
+
+const FAILED: &str = "a failure with several outputs";
 
 /// A usage error or a failure as a refusal.
 pub(super) fn stopped(message: &str) -> Refusal {
     Refusal::NotNative(NotNative {
-        reason: Reason::Property("a failure with several outputs"),
+        reason: Reason::Property(FAILED),
         message: format!("not supported by coreav ffmpeg: with several outputs: {message}"),
     })
 }

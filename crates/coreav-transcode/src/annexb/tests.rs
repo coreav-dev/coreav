@@ -431,6 +431,29 @@ fn stream_of(s: &SpsSpec, p: &PpsSpec, pictures: &[SliceSpec]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The byte streams of `count` pictures of one period, in decoding order.
+#[cfg(unix)]
+pub(crate) fn one_period(count: u64) -> Vec<Vec<u8>> {
+    let (s, p) = (SpsSpec::default(), PpsSpec::default());
+    let pictures: Vec<_> = (0..count)
+        .map(|n| {
+            picture(
+                n % 16,
+                (n > 0).then_some(2 * n % 64),
+                true,
+                if n > 0 { 0 } else { 2 },
+            )
+        })
+        .collect();
+    let units = stream_of(&s, &p, &pictures);
+    let (sets, pictures) = units.split_at(2);
+    let mut parts: Vec<_> = pictures.chunks(2).map(annexb).collect();
+    if let Some(first) = parts.first_mut() {
+        first.splice(0..0, annexb(sets));
+    }
+    parts
+}
+
 #[test]
 fn ipbb_in_two_periods() {
     let s = SpsSpec::default();

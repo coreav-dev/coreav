@@ -1720,4 +1720,4 @@ impl<'a> Bits<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

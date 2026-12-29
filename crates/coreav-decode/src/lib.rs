@@ -25,6 +25,7 @@
 
 mod buffer;
 mod error;
+mod progress;
 mod reported;
 mod stream;
 
@@ -42,6 +43,7 @@ pub use buffer::{
 };
 pub use coreav_frame::{Frame, PixelFormat};
 pub use error::{Error, ErrorKind};
+pub use progress::Progress;
 pub use reported::{DecodeErrors, SharedDecodeErrors, printable};
 pub use stream::{Codec, CodecConfig, ConfigKind, Packet, StreamConfig, StreamTraits};
 

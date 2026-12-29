@@ -21,6 +21,8 @@ pub struct CommonOptions {
     pub left_out_covers: Vec<u64>,
     /// Whole-job time budget, including input opening after preparation.
     pub timeout: Duration,
+    /// When the job ends, in place of [`Self::timeout`].
+    pub time: Option<TimeLimit>,
     /// Decoder selection policy.
     pub policy: Policy,
     /// MP4 parser and writer limits.
@@ -41,6 +43,7 @@ impl Default for CommonOptions {
             aac_program: options.ffmpeg,
             left_out_covers: options.left_out_covers,
             timeout: options.timeout,
+            time: options.time,
             policy: options.policy,
             isobmff_limits: options.isobmff_limits,
             matroska_limits: options.matroska_limits,
@@ -157,7 +160,7 @@ pub struct Av1Transcode<'a> {
     options: TranscodeOptions,
     runtime: Runtime,
     launcher: &'a ExecLauncher,
-    deadline: Instant,
+    deadline: TimeLimit,
 }
 
 impl<'a> Av1Transcode<'a> {
@@ -195,9 +198,6 @@ impl<'a> Av1Transcode<'a> {
         {
             return Err(unsupported("invalid AV1 memory, packet or spool limits"));
         }
-        let deadline = Instant::now()
-            .checked_add(options.common.timeout)
-            .ok_or_else(|| unsupported("timeout out of range"))?;
         let program = std::env::current_exe().map_err(|error| {
             Error::Encode(coreav_decode::Error::new(
                 ErrorKind::Io,
@@ -231,6 +231,7 @@ impl<'a> Av1Transcode<'a> {
             ffmpeg: common.aac_program,
             left_out_covers: common.left_out_covers,
             timeout: common.timeout,
+            time: common.time,
             policy: common.policy,
             isobmff_limits: common.isobmff_limits,
             matroska_limits: common.matroska_limits,
@@ -239,6 +240,7 @@ impl<'a> Av1Transcode<'a> {
             scale: options.scale,
             ..TranscodeOptions::default()
         };
+        let deadline = options.time_limit()?;
         Ok(Self {
             options,
             runtime,
@@ -263,7 +265,7 @@ impl<'a> Av1Transcode<'a> {
             Job {
                 options: &self.options,
                 launcher: Some(self.launcher),
-                deadline: self.deadline,
+                time: self.deadline,
                 video: VideoMode::Av1(self.runtime),
             },
             backends,
@@ -294,10 +296,15 @@ impl<'a> Av1Transcode<'a> {
         })
     }
 
+    /// When the job ends.
+    pub fn time(&self) -> &TimeLimit {
+        &self.deadline
+    }
+
     /// Checks the stored deadline before host-side source opening or identification.
     pub fn check_deadline(&self) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
-            return Err(timed_out());
+        if self.deadline.reached() {
+            return Err(timed_out(&self.deadline));
         }
         Ok(())
     }
@@ -340,8 +347,9 @@ impl Plan {
         video: &VideoStream,
         options: &TranscodeOptions,
         runtime: Runtime,
-        deadline: Instant,
+        deadline: impl Into<TimeLimit>,
     ) -> Result<Self, Error> {
+        let deadline = deadline.into();
         let traits = video.stream.traits();
         if traits.bit_depth.is_some_and(|depth| depth != 8)
             || traits.chroma.is_some_and(|chroma| chroma != Chroma::Cs420)
@@ -353,7 +361,7 @@ impl Plan {
         let count = u64::try_from(video.packets.len())
             .map_err(|_| unsupported("too many AV1 source packets"))?
             .max(1);
-        let timeline = Timeline::new(&video.packets, video.time_base, count, budget, deadline)
+        let timeline = Timeline::new(&video.packets, video.time_base, count, budget, &deadline)
             .map_err(source_error)?;
         let references_count = video
             .packets
@@ -382,16 +390,16 @@ impl Plan {
             )));
         }
         for packet in &video.packets {
-            if Instant::now() >= deadline {
-                return Err(timed_out());
+            if deadline.reached() {
+                return Err(timed_out(&deadline));
             }
             if !packet.presented {
                 references.push(packet.pts);
             }
         }
         references.sort_unstable();
-        if Instant::now() >= deadline {
-            return Err(timed_out());
+        if deadline.reached() {
+            return Err(timed_out(&deadline));
         }
         let staging_budget = options
             .decode_limits
@@ -412,7 +420,7 @@ pub(super) struct Run<'a> {
     video: &'a VideoStream,
     options: &'a TranscodeOptions,
     launcher: Option<&'a ExecLauncher>,
-    deadline: Instant,
+    deadline: TimeLimit,
     spool: Arc<Spool>,
     state: State,
     references: Vec<i64>,
@@ -444,9 +452,10 @@ impl<'a> Run<'a> {
         video: &'a VideoStream,
         options: &'a TranscodeOptions,
         launcher: Option<&'a ExecLauncher>,
-        deadline: Instant,
+        deadline: impl Into<TimeLimit>,
         spool: Arc<Spool>,
     ) -> Result<Self, Error> {
+        let deadline = deadline.into();
         let direct_fixture = {
             #[cfg(test)]
             {
@@ -506,8 +515,8 @@ impl<'a> Run<'a> {
     }
 
     fn take_inner(&mut self, frame: Frame) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
-            return Err(timed_out());
+        if self.deadline.reached() {
+            return Err(timed_out(&self.deadline));
         }
         let pts = frame
             .pts
@@ -544,11 +553,13 @@ impl<'a> Run<'a> {
         if color != active.color {
             return Err(unsupported("the AV1 source colour changed"));
         }
-        let picture = prepare_pixels(frame, active.settings, active.color, self.deadline)?;
+        let picture = prepare_pixels(frame, active.settings, active.color, &self.deadline)?;
         active
             .encoder
             .send_frame(picture, pts)
-            .map_err(Error::Encode)
+            .map_err(Error::Encode)?;
+        self.deadline.moved();
+        Ok(())
     }
 
     fn start(&self, plan: Plan, frame: Frame, pts: i64) -> Result<Active, Error> {
@@ -640,7 +651,7 @@ impl<'a> Run<'a> {
         }
         let duration = plan.timeline.last_duration();
         let frames = plan.timeline.frames();
-        let picture = prepare_pixels(frame, settings, color, self.deadline)?;
+        let picture = prepare_pixels(frame, settings, color, &self.deadline)?;
         let mut encoder = av1::Encoder::spawn_retaining(
             &plan.runtime.program,
             request,
@@ -649,7 +660,7 @@ impl<'a> Run<'a> {
             av1::Launch {
                 launcher: self.launcher,
                 limits: EncoderLimits::new(self.options.decode_limits.max_memory_bytes),
-                deadline: self.deadline,
+                deadline: self.deadline.clone(),
                 pixel_aspect: sample_aspect,
             },
             plan.timeline,
@@ -839,14 +850,15 @@ fn prepare_pixels(
     frame: Frame,
     settings: Settings,
     color: ColorInfo,
-    deadline: Instant,
+    deadline: impl Into<TimeLimit>,
 ) -> Result<Pixels, Error> {
+    let deadline = deadline.into();
     let original = (frame.width(), frame.height(), frame.format());
     if (frame.width(), frame.height()) == (settings.width(), settings.height())
         && !matches!(frame.pixels, Pixels::Cuda(_))
     {
-        if Instant::now() >= deadline {
-            return Err(timed_out());
+        if deadline.reached() {
+            return Err(timed_out(&deadline));
         }
         return Ok(frame.pixels);
     }
@@ -869,8 +881,8 @@ fn prepare_pixels(
             )
             .map_err(|error| unsupported(format!("explicit AV1 scale: {error}")))?;
     }
-    if Instant::now() >= deadline {
-        return Err(timed_out());
+    if deadline.reached() {
+        return Err(timed_out(&deadline));
     }
     Ok(Pixels::Cpu(picture))
 }
@@ -1306,7 +1318,7 @@ mod tests {
                 Job {
                     options: &options,
                     launcher: None,
-                    deadline: Instant::now() + options.timeout,
+                    time: (Instant::now() + options.timeout).into(),
                     video: VideoMode::Av1(runtime(&temporary, "none")),
                 },
                 &[&backend],
@@ -1362,7 +1374,7 @@ mod tests {
                     Job {
                         options: &options,
                         launcher: None,
-                        deadline: Instant::now() + options.timeout,
+                        time: (Instant::now() + options.timeout).into(),
                         video: VideoMode::Av1(runtime(&temporary, change))
                     },
                     &[&backend],
@@ -1392,7 +1404,7 @@ mod tests {
             Job {
                 options: &options,
                 launcher: None,
-                deadline: Instant::now() + options.timeout,
+                time: (Instant::now() + options.timeout).into(),
                 video: VideoMode::Av1(runtime(&temporary, "none")),
             },
             &[&backend],
@@ -1422,7 +1434,7 @@ mod tests {
             Job {
                 options: &options,
                 launcher: None,
-                deadline: Instant::now() + options.timeout,
+                time: (Instant::now() + options.timeout).into(),
                 video: VideoMode::Av1(runtime),
             },
             &[&backend],
@@ -1518,7 +1530,7 @@ mod tests {
                 synthetic: false,
             },
             launcher: &launcher,
-            deadline: Instant::now() - Duration::from_secs(1),
+            deadline: (Instant::now() - Duration::from_secs(1)).into(),
         };
         let mut source = FailingSource { calls: 0 };
         let mut output = Vec::new();

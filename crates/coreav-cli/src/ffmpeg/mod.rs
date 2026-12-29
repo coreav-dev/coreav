@@ -45,6 +45,14 @@ pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 #[cfg(feature = "transcode")]
 pub const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// A clock for one output, which ends its work after [`ENCODE_LIMIT`] without
+/// progress.
+#[cfg(feature = "transcode")]
+pub fn encode_limit() -> Result<coreav_transcode::TimeLimit, WriteFailure> {
+    coreav_transcode::TimeLimit::progress(ENCODE_LIMIT)
+        .map_err(|error| WriteFailure::Rejected(Failure::io(error)))
+}
+
 use crate::error::Failure;
 use crate::fallback::{self, NotNative};
 use crate::ffprobe::args::Kind2;
@@ -566,25 +574,20 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
         Stop::Failed(failure) if filtered => failure,
         stop => return stop,
     };
-    let json = failure.to_json();
-    let message = json.get("message").and_then(serde_json::Value::as_str);
-    Refusal::NotNative(NotNative::property(
+    handed_over(
         "bitstream filters: aac_adtstoasc on a join that fails",
-        format!(
-            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
-            message.unwrap_or_default()
-        ),
-    ))
-    .into()
+        "aac_adtstoasc on a join that fails",
+        failure,
+    )
 }
 
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, of
+/// here. So is any failure but a time limit reached of a `-re`, `-g`, `-profile:v` or `-level` encode, of
 /// an H.264 encode of a Matroska source, of a command that [`moves_chapters`], or
-/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
-/// time limit, and writes over a file in a directory that takes no new ones.
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures,
+/// and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -630,17 +633,23 @@ fn run_command(
     if command.overwrite != Overwrite::No {
         also_an_input(&command, Path::new(&command.output), &[])?;
     }
-    Err(handed_over(reason, &failure))
+    Err(handed_over(reason, reason, failure))
 }
 
-/// `failure` as a refusal for `reason`, so that FFmpeg runs the command.
-fn handed_over(reason: &'static str, failure: &WriteFailure) -> Stop {
+/// `failure` as a refusal for `reason`, so that FFmpeg runs the command, with
+/// `what` in its message. A time limit reached stays an error: FFmpeg would
+/// start again after all that time. Every failure that becomes a refusal does
+/// so here.
+fn handed_over(reason: &'static str, what: &str, failure: WriteFailure) -> Stop {
+    if failure.is_timeout() {
+        return Stop::Failed(failure);
+    }
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Refusal::NotNative(NotNative::property(
         reason,
         format!(
-            "not supported by coreav ffmpeg: {reason}: {}",
+            "not supported by coreav ffmpeg: {what}: {}",
             message.unwrap_or_default()
         ),
     ))
@@ -653,6 +662,9 @@ fn left_to_ffmpeg(
     read: Option<&[Report]>,
     failure: &WriteFailure,
 ) -> Option<&'static str> {
+    if failure.is_timeout() {
+        return None;
+    }
     // The fallback would find the pipe already read.
     if args::stdin(&command.input) && matches!(command.demuxer, Some(Demuxer::RawVideo(_))) {
         return None;
@@ -667,11 +679,7 @@ fn left_to_ffmpeg(
         return Some("an encode or a copy with chapters that fails");
     }
     if read.is_some_and(|reports| encodes_matroska(command, reports)) {
-        return Some(if failure.is_timeout() {
-            "an encode of a Matroska source that takes over an hour"
-        } else {
-            "an encode of a Matroska source that fails"
-        });
+        return Some("an encode of a Matroska source that fails");
     }
     let handed = command.realtime
         || command.encoding.constrains()
@@ -685,8 +693,6 @@ fn left_to_ffmpeg(
     }
     Some(if read.is_none() {
         "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
-    } else if failure.is_timeout() {
-        "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
         "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
@@ -892,7 +898,7 @@ fn plan_and_write(
         });
     }
     #[cfg(feature = "native-h264-encoder")]
-    let native = attempt.and_then(|attempt| attempt.native);
+    let native = attempt.as_ref().and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
@@ -4655,8 +4661,34 @@ mod tests {
                 for kind in [ErrorKind::Timeout, ErrorKind::Io, ErrorKind::Limit] {
                     let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
                     let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
+                    let expected = expected && kind != ErrorKind::Timeout;
                     assert_eq!(reason.is_some(), expected, "{line} {kind:?}");
                 }
+            }
+        }
+    }
+
+    /// Whatever else would hand the command over.
+    #[test]
+    fn a_time_limit_reached_is_never_left_to_ffmpeg() {
+        use coreav_decode::{Error, ErrorKind};
+        for wrap in [Failure::VideoDecode, Failure::Encode] {
+            let failed = |kind| Stop::Failed(WriteFailure::Rejected(wrap(Error::new(kind, ""))));
+            let ways: &[fn(Stop) -> Stop] = &[
+                |stop| filtered_join(true, stop),
+                several::refused,
+                null::handed,
+                #[cfg(feature = "thumbnail")]
+                |stop| match frames::pipe_result::<()>(false, Err(stop)) {
+                    Err(stop) => stop,
+                    Ok(()) => Stop::Interrupted,
+                },
+            ];
+            for (at, way) in ways.iter().enumerate() {
+                let stop = way(failed(ErrorKind::Limit));
+                assert!(matches!(stop, Stop::Refused(_)), "{at}");
+                let stop = way(failed(ErrorKind::Timeout));
+                assert!(matches!(stop, Stop::Failed(_)), "{at}");
             }
         }
     }
@@ -4689,6 +4721,7 @@ mod tests {
             for kind in [ErrorKind::Timeout, ErrorKind::Limit] {
                 let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "")));
                 let reason = left_to_ffmpeg(&command, Some(&[report(format)]), &failure);
+                let expected = expected && kind != ErrorKind::Timeout;
                 assert_eq!(reason.is_some(), expected, "{line} {format} {kind:?}");
             }
         }
@@ -4729,6 +4762,7 @@ mod tests {
             ];
             for failure in failures {
                 let reason = left_to_ffmpeg(&command, Some(&[report(chapters)]), &failure);
+                let expected = expected && !failure.is_timeout();
                 assert_eq!(reason.is_some(), expected, "{line} {chapters}");
             }
         }

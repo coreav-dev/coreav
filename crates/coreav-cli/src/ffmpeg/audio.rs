@@ -202,7 +202,6 @@ pub(super) fn write(
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
     use std::io::Write as _;
     use std::path::Path;
-    use std::time::Instant;
 
     super::encode::authorize_audio(encoder, strict_safe)?;
     let this = std::env::current_exe()
@@ -280,7 +279,7 @@ pub(super) fn write(
         ),
         None => Default::default(),
     };
-    let deadline = Instant::now() + super::ENCODE_LIMIT;
+    let time = super::encode_limit()?;
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         let mut limits = coreav_audio::Limits::default();
@@ -302,14 +301,14 @@ pub(super) fn write(
             },
             &limits,
             Some(&launcher),
-            deadline,
+            &time,
             path,
             coreav_transcode::pipeline::MAX_SPOOL_BYTES,
         )
         .map_err(crate::transcode::failure)?;
         if command.muxer == Muxer::Mp3 {
             encoded
-                .write_mp3(&file_tags, chapters, deadline, out)
+                .write_mp3(&file_tags, chapters, &time, out)
                 .map_err(crate::transcode::failure)?;
             return Ok(serde_json::Value::Null);
         }
@@ -322,10 +321,10 @@ pub(super) fn write(
                     source.is_some_and(super::is_default),
                     &stream_tags,
                     &file_tags,
-                    deadline,
+                    &time,
                     out,
                 ),
-                None => encoded.write_ogg(&stream_tags, &file_tags, deadline, out),
+                None => encoded.write_ogg(&stream_tags, &file_tags, &time, out),
             }
             .map_err(|error| match error {
                 coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {
@@ -353,14 +352,17 @@ pub(super) fn write(
                 file_type,
                 chapters.iter().map(super::mp4_chapter).collect(),
                 &limits.isobmff,
-                deadline,
+                &time,
                 out,
             )
             .map_err(crate::transcode::failure)?;
         Ok(serde_json::Value::Null)
     };
     if pipe {
-        let mut out = output::media_stdout();
+        let mut out = coreav_transcode::progress::Piped {
+            out: output::media_stdout(),
+            limit: time.clone(),
+        };
         run(&mut out).and_then(|value| {
             out.flush()
                 .map_err(|e| WriteFailure::Rejected(Failure::io(e)))?;

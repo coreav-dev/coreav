@@ -1,21 +1,21 @@
 //! Explicit native encoding preference with unchanged external fallback arguments.
 
+use coreav_transcode::TimeLimit;
 use coreav_transcode::native_h264::{NativeH264, RateMode};
 use std::num::NonZeroU32;
-use std::time::Instant;
 
 use super::args::{Codec, Command, Demuxer, Muxer, Spec};
 use super::{Refusal, Stop};
 use crate::ffprobe::{Report, args::Kind2, model::Value};
 use crate::strict_safe::StrictSafe;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 /// An encode attempt within the original opt-in command's time budget.
 pub struct EncodeAttempt {
     /// Native encoding, or the existing encoder on retry.
     pub native: Option<NativeH264>,
-    /// The same deadline for both attempts.
-    pub deadline: Instant,
+    /// The same clock for both attempts.
+    pub time: TimeLimit,
 }
 
 fn candidate(args: &[String]) -> Option<(Command, NativeH264)> {
@@ -87,7 +87,7 @@ pub(super) fn source(report: &Report, index: usize) -> bool {
 pub fn run(
     args: &[String],
     strict_safe: StrictSafe,
-    deadline: Instant,
+    time: TimeLimit,
 ) -> Result<Option<serde_json::Value>, Stop> {
     if strict_safe.on() {
         return Ok(None);
@@ -97,7 +97,7 @@ pub fn run(
     };
     let attempt = EncodeAttempt {
         native: Some(native),
-        deadline,
+        time,
     };
     let filtered = command.aac_filter;
     match super::run_command(command, strict_safe, None, None, None, Some(attempt))
@@ -114,6 +114,30 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
+
+    #[test]
+    fn an_expired_retry_with_a_limit_stays_a_timeout() {
+        let dir = std::env::temp_dir().join(format!("coreav-trimmed-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (input, output) = (dir.join("in.mp4"), dir.join("out.mp4"));
+        let movie = crate::test_isobmff::av_movie_with(crate::test_isobmff::aac_entry(), false);
+        std::fs::write(&input, movie).unwrap();
+        let (input, output) = (input.display().to_string(), output.display().to_string());
+        let args = [
+            "-i", &input, "-an", "-c:v", "libx264", "-t", "1", "-y", &output,
+        ];
+        let time = TimeLimit::progress(std::time::Duration::ZERO).unwrap();
+        let attempt = EncodeAttempt { native: None, time };
+        let args = args.map(str::to_owned);
+        let result = super::super::run_attempt(&args, StrictSafe::new(false), attempt);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+        match result {
+            Err(Stop::Failed(failure)) => assert_eq!(failure.to_json()["limit"], "timeout"),
+            Err(Stop::Refused(Refusal::NotNative(reason))) => panic!("{}", reason.message),
+            _ => panic!("no timeout"),
+        }
+    }
 
     #[test]
     fn expired_external_retry_keeps_destination_and_removes_staging() {
@@ -140,7 +164,7 @@ mod tests {
             StrictSafe::new(false),
             EncodeAttempt {
                 native: None,
-                deadline: Instant::now(),
+                time: std::time::Instant::now().into(),
             },
         );
         match result {

@@ -12,7 +12,6 @@ use std::{
     num::NonZeroU64,
     path::Path,
     sync::Arc,
-    time::Instant,
 };
 
 use coreav_backend_svt_av1::{
@@ -30,6 +29,7 @@ use coreav_worker::{ExecLauncher, HugePages};
 use crate::{
     contract::{PacketLimits, PacketMeta, Packets, Submissions, VideoLayout},
     encoder::{self, Chunk, EncoderLimits, Process, Sink},
+    progress::TimeLimit,
     timing::SampleTime,
 };
 
@@ -43,7 +43,7 @@ pub struct Launch<'a> {
     /// Requested per-process resource limits.
     pub limits: EncoderLimits,
     /// One deadline for input, output, process teardown and spool replay.
-    pub deadline: Instant,
+    pub deadline: TimeLimit,
     /// Source sample aspect, kept without a geometry conversion.
     pub pixel_aspect: Option<(u32, u32)>,
 }
@@ -88,13 +88,13 @@ impl Encoder {
     ) -> Result<Self, Error> {
         if let Some(source) = &source {
             let (num, den) = request.settings.rate();
-            if source.deadline() != launch.deadline {
+            if *source.deadline() != launch.deadline {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
                     "AV1 timeline and process must share one deadline",
                 ));
             }
-            if Instant::now() >= launch.deadline {
+            if launch.deadline.reached() {
                 return Err(Error::new(
                     ErrorKind::Timeout,
                     "AV1 source deadline expired before launch",
@@ -131,7 +131,7 @@ impl Encoder {
             request,
             retention,
             launch.pixel_aspect,
-            launch.deadline,
+            &launch.deadline,
         )?;
         let mut header = Vec::new();
         header
@@ -145,7 +145,7 @@ impl Encoder {
                     state: State::Measurement(measurement::Driver::start(
                         request,
                         sink,
-                        launch.deadline,
+                        &launch.deadline,
                         keep_alive,
                     )?),
                     submitted: Submissions::new(layout, request.limits.frames()),
@@ -168,14 +168,14 @@ impl Encoder {
             HugePages::Kept,
             launch.launcher,
             &launch.limits,
-            launch.deadline,
+            &launch.deadline,
         );
         let mut process = Process::spawn_retaining(
             "svt-av1",
             "AV1 records",
             command,
             program,
-            launch.deadline,
+            &launch.deadline,
             sink,
             keep_alive,
         )?;
@@ -361,12 +361,12 @@ struct SampleSpool {
     samples: Vec<Spooled>,
     bytes: u64,
     limits: PacketLimits,
-    deadline: Instant,
+    deadline: TimeLimit,
 }
 
 impl SampleSpool {
     fn check_deadline(&self) -> Result<(), BackendError> {
-        if Instant::now() >= self.deadline {
+        if self.deadline.reached() {
             return Err(BackendError::Io(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "AV1 encoding deadline expired",
@@ -442,6 +442,7 @@ impl SampleSpool {
                 .map_err(spool_error)?;
             self.check_deadline().map_err(backend_error)?;
             packets.accept(bytes, sample.ordinal, sample.sync, submissions)?;
+            self.deadline.moved();
         }
         let packets = packets.finish(submissions, last_duration)?;
         self.check_deadline().map_err(backend_error)?;
@@ -475,8 +476,9 @@ impl OutputSink {
         request: Request,
         retention: Retention,
         pixel_aspect: Option<(u32, u32)>,
-        deadline: Instant,
+        deadline: impl Into<TimeLimit>,
     ) -> Result<Self, Error> {
+        let deadline = deadline.into();
         if file.metadata().map_err(spool_error)?.len() != 0 {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -632,7 +634,8 @@ impl OutputSink {
 }
 
 impl Sink for OutputSink {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, Error> {
+        let before = self.spool.samples.len();
         if let Some(error) = &self.failure {
             return Err(error.clone());
         }
@@ -696,7 +699,7 @@ impl Sink for OutputSink {
             self.failure = Some(error.clone());
             return Err(error);
         }
-        Ok(())
+        Ok(self.spool.samples.len() > before)
     }
 }
 

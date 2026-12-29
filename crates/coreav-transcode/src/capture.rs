@@ -328,7 +328,7 @@ mod tests {
             let received = Arc::clone(&output);
             let sink = move |bytes: &[u8]| {
                 received.lock().unwrap().extend_from_slice(bytes);
-                Ok(())
+                Ok(true)
             };
             let args = [
                 OsString::from("-c"),

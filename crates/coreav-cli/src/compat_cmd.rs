@@ -238,16 +238,18 @@ pub fn run_ffmpeg_native(args: &[OsString], strict_safe: StrictSafe) -> ExitCode
         Ok(text) => text,
         Err(code) => return code,
     };
-    let deadline = std::time::Instant::now() + ffmpeg::ENCODE_LIMIT;
-    match ffmpeg::native_h264::run(&text, strict_safe, deadline) {
+    let time = match ffmpeg::encode_limit() {
+        Ok(time) => time,
+        Err(failure) => {
+            return finish_ffmpeg(&text, strict_safe, None, Err(Stop::Failed(failure)));
+        }
+    };
+    match ffmpeg::native_h264::run(&text, strict_safe, time.clone()) {
         Ok(Some(_)) => ExitCode::SUCCESS,
         Ok(None) | Err(Stop::Refused(Refusal::NotNative(_))) => run_ffmpeg_with(
             &text,
             strict_safe,
-            Some(ffmpeg::native_h264::EncodeAttempt {
-                native: None,
-                deadline,
-            }),
+            Some(ffmpeg::native_h264::EncodeAttempt { native: None, time }),
         ),
         Err(error) => finish_ffmpeg(&text, strict_safe, None, Err(error)),
     }

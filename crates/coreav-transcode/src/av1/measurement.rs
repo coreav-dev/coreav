@@ -13,6 +13,7 @@ use coreav_frame::Pixels;
 
 use super::{OutputSink, backend_error};
 use crate::encoder::{Chunk, QUEUED_FRAMES, Sink};
+use crate::progress::TimeLimit;
 
 pub(crate) struct Decoder {
     inner: Box<dyn coreav_decode::Decoder>,
@@ -87,14 +88,16 @@ impl Drop for Decoder {
 pub(super) struct Driver {
     input: SyncSender<Pixels>,
     result: Receiver<Result<OutputSink, Error>>,
-    deadline: Instant,
+    deadline: TimeLimit,
 }
 
-struct Writer(OutputSink);
+struct Writer(OutputSink, TimeLimit);
 
 impl Write for Writer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(bytes).map_err(io::Error::other)?;
+        if self.0.write(bytes).map_err(io::Error::other)? {
+            self.1.moved();
+        }
         Ok(bytes.len())
     }
 
@@ -107,21 +110,21 @@ impl Driver {
     pub(super) fn start(
         request: Request,
         sink: OutputSink,
-        deadline: Instant,
+        deadline: impl Into<TimeLimit>,
         keep_alive: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, Error> {
+        let deadline = deadline.into();
+        let limit = deadline.clone();
         let (input, frames) = mpsc::sync_channel(QUEUED_FRAMES);
         let (done, result) = mpsc::channel();
         std::thread::Builder::new()
             .name("coreav-av1-measurement".into())
             .spawn(move || {
                 let _keep_alive = keep_alive;
-                let mut writer = Writer(sink);
+                let mut writer = Writer(sink, limit.clone());
                 let mut buffer = Vec::new();
                 let encoded = worker::measurement_encode(request, &mut writer, || {
-                    let pixels = match frames
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    {
+                    let pixels = match received(&frames, &limit) {
                         Ok(pixels) => pixels,
                         Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
                         Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -162,7 +165,7 @@ impl Driver {
     }
 
     pub(super) fn send(&self, pixels: Pixels) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
+        if self.deadline.reached() {
             return Err(Error::new(
                 ErrorKind::Timeout,
                 "measurement encoder deadline",
@@ -175,13 +178,22 @@ impl Driver {
 
     pub(super) fn finish(self) -> Result<OutputSink, Error> {
         drop(self.input);
-        self.result
-            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| {
-                Error::new(
-                    ErrorKind::Timeout,
-                    "measurement encoder completion unavailable",
-                )
-            })?
+        received(&self.result, &self.deadline).map_err(|_| {
+            Error::new(
+                ErrorKind::Timeout,
+                "measurement encoder completion unavailable",
+            )
+        })?
+    }
+}
+
+/// The next message, for as long as `limit` allows, which can be longer than
+/// it said when the wait began.
+fn received<T>(from: &mpsc::Receiver<T>, limit: &TimeLimit) -> Result<T, mpsc::RecvTimeoutError> {
+    loop {
+        match from.recv_timeout(limit.left()) {
+            Err(mpsc::RecvTimeoutError::Timeout) if !limit.reached() => {}
+            result => return result,
+        }
     }
 }

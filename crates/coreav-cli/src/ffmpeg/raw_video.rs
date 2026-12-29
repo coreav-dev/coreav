@@ -5,7 +5,6 @@
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use coreav_frame::Picture;
 use coreav_thumbnail::{PngImage, decode_png};
@@ -22,10 +21,6 @@ use crate::output::{self, WriteFailure};
 use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use crate::transcode;
-
-/// A pipe can stay open far longer than a file takes to encode, and what was
-/// read from it cannot be handed to FFmpeg.
-const LIMIT: Duration = Duration::from_secs(7 * 24 * 3_600);
 
 /// Most bytes of a PNG file, and of the samples in it.
 const MAX_PNG: u64 = 512 << 20;
@@ -98,10 +93,7 @@ pub(super) fn write(command: &Command, strict_safe: StrictSafe) -> Result<serde_
         pace: None,
     };
     let encoder = encode::encoder(&job, strict_safe)?;
-    let request = transcode::Request {
-        timeout: LIMIT.as_secs(),
-        ..encode::request(command, &job, encoder, strict_safe)?
-    };
+    let request = encode::request(command, &job, encoder, strict_safe)?;
     match command.demuxer {
         Some(Demuxer::RawVideo(video)) => write_raw(command, video, &request),
         Some(Demuxer::PngFiles(files)) => write_files(command, files, &request),
@@ -257,6 +249,8 @@ impl<'a> Place<'a> {
         first: Picture,
         rest: &mut F,
     ) -> Result<RawSummary, WriteFailure> {
+        // The wait for the first frame doesn't count.
+        request.time.moved();
         output::to_file(self.path, self.placement, |out| {
             transcode::make_raw(request, &self.this, video, first, rest, self.path, out)
         })

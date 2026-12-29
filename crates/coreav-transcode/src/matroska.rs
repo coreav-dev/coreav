@@ -2,7 +2,6 @@
 //! (`docs/design/transcode.md`, "Opus in WebM and Matroska").
 
 use std::io::Write;
-use std::time::Instant;
 
 use coreav_isobmff_write::ExtractError;
 use coreav_mkv::DocType;
@@ -14,6 +13,7 @@ use coreav_mkv::write::{
 use crate::audio::{EncodedAudio, MAX_TAG_BYTES};
 use crate::ogg;
 use crate::pipeline::Error;
+use crate::progress::TimeLimit;
 
 const MS: i64 = 1_000_000;
 
@@ -108,9 +108,10 @@ impl EncodedAudio {
         default: bool,
         stream_tags: &[(String, String)],
         file_tags: &[(String, String)],
-        deadline: Instant,
+        limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<(), Error> {
+        let limit = limit.into();
         if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in this output".into()));
         }
@@ -166,7 +167,7 @@ impl EncodedAudio {
             },
         )
         .map_err(failed)?;
-        let mut source = self.packets(deadline)?;
+        let mut source = self.packets(&limit)?;
         let mut stopped = None;
         plan.write(out, |_, out| {
             match source.read() {
