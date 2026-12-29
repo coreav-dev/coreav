@@ -234,12 +234,18 @@ round (below), so:
   the decode durations' sum (a media edit of that sum left the last
   presented frame out); a last edit of duration 0, which in
   a fragmented file lasts to the end of the media, ends where that frame
-  does too. These
+  does too. A file states how long after a frame the next one is decoded, not
+  how long it is shown, and with reordered frames the gap between two earlier
+  frames can stand there. So the frame presented last is shown for its own
+  decode duration, but for the last decoded sample's if its own is 0 or longer
+  than that by more than a tick. These
   and the track durations are computed. Where one would round in the
   source's movie timescale, the movie timescale becomes the least common
   multiple of it and that stream's media timescale, when it fits 32 bits
   (the source's edits are scaled exactly); otherwise it is kept, so most
-  files keep 32-bit headers. Rounded to a coarse movie timescale (often
+  files keep 32-bit headers. The empty edits of streams without an edit list
+  are served first, because the order of the packets needs them exactly; a
+  length that still rounds is rounded up, so that the last frame stays in. Rounded to a coarse movie timescale (often
   1,000 or 600), the computed values shifted presentation by up to half a
   tick, which the corpus found (ffmpeg trimmed a last frame to a rounded
   edit; MediaInfo reported durations a millisecond off).
