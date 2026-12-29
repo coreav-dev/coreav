@@ -432,6 +432,7 @@ fn stream_of(s: &SpsSpec, p: &PpsSpec, pictures: &[SliceSpec]) -> Vec<Vec<u8>> {
 }
 
 /// The byte streams of `count` pictures of one period, in decoding order.
+#[cfg(unix)]
 pub(crate) fn one_period(count: u64) -> Vec<Vec<u8>> {
     let (s, p) = (SpsSpec::default(), PpsSpec::default());
     let pictures: Vec<_> = (0..count)
