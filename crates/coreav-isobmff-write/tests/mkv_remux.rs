@@ -1305,6 +1305,46 @@ fn rotation_language_and_display_size() {
 }
 
 #[test]
+fn the_display_size_gives_the_pixel_shape() {
+    let display = |width: Option<u64>, height: Option<u64>, unit: u64| {
+        let size = [(0x54B0, width), (0x54BA, height)];
+        let mut stated: Vec<_> = size
+            .into_iter()
+            .filter_map(|(id, value)| Some(uint(id, value?)))
+            .collect();
+        stated.push(uint(0x54B2, unit));
+        cat(&stated)
+    };
+    for (extra, shape) in [
+        (Vec::new(), Some((1, 1))),
+        (display(None, None, 0), Some((1, 1))),
+        (display(Some(320), Some(240), 0), Some((1, 1))),
+        (display(Some(640), None, 0), Some((2, 1))),
+        (display(None, Some(120), 0), Some((2, 1))),
+        // Centimetres, inches and a ratio.
+        (display(Some(32), Some(18), 1), Some((4, 3))),
+        (display(Some(32), Some(18), 2), Some((4, 3))),
+        (display(Some(16), Some(9), 3), Some((4, 3))),
+        (display(None, None, 3), None),
+        (display(Some(0), Some(0), 0), None),
+        (display(None, None, 4), None),
+        (display(Some(640), Some(240), 4), None),
+    ] {
+        let source = file(
+            "webm",
+            &[
+                info(None),
+                tracks(&[entry(1, 1, "V_VP9", &video_el(320, 240, &extra), &[])]),
+                cluster(0, &[simple_block(1, 0, true, &VP9_KEY_FRAME)]),
+            ],
+        );
+        let (summary, output) = remux(&source);
+        let out = assert_round_trip(&source, &output, &summary);
+        assert_eq!(out.tracks[0].description.pixel_aspect, shape, "{extra:x?}");
+    }
+}
+
+#[test]
 fn poses_turn_and_mirror_the_picture() {
     const ONE: i32 = 0x1_0000;
     const WIDE: i32 = 320 << 16;

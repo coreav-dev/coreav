@@ -2455,11 +2455,21 @@ fn sample_entry(track: &Track, plan: &Plan) -> Result<Vec<u8>, MatroskaRemuxErro
         });
         children.push(raw(b"colr", nclx));
     }
-    if let (Some((dw, dh)), true) = (video.display_aspect(), w > 0 && h > 0) {
+    // A display size in pixels that isn't stated is the picture's (RFC 9559
+    // 5.1.4.1.28.12 and 13).
+    let display = match video.display_unit {
+        0 => (
+            video.display_width.or(video.pixel_width),
+            video.display_height.or(video.pixel_height),
+        ),
+        1..=3 => (video.display_width, video.display_height),
+        _ => (None, None),
+    };
+    if let (Some(dw), Some(dh)) = display {
         let h_spacing = u64::from(h).saturating_mul(dw);
         let v_spacing = u64::from(w).saturating_mul(dh);
         let g = gcd(h_spacing, v_spacing);
-        if h_spacing != v_spacing && g > 0 {
+        if h_spacing > 0 && v_spacing > 0 {
             let (hs, vs) = (h_spacing / g, v_spacing / g);
             if let (Ok(hs), Ok(vs)) = (u32::try_from(hs), u32::try_from(vs)) {
                 let mut pasp = hs.to_be_bytes().to_vec();
