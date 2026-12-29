@@ -74,10 +74,10 @@ pub(super) fn plan(
             .iter()
             .any(|allowed| key.eq_ignore_ascii_case(allowed))
         })
-        || stream.tags.iter().any(|(key, value)| match key.as_str() {
+        || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
             "language" => value != "und",
             "handler_name" => !["VideoHandler", "Core Media Video"].contains(&value.as_str()),
-            "vendor_id" | "encoder" | "ENCODER" | "DURATION" | "duration" => false,
+            "vendor_id" | "encoder" | "duration" => false,
             _ => true,
         })
         || super::has_disposition(report, stream)

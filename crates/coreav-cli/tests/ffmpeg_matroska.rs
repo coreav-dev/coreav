@@ -1491,6 +1491,57 @@ fn an_encode_to_matroska_keeps_tags_and_dispositions_as_the_oracle_does() {
     }
 }
 
+/// Matroska states the names of the tags that every MP4 file has in upper case.
+#[cfg(all(feature = "native-h264", feature = "aac"))]
+#[test]
+fn a_matroska_file_made_from_mp4_encodes_natively_as_the_mp4_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-again");
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "libx264", "aac");
+    let encode = ["-c:v", "libx264", "-c:a", "copy"];
+    let (ours, copy, oracle) = (
+        dir.join("ours.mkv"),
+        dir.join("copy.mkv"),
+        dir.join("oracle.mkv"),
+    );
+    success(core(&input, &ours, &encode, &ffmpeg, false));
+    success(core(&input, &copy, &["-c", "copy"], &ffmpeg, false));
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(encode)
+        .arg(&oracle));
+    for source in [&input, &ours, &copy, &oracle] {
+        let named = tags(&ffprobe, source)[1].contains_key("HANDLER_NAME");
+        assert_eq!(named, source != &input, "{source:?}");
+        let actual = source.with_extension("m4a");
+        let expected = source.with_extension("expected.m4a");
+        let args = ["-vn", "-c:a", "aac"];
+        success(core(source, &actual, &args, &ffmpeg, false));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(source)
+            .args(args)
+            .arg(&expected));
+        assert_eq!(
+            tags(&ffprobe, &actual),
+            tags(&ffprobe, &expected),
+            "{source:?}"
+        );
+        let lossless = source.with_extension("ffv1.mkv");
+        let args = ["-an", "-c:v", "ffv1"];
+        success(core(source, &lossless, &args, &ffmpeg, false));
+        assert_eq!(
+            decoded(&ffmpeg, &lossless, false),
+            decoded(&ffmpeg, source, false),
+            "{source:?}"
+        );
+    }
+}
+
 /// A source with more tags than an output holds, which FFmpeg copies whole.
 #[cfg(feature = "native-h264")]
 #[test]

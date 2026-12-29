@@ -134,16 +134,18 @@ fn has_tag_languages(report: &Report, stream: &Stream) -> bool {
         })
 }
 
+/// Whether the source has other tags than those that every MP4 file and
+/// encoder states. In Matroska their names are in upper case.
 pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool {
     report.format_tags.iter().any(|(key, _)| {
         !matches!(
-            key.as_str(),
-            "major_brand" | "minor_version" | "compatible_brands" | "encoder" | "ENCODER"
+            key.to_ascii_lowercase().as_str(),
+            "major_brand" | "minor_version" | "compatible_brands" | "encoder"
         )
-    }) || stream.tags.iter().any(|(key, value)| match key.as_str() {
+    }) || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
         "language" => value != "und",
         "handler_name" => value != "SoundHandler",
-        "vendor_id" | "encoder" | "ENCODER" | "DURATION" => false,
+        "vendor_id" | "encoder" | "duration" => false,
         _ => true,
     })
 }
