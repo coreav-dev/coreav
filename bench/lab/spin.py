@@ -36,7 +36,8 @@ for r in range(30):
                     assert not any(p.returncode for p in ps)
                     for i in range(copies):
                         d = hashlib.sha256(Path(f'/tmp/o{i}.h264').read_bytes()).hexdigest()
-                        assert want.setdefault((label, q), d) == d, (label, q, arm, mode)
+                        code = 'base' if arm.startswith(('base', 'again')) else arm.removesuffix('-musl')
+                        assert want.setdefault((code, label, q), d) == d, (label, q, arm, mode)
                         coded.add(arm)
                     rows.write(json.dumps(dict(mode=mode, cell=f'{label}{q}', arm=arm, r=r, enc=sum(secs) / len(secs), wall=wall,
                                                cpu=after[2] + after[3] - before[2] - before[3])) + '\n')
@@ -45,5 +46,5 @@ for r in range(30):
             p.wait()
     rows.flush()
     print('round', r, flush=True)
-(out / 'streams.json').write_text(json.dumps({'arms': sorted(coded), 'streams': {f'{l}{q}': d for (l, q), d in want.items()}}))
+(out / 'streams.json').write_text(json.dumps({'arms': sorted(coded), 'streams': {f'{code} {l}{q}': d for (code, l, q), d in want.items()}}))
 print('streams identical over', sorted(coded))
