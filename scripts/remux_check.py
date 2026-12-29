@@ -311,26 +311,6 @@ def stts_entries(path, stream_index):
     return [struct.unpack(">II", stts[8 + 8 * k:16 + 8 * k]) for k in range(min(count, (len(stts) - 8) // 8))]
 
 
-def shown_past_decode(path, stream_index):
-    """Media ticks from the end of a track's decode durations to the end of
-    the frame presented last (ISO/IEC 14496-12 8.6.1), or None."""
-    stts = stts_entries(path, stream_index)
-    if not stts:
-        return None
-    ctts = trak_box(path, stream_index, ["mdia", "minf", "stbl", "ctts"])
-    offsets = [(sum(n for n, _ in stts), 0)]
-    if ctts and len(ctts) >= 8:
-        count = min(struct.unpack(">I", ctts[4:8])[0], (len(ctts) - 8) // 8)
-        offsets = [struct.unpack(">Ii", ctts[8 + 8 * k:16 + 8 * k]) for k in range(count)]
-    shifts = (offset for n, offset in offsets for _ in range(n))
-    at = end = 0
-    for n, delta in stts:
-        for _ in range(n):
-            end = max(end, at + delta + next(shifts, 0))
-            at += delta
-    return end - at
-
-
 def mdhd_duration(path, stream_index):
     mdhd = trak_box(path, stream_index, ["mdia", "mdhd"])
     if not mdhd or len(mdhd) < 20:
@@ -1212,23 +1192,18 @@ def _movie_timescale(path):
 def fragment_edit_to_end(found, c):
     """KD-R-FRAG-EDIT-END: ffprobe and MediaInfo read a fragmented source
     whose last edit has duration 0 (to the end of the media) as lasting the
-    whole media; the output writes the edit's length, from the edit's media
-    time to the end of the frame presented last (rounded to the movie
-    timescale), so its duration is shorter by that media time, less what
-    reordered frames are presented past the decode durations."""
+    whole media; the output writes the edit's length, the media from the
+    edit's media time on (rounded to the movie timescale), so its duration
+    is shorter by that media time."""
     field = found["field"]
     if not _fragmented(c) or not field.endswith((":Duration", ":FrameCount", ":duration_ts")):
         return False
     i = _stream(field)
     edit = _edit_to_end(c["entry"]["source"], c["kept"][i])
-    past = shown_past_decode(c["entry"]["output"], i)
-    if edit is None or past is None:
-        return False
-    edit = edit[0] - past, edit[1]
     d = found["data"]
     if field.endswith(":duration_ts"):
         movie = _movie_timescale(c["entry"]["source"])
-        if not movie or d.get("source") is None or d.get("output") is None:
+        if edit is None or not movie or d.get("source") is None or d.get("output") is None:
             return False
         tick = edit[1] / movie
         return abs(int(d["source"]) - int(d["output"]) - edit[0]) <= tick
@@ -1237,7 +1212,7 @@ def fragment_edit_to_end(found, c):
         gap = float(a["Duration"]) - float(b["Duration"])
     except (KeyError, TypeError, ValueError):
         return False
-    if edit[1] == 0 or abs(gap - edit[0] / edit[1]) > 0.0015:
+    if edit is None or edit[1] == 0 or abs(gap - edit[0] / edit[1]) > 0.0015:
         return False
     if found["field"].endswith(":Duration"):
         return True

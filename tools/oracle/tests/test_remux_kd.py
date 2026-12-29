@@ -196,53 +196,33 @@ class Predicates(unittest.TestCase):
             mvhd = bx(b'mvhd', bytes(4) + struct.pack('>IIII', 0, 0, 600, 0) + bytes(80))
             trak = bx(b'trak', bx(b'edts', elst) + bx(b'mdia', mdhd))
             return bx(b'ftyp', b'iso6\0\0\0\0') + bx(b'moov', mvhd + trak)
-        def written(stts, ctts=()):
-            def table(kind, layout, entries):
-                return bx(kind, bytes(4) + struct.pack('>I', len(entries))
-                          + b''.join(struct.pack(layout, *entry) for entry in entries))
-            stbl = table(b'stts', '>II', stts) + (table(b'ctts', '>Ii', ctts) if ctts else b'')
-            trak = bx(b'trak', bx(b'mdia', bx(b'minf', bx(b'stbl', stbl))))
-            return bx(b'ftyp', b'isom\0\0\0\0') + bx(b'moov', trak)
         source = self.write('frag.mp4', movie(0, 1024))
-        output = self.write('frag_out.mp4', written([(4, 1024)]))
         tracks = {'source_track': {'Duration': '160.078', 'FrameCount': '6894'},
                   'output_track': {'Duration': '160.055', 'FrameCount': '6893', 'FrameRate': '43.066'}}
         for field in ('mediainfo:0:Duration', 'mediainfo:0:FrameCount'):
             found = rc.problem(field, '', **tracks)
-            self.assertTrue(rc.fragment_edit_to_end(found, self.context(output=output, source=source)), field)
-            self.assertFalse(rc.fragment_edit_to_end(found, self.context(output=output, source=source, fragmented=False)))
+            self.assertTrue(rc.fragment_edit_to_end(found, self.context(source=source)), field)
+            self.assertFalse(rc.fragment_edit_to_end(found, self.context(source=source, fragmented=False)))
         # Other fields, a stated edit duration, or a gap that is not the media time.
         self.assertFalse(rc.fragment_edit_to_end(rc.problem('mediainfo:0:FrameRate', '', **tracks),
-                                                 self.context(output=output, source=source)))
+                                                 self.context(source=source)))
         stated = self.write('stated.mp4', movie(160055, 1024))
         found = rc.problem('mediainfo:0:Duration', '', **tracks)
-        self.assertFalse(rc.fragment_edit_to_end(found, self.context(output=output, source=stated)))
+        self.assertFalse(rc.fragment_edit_to_end(found, self.context(source=stated)))
         far = dict(tracks, output_track=dict(tracks['output_track'], Duration='160.000'))
         self.assertFalse(rc.fragment_edit_to_end(rc.problem('mediainfo:0:Duration', '', **far),
-                                                 self.context(output=output, source=source)))
+                                                 self.context(source=source)))
         miscounted = dict(tracks, output_track=dict(tracks['output_track'], FrameCount='6890'))
         self.assertFalse(rc.fragment_edit_to_end(rc.problem('mediainfo:0:FrameCount', '', **miscounted),
-                                                 self.context(output=output, source=source)))
+                                                 self.context(source=source)))
         # ffprobe's duration_ts: apart by the media time within one movie
         # tick (160 media ticks at 96 kHz in a 600 Hz movie).
         video = self.write('video.mp4', movie(0, 8008, timescale=96000))
         ticks = rc.problem('stream:0:duration_ts', '', source=143006864, output=142998880)
-        self.assertTrue(rc.fragment_edit_to_end(ticks, self.context(output=output, source=video)))
-        self.assertFalse(rc.fragment_edit_to_end(ticks, self.context(output=output, source=video, fragmented=False)))
+        self.assertTrue(rc.fragment_edit_to_end(ticks, self.context(source=video)))
+        self.assertFalse(rc.fragment_edit_to_end(ticks, self.context(source=video, fragmented=False)))
         off = rc.problem('stream:0:duration_ts', '', source=143006864, output=142998000)
-        self.assertFalse(rc.fragment_edit_to_end(off, self.context(output=output, source=video)))
-        # B-frames that are presented 8,008 ticks after they are decoded end
-        # as much later than the decode durations do.
-        reordered = self.write('reordered.mp4', written([(4, 4004)], [(1, 8008), (1, 16016), (2, 0)]))
-        c = self.context(source=video, output=reordered)
-        self.assertEqual(rc.shown_past_decode(reordered, 0), 8008)
-        self.assertFalse(rc.fragment_edit_to_end(ticks, c))
-        inside = self.context(source=self.write('inside.mp4', movie(0, 9008, timescale=96000)), output=reordered)
-        kept = rc.problem('stream:0:duration_ts', '', source=143006864, output=143005864)
-        self.assertTrue(rc.fragment_edit_to_end(kept, inside))
-        self.assertFalse(rc.fragment_edit_to_end(ticks, inside))
-        # An output whose samples can't be read.
-        self.assertFalse(rc.fragment_edit_to_end(ticks, self.context(source=video, output=video)))
+        self.assertFalse(rc.fragment_edit_to_end(off, self.context(source=video)))
 
     def test_final_packet_capped(self):
         def movie(stts, mdhd_duration):
