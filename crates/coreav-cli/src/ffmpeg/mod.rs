@@ -1177,12 +1177,31 @@ fn missing_chapters(report: &Report) -> Option<&'static str> {
 /// `ffmpeg`'s does, the only one that starts elsewhere than without chapters.
 /// `ffmpeg` starts encoded audio earlier there, by the encoder's priming.
 fn audio_kept_late(command: &Command, reports: &[Report]) -> Result<(), Refusal> {
-    let kept = |report: &Report| {
-        report.streams.iter().any(is_chapter_track) && input_start(report) != copy_origin(report)
-    };
-    if command.muxer != Muxer::Mp3 && with_chapters(reports).is_some_and(kept) {
+    if command.muxer != Muxer::Mp3 && with_chapters(reports).is_some_and(kept_late) {
         return Err(Refusal::not_native(
             "encoded audio of an input that starts later than its chapter track",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether a chapter track keeps the later start of the other streams.
+fn kept_late(report: &Report) -> bool {
+    report.streams.iter().any(is_chapter_track) && input_start(report) != copy_origin(report)
+}
+
+/// Refuses a copy that a chapter track keeps late where its chapters would not
+/// be those of `ffmpeg`'s: it writes titles that are not valid UTF-8 as they
+/// are stored, adds a character to one in UTF-16, and moves a chapter that does
+/// not start after the one before it.
+fn chapters_kept_late(reports: &[Report]) -> Result<(), Refusal> {
+    let Some(report) = with_chapters(reports).filter(|report| kept_late(report)) else {
+        return Ok(());
+    };
+    let starts = source_chapters(report, copy_origin(report)).map(|chapter| chapter.start_ns);
+    if report.chapters_converted || !starts.is_sorted_by(|a, b| a < b) {
+        return Err(Refusal::not_native(
+            "titles or an order of chapters in an input that starts later than its chapter track",
         ));
     }
     Ok(())
@@ -1967,6 +1986,7 @@ pub fn plan(
             ));
         }
         whole_chapters(std::slice::from_ref(report))?;
+        chapters_kept_late(std::slice::from_ref(report))?;
         Some(origin).filter(|origin| origin.num != 0)
     };
     let timecodes = if container == Container::Isobmff {
@@ -3473,6 +3493,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
         }
     }
     whole_chapters(reports)?;
+    chapters_kept_late(reports)?;
     let chapters = inputs_chapters(reports);
     let (streams, ranges) = input_streams(reports);
     let selected = select_sources(command, &streams, &ranges)?;

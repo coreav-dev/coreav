@@ -421,6 +421,8 @@ pub struct Report {
     /// The file has chapters that `chapters` leaves out for a limit, or lists
     /// with the shorter title of its Nero list.
     pub chapters_incomplete: bool,
+    /// The title of a chapter of an ISO file is not stored as valid UTF-8.
+    pub chapters_converted: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the

@@ -407,6 +407,55 @@ fn chapters_change_neither_the_program_nor_the_media() {
         assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
     }
     assert!(kept_late > 0);
+
+    // A copy that keeps the late start goes to FFmpeg where FFmpeg's chapters
+    // would be others.
+    std::fs::write(
+        dir.join("untitled.txt"),
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=600\ntitle=one\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=600\nEND=900\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=900\nEND=1500\ntitle=two\n",
+    )
+    .unwrap();
+    for (title, list) in [
+        (*b"four", "list.txt"),
+        (*b"fo\xe2\x82", "list.txt"),
+        (*b"\xfe\xff\0A", "list.txt"),
+        (*b"four", "untitled.txt"),
+    ] {
+        let list_text = std::fs::read_to_string(dir.join(list)).unwrap();
+        std::fs::write(dir.join("four.txt"), list_text.replace("one", "four")).unwrap();
+        for start in ["0", "0.7"] {
+            ffmpeg(&format!(
+                "-itsoffset {start} -i both.mp4 -i four.txt -map 0 -c copy -copyts \
+                 -map_chapters 1 -y with.mp4"
+            ));
+            let mut bytes = std::fs::read(dir.join("with.mp4")).unwrap();
+            let mut titles = 0;
+            for at in 0..bytes.len() - 4 {
+                if bytes[at..at + 4] == *b"four" {
+                    bytes[at..at + 4].copy_from_slice(&title);
+                    titles += 1;
+                }
+            }
+            assert_eq!(titles, 2);
+            std::fs::write(dir.join("with.mp4"), bytes).unwrap();
+            for command in [
+                "-c copy",
+                "-map 0:v -c copy",
+                "-i both.mp4 -map 0:v -map 1:a -c copy",
+            ] {
+                let reason = refusal(&format!("-i with.mp4 {command} with_out.mp4"));
+                let case = format!("{title:?}, {list}, from {start} s: {command}: {reason:?}");
+                let plain = title == *b"four" && list == "list.txt";
+                assert_eq!(reason.is_none(), start == "0" || plain, "{case}");
+                assert!(
+                    reason.is_none_or(|r| r.contains("titles or an order")),
+                    "{case}"
+                );
+            }
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

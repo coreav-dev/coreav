@@ -121,7 +121,7 @@ The differences from FFmpeg:
 
 - FFmpeg does not halve its clock. Beside video at 12,800 and audio at 44,100 ticks per second it is 5,644,800, and a chapter of more than 380 s overflows it. FFmpeg's copy then has the Nero list but no readable track.
 - FFmpeg also counts the clock of a cover picture that is copied, 90,000. Beside audio at 44,100 its clock is then 4,410,000 and ours 44,100.
-- A title over 65,535 bytes is cut at another place. The macOS build of FFmpeg adds a character to the end of a UTF-16 title.
+- A title over 65,535 bytes is cut at another place. FFmpeg adds a character to the end of a UTF-16 title.
 - The language is undetermined. FFmpeg leaves the field at 0, which readers take for English.
 - FFmpeg writes a Nero list also where the source of a whole copy has none. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles. An encode writes that list.
 - With `-map 0` FFmpeg can add a data track named `gpmd` for a chapter track it maps, which repeats titles from that track, often all but the first. Its tag is not that of its content. The copy has what FFmpeg writes with `-map 0 -dn`. A second chapter track, such as one in another language or in another input, would lose its titles that way, so a command that maps one goes to FFmpeg, and so does one that maps the same track twice.

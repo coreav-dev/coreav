@@ -37,6 +37,8 @@ pub struct Chapters {
     pub timescale: u32,
     /// The chapters, in sample order.
     pub chapters: Vec<Chapter>,
+    /// Whether a title is stored in UTF-16.
+    pub utf16: bool,
     /// Samples read.
     pub samples: u64,
     /// What the list does not carry; `empty` and `too_short` stay 0, as
@@ -134,6 +136,7 @@ fn track_chapters<S: Source>(
         codec: track.description.codec,
         timescale: track.timescale,
         chapters: Vec::new(),
+        utf16: false,
         samples: 0,
         dropped: Dropped::default(),
     };
@@ -173,6 +176,7 @@ fn track_chapters<S: Source>(
             continue;
         };
         list.dropped.add_sample(&sample);
+        list.utf16 |= sample.utf16;
         let title = sample.text;
         for (start, end) in &shown {
             title_bytes = title_bytes.saturating_add(title.len() as u64);

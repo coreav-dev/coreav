@@ -480,6 +480,7 @@ pub(super) fn probe<S: Source>(
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
     report.chapters_incomplete = meta.chapters_incomplete;
+    report.chapters_converted = meta.chapters_converted;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
