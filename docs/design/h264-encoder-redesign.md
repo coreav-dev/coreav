@@ -1011,7 +1011,7 @@ Generated clips of 320x192, weighted BD-rate and size at the same QP against mai
 | Captions and cuts, 16 | +0.02 / −0.01 | +0.02 / +0.01 |
 | Blinking lights, slides and text, 288 | +0.10 | +0.08 |
 
-The worst clip of the first six rows is a photograph with flashes (+2.8% BD-rate, +2.2% size). Among the 576 results of the last row six lose more than 3%: +12.6%, +4.8%, +4.6% and +3.8% at 250, and +4.8% and +3.6% at 32. In each of them the size jumps at one of the four QPs. Whether such a clip keeps an earlier flash as a reference, or finds the same picture again, turns on small differences: main itself codes the worst one in 24,070 bytes at QP 27 and in 15,900 at QP 28.
+In the first six rows the worst BD-rate is +2.8%, on a photograph with flashes, and the largest growth in size +2.7%, on scrolling text. Among the 576 results of the last row six lose more than 3%: +12.6%, +4.8%, +4.6% and +3.8% at 250, and +4.8% and +3.6% at 32. In each of them the size jumps at one of the four QPs. Whether such a clip keeps an earlier flash as a reference, or finds the same picture again, turns on small differences: main itself codes the worst one in 24,070 bytes at QP 27 and in 15,900 at QP 28.
 
 Other rules measured with these, each alone at an interval of 250. None is built: every one breaks 0.5% on a plane or 3% on a clip, or saves nothing. Instructions are against the same build without a rule.
 
