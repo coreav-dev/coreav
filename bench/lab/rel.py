@@ -10,7 +10,7 @@ shutil.rmtree(shm, ignore_errors=True)
 shm.mkdir()
 for f in inputs.iterdir():
     shutil.copy(f, shm / f.name)
-ARMS = {k: k for k in ('musl', 'again', 'mem', 'cpy', 'set', 'big', 'str')}
+ARMS = {k: k for k in ('musl', 'again', 'cpy', 'c512', 'c768', 'c1k')}
 for b in ('full', 'opt'):
     shutil.copy2(bins / f'musl-{b}', bins / f'again-{b}')
 for f in bins.iterdir():
@@ -67,12 +67,6 @@ def digest(path):
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
 
-for case, (_, args, _, _) in CASES.items():  # what the calling process copies, by caller, size and alignment
-    (shm / 'out').mkdir(exist_ok=True)
-    p = subprocess.run([str(bins / 'count-opt'), *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=dict(ENV, COPY_OUT=str(out / (case.replace(' ', '_').replace(',', '') + '.copies'))))
-    print('count', case, p.returncode, p.stderr[-200:], flush=True)
-    shutil.rmtree(shm / 'out', ignore_errors=True)
-subprocess.run(f"nm -C {bins}/count-opt | grep -i ' t ' > {out}/symbols.txt", shell=True)
 host = subprocess.run('nproc; free -m | head -2; lscpu | grep -E "Model name|Thread|L3|Flags"', shell=True, capture_output=True, text=True).stdout
 (out / 'host.txt').write_text(host)
 print(host.split('Flags')[0], 'fsrm' in host, 'erms' in host, flush=True)

@@ -26,7 +26,7 @@ else
       "${C[@]}" $test bench/lab/mem.c -o /tmp/mem.o
       gcc -O0 -fno-builtin bench/lab/mem_test.c /tmp/mem.o -o /tmp/mem_test && /tmp/mem_test
     done
-    big=(); case "$arm" in big) big=(-DBIG=16384) ;; cpy) big=(-DONLY_COPY) ;; set) big=(-DONLY_SET) ;; str) big=(-DSTR=1024) ;; esac
+    big=(); case "$arm" in big) big=(-DBIG=16384) ;; cpy) big=(-DONLY_COPY) ;; set) big=(-DONLY_SET) ;; str) big=(-DSTR=1024) ;; c512) big=(-DONLY_COPY -DSTR=512) ;; c768) big=(-DONLY_COPY -DSTR=768) ;; c1k) big=(-DONLY_COPY -DSTR=1024) ;; esac
     "${C[@]}" "${big[@]}" bench/lab/mem.c -o /tmp/mem.o
     mkdir -p /tmp/memld
     printf '#!/bin/sh\nexec /usr/bin/cc /tmp/mem.o "$@"\n' > /tmp/memld/cc
