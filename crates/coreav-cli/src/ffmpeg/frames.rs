@@ -2979,7 +2979,11 @@ mod tests {
                 &backends.list(),
             )
             .unwrap();
-            assert_eq!(opened.decoder.info().backend, BackendKind::Native, "{name}");
+            assert_eq!(
+                opened.decoder.info().backend,
+                coreav_decode::BackendKind::Native,
+                "{name}"
+            );
             let decoder = video.cut(&mut source, opened.decoder, None);
             let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
             let args = "-i in.mp4 -c:v bmp -f image2pipe -";
