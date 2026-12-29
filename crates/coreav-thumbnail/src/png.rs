@@ -237,7 +237,7 @@ fn filter_row(
     cost
 }
 
-pub(crate) fn paeth(a: u8, b: u8, c: u8) -> u8 {
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
     let (x, y, z) = (i16::from(a), i16::from(b), i16::from(c));
     let (pa, pb, pc) = ((y - z).abs(), (x - z).abs(), (x + y - 2 * z).abs());
     let above = if pb <= pc { b } else { c };

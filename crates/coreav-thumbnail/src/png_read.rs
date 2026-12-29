@@ -9,7 +9,7 @@ use std::sync::Arc;
 use coreav_frame::{Picture, PixelFormat, Plane};
 
 use crate::MAX_SIDE;
-use crate::png::{SIGNATURE, paeth};
+use crate::png::SIGNATURE;
 
 /// The samples of a PNG file.
 #[derive(Clone, Debug)]
@@ -181,25 +181,44 @@ fn restore(filter: u8, line: &mut [u8], previous: &[u8], step: usize) -> Option<
                 *x = x.wrapping_add(*above);
             }
         }
-        1 | 3 | 4 => {
+        4 if step == 3 => unpaeth::<3>(line, previous),
+        4 => unpaeth::<4>(line, previous),
+        1 | 3 => {
             let mut left = [0u8; 4];
-            let mut corner = [0u8; 4];
             for (pixel, above) in line.chunks_exact_mut(step).zip(previous.chunks_exact(step)) {
-                let terms = left.iter_mut().zip(&mut corner);
-                for ((x, b), (a, c)) in pixel.iter_mut().zip(above).zip(terms) {
-                    let predictor = match filter {
-                        1 => *a,
-                        3 => a.midpoint(*b),
-                        _ => paeth(*a, *b, *c),
-                    };
+                for ((x, b), a) in pixel.iter_mut().zip(above).zip(&mut left) {
+                    let predictor = if filter == 1 { *a } else { a.midpoint(*b) };
                     *x = x.wrapping_add(predictor);
-                    (*a, *c) = (*x, *b);
+                    *a = *x;
                 }
             }
         }
         _ => return None,
     }
     Some(())
+}
+
+/// The Paeth predictor (9.4) of the bytes left, above, and above and left.
+/// The distances that 9.4 compares put `3c - a - b` below, between or above
+/// `a` and `b`, so two comparisons without a branch are enough.
+fn predicted(a: i16, b: i16, c: i16) -> i16 {
+    let limit = 3 * c - a - b;
+    let (least, most) = (a.min(b), a.max(b));
+    let other = if most <= limit { least } else { c };
+    if limit <= least { most } else { other }
+}
+
+/// Reverses filter type 4 for pixels of `N` bytes.
+fn unpaeth<const N: usize>(line: &mut [u8], previous: &[u8]) {
+    let (mut left, mut corner) = ([0i16; N], [0i16; N]);
+    for (pixel, above) in line.chunks_exact_mut(N).zip(previous.chunks_exact(N)) {
+        let terms = left.iter_mut().zip(&mut corner);
+        for ((x, b), (a, c)) in pixel.iter_mut().zip(above).zip(terms) {
+            let b = i16::from(*b);
+            *x = x.wrapping_add(predicted(*a, b, *c) as u8);
+            (*a, *c) = (i16::from(*x), b);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +293,19 @@ mod tests {
         ];
         for (y, row) in expected.iter().enumerate() {
             assert_eq!(picture.row(0, y).unwrap(), row, "{y}");
+        }
+    }
+
+    #[test]
+    fn the_predictor_is_that_of_the_specification() {
+        for a in 0..=255 {
+            for b in 0..=255 {
+                for c in 0..=255 {
+                    let distance = |value: &i16| (a + b - c - value).abs();
+                    let nearest = [a, b, c].into_iter().min_by_key(distance);
+                    assert_eq!(Some(predicted(a, b, c)), nearest, "{a} {b} {c}");
+                }
+            }
         }
     }
 
@@ -380,6 +412,11 @@ mod tests {
             assert!(decode(&whole[..end], LIMIT).is_err(), "{end}");
         }
         assert!(decode(&[&whole[..], b"\0"].concat(), LIMIT).is_err());
+        // The compressed data ends with the checksum of the rows. A chunk's
+        // checksum and the last chunk's 12 bytes follow it.
+        let mut wrong = whole.clone();
+        wrong[whole.len() - 17] ^= 1;
+        assert!(decode(&wrong, LIMIT).is_err());
         for at in 0..whole.len() {
             for flipped in 0..8 {
                 let mut bytes = whole.clone();

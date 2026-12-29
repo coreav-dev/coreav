@@ -167,8 +167,16 @@ mod tests {
         }
         let largest = 2 * 2 * 255 * 886 * (279 + 77 + 27 + 9);
         for (quarter, scale) in [(BLUE_QUARTER, 1_772), (RED_QUARTER, 1_402)] {
-            for sum in (-largest..=largest).step_by(997).chain([largest]) {
-                let exact = 128 + round(224 * i64::from(sum), 255 * 2 * 640 * scale);
+            let under = 255 * 2 * 640 * scale;
+            // The least sum of every value and the one before it. Between
+            // them nothing changes.
+            let steps = (0..=256_i64).flat_map(|value| {
+                let least = -((257 - 2 * value) * under).div_euclid(2 * 224);
+                [least - 1, least].map(|sum| i32::try_from(sum).unwrap())
+            });
+            let steps = steps.filter(|sum| sum.abs() <= largest);
+            for sum in (-largest..=largest).step_by(997).chain(steps) {
+                let exact = 128 + round(224 * i64::from(sum), under);
                 let exact = exact.clamp(0, 255);
                 assert_eq!(i64::from(chroma(sum, quarter)), exact, "{sum}");
             }

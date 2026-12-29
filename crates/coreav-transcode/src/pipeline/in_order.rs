@@ -168,6 +168,7 @@ mod tests {
         next: u32,
         last: u32,
         bytes: u64,
+        /// Most made at once in the second half of the video.
         most: usize,
     }
 
@@ -189,7 +190,9 @@ mod tests {
         }
 
         fn give(&mut self, (number, making): (u32, usize)) -> io::Result<Option<Picture>> {
-            self.most = self.most.max(making);
+            if number > self.last / 2 {
+                self.most = self.most.max(making);
+            }
             if number == 77 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
