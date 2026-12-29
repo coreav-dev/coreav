@@ -23,7 +23,9 @@ const TURN_270: [i32; 9] = [0, -ONE, 0, ONE, 0, 0, 0, 0, W];
 const MIRROR: [i32; 9] = [-ONE, 0, 0, 0, ONE, 0, 0, 0, W];
 const FLIP: [i32; 9] = [ONE, 0, 0, 0, -ONE, 0, 0, 0, W];
 const TRANSPOSE: [i32; 9] = [0, ONE, 0, ONE, 0, 0, 0, 0, W];
+const ANTITRANSPOSE: [i32; 9] = [0, -ONE, 0, -ONE, 0, 0, 0, 0, W];
 const TURN_30: [i32; 9] = [56_756, 32_768, 0, -32_768, 56_756, 0, 0, 0, W];
+const MIRROR_30: [i32; 9] = [-56_756, 32_768, 0, 32_768, 56_756, 0, 0, 0, W];
 const MOVED_90: [i32; 9] = [0, ONE, 0, -ONE, 0, 0, 48 * ONE, 0, W];
 const MOVED: [i32; 9] = [ONE, 0, 0, 0, ONE, 0, 10 * ONE, 5 * ONE, W];
 const DOUBLE: [i32; 9] = [2 * ONE, 0, 0, 0, 2 * ONE, 0, 0, 0, W];
@@ -146,7 +148,7 @@ fn pose(path: &Path) -> (bool, [f64; 3]) {
 
 /// The pictures as `ffmpeg` shows them, turned and mirrored.
 fn shown(dir: &Path, name: &str) -> Vec<u8> {
-    oracle(dir, &["-i", name, "-f", "framemd5", "-"])
+    oracle(dir, &["-i", name, "-map", "0:v", "-f", "framemd5", "-"])
 }
 
 #[test]
@@ -203,6 +205,157 @@ fn copies_turn_the_picture_as_the_pinned_ffmpeg_does() {
                 oracle(dir, &["-i", "in.mp4", "-c", "copy", &theirs]);
                 assert_eq!(shown(dir, ours), shown(dir, &theirs), "{case}, {ours}");
             }
+        }
+    }
+}
+
+#[test]
+fn a_copy_through_matroska_and_back_keeps_the_turn() {
+    let scratch = Scratch::new("back");
+    let dir = &scratch.0;
+    let source = source(dir);
+    let tone = "sine=duration=3:sample_rate=48000";
+    oracle(
+        dir,
+        &[
+            "-f", "lavfi", "-i", tone, "-c:a", "opus", "-strict", "-2", "tone.mp4",
+        ],
+    );
+    let video_matrix = |name: &str| {
+        let movie = coreav_isobmff::probe(
+            FileSource::open(dir.join(name)).unwrap(),
+            &Limits::default(),
+            &Allowlist::listing(),
+        )
+        .unwrap();
+        let mut videos = movie.tracks.iter().filter(|t| t.kind == TrackKind::Video);
+        (videos.next().unwrap().matrix, movie.tracks.len())
+    };
+    for matrix in [
+        IDENTITY_MATRIX,
+        TURN_90,
+        TURN_180,
+        TURN_270,
+        MIRROR,
+        FLIP,
+        TRANSPOSE,
+        ANTITRANSPOSE,
+        TURN_30,
+        MIRROR_30,
+    ] {
+        std::fs::write(
+            dir.join("video.mp4"),
+            turned(&source, IDENTITY_MATRIX, matrix),
+        )
+        .unwrap();
+        let both = [
+            "-i",
+            "video.mp4",
+            "-i",
+            "tone.mp4",
+            "-c",
+            "copy",
+            "both.mp4",
+        ];
+        oracle(dir, &both);
+        for (input, tracks) in [("video.mp4", 1), ("both.mp4", 2)] {
+            let case = format!("{matrix:?}, {input}");
+            oracle(dir, &["-i", input, "-c", "copy", "theirs.mkv"]);
+            native(dir, &["-i", input, "-c", "copy", "ours.mkv"]);
+            for middle in ["ours.mkv", "theirs.mkv"] {
+                oracle(dir, &["-i", middle, "-c", "copy", "theirs.mp4"]);
+                native(dir, &["-i", middle, "-c", "copy", "ours.mp4"]);
+                let remuxed = Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["remux", "--force", middle, "remuxed.mp4"])
+                    .current_dir(dir)
+                    .output()
+                    .unwrap();
+                assert!(remuxed.status.success(), "{case}, {middle}");
+                let theirs = video_matrix("theirs.mp4");
+                assert_eq!(theirs.1, tracks, "{case}, {middle}");
+                for name in ["ours.mp4", "remuxed.mp4"] {
+                    let mut ours = video_matrix(name);
+                    // A quarter turn moves the picture to the positive quadrant.
+                    if [TURN_90, TURN_180, TURN_270].contains(&matrix) {
+                        ours.0[6..8].fill(0);
+                    }
+                    assert_eq!(ours, theirs, "{case}, {middle}, {name}");
+                }
+                if matrix != TURN_30 && matrix != MIRROR_30 {
+                    assert_eq!(theirs.0, matrix, "{case}, {middle}");
+                }
+                assert_eq!(
+                    shown(dir, "ours.mp4"),
+                    shown(dir, "theirs.mp4"),
+                    "{case}, {middle}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_turned_stereo_or_spherical_track_goes_to_matroska_through_the_fallback() {
+    let scratch = Scratch::new("layout");
+    let dir = &scratch.0;
+    let plain = source(dir);
+    // The movie box is the file's last, so growing it moves no sample.
+    let with_box = |parents: &[&[u8; 4]], kind: &[u8; 4]| {
+        let mut out = plain.clone();
+        let mut from = 0;
+        let mut end = out.len();
+        let starts: Vec<usize> = parents
+            .iter()
+            .map(|parent| {
+                let at = (from..end - 4)
+                    .find(|i| &out[*i..*i + 4] == *parent)
+                    .unwrap()
+                    - 4;
+                let size = u32::from_be_bytes(out[at..at + 4].try_into().unwrap());
+                from = at + 8;
+                end = at + size as usize;
+                at
+            })
+            .collect();
+        for at in starts {
+            let size = u32::from_be_bytes(out[at..at + 4].try_into().unwrap());
+            out[at..at + 4].copy_from_slice(&(size + 32).to_be_bytes());
+        }
+        let mut added = 32u32.to_be_bytes().to_vec();
+        added.extend(kind);
+        added.resize(32, 0);
+        out.splice(end..end, added);
+        out
+    };
+    let entry: &[&[u8; 4]] = &[
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1",
+    ];
+    for (parents, kind, refused) in [
+        (entry, b"st3d", true),
+        (entry, b"sv3d", true),
+        (entry, b"vexu", true),
+        (entry, b"hfov", true),
+        (&entry[..2], b"uuid", true),
+        (entry, b"free", false),
+    ] {
+        let file = with_box(parents, kind);
+        for (track, movie, refused) in [
+            (TURN_90, IDENTITY_MATRIX, refused),
+            (IDENTITY_MATRIX, IDENTITY_MATRIX, false),
+            (IDENTITY_MATRIX, TURN_90, false),
+        ] {
+            std::fs::write(dir.join("in.mp4"), turned(&file, track, movie)).unwrap();
+            let _ = std::fs::remove_file(dir.join("out.mkv"));
+            let done = Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["--strict-safe", "ffmpeg", "-i", "in.mp4", "-c", "copy"])
+                .arg("out.mkv")
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            let case = format!("{}, {track:?}, {movie:?}", kind.escape_ascii());
+            let expected = if refused { 4 } else { 0 };
+            assert_eq!(done.status.code(), Some(expected), "{case}");
+            assert_eq!(dir.join("out.mkv").exists(), !refused, "{case}");
         }
     }
 }

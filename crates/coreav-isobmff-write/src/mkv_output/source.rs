@@ -57,6 +57,7 @@ pub(super) fn isobmff<S: Source>(
         return Err(unsupported("too many Matroska output tracks"));
     }
     let mut tracks = Vec::new();
+    let mut scanned = None;
     let mut budget = coreav_isobmff::Budget::new(limits);
     for &index in selected {
         let t = movie
@@ -79,6 +80,20 @@ pub(super) fn isobmff<S: Source>(
                 "a transformed ISO track in Matroska output, with a replaced picture or a movie \
                  matrix of zeros",
             ));
+        }
+        if t.kind == TrackKind::Video && t.matrix != coreav_isobmff::IDENTITY_MATRIX {
+            if scanned.is_none() {
+                scanned = Some(crate::scan::scan(source, limits).map_err(iso)?);
+            }
+            if scanned
+                .as_ref()
+                .and_then(|file| file.traks.get(t.stream_index))
+                .is_none_or(crate::scan::TrakScan::may_state_a_layout)
+            {
+                return Err(unsupported(
+                    "a transformed ISO track that may be stereo or spherical in Matroska output",
+                ));
+            }
         }
         let d = &t.description;
         if replacement.is_none()

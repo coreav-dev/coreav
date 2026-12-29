@@ -112,6 +112,22 @@ pub(crate) struct TrakScan {
     pub(crate) skipped: Report,
 }
 
+impl TrakScan {
+    /// Whether the track may state a stereo or spherical layout: by a box of
+    /// its sample entry, or by the `uuid` box of Spherical Video V1.
+    pub(crate) fn may_state_a_layout(&self) -> bool {
+        const LAYOUT: [&[u8; 4]; 5] = [b"st3d", b"sv3d", b"vexu", b"hfov", b"uuid"];
+        let skipped = self.skipped.listed.iter().map(|s| &s.header);
+        self.skipped.more != 0
+            || self.entry_children.len() >= MAX_LISTED
+            || self
+                .entry_children
+                .iter()
+                .chain(skipped)
+                .any(|b| LAYOUT.contains(&&b.kind.0))
+    }
+}
+
 /// What the walk found in the file.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FileScan {

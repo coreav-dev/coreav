@@ -139,6 +139,65 @@ fn angle(y: i64, x: i64) -> f64 {
     if y < 0 { -angle } else { angle }
 }
 
+/// The inverse of [`pose`]: the transformation matrix of a picture with this
+/// yaw, pitch and roll, as FFmpeg writes it, without an offset. `None` for
+/// angles that are not a turn or mirror in the picture's plane.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn matrix([yaw, pitch, roll]: [f64; 3]) -> Option<[i32; 9]> {
+    let mirrored = yaw.abs() == 180.0;
+    // Not a number and infinity fail the last comparison.
+    if pitch != 0.0 || !(mirrored || yaw == 0.0) || !(roll.abs() < 1e9) {
+        return None;
+    }
+    let (sin, cos) = sin_cos(roll * core::f64::consts::PI / 180.0);
+    // FFmpeg cuts the fraction of the 16.16 values off.
+    let fixed = |v: f64| (v * 65_536.0) as i32;
+    let (a, b) = if mirrored { (-cos, sin) } else { (cos, -sin) };
+    Some([
+        fixed(a),
+        fixed(b),
+        0,
+        fixed(sin),
+        fixed(cos),
+        0,
+        0,
+        0,
+        0x4000_0000,
+    ])
+}
+
+/// The sine and cosine of `x` radians, below 2^27 quarter turns. Written out
+/// for the same reason as [`angle`].
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn sin_cos(x: f64) -> (f64, f64) {
+    use core::f64::consts::{FRAC_2_PI, FRAC_PI_2};
+    // A quarter turn in two parts. The first has 26 bits, so its product with
+    // the number of quarter turns is exact.
+    let high = f64::from_bits(FRAC_PI_2.to_bits() & !0x7FF_FFFF);
+    let low = (FRAC_PI_2 - high) + 6.123_233_995_736_766e-17;
+    let quarters = (x * FRAC_2_PI + 0.5_f64.copysign(x)) as i64;
+    let count = quarters as f64;
+    let r = (x - count * high) - count * low;
+    // The Taylor series up to r^21 and r^20, with r at most 45 degrees.
+    let r2 = r * r;
+    let series = |first: u32| {
+        (0..9).rev().fold(0.0, |sum, k| {
+            let n = f64::from(2 * k + first);
+            (1.0 - r2 * sum) / (n * (n + 1.0))
+        })
+    };
+    let sin = r - r * r2 * series(2);
+    let half = 0.5 * r2;
+    let near = 1.0 - half;
+    let cos = near + ((1.0 - near) - half + half * r2 * series(3));
+    match quarters.rem_euclid(4) {
+        0 => (sin, cos),
+        1 => (cos, -sin),
+        2 => (-sin, -cos),
+        _ => (-cos, sin),
+    }
+}
+
 pub(super) fn description(
     codec: CodecId,
     size: Option<(u32, u32)>,
@@ -418,6 +477,80 @@ mod tests {
             (-5, 0, -90.0),
         ] {
             assert_eq!(angle(y, x), exact);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn poses_give_the_matrix_of_the_sine_and_cosine() {
+        const W: i32 = 0x4000_0000;
+        let steps = (-7200..=7200).map(|step| f64::from(step) / 10.0);
+        let others = [
+            1e-5,
+            -1e-9,
+            29.999_930_435_999_335,
+            123_456.789,
+            -1e7,
+            9.9e8,
+        ];
+        for roll in steps.chain(others) {
+            let (sin, cos) = (roll * core::f64::consts::PI / 180.0).sin_cos();
+            let (ours, theirs) = (sin_cos(roll * core::f64::consts::PI / 180.0), (sin, cos));
+            assert!(
+                (ours.0 - theirs.0).abs() < 3e-16,
+                "{roll}: {ours:?} {theirs:?}"
+            );
+            assert!(
+                (ours.1 - theirs.1).abs() < 3e-16,
+                "{roll}: {ours:?} {theirs:?}"
+            );
+            let fixed = |v: f64| (v * 65_536.0) as i32;
+            let (a, b, c, d) = (fixed(cos), fixed(-sin), fixed(sin), fixed(cos));
+            assert_eq!(
+                matrix([0.0, 0.0, roll]),
+                Some([a, b, 0, c, d, 0, 0, 0, W]),
+                "{roll}"
+            );
+            for yaw in [180.0, -180.0] {
+                assert_eq!(
+                    matrix([yaw, 0.0, roll]),
+                    Some([-a, -b, 0, c, d, 0, 0, 0, W]),
+                    "{roll}"
+                );
+            }
+        }
+        for angles in [
+            [90.0, 0.0, 0.0],
+            [179.0, 0.0, 90.0],
+            [0.0, 5.0, 90.0],
+            [180.0, 180.0, 0.0],
+            [0.0, 0.0, 1e9],
+            [0.0, 0.0, f64::NAN],
+            [180.0, 0.0, f64::INFINITY],
+            [f64::NAN, 0.0, 90.0],
+            [0.0, f64::NAN, 90.0],
+        ] {
+            assert_eq!(matrix(angles), None, "{angles:?}");
+        }
+    }
+
+    #[test]
+    fn a_matrix_survives_as_a_pose() {
+        const ONE: i32 = 0x1_0000;
+        const W: i32 = 0x4000_0000;
+        for (a, b, c, d) in [
+            (ONE, 0, 0, ONE),
+            (0, ONE, -ONE, 0),
+            (-ONE, 0, 0, -ONE),
+            (0, -ONE, ONE, 0),
+            (-ONE, 0, 0, ONE),
+            (ONE, 0, 0, -ONE),
+            (0, ONE, ONE, 0),
+            (0, -ONE, -ONE, 0),
+        ] {
+            let stated = [a, b, 0, c, d, 0, 0, 0, W];
+            let Pose { yaw, roll } = pose(&stated);
+            assert_eq!(matrix([yaw, 0.0, roll]), Some(stated));
         }
     }
 

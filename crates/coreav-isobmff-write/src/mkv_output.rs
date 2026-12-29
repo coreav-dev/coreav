@@ -5,6 +5,8 @@ mod source;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use config::matrix;
+
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
