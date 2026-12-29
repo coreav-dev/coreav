@@ -467,8 +467,10 @@ that expose CoreAV limitations. They do not mask differences in
   so some lengths differ.
 - **Read intervals in Matroska files with times below 0.** FFmpeg gives the
   first pictures of some such files no time, or a time 1 ms off the stored
-  one, so an interval such as `%+0.2` can end one packet earlier or later
-  than in CoreAV, which counts from the stored times.
+  one, and counts an interval such as `%+0.2` from a later start. CoreAV
+  counts from the stored times, so its interval ends earlier: by 7 to 11
+  packets where the times start up to 50 ms below 0, and by more where they
+  start further below.
 - **Estimated base frame rates.** An irregular timestamp sequence need
   not have one base frame rate. CoreAV estimates it from a bounded decode
   timestamp window, using the signalled clock when no standard rate fits.
