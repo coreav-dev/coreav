@@ -1022,9 +1022,12 @@ documented syntax:
   succeeds, the errors its decoder reported are printed as warnings, at
   `error` and the levels above it, as `ffmpeg` prints them: up to 5 lines
   for the whole command, then the number of the rest (`decode.md`, "The
-  FFmpeg fallback"). Outputs that report the same count once. `ffmpeg`
-  can print one twice, because it decodes the start of a file once more to
-  probe it. Packets a seek skips are not decoded, so theirs are not printed.
+  FFmpeg fallback"). An error that several outputs report counts once, and
+  the total is that of the output with the most errors, or the number of
+  different lines known where that is higher. FFmpeg's threads can write into
+  each other's lines, so a line can be missing in some runs of either program.
+  `ffmpeg` can print one twice, because it decodes the start of a file once
+  more to probe it. Packets a seek skips are not decoded, so theirs are not printed.
 
 ### Refusal and exit codes
 
