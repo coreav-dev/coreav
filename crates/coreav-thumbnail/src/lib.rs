@@ -58,7 +58,7 @@ use coreav_decode::{
     Backend, Codec, CodecConfig, ConfigKind, Decoder, DecoderInfo, Packet, Policy, Skipped,
     StreamConfig,
 };
-use coreav_frame::{ChromaUpsampling, Filter, Frame, FrameError, Picture};
+use coreav_frame::{ChromaUpsampling, Filter, Frame, FrameError, Orientation, Picture};
 use coreav_isobmff::{PlanningBudget, Rational, Source};
 
 pub use bmp::encode as encode_bmp;
@@ -312,9 +312,8 @@ pub(crate) struct Plan {
     pub warnings: Vec<String>,
     pub stream_index: usize,
     pub stream: StreamConfig,
-    pub quarter_turns: u8,
-    /// The container asks for more than those turns.
-    pub otherwise_shown: bool,
+    /// As [`VideoStream::orientation`].
+    pub orientation: Option<Orientation>,
     /// The width and height of a pixel, when pixels are not square.
     pub pixel_aspect: Option<(u64, u64)>,
     /// The file's start time in seconds.
@@ -608,11 +607,10 @@ pub struct VideoStream {
     pub stream: StreamConfig,
     /// The width and height of a pixel, when the container states one.
     pub pixel_aspect: Option<(u64, u64)>,
-    /// Quarter turns counterclockwise the container asks for at display.
-    pub quarter_turns: u8,
-    /// The container asks to show the picture in a way that
-    /// `quarter_turns` leaves out: mirrored, at another angle or scaled.
-    pub otherwise_shown: bool,
+    /// How the container asks to show the pictures: the track and movie
+    /// matrices of an MP4 file, or a Matroska track's projection. `None` for
+    /// an angle that isn't a quarter turn.
+    pub orientation: Option<Orientation>,
     /// Seconds per unit of the timestamps: `1 / timescale` (MP4), or
     /// `TimestampScale` nanoseconds (Matroska).
     pub time_base: Rational,
@@ -749,8 +747,7 @@ pub fn video_stream<S: Source>(
         stream_index: plan.stream_index,
         stream: plan.stream,
         pixel_aspect: plan.pixel_aspect,
-        quarter_turns: plan.quarter_turns,
-        otherwise_shown: plan.otherwise_shown,
+        orientation: plan.orientation,
         time_base: plan.time_base,
         presentation,
         packets,
@@ -815,7 +812,7 @@ pub(crate) struct Prepared {
 
 #[derive(Clone, Copy)]
 struct DisplayGeometry {
-    quarter_turns: u8,
+    orientation: Orientation,
     pixel_aspect: Option<(u64, u64)>,
 }
 
@@ -854,7 +851,7 @@ impl Prepared {
         Ok(DecodedThumbnail {
             frame,
             display: DisplayGeometry {
-                quarter_turns: plan.quarter_turns,
+                orientation: plan.orientation.unwrap_or_default(),
                 pixel_aspect: plan.pixel_aspect,
             },
             stream_index: plan.stream_index,
@@ -1480,7 +1477,7 @@ fn render_profile(
         Some((h, v)) if h > 0 && v > 0 && h != v => (scale(pw, h, v).max(1), ph),
         _ => (pw, ph),
     };
-    let turned = display.quarter_turns % 2 == 1;
+    let turned = display.orientation.swaps_sides();
     let (vw, vh) = if turned { (dh, dw) } else { (dw, dh) };
     let requested = match (options.width, options.height) {
         (None, None) if bounded => (Some(320), None),
@@ -1524,8 +1521,7 @@ fn render_profile(
             picture.resize_to_rgb(width, height, options.filter, &frame.color, options.chroma)
         }
     };
-    let turns = display.quarter_turns % 4;
-    if turns == 0 {
+    if display.orientation.is_upright() {
         return Ok(resize(&picture, tw, th)?);
     }
     // Turn the decoded picture first, as FFmpeg's autorotation does, so
@@ -1535,7 +1531,7 @@ fn render_profile(
     // siting describes the picture as decoded, not turned.
     let turn_first = options.chroma != ChromaUpsampling::Full;
     let rotated = if turn_first {
-        picture.rotate(turns)
+        picture.oriented(display.orientation)
     } else {
         Err(FrameError::Unsupported("convert first"))
     };
@@ -1544,7 +1540,7 @@ fn render_profile(
         Err(FrameError::Unsupported(_)) => {
             let (rw, rh) = if turned { (th, tw) } else { (tw, th) };
             let rgb = resize(&picture, rw, rh)?;
-            Ok(rgb.rotate(turns)?)
+            Ok(rgb.oriented(display.orientation)?)
         }
         Err(e) => Err(e.into()),
     }
@@ -1735,8 +1731,7 @@ mod skip_tests {
             warnings: vec!["retained warning".into()],
             stream_index: 3,
             stream: StreamConfig::new(Codec::H264),
-            quarter_turns: 1,
-            otherwise_shown: false,
+            orientation: Some(Orientation::clockwise(1)),
             pixel_aspect: Some((2, 1)),
             start: Rational::from_int(5),
             samples: (0..6)
@@ -1878,7 +1873,7 @@ mod skip_tests {
         for turns in 0..4 {
             for aspect in [None, Some((2, 1)), Some((1, 2))] {
                 let mut plan = preparation_plan();
-                plan.quarter_turns = turns;
+                plan.orientation = Some(Orientation::clockwise(turns));
                 plan.pixel_aspect = aspect;
                 let options = ThumbnailOptions::at(Rational::from_int(0));
                 let backend = Recorder(Arc::new(Mutex::new(Vec::new())));
@@ -2018,8 +2013,7 @@ mod skip_tests {
                 }),
                 ..StreamConfig::new(Codec::Hevc)
             },
-            quarter_turns: 0,
-            otherwise_shown: false,
+            orientation: Some(Orientation::UPRIGHT),
             pixel_aspect: None,
             start: Rational::from_int(0),
             samples: Vec::new(),
@@ -2334,8 +2328,7 @@ mod skip_tests {
                 }),
                 ..StreamConfig::new(Codec::Hevc)
             },
-            quarter_turns: 0,
-            otherwise_shown: false,
+            orientation: Some(Orientation::UPRIGHT),
             pixel_aspect: None,
             start: Rational::from_int(0),
             samples: Vec::new(),

@@ -597,32 +597,121 @@ fn unavailable_decoders_refuse_before_output_and_allow_normal_fallback() {
     assert!(f.dir.join("normal.png").is_file());
 }
 
+/// `plain`, an MP4 file of one track, with the matrices of its track and
+/// movie headers (ISO/IEC 14496-12 6.2.2).
+fn placed(plain: &[u8], track: [i32; 9], movie: [i32; 9]) -> Vec<u8> {
+    let mut out = plain.to_vec();
+    for (kind, matrix, at) in [(b"tkhd", track, 44), (b"mvhd", movie, 40)] {
+        let header = out.windows(4).position(|w| w == kind).unwrap();
+        assert_eq!(out[header + 4], 0, "version");
+        for (i, value) in matrix.iter().enumerate() {
+            let at = header + at + 4 * i;
+            out[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+    out
+}
+
+/// A matrix whose linear part is `[a, b, c, d]` 65,536ths.
+fn matrix([a, b, c, d]: [i32; 4]) -> [i32; 9] {
+    [a, b, 0, c, d, 0, 0, 0, 0x4000_0000]
+}
+
+const ONE: i32 = 0x1_0000;
+const UPRIGHT: [i32; 4] = [ONE, 0, 0, ONE];
+const TURN_90: [i32; 4] = [0, ONE, -ONE, 0];
+const MIRROR: [i32; 4] = [-ONE, 0, 0, ONE];
+const TRANSPOSE: [i32; 4] = [0, ONE, ONE, 0];
+
 #[test]
-fn y4m_refuses_autorotation_that_would_misstate_chroma_siting() {
-    let Some(mut f) = fixture("rotation") else {
+fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
+    let Some(mut f) = fixture("orientations") else {
         return;
     };
-    let input = f.dir.join("turned.mp4");
-    checked(
-        Command::new(f.oracle.ffmpeg())
-            .args(["-v", "error", "-display_rotation:v:0", "180", "-i"])
-            .arg(&f.input)
-            .args(["-c", "copy"])
-            .arg(&input),
-    );
-    f.input = input;
-    assert_eq!(f.coreav(&[], "turned.y4m").status.code(), Some(4));
-    assert!(!f.dir.join("turned.y4m").exists());
-    checked(
-        Command::new(env!("CARGO_BIN_EXE_coreav"))
-            .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
-            .arg(&f.input)
-            .arg(f.dir.join("unturned.y4m")),
-    );
-    assert_eq!(
-        f.decode("unturned.y4m", "yuv420p"),
-        f.decode("input.mp4", "yuv420p")
-    );
+    let plain = std::fs::read(&f.input).unwrap();
+    let stored = f.decode("input.mp4", "yuv420p");
+    let half = |[a, b, c, d]: [i32; 4]| [a / 2, b / 2, c / 2, d / 2];
+    let mut seen = Vec::new();
+    for (name, track, movie) in [
+        ("upright", UPRIGHT, UPRIGHT),
+        ("90", TURN_90, UPRIGHT),
+        ("180", [-ONE, 0, 0, -ONE], UPRIGHT),
+        ("270", [0, -ONE, ONE, 0], UPRIGHT),
+        ("mirror", MIRROR, UPRIGHT),
+        ("flip", [ONE, 0, 0, -ONE], UPRIGHT),
+        ("transpose", TRANSPOSE, UPRIGHT),
+        ("antitranspose", [0, -ONE, -ONE, 0], UPRIGHT),
+        ("scaled-90", half(TURN_90), UPRIGHT),
+        ("movie-90", UPRIGHT, TURN_90),
+        ("movie-mirror", UPRIGHT, MIRROR),
+        ("both", TURN_90, MIRROR),
+        ("back", TURN_90, [0, -ONE, ONE, 0]),
+    ] {
+        f.input = f.dir.join(format!("{name}.mp4"));
+        std::fs::write(&f.input, placed(&plain, matrix(track), matrix(movie))).unwrap();
+        let mut inputs = vec![f.input.clone()];
+        if movie == UPRIGHT && name != "scaled-90" {
+            inputs.push(f.dir.join(format!("{name}-matroska.mkv")));
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-i"])
+                    .arg(&f.input)
+                    .args(["-c", "copy"])
+                    .arg(&inputs[1]),
+            );
+        }
+        for input in inputs {
+            f.input = input;
+            let label = f.input.file_name().unwrap().to_str().unwrap().to_owned();
+            let reference = f.decode(&label, "yuv420p");
+            assert_eq!(reference.len(), stored.len());
+            assert!(
+                f.success(&["-f", "rawvideo"], "-") == reference,
+                "{label}: raw"
+            );
+            let y4m = format!("{label}.y4m");
+            f.success(&[], &y4m);
+            assert!(f.decode(&y4m, "yuv420p") == reference, "{label}: Y4M");
+            let expected = format!("{label}-reference.y4m");
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-i"])
+                    .arg(&f.input)
+                    .arg(f.dir.join(&expected)),
+            );
+            let (ours, theirs) = (f.fields(&y4m), f.fields(&expected));
+            for field in ["width", "height", "chroma_location"] {
+                let of = |fields: &serde_json::Value| fields["streams"][0][field].clone();
+                assert_eq!(of(&ours), of(&theirs), "{label}: {field}");
+            }
+            check_raw_colours(&f, &[], 10);
+            let bmp = format!("{label}-%d.bmp");
+            f.success(&["-frames:v", "1"], &bmp.replace("%d", "1"));
+            let theirs = checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-i"])
+                    .arg(&f.input)
+                    .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]),
+            );
+            let ours = f.decode(&bmp.replace("%d", "1"), "rgb24");
+            assert!(furthest(&ours, &theirs) <= COLOUR_ROUNDING, "{label}: BMP");
+            let kept = checked(
+                Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
+                    .arg(&f.input)
+                    .args(["-f", "rawvideo", "-"]),
+            );
+            assert!(kept == stored, "{label}: -noautorotate");
+            if input_is_track_alone(&label) && !seen.contains(&reference) {
+                seen.push(reference);
+            }
+        }
+    }
+    assert_eq!(seen.len(), 8, "each orientation gives other samples");
+}
+
+fn input_is_track_alone(label: &str) -> bool {
+    label.ends_with(".mp4") && !label.starts_with("movie")
 }
 
 /// The seconds a decoder's packets may take that give no picture. Each run of
@@ -2329,8 +2418,8 @@ fn check_left_to_ffmpeg(f: &Fixture, args: &[&str]) {
 }
 
 #[test]
-fn raw_colours_of_mirrored_video_are_left_to_the_fallback() {
-    let Some(mut f) = fixture("raw-colour-mirrors") else {
+fn raw_colours_at_other_angles_are_left_to_the_fallback() {
+    let Some(mut f) = fixture("raw-colour-angles") else {
         return;
     };
     let plain = f.input.clone();
@@ -2351,13 +2440,11 @@ fn raw_colours_of_mirrored_video_are_left_to_the_fallback() {
     };
     let mut inputs = Vec::new();
     for (name, options) in [
-        ("hflip", &["-display_hflip:v:0"][..]),
-        ("vflip", &["-display_vflip:v:0"]),
-        ("45", &["-display_rotation:v:0", "45"]),
+        ("45", &["-display_rotation:v:0", "45"][..]),
         ("2", &["-display_rotation:v:0", "2"]),
         (
-            "90h",
-            &["-display_rotation:v:0", "90", "-display_hflip:v:0"],
+            "45h",
+            &["-display_rotation:v:0", "45", "-display_hflip:v:0"],
         ),
     ] {
         for container in ["mp4", "mkv"] {
@@ -2369,12 +2456,9 @@ fn raw_colours_of_mirrored_video_are_left_to_the_fallback() {
         inputs.push(copy(&[], &format!("{name}.mp4"), &["-bsf:v", &filter]));
     }
     // The movie's own matrix applies after the track's.
-    let mut movie = std::fs::read(&plain).unwrap();
-    let mvhd = movie.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
-    assert_eq!(movie[mvhd], 0);
-    let matrix = mvhd + 36;
-    assert_eq!(movie[matrix..matrix + 4], 0x1_0000i32.to_be_bytes());
-    movie[matrix..matrix + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
+    let angle = [46_341, 46_341, -46_341, 46_341];
+    let movie = std::fs::read(&plain).unwrap();
+    let movie = placed(&movie, matrix(TURN_90), matrix(angle));
     inputs.push(f.dir.join("movie.mp4"));
     std::fs::write(inputs.last().unwrap(), movie).unwrap();
     for input in inputs {

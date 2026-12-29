@@ -1,4 +1,4 @@
-//! Frame operations on CPU pictures: crop, rotate, resize, conversion to
+//! Frame operations on CPU pictures: crop, resize, conversion to
 //! RGB and the thumbnail path that resizes and converts in one pass.
 
 use crate::color::{Levels, Lookup, Matrix, row_to_rgb8};
@@ -59,56 +59,6 @@ impl Picture {
                     .ok_or(FrameError::InvalidGeometry("crop outside the plane"))?;
                 if let Some(dst) = out.row_mut(plane, y) {
                     dst.copy_from_slice(src);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Turns the picture clockwise by `quarter_turns` × 90°. A quarter or
-    /// three-quarter turn of a 4:2:2 picture would give 4:4:0, which the
-    /// frame model has no format for; convert it first.
-    pub fn rotate(&self, quarter_turns: u8) -> Result<Picture, FrameError> {
-        let turns = quarter_turns % 4;
-        let format = self.format();
-        if turns % 2 == 1 && format.chroma() == Some(crate::Chroma::Cs422) {
-            return Err(FrameError::Unsupported(
-                "a quarter turn of 4:2:2 has no pixel format",
-            ));
-        }
-        let (w, h) = if turns % 2 == 1 {
-            (self.height(), self.width())
-        } else {
-            (self.width(), self.height())
-        };
-        let mut out = Picture::zeroed(w, h, format)?;
-        for plane in 0..format.plane_count() {
-            let element = format.element_bytes(plane);
-            let (sw, sh) = format
-                .plane_size(plane, self.width(), self.height())
-                .ok_or(FrameError::InvalidGeometry("no such plane"))?;
-            let (sw, sh) = (to_usize(sw)?, to_usize(sh)?);
-            let (dw, dh) = format
-                .plane_size(plane, w, h)
-                .ok_or(FrameError::InvalidGeometry("no such plane"))?;
-            let (dw, dh) = (to_usize(dw)?, to_usize(dh)?);
-            for dy in 0..dh {
-                let Some(dst) = out.row_mut(plane, dy) else {
-                    continue;
-                };
-                for (dx, d) in dst.chunks_exact_mut(element).take(dw).enumerate() {
-                    // Source element shown at (dx, dy) after the turn.
-                    let (x, y) = match turns {
-                        0 => (dx, dy),
-                        1 => (dy, sh.saturating_sub(1 + dx)),
-                        2 => (sw.saturating_sub(1 + dx), sh.saturating_sub(1 + dy)),
-                        _ => (sw.saturating_sub(1 + dy), dx),
-                    };
-                    let s = self
-                        .row(plane, y)
-                        .and_then(|r| r.get(x * element..(x + 1) * element))
-                        .ok_or(FrameError::InvalidGeometry("rotation outside the plane"))?;
-                    d.copy_from_slice(s);
                 }
             }
         }

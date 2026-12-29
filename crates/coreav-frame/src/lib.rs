@@ -5,7 +5,7 @@
 //! pixels, in CPU memory ([`Picture`]) or CUDA device memory
 //! ([`CudaPicture`]). A [`Picture`] is checked against its format and size
 //! when it is built, so the operations ([`Picture::crop`],
-//! [`Picture::rotate`], [`Picture::resize`], [`Picture::resize_with`],
+//! [`Picture::oriented`], [`Picture::resize`], [`Picture::resize_with`],
 //! [`Picture::to_rgb`], [`Picture::resize_to_rgb`]) never read or write
 //! outside a plane; bad arguments give a [`FrameError`], never a panic.
 //!
@@ -32,6 +32,7 @@ mod error;
 mod format;
 mod frame;
 mod ops;
+mod orientation;
 mod picture;
 mod resample;
 mod rgb;
@@ -43,5 +44,6 @@ pub use frame::{
     CudaPicture, DeviceMemory, DevicePlane, Frame, Pixels, SharedMemory, SharedPicture,
 };
 pub use ops::{ChromaSiting, ChromaUpsampling, Rect};
+pub use orientation::Orientation;
 pub use picture::{Picture, PictureRecycler, Plane};
 pub use resample::Filter;

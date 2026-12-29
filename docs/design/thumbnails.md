@@ -90,8 +90,9 @@ without an edit list).
   warning in the summary; the probe keeps reporting them as stored.
   Presentation times near 2^32 ticks cannot place a frame.
 
-**Size and orientation.** The frame is turned by the track's rotation
-(MP4 matrix, Matroska projection), and pixels are made square using the
+**Size and orientation.** The frame is turned and mirrored as the file
+asks (MP4 track and movie matrices, Matroska projection;
+[frame-output.md](frame-output.md)), and pixels are made square using the
 pixel aspect ratio (`pasp`, Matroska display size): the display size.
 `--width` alone keeps the display aspect ratio, `--height` alone too,
 both give exactly that size, neither gives the display size. A computed
@@ -323,7 +324,8 @@ returning an error rather than indexing outside a plane:
 
 - `crop(rect)`: keeps a rectangle; on subsampled formats its edges must
   fall on chroma samples.
-- `rotate(quarter_turns)`: 90°, 180° or 270° clockwise.
+- `oriented(orientation)`: quarter turns and mirrors; `rotate(quarter_turns)`
+  turns 90°, 180° or 270° clockwise.
 - `resize(width, height, filter, chroma_location)`: each plane to its
   share of the new size, chroma from its signalled siting (left when
   unknown).

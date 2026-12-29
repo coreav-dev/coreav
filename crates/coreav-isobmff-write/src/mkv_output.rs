@@ -379,20 +379,25 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     let mut replacement_headers = Vec::new();
     if let Some(v) = &replacements.video {
         metadata.track(v.sample_entry.len(), 3, 0, 0)?;
-        replacement_headers.push((
-            v.stream_index,
-            config::replacement(v.sample_entry, false, options.unknown_shape)?,
-        ));
+        replacement_headers.push(source::Replaced {
+            index: v.stream_index,
+            header: config::replacement(v.sample_entry, false, options.unknown_shape)?,
+            turned: v.turned,
+        });
     }
     if let Some(a) = &replacements.audio {
         if replacement_headers
             .iter()
-            .any(|(i, _)| *i == a.stream_index)
+            .any(|replaced| replaced.index == a.stream_index)
         {
             return Err(unsupported("one stream cannot have two replacements"));
         }
         metadata.track(a.sample_entry.len(), 3, 0, 0)?;
-        replacement_headers.push((a.stream_index, config::entry(a.sample_entry, true)?));
+        replacement_headers.push(source::Replaced {
+            index: a.stream_index,
+            header: config::entry(a.sample_entry, true)?,
+            turned: false,
+        });
     }
     let mut held = Held::default();
     let mut tracks = if options.matroska_source {
@@ -420,7 +425,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
     };
     if replacement_headers
         .iter()
-        .any(|(index, _)| !tracks.iter().any(|t| t.index == *index))
+        .any(|replaced| !tracks.iter().any(|t| t.index == replaced.index))
     {
         return Err(unsupported(
             "a replacement names an unselected source stream",

@@ -2,11 +2,11 @@
 //! and their presentation times after the edit list.
 
 use coreav_decode::{Codec, CodecConfig, ConfigKind, StreamConfig};
-use coreav_frame::{ChromaLocation, ColorInfo};
+use coreav_frame::{ChromaLocation, ColorInfo, Orientation};
 use coreav_isobmff::access::{AccessFormat, read_frame_access_with_planning};
 use coreav_isobmff::{
-    Allowlist, Budget, Color, EditList, IDENTITY_MATRIX, Limits, Movie, Packet, PlanningBudget,
-    Rational, SampleDescription, Source, Track, TrackKind, probe,
+    Allowlist, Budget, Color, EditList, Limits, Movie, Packet, PlanningBudget, Rational,
+    SampleDescription, Source, Track, TrackKind, probe,
 };
 
 use crate::select::Sample;
@@ -221,10 +221,6 @@ pub(crate) fn plan<S: Source>(
     let pixel_aspect = description
         .pixel_aspect
         .map(|(h, v)| (u64::from(h), u64::from(v)));
-    let quarter_turns = match track.rotation {
-        Some(degrees) => u8::try_from((degrees / 90) % 4).unwrap_or(0),
-        None => 0,
-    };
     let mut warnings = Vec::new();
     if listing.wrapped {
         let text = crate::copy(
@@ -244,8 +240,7 @@ pub(crate) fn plan<S: Source>(
         warnings,
         stream_index: track.stream_index,
         stream,
-        quarter_turns,
-        otherwise_shown: track.rotation.is_none() || movie.matrix != IDENTITY_MATRIX,
+        orientation: Orientation::from_matrix(&track.display_matrix),
         pixel_aspect,
         start,
         samples: listing.samples,

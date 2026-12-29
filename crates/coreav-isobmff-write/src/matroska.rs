@@ -880,6 +880,11 @@ fn remux<S: Source, R: Source, W: Write>(
             .filter(|_| plan.replaced == Some(Replaced::Audio));
         let header = TrackHeader {
             media: match (plan.media, replaced) {
+                (Media::Video, Some(r)) if r.turned => TrackMedia::Video {
+                    matrix: coreav_isobmff::IDENTITY_MATRIX,
+                    width: r.width,
+                    height: r.height,
+                },
                 (Media::Video, Some(r)) => turned_media(track, r.width, r.height),
                 (Media::Video, None) => video_media(track),
                 (Media::Audio, _) => TrackMedia::Audio { volume: 0x0100 },

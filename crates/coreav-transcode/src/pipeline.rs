@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use coreav_decode::{Backend, BackendKind, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
-use coreav_frame::{ChromaSiting, ColorInfo, Filter, Frame, PixelFormat, Pixels, Rect};
+use coreav_frame::{
+    ChromaSiting, ColorInfo, Filter, Frame, Orientation, PixelFormat, Pixels, Rect,
+};
 use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
@@ -265,6 +267,11 @@ pub struct TranscodeOptions {
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
     pub crop: Option<Rect>,
+    /// Encode the pictures turned and mirrored as the source's container
+    /// shows them, instead of keeping its rotation in the output. H.264
+    /// output only. Pictures shown at an angle that isn't a quarter turn are
+    /// encoded as stored, and the output states no rotation.
+    pub turn: bool,
     /// The size asked for without a scaler. Where the container states it for
     /// an H.264 source, the frames are cut to it ([`VideoStream::cut`]).
     pub asked_size: Option<(u32, u32)>,
@@ -370,6 +377,7 @@ impl Default for TranscodeOptions {
             constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
+            turn: false,
             asked_size: None,
             pixel_format: None,
             frame_size: None,
@@ -780,6 +788,16 @@ fn execute<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
+    if options.turn && !matches!(mode, VideoMode::H264) {
+        return Err(unsupported("turned pictures for an AV1 encoder"));
+    }
+    let orientation = match video.orientation {
+        Some(orientation) if options.turn => orientation,
+        _ => Orientation::UPRIGHT,
+    };
+    if orientation.swaps_sides() {
+        video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
+    }
     let repeats = match &options.numbered {
         Some(_) if kind != SourceKind::Matroska || !matches!(mode, VideoMode::H264) => {
             return Err(unsupported(
@@ -1039,6 +1057,7 @@ fn execute<S: Source, W: Write>(
     let native = opened.decoder.info().backend == BackendKind::Native;
     let asked = options
         .asked_size
+        .filter(|_| !orientation.swaps_sides())
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
     let decoder = video.cut(&mut source, opened.decoder, asked);
     #[cfg(not(feature = "av1-measurement"))]
@@ -1078,6 +1097,7 @@ fn execute<S: Source, W: Write>(
             timecodes: timecodes.as_ref().map(|t| t.path.clone()),
             options,
             video: &video,
+            orientation,
             keep: part.then_some(presented.times.len()),
             presented,
             frame_rate,
@@ -1186,6 +1206,7 @@ fn execute<S: Source, W: Write>(
         sample_entry: &completed.sample_entry,
         width: completed.presentation_size.0,
         height: completed.presentation_size.1,
+        turned: options.turn,
         samples: &completed.samples,
         last_duration: completed.last_duration,
         own_timeline: (part && clock.is_none()).then_some(match options.start {
@@ -2222,6 +2243,8 @@ impl H264Encoder {
 struct Run<'a> {
     options: &'a TranscodeOptions,
     video: &'a VideoStream,
+    /// How the decoded pictures are turned before the encoder.
+    orientation: Orientation,
     /// With an output limit: the frames it keeps, the first of
     /// `presented`'s times.
     keep: Option<usize>,
@@ -2436,6 +2459,12 @@ impl Run<'_> {
                 pixels => pixels,
             },
         };
+        let pixels = if self.orientation.is_upright() {
+            pixels
+        } else {
+            let picture = pixels.into_cpu().map_err(frame_error)?;
+            Pixels::Cpu(picture.oriented(self.orientation).map_err(frame_error)?)
+        };
         let decoded = Frame { pixels, ..frame };
         #[cfg(feature = "h264-native")]
         if self.options.native_h264.is_some() {
@@ -2599,7 +2628,13 @@ impl Run<'_> {
             ));
         }
         let (width, height) = (frame.width(), frame.height());
-        if (self.options.frame_size).is_some_and(|wanted| wanted != (width, height)) {
+        // A size asked for is that of the turned picture.
+        let turned_to = (self.options.frame_size.or(self.options.asked_size))
+            .filter(|_| self.orientation.swaps_sides())
+            .filter(|asked| *asked != (width, height));
+        if turned_to.is_none()
+            && (self.options.frame_size).is_some_and(|wanted| wanted != (width, height))
+        {
             return Err(unsupported(
                 "the frames decode to another size than the one asked for, and are not resized",
             ));
@@ -2612,7 +2647,8 @@ impl Run<'_> {
                     unsupported(format!("--scale gives no valid size for {width}x{height}"))
                 })
             })
-            .transpose()?;
+            .transpose()?
+            .or(turned_to);
         let (out_w, out_h) = if let Some(crop) = self.options.crop {
             if frame.format() != PixelFormat::YUV420P {
                 return Err(unsupported("cropping needs planar 8-bit 4:2:0 frames"));
@@ -2643,6 +2679,11 @@ impl Run<'_> {
             PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
             PixelShape::Stream(shape) => shape
                 .map(|(h, v)| {
+                    let (h, v) = if self.orientation.swaps_sides() {
+                        (v, h)
+                    } else {
+                        (h, v)
+                    };
                     let shape = Some((u64::from(h), u64::from(v)));
                     sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
                 })

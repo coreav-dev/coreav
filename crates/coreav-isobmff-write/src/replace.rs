@@ -70,6 +70,9 @@ pub struct Replacement<'a, R> {
     pub width: u32,
     /// The track header's presentation height, 16.16 fixed point.
     pub height: u32,
+    /// The samples show the pictures as the source's rotation turns them, so
+    /// the output states none. Otherwise it keeps the source's.
+    pub turned: bool,
     /// The samples, in decode order; at least one.
     pub samples: &'a [ReplacementSample],
     /// Duration of the last sample (in decode order), in the units of the

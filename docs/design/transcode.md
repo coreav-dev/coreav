@@ -459,9 +459,11 @@ same rule (`decode.md`, "The FFmpeg fallback").
   first frame's filling what it leaves unknown. The `colr` box (`nclx`)
   says the same: written when a code point is known, unknown ones as 2
   (unspecified), without primaries 22, which the VUI cannot carry either.
-- **Orientation.** Frames are encoded as decoded, and the source track's
-  matrix is kept: the rotation stays metadata, as `ffmpeg -noautorotate`
-  does, instead of a turn of every frame.
+- **Orientation.** `coreav transcode` encodes frames as decoded and keeps
+  the source's matrix, the track header's multiplied by the movie header's:
+  the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav
+  ffmpeg` turns the frames instead (`TranscodeOptions::turn`,
+  "Autorotation" below).
 - **Which frames.** Every frame the source presents, in presentation
   order: frames the source's edit list does not present are decoded as
   references and not encoded. Edit lists of the simple model (at most one
@@ -2343,7 +2345,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-movflags +faststart`, `faststart` | nothing: the movie box is always first |
 | `-f mp4`, an output named `.mp4` | the output container |
 | `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
-| `-noautorotate` before the input | rotation kept as metadata, which this pipeline always does |
+| `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::turn`) |
 | `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps |
 
 FFmpeg's defaults, where the command leaves them, are this pipeline's:
@@ -2351,15 +2353,18 @@ CRF 23 and `medium`. Where FFmpeg's behaviour differs from this
 pipeline's, the command is refused where the difference would change the
 output, before the encoder starts:
 
-- **Autorotation.** Without `-noautorotate`, FFmpeg applies a track's matrix
-  to the frames and writes the identity; this pipeline keeps the matrix
-  and the frames as they are. A source whose MP4 track matrix is not the
-  identity is refused without `-noautorotate`, whatever the matrix (a quarter
-  turn, −45°, a mirror). With `-noautorotate` both write the source's matrix
-  unchanged (checked on the pinned FFmpeg as a black box at −45°, 90° and
-  180°, also with `-s`), except a matrix that translates or projects,
-  which is refused either way, as is a Matroska track with a projection
-  or a pose other than zero.
+- **Autorotation.** Without `-noautorotate`, FFmpeg turns and mirrors the
+  frames as the source asks and writes no rotation, and so does this
+  pipeline (`Orientation` in [frame-output.md](frame-output.md)). The turn
+  comes before a crop or a scale, `-s` names the size of the turned frames,
+  and a quarter turn also swaps the two terms of the pixel shape. FFmpeg
+  applies any other angle with its `rotate` filter: a track that states one
+  is refused, and one stated by the movie header alone is left out, frames
+  and matrix. A turned track beside a movie matrix of zeros is refused too.
+  With `-noautorotate` both write the source's matrix, translation and
+  projection included, or its Matroska projection. A Matroska source with a
+  pose other than zero is then refused, and one with a projection other than
+  a rectangle always is.
 - **Constant rate.** Of a source in MP4 or MOV: without
   `-fps_mode passthrough`, FFmpeg writes MP4 at
   a constant rate and duplicates or drops frames to keep it (`vfr.mp4`:

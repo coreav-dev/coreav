@@ -13,6 +13,7 @@ struct Fixture {
     samples: Vec<ReplacementSample>,
     data: Vec<u8>,
     last_duration: u32,
+    turned: bool,
 }
 
 impl Fixture {
@@ -59,6 +60,7 @@ impl Fixture {
                 .collect(),
             data: vec![7; times.len()],
             last_duration,
+            turned: false,
         }
     }
 
@@ -77,6 +79,7 @@ impl Fixture {
                 height: 16 << 16,
                 samples: &self.samples,
                 last_duration: self.last_duration,
+                turned: self.turned,
                 own_timeline: None,
                 clock: None,
                 data: SliceSource::new(&self.data),
@@ -573,7 +576,7 @@ fn opus_edit_fixture(media_time: u32) -> Fixture {
 }
 
 #[test]
-fn a_replaced_picture_of_a_turned_track_is_refused() {
+fn a_replaced_picture_keeps_the_tracks_turn_unless_it_is_turned_itself() {
     let mut fixture = opus_edit_fixture(0);
     let options = OutputOptions {
         matroska_source: false,
@@ -589,12 +592,19 @@ fn a_replaced_picture_of_a_turned_track_is_refused() {
         assert_eq!(fixture.input[at..at + 4], 0x1_0000i32.to_be_bytes());
         fixture.input[at..at + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
     }
-    let mut bytes = Vec::new();
-    assert!(matches!(
-        fixture.write(None, 0, &options, &mut bytes),
-        Err(Error::Unsupported { .. })
-    ));
-    assert!(bytes.is_empty());
+    for (turned, roll) in [(false, 180.0), (true, 0.0)] {
+        fixture.turned = turned;
+        let mut bytes = Vec::new();
+        fixture.write(None, 0, &options, &mut bytes).unwrap();
+        let segment = coreav_mkv::probe(
+            SliceSource::new(&bytes),
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        )
+        .unwrap();
+        let video = segment.tracks.iter().find_map(|t| t.video).unwrap();
+        assert_eq!(video.pose, [0.0, 0.0, roll]);
+    }
 }
 
 #[test]

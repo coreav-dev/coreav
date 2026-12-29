@@ -122,7 +122,9 @@
     "a_movie_matrix_of_zeros_leaves_the_track_as_it_is",
     "a_turned_stereo_or_spherical_track_goes_to_matroska_through_the_fallback",
     "copies_turn_the_picture_as_the_pinned_ffmpeg_does",
-    "coreavs_own_commands_keep_the_turn_of_the_movie_header"
+    "coreavs_own_commands_keep_the_turn_of_the_movie_header",
+    "encodes_leave_other_angles_of_the_track_to_the_fallback",
+    "encodes_turn_the_picture_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
     "a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it",
@@ -193,6 +195,7 @@
     "cut_files_start_where_the_pinned_ffmpeg_starts",
     "dropping_frames_matches_the_oracles_raw_samples",
     "fragments_repeat_held_frames_as_the_pinned_ffmpeg_does",
+    "frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does",
     "frames_near_a_half_are_placed_as_by_the_pinned_ffmpeg",
     "guessed_rates_match_the_pinned_ffprobe",
     "hidden_frames_cost_no_wait",
@@ -208,10 +211,10 @@
     "matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames",
     "packets_before_the_first_keyframe_cost_no_wait",
     "raw_colours_are_the_png_pixels_for_every_matrix_and_range",
+    "raw_colours_at_other_angles_are_left_to_the_fallback",
     "raw_colours_keep_the_pinned_ffmpegs_frames_size_and_turn",
     "raw_colours_leave_other_matrices_to_the_fallback",
     "raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback",
-    "raw_colours_of_mirrored_video_are_left_to_the_fallback",
     "raw_file_pipe_and_y4m_keep_every_decoded_sample",
     "raw_stdout_keeps_the_closed_pipe_exit_status",
     "raw_stdout_reports_a_final_flush_failure",
@@ -225,7 +228,6 @@
     "unsupported_conversion_and_duplication_create_no_output",
     "very_short_windows_choose_the_pinned_ffmpegs_frames",
     "vp9_in_mp4_repeats_held_frames_as_the_pinned_ffmpeg_does",
-    "y4m_refuses_autorotation_that_would_misstate_chroma_siting",
     "y4m_repeats_a_late_first_frame_as_the_pinned_ffmpeg_does",
     "yuv4mpeg_without_a_frame_in_time_has_the_pinned_ffmpegs_header"
   ],

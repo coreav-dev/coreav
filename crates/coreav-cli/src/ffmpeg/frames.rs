@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use coreav_decode::picture_pool::Pool;
 use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
-    Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
+    Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Orientation, Picture, PixelFormat,
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
@@ -784,8 +784,10 @@ fn decode(
     let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
     let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
     let (source_rate, rate) = validate(command, &video, decoded_rate)?;
-    if raw_rgb(command).is_some() && video.otherwise_shown && !command.noautorotate {
-        return Err(unsupported("raw RGB from video shown other than turned"));
+    if raw_rgb(command).is_some() && video.orientation.is_none() && !command.noautorotate {
+        return Err(unsupported(
+            "raw RGB from video shown at an angle that is not a quarter turn",
+        ));
     }
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
@@ -901,7 +903,11 @@ fn decode(
         stream: &video.stream,
         encoder,
         pixel_aspect: video.pixel_aspect,
-        quarter_turns: video.quarter_turns,
+        orientation: if command.noautorotate {
+            Orientation::UPRIGHT
+        } else {
+            video.orientation.unwrap_or_default()
+        },
         choice,
         rate,
         last: None,
@@ -1407,7 +1413,7 @@ struct Run<'a> {
     stream: &'a coreav_decode::StreamConfig,
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
-    quarter_turns: u8,
+    orientation: Orientation,
     choice: Choice,
     rate: Rational,
     last: Option<Last>,
@@ -1606,16 +1612,6 @@ impl Run<'_> {
         frame.color =
             coreav_thumbnail::frame_color(self.stream.codec, frame.color, self.stream.color);
         let picture = frame.pixels.into_cpu().map_err(frame_error)?;
-        let turns = if self.command.noautorotate {
-            0
-        } else {
-            self.quarter_turns
-        };
-        if turns != 0 && self.command.muxer == Muxer::Yuv4mpeg {
-            return Err(unsupported(
-                "YUV4MPEG autorotation without chroma resiting (use -noautorotate)",
-            ));
-        }
         let raw_rgb = raw_rgb(self.command);
         let content = match self.encoder {
             VideoEncoder::Png => Content::Png(self.aspect()),
@@ -1662,7 +1658,7 @@ impl Run<'_> {
         #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
         let mut image = Image {
             picture,
-            turns,
+            orientation: self.orientation,
             color,
             content,
             threads: self.images.runs_here() && !one_thread(self.command),
@@ -1840,7 +1836,7 @@ impl Run<'_> {
 
     fn aspect(&self) -> Option<(u64, u64)> {
         self.pixel_aspect.map(|(a, b)| {
-            if !self.command.noautorotate && self.quarter_turns % 2 != 0 {
+            if self.orientation.swaps_sides() {
                 (b, a)
             } else {
                 (a, b)
@@ -1942,8 +1938,7 @@ fn one_thread(command: &Command) -> bool {
 /// An image to make from a decoded picture, on any thread.
 struct Image {
     picture: Picture,
-    /// Quarter turns.
-    turns: u8,
+    orientation: Orientation,
     /// What the samples mean, where they become RGB.
     color: Option<ColorInfo>,
     content: Content,
@@ -1970,10 +1965,10 @@ impl Image {
             Some(_) => PixelFormat::Rgb24,
             None => self.picture.format(),
         };
-        if self.turns % 2 == 0 {
-            (width, height, format)
-        } else {
+        if self.orientation.swaps_sides() {
             (height, width, format)
+        } else {
+            (width, height, format)
         }
     }
 
@@ -1985,11 +1980,11 @@ impl Image {
 
     /// Turns the picture and converts it to RGB where it must be.
     fn convert(&mut self) -> Result<(), Stop> {
-        let turns = std::mem::take(&mut self.turns);
+        let orientation = std::mem::take(&mut self.orientation);
         let color = self.color.take();
         // A quarter turn of 4:2:2 would need chroma between samples.
         let turned_last = color.is_some()
-            && turns % 2 != 0
+            && orientation.swaps_sides()
             && matches!(
                 self.picture.format(),
                 PixelFormat::Yuv {
@@ -1997,8 +1992,8 @@ impl Image {
                     ..
                 }
             );
-        if turns != 0 && !turned_last {
-            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+        if !orientation.is_upright() && !turned_last {
+            self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
         if let Some(color) = color {
             let (width, height) = (self.picture.width(), self.picture.height());
@@ -2021,7 +2016,7 @@ impl Image {
             self.picture = rgb;
         }
         if turned_last {
-            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+            self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
         Ok(())
     }
@@ -2503,7 +2498,7 @@ mod tests {
             stream: &stream,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
-            quarter_turns: 0,
+            orientation: Orientation::UPRIGHT,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
                 left_out: BTreeMap::new(),
@@ -2565,7 +2560,7 @@ mod tests {
             stream: &stream,
             encoder,
             pixel_aspect: None,
-            quarter_turns,
+            orientation: Orientation::clockwise(quarter_turns),
             choice: Choice {
                 times: BTreeMap::new(),
                 left_out: BTreeMap::new(),
@@ -2866,7 +2861,7 @@ mod tests {
             stream: &stream,
             encoder,
             pixel_aspect: None,
-            quarter_turns: 0,
+            orientation: Orientation::UPRIGHT,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
                 left_out: BTreeMap::new(),

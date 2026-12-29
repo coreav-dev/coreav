@@ -491,6 +491,7 @@ fn remux<S: Source, R: Source, W: Write>(
                 entry: r.sample_entry,
                 width: r.width,
                 height: r.height,
+                turned: r.turned,
             }),
             (_, Some(a)) if a.stream_index == track.stream_index => Some(Replace::Audio {
                 entry: a.sample_entry,
@@ -1962,11 +1963,16 @@ fn plan<'m, S: Source>(
                 entry,
                 width,
                 height,
+                turned,
             }),
             TrackKind::Video,
         ) => (
             TrackMedia::Video {
-                matrix: replaced_matrix(track.matrix, track.presentation_size, (width, height))?,
+                matrix: if turned {
+                    UNITY
+                } else {
+                    replaced_matrix(track, (width, height))?
+                },
                 width,
                 height,
             },
@@ -2263,6 +2269,7 @@ enum Replace<'r> {
         entry: &'r [u8],
         width: u32,
         height: u32,
+        turned: bool,
     },
     Audio {
         entry: &'r [u8],
@@ -2346,7 +2353,15 @@ fn first_composition<S: Source>(
     Ok(first)
 }
 
-/// The replaced stream's matrix: the source track's, whose translation
+/// The replaced stream's matrix: [`moved_matrix`] of the matrix that shows
+/// the source track in its movie, or of the track's alone where the movie
+/// header's leaves a translation that does not follow the new size.
+fn replaced_matrix(track: &Track, new: (u32, u32)) -> Result<[i32; 9], Error> {
+    let old = track.presentation_size;
+    moved_matrix(track.display_matrix, old, new).or_else(|_| moved_matrix(track.matrix, old, new))
+}
+
+/// `matrix` for a picture of another presentation size. Its translation
 /// (`x`, `y`) places the picture for the source's presentation size. When
 /// the size changes and the matrix is a quarter turn or a flip (`a`, `b`,
 /// `c`, `d` each 0 or ±1, no perspective) whose translation is the one
@@ -2354,7 +2369,7 @@ fn first_composition<S: Source>(
 /// 14496-12 6.2.2: what a rotation tag writes), the translation is
 /// computed again for the new size; any other translated matrix fails
 /// with `Unsupported`, as its meaning for another size is unknown.
-fn replaced_matrix(matrix: [i32; 9], old: (u32, u32), new: (u32, u32)) -> Result<[i32; 9], Error> {
+fn moved_matrix(matrix: [i32; 9], old: (u32, u32), new: (u32, u32)) -> Result<[i32; 9], Error> {
     let [a, b, u, c, d, v, x, y, w] = matrix;
     if old == new || (x == 0 && y == 0) {
         return Ok(matrix);
