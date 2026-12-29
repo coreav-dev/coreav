@@ -2064,7 +2064,17 @@ fn transcode_job(
             .split_once('x')
             .and_then(|(width, height)| width.parse().ok().zip(height.parse().ok()));
         match sizes(report, *video).position(|stated| Some(stated) == asked) {
-            Some(0) => asked_size = asked,
+            Some(0) => {
+                asked_size = asked;
+                let shown = report.streams.get(*video).and_then(picture);
+                // HLS encodes keep the size of the frames.
+                frame_size = asked.filter(|(width, height)| {
+                    !command.encoding.exact_rate
+                        && shown.is_some_and(|(w, h)| {
+                            (*width, *height) != (w, h) && *width >= w && *height >= h
+                        })
+                });
+            }
             Some(_) => frame_size = asked,
             None => {
                 return Err(Refusal::NotNative(NotNative::option(

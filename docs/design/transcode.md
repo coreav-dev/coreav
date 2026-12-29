@@ -1770,8 +1770,10 @@ preserving the source aspect ratio. Where the container and an H.264 or
 H.265 stream state different sizes, the output keeps the size of the decoded
 picture. The container's size counts as the source's, or for H.264 in Matroska
 the stream's. The other size that `coreav ffprobe` reports counts only if the
-first frame decodes to it. Otherwise the command reaches fallback before
-anything is encoded. Implicit
+first frame decodes to it, and so does the first size where it is larger than
+the reported one, such as 1440x1088 for a stream shown at 1440x1080. Otherwise
+the command reaches fallback before anything is encoded. HLS output still takes
+such a larger size and keeps the frames' own. Implicit
 `-vf scale`, `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach
 fallback. The existing scaler does not produce frame-identical output to the
 pinned FFmpeg. Explicit libx264 commands keep their previous behavior.
@@ -1783,10 +1785,10 @@ The H.264 decoder cuts a picture to the container's size only where FFmpeg does
 and `coreav transcode` then cut each picture to that size themselves
 (`VideoStream::cut`), and FFmpeg scales pictures instead:
 
-- **`-s` asks for the container's size.** This holds for every pixel format. An
-  odd size is not cut from the frames of another decoder than the native one,
-  because the encoder may not take it. Raw video and images are not cut from
-  the frames of such a decoder: the command goes to FFmpeg, which scales them.
+- **`-s` asks an encode for the container's size.** This holds for every pixel
+  format. An odd size is not cut from the frames of another decoder than the
+  native one, because the encoder may not take it. Raw video and images are not
+  cut for `-s`: the command goes to FFmpeg, which scales them.
 - **The headers of the stream state several sizes**, those in the decoder's
   configuration and those at the start of each sync sample, and the native
   decoder decodes it. A 720x486 stream joined to a 720x480 one is an example.

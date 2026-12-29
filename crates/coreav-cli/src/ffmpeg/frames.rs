@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coreav_decode::picture_pool::Pool;
-use coreav_decode::{BackendKind, ConfigKind, Decoder, Frame, Isolation, Packet};
+use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
@@ -838,19 +838,7 @@ pub(super) fn write(
         &backends.list(),
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
-    // Its two numbers change places when the pictures are turned. Frames of
-    // another decoder stay whole, so that FFmpeg scales them.
-    let native = opened.decoder.info().backend == BackendKind::Native;
-    let asked = video
-        .stream
-        .width
-        .zip(video.stream.height)
-        .filter(|_| native)
-        .filter(|(w, h)| {
-            let size = command.encoding.size.as_deref();
-            size.is_some_and(|size| size == format!("{w}x{h}") || size == format!("{h}x{w}"))
-        });
-    let decoder = video.cut(&mut source, opened.decoder, asked);
+    let decoder = video.cut(&mut source, opened.decoder, None);
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
