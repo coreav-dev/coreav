@@ -61,7 +61,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add x86_64-unknown-linux-musl
           mkdir new && git archive HEAD | tar -x -C new
-          for arm in base new; do
+          cp -r base coded && cp bench/lab/coded_rate.rs coded/crates/coreav-h264-encoder/src/rate.rs
+          for arm in base new coded; do
             python3 -I bench/lab/patch.py "$arm" bench/h264-x264-reference/encode.rs
             (cd "$arm" && cargo build -q --locked --profile dist -p coreav-h264-encoder --features full --example x264_reference)
             cp "$arm/target/dist/examples/x264_reference" "$RUNNER_TEMP/bin/native-$arm"

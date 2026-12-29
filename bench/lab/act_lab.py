@@ -6,7 +6,7 @@ import h264_x264_reference as ref  # noqa: E402
 
 work, bins, out, gop, seed = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[5])
 out.mkdir(parents=True, exist_ok=True)
-ARMS = ('base', 'new', 'base-musl', 'new-musl', 'x264-medium')
+ARMS = ('base', 'new', 'coded', 'base-musl', 'new-musl', 'x264-medium')
 stream = work / 's.h264'
 
 
@@ -29,7 +29,7 @@ if seed == 1:
         for q in range(10, 52):
             for threads in ref.THREADS:
                 a, b = call('base', label, q, threads)[1], call('new', label, q, threads)[1]
-                if a != b:
+                if not a == b == call('coded', label, q, threads)[1]:
                     raise SystemExit(f'{label} CRF {q} {threads}: the stream changed')
                 same += 1
     print(same, 'streams identical', flush=True)

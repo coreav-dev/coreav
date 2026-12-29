@@ -13,6 +13,9 @@ call = 'Some(crate::rate::activity(picture.y)?)'
 if call in t:
     assert t.count(call) == 1
     api.write_text(t.replace(call, '{ let lab = std::time::Instant::now(); let activity = crate::rate::activity(picture.y)?; crate::rate::PASS_NS.fetch_add(lab.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); Some(activity) }'))
+elif 'match activity(luma)? {' in s:
+    assert s.count('match activity(luma)? {') == 1
+    s = s.replace('match activity(luma)? {', 'match { let lab = std::time::Instant::now(); let activity = activity(luma)?; PASS_NS.fetch_add(lab.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); activity } {')
 else:
     assert s.count('    let mut sad = 0u64;\n') == 1
     s = s.replace('    let mut sad = 0u64;\n', start + '    let mut sad = 0u64;\n').replace('    let correction = match activity {', stop + '    let correction = match activity {')

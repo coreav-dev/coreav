@@ -70,8 +70,13 @@ pub(crate) fn activity(luma: Plane<'_>) -> Result<u64> {
         for start in (0..whole).step_by(buffer.len()) {
             let end = whole.min(start + buffer.len());
             let means = buffer.get_mut(..end - start).ok_or(Error::Internal)?;
-            for (x, means) in (start..).step_by(16).zip(means.chunks_exact_mut(16)) {
-                pair_means(&rows, x, means)?;
+            let mut columns = [0; 256];
+            for row in &rows {
+                add_row(&mut columns, row.get(start..end).ok_or(Error::Internal)?);
+            }
+            for (means, columns) in means.chunks_exact_mut(8).zip(columns.chunks_exact(8)) {
+                let mean = columns.iter().sum::<u16>() / 64;
+                means.fill(u8::try_from(mean).map_err(|_| Error::Internal)?);
             }
             for row in &rows {
                 let row = row.get(start..end).ok_or(Error::Internal)?;
@@ -86,21 +91,14 @@ pub(crate) fn activity(luma: Plane<'_>) -> Result<u64> {
     Ok(sad / u64::try_from(samples).map_err(|_| Error::Limit)?)
 }
 
-/// Fill each half of `means` with the mean of its 8x8 block, for the two
-/// blocks that start at `x`.
-fn pair_means(rows: &[&[u8]; 8], x: usize, means: &mut [u8]) -> Result<()> {
-    let mut columns = [0u16; 16];
-    for row in rows {
-        let row = row.get(x..x + 16).ok_or(Error::Internal)?;
-        for (sum, &sample) in columns.iter_mut().zip(row) {
-            *sum += u16::from(sample);
-        }
+/// Add a row's samples to the sums of their columns. Out of line, like
+/// [`row_sad`], because the compiler adds sample by sample when it inlines
+/// this into its caller.
+#[inline(never)]
+fn add_row(columns: &mut [u16; 256], row: &[u8]) {
+    for (sum, &sample) in columns.iter_mut().zip(row) {
+        *sum += u16::from(sample);
     }
-    for (means, columns) in means.chunks_exact_mut(8).zip(columns.chunks_exact(8)) {
-        let mean = columns.iter().sum::<u16>() / 64;
-        means.fill(u8::try_from(mean).map_err(|_| Error::Internal)?);
-    }
-    Ok(())
 }
 
 /// The distances of a row of whole blocks from their means, added up. With
