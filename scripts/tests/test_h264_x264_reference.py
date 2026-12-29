@@ -172,6 +172,7 @@ class Summary(unittest.TestCase):
 
     def test_every_figure_names_both_rate_modes_and_crf_on_both_sides_comes_first(self):
         results = synthetic()
+        results['baseline'] = SHA
         for kind in ('quality', 'timing', 'instructions'):
             results[kind] += [dict(c, arm=c['arm'].replace('candidate', 'baseline')) for c in results[kind]
                               if c['arm'].startswith('native-')]
@@ -195,6 +196,7 @@ class Summary(unittest.TestCase):
 
     def test_a_baseline_without_crf_is_compared_at_fixed_qp_only(self):
         results = synthetic()
+        results['baseline'] = SHA
         for kind in ('quality', 'timing', 'instructions'):
             results[kind] += [dict(c, arm='native-baseline') for c in results[kind] if c['arm'] == 'native-candidate']
         summary = reference.summarize(results)
@@ -218,6 +220,15 @@ class Summary(unittest.TestCase):
         results['timing'] = [c for c in results['timing'] if (c['arm'], c['input'], c['q'], c['threads'])
                              != ('native-candidate-crf', 'C', 28, 'default')]
         with self.assertRaisesRegex(RuntimeError, 'no timing result for native-candidate-crf C 28 default$'):
+            reference.summarize(results)
+
+    def test_a_declared_baseline_without_results_stops_the_summary(self):
+        results = synthetic()
+        results['baseline'] = SHA
+        with self.assertRaisesRegex(RuntimeError, 'no quality result for native-baseline A 22 1'):
+            reference.summarize(results)
+        results['quality'] += [dict(c, arm='native-baseline') for c in results['quality'] if c['arm'] == 'native-candidate']
+        with self.assertRaisesRegex(RuntimeError, 'no timing result for native-baseline A 22 1'):
             reference.summarize(results)
 
     def test_a_run_without_a_profile_has_no_instruction_figures(self):

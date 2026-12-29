@@ -459,9 +459,9 @@ def summarize(results):
     summary = dict(candidate=results['candidate'], baseline=results['baseline'], host=results['host'],
                    gop=results['gop'], speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR,
                    **compare(results, 'native-candidate-crf',
-                             anchors(CRF_ANCHORS) + [a for a in ('native-baseline-crf',) if a in measured]),
+                             anchors(CRF_ANCHORS) + (['native-baseline-crf'] if 'native-baseline-crf' in measured else [])),
                    fixed_qp=compare(results, 'native-candidate',
-                                    anchors(ANCHORS) + [a for a in ('native-baseline',) if a in measured]),
+                                    anchors(ANCHORS) + (['native-baseline'] if results['baseline'] else [])),
                    x264_i_pictures={})
     for c in results['quality']:
         if 'i_positions' in c:
