@@ -1061,7 +1061,7 @@ Six jobs, three per interval, timed main and this change at CRF 22 and 28 in ten
 |---:|---|---:|---:|---|---:|
 | 250 | 1 | 10.4% | 0.6% | 0.859 / 0.812 / 0.905 / 0.960 / 0.978 | 0.903 |
 | 250 | default | 15.1% | 0.9% | 0.794 / 0.745 / 0.848 / 0.925 / 0.952 | 0.853 |
-| 32 | 1 | 9.6% | 0.6% | 0.849 / 0.827 / 0.908 / 0.958 / 0.979 | 0.904 |
+| 32 | 1 | 9.6% | 0.5% | 0.849 / 0.827 / 0.908 / 0.958 / 0.979 | 0.904 |
 | 32 | default | 15.0% | 0.9% | 0.791 / 0.763 / 0.841 / 0.915 / 0.951 | 0.852 |
 
 These are glibc builds. A musl build with mimalloc takes 0.899 and 0.853 of main's time at 250, and 0.899 and 0.851 at 32. The pass costs the same for every picture of a size and runs on one thread, so inputs that encode quickly gain most, and its share is larger at default threads. The largest share in one cell is now 1.9%, on B. The streams of A to E are identical to main's at every CRF from 10 to 51, at both intervals, with one thread and default threads.
@@ -1070,9 +1070,9 @@ The same jobs timed x264 medium with its defaults. Native time divided by x264 t
 
 | IDR interval | Threads | Main | This change | This change, fastest and slowest input |
 |---:|---|---:|---:|---|
-| 250 | 1 | 1.183 | 1.076 | 0.76 (B) to 1.42 (E) |
-| 250 | default | 1.274 | 1.091 | 0.83 (B) to 1.38 (E) |
-| 32 | 1 | 1.240 | 1.126 | 0.89 (B) to 1.42 (E) |
+| 250 | 1 | 1.182 | 1.076 | 0.76 (B) to 1.41 (E) |
+| 250 | default | 1.273 | 1.091 | 0.83 (B) to 1.38 (E) |
+| 32 | 1 | 1.240 | 1.126 | 0.88 (B) to 1.42 (E) |
 | 32 | default | 1.338 | 1.142 | 0.96 (B) to 1.38 (E) |
 
 At the same CRF the native files are larger and score a higher PSNR, so these ratios do not compare equal quality.

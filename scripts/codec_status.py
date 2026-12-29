@@ -26,7 +26,8 @@ latest correctness runs, and one codec-status JSON document
         Applies a codec-status document to a dashboard with the same row
         ids: replaces measured speed and compression, sets each row's latest
         correctness run, keeps the dashboard's history and appends the new
-        entries.
+        entries. A row this run measures weekly but brought no result for
+        keeps its older figures, marked stale.
 
 Reference numbers only: nothing here judges a bar. Python 3.11 standard
 library.
@@ -576,6 +577,9 @@ X264_TIMED = 'whole call: read the input, encode, write the stream'
 # How both encoders choose their quantizers. History entries without it had
 # the native encoder at a fixed QP and x264 at CRF.
 X264_RATE = 'CRF on both sides'
+FIXED_RATE = 'fixed QP on both sides'
+MIXED_RATE = 'native at a fixed QP, x264 at a CRF'
+X264_ROW = 'h264-encode-native'
 
 
 def x264_row(results, source, commit):
@@ -596,12 +600,15 @@ def x264_row(results, source, commit):
              'ratio_default_threads': round(speed_default['wall'], 3) if speed_default else None,
              'ratio_instructions': round(s['instructions']['x264-medium'], 3) if 'x264-medium' in s['instructions'] else None,
              'ratio_vs_medium_psnr_1t': round(s['speed']['x264-medium-psnr@1']['wall'], 3) if 'x264-medium-psnr@1' in s['speed'] else None,
-             'ratio_vs_matched_1t': round(fixed['speed']['x264-matched@1']['wall'], 3) if 'x264-matched@1' in fixed['speed'] else None,
-             'ratio_fixed_qp_1t': round(fixed['speed']['x264-medium@1']['wall'], 3) if 'x264-medium@1' in fixed['speed'] else None,
+             'fixed_qp': {name: {'ratio': round(fixed['speed'][anchor]['wall'], 3), 'rate': rate}
+                          for name, anchor, rate in (('vs_medium_1t', 'x264-medium@1', MIXED_RATE),
+                                                     ('vs_matched_1t', 'x264-matched@1', FIXED_RATE))
+                          if anchor in fixed['speed']},
              'host': s['host'].get('cpu')}
     bd = mean('x264-medium-psnr@1')
     compression = {'anchor': 'x264 --preset medium --tune psnr (CRF 22/28/34/40)', 'bd_rate_pct': bd,
-                   'vs_medium_default_pct': mean('x264-medium@1'), 'vs_matched_pct': mean('x264-matched@1', fixed), 'rate': X264_RATE,
+                   'vs_medium_default_pct': mean('x264-medium@1'), 'rate': X264_RATE,
+                   'fixed_qp': {'vs_matched_pct': mean('x264-matched@1', fixed), 'rate': FIXED_RATE},
                    'idr_interval_basis': s['gop'], 'source': source, 'measured_utc': measured,
                    'note': 'positive = native needs more bits; PCHIP on log rate'}
     history = [{'codec': 'H.264', 'direction': 'encode', 'metric': 'speed_vs_x264_medium_1t', 'ratio': speed['ratio'],
@@ -609,7 +616,7 @@ def x264_row(results, source, commit):
     if bd['y'] is not None:
         history.append({'codec': 'H.264', 'direction': 'encode', 'metric': 'bd_rate_pct_vs_x264_medium_psnr_y',
                         'ratio': bd['y'], 'weighted': bd['weighted'], 'idr_interval_basis': s['gop'], 'rate': X264_RATE})
-    return {'id': 'h264-encode-native', 'codec': 'H.264', 'direction': 'encode', 'speed': speed,
+    return {'id': X264_ROW, 'codec': 'H.264', 'direction': 'encode', 'speed': speed,
             'compression': compression}, history
 
 
@@ -675,15 +682,15 @@ def assemble(args):
 def table(doc):
     lines = [f"# Codec status at main {doc['main_sha'][:8]}", '',
              'Ratio = CoreAV wall time / reference wall time; below 1 means CoreAV is faster.', '',
-             '| Row | Ratio | Threads | Other threads | Inputs faster | CoreAV s | FFmpeg s | Latest correctness run |',
-             '|---|---:|---|---:|---|---:|---:|---|']
+             '| Row | Ratio | Threads | Other threads | Rate modes | Inputs faster | CoreAV s | FFmpeg s | Latest correctness run |',
+             '|---|---:|---|---:|---|---|---:|---:|---|']
     for row in doc['rows']:
         speed, run = row.get('speed') or {}, row.get('latest_run')
         ratio = speed.get('ratio')
         other = speed.get('ratio_default_threads')
         lines.append(' | '.join([
             f"| {row['id']}", '' if ratio is None else f'{ratio:.3f}', str(speed.get('threads', '')),
-            '' if other is None else f'{other:.3f}', speed.get('faster', ''),
+            '' if other is None else f'{other:.3f}', speed.get('rate', ''), speed.get('faster', ''),
             '' if speed.get('coreav_s') is None else f"{speed['coreav_s']:.4f}",
             '' if speed.get('ffmpeg_s') is None else f"{speed['ffmpeg_s']:.4f}" + (' (near start-up)' if speed.get('near_startup') else ''),
             f"{run['workflow']} {run['conclusion']} ({run['event']}, {run['head_sha'][:8]})" if run else '']) + ' |')
@@ -723,6 +730,12 @@ def merge(dashboard, status):
             row['compression'] = new['compression']
         if 'latest_run' in new:
             row.setdefault('correctness', {})['latest_run'] = new['latest_run']
+    fresh = {(new['id'], part) for new in status['rows'] for part in ('speed', 'compression') if part in new}
+    weekly = {(row.id, 'speed') for row in ROWS} | {(X264_ROW, 'speed'), (X264_ROW, 'compression')}
+    for id, part in weekly - fresh:
+        old = by_id.get(id, {}).get(part)
+        if old and (old.get('ratio') is not None or 'bd_rate_pct' in old):
+            old.update(stale=True, stale_reason=f"codec-status run {status['run_id']} at main {status['main_sha'][:8]} has no result")
     seen = {history_key(h) for h in history if h.get('run_id') is not None}
     history.extend(h for h in status['history'] if history_key(h) not in seen)
     out['updated_utc'] = status['updated_utc']

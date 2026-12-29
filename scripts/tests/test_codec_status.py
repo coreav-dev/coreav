@@ -340,9 +340,13 @@ class Document(unittest.TestCase):
         rows = {r['id']: r for r in doc['rows']}
         self.assertEqual(rows['h264-encode-native']['speed']['ratio'], 2.0)
         self.assertEqual(rows['h264-encode-native']['speed']['ratio_instructions'], 3.0)
-        self.assertEqual(rows['h264-encode-native']['speed']['ratio_vs_matched_1t'], 3.0)
-        self.assertEqual(rows['h264-encode-native']['speed']['ratio_fixed_qp_1t'], 1.5)
-        self.assertEqual(rows['h264-encode-native']['speed']['rate'], cs.X264_RATE)
+        self.assertEqual(rows['h264-encode-native']['speed']['rate'], 'CRF on both sides')
+        self.assertEqual(rows['h264-encode-native']['speed']['fixed_qp'],
+                         {'vs_medium_1t': {'ratio': 1.5, 'rate': 'native at a fixed QP, x264 at a CRF'},
+                          'vs_matched_1t': {'ratio': 3.0, 'rate': 'fixed QP on both sides'}})
+        compression = rows['h264-encode-native']['compression']
+        self.assertEqual((compression['rate'], compression['fixed_qp']['rate']), ('CRF on both sides', 'fixed QP on both sides'))
+        self.assertIn('| h264-encode-native | 2.000 | 1 | 2.000 | CRF on both sides |', cs.table(doc))
         self.assertEqual(rows['h264-decode-native']['speed']['ratio'], 0.9)
         self.assertEqual(rows['h264-decode-native']['speed']['threads'], 1)
         self.assertEqual(rows['h264-decode-native']['speed']['ratio_default_threads'], 0.8)
@@ -391,6 +395,25 @@ class Document(unittest.TestCase):
         self.assertEqual(again['history'], merged['history'])
         later = cs.merge(merged, self.assemble(run_id=100))
         self.assertEqual(len(later['history']), len(merged['history']) + 3)
+
+    def test_merge_marks_a_weekly_row_without_a_new_result_stale(self):
+        merged = cs.merge(self.dashboard(), self.assemble())
+        merged['rows'].append({'id': 'av1-decode-native', 'codec': 'AV1', 'direction': 'decode',
+                               'speed': {'ratio': 1.7, 'stale': False}})
+        rows = lambda doc: {r['id']: r for r in doc['rows']}
+        later = rows(cs.merge(merged, self.assemble(run_id=100, x264=str(self.dir / 'absent.json'))))
+        for part in ('speed', 'compression'):
+            carried = later['h264-encode-native'][part]
+            self.assertIs(carried['stale'], True)
+            self.assertEqual(carried['stale_reason'], f"codec-status run 100 at main {'c' * 8} has no result")
+            self.assertEqual({**carried, 'stale': False, 'stale_reason': None},
+                             {**merged['rows'][1][part], 'stale': False, 'stale_reason': None})
+        self.assertIs(later['h264-decode-native']['speed']['stale'], False)
+        self.assertIs(later['av1-decode-native']['speed']['stale'], False)
+        renewed = rows(cs.merge({**merged, 'rows': list(later.values())}, self.assemble(run_id=101)))
+        self.assertIs(renewed['h264-encode-native']['speed']['stale'], False)
+        self.assertNotIn('stale_reason', renewed['h264-encode-native']['speed'])
+        self.assertNotIn('stale', renewed['h264-encode-native']['compression'])
 
     def test_merge_refuses_rows_it_cannot_place(self):
         status = self.assemble()
