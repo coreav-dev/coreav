@@ -728,17 +728,19 @@ pub(super) fn write(
     result
 }
 
-/// Whether the header of this MP4 track states a turn or half turn by itself.
-fn track_is_turned(source: &mut BufferedSource<FileSource>, stream: usize) -> bool {
+/// The degrees that the header of this MP4 track turns the pictures by itself.
+fn track_turn(source: &mut BufferedSource<FileSource>, stream: usize) -> u16 {
     coreav_isobmff::probe(
         source,
         &coreav_isobmff::Limits::default(),
         &coreav_isobmff::Allowlist::listing(),
     )
-    .is_ok_and(|movie| {
+    .ok()
+    .and_then(|movie| {
         let track = movie.tracks.iter().find(|t| t.stream_index == stream);
-        track.is_some_and(|t| t.rotation.is_some_and(|turn| turn != 0))
+        track.and_then(|t| t.rotation)
     })
+    .unwrap_or(0)
 }
 
 /// The end of a command that writes images to a pipe, whose first byte decides
@@ -805,7 +807,7 @@ fn decode(
     if command.muxer == Muxer::Yuv4mpeg
         && video.orientation.is_none()
         && !command.noautorotate
-        && track_is_turned(&mut source, stream)
+        && track_turn(&mut source, stream) != 0
     {
         return Err(unsupported(
             "YUV4MPEG from a turned track in a movie shown at another angle",
@@ -820,6 +822,19 @@ fn decode(
     {
         return Err(unsupported("YUV4MPEG without known progressive frames"));
     }
+    let shown = video.orientation.unwrap_or_default();
+    let own_turn =
+        if command.noautorotate || !shown.swaps_sides() && command.encoding.size.is_none() {
+            Orientation::UPRIGHT
+        } else if video.container == Container::Mp4 {
+            Orientation::clockwise((track_turn(&mut source, stream) / 90) as u8)
+        } else {
+            let turns = [1, 2, 3].map(Orientation::clockwise);
+            turns
+                .into_iter()
+                .find(|turn| *turn == shown)
+                .unwrap_or_default()
+        };
     let delayed = video
         .packets
         .iter()
@@ -930,6 +945,7 @@ fn decode(
         } else {
             video.orientation.unwrap_or_default()
         },
+        own_turn,
         choice,
         rate,
         last: None,
@@ -1436,6 +1452,9 @@ struct Run<'a> {
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
     orientation: Orientation,
+    /// The turn without a mirror that the track itself states, for raw video
+    /// that can't be shown in `orientation`. Set where that can happen.
+    own_turn: Orientation,
     choice: Choice,
     rate: Rational,
     last: Option<Last>,
@@ -1677,6 +1696,25 @@ impl Run<'_> {
             }),
             _ => Some(frame.color),
         };
+        // 4:2:2 on its side has no pixel format here, and raw video isn't
+        // scaled. FFmpeg converts and scales it.
+        let sideways = |by: Orientation| {
+            let chroma = Chroma::Cs422;
+            let yuv422 = matches!(format, PixelFormat::Yuv { chroma: c, .. } if c == chroma);
+            by.swaps_sides() && color.is_none() && yuv422
+        };
+        let asked = |by: Orientation| {
+            let (width, height) = (picture.width(), picture.height());
+            let size = if by.swaps_sides() {
+                format!("{height}x{width}")
+            } else {
+                format!("{width}x{height}")
+            };
+            (self.command.encoding.size.as_ref()).is_none_or(|asked| *asked == size)
+        };
+        if sideways(self.orientation) || !asked(self.orientation) && asked(self.own_turn) {
+            self.orientation = self.own_turn;
+        }
         #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
         let mut image = Image {
             picture,
@@ -2521,6 +2559,7 @@ mod tests {
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
+            own_turn: Orientation::UPRIGHT,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
                 left_out: BTreeMap::new(),
@@ -2583,6 +2622,7 @@ mod tests {
             encoder,
             pixel_aspect: None,
             orientation: Orientation::clockwise(quarter_turns),
+            own_turn: Orientation::clockwise(quarter_turns),
             choice: Choice {
                 times: BTreeMap::new(),
                 left_out: BTreeMap::new(),
@@ -2884,6 +2924,7 @@ mod tests {
             encoder,
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
+            own_turn: Orientation::UPRIGHT,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
                 left_out: BTreeMap::new(),

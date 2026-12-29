@@ -46,7 +46,7 @@ Without `-noautorotate`, every output shows the pictures as the file asks: turne
 - MP4 and MOV: from the track header's matrix multiplied by the movie header's (ISO/IEC 14496-12 6.2.2, 8.3.2 and 8.2.2). Each axis is taken without its scale, and offsets and perspective are ignored. A movie matrix of zeros is left out.
 - Matroska: from the pose of a rectangular projection (RFC 9559 5.1.4.1.28.44 to 5.1.4.1.28.46). A yaw of 180 degrees mirrors, and the roll turns counter-clockwise. A pose with a pitch or another yaw is ignored.
 
-An angle within half a degree of a quarter turn counts as one. The planes are turned as they are, chroma too, and YUV4MPEG2 states the chroma location of the stored pictures, as FFmpeg does, although a turn moves the samples. A 4:2:2 picture whose sides change places has no pixel format here, so raw video of it goes to the fallback.
+An angle within half a degree of a quarter turn counts as one. The planes are turned as they are, chroma too, and YUV4MPEG2 states the chroma location of the stored pictures, as FFmpeg does, although a turn moves the samples. A 4:2:2 picture whose sides change places has no pixel format here, and FFmpeg converts it to 4:4:4. Raw video and YUV4MPEG2 of it follow only a turn that the track itself states without a mirror, and go to the fallback when that is a quarter turn. Raw output isn't scaled either: when `-s` names the size that this turn alone gives, and not that of the picture as shown, the pictures are turned that way.
 
 `-r` is limited to a video starting at the input's time zero, with constant presentation spacing. Higher rates than the source's and delayed video starts are refused.
 

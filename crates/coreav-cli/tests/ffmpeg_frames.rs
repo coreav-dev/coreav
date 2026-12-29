@@ -709,6 +709,18 @@ fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
     }
     assert_eq!(seen.len(), 8, "each orientation gives other samples");
 
+    // Raw video isn't scaled, so the stored size gives the stored pictures.
+    f.input = f.dir.join("movie-90.mp4");
+    let turned = f.decode("movie-90.mp4", "yuv420p");
+    let sized = |size| f.success(&["-s", size, "-f", "rawvideo"], "-");
+    assert!(sized("64x48") == stored);
+    assert!(sized("48x64") == turned);
+    // The track's own turn gives a size too.
+    f.input = f.dir.join("back.mp4");
+    let sized = |size| f.success(&["-s", size, "-f", "rawvideo"], "-");
+    assert!(sized("64x48") == stored);
+    assert!(sized("48x64") == f.decode("90.mp4", "yuv420p"));
+
     // The roll of an equirectangular projection turns the viewer.
     let mirrored = std::fs::read(f.dir.join("transpose-matroska.mkv")).unwrap();
     let yaw = [&[0x76, 0x73, 0x88][..], &180_f64.to_be_bytes()].concat();
@@ -741,6 +753,46 @@ fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
     f.success(&[], "wide.y4m");
     let shape = &f.fields("wide.y4m")["streams"][0]["sample_aspect_ratio"];
     assert_eq!(shape, "3:4");
+}
+
+/// FFmpeg gives 4:4:4 for 4:2:2 pictures on their side. CoreAV leaves a
+/// quarter turn that the track states to it and applies nothing else.
+#[cfg(feature = "libvpx")]
+#[test]
+fn raw_video_of_4_2_2_on_its_side_follows_the_track_alone() {
+    let Some(mut f) = fixture("orientation-422") else {
+        return;
+    };
+    let plain = f.dir.join("422.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=5:duration=1")
+            .args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv422p"])
+            .arg(&plain),
+    );
+    let plain = std::fs::read(plain).unwrap();
+    let stored = f.decode("422.mp4", "yuv422p");
+    let half = [-ONE, 0, 0, -ONE];
+    let upside_down = placed(&plain, matrix(half), matrix(UPRIGHT));
+    std::fs::write(f.dir.join("180.mp4"), upside_down).unwrap();
+    let upside_down = f.decode("180.mp4", "yuv422p");
+    for (name, track, movie, expected) in [
+        ("transpose", TRANSPOSE, UPRIGHT, &stored),
+        ("movie-90", UPRIGHT, TURN_90, &stored),
+        ("half", half, TURN_90, &upside_down),
+    ] {
+        f.input = f.dir.join(format!("{name}.mp4"));
+        std::fs::write(&f.input, placed(&plain, matrix(track), matrix(movie))).unwrap();
+        assert!(f.success(&["-f", "rawvideo"], "-") == *expected, "{name}");
+        let y4m = format!("{name}.y4m");
+        f.success(&[], &y4m);
+        assert!(f.decode(&y4m, "yuv422p") == *expected, "{name}: Y4M");
+        assert_eq!(f.fields(&y4m)["streams"][0]["width"], 64, "{name}");
+    }
+    f.input = f.dir.join("90.mp4");
+    std::fs::write(&f.input, placed(&plain, matrix(TURN_90), matrix(UPRIGHT))).unwrap();
+    check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
 }
 
 fn input_is_track_alone(label: &str) -> bool {
