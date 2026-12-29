@@ -1281,8 +1281,14 @@ fn start_lost<S: Source>(
     let mut budget = Budget::new(limits);
     let second = match movie
         .packets(track.index, &mut *source, limits, &mut budget)
-        .and_then(|mut packets| packets.next().transpose()?.and(packets.next()).transpose())
-    {
+        .and_then(|mut packets| {
+            match packets.next() {
+                Some(Err(error)) => quiet(error)?,
+                Some(Ok(_)) => {}
+                None => return Ok(None),
+            }
+            packets.next().transpose()
+        }) {
         Ok(packet) => packet.map(|p| (p.dts, p.offset)),
         Err(error) => return quiet(error).map(|()| false),
     };
