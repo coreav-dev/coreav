@@ -4,7 +4,7 @@ use super::{
     Ties, Track, TrackBox, TrackFlags, UNIT_RATE, VIDEO_ID, Window, add, copy_cut, ftyp, int,
     language, movie_timescale, overflow, scale, to_i64, to_u64, unsupported, write_readable_head,
 };
-use crate::moov::{CopiedBox, TRACK_ENABLED, edited_decode_start};
+use crate::moov::{CopiedBox, TRACK_ENABLED, edited_decode_start, no_pictures};
 use crate::replace::roll_boxes_all;
 use crate::scan;
 use coreav_isobmff::{Error, Packets, Profile};
@@ -508,6 +508,7 @@ pub(super) fn copy_av<S: Source, W: Write>(
         .map(|entry| CopiedBox {
             kind: entry.kind.0,
             payload: Cow::Owned(entry.payload),
+            pictures: Vec::new(),
         })
         .collect();
     let video_duration = video_kept.edits.first().ok_or_else(overflow)?.duration;
@@ -567,6 +568,7 @@ pub(super) fn copy_av<S: Source, W: Write>(
         },
         tracks,
         Ties::TrackOrder,
+        &mut no_pictures,
     )?;
     let remaining = limits.max_sample_work.saturating_sub(budget.used());
     let copy_limits = Limits {

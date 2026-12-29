@@ -4,7 +4,7 @@
 //! (`docs/design/remux.md`).
 
 use crate::ExtractError;
-use crate::boxes::{Node, header_len, write_header};
+use crate::boxes::{Body, Fill, Node, header_len, write_header};
 use crate::tables::{Chunk, ChunkIter, Tables, push_offset};
 use core::cmp::{Ordering, Reverse};
 use coreav_isobmff::Error;
@@ -66,6 +66,8 @@ impl TrackFlags {
 pub(crate) struct CopiedBox<'a> {
     pub(crate) kind: [u8; 4],
     pub(crate) payload: Cow<'a, [u8]>,
+    /// The parts of the payload that the source holds ([`Body::Pictures`]).
+    pub(crate) pictures: Vec<(usize, (u64, u64))>,
 }
 
 /// One output track.
@@ -122,7 +124,13 @@ pub(crate) fn ftyp_minor(major: &[u8; 4], minor: u32, compatible: &[&[u8; 4]]) -
     Node::leaf(b"ftyp", payload)
 }
 
-/// Writes `ftyp`, `moov` and the `mdat` header to `out`. The chunks of the
+/// The `fill` of [`write_head`] for a movie without parts of a source.
+pub(crate) fn no_pictures<W>(_: &mut W, _: u64, _: u64) -> Result<(), ExtractError> {
+    Err(overflow().into())
+}
+
+/// Writes `ftyp`, `moov` and the `mdat` header to `out`, and with `fill` the
+/// cover pictures, which are ranges of the source. The chunks of the
 /// tracks follow in `mdat` in the order of [`interleave`]; returns the
 /// offset of the first sample byte, and the number of sample bytes.
 ///
@@ -135,6 +143,7 @@ pub(crate) fn write_head<W: Write>(
     movie: &MovieBox<'_>,
     tracks: Vec<TrackBox<'_>>,
     ties: Ties,
+    fill: &mut Fill<'_, W, ExtractError>,
 ) -> Result<(u64, u64), ExtractError> {
     let data_bytes = tracks
         .iter()
@@ -186,7 +195,7 @@ pub(crate) fn write_head<W: Write>(
         return Err(overflow().into());
     }
     ftyp.write(out)?;
-    moov.write(out)?;
+    moov.write_with(out, fill)?;
     // Only the tables and the copy buffer stay allocated while samples are
     // copied.
     drop(moov);
@@ -203,9 +212,10 @@ pub(crate) fn write_readable_head<W: Write>(
     mut movie: MovieBox<'_>,
     mut tracks: Vec<TrackBox<'_>>,
     ties: Ties,
+    fill: &mut Fill<'_, W, ExtractError>,
 ) -> Result<(u64, u64), ExtractError> {
     make_readable(&mut movie, &mut tracks);
-    write_head(out, ftyp, &movie, tracks, ties)
+    write_head(out, ftyp, &movie, tracks, ties, fill)
 }
 
 /// Whether a movie timescale can be one that [`make_readable`] halved. Its
@@ -418,7 +428,11 @@ fn copied<'a>(b: &'a CopiedBox<'_>) -> Node<'a> {
     Node::Leaf {
         kind: b.kind,
         head: Vec::new(),
-        body: crate::boxes::Body::Bytes(Cow::Borrowed(&b.payload)),
+        body: if b.pictures.is_empty() {
+            Body::Bytes(Cow::Borrowed(&b.payload))
+        } else {
+            Body::Pictures(&b.payload, &b.pictures)
+        },
     }
 }
 

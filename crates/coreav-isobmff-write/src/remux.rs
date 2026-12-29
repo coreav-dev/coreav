@@ -11,6 +11,7 @@
 use crate::audio;
 use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
+use crate::covers::{self, Covers, LARGE_BOX};
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale, rescale_up};
 use crate::mux::{
@@ -931,6 +932,7 @@ fn remux<S: Source, R: Source, W: Write>(
                 },
                 &mut *source,
                 &mut retained,
+                &mut Covers::default(),
                 &mut |g| note(&mut k.gone, &mut k.gone_more, g),
             )?;
             muxer.set_boxes(index, tags)?;
@@ -964,6 +966,7 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     let (mut movie_gone, mut movie_more) = (Vec::new(), 0u64);
+    let mut covers = Covers::default();
     retained.report = true;
     if let Some(keep) = sanitize {
         let rewritten = describe(
@@ -987,6 +990,7 @@ fn remux<S: Source, R: Source, W: Write>(
             },
             &mut source,
             &mut retained,
+            &mut covers,
             &mut |g| note(&mut movie_gone, &mut movie_more, g),
         )?;
         muxer.set_movie_boxes(movie_tags)?;
@@ -1084,7 +1088,9 @@ fn remux<S: Source, R: Source, W: Write>(
         muxer.refer(video, *b"tmcd", track)?;
     }
 
-    let head = muxer.write_head(&mut out)?;
+    let head = muxer.write_head_with(&mut out, &covers, &mut |out, offset, len| {
+        covers::fill(&mut source, out, (offset, len))
+    })?;
 
     // Pass 2: the samples, in the order of the chunks in `mdat`.
     let shared: Vec<RefCell<S>> = std::iter::once(source)
@@ -1572,8 +1578,19 @@ pub(crate) enum Exclude<'a> {
     /// A user data, metadata or item list box whose children do not parse
     /// to its end is cut where they stop, so that no such item is copied
     /// unseen, and a box `item` lies in is left out when the walk does not
-    /// reach the item.
-    Extraction { item: Option<u64> },
+    /// reach the item. A cover whose value starts at an offset of `keep`
+    /// stays.
+    Extraction { item: Option<u64>, keep: &'a [u64] },
+}
+
+impl Exclude<'_> {
+    /// Whether the cover picture at `value` stays.
+    fn keeps(self, value: u64) -> bool {
+        match self {
+            Self::Values { values, .. } => !values.contains(&value),
+            Self::Extraction { keep, .. } => keep.contains(&value),
+        }
+    }
 }
 
 /// The `udta` and `meta` boxes `tags`, children of `parent` (of stream
@@ -1590,25 +1607,47 @@ pub(crate) fn tags_without<S: Source>(
     exclude: Exclude<'_>,
     source: &mut S,
     retained: &mut Retained,
+    covers: &mut Covers,
     gone: &mut dyn FnMut(Gone),
 ) -> Result<Vec<RawBox>, Error> {
     let mut boxes = Vec::new();
     let mut left = Left {
         found: Vec::new(),
+        cut: 0,
         gone,
     };
     for header in tags {
-        for tag in copy_boxes(
-            stream,
-            parent,
-            core::slice::from_ref(header),
-            source,
-            retained,
-        )? {
+        // Those of the movie: a track has no cover pictures.
+        let reduced = if stream.is_none() && header.size > LARGE_BOX {
+            covers.reduce(source, header, |value| exclude.keeps(value), retained.left)?
+        } else {
+            None
+        };
+        let marked = reduced.is_some();
+        let tags = match reduced {
+            Some(payload) => {
+                retained.charge(payload.len() as u64, header.offset)?;
+                vec![RawBox {
+                    kind: header.kind,
+                    payload,
+                }]
+            }
+            None => copy_boxes(
+                stream,
+                parent,
+                core::slice::from_ref(header),
+                source,
+                retained,
+            )?,
+        };
+        left.cut = 0;
+        for tag in tags {
             let at = header.payload_offset();
             let inside = |offset: &u64| at < *offset && *offset < header.end();
             let edited = match exclude {
-                Exclude::Values { values, gapless } if gapless && !values.iter().any(inside) => {
+                Exclude::Values { values, gapless }
+                    if gapless && !marked && !values.iter().any(inside) =>
+                {
                     Edited::Same
                 }
                 _ => without_covers(
@@ -1617,15 +1656,16 @@ pub(crate) fn tags_without<S: Source>(
                     at,
                     parent.with(tag.kind),
                     exclude,
+                    marked.then_some(&*covers),
                     &[],
                     &mut left,
                 )?,
             };
             let removed = matches!(edited, Edited::Removed);
             let unreached = match exclude {
-                Exclude::Extraction { item: Some(item) } => {
-                    inside(&item) && !left.found.contains(&item)
-                }
+                Exclude::Extraction {
+                    item: Some(item), ..
+                } => inside(&item) && !left.found.contains(&item),
                 _ => false,
             };
             if removed || unreached {
@@ -1689,7 +1729,7 @@ pub(crate) fn copy_boxes<S: Source>(
 
 /// Where a box sits in the item list layout that [`without_covers`] walks.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Level {
+pub(crate) enum Level {
     /// A user data box (`udta`, ISO/IEC 14496-12 8.10.1).
     UserData,
     /// A metadata box (`meta`, 8.11.1, or QuickTime's without version and
@@ -1705,7 +1745,7 @@ enum Level {
 
 impl Level {
     /// The level of a child of the movie box.
-    fn of(kind: FourCc) -> Self {
+    pub(crate) fn of(kind: FourCc) -> Self {
         match &kind.0 {
             b"udta" => Self::UserData,
             b"meta" => Self::Meta,
@@ -1714,7 +1754,7 @@ impl Level {
     }
 
     /// The level of a child of `kind` at this level.
-    fn child(self, kind: FourCc) -> Self {
+    pub(crate) fn child(self, kind: FourCc) -> Self {
         match (self, &kind.0) {
             (Self::UserData, b"meta") => Self::Meta,
             (Self::UserData | Self::Meta, b"ilst") => Self::List,
@@ -1735,6 +1775,8 @@ enum Edited {
 /// each box, given to `gone`.
 struct Left<'g> {
     found: Vec<u64>,
+    /// How much shorter the markers so far are than their `data` boxes.
+    cut: u64,
     gone: &'g mut dyn FnMut(Gone),
 }
 
@@ -1742,20 +1784,25 @@ struct Left<'g> {
 /// (under `path`, its own type included), without the item list entries
 /// `exclude` names: with [`Exclude::Values`], the `data` boxes whose
 /// values start at one of its offsets, an item left with no `data` box, and
-/// `iTunSMPB` items unless it keeps them; with [`Exclude::Extraction`], whole items, a list's entries keyed
+/// `iTunSMPB` items unless it keeps them; with [`Exclude::Extraction`], the
+/// items without a `data` box that it keeps, a list's entries keyed
 /// by `keys` (its `meta` box's) as [`metadata::is_cover_entry`] reads
 /// them. Each offset it leaves out is added to `left.found`, and each box
 /// to `left.gone`: the item, or the `data` box of an item that stays. A child
 /// list that does not parse ends the walk; the bytes after it are kept as
 /// stored, except that an extraction cuts them when they could hold a box,
 /// and leaves out a `meta` box whose `keys` box does not hold every key it
-/// counts.
+/// counts. With `covers`, the payload has their markers in place of the `data`
+/// boxes of cover pictures, and `at` is short of the offset in the file by
+/// `left.cut`; a picture over the limit is left out.
+#[allow(clippy::too_many_arguments)]
 fn without_covers(
     level: Level,
     payload: &[u8],
     at: u64,
     path: Path,
     exclude: Exclude<'_>,
+    covers: Option<&Covers>,
     keys: &[(FourCc, &[u8])],
     left: &mut Left<'_>,
 ) -> Result<Edited, Error> {
@@ -1799,30 +1846,49 @@ fn without_covers(
     let mut removed = Vec::new();
     let (mut changed, mut data_kept) = (false, false);
     for (child, bytes) in children {
+        let before = left.cut;
+        // The box as the source holds it, from its marker or not.
+        let marker = covers
+            .filter(|_| level == Level::Item)
+            .and_then(|covers| covers.place(child.kind));
+        let mut stored = child;
+        stored.offset = child.offset.saturating_add(before);
+        if marker.is_some() {
+            stored.kind = FourCc(*b"data");
+        }
+        let mut reason = BoxDropReason::NotCarried;
+        let cover_item = || level == Level::List && metadata::is_cover_entry(child.kind, keys);
         let edited = match exclude {
             Exclude::Values { gapless: false, .. }
                 if level == Level::List && is_gapless_item(&child, bytes) =>
             {
                 Edited::Removed
             }
-            Exclude::Values { values, .. } if level == Level::Item && child.kind.0 == *b"data" => {
-                let value = child.payload_offset().saturating_add(8);
-                if values.contains(&value) {
-                    left.found.push(value);
-                    Edited::Removed
-                } else {
-                    data_kept = true;
-                    Edited::Same
-                }
-            }
-            Exclude::Extraction { item }
-                if level == Level::List
-                    && (metadata::is_cover_entry(child.kind, keys)
-                        || item == Some(child.offset)) =>
+            Exclude::Extraction { item, .. }
+                if level == Level::List && item == Some(stored.offset) =>
             {
-                left.found.push(child.offset);
+                left.found.push(stored.offset);
                 Edited::Removed
             }
+            Exclude::Extraction { keep: [], .. } if cover_item() => Edited::Removed,
+            _ if level == Level::Item && stored.kind.0 == *b"data" => {
+                let value = marker.map_or(stored.payload_offset().saturating_add(8), |place| {
+                    left.cut = left.cut.saturating_add(place.cut);
+                    place.offset
+                });
+                if exclude.keeps(value) && marker.is_none_or(|place| !place.over) {
+                    data_kept = true;
+                    Edited::Same
+                } else {
+                    left.found.push(value);
+                    if marker.is_some_and(|place| place.over) {
+                        reason = BoxDropReason::TooLarge;
+                    }
+                    Edited::Removed
+                }
+            }
+            // Only the items of cover pictures lose `data` boxes.
+            Exclude::Extraction { .. } if level == Level::List && !cover_item() => Edited::Same,
             _ => {
                 let body = bytes
                     .get(usize::from(child.header_len)..)
@@ -1833,15 +1899,17 @@ fn without_covers(
                     child.payload_offset(),
                     path.with(child.kind),
                     exclude,
+                    covers,
                     &meta_keys,
                     left,
                 )?
             }
         };
+        stored.size = child.size.saturating_add(left.cut.saturating_sub(before));
         changed |= !matches!(edited, Edited::Same);
         match edited {
             Edited::Same => out.extend_from_slice(bytes),
-            Edited::Removed => removed.push(child),
+            Edited::Removed => removed.push((stored, reason)),
             Edited::Changed(body) => {
                 let size = u32::try_from(body.len().saturating_add(8)).map_err(|_| overflow())?;
                 out.extend(size.to_be_bytes());
@@ -1860,8 +1928,11 @@ fn without_covers(
     if level == Level::Item && !data_kept {
         return Ok(Edited::Removed);
     }
-    for header in removed {
-        (left.gone)(Gone::not_carried(path, header));
+    for (header, reason) in removed {
+        (left.gone)(Gone {
+            reason,
+            ..Gone::not_carried(path, header)
+        });
     }
     if !cut {
         out.extend_from_slice(tail);

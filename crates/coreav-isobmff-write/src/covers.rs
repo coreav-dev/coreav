@@ -1,0 +1,366 @@
+//! The cover pictures of a movie's item lists, copied from the source to the
+//! output without being held in memory (`docs/design/compat-cli.md`, "Cover
+//! pictures"). The metadata boxes around them are kept as [`RawBox`]es in which
+//! each picture's `data` box is a marker, so that they can be edited like any
+//! other; [`copied`] puts the pictures back.
+
+use crate::ExtractError;
+use crate::copy::COPY_BUFFER;
+use crate::moov::{CopiedBox, overflow};
+use crate::mux::RawBox;
+use crate::remux::Level;
+use coreav_isobmff::metadata;
+use coreav_isobmff::{BoxHeader, Error, FourCc, Parsed, Source, parse_box_header};
+use std::borrow::Cow;
+use std::io::Write;
+
+/// The most bytes of cover pictures in one output.
+const COVER_BYTES: u64 = 16 << 20;
+
+/// A metadata box above this size is read without its cover pictures.
+pub(crate) const LARGE_BOX: u64 = 1 << 20;
+
+/// The size of a marker: that of a `data` box without its value.
+const MARKER: u64 = 16;
+
+/// Bytes of the source: where they start, and how many or where they end.
+type Range = (u64, u64);
+
+/// A cover picture that a marker stands for.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    /// Where the value of its `data` box starts in the source.
+    pub(crate) offset: u64,
+    size: u64,
+    /// How much shorter the marker is than the `data` box.
+    pub(crate) cut: u64,
+    /// Whether the output cannot have it for [`COVER_BYTES`].
+    pub(crate) over: bool,
+}
+
+/// The cover pictures taken out of the movie's metadata boxes.
+pub(crate) struct Covers {
+    places: Vec<Place>,
+    left: u64,
+}
+
+impl Default for Covers {
+    fn default() -> Self {
+        Self {
+            places: Vec::new(),
+            left: COVER_BYTES,
+        }
+    }
+}
+
+impl Covers {
+    /// The picture that a box of type `kind` in an item stands for.
+    pub(crate) fn place(&self, kind: FourCc) -> Option<Place> {
+        self.places.get(marked(kind)?).copied()
+    }
+
+    /// The payload of the `udta` or `meta` box `header` without the values of
+    /// its cover pictures, of which `wanted` says those the output has. `None`
+    /// when what remains is larger than `room`, or cannot be marked.
+    pub(crate) fn reduce<S: Source>(
+        &mut self,
+        source: &mut S,
+        header: &BoxHeader,
+        wanted: impl Fn(u64) -> bool,
+        room: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let before = (self.places.len(), self.left);
+        let mut reader = Reader {
+            source,
+            covers: self,
+            wanted: &wanted,
+            room: usize::try_from(room).unwrap_or(usize::MAX),
+            out: Vec::new(),
+        };
+        let whole = (header.payload_offset(), header.end());
+        let read = reader.read(Level::of(header.kind), whole, &[])?;
+        let payload = read.map(|()| reader.out);
+        if payload.is_none() {
+            self.places.truncate(before.0);
+            self.left = before.1;
+        }
+        Ok(payload)
+    }
+}
+
+/// The number of the picture that a box of type `kind` marks.
+fn marked(kind: FourCc) -> Option<usize> {
+    let [0xFF, high, middle, low] = kind.0 else {
+        return None;
+    };
+    usize::try_from(u32::from_be_bytes([0, high, middle, low])).ok()
+}
+
+struct Reader<'a, S> {
+    source: &'a mut S,
+    covers: &'a mut Covers,
+    wanted: &'a dyn Fn(u64) -> bool,
+    room: usize,
+    out: Vec<u8>,
+}
+
+impl<S: Source> Reader<'_, S> {
+    /// Adds the payload from `start` to `end` of a box at `level`, or says
+    /// `None` as [`Covers::reduce`] does.
+    fn read(
+        &mut self,
+        level: Level,
+        (start, end): Range,
+        keys: &[u8],
+    ) -> Result<Option<()>, Error> {
+        let mut at = start;
+        if level == Level::Meta && end.saturating_sub(start) >= 8 {
+            let mut head = [0; 8];
+            self.source.read_exact_at(start, &mut head)?;
+            if !head.ends_with(b"hdlr") {
+                at = start.saturating_add(4);
+                if self.copy(start, at)?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut own_keys = Vec::new();
+        let listed = match level {
+            Level::List => metadata::keys(keys).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        while let Some(child) = self.child(at, end)? {
+            let next = child.end();
+            let inner = level.child(child.kind);
+            let body = (child.payload_offset(), next);
+            let item = level == Level::Item;
+            if item && child.kind.0.first() == Some(&0xFF) {
+                return Ok(None);
+            }
+            let value = child.payload_offset().saturating_add(8);
+            let read = if item && child.kind.0 == *b"data" && value < next {
+                self.mark(&child, value)?
+            } else if inner == Level::Other
+                || inner == Level::Item && !metadata::is_cover_entry(child.kind, &listed)
+            {
+                let from = self.out.len();
+                let copied = self.copy(at, next)?;
+                if level == Level::Meta && child.kind.0 == *b"keys" {
+                    let body = from.saturating_add(child.header_len.into());
+                    own_keys = self.out.get(body..).unwrap_or_default().to_vec();
+                }
+                copied
+            } else {
+                self.container(
+                    inner,
+                    at,
+                    body,
+                    if level == Level::Meta {
+                        &own_keys
+                    } else {
+                        keys
+                    },
+                )?
+            };
+            if read.is_none() {
+                return Ok(None);
+            }
+            at = next;
+        }
+        self.copy(at, end)
+    }
+
+    /// Adds a box whose children are read, with the size they then have.
+    fn container(
+        &mut self,
+        level: Level,
+        start: u64,
+        body: Range,
+        keys: &[u8],
+    ) -> Result<Option<()>, Error> {
+        let from = self.out.len();
+        if self.copy(start, body.0)?.is_none() || self.read(level, body, keys)?.is_none() {
+            return Ok(None);
+        }
+        let size = self.out.len().saturating_sub(from);
+        set_size(&mut self.out, from, size as u64)?;
+        Ok(Some(()))
+    }
+
+    /// Adds the marker of the picture at `value`.
+    fn mark(&mut self, data: &BoxHeader, value: u64) -> Result<Option<()>, Error> {
+        let size = data.end().saturating_sub(value);
+        let rest = self.covers.left.checked_sub(size);
+        let wanted = (self.wanted)(value);
+        if let Some(rest) = rest.filter(|_| wanted) {
+            self.covers.left = rest;
+        }
+        let index = u32::try_from(self.covers.places.len()).unwrap_or(u32::MAX);
+        let [0, high, middle, low] = index.to_be_bytes() else {
+            return Ok(None);
+        };
+        let from = self.out.len();
+        if self.copy(value.saturating_sub(8), value)?.is_none() {
+            return Ok(None);
+        }
+        let [.., len] = MARKER.to_be_bytes();
+        let head = [0, 0, 0, len, 0xFF, high, middle, low];
+        self.out.splice(from..from, head);
+        self.covers.places.push(Place {
+            offset: value,
+            size,
+            cut: data.size.saturating_sub(MARKER),
+            over: wanted && rest.is_none(),
+        });
+        Ok(Some(()))
+    }
+
+    /// Adds the bytes from `start` to `end` of the source.
+    fn copy(&mut self, start: u64, end: u64) -> Result<Option<()>, Error> {
+        let have = self.out.len();
+        let len = usize::try_from(end.saturating_sub(start)).unwrap_or(usize::MAX);
+        let Some(total) = have.checked_add(len).filter(|total| *total <= self.room) else {
+            return Ok(None);
+        };
+        if self.out.try_reserve(len).is_err() {
+            return Ok(None);
+        }
+        self.out.resize(total, 0);
+        let bytes = self.out.get_mut(have..).ok_or_else(overflow)?;
+        self.source.read_exact_at(start, bytes)?;
+        Ok(Some(()))
+    }
+
+    fn child(&mut self, at: u64, end: u64) -> Result<Option<BoxHeader>, Error> {
+        let room = end.saturating_sub(at);
+        let mut head = [0; 32];
+        let len = usize::try_from(room).map_or(head.len(), |room| room.min(head.len()));
+        let head = head.get_mut(..len).ok_or_else(overflow)?;
+        self.source.read_exact_at(at, head)?;
+        Ok(match parse_box_header(head, at, room) {
+            Ok(Parsed::Done(header)) => Some(header),
+            _ => None,
+        })
+    }
+}
+
+/// Sets the size of the box whose header starts at `from`.
+fn set_size(boxes: &mut [u8], from: usize, size: u64) -> Result<(), Error> {
+    let head = boxes.get_mut(from..).ok_or_else(overflow)?;
+    let large = head.starts_with(&1u32.to_be_bytes());
+    if large {
+        let field = head.get_mut(8..16).ok_or_else(overflow)?;
+        field.copy_from_slice(&size.to_be_bytes());
+    } else {
+        let size = u32::try_from(size).map_err(|_| overflow())?;
+        let field = head.get_mut(..4).ok_or_else(overflow)?;
+        field.copy_from_slice(&size.to_be_bytes());
+    }
+    Ok(())
+}
+
+/// The movie's metadata boxes for the output, with the pictures of `covers` in
+/// place of their markers.
+pub(crate) fn copied<'a>(
+    boxes: &'a [RawBox],
+    covers: &Covers,
+) -> Result<Vec<CopiedBox<'a>>, Error> {
+    let mut out = crate::mux::copied(boxes);
+    if covers.places.is_empty() {
+        return Ok(out);
+    }
+    // Each picture goes to one place, also when a box that was not read by
+    // [`Covers::reduce`] has markers of its own.
+    let mut places: Vec<Option<Place>> = covers.places.iter().copied().map(Some).collect();
+    for copied in &mut out {
+        let level = Level::of(FourCc(copied.kind));
+        if level == Level::Other {
+            continue;
+        }
+        let (mut payload, mut pictures) = (Vec::new(), Vec::new());
+        restore(
+            level,
+            &copied.payload,
+            &mut places,
+            &mut payload,
+            &mut pictures,
+        )?;
+        if !pictures.is_empty() {
+            copied.payload = Cow::Owned(payload);
+            copied.pictures = pictures;
+        }
+    }
+    Ok(out)
+}
+
+/// Adds the payload of a box at `level` with `data` boxes in place of the
+/// markers, and to `pictures` where each value goes. Returns the size with them.
+fn restore(
+    level: Level,
+    payload: &[u8],
+    places: &mut [Option<Place>],
+    out: &mut Vec<u8>,
+    pictures: &mut Vec<(usize, Range)>,
+) -> Result<u64, Error> {
+    let from = out.len();
+    let mut added = 0u64;
+    let mut at = 0usize;
+    if level == Level::Meta && payload.get(4..8) != Some(b"hdlr".as_slice()) {
+        at = 4.min(payload.len());
+    }
+    out.extend_from_slice(payload.get(..at).ok_or_else(overflow)?);
+    loop {
+        let rest = payload.get(at..).ok_or_else(overflow)?;
+        let Ok(Parsed::Done(child)) = parse_box_header(rest, 0, rest.len() as u64) else {
+            out.extend_from_slice(rest);
+            break;
+        };
+        let size = usize::try_from(child.size).map_err(|_| overflow())?;
+        let bytes = rest.get(..size).ok_or_else(overflow)?;
+        let start = out.len();
+        let place = marked(child.kind)
+            .filter(|_| level == Level::Item)
+            .and_then(|index| places.get_mut(index)?.take());
+        let inner = level.child(child.kind);
+        if let Some(place) = place {
+            out.extend_from_slice(bytes);
+            let kind = out.get_mut(start + 4..start + 8).ok_or_else(overflow)?;
+            kind.copy_from_slice(b"data");
+            pictures.push((out.len(), (place.offset, place.size)));
+            set_size(out, start, child.size.saturating_add(place.size))?;
+            added = added.saturating_add(place.size);
+        } else if inner == Level::Other {
+            out.extend_from_slice(bytes);
+        } else {
+            let head = usize::from(child.header_len);
+            out.extend_from_slice(bytes.get(..head).ok_or_else(overflow)?);
+            let body = bytes.get(head..).ok_or_else(overflow)?;
+            let before = pictures.len();
+            let whole = restore(inner, body, places, out, pictures)?;
+            if pictures.len() > before {
+                set_size(out, start, whole.saturating_add(head as u64))?;
+                added = added.saturating_add(whole.saturating_sub(body.len() as u64));
+            }
+        }
+        at = at.saturating_add(size);
+    }
+    Ok((out.len() - from) as u64 + added)
+}
+
+/// Writes the bytes of `source` that [`copied`] leaves to the writer.
+pub(crate) fn fill<S: Source, W: Write>(
+    source: &mut S,
+    out: &mut W,
+    (mut offset, mut len): Range,
+) -> Result<(), ExtractError> {
+    let mut buffer = vec![0; COPY_BUFFER];
+    while len > 0 {
+        let step = usize::try_from(len).map_or(buffer.len(), |len| len.min(buffer.len()));
+        let bytes = buffer.get_mut(..step).ok_or_else(overflow)?;
+        source.read_exact_at(offset, bytes)?;
+        out.write_all(bytes)?;
+        offset = offset.saturating_add(step as u64);
+        len = len.saturating_sub(step as u64);
+    }
+    Ok(())
+}

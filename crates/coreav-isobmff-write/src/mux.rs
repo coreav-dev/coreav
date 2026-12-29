@@ -21,13 +21,14 @@
 //! [`Limits::max_table_bytes`] across all tracks, plus what the caller
 //! copies with; never the size of the media.
 
-use crate::boxes::Node;
+use crate::boxes::{Fill, Node};
 use crate::chapters::ChapterTrack;
 use crate::copy::{COPY_BUFFER, Window};
+use crate::covers::Covers;
 use crate::m4a::remove_chapters;
 use crate::moov::{
-    CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, overflow,
-    rescale, write_head, write_readable_head,
+    CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, no_pictures,
+    overflow, rescale, write_head, write_readable_head,
 };
 use crate::tables::Tables;
 use crate::{Chapters, CopiedAudioBitRate, ExtractError};
@@ -601,6 +602,17 @@ impl Muxer {
     /// 8.3.2). Offsets are 32-bit (`stco`) unless the file ends beyond
     /// 4 GiB (`co64`).
     pub fn write_head<W: Write>(&mut self, out: &mut W) -> Result<Head, ExtractError> {
+        self.write_head_with(out, &Covers::default(), &mut no_pictures)
+    }
+
+    /// [`Muxer::write_head`] with the `covers` taken out of the movie boxes,
+    /// which `fill` writes.
+    pub(crate) fn write_head_with<W: Write>(
+        &mut self,
+        out: &mut W,
+        covers: &Covers,
+        fill: &mut Fill<'_, W, ExtractError>,
+    ) -> Result<Head, ExtractError> {
         self.open()?;
         if self.chunking == Chunking::Contiguous
             && !matches!(self.tracks.as_slice(), [track] if track.tables.chunk_count() == 1)
@@ -717,7 +729,7 @@ impl Muxer {
             created: self.movie.creation_time,
             modified: None,
             duration: movie_duration,
-            extra: copied(&self.movie.boxes),
+            extra: crate::covers::copied(&self.movie.boxes, covers)?,
         };
         let ties = if self.chunking == Chunking::Packets {
             Ties::TrackOrder
@@ -725,9 +737,9 @@ impl Muxer {
             Ties::SmallerFirst
         };
         let head = if self.readable_timescale {
-            write_readable_head(out, ftyp, movie, boxes, ties)?
+            write_readable_head(out, ftyp, movie, boxes, ties, fill)?
         } else {
-            write_head(out, ftyp, &movie, boxes, ties)?
+            write_head(out, ftyp, &movie, boxes, ties, fill)?
         };
         Ok(Head {
             data_start: head.0,
@@ -779,6 +791,7 @@ pub(crate) fn copied(boxes: &[RawBox]) -> Vec<CopiedBox<'_>> {
         .map(|b| CopiedBox {
             kind: b.kind.0,
             payload: Cow::Borrowed(&b.payload),
+            pictures: Vec::new(),
         })
         .collect()
 }

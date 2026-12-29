@@ -39,6 +39,7 @@ mod boxes;
 mod chapters;
 mod clip;
 mod copy;
+mod covers;
 mod cut;
 pub mod flv_output;
 pub mod hls;

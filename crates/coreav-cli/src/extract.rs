@@ -28,11 +28,13 @@ pub fn run<W: Write>(
         metadata,
         Rational::from_int(0),
         &[],
+        &[],
         out,
     )
 }
 
-/// [`run`] with the source's time `origin`, in seconds, at 0.
+/// [`run`] with the source's time `origin`, in seconds, at 0, and with the cover
+/// pictures `covers` of the source.
 pub fn run_from<W: Write>(
     path: &Path,
     choice: TrackChoice,
@@ -40,6 +42,7 @@ pub fn run_from<W: Write>(
     metadata: HeaderMetadata,
     origin: Rational,
     chapters: &[Chapter],
+    covers: &[u64],
     out: W,
 ) -> Result<Summary, WriteFailure> {
     let source = BufferedSource::new(FileSource::open(path)?);
@@ -51,6 +54,7 @@ pub fn run_from<W: Write>(
         metadata,
         origin,
         chapters,
+        covers,
         out,
     )?)
 }

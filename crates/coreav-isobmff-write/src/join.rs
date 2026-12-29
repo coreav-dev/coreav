@@ -24,7 +24,7 @@ use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::m4a::{audio_sample_entry, audio_sample_entry_with_config, unsupported};
 use crate::moov::{
     CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE,
-    edited_decode_start, ftyp, ftyp_minor, interleave, language, overflow, rescale,
+    edited_decode_start, ftyp, ftyp_minor, interleave, language, no_pictures, overflow, rescale,
     write_readable_head,
 };
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
@@ -446,11 +446,13 @@ pub fn join_mp4<S: Source, W: Write>(
                 .map(|payload| CopiedBox {
                     kind: *b"udta",
                     payload: Cow::Owned(payload),
+                    pictures: Vec::new(),
                 })
                 .collect(),
         },
         tracks,
         Ties::TrackOrder,
+        &mut no_pictures,
     )
     .map_err(output)?;
 

@@ -20,7 +20,7 @@ pub(super) struct CopiedVideo {
     audio_first: bool,
     /// The audio's language, `und` for none.
     language: [u8; 3],
-    left_out_covers: Vec<u64>,
+    pub(super) left_out_covers: Vec<u64>,
     timecodes: Vec<StreamTimecode>,
     chapters: Chapters,
     /// The video's encode, or `None` to copy it.

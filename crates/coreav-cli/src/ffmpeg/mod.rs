@@ -71,6 +71,7 @@ use coreav_isobmff_write::{
     chapters_within,
 };
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -216,6 +217,9 @@ pub enum Job {
         origin: Rational,
         /// The chapters to write.
         chapters: Vec<Chapter>,
+        /// The selected cover pictures, as `RemuxOptions::left_out_covers`
+        /// names others.
+        covers: Vec<u64>,
     },
     /// A keyframe-aligned clip, and the range to take where its own holds
     /// nothing, with the source's chapters.
@@ -1047,7 +1051,13 @@ fn plan_and_write(
                 .report,
         );
     }
+    let hidden = if list.is_none() {
+        list_mp4_covers(&command, &mut reports, &mut file).map_err(WriteFailure::from)?
+    } else {
+        None
+    };
     let reports = read.insert(reports).as_slice();
+    let every = hidden.as_deref().unwrap_or(reports);
     #[cfg(feature = "native-h264-encoder")]
     let copies_video = native.is_none();
     #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
@@ -1058,19 +1068,25 @@ fn plan_and_write(
         && list.is_none()
         && capture.is_none()
         && image_capture.is_none()
-        && let Some(job) = copied_video::plan(&command, reports)?
+        && let Some(mut job) = copied_video::plan(&command, reports)?
     {
+        covers = bound_mp4_covers(&command, every, &mut job.left_out_covers);
         let written = copied_video::write(&command, reports, &job, strict_safe)?;
         warn_of_covers(&command, &covers);
         return Ok(written);
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, reports)? else {
-            let (job, corrected) =
+            let (mut job, mut corrected) =
                 plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
+            if let Some(corrected) = &mut corrected {
+                mp4_covers(&command, every, corrected);
+            }
+            covers = mp4_covers(&command, every, &mut job);
             let missing = with_chapters(reports).and_then(missing_chapters);
             let written = write(&command, &job, corrected.as_ref())?;
             warn_of_missing_chapters(&command, missing);
+            warn_of_covers(&command, &covers);
             return Ok(written);
         };
         command.to_mut().maps = maps;
@@ -1082,6 +1098,13 @@ fn plan_and_write(
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
+    let every = every.get(..1).unwrap_or(every);
+    if let Some(corrected) = &mut corrected {
+        mp4_covers(&command, every, corrected);
+    }
+    if command.muxer.matroska().is_none() {
+        covers = mp4_covers(&command, every, &mut job);
+    }
     if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
     }
@@ -1196,8 +1219,6 @@ fn plan_and_write(
             if first {
                 covers.extend(left_out);
             }
-        } else if first {
-            covers.clear();
         }
     }
     let source = long_tags
@@ -1399,7 +1420,10 @@ fn codec_name(stream: &Stream) -> Option<&str> {
 /// Why an output lacks a cover picture without a JPEG or PNG header.
 const UNREADABLE: &str = "it could not be read";
 
-/// The most bytes of cover pictures in one Matroska output.
+/// Why an output lacks one of its cover pictures.
+const PAST_LIMIT: &str = "the output holds up to 16 MiB of pictures";
+
+/// The most bytes of cover pictures in one output.
 const COVER_BYTES: u64 = 16 << 20;
 
 /// Lists every cover picture in the reports where the output is a Matroska
@@ -1455,16 +1479,193 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
         let rest = left.checked_sub(place.size);
         left = rest.unwrap_or(left);
         if rest.is_none() {
-            let why = "the output holds up to 16 MiB of pictures";
-            left_out.extend(LeftOutCover::of(report, *index, why));
+            left_out.extend(LeftOutCover::of(report, *index, PAST_LIMIT));
         }
         rest.is_some()
     });
     left_out
 }
 
+/// Lists every cover picture in the reports of an MP4 or M4A output. Returns
+/// the reports with all of them for a command that runs natively only as if
+/// those that the reader leaves out were not there.
+fn list_mp4_covers(
+    command: &Command,
+    reports: &mut Vec<Report>,
+    source: &mut impl coreav_isobmff::Source,
+) -> Result<Option<Vec<Report>>, coreav_isobmff::Error> {
+    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Segment)
+        || reports
+            .iter()
+            .all(|report| report.unlisted_covers.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut listed = reports.clone();
+    if let Some((first, others)) = listed.split_first_mut() {
+        crate::ffprobe::list_all_covers(first, source)?;
+        for (report, path) in others.iter_mut().zip(&command.more_inputs) {
+            crate::ffprobe::list_all_covers(report, &mut FileSource::open(path)?)?;
+        }
+    }
+    if runs_natively(command, &listed) {
+        *reports = listed;
+        return Ok(None);
+    }
+    Ok(Some(listed))
+}
+
+/// Whether a command with an MP4 or M4A output has a native job.
+fn runs_natively(command: &Command, reports: &[Report]) -> bool {
+    #[cfg(feature = "transcode")]
+    match copied_video::plan(command, reports) {
+        Ok(None) => {}
+        job => return job.is_ok(),
+    }
+    let mut command = Cow::Borrowed(command);
+    if !command.more_inputs.is_empty() {
+        match first_input_encode(&command, reports) {
+            Ok(Some(maps)) => command.to_mut().maps = maps,
+            Ok(None) => {
+                return plan_admitted(reports, |reports| plan_inputs(&command, reports)).is_ok();
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(report) = reports.first() else {
+        return false;
+    };
+    let job = plan_admitted(std::slice::from_ref(report), |reports| {
+        plan(&command, reports.first().unwrap_or(report), None)
+    });
+    job.is_ok()
+}
+
+/// Has `job` keep up to [`COVER_BYTES`] of the cover pictures of the first input
+/// in MP4 or M4A output. `reports` list all of them. Returns those that the
+/// command selects and the output lacks.
+fn mp4_covers(command: &Command, reports: &[Report], job: &mut Job) -> Vec<LeftOutCover> {
+    let why = match job {
+        Job::Remux {
+            left_out_covers,
+            matroska: false,
+            ..
+        }
+        | Job::RemuxInputs {
+            left_out_covers, ..
+        }
+        | Job::Transcode(TranscodeJob {
+            left_out_covers, ..
+        }) if command.muxer == Muxer::Mp4 => {
+            return bound_mp4_covers(command, reports, left_out_covers);
+        }
+        Job::ExtractAudio {
+            covers,
+            metadata: HeaderMetadata::Copy,
+            ..
+        } => {
+            let selected = selected_covers(command, reports);
+            let (over, gone) = over_mp4_covers(reports, &selected);
+            covers.retain(|offset| !over.contains(offset));
+            return gone;
+        }
+        Job::ExtractAudio { .. } => "the copy leaves the source's metadata out",
+        Job::Clip(..) | Job::AudioClip(..) | Job::Split(_) => "a cut copy keeps none",
+        Job::AudioEncode { .. } if matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod) => {
+            "an audio encode keeps none"
+        }
+        _ => return Vec::new(),
+    };
+    let covers = selected_covers(command, reports).into_iter();
+    covers
+        .filter_map(|cover| LeftOutCover::at(reports, cover, why))
+        .collect()
+}
+
+/// Adds the cover pictures of the first input that are not selected, or that
+/// the output cannot hold, to `left_out`.
+fn bound_mp4_covers(
+    command: &Command,
+    reports: &[Report],
+    left_out: &mut Vec<u64>,
+) -> Vec<LeftOutCover> {
+    let selected = selected_covers(command, reports);
+    let (over, gone) = over_mp4_covers(reports, &selected);
+    let first = reports.first().map(|report| report.covers.as_slice());
+    let kept: HashSet<usize> = selected
+        .iter()
+        .filter(|(input, _)| *input == 0)
+        .map(|(_, index)| *index)
+        .collect();
+    let places = first.unwrap_or_default().iter().enumerate();
+    *left_out = places
+        .filter(|(index, (_, place))| !kept.contains(index) || over.contains(&place.offset))
+        .map(|(_, (_, place))| place.offset)
+        .collect();
+    gone
+}
+
+/// The cover pictures that `command` selects: their inputs and their places in
+/// the lists there.
+fn selected_covers(command: &Command, reports: &[Report]) -> Vec<(usize, usize)> {
+    let (streams, ranges) = input_streams(reports);
+    let video = |stream: &&Stream| stream.kind == StreamKind::Video && !stream.attached_pic;
+    let selected = match select_sources(command, &streams, &ranges) {
+        Ok(selected) => selected,
+        // `ffmpeg` takes a video before any cover picture.
+        Err(_) if streams.iter().any(video) => Vec::new(),
+        Err(_) => (0..streams.len()).collect(),
+    };
+    let selected: HashSet<usize> = selected.into_iter().collect();
+    let inputs = reports.iter().zip(&ranges).enumerate();
+    inputs
+        .flat_map(|(input, (report, range))| {
+            let covers = report.covers.iter().enumerate();
+            covers.map(move |(index, (stream, _))| (input, index, range.start + stream))
+        })
+        .filter(|(.., stream)| selected.contains(stream))
+        .map(|(input, index, _)| (input, index))
+        .collect()
+}
+
+/// Where the pictures of the first input start that are past [`COVER_BYTES`], and
+/// every one of `selected` that the output lacks: these, those of other inputs
+/// and those that the file does not hold as they are.
+fn over_mp4_covers(
+    reports: &[Report],
+    selected: &[(usize, usize)],
+) -> (HashSet<u64>, Vec<LeftOutCover>) {
+    let mut left = COVER_BYTES;
+    let mut over = HashSet::new();
+    let mut gone = Vec::new();
+    for cover in selected {
+        let (input, index) = *cover;
+        let place = reports
+            .get(input)
+            .and_then(|report| report.covers.get(index));
+        let Some((_, place)) = place else {
+            continue;
+        };
+        let rest = left.checked_sub(place.size);
+        let why = if input > 0 {
+            "the output has the metadata of the first input"
+        } else if !place.in_file {
+            "the source's movie box is compressed"
+        } else if let Some(rest) = rest {
+            left = rest;
+            continue;
+        } else {
+            over.insert(place.offset);
+            PAST_LIMIT
+        };
+        gone.extend(LeftOutCover::at(reports, *cover, why));
+    }
+    (over, gone)
+}
+
 /// A cover picture that the command selects and the output lacks.
 struct LeftOutCover {
+    input: usize,
     stream: usize,
     /// Its codec and size, unless it cannot be read.
     shape: Option<String>,
@@ -1474,12 +1675,20 @@ struct LeftOutCover {
 
 impl LeftOutCover {
     fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
-        let picture = report.streams.get(stream)?;
-        let (_, place) = report.covers.iter().find(|(i, _)| *i == stream)?;
+        let index = report.covers.iter().position(|(i, _)| *i == stream)?;
+        Self::at(std::slice::from_ref(report), (0, index), why)
+    }
+
+    /// The one at `index` of the covers of the input `input`.
+    fn at(reports: &[Report], (input, index): (usize, usize), why: &'static str) -> Option<Self> {
+        let report = reports.get(input)?;
+        let (stream, place) = report.covers.get(index)?;
+        let picture = report.streams.get(*stream)?;
         let codec = codec_name(picture)?;
         let (width, height) = (int(picture, "width"), int(picture, "height"));
         Some(Self {
-            stream,
+            input,
+            stream: *stream,
             shape: place
                 .readable
                 .then(|| format!("{codec}, {width}x{height}, ")),
@@ -1499,6 +1708,7 @@ fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
     let mut out = std::io::stderr();
     for cover in covers.iter().take(NAMED_COVERS) {
         let LeftOutCover {
+            input,
             stream,
             shape,
             bytes,
@@ -1507,7 +1717,7 @@ fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
         let shape = shape.as_deref().unwrap_or_default();
         let _ = writeln!(
             out,
-            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
+            "coreav ffmpeg: warning: the cover picture in stream #{input}:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
         );
     }
     let more = covers.len().saturating_sub(NAMED_COVERS);
@@ -2141,11 +2351,23 @@ pub fn plan(
                 "an M4A output from a Matroska or WebM input",
             ));
         }
-        let [stream] = selected.as_slice() else {
+        let mut tracks = selected.iter().filter(|i| !cover(**i));
+        let (Some(stream), None) = (tracks.next(), tracks.next()) else {
             return Err(Refusal::not_native(
                 "an M4A output of other than one audio stream",
             ));
         };
+        let pictures: Vec<usize> = selected.iter().copied().filter(|i| cover(*i)).collect();
+        if !pictures.is_sorted_by(|a, b| a < b) {
+            return Err(Refusal::not_native(
+                "cover pictures mapped twice or out of the input's order",
+            ));
+        }
+        if !pictures.is_empty() && command.map_metadata != MapMetadata::Default {
+            return Err(Refusal::not_native(
+                "cover pictures in M4A output without the source's metadata",
+            ));
+        }
         if streams
             .get(*stream)
             .is_none_or(|s| s.kind != StreamKind::Audio)
@@ -2160,6 +2382,12 @@ pub fn plan(
         return Ok(Job::ExtractAudio {
             stream: *stream,
             origin,
+            covers: report
+                .covers
+                .iter()
+                .filter(|(i, _)| pictures.binary_search(i).is_ok())
+                .map(|(_, cover)| cover.offset)
+                .collect(),
             // Without metadata `ffmpeg` drops their titles.
             chapters: match command.map_metadata {
                 MapMetadata::Strip => Vec::new(),
@@ -4271,6 +4499,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             metadata,
             origin,
             chapters,
+            covers,
         } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
@@ -4278,6 +4507,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             *metadata,
             *origin,
             chapters,
+            covers,
             out,
         )
         .map(|summary| crate::extract::document(&summary)),

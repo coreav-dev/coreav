@@ -10,7 +10,7 @@ use crate::cut::{CutPoints, latest_accepted};
 use crate::m4a::{audio_sample_entry, unsupported};
 use crate::moov::{
     CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, interleave,
-    language, overflow, rescale, write_head, write_readable_head,
+    language, no_pictures, overflow, rescale, write_head, write_readable_head,
 };
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
 use crate::tables::Tables;
@@ -593,6 +593,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
         },
         tracks,
         Ties::TrackOrder,
+        &mut no_pictures,
     )?;
     if let Some((chapters, _)) = &chapters {
         out.write_all(&chapters.data)?;
@@ -712,6 +713,7 @@ fn user_data(chapters: &[Chapter], track: bool) -> Vec<CopiedBox<'static>> {
     list.map(|list| CopiedBox {
         kind: list.kind.0,
         payload: list.payload.into(),
+        pictures: Vec::new(),
     })
     .into_iter()
     .collect()
@@ -735,6 +737,7 @@ fn add_chapters<'t>(
         track.extra.push(CopiedBox {
             kind: *b"tref",
             payload: reference.into(),
+            pictures: Vec::new(),
         });
     }
     tracks.push(chapters.track_box(id, tables));
@@ -920,6 +923,7 @@ pub(crate) fn write_cut_head<W: Write>(
         },
         tracks,
         Ties::TrackOrder,
+        &mut no_pictures,
     )?;
     Ok(Head {
         video: ClipTrack {

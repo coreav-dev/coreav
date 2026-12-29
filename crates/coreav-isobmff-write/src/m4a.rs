@@ -4,6 +4,7 @@
 use crate::audio;
 use crate::chapters::{self, ChapterTrack};
 use crate::copy::{COPY_BUFFER, ReadPlan, Window};
+use crate::covers::{self, Covers};
 use crate::moov::{
     EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, language, overflow,
     rescale, write_head,
@@ -84,6 +85,7 @@ pub fn extract_audio<S: Source, W: Write>(
         metadata,
         |_, _| Ok(()),
         &[],
+        &[],
         out,
     )
 }
@@ -94,7 +96,9 @@ pub fn extract_audio<S: Source, W: Write>(
 /// starts at 0. A Nero chapter list moves by the same time. An origin before 0
 /// is refused. `chapters`, whose times count from `origin`, become a text track
 /// beside the audio, as [`RemuxOptions::chapters`](crate::RemuxOptions::chapters)
-/// describes.
+/// describes. The cover pictures whose values start at the offsets `covers`, as
+/// [`RemuxOptions::left_out_covers`](crate::RemuxOptions::left_out_covers) names
+/// them, stay in the copied metadata, up to 16 MiB of them.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_audio_from<S: Source, W: Write>(
     source: S,
@@ -104,6 +108,7 @@ pub fn extract_audio_from<S: Source, W: Write>(
     metadata: HeaderMetadata,
     origin: Rational,
     chapters: &[Chapter],
+    covers: &[u64],
     out: W,
 ) -> Result<Summary, ExtractError> {
     let start = |header: &mut Header, described: &mut Described<'_>| {
@@ -116,7 +121,7 @@ pub fn extract_audio_from<S: Source, W: Write>(
         Ok(())
     };
     extract(
-        source, limits, allowlist, choice, metadata, start, chapters, out,
+        source, limits, allowlist, choice, metadata, start, chapters, covers, out,
     )
 }
 
@@ -131,6 +136,7 @@ fn extract<S: Source, W: Write>(
     metadata: HeaderMetadata,
     adjust: impl FnOnce(&mut Header, &mut Described<'_>) -> Result<(), Error>,
     chapters: &[Chapter],
+    covers: &[u64],
     mut out: W,
 ) -> Result<Summary, ExtractError> {
     let mut source = source;
@@ -217,6 +223,7 @@ fn extract<S: Source, W: Write>(
             &movie,
             track,
             gapless.and_then(|(_, at)| at),
+            covers,
             &mut source,
             limits,
         )?,
@@ -241,9 +248,10 @@ fn extract<S: Source, W: Write>(
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"M4A ", &[b"M4A ", b"mp42", b"isom"]),
-        &header.movie(&described),
+        &header.movie(&described)?,
         std::iter::once(audio).chain(text).collect(),
         Ties::TrackOrder,
+        &mut |out, offset, len| covers::fill(&mut source, out, (offset, len)),
     )?;
     if let Some((chapters, _)) = &chapters {
         out.write_all(&chapters.data)?;
@@ -479,14 +487,15 @@ struct Described<'m> {
     movie: Vec<RawBox>,
     track: Vec<RawBox>,
     handler_name: Option<&'m str>,
+    covers: Covers,
 }
 
 /// The source's `udta` and `meta` boxes of the movie and of `track`, as
-/// stored, without their cover pictures: every entry of an item list that
+/// stored, without their cover pictures but those whose values start at the
+/// offsets `keep`: an entry of an item list that
 /// [`coreav_isobmff::metadata::ListKey::is_cover`] names (`covr`, or keyed
-/// artwork), whole, since the output carries one audio stream and a cover
-/// picture is a stream of its own (`docs/design/compat-cli.md`, "Cover
-/// pictures"). With `smpb`, the offset of the movie's `iTunSMPB` item box
+/// artwork) goes whole when it has none of them. A cover picture is a stream
+/// of its own (`docs/design/compat-cli.md`, "Cover pictures"). With `smpb`, the offset of the movie's `iTunSMPB` item box
 /// that the output's edit list stands for, that item is left out too, so
 /// that the delay and padding are not given twice. The boxes are walked as
 /// copied ([`Exclude::Extraction`]): a list that does not parse to its end
@@ -499,6 +508,7 @@ fn described<'m, S: Source>(
     movie: &Movie,
     track: &'m Track,
     smpb: Option<u64>,
+    keep: &[u64],
     source: &mut S,
     limits: &Limits,
 ) -> Result<Described<'m>, Error> {
@@ -510,29 +520,36 @@ fn described<'m, S: Source>(
         });
     }
     let mut retained = Retained::new(limits);
+    let mut covers = Covers::default();
     let moov = Path::top().with(FourCc(*b"moov"));
     let movie_boxes = tags_without(
         None,
         moov,
         movie.tag_boxes(),
-        Exclude::Extraction { item: smpb },
+        Exclude::Extraction { item: smpb, keep },
         source,
         &mut retained,
+        &mut covers,
         &mut |_| {},
     )?;
     let track_boxes = tags_without(
         Some(track.stream_index),
         moov.with(FourCc(*b"trak")),
         track.tag_boxes(),
-        Exclude::Extraction { item: None },
+        Exclude::Extraction {
+            item: None,
+            keep: &[],
+        },
         source,
         &mut retained,
+        &mut Covers::default(),
         &mut |_| {},
     )?;
     Ok(Described {
         movie: movie_boxes,
         track: track_boxes,
         handler_name,
+        covers,
     })
 }
 
@@ -632,14 +649,14 @@ struct Header {
 }
 
 impl Header {
-    fn movie<'a>(&self, described: &'a Described<'_>) -> MovieBox<'a> {
-        MovieBox {
+    fn movie<'a>(&self, described: &'a Described<'_>) -> Result<MovieBox<'a>, Error> {
+        Ok(MovieBox {
             timescale: self.movie_timescale,
             created: self.movie_created,
             modified: Some(self.movie_modified),
             duration: self.movie_duration,
-            extra: copied(&described.movie),
-        }
+            extra: covers::copied(&described.movie, &described.covers)?,
+        })
     }
 
     fn track<'a>(
