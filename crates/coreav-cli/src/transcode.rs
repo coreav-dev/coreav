@@ -164,6 +164,9 @@ pub struct Request {
     pub timeout: u64,
     /// `--strict-safe`: no FFmpeg decoder.
     pub strict_safe: StrictSafe,
+    /// Print the errors the decoder reported as warnings; only `coreav
+    /// ffmpeg` asks.
+    pub decode_errors: bool,
 }
 
 /// The audio stream encoded to Opus, and how.
@@ -332,6 +335,9 @@ pub fn run<S: Source>(
             coreav_decode::Isolation::Sandboxed => "sandbox",
         };
         eprintln!("coreav-diagnostic-decoder-host: {isolation}");
+    }
+    if request.decode_errors {
+        decoders.warn_of_errors();
     }
     Ok(summary)
 }

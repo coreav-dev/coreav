@@ -221,6 +221,7 @@ impl Encoder {
 pub struct Decoders {
     owned: Vec<Box<dyn Backend>>,
     refused: Arc<OnceLock<String>>,
+    errors: coreav_decode::SharedDecodeErrors,
 }
 
 #[cfg(feature = "thumbnail")]
@@ -271,7 +272,30 @@ impl Decoders {
                 refused: Arc::clone(&self.refused),
             }));
         } else {
+            self.errors = Arc::clone(&backend.errors);
             self.owned.push(Box::new(backend));
+        }
+    }
+
+    /// Prints, as warnings of `coreav ffmpeg`, the errors the decoders
+    /// reported in a stream they decoded to the end the command asked for.
+    pub(crate) fn warn_of_errors(&self) {
+        use std::io::Write as _;
+        let errors = self.errors.lock().map(|e| e.clone()).unwrap_or_default();
+        let mut stderr = std::io::stderr().lock();
+        for line in errors.lines() {
+            let _ = writeln!(
+                stderr,
+                "coreav ffmpeg: warning: the video decoder reported: {line}"
+            );
+        }
+        let more = errors.more();
+        if more > 0 {
+            let _ = writeln!(
+                stderr,
+                "coreav ffmpeg: warning: the video decoder reported {more} more error{}",
+                if more == 1 { "" } else { "s" }
+            );
         }
     }
 

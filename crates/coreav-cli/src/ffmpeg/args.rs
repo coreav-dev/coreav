@@ -390,6 +390,8 @@ pub struct Command {
     pub stored: Option<Stored>,
     /// Whether `-loglevel` shows warnings.
     pub warnings: bool,
+    /// Whether `-loglevel` shows errors.
+    pub errors: bool,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -1297,6 +1299,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         input: file_path(input),
         stored: None,
         warnings: level.is_none_or(|level| level >= 24),
+        errors: level.is_none_or(|level| level >= 16),
         more_inputs,
         demuxer: None,
         input_seek: None,

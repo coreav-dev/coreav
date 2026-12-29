@@ -237,15 +237,15 @@ fn backends() -> Vec<Box<dyn Backend>> {
             args: vec![coreav_worker::WORKER_ARG.into(), STRICT_SAFE_ARG.into()],
         });
         #[cfg(feature = "dav1d")]
-        out.push(Box::new(SandboxedBackend {
-            backend: WorkerBackend::Dav1d,
-            options: options.clone(),
-        }));
+        out.push(Box::new(SandboxedBackend::new(
+            WorkerBackend::Dav1d,
+            options.clone(),
+        )));
         #[cfg(feature = "libvpx")]
-        out.push(Box::new(SandboxedBackend {
-            backend: WorkerBackend::Libvpx,
+        out.push(Box::new(SandboxedBackend::new(
+            WorkerBackend::Libvpx,
             options,
-        }));
+        )));
     }
     out
 }

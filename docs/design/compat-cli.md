@@ -1017,6 +1017,12 @@ documented syntax:
   listed in the implementation's refusal messages and below.
 - `-v`/`-loglevel` a level name or number, with or without `+`/`-` flags;
   it only sets what CoreAV writes on standard error (below).
+- Where FFmpeg decodes the video of a native `coreav ffmpeg` command that
+  succeeds, the errors its decoder reported are printed as warnings, at
+  `error` and the levels above it, as `ffmpeg` prints them: up to 5 lines,
+  then the number of the rest (`decode.md`, "The FFmpeg fallback"). `ffmpeg`
+  can print one twice, because it decodes the start of a file once more to
+  probe it. Packets a seek skips are not decoded, so theirs are not printed.
 
 ### Refusal and exit codes
 

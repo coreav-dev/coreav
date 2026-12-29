@@ -627,6 +627,7 @@
     "ffmpeg_mp3_information_headers_match_complete_oracle_files",
     "ffmpeg_mp3_outputs_keep_the_source_samples_and_quality",
     "ffmpeg_mp3_sources_and_refusals_are_build_aware",
+    "ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source",
     "ffmpeg_strict_safe_authorizes_resolved_audio_before_discovery",
     "fixtures_keep_their_frames_times_and_audio",
     "hostile_encoders_end_in_an_error_and_leave_nothing",

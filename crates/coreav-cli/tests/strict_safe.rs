@@ -573,6 +573,7 @@ fn the_decode_worker_runs_no_ffmpeg() {
                     args,
                 })
             },
+            errors: Default::default(),
         };
         let opened = backend.open(&StreamConfig::new(Codec::H264), &Limits::default());
         if strict {
@@ -613,6 +614,7 @@ fn no_sandboxed_decoder_starts_without_an_enforced_memory_limit() {
             program: bin().into(),
             args: vec!["__coreav_worker".into(), "--strict-safe".into()],
         }),
+        errors: Default::default(),
     };
     let opened = backend.open(&StreamConfig::new(Codec::Av1), &Limits::default());
     if cfg!(feature = "dav1d") && !no_limit() {

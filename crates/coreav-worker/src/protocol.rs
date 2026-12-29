@@ -12,7 +12,9 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-use coreav_decode::{Codec, CodecConfig, ConfigKind, ErrorKind, Limits, StreamConfig};
+use coreav_decode::{
+    Codec, CodecConfig, ConfigKind, DecodeErrors, ErrorKind, Limits, StreamConfig,
+};
 use coreav_frame::{Chroma, ChromaLocation, ColorInfo, PixelFormat};
 
 /// Largest worker message other than a frame sent inline.
@@ -38,6 +40,7 @@ const READY: u8 = 0x81;
 const FRAME: u8 = 0x82;
 const DONE: u8 = 0x83;
 const ERROR: u8 = 0x84;
+const DECODE_ERRORS: u8 = 0x85;
 
 /// A protocol violation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -614,6 +617,9 @@ pub enum WorkerMessage {
     /// A frame: its descriptor, and for an inline frame the data its
     /// planes' offsets refer to.
     Frame(FrameDescriptor, Vec<u8>),
+    /// Errors the decoder reported since the last of these messages, while
+    /// it goes on decoding.
+    DecodeErrors(DecodeErrors),
     /// Every frame is out.
     Done,
     /// The session failed.
@@ -669,6 +675,14 @@ impl WorkerMessage {
                 }
                 p.extend_from_slice(data);
                 FRAME
+            }
+            Self::DecodeErrors(errors) => {
+                put_u64(&mut p, errors.more());
+                p.push(u8::try_from(errors.lines().len()).unwrap_or(u8::MAX));
+                for line in errors.lines() {
+                    put_bytes(&mut p, line.as_bytes());
+                }
+                DECODE_ERRORS
             }
             Self::Done => DONE,
             Self::Error(kind, text) => {
@@ -729,6 +743,20 @@ impl WorkerMessage {
                     },
                     data.to_vec(),
                 ));
+            }
+            DECODE_ERRORS => {
+                let mut errors = DecodeErrors::default();
+                let more = w.u64()?;
+                let count = usize::from(w.u8()?);
+                if count > DecodeErrors::MAX_LINES {
+                    return Err(ProtocolError("too many decode errors"));
+                }
+                for _ in 0..count {
+                    let line = w.bytes(DecodeErrors::MAX_LINE)?;
+                    errors.add(&String::from_utf8_lossy(line));
+                }
+                errors.add_more(more);
+                Self::DecodeErrors(errors)
             }
             DONE => Self::Done,
             ERROR => {
@@ -811,6 +839,16 @@ mod tests {
         }
     }
 
+    /// As many errors as fit, each as long as they get.
+    fn full_decode_errors() -> DecodeErrors {
+        let mut errors = DecodeErrors::default();
+        for _ in 0..DecodeErrors::MAX_LINES {
+            errors.add(&"e".repeat(DecodeErrors::MAX_LINE));
+        }
+        errors.add_more(u64::MAX);
+        errors
+    }
+
     #[test]
     fn worker_messages_round_trip_and_limits() {
         let frame = WorkerMessage::Frame(
@@ -833,6 +871,7 @@ mod tests {
         for m in [
             WorkerMessage::Ready("x".into()),
             frame,
+            WorkerMessage::DecodeErrors(full_decode_errors()),
             WorkerMessage::Done,
             WorkerMessage::Error(ErrorKind::Limit, "y".into()),
         ] {

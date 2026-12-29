@@ -29,11 +29,11 @@ use std::time::{Duration, Instant};
 
 use coreav_decode::{
     BackendKind, Codec, Decoder, DecoderInfo, Error, ErrorKind, Isolation, Limits, Packet,
-    StreamConfig,
+    SharedDecodeErrors, StreamConfig,
 };
 use coreav_frame::{ColorInfo, Frame, Picture, Pixels, Plane};
 
-use showinfo::{FrameInfo, RawFormat, truncate};
+use showinfo::{FrameInfo, LogLine, RawFormat, truncate};
 
 /// How to run FFmpeg.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub fn arguments(options: &FfmpegOptions, codec: Codec, limits: &Limits) -> Vec<
         "-hide_banner",
         "-nostats",
         "-loglevel",
-        "info",
+        "repeat+level+info",
         // The filter graph (`showinfo`) and the output (raw video) only
         // pass frames on: one thread each, so that FFmpeg's memory does not
         // grow with the host's CPUs (`docs/design/decode.md`, "Memory").
@@ -289,6 +289,8 @@ pub struct FfmpegDecoder {
     message_reader: Option<JoinHandle<()>>,
     /// FFmpeg said its resource limits refused it ([`says_out_of_memory`]).
     out_of_memory: Arc<AtomicBool>,
+    /// The errors of FFmpeg's decoder ([`LogLine::decode_error`]).
+    errors: SharedDecodeErrors,
     /// Pts of frames the caller does not want, with their counts.
     discard: Arc<Mutex<HashMap<i64, u32>>>,
     limits: Limits,
@@ -356,12 +358,18 @@ impl FfmpegDecoder {
         }
         let messages = Arc::new(Mutex::new(VecDeque::new()));
         let out_of_memory = Arc::new(AtomicBool::new(false));
+        let errors = SharedDecodeErrors::default();
         let (info_tx, info_rx) = mpsc::channel();
         let message_reader = {
-            let messages = Arc::clone(&messages);
-            let out_of_memory = Arc::clone(&out_of_memory);
+            let log = Log {
+                infos: info_tx,
+                kept: Arc::clone(&messages),
+                out_of_memory: Arc::clone(&out_of_memory),
+                decoder: decoder_name(stream.codec),
+                errors: Arc::clone(&errors),
+            };
             let started = spawn_thread("coreav-ffmpeg-messages", move || {
-                read_messages(stderr, &info_tx, &messages, &out_of_memory);
+                read_messages(stderr, &log);
             });
             match started {
                 Ok(handle) => handle,
@@ -401,6 +409,7 @@ impl FfmpegDecoder {
             messages,
             message_reader: Some(message_reader),
             out_of_memory,
+            errors,
             discard,
             limits: limits.clone(),
             deadline,
@@ -408,6 +417,13 @@ impl FfmpegDecoder {
             done: false,
             last_pts: None,
         })
+    }
+
+    /// The errors FFmpeg's decoder reports while it goes on decoding. Once
+    /// [`Decoder::receive_frame`] has returned `None` after the end, all of
+    /// them are here.
+    pub fn errors(&self) -> SharedDecodeErrors {
+        Arc::clone(&self.errors)
     }
 
     /// FFmpeg's last messages, for an error report.
@@ -652,14 +668,22 @@ fn feed(mut stdin: std::process::ChildStdin, chunks: &Receiver<Vec<u8>>, waiting
     let _ = stdin.flush();
 }
 
-/// Reads FFmpeg's standard error: frame lines go to `infos`, the last few
-/// other lines are kept for error reports.
-fn read_messages(
-    mut stderr: impl Read,
-    infos: &Sender<Result<FrameInfo, String>>,
-    kept: &Mutex<VecDeque<String>>,
-    out_of_memory: &AtomicBool,
-) {
+/// Where the lines of FFmpeg's standard error go.
+struct Log {
+    /// Frame lines.
+    infos: Sender<Result<FrameInfo, String>>,
+    /// The last few other lines, for error reports.
+    kept: Arc<Mutex<VecDeque<String>>>,
+    /// Whether a line said so ([`says_out_of_memory`]).
+    out_of_memory: Arc<AtomicBool>,
+    /// FFmpeg's name of the decoder.
+    decoder: &'static str,
+    /// What the decoder reported ([`LogLine::decode_error`]).
+    errors: SharedDecodeErrors,
+}
+
+/// Reads FFmpeg's standard error into `log`.
+fn read_messages(mut stderr: impl Read, log: &Log) {
     let mut buf = [0u8; 8192];
     let mut line: Vec<u8> = Vec::with_capacity(MAX_LINE);
     let mut overflow = false;
@@ -671,7 +695,7 @@ fn read_messages(
         for &b in buf.get(..n).unwrap_or(&[]) {
             if b == b'\n' || b == b'\r' {
                 if !line.is_empty() {
-                    handle_line(&line, overflow, infos, kept, out_of_memory);
+                    handle_line(&line, overflow, log);
                 }
                 line.clear();
                 overflow = false;
@@ -683,24 +707,18 @@ fn read_messages(
         }
     }
     if !line.is_empty() {
-        handle_line(&line, overflow, infos, kept, out_of_memory);
+        handle_line(&line, overflow, log);
     }
 }
 
-fn handle_line(
-    line: &[u8],
-    overflow: bool,
-    infos: &Sender<Result<FrameInfo, String>>,
-    kept: &Mutex<VecDeque<String>>,
-    out_of_memory: &AtomicBool,
-) {
+fn handle_line(line: &[u8], overflow: bool, log: &Log) {
     let text = String::from_utf8_lossy(line);
     if says_out_of_memory(&text) {
-        out_of_memory.store(true, Ordering::Relaxed);
+        log.out_of_memory.store(true, Ordering::Relaxed);
     }
     if !overflow {
         if let Some(parsed) = showinfo::parse_line(&text) {
-            let _ = infos.send(parsed);
+            let _ = log.infos.send(parsed);
             return;
         }
     }
@@ -708,11 +726,18 @@ fn handle_line(
         // Side data and colour lines of a frame.
         return;
     }
-    if let Ok(mut kept) = kept.lock() {
+    let message = LogLine::parse(&text);
+    if let Some(error) = message.decode_error(log.decoder) {
+        if let Ok(mut errors) = log.errors.lock() {
+            errors.add(&error);
+        }
+    }
+    if let Ok(mut kept) = log.kept.lock() {
         if kept.len() == KEPT_LINES {
             kept.pop_front();
         }
-        kept.push_back(truncate(text.trim(), KEPT_LINE).to_owned());
+        let line = format!("{}{}", message.contexts, message.text);
+        kept.push_back(truncate(line.trim(), KEPT_LINE).to_owned());
     }
 }
 
@@ -887,13 +912,19 @@ fn read_frame(
 /// test drive [`read_messages`] without a process.
 #[doc(hidden)]
 pub fn parse_messages_for_test(input: &[u8]) -> (Vec<Result<FrameInfo, String>>, Vec<String>) {
-    let (tx, rx) = mpsc::channel();
-    let kept = Mutex::new(VecDeque::new());
-    read_messages(io::Cursor::new(input), &tx, &kept, &AtomicBool::new(false));
-    drop(tx);
-    let infos = rx.into_iter().collect();
-    let kept = kept.into_inner().map(Vec::from).unwrap_or_default();
-    (infos, kept)
+    let (infos, frames) = mpsc::channel();
+    let kept = Arc::new(Mutex::new(VecDeque::new()));
+    let log = Log {
+        infos,
+        kept: Arc::clone(&kept),
+        out_of_memory: Arc::default(),
+        decoder: decoder_name(Codec::H264),
+        errors: SharedDecodeErrors::default(),
+    };
+    read_messages(io::Cursor::new(input), &log);
+    drop(log);
+    let kept = kept.lock().map(|k| k.iter().cloned().collect());
+    (frames.into_iter().collect(), kept.unwrap_or_default())
 }
 
 #[cfg(test)]

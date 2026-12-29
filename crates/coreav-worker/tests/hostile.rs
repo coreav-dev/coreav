@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Codec, Decoder, ErrorKind, Limits, Packet, StreamConfig};
+use coreav_decode::{Codec, Decoder, ErrorKind, Limits, Packet, SharedDecodeErrors, StreamConfig};
 use coreav_frame::Pixels;
 use coreav_worker::{SandboxedDecoder, TransferMode, WorkerBackend, WorkerCommand, WorkerOptions};
 
@@ -20,6 +20,7 @@ const READY: u8 = 0x81;
 const FRAME: u8 = 0x82;
 const DONE: u8 = 0x83;
 const ERROR: u8 = 0x84;
+const DECODE_ERRORS: u8 = 0x85;
 
 fn message(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut m = ((payload.len() + 1) as u32).to_le_bytes().to_vec();
@@ -32,6 +33,17 @@ fn ready() -> Vec<u8> {
     let mut p = 4u32.to_le_bytes().to_vec();
     p.extend_from_slice(b"fake");
     message(READY, &p)
+}
+
+/// Errors a decoder went on after: `lines`, and `more` without theirs.
+fn decode_errors(lines: &[&[u8]], more: u64) -> Vec<u8> {
+    let mut p = more.to_le_bytes().to_vec();
+    p.push(lines.len() as u8);
+    for line in lines {
+        p.extend_from_slice(&(line.len() as u32).to_le_bytes());
+        p.extend_from_slice(line);
+    }
+    message(DECODE_ERRORS, &p)
 }
 
 /// A frame descriptor: `planes` as (offset, stride, len), then `data`.
@@ -252,6 +264,21 @@ fn hostile_workers_end_in_errors() {
             "sleep 1",
         ),
         (
+            "decode errors before ready",
+            decode_errors(&[b"x"], 0),
+            "sleep 1",
+        ),
+        (
+            "too many decode errors",
+            with(decode_errors(&[&b"x"[..]; 6], 0)),
+            "sleep 1",
+        ),
+        (
+            "a decode error too long",
+            with(decode_errors(&[&[b'x'; 241]], 0)),
+            "sleep 1",
+        ),
+        (
             "truncated message",
             with(vec![50, 0, 0, 0, FRAME, 1, 2]),
             "exit 0",
@@ -262,6 +289,37 @@ fn hostile_workers_end_in_errors() {
         let result = session(shell(&bytes, then));
         assert!(result.is_err(), "{name}: {result:?}");
     }
+}
+
+/// The parent trusts neither the text nor the number of the errors.
+#[test]
+fn decode_errors_stay_bounded_and_printable() {
+    let mut bytes = ready();
+    for _ in 0..50 {
+        bytes.extend(decode_errors(
+            &[b"\x1b[2J\x07bad\r\n\xff\xc2\x9b", b"next"],
+            1,
+        ));
+    }
+    bytes.extend(decode_errors(&[], u64::MAX));
+    bytes.extend(message(DONE, &[]));
+    let errors = SharedDecodeErrors::default();
+    let mut decoder = SandboxedDecoder::open_reporting(
+        &options(shell(&bytes, "sleep 1")),
+        WorkerBackend::Ffmpeg,
+        &stream(),
+        &limits(),
+        &errors,
+    )
+    .expect("open");
+    decoder.send_eof().expect("eof");
+    assert!(decoder.receive_frame().expect("end").is_none());
+    let errors = errors.lock().expect("errors");
+    assert_eq!(
+        errors.lines(),
+        ["[2Jbad", "next", "[2Jbad", "next", "[2Jbad"]
+    );
+    assert_eq!(errors.more(), u64::MAX);
 }
 
 fn escaped(bytes: &[u8]) -> String {

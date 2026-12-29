@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use coreav_decode::{
     Backend, BackendKind, Decoder, DecoderInfo, Error, ErrorKind, Isolation, Limits, Packet,
-    StreamConfig, StreamTraits, Support,
+    SharedDecodeErrors, StreamConfig, StreamTraits, Support,
 };
 use coreav_frame::{ColorInfo, Frame, Pixels, SharedMemory, SharedPicture};
 
@@ -149,6 +149,20 @@ pub struct SandboxedBackend {
     pub backend: WorkerBackend,
     /// How to run the worker.
     pub options: WorkerOptions,
+    /// The errors its decoders report while they go on decoding: only the
+    /// FFmpeg fallback reports any.
+    pub errors: SharedDecodeErrors,
+}
+
+impl SandboxedBackend {
+    /// `backend` in a worker run as `options` say.
+    pub fn new(backend: WorkerBackend, options: WorkerOptions) -> Self {
+        Self {
+            backend,
+            options,
+            errors: SharedDecodeErrors::default(),
+        }
+    }
 }
 
 impl Backend for SandboxedBackend {
@@ -181,11 +195,12 @@ impl Backend for SandboxedBackend {
     }
 
     fn open(&self, stream: &StreamConfig, limits: &Limits) -> Result<Box<dyn Decoder>, Error> {
-        Ok(Box::new(SandboxedDecoder::open(
+        Ok(Box::new(SandboxedDecoder::open_reporting(
             &self.options,
             self.backend,
             stream,
             limits,
+            &self.errors,
         )?))
     }
 }
@@ -309,6 +324,8 @@ const MAX_QUEUED_FRAMES: usize = 4;
 struct Queue {
     state: Mutex<QueueState>,
     room: Condvar,
+    /// The errors the worker's decoder reports beside its frames.
+    errors: SharedDecodeErrors,
 }
 
 #[derive(Default)]
@@ -476,6 +493,19 @@ impl SandboxedDecoder {
         stream: &StreamConfig,
         limits: &Limits,
     ) -> Result<Self, Error> {
+        Self::open_reporting(options, backend, stream, limits, &Arc::default())
+    }
+
+    /// [`SandboxedDecoder::open`], adding the errors the decoder reports
+    /// while it goes on to `errors`. Once [`Decoder::receive_frame`] has
+    /// returned `None` after the end, all of them are there.
+    pub fn open_reporting(
+        options: &WorkerOptions,
+        backend: WorkerBackend,
+        stream: &StreamConfig,
+        limits: &Limits,
+        errors: &SharedDecodeErrors,
+    ) -> Result<Self, Error> {
         let deadline = limits.deadline();
         let buffers = if matches!(backend, WorkerBackend::Dav1d | WorkerBackend::Libvpx) {
             24
@@ -548,7 +578,10 @@ impl SandboxedDecoder {
         let kept = Arc::new(Mutex::new(Vec::new()));
         let (writer, jobs) = mpsc::channel::<WriteJob>();
         let held: HeldSlots = Arc::new((0..slot_count).map(|_| AtomicBool::new(false)).collect());
-        let queue = Arc::new(Queue::default());
+        let queue = Arc::new(Queue {
+            errors: Arc::clone(errors),
+            ..Queue::default()
+        });
         let (events_tx, events) = mpsc::channel();
         let started = {
             let kept = Arc::clone(&kept);
@@ -1167,6 +1200,12 @@ fn read_worker(
                         }
                     }
                 }
+            }
+            Ok(WorkerMessage::DecodeErrors(reported)) => {
+                if let Ok(mut errors) = queue.errors.lock() {
+                    errors.append(&reported);
+                }
+                continue;
             }
             Ok(WorkerMessage::Done) => {
                 let _ = events.send(Event::Done);
