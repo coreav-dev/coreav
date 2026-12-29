@@ -412,7 +412,11 @@ fn a_copy_from_matroska_starts_with_the_oracles_default_tracks() {
         ],
     ][..];
     let encodes = &[&["-map", "0", "-c:v", "libx264", "-c:a", "copy"][..]][..];
-    let sources = [("ac3", copies), ("aac", encodes)];
+    let decodes = cfg!(any(feature = "native-h264", feature = "ffmpeg-fallback"));
+    let sources = [
+        ("ac3", copies),
+        ("aac", if decodes { encodes } else { &[] }),
+    ];
     let flags = [[1, 1, 0], [1, 0, 1], [0, 0, 0], [0, 1, 1], [1, 0, 0]];
     for (flags, (codec, commands)) in flags.iter().flat_map(|f| sources.map(|s| (f, s))) {
         let flags = flags.map(|flag| if flag == 1 { "default" } else { "0" });
