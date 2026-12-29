@@ -1133,6 +1133,60 @@ fn cadence(t: &mut InputTrack) {
     }
 }
 
+/// States the frame duration of a copied video track whose frames are evenly
+/// spaced, up to one tick of the source's clock: a 90 kHz clock has 23.976
+/// frames a second alternately 3,753 and 3,754 ticks apart. The presentation
+/// times are rounded to milliseconds already, so the decode times give the
+/// step: with the last frame's duration as FFmpeg averages them, or without it
+/// where that frame lasts longer or shorter than the others.
+fn copied_cadence(t: &mut InputTrack) {
+    const SECOND: i128 = 1_000_000_000;
+    if !matches!(t.header.media, Media::Video { .. }) {
+        return;
+    }
+    let (num, den) = (t.time_base.num, i128::from(t.time_base.den));
+    let ticks = |ns: i64| (i128::from(ns) * den + num * SECOND / 2).div_euclid(num * SECOND);
+    let (Some(first), Some(last)) = (t.packets.first(), t.packets.last()) else {
+        return;
+    };
+    let (first, steps) = (ticks(first.dts_ns), t.packets.len() as i128 - 1);
+    let length = ticks(last.dts_ns) - first;
+    let own = last.packet.duration_ns.and_then(|d| i64::try_from(d).ok());
+    let whole = own.map(|own| (length + ticks(own), steps + 1));
+    let even = |&(length, steps): &(i128, i128)| {
+        let slack = i128::from(length >= 10 * steps);
+        let mut places = t.packets.iter().map(|s| ticks(s.dts_ns) - first).zip(0..);
+        length > 0 && places.all(|(at, n)| (at * steps - length * n).abs() <= slack * steps)
+    };
+    let mut lengths = whole.into_iter().chain([(length, steps)]);
+    let Some((length, steps)) = lengths.find(even).filter(|_| steps > 0) else {
+        return;
+    };
+    let step = length * num * SECOND / (steps * den);
+    let tick = i128::from(length >= 10 * steps) * num * SECOND / den + 1;
+    if step == 0 {
+        return;
+    }
+    let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
+    times.sort_unstable();
+    let start = times.first().map_or(0, |start| i128::from(*start));
+    let slack = (tick + 1_000_000).min(step / 2);
+    let presented = times.iter().zip(0..).all(|(time, n)| {
+        let place = length * n * num * SECOND / (steps * den);
+        (i128::from(*time) - start - place).abs() <= slack
+    });
+    let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
+        return;
+    };
+    t.header.default_duration_ns = Some(step);
+    for stored in &mut t.packets {
+        let own = stored.packet.duration_ns;
+        if own.is_some_and(|own| i128::from(own.abs_diff(step)) <= tick) {
+            stored.packet.duration_ns = Some(step);
+        }
+    }
+}
+
 fn ns(value: i128, scale: u64) -> Result<i64, Error> {
     if scale == 0 {
         return Err(unsupported("zero media timescale"));

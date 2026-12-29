@@ -4051,6 +4051,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 drop_video: false,
                 chapters: chapters.clone(),
                 ffmpeg_brands: true,
+                enable_default_tracks: true,
             };
             coreav_isobmff_write::remux_matroska_compatible(
                 coreav_mkv::BufferedSource::new(

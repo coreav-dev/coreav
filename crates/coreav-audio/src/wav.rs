@@ -1,11 +1,13 @@
-//! WAV output: the RIFF `WAVE` header (`fmt ` and `data` chunks) for
-//! interleaved little-endian PCM.
+//! WAV output: the RIFF `WAVE` header (`fmt ` and `data` chunks, and `fact`
+//! for floats) for interleaved little-endian PCM.
 //!
 //! The header carries `WAVE_FORMAT_EXTENSIBLE` with the channel mask when
-//! there are more than two channels, more than 16 bits per sample or a rate
+//! there are more than two channels, integers of more than 16 bits or a rate
 //! above 48 kHz. The high-rate choice preserves the pinned oracle's explicit
 //! speaker layout. Otherwise it uses the plain `WAVE_FORMAT_PCM` (1)
-//! or `WAVE_FORMAT_IEEE_FLOAT` (3) otherwise. The sizes are written as
+//! or `WAVE_FORMAT_IEEE_FLOAT` (3). Every format but `WAVE_FORMAT_PCM` states
+//! the size of its extension, and floats their number of samples in a `fact`
+//! chunk, 0 while it is unknown. The sizes are written as
 //! `0xFFFFFFFF` while the length is unknown (a pipe), the convention
 //! streaming writers use, and patched once it is known; a length past the
 //! 32-bit fields keeps `0xFFFFFFFF` ([`crate::Warning::WavTooLarge`]).
@@ -16,8 +18,8 @@ use std::io::Write;
 
 /// The header for `channels` channels of `format` at `sample_rate` with
 /// the speaker positions `mask` (`dwChannelMask`), for `data_bytes` bytes
-/// of samples, or an unknown length: 44 bytes for the plain formats, 68
-/// for the extensible one. Its length depends only on the format and the
+/// of samples, or an unknown length: 44 bytes for plain integers, 58 for
+/// plain floats, and 68 and 80 for the extensible format. Its length depends only on the format and the
 /// channel count and rate, so it can be rewritten in place once the length is known.
 pub fn header(
     format: SampleFormat,
@@ -29,13 +31,14 @@ pub fn header(
     let bits = format.bits();
     let block_align = channels.saturating_mul(bits / 8);
     let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
-    let extensible = channels > 2 || bits > 16 || sample_rate > 48_000;
-    let tag: u16 = match (extensible, format) {
-        (true, _) => 0xFFFE,
-        (false, SampleFormat::F32) => 3,
-        (false, _) => 1,
+    let float = format == SampleFormat::F32;
+    let extensible = channels > 2 || (bits > 16 && !float) || sample_rate > 48_000;
+    let (tag, format_bytes): (u16, u32) = match (extensible, float) {
+        (true, _) => (0xFFFE, 40),
+        (false, true) => (3, 18),
+        (false, false) => (1, 16),
     };
-    let header_bytes: u64 = if extensible { 68 } else { 44 };
+    let header_bytes = u64::from(format_bytes) + if float { 40 } else { 28 };
     let riff_size = data_bytes
         .and_then(|d| d.checked_add(header_bytes - 8))
         .and_then(|d| u32::try_from(d).ok())
@@ -44,16 +47,12 @@ pub fn header(
         .and_then(|d| u32::try_from(d).ok())
         .filter(|&d| d != u32::MAX)
         .unwrap_or(u32::MAX);
-    let mut out = Vec::with_capacity(68);
+    let mut out = Vec::with_capacity(80);
     out.extend_from_slice(b"RIFF");
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
-    if extensible {
-        out.extend_from_slice(&40u32.to_le_bytes());
-    } else {
-        out.extend_from_slice(&16u32.to_le_bytes());
-    }
+    out.extend_from_slice(&format_bytes.to_le_bytes());
     out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&channels.to_le_bytes());
     out.extend_from_slice(&sample_rate.to_le_bytes());
@@ -66,11 +65,22 @@ pub fn header(
         // KSDATAFORMAT_SUBTYPE_PCM or _IEEE_FLOAT.
         out.extend_from_slice(&bits.to_le_bytes());
         out.extend_from_slice(&mask.to_le_bytes());
-        let code: u16 = if format == SampleFormat::F32 { 3 } else { 1 };
+        let code: u16 = if float { 3 } else { 1 };
         out.extend_from_slice(&code.to_le_bytes());
         out.extend_from_slice(&[
             0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
         ]);
+    } else if float {
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    if float {
+        let samples = data_bytes
+            .and_then(|d| d.checked_div(u64::from(block_align)))
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+        out.extend_from_slice(b"fact");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&samples.to_le_bytes());
     }
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_size.to_le_bytes());
@@ -169,6 +179,33 @@ mod tests {
             u32::from_le_bytes(wide[64..68].try_into().unwrap()),
             u32::MAX
         );
+    }
+
+    #[test]
+    fn float_headers_state_their_samples() {
+        for (channels, rate, tag, length) in [
+            (1, 48_000, 3, 58),
+            (2, 44_100, 3, 58),
+            (2, 96_000, 0xFFFE, 80),
+            (6, 48_000, 0xFFFE, 80),
+        ] {
+            let bytes = u32::from(channels) * 4 * 480;
+            let known = header(SampleFormat::F32, channels, rate, 3, Some(bytes.into()));
+            let unknown = header(SampleFormat::F32, channels, rate, 3, None);
+            let field = |header: &[u8], at: usize| {
+                u32::from_le_bytes(header[at..at + 4].try_into().unwrap())
+            };
+            assert_eq!((known.len(), unknown.len()), (length, length));
+            assert_eq!(u16::from_le_bytes([known[20], known[21]]), tag);
+            assert_eq!(field(&known, 16) as usize, length - 40);
+            assert_eq!(field(&known, 4), bytes + length as u32 - 8);
+            assert_eq!(&known[length - 20..length - 16], b"fact");
+            assert_eq!(field(&known, length - 16), 4);
+            assert_eq!(field(&known, length - 12), 480);
+            assert_eq!(field(&unknown, length - 12), 0);
+            assert_eq!(&known[length - 8..length - 4], b"data");
+            assert_eq!(field(&known, length - 4), bytes);
+        }
     }
 
     #[test]
