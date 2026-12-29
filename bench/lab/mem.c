@@ -41,6 +41,7 @@ static inline void small(unsigned char *d, const unsigned char *s, size_t n) {
     }
 }
 
+#ifndef ONLY_SET
 void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = dst;
     const unsigned char *s = src;
@@ -63,6 +64,15 @@ void *memmove(void *dst, const void *src, size_t n) {
         return dst;
     }
     if ((size_t)(d - s) >= n) {
+#ifdef STR
+        if (n >= STR && (size_t)(s - d) >= n && (((uintptr_t)d ^ (uintptr_t)s) & 15) == 0) {
+            void *to = d;
+            size_t words = n >> 3, rest = n & 7;
+            __asm__ volatile("rep movsq" : "+D"(to), "+S"(s), "+c"(words) : : "memory");
+            __asm__ volatile("rep movsb" : "+D"(to), "+S"(s), "+c"(rest) : : "memory");
+            return dst;
+        }
+#endif
 #ifdef BIG
         if (n >= BIG && (size_t)(s - d) >= n) {
             V first = LD(s), last = LD(s + n - W);
@@ -111,7 +121,9 @@ void *memmove(void *dst, const void *src, size_t n) {
 }
 
 void *memcpy(void *dst, const void *src, size_t n) __attribute__((alias("memmove")));
+#endif
 
+#ifndef ONLY_COPY
 void *memset(void *dst, int c, size_t n) {
     unsigned char *d = dst;
     if (n < 16) {
@@ -138,6 +150,16 @@ void *memset(void *dst, int c, size_t n) {
     }
     V v = SET(c);
     size_t i = 0;
+#ifdef STR
+    if (n >= STR) {
+        uint64_t word = 0x0101010101010101ull * (unsigned char)c;
+        size_t words = n >> 3;
+        void *to = d;
+        __asm__ volatile("rep stosq" : "+D"(to), "+c"(words) : "a"(word) : "memory");
+        ST(d + n - W, v);
+        return dst;
+    }
+#endif
 #ifdef BIG
     if (n >= BIG) {
         uint64_t word = 0x0101010101010101ull * (unsigned char)c;
@@ -154,3 +176,4 @@ void *memset(void *dst, int c, size_t n) {
     ST(d + n - W, v);
     return dst;
 }
+#endif

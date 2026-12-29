@@ -13,20 +13,27 @@ if [ "$arm" = gnu ]; then
     cp target/dist/coreav "$out/gnu-${f%%:*}"
   done
 else
-  if [ "$arm" = mem ] || [ "$arm" = big ]; then
+  if [ "$arm" = count ]; then
+    gcc -O2 -c -fno-builtin -fno-tree-loop-distribute-patterns -fPIC bench/lab/count.c -o /tmp/mem.o
+    mkdir -p /tmp/memld
+    printf '#!/bin/sh\nexec /usr/bin/cc /tmp/mem.o "$@"\n' > /tmp/memld/cc
+    chmod +x /tmp/memld/cc
+    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/tmp/memld/cc
+    packages/cli/scripts/codecs.sh $T "$COREAV_CODECS"
+  elif [ "$arm" != musl ]; then
     C=(gcc -O2 -c -fno-builtin -fno-tree-loop-distribute-patterns -fPIC)
-    for test in "" -DBIG=33 -DBIG=256; do
+    for test in "" -DBIG=33 -DBIG=256 -DSTR=33 -DSTR=256; do
       "${C[@]}" $test bench/lab/mem.c -o /tmp/mem.o
       gcc -O0 -fno-builtin bench/lab/mem_test.c /tmp/mem.o -o /tmp/mem_test && /tmp/mem_test
     done
-    big=(); [ "$arm" = mem ] || big=(-DBIG=16384)
+    big=(); case "$arm" in big) big=(-DBIG=16384) ;; cpy) big=(-DONLY_COPY) ;; set) big=(-DONLY_SET) ;; str) big=(-DSTR=1024) ;; esac
     "${C[@]}" "${big[@]}" bench/lab/mem.c -o /tmp/mem.o
     mkdir -p /tmp/memld
     printf '#!/bin/sh\nexec /usr/bin/cc /tmp/mem.o "$@"\n' > /tmp/memld/cc
     chmod +x /tmp/memld/cc
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/tmp/memld/cc
   fi
-  builds="full default"; [ "$arm" != big ] || builds=full
+  builds=full; [ "$arm" != count ] || builds=
   for b in $builds; do
     packages/cli/scripts/platform.sh linux-x64 $T $b
     [ $b = full ] && d=full || d=npm
@@ -34,7 +41,8 @@ else
   done
   export PKG_CONFIG_PATH="$COREAV_CODECS/lib/pkgconfig" PKG_CONFIG_ALLOW_CROSS=1 OPUS_LIB_DIR="$COREAV_CODECS/lib" OPUS_LIB_STATIC=true
   export ZIG_TARGET=x86_64-linux-musl CC_x86_64_unknown_linux_musl="$PWD/packages/cli/scripts/zig.sh cc" AR_x86_64_unknown_linux_musl="$PWD/packages/cli/scripts/zig.sh ar"
-  CARGO_PROFILE_DIST_STRIP=symbols cargo build --locked --profile dist --target $T -p coreav-cli --bin coreav --features $opt
+  strip=symbols; [ "$arm" != count ] || strip=none
+  CARGO_PROFILE_DIST_STRIP=$strip cargo build --locked --profile dist --target $T -p coreav-cli --bin coreav --features $opt
   cp target/$T/dist/coreav "$out/$arm-opt"
 fi
 L=$(rustc --print sysroot)/lib/rustlib/$T/lib/self-contained/libc.a

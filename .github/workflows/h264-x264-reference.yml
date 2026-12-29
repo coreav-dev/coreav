@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       matrix:
-        arm: ${{ fromJSON(inputs.baseline != '' && '["big"]' || '["musl","mem","big","gnu"]') }}
+        arm: [musl, mem, cpy, set, big, str, count]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -92,7 +92,7 @@ jobs:
 
   run:
     needs: build
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ !cancelled() && !failure() && inputs.candidate != 'rows' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -107,7 +107,7 @@ jobs:
         id: cpu
         run: |
           grep -m1 'model name' /proc/cpuinfo
-          if grep -q -m1 Intel /proc/cpuinfo || [ ${{ matrix.shard }} -le 4 ]; then echo go=1 >> "$GITHUB_OUTPUT"; fi
+          if [ ${{ matrix.shard }} -le 10 ] || grep -q -m1 Intel /proc/cpuinfo; then echo go=1 >> "$GITHUB_OUTPUT"; fi
       - uses: ./.github/actions/oracle-cache
         if: steps.cpu.outputs.go
       - name: Install the pinned FFmpeg
@@ -151,7 +151,7 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bins"
           cp "$RUNNER_TEMP"/in/bin-*/*-full "$RUNNER_TEMP"/in/bin-*/*-opt "$RUNNER_TEMP/bins/"
-          python3 -I bench/lab/rel.py "$RUNNER_TEMP/bins" "$RUNNER_TEMP/media" "$RUNNER_TEMP/lab" 15 75
+          python3 -I bench/lab/rel.py "$RUNNER_TEMP/bins" "$RUNNER_TEMP/media" "$RUNNER_TEMP/lab" 25 75
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.cpu.outputs.go
         with:
