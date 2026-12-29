@@ -71,16 +71,16 @@ pub(crate) fn activity(luma: Plane<'_>) -> Result<u64> {
             let end = whole.min(start + buffer.len());
             let means = buffer.get_mut(..end - start).ok_or(Error::Internal)?;
             let mut columns = [0; 256];
-            for row in &rows {
-                add_row(&mut columns, row.get(start..end).ok_or(Error::Internal)?);
-            }
+            let part = |row| <[u8]>::get(row, start..end).ok_or(Error::Internal);
+            let [a, b, c, d, e, f, g, h] = rows;
+            add_rows(&mut columns, [part(a)?, part(b)?, part(c)?, part(d)?]);
+            add_rows(&mut columns, [part(e)?, part(f)?, part(g)?, part(h)?]);
             for (means, columns) in means.chunks_exact_mut(8).zip(columns.chunks_exact(8)) {
                 let mean = columns.iter().sum::<u16>() / 64;
                 means.fill(u8::try_from(mean).map_err(|_| Error::Internal)?);
             }
             for row in &rows {
-                let row = row.get(start..end).ok_or(Error::Internal)?;
-                sad += u64::from(row_sad(row, means));
+                sad += u64::from(row_sad(part(row)?, means));
             }
         }
         for x in (whole..luma.width).step_by(8) {
@@ -91,13 +91,13 @@ pub(crate) fn activity(luma: Plane<'_>) -> Result<u64> {
     Ok(sad / u64::try_from(samples).map_err(|_| Error::Limit)?)
 }
 
-/// Add a row's samples to the sums of their columns. Out of line, like
-/// [`row_sad`], because the compiler adds sample by sample when it inlines
-/// this into its caller.
+/// Add the samples of four rows to the sums of their columns. Out of line,
+/// like [`row_sad`], because the compiler adds sample by sample when it
+/// inlines this into its caller.
 #[inline(never)]
-fn add_row(columns: &mut [u16; 256], row: &[u8]) {
-    for (sum, &sample) in columns.iter_mut().zip(row) {
-        *sum += u16::from(sample);
+fn add_rows(columns: &mut [u16; 256], [a, b, c, d]: [&[u8]; 4]) {
+    for ((((sum, &a), &b), &c), &d) in columns.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        *sum += u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d);
     }
 }
 
