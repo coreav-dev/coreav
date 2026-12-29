@@ -1235,10 +1235,13 @@ mod tests {
 
     use super::*;
     use crate::blocks::ModeInfo;
-    use crate::parser::frame_bytes;
+    use crate::cdf::Cdfs;
+    use crate::parser::{OWN_BYTES, frame_bytes, one_thread_bytes};
     use crate::recon::Scratch;
+    use crate::threads::Threads;
     use crate::tile::tests::random_streams::frames;
-    use crate::tile::{allocated_contexts, context_bytes};
+    use crate::tile::{ParsedFrame, allocated_contexts, context_bytes, superblock_bytes};
+    use coreav_kernels_av1::WORKING_BYTES;
 
     fn allocated<P: Pixel>(f: &Frame<'_>, planes: Planes<P>) -> u64 {
         let rows = FilterRows::new(*f, &planes).unwrap();
@@ -1489,6 +1492,15 @@ mod tests {
             kept_rows += usize::from(kept > 0);
             let charged = frame_bytes(seq, hdr);
             assert!(charged >= own + filters, "{charged} {own} {filters}");
+            let parts = filter_bytes(seq, hdr)
+                + FrameBlocks::bytes_for(hdr, lr_units(seq, hdr))
+                + 2 * size_of::<Cdfs>() as u64
+                + context_bytes(hdr)
+                + WORKING_BYTES as u64
+                + OWN_BYTES
+                + buffers;
+            assert!(one_thread_bytes(seq, hdr) >= own + parts + superblock_bytes(seq, hdr));
+            assert!(Threads::bytes(seq, hdr, 0) >= parts + ParsedFrame::bytes_for(seq, hdr));
             none += usize::from(filter_bytes(seq, hdr) == 0);
             buffered += usize::from(filters > 0);
             upscaled += usize::from(hdr.size.use_superres);

@@ -1157,7 +1157,7 @@ pub(crate) const OWN_BYTES: u64 = 64 << 10;
 
 /// The most bytes that decoding a frame of `header` superblock by superblock
 /// takes, beside what it leaves for later frames to parse from.
-fn one_thread_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
+pub(crate) fn one_thread_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
     frame_bytes(sequence, header)
         .saturating_add(superblock_bytes(sequence, header))
         .saturating_add(Scratch::bytes_for(sequence, header))
