@@ -339,6 +339,19 @@ impl Report {
         self.iso_format_output = Some(printed.format);
     }
 
+    /// The file's start time in seconds, as the format section prints it.
+    fn format_start(&self) -> Option<f64> {
+        let mut entries = self.format.iter();
+        let start = match &self.iso_format_output {
+            Some(timing) => Some(&timing.start),
+            None => entries.find_map(|(key, value)| (*key == "start_time").then_some(value)),
+        };
+        match start {
+            Some(Value::Time(start)) => Some(*start),
+            _ => None,
+        }
+    }
+
     /// States of the format what `ffprobe` knows of an input it cannot seek
     /// in: no bit rate, and `size` as the protocol reports it.
     pub fn unseekable(&mut self, size: Option<i64>) {
@@ -975,10 +988,7 @@ fn list(
             current: 0,
             read: 0,
             start: None,
-            file_start: report.format.iter().find_map(|(key, value)| match value {
-                Value::Time(t) if *key == "start_time" => Some(micros(*t)),
-                _ => None,
-            }),
+            file_start: report.format_start().map(micros),
         });
         let streams = &report.streams;
         let spec = options.select_streams;

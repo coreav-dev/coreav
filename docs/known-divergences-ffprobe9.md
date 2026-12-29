@@ -460,6 +460,15 @@ that expose CoreAV limitations. They do not mask differences in
   rate for a variable-sized stream. CoreAV averages the frames its bounded
   head read sees; FFmpeg's analysis can stop at a different frame. These
   estimates can differ without a sample size or sample rate being wrong.
+- **Subtitles in fragmented files.** The pinned ffprobe gives some subtitle
+  tracks of fragmented files the length of the longest track and others
+  their own, and no rule was found that separates them. CoreAV compares the
+  sums of the tracks' sample durations, without the gaps between fragments,
+  so some lengths differ.
+- **Read intervals in Matroska files with times below 0.** FFmpeg gives the
+  first pictures of some such files no time, or a time 1 ms off the stored
+  one, so an interval such as `%+0.2` can end one packet earlier or later
+  than in CoreAV, which counts from the stored times.
 - **Estimated base frame rates.** An irregular timestamp sequence need
   not have one base frame rate. CoreAV estimates it from a bounded decode
   timestamp window, using the signalled clock when no standard rate fits.

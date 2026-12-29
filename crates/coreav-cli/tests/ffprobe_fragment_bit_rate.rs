@@ -3,6 +3,8 @@
 
 #[path = "../../coreav-isobmff/tests/common/mod.rs"]
 mod common;
+#[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
+mod text_movie;
 
 use common::fragments::{Fragmented, Track};
 use common::{bx, cat, full, u32s};
@@ -89,6 +91,10 @@ fn movie(indexed: bool, start: u64, explicit: bool, first_duration: u32) -> Vec<
 }
 
 fn stream(name: &str, bytes: &[u8]) -> serde_json::Value {
+    streams(name, bytes)[0].clone()
+}
+
+fn streams(name: &str, bytes: &[u8]) -> serde_json::Value {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
         "fragment-bit-rate-{}-{}",
@@ -99,6 +105,8 @@ fn stream(name: &str, bytes: &[u8]) -> serde_json::Value {
     let dir = FixtureDir(dir);
     let path = dir.0.join(name);
     std::fs::write(&path, bytes).unwrap();
+        std::fs::copy(&path, Path::new(&d).join(name)).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args([
             "ffprobe",
@@ -119,7 +127,7 @@ fn stream(name: &str, bytes: &[u8]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    value["streams"][0].clone()
+    value["streams"].clone()
 }
 
 fn hybrid(indexed: bool) -> Vec<u8> {
@@ -233,6 +241,24 @@ fn a_fragmented_track_lasts_to_the_latest_end_of_its_fragments() {
         let result = stream(&format!("fragment-duration-{name}.m4a"), &bytes);
         assert_eq!(result["duration_ts"], ticks, "{name}");
     }
+}
+
+/// A gap between fragments lengthens the video, not the subtitles beside it.
+#[test]
+fn a_gap_in_the_video_does_not_lengthen_subtitles() {
+    let video = text_movie::TrackSpec::video(1, &[40, 40]);
+    let text = text_movie::text_sample(b"A", &[]);
+    let subtitles = text_movie::TrackSpec::tx3g(2, vec![(text.clone(), 1000), (text, 1500)]);
+    let mut bytes = text_movie::movie(&[video, subtitles]);
+    let moov = bytes.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let defaults = [1, 2].map(|id| full(b"trex", 0, 0, &u32s(&[id, 1, 40, 100, 0])));
+    bytes.extend(bx(b"mvex", &defaults.concat()));
+    let size = (bytes.len() - moov) as u32;
+    bytes[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+    bytes.extend(fragment(1, 3_920, &[(40, 100); 2], true));
+    let streams = streams("subtitles.mp4", &bytes);
+    assert_eq!(streams[0]["duration_ts"], 4_000);
+    assert_eq!(streams[1]["duration_ts"], 2_500);
 }
 
 #[test]

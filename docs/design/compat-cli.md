@@ -2010,9 +2010,11 @@ with `-count_frames`, even without `-show_frames` ("Frames", below).
 
 **`-read_intervals`.** One interval from the start of the file with an
 end (`%END`, `%+DURATION`, `%+#PACKETS`); reading stops at the first packet
-at or past the end, of any stream, with times compared in microseconds. A
-duration counts from the first packet's time, or from the file's start time
-when that packet has none, such as a cover picture. A start needs a seek,
+at or past the end, of any stream. Times are compared in microseconds: a
+packet's time is rounded to the nearest, and the digits of the end past the
+sixth are dropped. A
+duration counts from the first packet's time, or from the file's start time,
+as the format section prints it, when that packet has none, such as a cover picture. A start needs a seek,
 which is not emulated (`ffprobe` seeks to it and reads on: to the end of the
 file without an end, and from the last packet for a start past the end), and an interval
 with no end reads every packet or none depending on the sections asked
@@ -2096,7 +2098,10 @@ stream oracle checks. The other fields include:
   fragments, see [fragmented files with an edit
   list](ffprobe-iso-format-span.md#fragmented-files-with-an-edit-list). A data or subtitle track without
   an edit list lasts at least as long as the longest track, in its own
-  ticks rounded to the nearest; a timecode track keeps its own.
+  ticks rounded to the nearest; a timecode track keeps its own. In a file
+  with fragments, that rule counts each track as the sum of its samples'
+  durations, after the first fragment's `tfdt` when the movie box holds no
+  samples, so a gap between fragments does not lengthen subtitles.
 - The stream `bit_rate`: PCM and IMA ADPCM their constant rate (sample
   rate, channels and bits); AC-3 the rate `dac3`'s `bit_rate_code`
   names; E-AC-3 its first syncframe's, the frame's size over the audio

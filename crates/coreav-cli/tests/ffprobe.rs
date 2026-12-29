@@ -14,6 +14,8 @@
 mod common;
 #[path = "../../coreav-mkv/tests/common/mod.rs"]
 mod mkv;
+#[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
+mod text_movie;
 #[path = "../../coreav-mpegts/tests/common/mod.rs"]
 mod ts;
 
@@ -748,6 +750,35 @@ fn reading_stops_at_the_first_packet_at_the_end_of_an_interval() {
     ] {
         assert_eq!(listed(interval, &path), pts, "{interval}");
     }
+    // An end is cut to microseconds, a packet's time rounded to the nearest.
+    for (clock, ticks) in [
+        (1_000, 21),
+        (12_800, 1_024),
+        (30_000, 1_001),
+        (44_100, 1_024),
+        (48_000, 1_024),
+        (90_000, 3_003),
+    ] {
+        let movie = aac_movie_with(clock, &LC_48K, &[(8, ticks)], 8 * ticks, None, &[]);
+        let path = file(&format!("ffprobe-interval-{clock}.m4a"), &movie);
+        for nth in 1..5 {
+            let time = u64::from(nth * ticks) * 1_000_000;
+            let time = (2 * time + u64::from(clock)) / (2 * u64::from(clock));
+            for (end, digits, packets) in [
+                (time - 1, "", nth),
+                (time, "", nth),
+                (time, "9", nth),
+                (time + 1, "", nth + 1),
+            ] {
+                let end = format!("{}.{:06}{digits}", end / 1_000_000, end % 1_000_000);
+                let pts: Vec<_> = (0..packets).map(|n| (n * ticks).to_string()).collect();
+                for interval in [format!("%+{end}"), format!("%{end}")] {
+                    let listed = listed(&interval, &path.to_string_lossy());
+                    assert_eq!(listed, pts.join(" "), "{clock}: {interval}");
+                }
+            }
+        }
+    }
     // Frames of 1,024 samples at 48 kHz, the first of them before 0. After a
     // cover picture, a packet without a time, the interval counts from the
     // file's start at 0, else from the first frame.
@@ -759,6 +790,31 @@ fn reading_stops_at_the_first_packet_at_the_end_of_an_interval() {
     );
     let handler = common::full(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
     let meta = common::full(b"meta", 0, 0, &[handler, list].concat());
+    // The sound starts at 0.95 s and a chapter at 0, where the file starts.
+    let chapter = text_movie::text_sample(b"A", &[]);
+    let sound = text_movie::TrackSpec {
+        handler: *b"soun",
+        entry: aac_entry(),
+        samples: vec![(vec![0xAB; 10], 1024); 8],
+        timescale: 48_000,
+        chap: vec![2],
+        elst: Some(vec![(950, -1), (170, 0)]),
+        ..text_movie::TrackSpec::tx3g(1, Vec::new())
+    };
+    let chapters = text_movie::TrackSpec {
+        elst: Some(vec![(1000, 0)]),
+        ..text_movie::TrackSpec::qt_text(2, vec![(chapter, 1000)])
+    };
+    let mut movie = text_movie::movie(&[sound, chapters]);
+    let moov = movie.windows(4).position(|kind| kind == b"moov").unwrap() - 4;
+    movie.extend(common::bx(b"udta", &meta));
+    let size = u32::try_from(movie.len() - moov).unwrap();
+    movie[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+    let path = file("ffprobe-interval-chapter.m4a", &movie);
+    for interval in ["%0.5", "%+0.2"] {
+        let listed = listed(interval, &path.to_string_lossy());
+        assert_eq!(listed, "N/A", "{interval}");
+    }
     for (name, udta, pts) in [
         ("ffprobe-interval-plain.m4a", Vec::new(), "-1024 0"),
         (
