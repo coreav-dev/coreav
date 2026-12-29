@@ -2019,7 +2019,10 @@ Differences from the pinned FFmpeg that remain:
 -pix_fmt yuv420p OUT.mp4` encodes packed 8-bit R'G'B' frames from standard
 input or a file (`encode_raw` in `coreav-transcode`). No container holds
 them, so there is no probe and no decoder: each frame is read, converted and
-sent to the encoder, whose queue holds up to two more. The encoder program,
+sent to the encoder, whose queue holds up to two more. One thread per CPU, and
+at most 16, convert the frames, which reach the encoder in their order
+(`pipeline/in_order.rs`). The frames being converted or waiting take at most
+512 MiB together. With one CPU no thread is started. The encoder program,
 its options, its sandbox and the spool are those of every other H.264
 encode; the MP4 file is written by `coreav_isobmff_write::mux`.
 
@@ -2035,8 +2038,8 @@ high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
 noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
 chroma is off by up to 4 at 10 rows, 7 at 8, 22 at 6, 27 at 4 and 112 at 2.
 The width makes no difference.
-The conversion runs on one thread and took 13.2 ms for a 1080p frame on a
-GitHub Actions runner.
+The conversion of a 1080p frame took 5.5 to 7 ms of one CPU on a GitHub
+Actions runner.
 
 x264 turns such a difference into other decisions, so the decoded pictures
 are not FFmpeg's exactly. With the eight sources at CRF 18 and 23, single
@@ -2103,8 +2106,10 @@ fallback there before the first byte is read.
 (`write_files` in `ffmpeg/raw_video.rs`). Their samples go the way of raw
 R'G'B' frames, so conversion, clocks, options, refusals and signals are those
 of the section above. `png_read.rs` in `coreav-thumbnail` reads the files
-after ISO/IEC 15948. It reads a file whole and holds one picture at a time. Like
-the pinned FFmpeg it doesn't compare the checksums of chunks.
+after ISO/IEC 15948. The threads that convert the frames also read the files,
+each a whole file at a time. Files after the first may take no more memory than
+a picture of its size. Like the pinned FFmpeg the reader doesn't compare the
+checksums of chunks.
 
 **Which files.** The name holds one `%d` or `%0Nd`; a longer number takes as
 many digits as it needs. The first file has the lowest number that exists from
