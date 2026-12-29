@@ -2778,10 +2778,10 @@ and that the worker run directly refuses to open the FFmpeg backend.
    there the bytes are compared, which skips a copy of `coreav` too.
 3. None found: the refusal stands, exit 4, as today.
 
-Only a refusal is handed on. A file CoreAV rejects (exit 1), a malformed
-command (2) and an input that cannot be read (3) keep their status: the
-rejection of a file is CoreAV's verdict on that file, and handing it on
-would send FFmpeg exactly the files the checks stopped. No refusal writes
+Only a refusal is handed on. A file in a format CoreAV reads that it rejects
+(exit 1), a malformed command (2) and an input that cannot be read (3) keep
+their status: the rejection of a file is CoreAV's verdict on that file, and
+handing it on would send FFmpeg exactly the files the checks stopped. No refusal writes
 output, so no partial output exists. A refusal while the command line is
 parsed comes before the input is opened, so FFmpeg gets standard input
 unread; one while the job is planned or run comes once the input is read
@@ -2789,6 +2789,27 @@ unread; one while the job is planned or run comes once the input is read
 back on exit 1 too, which a drop-in would like but which defeats the
 checks; and a per-tool pair of variables, where one directory is how FFmpeg
 installs both tools.
+
+An input that no reader of CoreAV recognizes is a refusal, so FFmpeg reads
+AVI, FLV, ASF, MPEG-PS, HLS playlists, AIFF, images, subtitle files and the
+rest, or gives its own error. The first bytes decide, not the name:
+
+- **Damage.** A damaged MP4, MOV, Matroska, WebM, WAVE or FLAC file still
+  starts as one, and keeps exit 1. A file whose start is lost too, or an empty
+  one, is in no format that CoreAV can tell, and FFmpeg gets it.
+- **Transport streams.** They have no signature but a sync byte every 188, 192
+  or 204 bytes, and may start after other bytes. In a mebibyte of compressed
+  data three such bytes stand in a row by chance in one file of six. So a stream
+  that starts after 204 bytes or more, longer than the rest of a cut packet,
+  and that cannot be read is no transport stream.
+- **`-f` before `-i`.** The command names the format, so a file in another one
+  keeps exit 1.
+- **Numbered images.** A name with `%d` or `%03d` that is no file is a refusal
+  too, because FFmpeg looks for the images it stands for. Any other missing
+  file keeps exit 3.
+- **Pipes.** Neither tool opens an input that is not a regular file, such as a
+  named pipe: FFmpeg gets it unread. Only a concat list is read from one, which
+  is why a listed file in an unknown format then keeps exit 1.
 
 ### Running it
 

@@ -44,7 +44,7 @@ pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 pub const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 use crate::error::Failure;
-use crate::fallback::NotNative;
+use crate::fallback::{self, NotNative};
 use crate::ffprobe::args::Kind2;
 use crate::ffprobe::model::{Unit, Value};
 use crate::ffprobe::{Report, Stream, StreamKind, element_too_large, large_tags};
@@ -629,7 +629,7 @@ fn left_to_ffmpeg(
         || command.muxer == Muxer::Flv
         || command.hls.is_some();
     if !handed {
-        return None;
+        return unread_input(command, failure);
     }
     Some(if read.is_none() {
         "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
@@ -638,6 +638,25 @@ fn left_to_ffmpeg(
     } else {
         "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
+}
+
+/// Why `failure` is a refusal of `command` for an input that CoreAV can't read
+/// but FFmpeg may, if it is one.
+fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static str> {
+    let WriteFailure::Rejected(failure) = failure else {
+        return None;
+    };
+    let forced = matches!(command.demuxer, Some(Demuxer::Isobmff | Demuxer::Matroska));
+    // The fallback would find a list from a pipe already read.
+    let list = matches!(command.demuxer, Some(Demuxer::Concat { .. }));
+    let replayable = !list || Path::new(&command.input).is_file();
+    if failure.is_unrecognized() && !forced && replayable {
+        return Some(fallback::UNREAD_INPUT);
+    }
+    let mut inputs = std::iter::once(&command.input).chain(&command.more_inputs);
+    let missing = matches!(failure, Failure::Io(std::io::ErrorKind::NotFound));
+    (missing && inputs.any(|input| fallback::numbered_images(input)))
+        .then_some("a sequence of images as an input")
 }
 
 /// Whether `command` encodes the video of one Matroska file to H.264 in MP4 or

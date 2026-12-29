@@ -534,8 +534,7 @@ fn unsupported_audio_containers_fall_back_without_changing_arguments() {
         &[stand_in()],
         &[],
     );
-    assert_eq!(r.code, 1, "{}", r.stderr);
-    assert!(r.stderr.contains("Invalid data"));
+    assert_eq!(r.code, 7, "{}", r.stderr);
 }
 
 #[test]
@@ -1438,17 +1437,141 @@ fn native_commands_and_rejected_files_are_never_handed_on() {
     assert_eq!(native.code, 0, "{}", native.stderr);
     assert!(native.stdout.contains("[STREAM]"));
     assert!(native.stderr.is_empty());
-    let garbage = work.join("garbage.mp4");
-    std::fs::write(&garbage, b"not a movie at all").unwrap();
-    let rejected = coreav(
-        &["ffprobe", "-show_streams", garbage.to_str().unwrap()],
+    let damaged = work.join("damaged.mp4");
+    std::fs::write(&damaged, b"\0\0\0\x20ftypisom").unwrap();
+    let damaged = damaged.to_str().unwrap();
+    let other = work.join("other.mkv");
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let other = other.to_str().unwrap();
+    let output = work.join("out.mp4");
+    let output = output.to_str().unwrap();
+    for args in [
+        &["ffprobe", "-show_streams", damaged][..],
+        &["ffmpeg", "-i", damaged, "-c", "copy", output],
+        &["ffprobe", "-f", "matroska,webm", "-show_streams", other],
+        &[
+            "ffmpeg", "-f", "matroska", "-i", other, "-c", "copy", output,
+        ],
+    ] {
+        let rejected = coreav(args, &[], &env);
+        assert_eq!(rejected.code, 1, "{args:?}: {}", rejected.stderr);
+    }
+    let missing = work.join("missing.mp4");
+    let missing = coreav(
+        &["ffprobe", "-show_streams", missing.to_str().unwrap()],
         &[],
         &env,
     );
-    assert_eq!(rejected.code, 1, "{}", rejected.stderr);
+    assert_eq!(missing.code, 3, "{}", missing.stderr);
     let malformed = coreav(&["ffprobe", "-show_streams"], &[], &env);
     assert_eq!(malformed.code, 2);
     assert!(!log.exists());
+}
+
+/// The start of a file says whether CoreAV reads it, whatever its name. Data
+/// that holds three transport stream sync bytes in a row by chance is none.
+#[test]
+fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
+    let work = tmp("unread");
+    let mut chance = vec![1u8; 4096];
+    for at in [1000, 1188, 1376] {
+        chance[at] = 0x47;
+    }
+    let mut cut = vec![1u8; 100];
+    for _ in 0..8 {
+        cut.push(0x47);
+        cut.extend([0x1f, 0xff, 0x10]);
+        cut.extend([0xff; 184]);
+    }
+    let output = work.join("out.mp4");
+    std::fs::write(&output, b"kept").unwrap();
+    let written = output.to_str().unwrap();
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    for (name, bytes, code) in [
+        ("a.avi", &b"RIFF\0\0\0\0AVI LIST"[..], 7),
+        ("a.mp4", b"FLV\x01\x05\0\0\0\x09\0\0\0\0", 7),
+        ("a.m3u8", b"#EXTM3U\n#EXTINF:1,\na.ts\n", 7),
+        ("empty.mkv", b"", 7),
+        ("chance.wmv", &chance, 7),
+        ("cut.ts", &cut, 1),
+    ] {
+        let input = path(name);
+        std::fs::write(&input, bytes).unwrap();
+        for args in [
+            &["ffprobe", "-show_format", &input][..],
+            &["ffmpeg", "-y", "-i", &input, "-c", "copy", written],
+            &[
+                "ffmpeg", "-y", "-i", &input, "-c", "copy", "-f", "matroska", "-",
+            ],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+            if code == 7 {
+                let given = format!("args: -hide_banner {}\n", args[1..].join(" "));
+                assert_eq!(run.stdout, given);
+                let strict = coreav(args, &[stand_in()], &[("COREAV_STRICT_SAFE", "1")]);
+                assert_eq!(strict.code, 4, "{args:?}: {}", strict.stderr);
+            }
+            assert_eq!(std::fs::read(&output).unwrap(), b"kept", "{args:?}");
+        }
+    }
+    let movie = movie(&work);
+    let second = ["ffmpeg", "-y", "-i", &movie, "-i", &path("a.avi")];
+    let second = [&second[..], &["-c", "copy", written]].concat();
+    assert_eq!(coreav(&second, &[stand_in()], &[]).code, 7);
+    for name in ["frame%03d.png", "frame%d.png"] {
+        let input = path(name);
+        for args in [
+            &["ffprobe", "-show_streams", &input][..],
+            &["ffmpeg", "-y", "-i", &input, written],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, 7, "{args:?}: {}", run.stderr);
+        }
+    }
+    let input = path("100%.png");
+    let run = coreav(&["ffmpeg", "-y", "-i", &input, written], &[stand_in()], &[]);
+    assert_eq!(run.code, 3, "{}", run.stderr);
+    assert_eq!(std::fs::read(&output).unwrap(), b"kept");
+}
+
+/// The stand-in never opens the pipe, so a tool that did would wait for a
+/// writer.
+#[test]
+fn a_named_pipe_is_never_opened() {
+    let work = tmp("named-pipe");
+    let pipe = work.join("pipe.mp4");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let pipe = pipe.to_str().unwrap();
+    for args in [
+        &["ffprobe", "-show_format", pipe][..],
+        &["ffprobe", pipe],
+        &["ffmpeg", "-i", pipe],
+        &["ffmpeg", "-i", pipe, "-c", "copy", "out.mp4"],
+    ] {
+        let mut child = Command::new(bin())
+            .args(args)
+            .env("PATH", stand_in())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(code, Some(7), "{args:?}");
+    }
 }
 
 #[test]
@@ -1494,13 +1617,13 @@ fn coreav_ffmpeg_runs_ffmpeg_for_what_it_refuses_once_the_input_is_read() {
     assert!(native.stdout.is_empty());
     assert!(native.stderr.is_empty(), "{}", native.stderr);
     let written = std::fs::read(&output).unwrap();
-    let garbage = work.join("garbage.mp4");
-    std::fs::write(&garbage, b"not a movie at all").unwrap();
+    let damaged = work.join("damaged.mp4");
+    std::fs::write(&damaged, b"\0\0\0\x20ftypisom").unwrap();
     let rejected = coreav(
         &[
             "ffmpeg",
             "-i",
-            garbage.to_str().unwrap(),
+            damaged.to_str().unwrap(),
             "-c",
             "copy",
             "-y",

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use coreav_cli::error::Failure;
-use coreav_cli::fallback::{NotNative, Tool};
+use coreav_cli::fallback::{self, NotNative, Tool};
 use coreav_cli::ffmpeg::{self, Refusal, Stop};
 use coreav_cli::ffprobe::model::Value;
 use coreav_cli::ffprobe::{self, args::Refusal as ProbeRefusal};
@@ -476,6 +476,13 @@ pub fn run_ffprobe(args: &[OsString], strict_safe: StrictSafe) -> ExitCode {
             let refusal = NotNative::property("what the input needs", text);
             fallback_cmd::refuse(Tool::Ffprobe, &args, refusal, strict_safe)
         }
+        Err(Outcome::Read(failure)) if options.force.is_none() && failure.is_unrecognized() => {
+            let refusal = NotNative::property(
+                fallback::UNREAD_INPUT,
+                format!("{input}: {} is not supported", fallback::UNREAD_INPUT),
+            );
+            fallback_cmd::refuse(Tool::Ffprobe, &args, refusal, strict_safe)
+        }
         Err(Outcome::Read(failure)) => {
             let (code, text) = describe(&failure);
             if options.show_error {
@@ -559,14 +566,33 @@ fn local_path(input: &str) -> &Path {
     Path::new(input.strip_prefix("file:").unwrap_or(input))
 }
 
+/// The local file `input` and its size. What can be read only once, such as a
+/// named pipe, is refused before it is opened: the fallback has to read it.
+fn open_local(input: &str) -> Result<(FileSource, u64), Failure> {
+    let path = local_path(input);
+    let found = std::fs::metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && fallback::numbered_images(&path.to_string_lossy())
+        {
+            return Failure::Unsupported("a sequence of images is not supported".to_owned());
+        }
+        Failure::io(error)
+    })?;
+    if !found.is_file() {
+        return Err(Failure::Unsupported(
+            "an input that is not a regular file is not supported".to_owned(),
+        ));
+    }
+    let file = FileSource::open(path).map_err(Failure::library)?;
+    Ok((file, found.len()))
+}
+
 fn summary_local(
     input: &str,
     options: &ffprobe::args::Options,
     index: usize,
 ) -> Result<SummaryOutput, Failure> {
-    let path = local_path(input);
-    let size = std::fs::metadata(path).map_err(Failure::io)?.len();
-    let mut source = FileSource::open(path).map_err(Failure::library)?;
+    let (mut source, size) = open_local(input)?;
     summary_source(&mut source, size, input, options, index)
 }
 
@@ -691,11 +717,7 @@ fn describe(failure: &Failure) -> (i64, String) {
 }
 
 fn local(input: &str, options: &ffprobe::args::Options) -> Result<(), Outcome> {
-    let path = local_path(input);
-    let size = std::fs::metadata(path)
-        .map_err(|e| Outcome::Read(Failure::io(e)))?
-        .len();
-    let file = FileSource::open(path).map_err(|e| Outcome::Read(Failure::library(e)))?;
+    let (file, size) = open_local(input).map_err(Outcome::Read)?;
     run(file, size, input, options)
 }
 

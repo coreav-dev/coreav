@@ -650,6 +650,10 @@ impl<S: Source> Unopened<S> {
     }
 }
 
+/// The bytes of a transport stream packet with parity. A stream cut within a
+/// packet has the next one before it.
+const LONGEST_TS_PACKET: u64 = 204;
+
 type Buffered<'a, S> = coreav_isobmff::BufferedSource<&'a mut S>;
 
 fn read<'a, S: Source>(
@@ -722,9 +726,15 @@ fn read<'a, S: Source>(
     if wanted(args::Container::Mpegts) {
         let limits = limits::mpegts(limits);
         match coreav_mpegts::detect(&mut buffered, &limits) {
-            Ok(_) => {
-                return ts::probe(buffered, size, name, limits)
-                    .map(|(report, packets)| (report, Unopened::Mpegts(packets)));
+            Ok((_, start)) => {
+                let probed = ts::probe(buffered, size, name, limits);
+                // Three sync bytes far from the start can be other data by
+                // chance: in one of six files of a mebibyte or more.
+                let chance = |failure: &Failure| start >= LONGEST_TS_PACKET && !failure.is_io();
+                if force.is_none() && probed.as_ref().err().is_some_and(chance) {
+                    return Err(Failure::Library(coreav_isobmff::Error::NotIsobmff));
+                }
+                return probed.map(|(report, packets)| (report, Unopened::Mpegts(packets)));
             }
             Err(coreav_mpegts::Error::Io(kind)) => {
                 return Err(Failure::Mpegts(coreav_mpegts::Error::Io(kind)));
