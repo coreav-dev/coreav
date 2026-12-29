@@ -10,8 +10,8 @@ shutil.rmtree(shm, ignore_errors=True)
 shm.mkdir()
 for f in inputs.iterdir():
     shutil.copy(f, shm / f.name)
-ARMS = {k: k for k in ('musl', 'again', 'c512', 'rust')}
-for b in ('full', 'opt'):
+ARMS = {k: k for k in ('musl', 'again', 'rust')}
+for b in ('default',):
     shutil.copy2(bins / f'musl-{b}', bins / f'again-{b}')
 for f in bins.iterdir():
     f.chmod(0o755)
@@ -41,6 +41,9 @@ for one in (0, 1):
             CASES[f'decode, {label} {size}, {"one CPU" if one else "all CPUs"}'] = (build, raw(f'{s}-{name}'), None, one)
     CASES[f'native H.264 encode 368p, {"one CPU" if one else "all CPUs"}'] = (
         'opt', ['--native-h264-encoder', *ff('-i', I('sd-h264.mp4'), '-an', '-c:v', 'libx264', O('g.mp4'))], 'g.mp4', one)
+
+CASES['thumbnail, VP9 1080p'] = ('full', ['thumbnail', I('hd-vp9.webm'), '--at', '3', '--exact', '--force', '-o', O('t.jpg')], 't.jpg', 0)
+CASES = {k: ('default', *v[1:]) for k, v in CASES.items() if v[0] == 'full' and 'H.264' not in k and k != 'audio decode, AAC'}
 
 
 FOCUS = ('1080p', 'to TS', 'AAC MP4 to MKV, 20', 'ffprobe, packets', 'MP4 to MP4')

@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 150
     strategy:
       matrix:
-        arm: [musl, c512, rust]
+        arm: [musl, rust]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -99,7 +99,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -151,7 +151,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bins"
-          cp "$RUNNER_TEMP"/in/bin-*/*-full "$RUNNER_TEMP"/in/bin-*/*-opt "$RUNNER_TEMP/bins/"
+          cp "$RUNNER_TEMP"/in/bin-*/*-default "$RUNNER_TEMP/bins/"
           python3 -I bench/lab/rel.py "$RUNNER_TEMP/bins" "$RUNNER_TEMP/media" "$RUNNER_TEMP/lab" 60 115
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.cpu.outputs.go

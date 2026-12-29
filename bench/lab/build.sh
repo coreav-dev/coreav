@@ -37,17 +37,12 @@ else
     chmod +x /tmp/memld/cc
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=/tmp/memld/cc
   fi
-  builds=full; [ "$arm" != count ] || builds=
+  builds=default; [ "$arm" != count ] || builds=
   for b in $builds; do
     packages/cli/scripts/platform.sh linux-x64 $T $b
     [ $b = full ] && d=full || d=npm
     cp packages/cli/$d/linux-x64/bin/coreav "$out/$arm-$b"
   done
-  export PKG_CONFIG_PATH="$COREAV_CODECS/lib/pkgconfig" PKG_CONFIG_ALLOW_CROSS=1 OPUS_LIB_DIR="$COREAV_CODECS/lib" OPUS_LIB_STATIC=true
-  export ZIG_TARGET=x86_64-linux-musl CC_x86_64_unknown_linux_musl="$PWD/packages/cli/scripts/zig.sh cc" AR_x86_64_unknown_linux_musl="$PWD/packages/cli/scripts/zig.sh ar"
-  strip=symbols; [ "$arm" != count ] || strip=none
-  CARGO_PROFILE_DIST_STRIP=$strip cargo build --locked --profile dist --target $T -p coreav-cli --bin coreav --features $opt
-  cp target/$T/dist/coreav "$out/$arm-opt"
 fi
 L=$(rustc --print sysroot)/lib/rustlib/$T/lib/self-contained/libc.a
 for f in "$out"/*; do echo "== $f $(stat -c %s "$f")"; python3 -I bench/lab/libcmem.py "$L" "$f" | grep -E '^mem|^binary'; done | tee "$out/$arm-libc.txt"
