@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import unittest
 
@@ -28,6 +29,32 @@ class ExplicitSelection(unittest.TestCase):
         self.assertIn('--skip', args)
         with self.assertRaises(ValueError):
             oracle_free.command(['cargo', 'check'])
+
+    def test_a_test_program_skips_the_names_of_its_own_file(self):
+        for file, names in oracle_free.roster().items():
+            package, _, target = file.partition('/tests/')
+            if not target:
+                package, target = file.partition('/src/')[0], 'coreav_unit.rs'
+            exe = f'target/debug/deps/{target.removesuffix(".rs")}-0123456789abcdef.exe'
+            args = oracle_free.program([exe, '--nocapture'], ROOT / package)
+            self.assertEqual(args[:3], [exe, '--nocapture', '--exact'], file)
+            self.assertEqual(args[3:], [part for name in names for part in ('--skip', name)], file)
+            self.assertLess(len(subprocess.list2cmdline(args)), 16_000, f'Split {file}: Windows ends a command line at 32,767')
+
+    def test_a_program_without_oracle_tests_runs_unchanged(self):
+        args = ['target/debug/deps/docs_site-0123456789abcdef', '--nocapture']
+        self.assertEqual(oracle_free.program(args, ROOT / 'crates/coreav-cli'), args)
+
+    def test_the_runner_keeps_the_cargo_command_short(self):
+        given = ['cargo', 'test', '--workspace', '--no-fail-fast', '--', '--nocapture']
+        args = oracle_free.command_by_program(given)
+        self.assertEqual(args[:3], ['cargo', 'test', '--config'])
+        self.assertEqual(args[4:], given[2:])
+        key, _, value = args[3].partition(' = ')
+        self.assertEqual(key, "target.'cfg(all())'.runner")
+        self.assertEqual(json.loads(value)[-2:], [str(ROOT / 'scripts/oracle_free.py'), oracle_free.RUN])
+        with self.assertRaises(ValueError):
+            oracle_free.command_by_program(['cargo', 'check'])
 
     def test_input_seek_oracle_tests_are_excluded_on_unregistered_platforms(self):
         source = (ROOT / 'crates/coreav-cli/tests/ffmpeg_input_seek.rs').read_text()

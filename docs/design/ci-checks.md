@@ -323,6 +323,7 @@ The workflow runs on recipe, licence gate, fingerprint, fixture, Rust link probe
 - **Covered by `ci-report`.** A job the filter skipped has nothing to say, so the report may cover it (section "What a report job must not hide"). The condition reads only the changed files, which belong to the commit.
 - **No label to force them.** A label such as `ci:all-platforms` would make the condition read the pull request's labels, which is the case that section rules out and `workflow_check.py` refuses for a covered job. To run them on a pull request outside the list, start `ci.yml` by hand on its branch: a manual run is never filtered.
 - **Every step of `check-windows` runs**, even after one fails (`if: ${{ !cancelled() }}`), so one run lists every failure there; the job still fails.
+- **Tests that need the pinned FFmpeg** are left out where no pin is registered, by `scripts/oracle_free.py` from `test-support/oracle-dependent.json`. On Windows the script starts each test program itself, as Cargo's runner, because the whole list does not fit in a command line there.
 
 ## One changes job
 
