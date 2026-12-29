@@ -15,7 +15,10 @@
 #[allow(unsafe_code)]
 mod copy;
 
-#[cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    any(test, all(target_os = "linux", target_env = "musl"))
+))]
 #[allow(unsafe_code)]
 mod symbols;
 

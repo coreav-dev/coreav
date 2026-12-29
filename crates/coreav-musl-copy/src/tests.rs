@@ -1,6 +1,7 @@
 use core::mem::MaybeUninit;
 
 use crate::copy::copy;
+use crate::symbols::{memcpy, memmove};
 
 const LONGEST: usize = if cfg!(miri) { 200 } else { 1100 };
 
@@ -79,6 +80,21 @@ fn uninitialized_bytes_and_pointers_are_copied_as_they_are() {
     for len in 1..=from.len() {
         // SAFETY: two separate arrays of at least `len` bytes, never read.
         unsafe { copy(to.as_mut_ptr().cast(), from.as_ptr().cast(), len) };
+    }
+}
+
+#[test]
+fn both_symbols_copy_and_return_the_destination() {
+    for len in [0, 1, 100, 640] {
+        let from = pattern(len);
+        for symbol in [memcpy, memmove] {
+            let mut held = vec![0_u8; len];
+            let to = held.as_mut_ptr().cast();
+            // SAFETY: two separate buffers of `len` bytes.
+            let returned = unsafe { symbol(to, from.as_ptr().cast(), len) };
+            assert_eq!(returned, to);
+            assert_eq!(held, from);
+        }
     }
 }
 
