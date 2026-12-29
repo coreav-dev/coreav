@@ -72,11 +72,11 @@ The Linux binaries allocate through mimalloc instead of musl's allocator. musl r
 
 musl's `memcpy` and `memmove` use the CPU's string instructions at every size. Starting one has a fixed cost, so the many short copies of packets, table entries and predicted samples are slow, while a long copy between aligned buffers is fast. The Linux x86-64 release builds link their own two symbols from `crates/coreav-musl-copy` instead:
 
-- **Up to 511 bytes, and longer copies whose two addresses differ modulo 16,** go through SSE2 registers. Every x86-64 CPU has SSE2, so there is no detection at run time.
+- **Up to 511 bytes, and longer copies whose two addresses differ modulo 16 or whose ranges overlap,** go through registers: SSE2 registers from 16 bytes, general ones below. Every x86-64 CPU has SSE2, so there is no detection at run time.
 - **From 512 bytes, when both addresses agree modulo 16 and the ranges do not overlap,** the copy uses the string instructions, as musl does. The command copies each AV1 picture out of the decode worker's shared memory in rows of 1920 and 960 aligned bytes, and through registers alone these rows make a 1080p AV1 decode 2% to 4% slower on EPYC 9V74 and 9V45. With string instructions from 1024 bytes the 960-byte rows still go through registers and part of that loss stays.
 - **`memset` stays musl's.** Replacing it made the 1080p HEVC decode 4% to 9% slower on EPYC 9V45 and Intel Xeon.
-- **All code in the binary uses them,** the linked C libraries and the sandboxed worker processes included: the linker takes both symbols from the crate and leaves musl's out.
-- **Linux x86-64 release builds only.** `release-default` turns the crate on, for `cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))`. Other targets, and builds without that feature, keep their C library's copies.
+- **Every call of the two symbols uses them,** from the linked C libraries and in the sandboxed worker processes too: the linker takes both symbols from the crate and leaves musl's out. Copies that a compiler or a library writes out in place are not calls and stay as they are.
+- **Linux x86-64 release builds only,** which target musl. `release-default` turns the crate on, for `cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))`. Other targets, and builds without that feature, keep their C library's copies.
 
 ### npm
 

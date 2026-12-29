@@ -41,7 +41,7 @@ pub(crate) unsafe fn copy(to: *mut u8, from: *const u8, len: usize) {
         } else if len >= 2 {
             ends::<u16>(to, from, len);
         } else if len == 1 {
-            to.write(from.read());
+            store(to, load::<u8>(from));
         }
     }
 }

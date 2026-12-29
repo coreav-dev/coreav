@@ -74,6 +74,12 @@ fn uninitialized_bytes_and_pointers_are_copied_as_they_are() {
         let (byte, pointed) = unsafe { slot.assume_init() };
         assert_eq!((byte, *pointed), (9, 7));
     }
+    let from = [const { MaybeUninit::<u8>::uninit() }; 200];
+    let mut to = [const { MaybeUninit::<u8>::uninit() }; 200];
+    for len in 1..=from.len() {
+        // SAFETY: two separate arrays of at least `len` bytes, never read.
+        unsafe { copy(to.as_mut_ptr().cast(), from.as_ptr().cast(), len) };
+    }
 }
 
 #[test]
