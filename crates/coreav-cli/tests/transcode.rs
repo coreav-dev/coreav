@@ -2725,7 +2725,8 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
 /// FFmpeg leaves out, x264 keeps the times. Above 210 frames a second it also
 /// keeps them where a long last frame makes FFmpeg state the average rate, and
 /// the level is then the same. Above 60 a late frame makes FFmpeg find another
-/// rate, so both encoder programs keep the times.
+/// rate, so both encoder programs keep the times. At 60 it brings the pictures
+/// to FFmpeg's.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn uneven_frames_are_told_a_rate_only_where_it_helps() {
@@ -2805,16 +2806,22 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
     let late = "N*300+100*eq(N,23)";
     let (found, expected) = encodes(late, "24", &[], &dir.join("no-x264-program"));
     assert_eq!(level(&found.0), level(&expected.0));
-    for encoder in [&tools.x264, &dir.join("no-x264-program")] {
-        let late = "N*1000+100*eq(N,23)";
-        let (found, expected) = encodes(late, "24", &["-crf", "28"], encoder);
+    let no_x264 = dir.join("no-x264-program");
+    let late = ("N*1000+100*eq(N,23)", "24", &["-crf", "28"][..]);
+    let late_at_60 = ("N*1500+150*eq(N,59)", "60", &["-preset", "superfast"][..]);
+    for ((times, frames, options), encoder) in [
+        (late, &tools.x264),
+        (late, &no_x264),
+        (late_at_60, &tools.x264),
+    ] {
+        let (found, expected) = encodes(times, frames, options, encoder);
         let [found, expected] = [found.1, expected.1].map(|listing| {
             let text = String::from_utf8(listing).unwrap();
             let frames = text.lines().filter(|line| !line.starts_with('#'));
             let hash = |line: &str| line.rsplit(',').next().unwrap().to_owned();
             frames.map(hash).collect::<Vec<_>>()
         });
-        assert!(found == expected, "{}", encoder.display());
+        assert!(found == expected, "{times} {}", encoder.display());
     }
     let (found, expected) = encodes("round(N*90000/11)", "5", &[], &tools.x264);
     assert!(found == expected, "{:?} {:?}", found.0, expected.0);

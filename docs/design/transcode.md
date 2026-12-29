@@ -1817,6 +1817,22 @@ encodes of mostly uneven frames: 16 frames at 30 a second with one late frame, f
 120. It has 10,133 bytes where FFmpeg writes 10,025, and 10,029 without the
 rate.
 
+**Known limit:** at 60 frames a second or less, a clip of eight frames or more
+with one or two frames off their places can lose every picture that equals
+FFmpeg's, or state another level, a lower one too. `coreav ffprobe` states
+another `r_frame_rate` for such a clip than FFmpeg finds. It was seen at 7.5,
+12.5, 20, 33.3 and 56.25 frames a second, in random clips of 5 to 60.5 frames a
+second:
+
+| | FFmpeg as the encoder | x264 program |
+|---|---:|---:|
+| Encodes | 1,686 | 1,669 |
+| Every picture is FFmpeg's, without the rate | 1,107 | 507 |
+| Every picture is FFmpeg's, with it | 1,158 | 1,147 |
+| Lost all of FFmpeg's pictures by the rate | 6 | 0 |
+| Fewer pictures of FFmpeg's | 6 | 3 |
+| Level further from FFmpeg's | 4 | 5 |
+
 **Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
 random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
 MP4 with `-fps_mode passthrough`, 12 are equal. The sizes differ by 9.5% to
