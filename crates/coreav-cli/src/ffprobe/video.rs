@@ -56,6 +56,8 @@ pub struct VideoInfo {
     /// An H.264 picture's cropped size, when the cropping keeps its top
     /// left corner: the size a sample entry may narrow (`iso.rs`).
     pub h264_corner: Option<(u32, u32)>,
+    /// An H.264 picture's size before its cropping.
+    pub h264_whole: Option<(u32, u32)>,
     /// The columns an H.264 picture crops on its left, in luma samples.
     pub h264_crop_left: Option<u32>,
     /// An H.264 stream's video signal type (E.2.1): `video_full_range_flag`
@@ -371,6 +373,7 @@ fn avc_sps_read(nal: &[u8], full_range: bool) -> Option<(VideoInfo, Option<AvcSp
         pix_fmt: yuv(shown, bit_depth, full_range),
         coded_size: cropped,
         h264_corner: cropped.filter(|_| left == 0 && top == 0),
+        h264_whole: whole,
         h264_crop_left: left.checked_mul(unit_x),
         bits_per_raw_sample: Some(bit_depth),
         field_order: frame_mbs_only.then_some("progressive"),
@@ -657,6 +660,7 @@ fn hevc_sps_read(nal: &[u8], full_range: bool) -> Option<(VideoInfo, HevcSpsFact
         bits_per_raw_sample: None,
         coded_size: Some((width, height)),
         h264_corner: None,
+        h264_whole: None,
         h264_crop_left: None,
         h264_signal: None,
         frame_rate: None,
@@ -887,6 +891,7 @@ pub fn av1(av1c: &[u8]) -> Option<VideoInfo> {
         bits_per_raw_sample: None,
         coded_size: None,
         h264_corner: None,
+        h264_whole: None,
         h264_crop_left: None,
         h264_signal: None,
         frame_rate: None,
@@ -921,6 +926,7 @@ pub fn vp(vpcc: &[u8]) -> Option<VideoInfo> {
         bits_per_raw_sample: None,
         coded_size: None,
         h264_corner: None,
+        h264_whole: None,
         h264_crop_left: None,
         h264_signal: None,
         frame_rate: None,
@@ -995,6 +1001,7 @@ pub fn prores(frame: &[u8]) -> Option<VideoInfo> {
         bits_per_raw_sample: Some(bits),
         coded_size: Some((width, height)),
         h264_corner: None,
+        h264_whole: None,
         h264_crop_left: None,
         h264_signal: None,
         frame_rate: None,

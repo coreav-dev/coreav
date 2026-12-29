@@ -2718,7 +2718,7 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
 /// An `-s` with the size that the container states cuts the frames of an encode
 /// to it, in every pixel format that a decoder of the build gives. An odd size
 /// leaves the frames of another decoder than the native one whole. Raw video
-/// and images from such a decoder go to FFmpeg, which scales them.
+/// and images go to FFmpeg, which scales them.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn ffmpeg_cuts_every_pixel_format_to_the_container_size() {
@@ -2773,32 +2773,20 @@ fn ffmpeg_cuts_every_pixel_format_to_the_container_size() {
             let native = cfg!(feature = "native-h264") && ["yuv420p", "gray"].contains(format);
             let (raw, expected) = (dir.join("sized.yuv"), dir.join("expected.yuv"));
             let _ = std::fs::remove_file(&raw);
-            let result = sized(&raw);
-            if native {
-                assert!(result.status.success(), "{format} {width}: {result:?}");
-                successful(
-                    Command::new(&tools.ffmpeg)
-                        .args(["-v", "error", "-y", "-i"])
-                        .arg(&whole)
-                        .args(["-vf", &format!("crop={width}:{height}:0:0:exact=1")])
-                        .arg(&expected),
-                );
-            } else {
-                for output in [&raw, &dir.join("sized.png")] {
-                    let result = sized(output);
-                    assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
-                    assert!(!output.exists(), "{format} {width}");
-                }
-                let result = encode(&raw, &tools.ffmpeg);
-                assert!(result.status.success(), "{format} {width}: {result:?}");
-                successful(
-                    Command::new(&tools.ffmpeg)
-                        .args(["-v", "error", "-y", "-i"])
-                        .arg(&source)
-                        .args(["-s", &size])
-                        .arg(&expected),
-                );
+            for output in [&raw, &dir.join("sized.png")] {
+                let result = sized(output);
+                assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
+                assert!(!output.exists(), "{format} {width}");
             }
+            let result = encode(&raw, &tools.ffmpeg);
+            assert!(result.status.success(), "{format} {width}: {result:?}");
+            successful(
+                Command::new(&tools.ffmpeg)
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&source)
+                    .args(["-s", &size])
+                    .arg(&expected),
+            );
             assert!(
                 std::fs::read(&raw).unwrap() == std::fs::read(&expected).unwrap(),
                 "{format} {width}: other pixels"
