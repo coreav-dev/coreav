@@ -233,7 +233,8 @@ round (below), so:
   frame at its composition time, which with reordered frames runs past
   the decode durations' sum (a media edit of that sum left the last
   presented frame out); a last edit of duration 0, which in
-  a fragmented file lasts to the end of the media, gets that length. These
+  a fragmented file lasts to the end of the media, ends where that frame
+  does too. These
   and the track durations are computed. Where one would round in the
   source's movie timescale, the movie timescale becomes the least common
   multiple of it and that stream's media timescale, when it fits 32 bits

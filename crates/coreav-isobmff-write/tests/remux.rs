@@ -2728,7 +2728,7 @@ fn fragmented_late_start_with_b_frames_presents_every_frame() {
     // Decoded from 0 the source needs no edit list, and neither does the
     // output: a composition end that would round in the movie timescale
     // (2,592 ticks at 12,800 Hz are 202.5 ms) leaves that timescale alone.
-    let source = fragmented_reordered_with(0, [512, 1568, 0, 0]);
+    let source = fragmented_reordered_with(0, [512, 1568, 0, 0], None);
     let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
     assert_round_trip(&source, &output, &summary);
     let out = probe(
@@ -2741,18 +2741,46 @@ fn fragmented_late_start_with_b_frames_presents_every_frame() {
     assert_eq!(out.tracks[0].edit_list, EditList::None);
 }
 
+#[test]
+fn an_edit_to_the_end_of_fragments_with_b_frames_presents_every_frame() {
+    // The edit skips the composition offset of 512 ticks, as `ffmpeg` writes
+    // it for a recording. The frames end at 2,560, 512 ticks after the
+    // decode durations do. A start inside a frame moves only the start.
+    for (media_time, segment) in [(512, 160), (640, 150), (0, 200)] {
+        let source = fragmented_reordered_with(0, [512, 1536, 0, 0], Some((0, media_time)));
+        let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        assert_round_trip(&source, &output, &summary);
+        let out = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(out.timescale, 1_000);
+        assert_eq!(
+            out.tracks[0].edit_list,
+            EditList::Simple {
+                empty: 0,
+                media_time: media_time.into(),
+                segment,
+            }
+        );
+    }
+}
+
 /// `common::fragmented_movie`'s movie with its one fragment decoded from
 /// `base` (`tfdt`) and composition offsets of an I, P, B, B order: decode
 /// times 0, 512, 1,024 and 1,536 after `base`, composition times 512,
 /// 2,048, 1,024 and 1,536, so the frames end at 2,560 while the decode
 /// durations add up to 2,048.
 fn fragmented_reordered(base: u32) -> Vec<u8> {
-    fragmented_reordered_with(base, [512, 1536, 0, 0])
+    fragmented_reordered_with(base, [512, 1536, 0, 0], None)
 }
 
-/// `fragmented_reordered` with other composition offsets.
-fn fragmented_reordered_with(base: u32, offsets: [u32; 4]) -> Vec<u8> {
-    let movie = common::fragmented_movie(None, None);
+/// `fragmented_reordered` with other composition offsets and an edit list,
+/// in movie and media ticks.
+fn fragmented_reordered_with(base: u32, offsets: [u32; 4], edit: Option<(u32, i32)>) -> Vec<u8> {
+    let movie = common::fragmented_movie(None, edit);
     let at = movie.windows(4).position(|w| w == b"moof").expect("a moof") - 4;
     let tfhd = full(b"tfhd", 0, 0x02_0000, &u32s(&[1]));
     let tfdt = full(b"tfdt", 0, 0, &u32s(&[base]));

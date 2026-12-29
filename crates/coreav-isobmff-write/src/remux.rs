@@ -843,7 +843,6 @@ fn remux<S: Source, R: Source, W: Write>(
             muxer.set_edits(index, edits)?;
             continue;
         }
-        let sum = muxer.duration(index).ok_or_else(overflow)?;
         let source_edits = k
             .edits
             .iter()
@@ -863,7 +862,6 @@ fn remux<S: Source, R: Source, W: Write>(
             movie_timescale,
             &source_edits,
             k.first_dts,
-            sum,
             k.composition_end,
         );
         muxer.set_edits(index, edits?)?;
@@ -2667,7 +2665,6 @@ fn list<S: Source>(
         movie.timescale,
         source_edits,
         first,
-        sum,
         composition_end,
     )?;
     // The declared media and track durations are copied, also when they
@@ -2700,7 +2697,10 @@ fn computed_ticks(
         None => [Some(first), Some(composition_end)],
         Some(last) if last.duration == 0 && last.media_time >= 0 => {
             let media = u64::try_from(last.media_time).unwrap_or(0);
-            [Some(sum.saturating_sub(media.saturating_sub(first))), None]
+            [
+                Some(composition_end.saturating_sub(media.saturating_sub(first))),
+                None,
+            ]
         }
         Some(_) => [None, None],
     }
@@ -2837,14 +2837,13 @@ fn shifted_edits(
 /// source presents every frame at its composition time, and with B-frames
 /// that runs past the sum of the decode durations. A last edit of
 /// duration 0 in a source with fragments, which lasts to the end of the
-/// media, gets that length.
+/// media, gets the length up to `composition_end` too.
 fn edits(
     movie: &Movie,
     track: &Track,
     movie_timescale: u32,
     entries: &[Edit],
     first_dts: i64,
-    sample_sum: u64,
     composition_end: u64,
 ) -> Result<Vec<Edit>, Error> {
     let first = u64::try_from(first_dts).map_err(|_| overflow())?;
@@ -2880,8 +2879,8 @@ fn edits(
             .filter(|t| *t >= 0)
             .ok_or(unsupported("an edit starts before the first sample"))?;
         let duration = if i == last && e.duration == 0 && movie.has_fragments() {
-            let rest =
-                sample_sum.saturating_sub(u64::try_from(media_time).map_err(|_| overflow())?);
+            let start = u64::try_from(media_time).map_err(|_| overflow())?;
+            let rest = composition_end.saturating_sub(start);
             rescale(rest, track.timescale, movie_timescale)?
         } else {
             e.duration

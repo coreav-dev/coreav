@@ -94,24 +94,25 @@ file names.
 - When: the source is fragmented and the track's edit list ends with a
   media edit of duration 0, which in a fragmented file lasts to the end of
   the media (ISO/IEC 14496-12 8.6.6), with a media time above 0 (encoder
-  priming, for example).
+  priming, for example) that is not just the delay of reordered frames.
 - What each reports: `ffprobe` and MediaInfo take the source's duration as
   the whole media; the output, no longer fragmented, states the edit's
-  length, the media from the edit's media time to its end (rounded to the
-  movie timescale), and both report that. Examples: an AAC track with a
-  media time of 1,024 ticks at 44.1 kHz, which MediaInfo reports as
-  160.078 s and 6,894 frames for the source and 160.055 s and 6,893 for the
-  output; an H.264 track with a media time of 8,008 ticks at 96 kHz, which
-  `ffprobe` reports as 143,006,864 ticks for the source and 142,998,880 for
-  the output.
+  length, from the edit's media time to the end of the frame presented last
+  (rounded to the movie timescale), and both report that. Example: an AAC
+  track with a media time of 1,024 ticks at 44.1 kHz, which MediaInfo reports
+  as 160.078 s and 6,894 frames for the source and 160.055 s and 6,893 for
+  the output. With B-frames the last frame ends after the decode durations
+  do, mostly by the media time, and the durations are then equal.
 - Why: `design/remux.md`, "Fragmented sources": the remux writes such an
   edit's length explicitly.
 - Coverage requires: a fragmented source whose stream ends its edit list
   with such an edit (read from the source's box headers), and either
-  `ffprobe`'s `duration_ts` values apart by the media time within one movie
-  tick, or MediaInfo's durations apart by the media time (within 1.5 ms)
+  `ffprobe`'s `duration_ts` values apart by m within one movie
+  tick, or MediaInfo's durations apart by m (within 1.5 ms)
   and its frame counts apart by that gap times the output's frame rate
   (within one frame, MediaInfo rounding each count, or two where the output's last sample is a partial frame).
+  Here m is the media time less the ticks by which the output's last frame,
+  read from its `stts` and `ctts`, ends after its decode durations.
 
 ## KD-R-FRAG-STATED-EDIT
 

@@ -125,7 +125,7 @@
       "field_pattern": "*:*:[DFd][ru]*",
       "filename_pattern": "*",
       "conditions": {
-        "source": "fragmented (top-level moof), the stream's last edit a media edit of duration 0 with media time m > 0",
+        "source": "fragmented (top-level moof), the stream's last edit a media edit of duration 0 with media time above 0; m is that time less the ticks by which the output's frame presented last ends after its decode durations (stts, ctts)",
         "MediaInfo Duration": "source minus output = m in seconds (within 1.5 ms)",
         "MediaInfo FrameCount": "source minus output = that gap times the output's FrameRate, within one frame (two where the output's last sample is a partial frame)",
         "ffprobe duration_ts": "source minus output = m, within one movie tick in media ticks"

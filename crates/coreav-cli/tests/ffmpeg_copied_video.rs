@@ -752,6 +752,28 @@ fn a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads() {
     assert_eq!(native, pinned);
 }
 
+/// The edit of a fragmented file lasts to its end, which is where the last
+/// frame ends that is shown, not the last one that is decoded.
+#[test]
+fn a_copy_of_fragments_with_b_frames_shows_the_last_pictures() {
+    let files = Files::new("fragments");
+    let fragments = ["-movflags", "+frag_keyframe+empty_moov+delay_moov"];
+    files.make("in.mp4", "64x48", "48000", ["0", "0"], &fragments);
+    let shown = |name: &str| {
+        let output = Command::new(test_oracle::require().ffmpeg())
+            .args(["-v", "error", "-i", &files.path(name), "-map", "0:v"])
+            .args(["-fps_mode", "passthrough", "-f", "framemd5", "-"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    let [native, pinned] = files.both(&["in.mp4"], &["-an", "-c", "copy"]);
+    assert_eq!(native.streams[0]["nb_frames"], "20");
+    assert_eq!(native, pinned);
+    assert!(shown("native.mp4") == shown("oracle.mp4"));
+}
+
 #[cfg(unix)]
 #[test]
 fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
