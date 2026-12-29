@@ -60,12 +60,15 @@ sources. No sample is decoded or re-encoded.
     cookie of `CodecPrivate`; AC-3 → `ac-3` with a `dac3` and E-AC-3 →
     `ec-3` with a `dec3`, both built from the first frame's headers;
     timescale = sample rate (`remux.md`, "Audio sample entries").
-- **Pixel shape.** Every video sample entry has a `pasp` (ISO/IEC 14496-12
+- **Pixel shape.** A video sample entry has a `pasp` (ISO/IEC 14496-12
   12.1.4) with the shape that `DisplayWidth` and `DisplayHeight` give, square
-  pixels included, as in FFmpeg's copy. In pixels, a size that isn't stated is
-  the picture's (RFC 9559 5.1.4.1.28.12 and 13). Without a `pasp`, a reader
-  knows no shape unless the stream's header states one. Where the display unit
-  is unknown or a size is 0, the box is left out and the header decides.
+  pixels included, as in FFmpeg's copy. They are the size of the picture after
+  `PixelCrop`, which is also what a size in pixels that isn't stated defaults
+  to (RFC 9559 5.1.4.1.28.12 and 13). A ratio whose terms pass 31 bits becomes
+  the closest one that fits, as in FFmpeg. Without a `pasp`, a reader knows no
+  shape unless the stream's header states one. Where the display unit is
+  unknown, a size is 0, the cropping leaves nothing or the closest ratio is 0,
+  the box is left out and the header decides.
 - **Dropped and reported**, with a precise reason, by default; `--fail-on-
   unsupported` fails instead, as for MP4 sources:
   - every other codec, for example VP8 ("VP8 in MP4 does not play in

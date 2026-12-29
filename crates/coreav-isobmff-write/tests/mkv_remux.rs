@@ -1315,6 +1315,9 @@ fn the_display_size_gives_the_pixel_shape() {
         stated.push(uint(0x54B2, unit));
         cat(&stated)
     };
+    let cropped = |right: u64, bottom: u64, display: Vec<u8>| {
+        cat(&[uint(0x54DD, right), uint(0x54AA, bottom), display])
+    };
     for (extra, shape) in [
         (Vec::new(), Some((1, 1))),
         (display(None, None, 0), Some((1, 1))),
@@ -1329,6 +1332,31 @@ fn the_display_size_gives_the_pixel_shape() {
         (display(Some(0), Some(0), 0), None),
         (display(None, None, 4), None),
         (display(Some(640), Some(240), 4), None),
+        // The display size is the cropped picture's.
+        (cropped(80, 0, display(None, None, 0)), Some((1, 1))),
+        (cropped(80, 0, display(Some(320), None, 0)), Some((4, 3))),
+        (cropped(80, 0, display(None, Some(120), 0)), Some((2, 1))),
+        (cropped(0, 60, display(None, Some(240), 0)), Some((3, 4))),
+        (
+            cropped(80, 0, display(Some(240), Some(240), 0)),
+            Some((1, 1)),
+        ),
+        (cropped(80, 0, display(Some(16), Some(9), 1)), Some((16, 9))),
+        (cropped(320, 0, display(None, None, 0)), None),
+        (cropped(u64::MAX, 1, display(Some(320), None, 0)), None),
+        // Sizes whose products pass 64 bits, and FFmpeg's fractions for ratios
+        // whose terms pass 31.
+        (display(Some(32 << 58), Some(18 << 58), 1), Some((4, 3))),
+        (
+            display(Some(4_294_967_291), Some(4_294_967_279), 0),
+            Some((1_521_134_249, 2_028_178_993)),
+        ),
+        (display(Some(1 << 40), Some(3), 0), Some((2_147_483_647, 1))),
+        (
+            display(Some(1), Some(3_000_000_000), 0),
+            Some((1, 2_147_483_647)),
+        ),
+        (display(Some(1), Some(1 << 40), 0), None),
     ] {
         let source = file(
             "webm",
