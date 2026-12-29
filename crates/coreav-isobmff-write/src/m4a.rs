@@ -445,7 +445,7 @@ fn audio_sample_entry_at(
 }
 
 /// The source's `iTunSMPB` item when it can stand for an edit list: the
-/// movie has one audio track, and the encoder delay, the content and the
+/// movie has one audio track, unread ones included, and the encoder delay, the content and the
 /// padding add up exactly to the track's sample durations (the item counts
 /// samples at the decoded rate, which then equals the media timescale). An
 /// item that disagrees, such as one describing a longer original recording,
@@ -458,12 +458,7 @@ fn gapless_edit<S: Source>(
     tables: &Tables,
     scale: u32,
 ) -> Result<Option<(ItunesGapless, Option<u64>)>, Error> {
-    let audio = movie
-        .tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Audio)
-        .count();
-    if audio != 1 {
+    if !movie.has_one_audio_track() {
         return Ok(None);
     }
     let Some((item, at)) = movie.itunes_gapless_item(source)? else {

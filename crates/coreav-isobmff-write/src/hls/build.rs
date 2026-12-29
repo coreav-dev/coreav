@@ -7,7 +7,7 @@ use super::nal::Units;
 use super::playlist::target_duration;
 use super::segment::{Plan, Sample};
 use super::{HlsOptions, MAX_SOURCE_TAG, Rendition};
-use crate::clip::{gapless, select_audio, select_video, video_sample_entry};
+use crate::clip::{select_audio, select_video, video_sample_entry};
 use crate::copy::Shared;
 use crate::m4a::{audio_sample_entry, unsupported};
 use crate::moov::{language, overflow};
@@ -341,7 +341,7 @@ impl Timing {
         source: &mut S,
     ) -> Result<Self, Error> {
         match track.edit_list {
-            EditList::None => Ok(match gapless(movie, track, source)? {
+            EditList::None => Ok(match movie.gapless_edit(track, source)? {
                 Some(item) => Self {
                     empty: 0,
                     media_time: i64::from(item.encoder_delay),

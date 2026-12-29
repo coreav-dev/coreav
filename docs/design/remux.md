@@ -403,6 +403,11 @@ AC-3 decoder, so these entries are in the default build.
   not exist does. `coreav ffmpeg` leaves out the cover pictures a
   selection does not name (`compat-cli.md`, "Cover pictures");
   `coreav remux` and the library default leave out none.
+- Apple's gapless item (`iTunSMPB`) is left out where the output's audio
+  isn't the first input's own, copied: encoded audio, or audio of another
+  input. The item describes the source's packets, and players and FFmpeg
+  apply it to whatever audio they find, on top of its edit list. A copied
+  track keeps an item in its own `udta`.
 - Copied from the track header: flags (enabled, in movie, in preview),
   layer, alternate group, volume, matrix (rotation) and presentation size;
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes

@@ -1354,3 +1354,287 @@ fn a_short_last_packet_ends_every_output() {
         }
     }
 }
+
+/// Writes `source` with Apple's gapless item (`iTunSMPB`) in its last box, the
+/// movie box: `delay` samples of priming, `content` samples and the rest of
+/// the audio track, plus `more`, as padding. Without `edits` no track keeps
+/// its edit list.
+fn tagged(dir: &Path, source: &str, [delay, content, more]: [u32; 3], edits: bool, output: &str) {
+    let mut bytes = std::fs::read(dir.join(source)).unwrap();
+    let word = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    let mut moov = 0;
+    while &bytes[moov + 4..moov + 8] != b"moov" {
+        moov += word(&bytes, moov) as usize;
+    }
+    let tracks = bytes.windows(4).filter(|kind| kind == b"trak").count();
+    let mut media = 0;
+    for nth in 0..tracks {
+        let trak = child(&bytes, moov, b"trak", nth);
+        let mdia = child(&bytes, trak, b"mdia", 0);
+        let handler = child(&bytes, mdia, b"hdlr", 0) + 16;
+        if &bytes[handler..handler + 4] == b"soun" {
+            media = mdia;
+        }
+        if !edits {
+            let list = child(&bytes, trak, b"edts", 0);
+            bytes[list + 4..list + 8].copy_from_slice(b"free");
+        }
+    }
+    let user_data = child(&bytes, moov, b"udta", 0);
+    bytes[user_data + 4..user_data + 8].copy_from_slice(b"free");
+    let padding = word(&bytes, child(&bytes, media, b"mdhd", 0) + 24) - delay - content + more;
+    let new = |kind: &[u8; 4], parts: &[&[u8]]| {
+        let payload = parts.concat();
+        let size = u32::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        [&size[..], kind, &payload].concat()
+    };
+    let text = format!(" 00000000 {delay:08X} {padding:08X} {content:016X}");
+    let item = [
+        new(b"mean", &[&[0; 4], b"com.apple.iTunes"]),
+        new(b"name", &[&[0; 4], b"iTunSMPB"]),
+        new(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], text.as_bytes()]),
+    ];
+    let list = new(b"ilst", &[&new(b"----", &[&item.concat()])]);
+    let handler = new(b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]);
+    let tag = new(b"udta", &[&new(b"meta", &[&[0; 4], &handler, &list])]);
+    let size = word(&bytes, moov) as usize;
+    assert_eq!(moov + size, bytes.len());
+    bytes.extend(&tag);
+    let size = u32::try_from(size + tag.len()).unwrap().to_be_bytes();
+    bytes[moov..moov + 4].copy_from_slice(&size);
+    std::fs::write(dir.join(output), bytes).unwrap();
+}
+
+/// Apple's encoders can state the priming and the padding in a metadata item
+/// alone. Every output leaves them out and starts where FFmpeg starts it, also
+/// beside video, which keeps the audio's place.
+#[test]
+fn apples_priming_and_padding_are_left_out() {
+    let fixture = fixture("gapless");
+    let dir = &fixture.0;
+    let tone = ["-f", "lavfi", "-i", "sine=440:r=48000:d=1"];
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:d=1"];
+    let encode = ["-c:v", "libx264", "-bf", "0", "-c:a", "aac"];
+    ffmpeg(dir, &[&tone[..], &encode, &["alone.m4a"]].concat());
+    ffmpeg(dir, &[&video[..], &tone, &encode, &["both.mp4"]].concat());
+    let content = 47_000;
+    let copy = &["-vn", "-c:a", "copy"][..];
+    let mp3 = &["-vn", "-c:a", "libmp3lame"];
+    for source in ["alone.m4a", "both.mp4"] {
+        tagged(dir, source, [1024, content, 0], false, "in.mp4");
+        for (options, output) in [
+            (copy, "mka"),
+            (mp3, "mp3"),
+            #[cfg(feature = "libopus")]
+            (&["-vn", "-c:a", "libopus"], "opus"),
+            #[cfg(feature = "libopus")]
+            (&["-vn", "-c:a", "libopus"], "webm"),
+        ] {
+            let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
+            let args = [&["-i", "in.mp4"], options].concat();
+            let result = native(dir, &[&args[..], &[&mine]].concat());
+            assert!(result.status.success(), "{source}, {output}: {result:?}");
+            ffmpeg(dir, &[&args[..], &[&theirs]].concat());
+            let count = samples(dir, &mine).len() / 2;
+            assert_eq!(count, content as usize, "{source}: {mine}");
+            if output == "opus" {
+                // FFmpeg writes a second of Opus as one page, which can't
+                // state a start. The end counts from the same place.
+                let ends = [mine, theirs].map(|file| {
+                    let bytes = std::fs::read(dir.join(file)).unwrap();
+                    let page = bytes.windows(4).rposition(|four| four == b"OggS").unwrap();
+                    u64::from_le_bytes(bytes[page + 6..page + 14].try_into().unwrap())
+                });
+                assert_eq!(ends[0], ends[1], "{source}, {output}");
+                continue;
+            }
+            let count = samples(dir, &theirs).len() / 2;
+            assert_eq!(count, content as usize, "{source}: {theirs}");
+            let starts = [mine, theirs].map(|file| start(dir, &file));
+            assert_eq!(starts[0], starts[1], "{source}, {output}");
+        }
+    }
+    // The copied video starts at 0, and the audio 1,024 samples later.
+    let args = ["-i", "in.mp4", "-c:v", "copy", "-c:a", "aac", "mine.mp4"];
+    let result = native(dir, &args);
+    assert!(result.status.success(), "{result:?}");
+    let late = start(dir, "mine.mp4") - 1024.0 / 48_000.0;
+    assert!(late.abs() < 1e-4, "{late}");
+    // The item would cut the new packets once more.
+    let count = samples(dir, "mine.mp4").len() / 2;
+    assert_eq!(count, content as usize);
+    // An encoded video doesn't keep that place, so the priming stays there.
+    let args = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "mine.mkv"];
+    let result = native(dir, &args);
+    assert!(result.status.success(), "{result:?}");
+    let count = samples(dir, "mine.mkv").len() / 2;
+    assert_eq!(count, 1024 + content as usize);
+    // A limit beside an encoded video stays native.
+    let limit = [
+        "-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "-t", "0.5",
+    ];
+    let result = native(dir, &[&limit[..], &["mine.mp4"]].concat());
+    assert!(result.status.success(), "{result:?}");
+    // An edit list decides alone. An item that doesn't add up to the track's
+    // samples, or could belong to either of two tracks, says nothing.
+    let twice = ["-i", "alone.m4a", "-map", "0", "-map", "0", "-c", "copy"];
+    ffmpeg(dir, &[&twice[..], &["twice.m4a"]].concat());
+    // CoreAV reads no ALAC, but its track counts.
+    let mixed = ["-i", "alone.m4a", "-map", "0", "-map", "0", "-c", "copy"];
+    let alac = ["-c:a:0", "alac", "mixed.m4a"];
+    ffmpeg(dir, &[&mixed[..], &alac].concat());
+    // One tick a second, and all but one tick a packet in the first packet.
+    let mut slow = std::fs::read(dir.join("alone.m4a")).unwrap();
+    let mdhd = slow.windows(4).position(|kind| kind == b"mdhd").unwrap();
+    slow[mdhd + 16..mdhd + 20].copy_from_slice(&1u32.to_be_bytes());
+    std::fs::write(dir.join("slow.m4a"), slow).unwrap();
+    let mut uneven = std::fs::read(dir.join("alone.m4a")).unwrap();
+    let stts = uneven.windows(4).position(|kind| kind == b"stts").unwrap();
+    let words = [1u32, 49_024 - 47, 47, 1].map(u32::to_be_bytes).concat();
+    assert_eq!(uneven[stts + 8..stts + 12], 2u32.to_be_bytes());
+    uneven[stts + 12..stts + 28].copy_from_slice(&words);
+    std::fs::write(dir.join("uneven.m4a"), uneven).unwrap();
+    let opus = ["-c:a", "libopus", "-f", "mp4", "opus.m4a"];
+    ffmpeg(dir, &[&tone[..], &opus].concat());
+    for (source, output) in [
+        ("alone.m4a", "plain.m4a"),
+        ("twice.m4a", "plain2.m4a"),
+        ("mixed.m4a", "plain3.m4a"),
+        ("slow.m4a", "plain4.m4a"),
+        ("uneven.m4a", "plain5.m4a"),
+        ("opus.m4a", "plain6.m4a"),
+    ] {
+        let mut plain = std::fs::read(dir.join(source)).unwrap();
+        while let Some(list) = plain.windows(4).rposition(|kind| kind == b"edts") {
+            plain[list..list + 4].copy_from_slice(b"free");
+        }
+        std::fs::write(dir.join(output), plain).unwrap();
+    }
+    for (source, item, edits, plain, map) in [
+        ("alone.m4a", [900, content, 0], true, "alone.m4a", "0:a:0"),
+        ("alone.m4a", [1024, content, 5], false, "plain.m4a", "0:a:0"),
+        (
+            "twice.m4a",
+            [1024, content, 0],
+            false,
+            "plain2.m4a",
+            "0:a:0",
+        ),
+        (
+            "mixed.m4a",
+            [1024, content, 0],
+            false,
+            "plain3.m4a",
+            "0:a:1",
+        ),
+        // The item counts samples: packets that don't last as long as their
+        // frames, and codecs that Apple's item isn't written for, say nothing.
+        ("slow.m4a", [48_000, 1_024, 0], false, "plain4.m4a", "0:a:0"),
+        (
+            "uneven.m4a",
+            [48_000, 1_024, 0],
+            false,
+            "plain5.m4a",
+            "0:a:0",
+        ),
+        ("opus.m4a", [47_000, 1, 0], false, "plain6.m4a", "0:a:0"),
+    ] {
+        tagged(dir, source, item, edits, "in.mp4");
+        for (options, output) in [(copy, "mka"), (mp3, "mp3")] {
+            let written = [plain, "in.mp4"].map(|input| {
+                let args = [&["-i", input, "-map", map], options, &[output]].concat();
+                let name = format!("mine.{output}");
+                let args = [&args[..args.len() - 1], &[&name]].concat();
+                let result = native(dir, &args);
+                assert!(result.status.success(), "{input}, {output}: {result:?}");
+                samples(dir, &name)
+            });
+            assert!(written[0] == written[1], "{item:?}, {output}");
+        }
+    }
+}
+
+/// Files as `fdkaac` and Apple's `afconvert` followed by `MP4Box` write them:
+/// the priming and the padding in the metadata item alone, and the video after
+/// the sound. FFmpeg would cut new packets by an item left in the output.
+#[test]
+fn encoded_audio_leaves_the_sources_gapless_item_out() {
+    let fixture = fixture("item");
+    let dir = &fixture.0;
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=25:d=1"];
+    let streams = ["-map", "0:a", "-map", "1:v", "-c:v", "libx264"];
+    let codecs = ["-bf", "0", "-c:a", "aac", "both.mp4"];
+    let held = |file: &str| {
+        let bytes = std::fs::read(dir.join(file)).unwrap();
+        bytes.windows(8).any(|name| name == b"iTunSMPB")
+    };
+    let transcode = |audio: &str| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["transcode", "--force", "--encoder", "ffmpeg"])
+                .args(["--audio", audio, "--ffmpeg"])
+                .arg(test_oracle::require().ffmpeg())
+                .args(["in.mp4", "encoded.mp4"])
+                .current_dir(dir)
+                .output()
+                .unwrap(),
+        )
+    };
+    for (rate, delay, padding) in [(48_000, 2048, 384), (44_100, 2112, 756)] {
+        let packets = 40;
+        let content = packets * 1024 - delay - padding;
+        let tone = format!(
+            "sine=440:r={rate}:d=2,atrim=end_sample={}",
+            (packets - 1) * 1024
+        );
+        let tone = ["-f", "lavfi", "-i", &tone];
+        ffmpeg(dir, &[&tone[..], &video, &streams, &codecs].concat());
+        // Beside an edit list the item would cut the new packets as well.
+        for edits in [false, true] {
+            tagged(dir, "both.mp4", [delay, content, 0], edits, "in.mp4");
+            let heard = if edits { (packets - 1) * 1024 } else { content };
+            if !edits {
+                // FFmpeg ignores the item where a video follows the sound.
+                let mp3 = ["-i", "in.mp4", "-vn", "mine.mp3"];
+                let result = native(dir, &mp3);
+                assert!(result.status.success(), "{rate}: {result:?}");
+                assert_eq!(samples(dir, "mine.mp3").len() as u32 / 2, content);
+                ffmpeg(dir, &["-i", "in.mp4", "-vn", "theirs.mp3"]);
+                let whole = samples(dir, "theirs.mp3").len() as u32 / 2;
+                assert_eq!(whole, packets * 1024);
+            }
+            let copy = ["-i", "in.mp4", "-c:v", "copy", "-c:a", "aac", "mine.mp4"];
+            let result = native(dir, &copy);
+            assert!(result.status.success(), "{rate}, {edits}: {result:?}");
+            assert!(!held("mine.mp4"), "{rate}, {edits}");
+            let count = samples(dir, "mine.mp4").len() as u32 / 2;
+            assert!(count >= heard, "{rate}, {edits}: {count} of {heard}");
+            for audio in ["aac", "copy"] {
+                transcode(audio);
+                assert_eq!(held("encoded.mp4"), audio == "copy", "{rate}, {edits}");
+                if audio == "aac" {
+                    let count = samples(dir, "encoded.mp4").len() as u32 / 2;
+                    assert!(count >= heard, "{rate}, {edits}: {count} of {heard}");
+                }
+            }
+        }
+        // The item can also stand in the sound's own track.
+        let order = ["-map", "1:v", "-map", "0:a", "-c:v", "libx264"];
+        ffmpeg(dir, &[&tone[..], &video, &order, &codecs].concat());
+        tagged(dir, "both.mp4", [delay, content, 0], false, "in.mp4");
+        let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+        let place = |kind: &[u8]| bytes.windows(4).rposition(|four| four == kind).unwrap() - 4;
+        let (trak, end) = (place(b"trak"), bytes.len());
+        let size = u32::try_from(end - trak).unwrap().to_be_bytes();
+        bytes[trak..trak + 4].copy_from_slice(&size);
+        std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+        for audio in ["aac", "copy"] {
+            transcode(audio);
+            assert_eq!(held("encoded.mp4"), audio == "copy", "{rate}");
+        }
+        // A copy of all the audio keeps the item.
+        let result = native(dir, &["-i", "in.mp4", "-c", "copy", "mine.mp4"]);
+        assert!(result.status.success(), "{result:?}");
+        assert!(held("mine.mp4"));
+    }
+}
