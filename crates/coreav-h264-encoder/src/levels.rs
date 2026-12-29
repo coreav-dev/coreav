@@ -10,10 +10,9 @@ const REFINE_DC: bool = true;
 struct Coordinates(u32);
 
 impl Coordinates {
-    fn of(levels: &[i32; 16], separate_dc: bool, count: usize) -> Self {
+    fn of(levels: &[i32; 16], separate_dc: bool, count: usize, ones: bool) -> Self {
         let mut wanted = levels.iter().enumerate().fold(0u32, |wanted, (p, level)| {
-            let small =
-                level.unsigned_abs().wrapping_sub(1) < if super::lab().L2 == 1 { 1 } else { 2 };
+            let small = level.unsigned_abs().wrapping_sub(1) < if ones { 1 } else { 2 };
             wanted | u32::from(AC_COORDINATES == 16 || small) << p
         });
         if separate_dc {
@@ -1112,6 +1111,11 @@ impl Decision<'_> {
                     } else {
                         AC_COORDINATES
                     },
+                    match super::lab().L2 {
+                        0 => false,
+                        2 => self.context.b_slice,
+                        _ => true,
+                    },
                 );
                 if coordinates.is_empty() {
                     continue;
@@ -1188,6 +1192,11 @@ impl Decision<'_> {
                         } else {
                             AC_COORDINATES
                         },
+                        match super::lab().L2 {
+                            0 => false,
+                            2 => self.context.b_slice,
+                            _ => true,
+                        },
                     );
                     if coordinates.is_empty() {
                         continue;
@@ -1257,7 +1266,7 @@ mod tests {
                     })
                     .take(AC_COORDINATES)
                     .collect();
-                let coordinates = Coordinates::of(&levels, separate_dc, AC_COORDINATES);
+                let coordinates = Coordinates::of(&levels, separate_dc, AC_COORDINATES, false);
                 assert_eq!(coordinates.is_empty(), expected.is_empty());
                 assert_eq!(coordinates.collect::<Vec<_>>(), expected, "{levels:?}");
             }

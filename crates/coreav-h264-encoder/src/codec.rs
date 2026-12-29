@@ -57,7 +57,7 @@ macro_rules! knobs { ($($name:ident)*) => {
         LAB.get_or_init(|| Lab { $($name: std::env::var(concat!("EXP_", stringify!($name))).ok().and_then(|v| v.parse().ok()).unwrap_or(0)),* })
     }
 } }
-knobs!(F FB H W HB AG SQ KS RF L1 L2 L3 EB HP TP TB TW DT IP IB IU I4 LB LC);
+knobs!(F FB H W HB AG SQ KS RF L1 L2 L3 EB HP TP TB TW DT IP IB IU I4 LB LC CH GH GB GK KP);
 
 type Ranked = [(u64, u8); 4];
 

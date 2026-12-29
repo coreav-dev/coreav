@@ -1746,8 +1746,15 @@ impl Search<'_> {
             if retained.iter().take(index).flatten().any(|old| old.is(mv)) {
                 continue;
             }
-            let limit = super::lab().KS;
+            let limit = match (super::lab().KP, self.decision.context.b_slice) {
+                (1, false) | (2, true) => 0,
+                _ => super::lab().KS,
+            };
+            let close = super::lab().GK;
+            let quantum = (part.width * part.height) as u64 * (1u64 << (self.decision.qp / 6));
             if limit > 0
+                && (close == 0
+                    || retained[0].is_some_and(|first| first.score() * 4 <= quantum * close))
                 && index > 0
                 && best.is_some()
                 && retained[0]
@@ -2044,7 +2051,10 @@ impl Search<'_> {
                 .map(|plan| plan.as_ref().map(|plan| &plan.inter));
             let limit = super::lab().H;
             let rank = |plan: &Option<Plan>| plan.as_ref().map_or(u64::MAX >> 16, |plan| plan.rank);
-            if limit == 0 || rank(horizontal).min(rank(vertical)) * 100 < rank(whole) * limit {
+            if limit == 0
+                || !quiet_enough(rank(whole), super::lab().GH, self.decision.qp)
+                || rank(horizontal).min(rank(vertical)) * 100 < rank(whole) * limit
+            {
                 *split = self.propose(
                     motions,
                     Layout::Sub([0; 4]),
@@ -2101,10 +2111,13 @@ impl Search<'_> {
             .min()
             .unwrap_or(0);
         for (place, plan) in finalists.into_iter().flatten().enumerate() {
-            if super::lab().TP > 0 && plan.cost * super::lab().TP >= unsearched * 100 {
+            if super::lab().TP > 0
+                && colourless(slots)
+                && plan.cost * super::lab().TP >= unsearched * 100
+            {
                 continue;
             }
-            let limit = super::lab().F;
+            let limit = if colourless(slots) { super::lab().F } else { 0 };
             if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
                 continue;
             }
@@ -2514,9 +2527,10 @@ impl Search<'_> {
         } else {
             u64::MAX
         };
-        if whole_rank
-            .is_none_or(|rank| rank > SPLIT_SATD << (self.decision.qp / 6) && skipped > rank)
-        {
+        if whole_rank.is_none_or(|rank| {
+            rank > SPLIT_SATD << (self.decision.qp / 6)
+                && (skipped > rank || !quiet_enough(rank, super::lab().GB, self.decision.qp))
+        }) {
             for (plan, layout) in plans
                 .iter_mut()
                 .skip(3)
@@ -2564,10 +2578,17 @@ impl Search<'_> {
             .take(FINALISTS)
             .enumerate()
         {
-            if super::lab().TB > 0 && plan.cost * super::lab().TB >= unsearched * 100 {
+            if super::lab().TB > 0
+                && colourless(slots)
+                && plan.cost * super::lab().TB >= unsearched * 100
+            {
                 continue;
             }
-            let limit = super::lab().FB;
+            let limit = if colourless(slots) {
+                super::lab().FB
+            } else {
+                0
+            };
             if place > 0 && limit > 0 && plan.cost * 100 > least * (100 + limit) {
                 continue;
             }
@@ -2589,6 +2610,17 @@ impl Search<'_> {
         }
         Ok(IntraScope::Quick(rank.filter(|_| slots.best().is_some())))
     }
+}
+
+fn colourless(slots: &Slots) -> bool {
+    super::lab().CH == 0
+        || slots
+            .best()
+            .is_some_and(|best| best.state.cabac.patterns().1 == 0)
+}
+
+fn quiet_enough(rank: u64, times: u64, qp: u8) -> bool {
+    times == 0 || rank <= (SPLIT_SATD * times) << (qp / 6)
 }
 
 #[cfg(test)]
