@@ -346,13 +346,14 @@ pub(crate) fn check_raw(
     video.check(&raw_options(request)).map_err(failure)
 }
 
-/// Encodes `first` and the pictures after it as [`make`] encodes a source.
-pub(crate) fn make_raw<F: coreav_transcode::Frames>(
+/// Encodes `first` and the raw frames after it in `input` as [`make`] encodes
+/// a source.
+pub(crate) fn make_raw(
     request: &Request,
     this: &Path,
     video: coreav_transcode::RawVideo,
-    first: coreav_frame::Picture,
-    rest: &mut F,
+    first: Vec<u8>,
+    input: &mut dyn std::io::Read,
     output: &Path,
     out: &mut dyn std::io::Write,
 ) -> Result<coreav_transcode::RawSummary, WriteFailure> {
@@ -364,7 +365,7 @@ pub(crate) fn make_raw<F: coreav_transcode::Frames>(
     };
     coreav_transcode::encode_raw(
         first,
-        rest,
+        input,
         video,
         &raw_options(request),
         vec![crate::ffmpeg::raw_audio::encoder_metadata()],

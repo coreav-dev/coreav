@@ -31,12 +31,5 @@ test = false
 doc = false
 bench = false
 
-[[bin]]
-name = "png_read"
-path = "fuzz_targets/png_read.rs"
-test = false
-doc = false
-bench = false
-
 [lints.rust]
 unsafe_code = "forbid"
