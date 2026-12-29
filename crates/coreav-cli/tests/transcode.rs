@@ -2722,10 +2722,10 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
 /// The source's rate is told only where it brings an encode closer to FFmpeg's.
 /// FFmpeg finds the rate of uneven frames itself, here another one than
 /// `coreav ffprobe` states. And with a first frame before the start, which
-/// FFmpeg leaves out, x264 keeps the times. Above 210 frames a second x264 also
+/// FFmpeg leaves out, x264 keeps the times. Above 210 frames a second it also
 /// keeps them where a long last frame makes FFmpeg state the average rate, and
-/// FFmpeg as the encoder where a late frame makes it find another rate. The
-/// level is then the same.
+/// the level is then the same. Above 60 a late frame makes FFmpeg find another
+/// rate, so both encoder programs keep the times.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn uneven_frames_are_told_a_rate_only_where_it_helps() {
@@ -2737,8 +2737,10 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
         assert!(output.status.success(), "{command:?}: {output:?}");
         output.stdout
     };
-    let encodes = |times: &str, frames: &str, options: &[&str], encoder: &Path| {
-        let (source, reference) = (dir.join("source.mp4"), dir.join("ffmpeg.mp4"));
+    let encodes_to = |kind: &str, times: &str, frames: &str, options: &[&str], encoder: &Path| {
+        let source = dir.join("source.mp4");
+        let [reference, output] =
+            ["ffmpeg", "coreav"].map(|name| dir.join(name).with_extension(kind));
         let filter = format!("settb=1/90000,setpts='{times}'");
         let mut command = Command::new(&tools.ffmpeg);
         command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
@@ -2750,7 +2752,6 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
         command.args(["-video_track_timescale", "90000", "-pix_fmt", "yuv420p"]);
         command.args(["-c:v", "libx264", "-preset", "veryfast", "-bf", "0"]);
         successful(command.arg(&source));
-        let output = dir.join("coreav.mp4");
         for (command, file) in [
             (
                 Command::new(&tools.ffmpeg).args(["-v", "error"]),
@@ -2766,7 +2767,10 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
             ),
         ] {
             command.args(["-y", "-i"]).arg(&source);
-            command.args(["-fps_mode", "passthrough", "-c:v", "libx264"]);
+            if kind == "mp4" {
+                command.args(["-fps_mode", "passthrough"]);
+            }
+            command.args(["-c:v", "libx264"]);
             successful(command.args(options).arg(file));
         }
         let facts = |file: &Path| {
@@ -2777,6 +2781,9 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
             (header_fields(&tools, file), pictures)
         };
         (facts(&output), facts(&reference))
+    };
+    let encodes = |times: &str, frames: &str, options: &[&str], encoder: &Path| {
+        encodes_to("mp4", times, frames, options, encoder)
     };
     let early = "PTS-0.2*90000/12.5*eq(N,2)";
     let options = ["-crf", "28", "-preset", "slow"];
@@ -2793,9 +2800,22 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
     let (found, expected) = encodes("N*90000/240", "4", &[], &tools.x264);
     assert_ne!(found.0, expected.0);
     assert_eq!(level(&found.0), level(&expected.0));
+    let (found, expected) = encodes_to("m3u8", "N*375", "4", &[], &tools.x264);
+    assert_eq!(level(&found.0), level(&expected.0));
     let late = "N*300+100*eq(N,23)";
     let (found, expected) = encodes(late, "24", &[], &dir.join("no-x264-program"));
     assert_eq!(level(&found.0), level(&expected.0));
+    for encoder in [&tools.x264, &dir.join("no-x264-program")] {
+        let late = "N*1000+100*eq(N,23)";
+        let (found, expected) = encodes(late, "24", &["-crf", "28"], encoder);
+        let [found, expected] = [found.1, expected.1].map(|listing| {
+            let text = String::from_utf8(listing).unwrap();
+            let frames = text.lines().filter(|line| !line.starts_with('#'));
+            let hash = |line: &str| line.rsplit(',').next().unwrap().to_owned();
+            frames.map(hash).collect::<Vec<_>>()
+        });
+        assert!(found == expected, "{}", encoder.display());
+    }
     let (found, expected) = encodes("round(N*90000/11)", "5", &[], &tools.x264);
     assert!(found == expected, "{:?} {:?}", found.0, expected.0);
     std::fs::remove_dir_all(dir).unwrap();

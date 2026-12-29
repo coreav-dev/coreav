@@ -1783,19 +1783,20 @@ sets, changes the commands:
   an SPS that cannot be read is an encoder error.
 - FFmpeg gets the same rate (`-r` before the input), as for HLS.
 - Without `-b:v`, some sources keep their times, because the rate would get
-  the encode further from FFmpeg's:
-  - a clip of fewer than eight frames of which one is more than a tick from its
-    place, for which FFmpeg can find another rate than `coreav ffprobe`;
+  the encode further from FFmpeg's. HLS follows the same rules with x264; FFmpeg
+  as the encoder always gets the rate there:
+  - a clip of which one frame is a tick or more from its place, if it has fewer
+    than eight frames or more than 60 frames a second. FFmpeg can find another
+    rate for it than `coreav ffprobe`, up to 90,000 a second for one late
+    frame. With 75 frames a second as the rate, half of the pictures of such a
+    clip were no longer FFmpeg's;
   - with the x264 program, a source whose first frame lies before the start.
     FFmpeg leaves that frame out and CoreAV encodes it, and with the rate the
     size of uneven frames then got further from FFmpeg's;
   - with the x264 program, a source above 210 frames a second whose average
     rate is 70 or less, as with a long last frame. FFmpeg states the average
     for it. Up to 210, or with a higher average, it states the rate that its
-    `ffprobe` prints as `r_frame_rate` (black box);
-  - with FFmpeg as the encoder, a source above 210 frames a second with a frame
-    more than a tick from its place. FFmpeg can find a far higher rate for it:
-    one late frame among 24 at 500 a second gave level 6.2, not 3.2.
+    `ffprobe` prints as `r_frame_rate` (black box).
 - With `-b:v`, FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
@@ -1803,8 +1804,9 @@ The pictures and the fields of the SPS and PPS are then FFmpeg's for evenly
 spaced frames with either encoder program. The stream of the x264 program is 14
 or 15 bytes longer, by its settings text. With FFmpeg as the encoder the
 pictures also are for frames left out of an even grid. An evenly spaced source
-differs only where `coreav ffprobe` states another rate than FFmpeg finds, as
-for some MP4 files that count 7.3 frames a second in milliseconds.
+differs in two cases: where `coreav ffprobe` states another rate than FFmpeg
+finds, as for some MP4 files that count 7.3 frames a second in milliseconds, and
+above 210 frames a second where FFmpeg states the average rate.
 
 **Known limit:** the rate can still get the size of an uneven encode further
 from FFmpeg's. With FFmpeg as the encoder this was so for 54 of 1,477 encodes
