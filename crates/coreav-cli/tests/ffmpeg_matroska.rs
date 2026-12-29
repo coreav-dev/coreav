@@ -337,14 +337,16 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     };
     let dir = scratch("rate");
     // Frames after a gap, one frame half a millisecond late, one frame shown
-    // late, a last frame twice as long, every other frame a tick late, and
-    // half of the frames a tick longer.
+    // late, a last frame twice as long, every other frame a tick late,
+    // half of the frames a tick longer, and a first frame decoded a millisecond
+    // early, as in copies of clips from Apple's encoder.
     let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
     let late = "setts=ts='TS+if(eq(N,10),45,0)'";
     let shown = "setts=pts='PTS+if(eq(N,10),900,0)'";
     let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
     let uneven = "setts=ts='TS+mod(N,2)'";
     let slower = "setts=ts='TS+min(N,15)'";
+    let early = "setts=dts='DTS-if(eq(N,0),16,0)'";
     for (rate, clock, frames, times, reordered, stated) in [
         ("30", "15360", 30, "null", "0", Some(33_333_333)),
         ("30", "15360", 30, "null", "2", Some(33_333_333)),
@@ -354,10 +356,14 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         ("24000/1001", "90000", 40, "null", "0", Some(41_708_333)),
         ("24000/1001", "90000", 41, "null", "0", Some(41_708_401)),
         ("30", "1000", 30, "null", "0", Some(33_333_333)),
+        ("60", "1000", 30, "null", "0", Some(16_666_666)),
+        // Fewer than ten ticks a frame.
+        ("120", "1000", 30, "null", "0", None),
         ("25", "1000", 30, uneven, "0", None),
         ("25", "1000", 29, uneven, "0", None),
         ("25", "90000", 30, uneven, "0", Some(40_000_000)),
         ("25", "90000", 30, slower, "0", Some(40_000_000)),
+        ("25", "16000", 30, early, "2", Some(40_000_000)),
         ("30", "90000", 30, gap, "0", None),
         ("30", "90000", 30, late, "0", None),
         ("30", "90000", 30, shown, "0", None),
@@ -462,6 +468,13 @@ fn a_copy_from_matroska_starts_with_the_oracles_default_tracks() {
             let kept = chapters_and_flags(&ffprobe, &actual);
             let wanted = chapters_and_flags(&ffprobe, &expected);
             assert_eq!(kept, wanted, "{codec} {flags:?} {args:?}");
+        }
+        if codec == "ac3" {
+            run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["remux", "--force"])
+                .args([&input, &actual]));
+            let (_, kept) = chapters_and_flags(&ffprobe, &actual);
+            assert!(kept.iter().all(|track| track["default"] == 1), "{flags:?}");
         }
     }
 }

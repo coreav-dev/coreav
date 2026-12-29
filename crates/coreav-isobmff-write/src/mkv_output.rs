@@ -1141,7 +1141,7 @@ fn rounded(ticks: i128, length: i128, steps: i128) -> bool {
 
 /// States the frame duration of a copied video track whose frames are evenly
 /// spaced: exactly where the source's clock can hold their duration, otherwise
-/// up to its rounding. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
+/// up to its rounding, from 10 ticks a frame. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
 /// ticks apart. The presentation times are rounded to milliseconds already, so
 /// the decode times give the step: with the last frame's duration as FFmpeg
 /// averages them, or without it where that frame lasts longer or shorter than
