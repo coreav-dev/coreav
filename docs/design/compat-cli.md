@@ -2812,9 +2812,10 @@ rest, or gives its own error. The first bytes decide, not the name:
   command without sections hands every failure on, this one too.
 - **Numbered images.** A name with one `%d` or `%03d` that is no file is a
   refusal too, because FFmpeg looks for the images it stands for, also as an
-  entry of a concat list. `%%` and `%2%` are percent signs, and FFmpeg finds no
-  images for a name with a second number or with any other `%`. Any other
-  missing file keeps exit 3.
+  entry of a concat list. Two percent signs, with or without decimal digits
+  between them (`%%`, `%2%`, `%12%`), stand for one percent sign. FFmpeg finds
+  no images for a name with a second number or with a `%` in any other use. Any
+  other missing file keeps exit 3.
 - **Concat lists.** With an output that is one of the listed files the command
   keeps exit 1 or 3: FFmpeg would write over its own input.
 - **Pipes.** Neither tool opens a named pipe or a device as an input: FFmpeg
