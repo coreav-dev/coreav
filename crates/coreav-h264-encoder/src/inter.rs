@@ -3738,7 +3738,7 @@ mod tests {
         )
         .unwrap();
         for sample in &mut source.0 {
-            *sample += 30;
+            *sample += 40;
         }
         let (count, best) = scored(lists, &source, &csources);
         assert_eq!((count, best.direct, best.skip), (4, true, false));
