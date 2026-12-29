@@ -344,8 +344,7 @@ impl Picture {
         }
         let mut out = Picture::zeroed(width, height, PixelFormat::Rgb24)?;
         let unscaled = width == self.width() && height == self.height();
-        if unscaled && chroma == ChromaUpsampling::FfmpegCompatible && self.look_up(color, &mut out)
-        {
+        if chroma == ChromaUpsampling::FfmpegCompatible && self.unscaled_to_rgb(color, &mut out) {
             return Ok(out);
         }
         let compatible = chroma == ChromaUpsampling::FfmpegCompatible
@@ -453,12 +452,18 @@ impl Picture {
         Ok(out)
     }
 
-    /// Fills `out`, of the same size, where each chroma sample is repeated
-    /// over the pixels it covers and every sample has 8 bits. `false`
-    /// elsewhere, with `out` as it was.
-    fn look_up(&self, color: &ColorInfo, out: &mut Picture) -> bool {
+    /// Fills `out`, an RGB picture of the same size, with what
+    /// [`Self::resize_to_rgb`] gives in [`ChromaUpsampling::FfmpegCompatible`]
+    /// where each chroma sample is repeated over the pixels it covers and
+    /// every sample has 8 bits. `false` elsewhere, with `out` as it was.
+    #[doc(hidden)]
+    pub fn unscaled_to_rgb(&self, color: &ColorInfo, out: &mut Picture) -> bool {
         let format = self.format();
-        if !matches!(format, PixelFormat::Yuv { depth: 8, .. }) || self.height() % 2 != 0 {
+        let size = (self.width(), self.height());
+        if !matches!(format, PixelFormat::Yuv { depth: 8, .. })
+            || size.1 % 2 != 0
+            || (out.width(), out.height(), out.format()) != (size.0, size.1, PixelFormat::Rgb24)
+        {
             return false;
         }
         let levels = Levels::new(8, color.full_range.unwrap_or(false));

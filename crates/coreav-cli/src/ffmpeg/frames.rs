@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use coreav_decode::picture_pool::Pool;
 use coreav_decode::{BackendKind, ConfigKind, Frame, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
@@ -856,6 +858,7 @@ pub(super) fn write(
             image_threads(command, encoder, capture.is_some()),
             WAITING_IMAGES,
         ),
+        pictures: Arc::default(),
         times: VecDeque::new(),
         written: None,
         count: 0,
@@ -1313,6 +1316,8 @@ struct Run<'a> {
     rate: Rational,
     last: Option<Last>,
     images: InOrder<Image, Result<Encoded, Stop>>,
+    /// Keeps the RGB pictures of written images for the next ones.
+    pictures: Arc<Pool>,
     /// How often to write each of `images`.
     times: VecDeque<u64>,
     /// The image written last, which may be written again.
@@ -1413,6 +1418,18 @@ impl Run<'_> {
             Some(Last::Decoded(frame)) => {
                 let image = self.prepare(frame)?;
                 let bytes = image.bytes();
+                if image.color.is_some() {
+                    let (width, height) = (image.picture.width(), image.picture.height());
+                    let slots = usize::try_from(WAITING_IMAGES / bytes.max(1)).unwrap_or(1);
+                    (self.pictures).configure(
+                        width,
+                        height,
+                        PixelFormat::Rgb24,
+                        WAITING_IMAGES,
+                        slots,
+                    );
+                    self.pictures.pending(0);
+                }
                 while self.images.full(bytes) {
                     self.write_first(true)?;
                 }
@@ -1545,6 +1562,7 @@ impl Run<'_> {
             color,
             content,
             threads: self.images.runs_here() && !one_thread(self.command),
+            pictures: Arc::clone(&self.pictures),
         };
         let shape = image.shape();
         if let Some(size) = &self.command.encoding.size {
@@ -1804,6 +1822,7 @@ struct Image {
     content: Content,
     /// Whether the conversion of a large picture may start threads.
     threads: bool,
+    pictures: Arc<Pool>,
 }
 
 enum Content {
@@ -1855,17 +1874,24 @@ impl Image {
             self.picture = self.picture.rotate(turns).map_err(frame_error)?;
         }
         if let Some(color) = color {
-            self.picture = self
-                .picture
-                .resize_to_rgb_with_parallelism(
-                    self.picture.width(),
-                    self.picture.height(),
-                    Filter::Bicubic,
-                    &color,
-                    ChromaUpsampling::FfmpegCompatible,
-                    self.threads,
-                )
-                .map_err(frame_error)?;
+            let (width, height) = (self.picture.width(), self.picture.height());
+            let mut rgb = (self.pictures)
+                .take(width, height, PixelFormat::Rgb24)
+                .map_err(decode_error)?;
+            if !self.picture.unscaled_to_rgb(&color, &mut rgb) {
+                rgb = self
+                    .picture
+                    .resize_to_rgb_with_parallelism(
+                        width,
+                        height,
+                        Filter::Bicubic,
+                        &color,
+                        ChromaUpsampling::FfmpegCompatible,
+                        self.threads,
+                    )
+                    .map_err(frame_error)?;
+            }
+            self.picture = rgb;
         }
         if turned_last {
             self.picture = self.picture.rotate(turns).map_err(frame_error)?;
@@ -2222,6 +2248,7 @@ mod tests {
             rate,
             last: None,
             images: InOrder::new(Image::encoded, 0, 0),
+            pictures: Arc::default(),
             times: VecDeque::new(),
             written: None,
             count: 0,
@@ -2274,6 +2301,7 @@ mod tests {
             rate,
             last: None,
             images: InOrder::new(Image::encoded, 0, 0),
+            pictures: Arc::default(),
             times: VecDeque::new(),
             written: None,
             count: 0,
