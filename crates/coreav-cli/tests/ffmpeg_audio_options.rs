@@ -196,7 +196,9 @@ fn esds_rates(payload: &[u8]) -> usize {
     at + 2
 }
 
-/// The control file with the reference's file type box and bit rates.
+/// The control file with the reference's file type box, bit rates and H.264
+/// parameter sets, which state the frame rate that `coreav transcode` leaves
+/// to the encoder.
 fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
     let rates: Vec<[u8; 12]> = audio_entries(reference)
         .into_iter()
@@ -279,7 +281,15 @@ fn bitrate_reference(control: &[u8], reference: &[u8]) -> Vec<u8> {
     }
     let brands = boxes(control, b"ftyp")[0];
     let rest = control.strip_prefix(brands).unwrap();
-    let retyped = [boxes(reference, b"ftyp")[0], rest].concat();
+    let mut retyped = [boxes(reference, b"ftyp")[0], rest].concat();
+    let record = |bytes: &[u8]| {
+        let at = bytes.windows(4).position(|kind| kind == b"avcC")? - 4;
+        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        Some(at..at + size as usize)
+    };
+    if let (Some(at), Some(from)) = (record(&retyped), record(reference)) {
+        retyped[at].copy_from_slice(&reference[from]);
+    }
     let mut next = 0;
     let first = rewrite(&retyped, &rates, &mut next, 0);
     assert_eq!(next, rates.len());

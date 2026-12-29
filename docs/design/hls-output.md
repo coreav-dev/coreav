@@ -26,7 +26,7 @@ The command first writes the MP4 file that the same options give, beside the pla
 
 The H.264 stream states the pixel shape, because a segment has no other place for it. It is the shape that `coreav ffprobe` reports for the source, from the file or from its video stream, and none where the source states none.
 
-FFmpeg as the encoder program times the frames by the rate of the source (`EncoderSettings::even_rate`, its `-r` before the input), which `coreav ffprobe` reports; the frames are evenly spaced. From their times it would find another rate in some files: 120 for 120000/1001 frames a second, 25 for one frame a second in a file that counts in 1/25 s, and level 6.2 instead of 1.0 for two frames at 24000/1001. An encode to MP4 leaves that as it is ([transcode.md](transcode.md)).
+FFmpeg as the encoder program times the frames by the rate of the source (`EncoderSettings::even_rate`, its `-r` before the input), which `coreav ffprobe` reports; the frames are evenly spaced. From their times it would find another rate in some files: 120 for 120000/1001 frames a second, 25 for one frame a second in a file that counts in 1/25 s, and level 6.2 instead of 1.0 for two frames at 24000/1001. Encodes to files do the same ("The rates as FFmpeg gives them to libx264" in [transcode.md](transcode.md)).
 
 FFmpeg gives HLS a constant frame rate, and leaves gaps open only in formats such as MP4. An encode of a Matroska file therefore writes the frame before a gap again until the next one comes, and the first frame from time 0 where the video starts later than another stream, as `-r` does ("Matroska sources at FFmpeg's rate" in [transcode.md](transcode.md)).
 

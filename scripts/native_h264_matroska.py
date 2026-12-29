@@ -176,11 +176,11 @@ def display(data):
     return width, height, uint(one(dimensions, 0x54b2, 'DisplayUnit', b'\0'))
 
 
-def without_tags(data):
-    """The elements of a Matroska file without its tags, title and track
-    names. A SeekPosition or CueClusterPosition, which they move, becomes the
+def resolved(data):
+    """The elements of a Matroska file, with those of its Info, Tracks, Cues
+    and SeekHead apart. A SeekPosition or CueClusterPosition becomes the
     identifier and number of the Segment's child it points to, and must point
-    to one: for a Seek, of its SeekID. The Seek of the tags is left out."""
+    to one: for a Seek, of its SeekID."""
     header, segment = list(elements(data))
     require((header[0], segment[0]) == (0x1a45dfa3, 0x18538067), 'Matroska: header and Segment')
     body, at, children = segment[1], 0, {}
@@ -205,22 +205,69 @@ def without_tags(data):
         return [(name, target(field, 0x1f43b675, 'Cues') if name == 0xf1 else field)
                 for name, field in elements(fields)]
 
-    kept = [header]
+    found = [header]
     for kind, value in elements(body):
         if kind == 0x1549a966:
-            value = [item for item in elements(value) if item[0] != 0x7ba9]
+            value = list(elements(value))
         elif kind == 0x1654ae6b:
-            value = [(name, [item for item in elements(track) if item[0] != 0x536e] if name == 0xae else track)
-                     for name, track in elements(value)]
+            value = [(name, list(elements(track)) if name == 0xae else track) for name, track in elements(value)]
         elif kind == 0x1c53bb6b:
-            value = [(name, [(part, positions(field) if part == 0xb7 else field) for part, field in elements(point)])
-                     for name, point in elements(value)]
+            value = [(name, [(part, positions(field) if part == 0xb7 else field) for part, field in elements(point)]
+                      if name == 0xbb else point) for name, point in elements(value)]
         elif kind == 0x114d9b74:
-            value = [(name, seek(entry)) for name, entry in elements(value)]
-            value = [item for item in value if (0x53ab, bytes.fromhex('1254c367')) not in item[1]]
+            value = [(name, seek(entry) if name == 0x4dbb else entry) for name, entry in elements(value)]
+        found.append((kind, value))
+    return found
+
+
+def without_tags(data):
+    """The `resolved` elements without the tags, their Seek, the title and
+    the track names."""
+    kept = []
+    for kind, value in resolved(data):
+        if kind == 0x1549a966:
+            value = [item for item in value if item[0] != 0x7ba9]
+        elif kind == 0x1654ae6b:
+            value = [(name, [item for item in track if item[0] != 0x536e] if name == 0xae else track)
+                     for name, track in value]
+        elif kind == 0x114d9b74:
+            value = [(name, entry) for name, entry in value
+                     if name != 0x4dbb or (0x53ab, bytes.fromhex('1254c367')) not in entry]
         if kind != 0x1254c367:
             kept.append((kind, value))
     return kept
+
+
+def without_coded_video(data):
+    """The `resolved` elements without the video's CodecPrivate and the
+    coded bytes of its blocks, whose headers stay (RFC 9559 10.1)."""
+    found = resolved(data)
+    tracks = [track for kind, value in found if kind == 0x1654ae6b for name, track in value if name == 0xae]
+    video, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
+    number = uint(one(video, 0xd7, 'TrackNumber'))
+    video[:] = [(name, b'' if name == 0x63a2 else field) for name, field in video]
+
+    def block(body):
+        track, at = vint(body, 0)
+        require(at + 3 <= len(body), 'Block: truncated header')
+        return body[:at + 3] if track == number else body
+
+    def cluster(name, field):
+        if name == 0xa0:
+            return name, [(part, block(body) if part == 0xa1 else body) for part, body in elements(field)]
+        return name, block(field) if name == 0xa3 else field
+
+    return [(kind, [cluster(*item) for item in elements(value)] if kind == 0x1f43b675 else value)
+            for kind, value in found]
+
+
+def with_broken_index(data):
+    """The file with the first CueClusterPosition pointing behind its end."""
+    found = data
+    for kind in (0x18538067, 0x1c53bb6b, 0xbb, 0xb7, 0xf1):
+        found = next(body for name, body in elements(found) if name == kind)
+        at = data.index(found, at) if kind != 0x18538067 else data.index(found)
+    return data[:at] + b'\xff' * len(found) + data[at + len(found):]
 
 
 def mp4_video(path):

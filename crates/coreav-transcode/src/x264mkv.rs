@@ -1,5 +1,5 @@
 //! x264's Matroska output as an Annex B byte stream
-//! (`docs/design/transcode.md`, "Bit rates as FFmpeg spends them").
+//! (`docs/design/transcode.md`, "The rates as FFmpeg gives them to libx264").
 //!
 //! x264's rate control counts the parameter sets it writes into a raw
 //! stream. In Matroska they stand in the track's `CodecPrivate`, an

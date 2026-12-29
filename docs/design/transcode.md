@@ -1812,22 +1812,24 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
-### Bit rates as FFmpeg spends them
+### The rates as FFmpeg gives them to libx264
 
-With `-b:v`, x264's rate control chooses each frame's quality from the bits
-spent so far, so a small difference at the start changes every picture. Two
-things differ between an FFmpeg encode to a file and the encoder commands of
+Two things differ between an FFmpeg encode to a file and the encoder commands of
 "The encoder program":
 
-- **The parameter sets.** FFmpeg's MP4, Matroska, FLV and HLS outputs count no
-  parameter sets as spent. In a raw stream they are part of the first picture
-  and are counted.
 - **The frame rate.** x264 takes 25 frames a second when it reads times from a
-  file (`--tcfile-in`), whatever the times are. A 4-second source at 7.3
-  frames a second got a third of FFmpeg's bytes.
+  file (`--tcfile-in`), whatever the times are. It weighs a frame's quality by
+  how long the frame lasts, and finds the level from the rate. So the level, the
+  timing fields of the SPS and some pictures differed, most of all in clips of
+  one frame. With `-b:v 80k`, a 4-second source at 7.3 frames a second got a
+  third of FFmpeg's bytes.
+- **The parameter sets.** With `-b:v`, x264 chooses each frame's quality from the
+  bits spent so far, so a small difference at the start changes every picture.
+  FFmpeg's MP4, Matroska, FLV and HLS outputs count no parameter sets as spent.
+  In a raw stream they are part of the first picture and are counted.
 
-`Constraints::ffmpeg_bitrate`, which every libx264 encode of `coreav ffmpeg`
-sets, changes the commands for `RateControl::Bitrate`:
+`Constraints::ffmpeg_rates`, which every libx264 encode of `coreav ffmpeg`
+sets, changes the commands:
 
 - x264 writes Matroska (`--muxer mkv`), where the parameter sets stand in the
   track's `CodecPrivate`. `x264mkv::Reader` turns the output into the Annex B
@@ -1840,14 +1842,58 @@ sets, changes the commands for `RateControl::Bitrate`:
 - With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
   written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
   libx264 never sets it. The reader clears the bit and keeps every other one;
-  an SPS that cannot be read is an encoder error. Encodes of raw RGB always
-  give x264 a rate, so x264 writes Matroska for them with every rate control.
-- FFmpeg gets `-flags:v +global_header`, and `-bsf:v
+  an SPS that cannot be read is an encoder error.
+- FFmpeg gets the same rate (`-r` before the input), as for HLS.
+- Without `-b:v`, some sources keep their times, because the rate would get
+  the encode further from FFmpeg's. HLS follows the same rules with x264; FFmpeg
+  as the encoder always gets the rate there:
+  - a clip of which one frame is a tick or more from its place, if it has fewer
+    than eight frames or more than 60 frames a second. FFmpeg can find another
+    rate for it than `coreav ffprobe`, up to 90,000 a second for one late
+    frame. With 75 frames a second as the rate, half of the pictures of such a
+    clip were no longer FFmpeg's;
+  - with the x264 program, a source whose first frame lies before the start.
+    FFmpeg leaves that frame out and CoreAV encodes it, and with the rate the
+    size of uneven frames then got further from FFmpeg's;
+  - with the x264 program, a source above 210 frames a second whose average
+    rate is 70 or less, as with a long last frame. FFmpeg states the average
+    for it. Up to 210, or with a higher average, it states the rate that its
+    `ffprobe` prints as `r_frame_rate` (black box).
+- With `-b:v`, FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
-The pictures are then FFmpeg's for evenly spaced frames with either encoder
-program. With FFmpeg as the encoder they also are for frames left out of an
-even grid.
+The pictures and the fields of the SPS and PPS are then FFmpeg's for evenly
+spaced frames with either encoder program. The stream of the x264 program is 14
+or 15 bytes longer, by its settings text. With FFmpeg as the encoder the
+pictures also are for frames left out of an even grid. An evenly spaced source
+differs in two cases: where `coreav ffprobe` states another rate than FFmpeg
+finds, as for some MP4 files that count 7.3 frames a second in milliseconds, and
+above 210 frames a second where FFmpeg states the average rate.
+
+**Known limit:** the rate can still get the size of an uneven encode further
+from FFmpeg's. With FFmpeg as the encoder this was so for 54 of 1,477 encodes
+of eight frames or more whose first frame lies before the start, by 116 bytes
+in the median and at most 1.5% of the file. FFmpeg leaves that frame out. The
+header is FFmpeg's more often. With the x264 program it was one of 1,494
+encodes of mostly uneven frames: 16 frames at 30 a second with one late frame, for which FFmpeg states
+120. It has 10,133 bytes where FFmpeg writes 10,025, and 10,029 without the
+rate.
+
+**Known limit:** at 60 frames a second or less, a clip of eight frames or more
+with one or two frames off their places can lose every picture that equals
+FFmpeg's, or state another level, a lower one too. `coreav ffprobe` states
+another `r_frame_rate` for such a clip than FFmpeg finds. It was seen at 7.5,
+12.5, 20, 33.3 and 56.25 frames a second, in random clips of 5 to 60.5 frames a
+second:
+
+| | FFmpeg as the encoder | x264 program |
+|---|---:|---:|
+| Encodes | 1,686 | 1,669 |
+| Every picture is FFmpeg's, without the rate | 1,107 | 507 |
+| Every picture is FFmpeg's, with it | 1,158 | 1,147 |
+| Lost all of FFmpeg's pictures by the rate | 6 | 0 |
+| Fewer pictures of FFmpeg's | 6 | 3 |
+| Level further from FFmpeg's | 4 | 5 |
 
 **Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
 random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
@@ -1864,10 +1910,9 @@ apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
 
 **Known limit:** the SPS of uneven frames can state another
 `num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
-other motion vector limits and another `constraint_set3_flag`. Of 120 such
-encodes with the x264 program, 12 have FFmpeg's parameter sets, 56 differ in
-the two timing fields only and 52 in the level. With FFmpeg as the encoder all
-120 are equal, but for other uneven sources the same fields can differ.
+other motion vector limits and another `constraint_set3_flag`. Without `-b:v`,
+84 of 165 such encodes with the x264 program have FFmpeg's parameter sets, and
+162 with FFmpeg as the encoder.
 
 The x264 program and the libx264 inside FFmpeg can also code a short stream
 differently from each other on some machines, although both are one version and
