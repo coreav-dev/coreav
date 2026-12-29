@@ -13,6 +13,7 @@ use crate::mux::{RawBox, copied, refer};
 use crate::remux::{Exclude, Retained, tags_without};
 use crate::tables::Tables;
 use crate::{Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice};
+use core::ops::Range;
 use coreav_isobmff::{
     Allowlist, Budget, Codec, EditList, Error, ItunesGapless, Limits, Movie, Parsed, Profile,
     Rational, Source, Track, TrackKind, parse_box_header, probe,
@@ -296,6 +297,7 @@ fn extract<S: Source, W: Write>(
         bytes_written: data_start.saturating_add(data_bytes),
         timescale: track.timescale,
         duration: tables.duration / u64::from(scale),
+        uncopied_metadata: described.uncopied,
     })
 }
 
@@ -488,6 +490,7 @@ struct Described<'m> {
     track: Vec<RawBox>,
     handler_name: Option<&'m str>,
     covers: Covers,
+    uncopied: Vec<Range<u64>>,
 }
 
 /// The source's `udta` and `meta` boxes of the movie and of `track`, as
@@ -550,6 +553,7 @@ fn described<'m, S: Source>(
         track: track_boxes,
         handler_name,
         covers,
+        uncopied: retained.uncopied(),
     })
 }
 

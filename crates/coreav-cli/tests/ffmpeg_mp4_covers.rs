@@ -246,6 +246,13 @@ fn a_command_that_keeps_no_cover_names_it() {
         ),
         (&sound, &["-map", "0:a", "-c:a", "aac"], "out.m4a", None),
         (
+            &sound,
+            &["-c:a", "copy"],
+            "out.m4a",
+            Some(("0:1", "only a copy of every stream keeps it")),
+        ),
+        (&sound, &["-c:a", "copy"], "out.mp4", None),
+        (
             &plain,
             &["-i", second, "-map", "0:v", "-map", "1", "-c", "copy"],
             "out.mp4",
@@ -261,6 +268,36 @@ fn a_command_that_keeps_no_cover_names_it() {
         let printed = native(ffmpeg, input, args, &dir.join(output));
         let expected = named.map(|(stream, why)| warning(stream, 1_100_000, why));
         assert_eq!(printed, expected.unwrap_or_default(), "{args:?}");
+    }
+    // Beside more metadata than a copy holds, the cover goes with it.
+    let why = "the metadata around it is too large to copy";
+    for (input, output) in [
+        (&sound, "out.m4a"),
+        (&sound, "out.mp4"),
+        (&video, "out.mp4"),
+    ] {
+        let padded = input.with_file_name(format!("padded-{output}"));
+        let mut file = std::fs::read(input).unwrap();
+        let more: u32 = 17 << 20;
+        for kind in [b"moov", b"udta"] {
+            let at = file.windows(4).rposition(|w| w == kind).unwrap() - 4;
+            let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+            assert_eq!(at + usize::try_from(size).unwrap(), file.len());
+            file[at..at + 4].copy_from_slice(&(size + more).to_be_bytes());
+        }
+        file.extend(more.to_be_bytes());
+        file.extend(b"free");
+        file.resize(file.len() + (17 << 20) - 8, 0);
+        std::fs::write(&padded, file).unwrap();
+        let stream = if input == &video { "0:2" } else { "0:1" };
+        let named = warning(stream, 1_100_000, why);
+        for (args, expected) in [
+            (&["-map", "0", "-c", "copy"][..], &*named),
+            (&["-map", "0:a", "-c", "copy"], ""),
+        ] {
+            let printed = native(ffmpeg, &padded, args, &dir.join(output));
+            assert_eq!(printed, expected, "{padded:?} {args:?}");
+        }
     }
     let file = std::fs::read(&sound).unwrap();
     std::fs::write(&sound, compressed(&file)).unwrap();

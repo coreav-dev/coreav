@@ -30,6 +30,7 @@ use crate::{
     RemuxOptions, RemuxSummary, RemuxTrack, TrackDropReason,
 };
 use core::cell::RefCell;
+use core::ops::Range;
 use coreav_isobmff::{
     Allowlist, BoxHeader, Budget, Codec, EditList, Error, FourCc, LimitKind, Limits, Movie,
     Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, multiplied,
@@ -1051,6 +1052,7 @@ fn remux<S: Source, R: Source, W: Write>(
         .fold(not_listed.saturating_add(movie_more), |n, k| {
             n.saturating_add(k.gone_more)
         });
+    let uncopied_metadata = retained.uncopied();
     drop(retained);
 
     // `ffmpeg` writes the chapters before the timecodes.
@@ -1211,6 +1213,7 @@ fn remux<S: Source, R: Source, W: Write>(
         dropped_tracks,
         dropped_boxes,
         dropped_boxes_not_listed: not_listed,
+        uncopied_metadata,
         cleared,
         source_moov_first: file.moov_first,
         bytes_written: head.total(),
@@ -1507,6 +1510,14 @@ pub(crate) struct Retained {
 }
 
 impl Retained {
+    /// Where the movie's own boxes left out for size are in the source.
+    pub(crate) fn uncopied(&self) -> Vec<Range<u64>> {
+        let movie = self.too_large.iter().filter(|(stream, _)| stream.is_none());
+        movie
+            .map(|(_, skipped)| skipped.header.offset..skipped.header.end())
+            .collect()
+    }
+
     pub(crate) fn new(limits: &Limits) -> Self {
         Self {
             report: true,

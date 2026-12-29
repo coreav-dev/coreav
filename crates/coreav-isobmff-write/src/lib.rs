@@ -112,7 +112,7 @@ pub enum TrackChoice {
 }
 
 /// What [`extract_audio`] wrote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// Position of the extracted track among all tracks of the source.
     pub stream_index: usize,
@@ -127,6 +127,8 @@ pub struct Summary {
     pub timescale: u32,
     /// Sum of the decode durations, in media ticks of `timescale`.
     pub duration: u64,
+    /// As [`RemuxSummary::uncopied_metadata`].
+    pub uncopied_metadata: Vec<core::ops::Range<u64>>,
 }
 
 /// Which video track a clip keeps.
@@ -674,6 +676,9 @@ pub struct RemuxSummary {
     pub dropped_boxes: Vec<DroppedBox>,
     /// Dropped boxes beyond those listed.
     pub dropped_boxes_not_listed: u64,
+    /// Where the movie's `udta` and `meta` boxes that are too large to copy
+    /// are in the source, with every cover picture in them.
+    pub uncopied_metadata: Vec<core::ops::Range<u64>>,
     /// Header fields that sanitization cleared, in source order.
     pub cleared: Vec<Cleared>,
     /// Whether the source's movie box already came before its media data.

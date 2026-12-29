@@ -398,7 +398,8 @@ AC-3 decoder, so these entries are in the default build.
   memory of a copy nor count against `max_retained_bytes`, and a large
   picture takes no tag with it. An output holds up to 16 MiB of such
   pictures; one past that is reported as `too_large`, with its item when no
-  other picture remains there. While the box is edited, a 16-byte marker
+  other picture remains there. A box that is too large without its pictures
+  goes whole (`uncopied_metadata` in the summary). While the box is edited, a 16-byte marker
   stands for the `data` box of each picture. A box that has the markers'
   types itself is copied whole or not at all, as above.
 - Cover pictures `RemuxOptions::left_out_covers` names are taken out of

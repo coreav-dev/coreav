@@ -1072,7 +1072,7 @@ fn plan_and_write(
     {
         covers = bound_mp4_covers(&command, every, &mut job.left_out_covers);
         let written = copied_video::write(&command, reports, &job, strict_safe)?;
-        warn_of_covers(&command, &covers);
+        warn_of_covers(&command, &covers, &written);
         return Ok(written);
     }
     if !command.more_inputs.is_empty() {
@@ -1086,7 +1086,7 @@ fn plan_and_write(
             let missing = with_chapters(reports).and_then(missing_chapters);
             let written = write(&command, &job, corrected.as_ref())?;
             warn_of_missing_chapters(&command, missing);
-            warn_of_covers(&command, &covers);
+            warn_of_covers(&command, &covers, &written);
             return Ok(written);
         };
         command.to_mut().maps = maps;
@@ -1174,7 +1174,7 @@ fn plan_and_write(
             #[cfg(feature = "native-h264-encoder")]
             attempt,
         )?;
-        warn_of_covers(&command, &covers);
+        warn_of_covers(&command, &covers, &written);
         return Ok(written);
     }
     #[cfg(feature = "native-h264-encoder")]
@@ -1187,7 +1187,7 @@ fn plan_and_write(
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
         let written = ffv1::write(&command, report, video, strict_safe)?;
-        warn_of_covers(&command, &covers);
+        warn_of_covers(&command, &covers, &written);
         return Ok(written);
     }
     #[cfg(feature = "transcode")]
@@ -1198,7 +1198,7 @@ fn plan_and_write(
     } = job
     {
         let written = audio::write(&command, report, stream, encoder, &chapters, strict_safe)?;
-        warn_of_covers(&command, &covers);
+        warn_of_covers(&command, &covers, &written);
         return Ok(written);
     }
     drop(file);
@@ -1246,7 +1246,7 @@ fn plan_and_write(
     }
     let written = write(&command, &job, corrected.as_ref())?;
     warn_of_missing_chapters(&command, missing);
-    warn_of_covers(&command, &covers);
+    warn_of_covers(&command, &covers, &written);
     Ok(written)
 }
 
@@ -1566,8 +1566,16 @@ fn mp4_covers(command: &Command, reports: &[Report], job: &mut Job) -> Vec<LeftO
             ..
         } => {
             let selected = selected_covers(command, reports);
-            let (over, gone) = over_mp4_covers(reports, &selected);
+            let (over, mut gone) = over_mp4_covers(reports, &selected);
             covers.retain(|offset| !over.contains(offset));
+            // The job is without those that the command would encode.
+            let copied: HashSet<u64> = covers.iter().copied().collect();
+            for cover in &mut gone {
+                if cover.kept.is_some_and(|at| !copied.contains(&at)) {
+                    cover.kept = None;
+                    cover.why = "only a copy of every stream keeps it";
+                }
+            }
             return gone;
         }
         Job::ExtractAudio { .. } => "the copy leaves the source's metadata out",
@@ -1648,24 +1656,30 @@ fn over_mp4_covers(
             continue;
         };
         let rest = left.checked_sub(place.size);
+        let mut kept = None;
         let why = if input > 0 {
             "the output has the metadata of the first input"
         } else if !place.in_file {
             "the source's movie box is compressed"
         } else if let Some(rest) = rest {
             left = rest;
-            continue;
+            kept = Some(place.offset);
+            "the metadata around it is too large to copy"
         } else {
             over.insert(place.offset);
             PAST_LIMIT
         };
-        gone.extend(LeftOutCover::at(reports, *cover, why));
+        let cover = LeftOutCover::at(reports, *cover, why);
+        gone.extend(cover.map(|cover| LeftOutCover { kept, ..cover }));
     }
     (over, gone)
 }
 
 /// A cover picture that the command selects and the output lacks.
 struct LeftOutCover {
+    /// Where it starts in the source, when the output lacks it only if the
+    /// writer leaves out the metadata box around it ([`with_uncopied`]).
+    kept: Option<u64>,
     input: usize,
     stream: usize,
     /// Its codec and size, unless it cannot be read.
@@ -1693,6 +1707,7 @@ impl LeftOutCover {
         let codec = codec_name(picture)?;
         let (width, height) = (int(picture, "width"), int(picture, "height"));
         Some(Self {
+            kept: None,
             input,
             stream: *stream,
             shape: place
@@ -1707,10 +1722,41 @@ impl LeftOutCover {
 /// The most cover pictures that warnings name.
 const NAMED_COVERS: usize = 5;
 
-fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
+/// `document` with the places of the metadata boxes that the writer left out.
+fn with_uncopied(document: serde_json::Value, boxes: &[std::ops::Range<u64>]) -> serde_json::Value {
+    let mut document = match document {
+        serde_json::Value::Object(document) => document,
+        other if boxes.is_empty() => return other,
+        _ => serde_json::Map::new(),
+    };
+    if !boxes.is_empty() {
+        let places = boxes
+            .iter()
+            .map(|place| serde_json::json!([place.start, place.end]));
+        document.insert(UNCOPIED.to_owned(), places.collect());
+    }
+    document.into()
+}
+
+const UNCOPIED: &str = "uncopied_metadata";
+
+/// Names those of `covers` that the output lacks, of which `written` is what the
+/// writer says.
+fn warn_of_covers(command: &Command, covers: &[LeftOutCover], written: &serde_json::Value) {
     if !command.warnings {
         return;
     }
+    let boxes = written.get(UNCOPIED).and_then(serde_json::Value::as_array);
+    let uncopied = |at: u64| {
+        boxes.into_iter().flatten().any(|place| {
+            let end = |index| place.get(index).and_then(serde_json::Value::as_u64);
+            matches!((end(0), end(1)), (Some(start), Some(end)) if (start..end).contains(&at))
+        })
+    };
+    let covers: Vec<_> = covers
+        .iter()
+        .filter(|cover| cover.kept.is_none_or(uncopied))
+        .collect();
     let mut out = std::io::stderr();
     for cover in covers.iter().take(NAMED_COVERS) {
         let LeftOutCover {
@@ -1719,6 +1765,7 @@ fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
             shape,
             bytes,
             why,
+            kept: _,
         } = cover;
         let shape = shape.as_deref().unwrap_or_default();
         let _ = writeln!(
@@ -4382,7 +4429,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             };
             let run = |options: &RemuxInputsOptions, out: &mut dyn Write| {
                 crate::remux::run_inputs(&paths, streams, left_out_covers, options, &allowlist, out)
-                    .map(|summary| crate::remux::document(&summary, &RemuxOptions::default()))
+                    .map(|summary| {
+                        let document = crate::remux::document(&summary, &RemuxOptions::default());
+                        with_uncopied(document, &summary.uncopied_metadata)
+                    })
             };
             if options.rebuild_durations {
                 return run(&options, out);
@@ -4470,8 +4520,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 chapters: chapters.clone(),
                 ..RemuxOptions::default()
             };
-            crate::remux::run(input, &options, &allowlist, out)
-                .map(|summary| crate::remux::document(&summary, &options))
+            crate::remux::run(input, &options, &allowlist, out).map(|summary| {
+                let document = crate::remux::document(&summary, &options);
+                with_uncopied(document, &summary.uncopied_metadata)
+            })
         }
         Job::Remux {
             streams,
@@ -4516,7 +4568,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             covers,
             out,
         )
-        .map(|summary| crate::extract::document(&summary)),
+        .map(|summary| {
+            let document = crate::extract::document(&summary);
+            with_uncopied(document, &summary.uncopied_metadata)
+        }),
         Job::Clip(options, otherwise, chapters) => {
             let of = |(start, end)| ClipOptions {
                 start,

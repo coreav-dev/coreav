@@ -144,9 +144,13 @@ impl<S: Source> Reader<'_, S> {
             {
                 let from = self.out.len();
                 let copied = self.copy(at, next)?;
+                let body = from.saturating_add(child.header_len.into());
+                let body = self.out.get(body..).unwrap_or_default();
+                if inner == Level::Item && has_markers(body) {
+                    return Ok(None);
+                }
                 if level == Level::Meta && child.kind.0 == *b"keys" {
-                    let body = from.saturating_add(child.header_len.into());
-                    own_keys = self.out.get(body..).unwrap_or_default().to_vec();
+                    own_keys = body.to_vec();
                 }
                 copied
             } else {
@@ -241,6 +245,18 @@ impl<S: Source> Reader<'_, S> {
             _ => None,
         })
     }
+}
+
+/// Whether an item with the children `boxes` has one of a marker's type.
+fn has_markers(mut boxes: &[u8]) -> bool {
+    while let Ok(Parsed::Done(child)) = parse_box_header(boxes, 0, boxes.len() as u64) {
+        if child.kind.0.first() == Some(&0xFF) {
+            return true;
+        }
+        let size = usize::try_from(child.size).unwrap_or(usize::MAX);
+        boxes = boxes.get(size..).unwrap_or_default();
+    }
+    false
 }
 
 /// Sets the size of the box whose header starts at `from`.

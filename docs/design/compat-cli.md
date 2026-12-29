@@ -1510,7 +1510,8 @@ an audio encode, runs as if they were not there. An MP4 or M4A output holds up
 to 16 MiB of pictures in the file's order; the bytes are not read for it, so a
 picture without a header is kept as well. For a selected picture that the output
 lacks, a warning on standard error gives the reason, for up to five of them: it is past the limit, a cut or
-an audio encode keeps none, `-map_metadata -1` leaves it out of an M4A copy, or
+an audio encode keeps none, `-map_metadata -1` leaves it out of an M4A copy, an M4A copy would encode it
+(`-c:a copy` alone), the metadata around it is too large to copy, or
 it is in another input than the first, whose metadata the output has.
 
 Ordinary single-input ISO copy rebuilds media durations from copied samples and track durations from validated edits or media, rather than keeping conflicting declared header overrides. Simple edits that cut the copied presentation refuse before output; AAC may retain a partial final sample. Edits extending beyond the complete end's movie-tick ceiling refuse unless they are AAC edits that can be shortened to an exactly representable end. Native `coreav remux` retains its separate default preservation policy. This changes neither sample selection nor source packet clocks; see [the copied-header plan](copy-header-durations.md).

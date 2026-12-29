@@ -4194,15 +4194,17 @@ fn covers_past_the_limit_leave_the_tags() {
 #[test]
 fn boxes_with_the_types_of_markers_are_copied() {
     let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
-    let marked = |size: usize| {
-        let marker = bx(&[0xFF, 0, 0, 0], &[7; 8]);
-        bx(b"covr", &cat(&[data(vec![5; size]), marker]))
-    };
+    let marker = || bx(&[0xFF, 0, 0, 0], &[7; 8]);
+    let marked = |size: usize| bx(b"covr", &cat(&[data(vec![5; size]), marker()]));
     let large = listed(&[bx(b"covr", &data(vec![6; 1_100_000]))]);
     for extra in [
         vec![listed(&[marked(3)])],
         vec![listed(&[marked(1_100_000)])],
         vec![listed(&[marked(1_100_000)]), large],
+        vec![listed(&[
+            bx(b"\xa9nam", &[data(vec![4; 3]), marker()].concat()),
+            bx(b"covr", &data(vec![6; 1_100_000])),
+        ])],
     ] {
         let source = with_movie_boxes(extra.clone());
         let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
