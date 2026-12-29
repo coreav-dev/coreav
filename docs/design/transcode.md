@@ -2038,8 +2038,8 @@ high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
 noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
 chroma is off by up to 4 at 10 rows, 7 at 8, 22 at 6, 27 at 4 and 112 at 2.
 The width makes no difference.
-The conversion of a 1080p frame took 5.5 to 7 ms of one CPU on a GitHub
-Actions runner.
+The conversion of a 1080p frame took 4 to 6 ms of one CPU on GitHub
+Actions runners.
 
 x264 turns such a difference into other decisions, so the decoded pictures
 are not FFmpeg's exactly. With the eight sources at CRF 18 and 23, single
