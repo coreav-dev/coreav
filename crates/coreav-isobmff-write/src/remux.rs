@@ -2063,7 +2063,7 @@ fn plan<'m, S: Source>(
                 &children,
             )?;
             let media = TrackMedia::Video {
-                matrix: track.matrix,
+                matrix: track.display_matrix,
                 width: track.presentation_size.0,
                 height: track.presentation_size.1,
             };

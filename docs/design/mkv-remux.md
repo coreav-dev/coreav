@@ -216,8 +216,8 @@ Matroska specifics:
   remux presents a copied frame with that timestamp, whatever the decode
   times.
 - **Kept:** the track's place, language, enabled flag and rotation, with
-  the rotation's translation computed from the replacement's presentation
-  size. None of the source stream's frames is listed or copied (its
+  the translation of a quarter turn computed from the replacement's
+  presentation size (mirrors and other angles as in `mkv-write.md`). None of the source stream's frames is listed or copied (its
   `BlockAdditions` are not reported), so its codec may be one MP4 cannot
   carry: a VP8 WebM recording's video can be replaced, and the
   lost-video rule does not apply to the replaced stream. The replacement's

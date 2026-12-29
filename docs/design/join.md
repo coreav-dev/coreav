@@ -53,8 +53,14 @@ and track header of each output track describe:
 
 - the video codec and sample entry type, the codec configuration box
   (`avcC`, `hvcC`, `av1C`, `vpcC`) byte for byte, the coded width and
-  height, the `pasp`, `clap` and `colr` boxes, the media timescale, and the
-  track header's transformation matrix and display size;
+  height, the `pasp`, `clap` and `colr` boxes, the media timescale, the
+  transformation matrix (the track header's multiplied by the movie
+  header's) and the track header's display size. Two cases
+  differ. Inputs whose track headers have the same matrix and whose movie
+  headers do not are joined with the first input's turn, and the summary has
+  a warning that names the input. `coreav ffmpeg` does not compare the
+  matrices at all: FFmpeg's concat demuxer turns every input as the first,
+  and so does the output;
 - an audio track in all inputs or in none (or `--audio none`); and for the
   audio, the codec, channel count, sample rate, the AAC decoder
   configuration (object type and decoder-specific information from `esds`)

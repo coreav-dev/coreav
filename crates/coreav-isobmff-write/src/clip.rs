@@ -868,7 +868,7 @@ pub(crate) fn write_cut_head<W: Write>(
         track_id: VIDEO_ID,
         header: TrackFlags::DEFAULT,
         media: Media::Video {
-            matrix: video.matrix,
+            matrix: video.display_matrix,
             size: video.presentation_size,
         },
         created: video.creation_time,

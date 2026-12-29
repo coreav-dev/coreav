@@ -30,6 +30,7 @@ fn video(codec: CodecId) -> Track {
             width: 64,
             height: 48,
             display: Display::Pixels(80, 48),
+            pose: Default::default(),
             colour: coreav_isobmff::Color::default(),
             interlaced: 0,
             field_order: 2,
@@ -329,6 +330,41 @@ fn webm_states_a_display_size_in_pixels_only() {
         };
         let planned = plan(&tracks, &packets, options, &Limits::default());
         assert_eq!(planned.is_ok(), webm, "{shown:?}");
+    }
+}
+
+#[test]
+fn a_pose_is_written_where_it_turns_the_picture() {
+    let turned = |yaw, roll| {
+        let mut track = video(CodecId::H264);
+        if let Media::Video { pose, .. } = &mut track.media {
+            *pose = coreav_mkv::write::Pose { yaw, roll };
+        }
+        [track]
+    };
+    let packets = [packet(0, 0, true)];
+    for (yaw, roll) in [(0.0, 0.0), (180.0, 0.0), (0.0, -90.0), (180.0, 29.5)] {
+        let data = output(&turned(yaw, roll), &packets, Options::default());
+        let segment = probe(
+            SliceSource::new(&data),
+            &Limits::default(),
+            &Allowlist::any(),
+        )
+        .unwrap();
+        let v = segment.tracks[0].video.as_ref().unwrap();
+        assert_eq!(v.pose, [yaw, 0.0, roll]);
+        assert_eq!(v.projection_present, yaw != 0.0 || roll != 0.0);
+    }
+    for (yaw, roll) in [(180.5, 0.0), (0.0, -181.0), (f64::NAN, 0.0)] {
+        assert!(
+            plan(
+                &turned(yaw, roll),
+                &packets,
+                Options::default(),
+                &Limits::default()
+            )
+            .is_err()
+        );
     }
 }
 

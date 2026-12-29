@@ -57,6 +57,7 @@ pub(super) fn isobmff<S: Source>(
         return Err(unsupported("too many Matroska output tracks"));
     }
     let mut tracks = Vec::new();
+    let mut scanned = None;
     let mut budget = coreav_isobmff::Budget::new(limits);
     for &index in selected {
         let t = movie
@@ -72,11 +73,27 @@ pub(super) fn isobmff<S: Source>(
             return Err(unsupported("Matroska output needs a simple edit list"));
         }
         if t.kind == TrackKind::Video
-            && (t.rotation != Some(0) || t.matrix != coreav_isobmff::IDENTITY_MATRIX)
+            && (replacement.is_some() || movie.matrix == [0; 9])
+            && t.matrix != coreav_isobmff::IDENTITY_MATRIX
         {
             return Err(unsupported(
-                "a rotated or transformed ISO track in Matroska output",
+                "a transformed ISO track in Matroska output, with a replaced picture or a movie \
+                 matrix of zeros",
             ));
+        }
+        if t.kind == TrackKind::Video && t.matrix != coreav_isobmff::IDENTITY_MATRIX {
+            if scanned.is_none() {
+                scanned = Some(crate::scan::scan(source, limits).map_err(iso)?);
+            }
+            if scanned
+                .as_ref()
+                .and_then(|file| file.traks.get(t.stream_index))
+                .is_none_or(crate::scan::TrakScan::may_state_a_layout)
+            {
+                return Err(unsupported(
+                    "a transformed ISO track that may be stereo or spherical in Matroska output",
+                ));
+            }
         }
         let d = &t.description;
         if replacement.is_none()
@@ -116,8 +133,9 @@ pub(super) fn isobmff<S: Source>(
                 0,
             )?;
             let mut header = iso_mapping(d)?;
-            if let Media::Video { colour, .. } = &mut header.media {
+            if let Media::Video { colour, pose, .. } = &mut header.media {
                 *colour = d.color;
+                *pose = config::pose(&t.display_matrix);
             }
             header
         };
@@ -376,6 +394,7 @@ pub(super) fn matroska<S: Source>(
                 Media::Video {
                     width: u32::try_from(v.pixel_width.unwrap_or(0)).map_err(|_| overflow())?,
                     height: u32::try_from(v.pixel_height.unwrap_or(0)).map_err(|_| overflow())?,
+                    pose: coreav_mkv::write::Pose::default(),
                     colour: t.colour,
                     interlaced: u8::try_from(v.interlaced).map_err(|_| overflow())?,
                     field_order: u8::try_from(v.field_order).map_err(|_| overflow())?,

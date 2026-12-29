@@ -1305,6 +1305,48 @@ fn rotation_language_and_display_size() {
 }
 
 #[test]
+fn poses_turn_and_mirror_the_picture() {
+    const ONE: i32 = 0x1_0000;
+    const WIDE: i32 = 320 << 16;
+    const HIGH: i32 = 240 << 16;
+    let (yaw, roll) = (|v| float(0x7673, v), |v| float(0x7675, v));
+    for (projection, [a, b, c, d, x, y]) in [
+        (roll(-90.0), [0, ONE, -ONE, 0, HIGH, 0]),
+        (roll(180.0), [-ONE, 0, 0, -ONE, WIDE, HIGH]),
+        (roll(90.0), [0, -ONE, ONE, 0, 0, WIDE]),
+        (yaw(180.0), [-ONE, 0, 0, ONE, 0, 0]),
+        (cat(&[yaw(-180.0), roll(90.0)]), [0, ONE, ONE, 0, 0, 0]),
+        (roll(30.0), [56_755, -32_767, 32_767, 56_755, 0, 0]),
+        (yaw(90.0), [ONE, 0, 0, ONE, 0, 0]),
+        // An equirectangular projection: the pose is the viewer's.
+        (cat(&[uint(0x7671, 1), roll(90.0)]), [ONE, 0, 0, ONE, 0, 0]),
+        (cat(&[uint(0x7671, 1), yaw(180.0)]), [ONE, 0, 0, ONE, 0, 0]),
+    ] {
+        let source = file(
+            "matroska",
+            &[
+                info(None),
+                tracks(&[entry(
+                    1,
+                    1,
+                    "V_VP9",
+                    &video_el(320, 240, &el(0x7670, &projection)),
+                    &[],
+                )]),
+                cluster(0, &[simple_block(1, 0, true, &VP9_KEY_FRAME)]),
+            ],
+        );
+        let (summary, output) = remux(&source);
+        let out = assert_round_trip(&source, &output, &summary);
+        assert_eq!(
+            out.tracks[0].matrix,
+            [a, b, 0, c, d, 0, x, y, 0x4000_0000],
+            "{projection:?}"
+        );
+    }
+}
+
+#[test]
 fn other_timestamp_scales() {
     for (scale, timescale) in [(100_000u64, 10_000u32), (333_333, 90_000)] {
         let blocks: Vec<Vec<u8>> = (0..4)

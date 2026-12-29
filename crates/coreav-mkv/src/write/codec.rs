@@ -83,6 +83,7 @@ pub(super) fn validate(track: &Track, doc_type: DocType) -> Result<(), Error> {
             width,
             height,
             display,
+            pose,
             colour,
             interlaced,
             field_order,
@@ -113,6 +114,12 @@ pub(super) fn validate(track: &Track, doc_type: DocType) -> Result<(), Error> {
                 return Err(invalid(
                     "video colour code points must be defined by Matroska",
                 ));
+            }
+            if ![pose.yaw, pose.roll]
+                .iter()
+                .all(|angle| (-180.0..=180.0).contains(angle))
+            {
+                return Err(invalid("a pose angle must be from -180 to 180 degrees"));
             }
             if !matches!(interlaced, 0..=2) || !matches!(field_order, 0..=2 | 6 | 9 | 14) {
                 return Err(invalid("video scan flags must be defined by Matroska"));

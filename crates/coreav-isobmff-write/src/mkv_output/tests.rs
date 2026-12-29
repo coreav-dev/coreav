@@ -573,6 +573,31 @@ fn opus_edit_fixture(media_time: u32) -> Fixture {
 }
 
 #[test]
+fn a_replaced_picture_of_a_turned_track_is_refused() {
+    let mut fixture = opus_edit_fixture(0);
+    let options = OutputOptions {
+        matroska_source: false,
+        ..options()
+    };
+    fixture
+        .write(None, 0, &options, &mut Vec::new())
+        .expect("a track without a turn");
+    let header = fixture.input.windows(4).position(|w| w == b"tkhd").unwrap();
+    // `a` and `d` of a version 0 header's matrix, negated: a half turn.
+    for at in [44, 60] {
+        let at = header + at;
+        assert_eq!(fixture.input[at..at + 4], 0x1_0000i32.to_be_bytes());
+        fixture.input[at..at + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
+    }
+    let mut bytes = Vec::new();
+    assert!(matches!(
+        fixture.write(None, 0, &options, &mut bytes),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(bytes.is_empty());
+}
+
+#[test]
 fn native_video_cadence_and_ordinary_copy_preserve_iso_opus_edit_presentation() {
     for media_time in [0, 960] {
         let fixture = opus_edit_fixture(media_time);

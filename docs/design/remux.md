@@ -409,10 +409,16 @@ AC-3 decoder, so these entries are in the default build.
   apply it to whatever audio they find, on top of its edit list. A copied
   track keeps an item in its own `udta`.
 - Copied from the track header: flags (enabled, in movie, in preview),
-  layer, alternate group, volume, matrix (rotation) and presentation size;
+  layer, alternate group, volume and presentation size;
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes
   mapped through the QuickTime File Format table (code 0, English, becomes
   `eng`); creation times.
+- The matrix (rotation) of a copied video track is the track header's
+  multiplied by the movie header's (ISO/IEC 14496-12 8.3.2 and 8.2.2), and
+  the output's movie header has the identity, as FFmpeg writes them. A movie
+  matrix of zeros states no transformation and is left out; FFmpeg multiplies
+  by it and writes a track matrix of zeros. A replaced video stream keeps the
+  track header's matrix alone.
 - Rebuilt: `ftyp` (major brand `isom`, minor version 512, compatible
   `isom`, `iso2`, `mp41`, plus `avc1`, `av01` or `Opus` when such a stream is
   kept; `coreav ffmpeg` lists them as FFmpeg does, `isom`, `av01` for AV1,

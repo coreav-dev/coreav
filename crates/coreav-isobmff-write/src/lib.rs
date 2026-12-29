@@ -820,6 +820,9 @@ pub struct JoinedInput {
     /// Ticks added to the decode duration of its last video sample, so that
     /// none of its frames is presented in the next input's media time.
     pub extended: u64,
+    /// The input states another turn of its video than the first input does.
+    /// The output has the first input's for all of its video.
+    pub turned_as_first: bool,
     /// Tracks of the input that are not in the output.
     pub left_out: Vec<LeftOut>,
 }

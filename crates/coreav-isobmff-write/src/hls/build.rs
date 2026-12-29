@@ -960,7 +960,7 @@ pub(super) fn header_of(track: &Track, rendition: Rendition) -> Result<IndexTrac
         language: language(track.language),
         created: track.creation_time,
         media_created: track.media_creation_time,
-        matrix: track.matrix,
+        matrix: track.display_matrix,
         presentation_size: track.presentation_size,
         width: display.0,
         height: display.1,

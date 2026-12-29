@@ -880,7 +880,7 @@ fn remux<S: Source, R: Source, W: Write>(
             .filter(|_| plan.replaced == Some(Replaced::Audio));
         let header = TrackHeader {
             media: match (plan.media, replaced) {
-                (Media::Video, Some(r)) => replaced_video_media(track, r.width, r.height),
+                (Media::Video, Some(r)) => turned_media(track, r.width, r.height),
                 (Media::Video, None) => video_media(track),
                 (Media::Audio, _) => TrackMedia::Audio { volume: 0x0100 },
             },
@@ -2189,7 +2189,6 @@ fn edits(
 }
 
 fn video_media(track: &Track) -> TrackMedia {
-    const ONE: i32 = 0x0001_0000;
     let video = track.video.unwrap_or_default();
     let width = video.pixel_width.unwrap_or(0);
     let height = video.pixel_height.unwrap_or(0);
@@ -2200,38 +2199,31 @@ fn video_media(track: &Track) -> TrackMedia {
         ),
         _ => (width, height),
     };
-    // 16.16 fixed point; the translation keeps the rotated picture in the
-    // positive quadrant (ISO/IEC 14496-12 6.2.2).
+    // 16.16 fixed point.
     let fixed = |v: u64| u32::try_from(v.min(0xFFFF) << 16).unwrap_or(0);
-    let shift = |v: u64| i32::try_from(v.min(0x7FFF) << 16).unwrap_or(0);
-    let (a, b, c, d, x, y) = match video.rotation() {
-        Some(90) => (0, ONE, -ONE, 0, shift(dh), 0),
-        Some(180) => (-ONE, 0, 0, -ONE, shift(dw), shift(dh)),
-        Some(270) => (0, -ONE, ONE, 0, 0, shift(dw)),
-        _ => (ONE, 0, 0, ONE, 0, 0),
-    };
-    TrackMedia::Video {
-        matrix: [a, b, 0, c, d, 0, x, y, 0x4000_0000],
-        width: fixed(dw),
-        height: fixed(dh),
-    }
+    turned_media(track, fixed(dw), fixed(dh))
 }
 
-/// [`video_media`] of the replaced stream: the track's rotation, with the
-/// presentation size the replacement gives (16.16 fixed point), from which
-/// the rotation's translation is computed.
-fn replaced_video_media(track: &Track, width: u32, height: u32) -> TrackMedia {
+/// The video track with this presentation size (16.16 fixed point), turned
+/// and mirrored as the source states. The translation of a quarter turn keeps
+/// the picture in the positive quadrant (ISO/IEC 14496-12 6.2.2); a mirror or
+/// another angle has none, as in FFmpeg.
+fn turned_media(track: &Track, width: u32, height: u32) -> TrackMedia {
     const ONE: i32 = 0x0001_0000;
+    const W: i32 = 0x4000_0000;
     let video = track.video.unwrap_or_default();
     let shift = |v: u32| i32::try_from(v.min(0x7FFF_0000)).unwrap_or(0);
-    let (a, b, c, d, x, y) = match video.rotation() {
-        Some(90) => (0, ONE, -ONE, 0, shift(height), 0),
-        Some(180) => (-ONE, 0, 0, -ONE, shift(width), shift(height)),
-        Some(270) => (0, -ONE, ONE, 0, 0, shift(width)),
-        _ => (ONE, 0, 0, ONE, 0, 0),
+    let matrix = match video.rotation() {
+        Some(90) => [0, ONE, 0, -ONE, 0, 0, shift(height), 0, W],
+        Some(180) => [-ONE, 0, 0, 0, -ONE, 0, shift(width), shift(height), W],
+        Some(270) => [0, -ONE, 0, ONE, 0, 0, 0, shift(width), W],
+        None if video.projection_type == 0 => {
+            crate::mkv_output::matrix(video.pose).unwrap_or(coreav_isobmff::IDENTITY_MATRIX)
+        }
+        _ => coreav_isobmff::IDENTITY_MATRIX,
     };
     TrackMedia::Video {
-        matrix: [a, b, 0, c, d, 0, x, y, 0x4000_0000],
+        matrix,
         width,
         height,
     }

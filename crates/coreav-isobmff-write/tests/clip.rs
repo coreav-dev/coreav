@@ -109,7 +109,12 @@ fn audio_bearing_input_seek_plans_complete_samples_before_writing() {
         },
     ]);
     h264_frames(&mut original, "IPPPIPPPIPPPIPPPIPPP");
-    let (_, source) = clip(&original, &options(q(0, 1), Some(q(256, 125)))).unwrap();
+    let (_, mut source) = clip(&original, &options(q(0, 1), Some(q(256, 125)))).unwrap();
+    let mirror = [-0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000i32];
+    let movie_matrix = source.windows(4).position(|w| w == b"mvhd").unwrap() + 40;
+    for (i, value) in mirror.iter().enumerate() {
+        source[movie_matrix + 4 * i..][..4].copy_from_slice(&value.to_be_bytes());
+    }
     let request = options(q(64, 125), Some(q(128, 125)));
     let run = |limits: &Limits, out: &mut Vec<u8>| {
         clip_mp4_input_seek(
@@ -134,6 +139,7 @@ fn audio_bearing_input_seek_plans_complete_samples_before_writing() {
         &Allowlist::default(),
     )
     .unwrap();
+    assert_eq!(parsed.tracks[0].matrix, mirror);
     assert_eq!(
         parsed.tracks[0].edit_list,
         EditList::Simple {

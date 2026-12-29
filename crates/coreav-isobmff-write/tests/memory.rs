@@ -282,6 +282,7 @@ fn the_dearest_matroska_layout_stays_within_its_charge() {
         media: Media::Video {
             width: 16,
             height: 16,
+            pose: Default::default(),
             colour: Default::default(),
             interlaced: 0,
             field_order: 0,

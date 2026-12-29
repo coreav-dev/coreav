@@ -269,6 +269,7 @@ fn generate(
             u64::from(settings.width * case.aspect.0),
             u64::from(settings.height * case.aspect.1),
         ),
+        pose: Default::default(),
         colour: Default::default(),
         interlaced: 2,
         field_order: 0,

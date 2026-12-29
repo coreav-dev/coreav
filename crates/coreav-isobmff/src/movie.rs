@@ -261,6 +261,12 @@ pub struct Track {
     pub edits: Vec<Edit>,
     /// Track header transformation matrix as stored.
     pub matrix: [i32; 9],
+    /// The matrix that places the picture in the movie: the track header's
+    /// multiplied by the movie header's (ISO/IEC 14496-12 8.3.2 and 8.2.2).
+    /// A product too large for the field wraps, as in FFmpeg. A movie header
+    /// whose matrix is all zeros states no transformation, and the track
+    /// header's stands alone.
+    pub display_matrix: [i32; 9],
     /// Track header width and height, 16.16 fixed point as stored (0 when
     /// the box ends before them).
     pub presentation_size: (u32, u32),
@@ -1939,6 +1945,9 @@ fn parse_moov<S: Source>(
         }
     }
     for track in &mut tracks {
+        if matrix != [0; 9] {
+            track.display_matrix = multiplied(&track.matrix, &matrix);
+        }
         // Several edits are applied in movies without fragments only: the
         // model was measured there (docs/design/edit-lists.md, decision 1).
         if !fragmented
@@ -2454,6 +2463,7 @@ fn parse_trak<S: Source>(
         edit_list,
         edits,
         matrix,
+        display_matrix: matrix,
         presentation_size,
         rotation: rotation(&matrix),
         description,
@@ -3043,6 +3053,24 @@ fn handler_name_with_planning(
     crate::planning::lossy(planning, text, 0).map(Some)
 }
 
+/// The product of two transformation matrices, `first` applied first. The
+/// first two columns are 16.16 fixed point, the third 2.30.
+fn multiplied(first: &[i32; 9], second: &[i32; 9]) -> [i32; 9] {
+    let [r0, r1, r2, s0, s1, s2, t0, t1, t2] = second.map(i64::from);
+    let columns = [[r0, s0, t0], [r1, s1, t1], [r2, s2, t2]];
+    let [a, b, u, c, d, v, x, y, w] = first.map(i64::from);
+    let cell = |[x, y, w]: [i64; 3], [r, s, t]: [i64; 3]| {
+        let sum = ((x * r) >> 16) + ((y * s) >> 16) + ((w * t) >> 30);
+        #[allow(clippy::cast_possible_truncation)]
+        let wrapped = sum as i32;
+        wrapped
+    };
+    let [top, middle, bottom] =
+        [[a, b, u], [c, d, v], [x, y, w]].map(|row| columns.map(|column| cell(row, column)));
+    let ([a, b, u], [c, d, v], [x, y, w]) = (top, middle, bottom);
+    [a, b, u, c, d, v, x, y, w]
+}
+
 fn rotation(m: &[i32; 9]) -> Option<u16> {
     const ONE: i32 = 0x0001_0000;
     const MINUS_ONE: i32 = -ONE;
@@ -3061,6 +3089,37 @@ fn rotation(m: &[i32; 9]) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn matrices_multiply_in_their_fixed_point_formats() {
+        const ONE: i32 = 0x1_0000;
+        const W: i32 = 0x4000_0000;
+        let identity = super::IDENTITY_MATRIX;
+        let any = [3, -7, 11, 13, -17, 19, -23, 29, 31];
+        assert_eq!(super::multiplied(&any, &identity), any);
+        assert_eq!(super::multiplied(&identity, &any), any);
+        let quarter = [0, ONE, 0, -ONE, 0, 0, 48 * ONE, 0, W];
+        let moved = [-ONE, 0, 0, 0, ONE, 0, 10 * ONE, 5 * ONE, W];
+        assert_eq!(
+            super::multiplied(&quarter, &moved),
+            [0, ONE, 0, ONE, 0, 0, -38 * ONE, 5 * ONE, W]
+        );
+        assert_eq!(
+            super::multiplied(&moved, &quarter),
+            [0, -ONE, 0, -ONE, 0, 0, 43 * ONE, 10 * ONE, W]
+        );
+        // Each product is cut toward minus infinity, and a sum wraps.
+        let mut small = identity;
+        small[0] = -1;
+        let mut half = identity;
+        half[0] = ONE / 2;
+        assert_eq!(super::multiplied(&small, &half)[0], -1);
+        let mut far = identity;
+        far[6] = 10 * ONE;
+        let mut perspective = identity;
+        perspective[2] = W / 4;
+        assert_eq!(super::multiplied(&far, &perspective)[8], -W / 2);
+    }
+
     #[test]
     fn compressed_state_is_charged_before_its_allocation() {
         let limits = crate::Limits::default();

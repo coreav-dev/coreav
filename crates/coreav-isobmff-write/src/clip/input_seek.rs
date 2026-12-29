@@ -516,7 +516,7 @@ pub(super) fn copy_av<S: Source, W: Write>(
         TrackBox {
             track_id: VIDEO_ID,
             media: Media::Video {
-                matrix: video.matrix,
+                matrix: video.display_matrix,
                 size: video.presentation_size,
             },
             handler_name: None,

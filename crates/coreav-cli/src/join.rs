@@ -154,7 +154,25 @@ pub fn write_document<W: Write + ?Sized>(
     )?;
     out.write_all(b",\n  \"output\": ")?;
     write_indented(out, &json!({"bytes": summary.bytes_written}), "  ")?;
-    out.write_all(b",\n  \"schema\": \"coreav.join/1\"\n}\n")
+    out.write_all(b",\n  \"schema\": \"coreav.join/1\",\n  \"warnings\": ")?;
+    write_indented(out, &json!(warnings(summary, paths)), "  ")?;
+    out.write_all(b"\n}\n")
+}
+
+/// One warning for each input that is not turned as it states.
+fn warnings(summary: &JoinSummary, paths: &[PathBuf]) -> Vec<String> {
+    summary
+        .inputs
+        .iter()
+        .zip(paths)
+        .filter(|(input, _)| input.turned_as_first)
+        .map(|(_, path)| {
+            format!(
+                "{} states another rotation than the first input; its video is shown with the first input's",
+                path.display()
+            )
+        })
+        .collect()
 }
 
 /// Builds the summary when the caller needs a JSON value rather than text.
@@ -172,6 +190,7 @@ pub fn document(summary: &JoinSummary, paths: &[PathBuf]) -> Value {
             .map(|(index, (input, path))| input_document(index, input, path, timescale))
             .collect::<Vec<_>>(),
         "boxes_left_out": summary.boxes_left_out.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "warnings": warnings(summary, paths),
     })
 }
 
@@ -223,6 +242,7 @@ mod tests {
             video_start: q(n, 1),
             video_end: q(n + 1, 1),
             extended: 0,
+            turned_as_first: n == 2,
             left_out: vec![LeftOut {
                 stream_index: 2,
                 track_id: 3,
@@ -260,6 +280,10 @@ mod tests {
                     .iter()
                     .map(ToString::to_string)
                     .collect::<Vec<_>>(),
+                "warnings": summary.inputs.get(2).map_or(vec![], |_| vec![
+                    "in \"2\".mp4 states another rotation than the first input; \
+                     its video is shown with the first input's",
+                ]),
             });
             let mut out = Vec::new();
             write_document(&mut out, &summary, &paths).unwrap();
