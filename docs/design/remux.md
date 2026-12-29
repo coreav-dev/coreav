@@ -392,6 +392,15 @@ AC-3 decoder, so these entries are in the default build.
   the remux when it does not fit; the optional boxes (track and movie
   `udta` and `meta`, per-sample boxes) then get what is left, and one that
   does not fit is left out and reported as `too_large`.
+- A movie's `udta` or `meta` box over 1 MiB is read without the values of
+  its cover pictures (`Covers::reduce` in `covers.rs`), which are copied
+  from the source while the movie box is written. So they neither add to the
+  memory of a copy nor count against `max_retained_bytes`, and a large
+  picture takes no tag with it. An output holds up to 16 MiB of such
+  pictures; one past that is reported as `too_large`, with its item when no
+  other picture remains there. While the box is edited, a 16-byte marker
+  stands for the `data` box of each picture. A box that has the markers'
+  types itself is copied whole or not at all, as above.
 - Cover pictures `RemuxOptions::left_out_covers` names are taken out of
   the movie's item lists (`moov/udta/meta/ilst`, `moov/meta/ilst`, or an
   `ilst` directly in `udta`): each is named by where its `data` box's
@@ -460,7 +469,8 @@ high-bit-rate video (7.6 MB in a 446 Mb/s HEVC corpus file) would
 otherwise push the first audio chunk out of `ffprobe`'s window. The clip
 writer and the audio extractor keep their one-second chunks and track
 order. The source is listed twice per kept stream: once to build the tables,
-once to copy, through one shared 64 KiB read window. Memory beyond the
+once to copy, through one shared 64 KiB read window. The cover pictures of a
+large metadata box are read once more, 64 KiB at a time. Memory beyond the
 parser's own is the output sample tables plus the copied metadata (bounded
 by `max_retained_bytes`) plus a fixed amount per kept stream, never the size
 of the media. The copy pass of each stream gets exactly the sample work its
