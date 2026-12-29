@@ -1199,4 +1199,51 @@ mod tests {
         let grey = mono.to_rgb(&ColorInfo::default()).expect("rgb");
         assert!(grey.rows(0).all(|r| r.iter().all(|v| *v == 0)));
     }
+
+    /// At the source size every pixel is its own samples' colour, whatever
+    /// the width, the chroma format and the padding of the rows.
+    #[test]
+    fn unscaled_colours_are_those_of_each_pixels_samples() {
+        for chroma in [Chroma::Cs420, Chroma::Cs422, Chroma::Cs444, Chroma::Mono] {
+            let format = PixelFormat::Yuv { chroma, depth: 8 };
+            for (w, h) in [(1, 2), (2, 2), (5, 4), (16, 6), (33, 8)] {
+                let mut seed = w * 31 + h;
+                let planes = (0..format.plane_count()).map(|plane| {
+                    let (width, height) = format.plane_size(plane, w, h).unwrap();
+                    let stride = width as usize + 3;
+                    let noise = (0..stride * height as usize).map(|_| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        (seed >> 16) as u8
+                    });
+                    Plane::new(noise.collect(), stride)
+                });
+                let picture = Picture::new(w, h, format, planes.collect()).unwrap();
+                let (sx, sy) = subsampling(format);
+                for (code, full) in [(1, false), (6, true), (8, false), (9, false)] {
+                    let color = ColorInfo {
+                        matrix: Some(code),
+                        full_range: Some(full),
+                        ..ColorInfo::default()
+                    };
+                    let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+                    let upsampling = ChromaUpsampling::FfmpegCompatible;
+                    let rgb = picture
+                        .resize_to_rgb(w, h, Filter::Bicubic, &color, upsampling)
+                        .unwrap();
+                    for (y, row) in rgb.rows(0).enumerate() {
+                        for (x, got) in row.chunks_exact(3).enumerate() {
+                            let sample = |plane: usize, x: usize, y: usize| {
+                                picture.row(plane, y).map_or(128.0, |row| f64::from(row[x]))
+                            };
+                            let (cx, cy) = (x >> sx, y >> sy);
+                            let (cb, cr) = (sample(1, cx, cy), sample(2, cx, cy));
+                            let want =
+                                crate::color::to_rgb8(matrix, levels, sample(0, x, y), cb, cr);
+                            assert_eq!(got, want, "{format:?} {w}x{h}, {code} {full}: {x} {y}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
