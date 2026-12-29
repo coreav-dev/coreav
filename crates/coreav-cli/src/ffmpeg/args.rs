@@ -11,6 +11,7 @@ use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
 use crate::split::Pattern;
 use coreav_isobmff::{Error, FileSource, Rational, Source};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -1339,12 +1340,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     let raw_frames = (input_format == Some("rawvideo"))
         .then(|| raw_video(&input_options, &output_options))
         .transpose()?;
-    let png_files = (matches!(input_format, None | Some("image2"))
-        && input.ends_with(".png")
-        && local(input, cfg!(windows))
-        && Pattern::parse(input).is_some())
-    .then(|| png_files(&input_options, &output_options))
-    .transpose()?;
+    let png_files = (matches!(input_format, None | Some("image2")) && names_png_files(input))
+        .then(|| png_files(&input_options, &output_options))
+        .transpose()?;
     let mut input_rate = None;
     let mut input_channels = None;
     let mut safe = None;
@@ -2100,7 +2098,24 @@ fn raw_video(
 /// The input options that describe numbered PNG files.
 const PNG_FILES: [&str; 3] = ["-r", "-framerate", "-start_number"];
 
+/// Whether the input is a pattern of numbered PNG files. A file that has this
+/// name itself is read as what it holds, unless that is a PNG file.
+fn names_png_files(input: &str) -> bool {
+    let png = |file: std::fs::File| {
+        let mut head = Vec::new();
+        let read = file.take(8).read_to_end(&mut head);
+        read.is_ok() && head == *b"\x89PNG\r\n\x1a\n"
+    };
+    input.ends_with(".png")
+        && local(input, cfg!(windows))
+        && Pattern::parse(input).is_some()
+        && std::fs::metadata(input).map_or(true, |found| {
+            found.is_file() && std::fs::File::open(input).is_ok_and(png)
+        })
+}
+
 /// The numbered PNG files that the options before the input describe.
+/// FFmpeg reads the value of `-framerate` also when `-r` replaces it.
 fn png_files(
     options: &[(&str, Option<&str>)],
     output_options: &[(&str, Option<&str>)],
@@ -2113,6 +2128,7 @@ fn png_files(
     let start = number
         .filter(|number| *number <= 1_000_000_000)
         .ok_or_else(|| not_native(option, Some(start), "it must be up to 1000000000"))?;
+    stated_rate(options, "-framerate")?;
     let rate = frame_rate(options)?;
     Ok(PngFiles { start, rate })
 }
@@ -2125,11 +2141,21 @@ fn last<'a>(options: &[(&str, Option<&'a str>)], name: &str) -> Option<&'a str> 
 
 /// `-r` before `-framerate`, or 25 frames a second.
 fn frame_rate(options: &[(&str, Option<&str>)]) -> Result<(u32, u32), Refusal> {
-    let (option, rate) = ["-r", "-framerate"]
-        .into_iter()
-        .find_map(|option| last(options, option).map(|rate| (option, rate)))
-        .unwrap_or(("-framerate", "25"));
-    raw_rate(rate).ok_or_else(|| {
+    let rate = match stated_rate(options, "-r")? {
+        None => stated_rate(options, "-framerate")?,
+        rate => rate,
+    };
+    Ok(rate.unwrap_or((25, 1)))
+}
+
+fn stated_rate(
+    options: &[(&str, Option<&str>)],
+    option: &str,
+) -> Result<Option<(u32, u32)>, Refusal> {
+    let Some(rate) = last(options, option) else {
+        return Ok(None);
+    };
+    raw_rate(rate).map(Some).ok_or_else(|| {
         not_native(
             option,
             Some(rate),
@@ -2344,6 +2370,8 @@ mod tests {
             ("-start_number 1k", None),
             ("-start_number 1000000001", None),
             ("-framerate 0", None),
+            ("-framerate nope -r 30", None),
+            ("-framerate nope -framerate 10", Some((0, (10, 1)))),
             ("-pattern_type glob", None),
             ("-loop 1", None),
             ("-ss 1", None),

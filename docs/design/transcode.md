@@ -2033,7 +2033,8 @@ integer, halves up, so the encoder gets the same frames on every machine.
 Against the pinned FFmpeg, converted samples of pictures at least 12 rows
 high differ by at most 1, on eight sources at 320x240, one at 1920x1080 and
 noise at other sizes. In lower pictures FFmpeg's vertical filter differs:
-chroma is off by up to 3 at 10 rows, 6 at 8, 17 at 6, 22 at 4 and 112 at 2.
+chroma is off by up to 4 at 10 rows, 7 at 8, 22 at 6, 27 at 4 and 112 at 2.
+The width makes no difference.
 The conversion runs on one thread and took 13.2 ms for a 1080p frame on a
 GitHub Actions runner.
 
@@ -2110,15 +2111,23 @@ many digits as it needs. The first file has the lowest number that exists from
 0 to 4, or from N to N + 4 with `-start_number N`. The first number without a
 file ends the video. `-r` before `-i` wins over `-framerate`, and without
 either it is 25 frames a second. All of this is as in the pinned FFmpeg.
+A file that itself has the pattern as its name is read as a video if it isn't
+a PNG file, so a video named like that stays native. FFmpeg takes such a name
+only as a pattern.
 
 **What a file can hold.** Native are 8-bit RGB and RGBA without interlacing,
-of one even size, with square pixels or none stated. Alpha is left out, not
-blended, as in FFmpeg. The first file's `pHYs` chunk decides whether the MP4
-file states square pixels. Text and time chunks are passed over.
+of one even size and at least 12 rows, with square pixels or none stated.
+Alpha is left out, not blended, as in FFmpeg. The first file's `pHYs` chunk
+decides whether the MP4 file states square pixels. Text and time chunks are
+passed over.
 
 **Refusals.** Everything else goes to the fallback:
 
 - grey, palette, 16-bit and interlaced files, and files of different sizes;
+- pictures of less than 12 rows, whose chroma FFmpeg filters with other
+  weights than CoreAV ("Conversion" above);
+- a `-framerate` value that isn't understood, also when `-r` replaces it,
+  because FFmpeg then stops with an error;
 - colour, HDR and profile chunks (`cICP`, `gAMA`, `cHRM`, `sRGB`, `iCCP`,
   `mDCV`, `cLLI`), which FFmpeg passes on to the output;
 - an orientation, as an `eXIf` chunk or as `Raw profile type` text, by which

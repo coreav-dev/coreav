@@ -29,6 +29,9 @@ const LIMIT: Duration = Duration::from_secs(7 * 24 * 3_600);
 /// Most bytes of a PNG file, and of the samples in it.
 const MAX_PNG: u64 = 512 << 20;
 
+/// FFmpeg filters the chroma of lower pictures with other weights.
+const LEAST_ROWS: u32 = 12;
+
 /// Numbers from the first allowed one on that the first file can have.
 const FIRST_NUMBERS: usize = 5;
 
@@ -175,6 +178,9 @@ fn write_files(
     let first = frames
         .open()?
         .ok_or_else(|| Refusal::not_native("a PNG file that is gone"))?;
+    if first.picture.height() < LEAST_ROWS {
+        return Err(Refusal::not_native("PNG files of less than 12 rows").into());
+    }
     let video = RawVideo {
         width: first.picture.width(),
         height: first.picture.height(),

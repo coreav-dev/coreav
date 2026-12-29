@@ -584,6 +584,15 @@ fn an_encoder_that_fails_after_reading_a_pipe_starts_no_fallback() {
     assert!(!dir.join("fallback-ran").exists() && !dir.join("out.mp4").exists());
 }
 
+/// Rows of far colours, which show the weights of the chroma filter.
+const STRIPES: &str = "geq=r=255*mod(floor((Y+N)/2)\\,2):g=r(X\\,Y):b=255-r(X\\,Y)";
+
+/// `count` numbered PNG files of STRIPES in `size` with square pixels.
+fn stripes(dir: &Path, size: &str, pattern: &str) {
+    let filter = format!("scale={size},setsar=1,format=gbrp,{STRIPES},format=rgb24");
+    png_files(dir, &["-vf", &filter], 4, 1, pattern);
+}
+
 /// `count` numbered PNG files of 64x48 pixels from the pinned FFmpeg, named
 /// by `pattern` from `start` on.
 fn png_files(dir: &Path, options: &[&str], count: usize, start: usize, pattern: &str) {
@@ -658,6 +667,33 @@ fn numbered_png_files_match_the_pinned_ffmpeg() {
         fields(dir, "mine.mp4").contains(r#"sample_aspect_ratio="1:1""#)
     };
     assert!(shapes("rgb-%02d.png") && !shapes("plain-%03d.png"));
+    for size in ["2:12", "64:12", "2:48"] {
+        stripes(dir, size, "small-%d.png");
+        same(
+            dir,
+            &[&["-i", "small-%d.png"], &ENCODE[..], &["-crf", "0"]].concat(),
+        );
+    }
+}
+
+/// A file whose own name holds a number's pattern is read as what it is.
+#[test]
+fn a_video_named_like_png_files_stays_native() {
+    let fixture = Fixture::new("png-files-literal");
+    let dir = &fixture.0;
+    png_files(dir, &[], 7, 0, "a-%d.png");
+    let made = [&["-i", "a-%d.png"], &ENCODE[..], &["plain.mp4"]].concat();
+    success(reference(dir, &made, &[]));
+    std::fs::copy(dir.join("plain.mp4"), dir.join("a-%d.png")).unwrap();
+    for options in [&["-c", "copy"][..], &ENCODE] {
+        let [named, plain] = ["a-%d.png", "plain.mp4"].map(|input| {
+            let args = [&["-i", input], options, &["out.mp4"]].concat();
+            let run = native(dir, &args, &[], &dir.join("no-fallback"));
+            assert!(run.status.success(), "{args:?}: {run:?}");
+            std::fs::read(dir.join("out.mp4")).unwrap()
+        });
+        assert!(named == plain, "{options:?}");
+    }
 }
 
 /// The first of five numbers that has a file starts the video, and the first
@@ -694,6 +730,7 @@ fn png_files_that_are_not_native_give_the_pinned_ffmpegs_file() {
         "colour-%d.png",
         &["-vf", "format=rgb24,setparams=color_trc=bt709"],
     );
+    stripes(dir, "64:10", "low-%d.png");
     write("plain-%d.png", &[]);
     for (name, options) in [
         ("size-%d.png", &["-s", "32x24"][..]),
@@ -716,6 +753,7 @@ fn png_files_that_are_not_native_give_the_pinned_ffmpegs_file() {
         ("deep-%d.png", &ENCODE),
         ("shape-%d.png", &ENCODE),
         ("colour-%d.png", &ENCODE),
+        ("low-%d.png", &ENCODE),
         ("size-%d.png", &ENCODE),
         ("depth-%d.png", &ENCODE),
         ("cut-%d.png", &ENCODE),
