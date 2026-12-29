@@ -42,7 +42,7 @@ pub use buffer::{
 };
 pub use coreav_frame::{Frame, PixelFormat};
 pub use error::{Error, ErrorKind};
-pub use reported::{DecodeErrors, SharedDecodeErrors};
+pub use reported::{DecodeErrors, SharedDecodeErrors, printable};
 pub use stream::{Codec, CodecConfig, ConfigKind, Packet, StreamConfig, StreamTraits};
 
 /// A decoder: packets in, frames out (`docs/design/decode.md`, "The

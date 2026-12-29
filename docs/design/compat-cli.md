@@ -1016,11 +1016,13 @@ documented syntax:
 - `-read_intervals` the documented interval syntax; the forms supported are
   listed in the implementation's refusal messages and below.
 - `-v`/`-loglevel` a level name or number, with or without `+`/`-` flags;
-  it only sets what CoreAV writes on standard error (below).
+  it only sets what CoreAV writes on standard error (below). A value of
+  flags alone keeps the level set before it.
 - Where FFmpeg decodes the video of a native `coreav ffmpeg` command that
   succeeds, the errors its decoder reported are printed as warnings, at
-  `error` and the levels above it, as `ffmpeg` prints them: up to 5 lines,
-  then the number of the rest (`decode.md`, "The FFmpeg fallback"). `ffmpeg`
+  `error` and the levels above it, as `ffmpeg` prints them: up to 5 lines
+  for the whole command, then the number of the rest (`decode.md`, "The
+  FFmpeg fallback"). Outputs that report the same count once. `ffmpeg`
   can print one twice, because it decodes the start of a file once more to
   probe it. Packets a seek skips are not decoded, so theirs are not printed.
 

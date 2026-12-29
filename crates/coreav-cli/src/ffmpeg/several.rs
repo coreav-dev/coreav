@@ -50,6 +50,10 @@ pub(super) fn run(
         PlaceError::Undone(error) => refused(Stop::Failed(WriteFailure::output(&error))),
         PlaceError::Partial(error) => Stop::Failed(WriteFailure::output(&error)),
     })?;
+    #[cfg(feature = "thumbnail")]
+    if commands.iter().all(|command| command.errors) {
+        crate::strict_safe::Reported::warn(commands.iter().map(|command| &command.reported));
+    }
     Ok(serde_json::Value::Array(summaries))
 }
 

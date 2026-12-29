@@ -14,6 +14,12 @@ pub struct DecodeErrors {
 /// [`DecodeErrors`] that a decoder adds to while its caller holds them.
 pub type SharedDecodeErrors = Arc<Mutex<DecodeErrors>>;
 
+/// `text` without the characters that are not printable ASCII. A decoder's
+/// words may repeat bytes of an untrusted stream, and they reach a terminal.
+pub fn printable(text: &str) -> String {
+    text.chars().filter(|c| matches!(c, ' '..='~')).collect()
+}
+
 impl DecodeErrors {
     /// Lines kept; the errors after them are counted.
     pub const MAX_LINES: usize = 5;
@@ -24,8 +30,9 @@ impl DecodeErrors {
     /// printable ASCII.
     pub fn add(&mut self, line: &str) {
         if self.lines.len() < Self::MAX_LINES {
-            let printable = line.chars().filter(|c| matches!(c, ' '..='~'));
-            self.lines.push(printable.take(Self::MAX_LINE).collect());
+            let mut line = printable(line);
+            line.truncate(Self::MAX_LINE);
+            self.lines.push(line);
         } else {
             self.add_more(1);
         }

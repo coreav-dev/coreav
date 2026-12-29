@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use coreav_decode::{
     Backend, BackendKind, Decoder, DecoderInfo, Error, ErrorKind, Isolation, Limits, Packet,
-    SharedDecodeErrors, StreamConfig, StreamTraits, Support,
+    SharedDecodeErrors, StreamConfig, StreamTraits, Support, printable,
 };
 use coreav_frame::{ColorInfo, Frame, Pixels, SharedMemory, SharedPicture};
 
@@ -368,6 +368,10 @@ impl Queue {
         self.room.notify_all();
     }
 
+    fn is_closed(&self) -> bool {
+        self.state.lock().map_or(true, |state| state.closed)
+    }
+
     fn close(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.closed = true;
@@ -670,7 +674,11 @@ impl SandboxedDecoder {
         let stderr = self
             .stderr
             .lock()
-            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .map(|b| {
+                let text = String::from_utf8_lossy(&b);
+                let lines: Vec<_> = text.trim().lines().map(printable).collect();
+                lines.join("\n")
+            })
             .unwrap_or_default();
         if error.kind != ErrorKind::Backend {
             return error;
@@ -1202,6 +1210,9 @@ fn read_worker(
                 }
             }
             Ok(WorkerMessage::DecodeErrors(reported)) => {
+                if queue.is_closed() {
+                    return;
+                }
                 if let Ok(mut errors) = queue.errors.lock() {
                     errors.append(&reported);
                 }

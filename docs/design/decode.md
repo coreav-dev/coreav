@@ -694,6 +694,7 @@ fixed:
   The text may repeat bytes of the source, and the worker may be compromised:
   worker and parent each keep 5 lines of at most 240 printable ASCII
   characters and count the rest. `SandboxedBackend::errors` holds them.
+  The text of a failed decode goes through the same filter in the parent.
 
 Rejected: elementary streams per codec (Annex B for H.264 and HEVC, IVF
 for VP8, VP9 and AV1): one format per codec, timestamps lost, and no form

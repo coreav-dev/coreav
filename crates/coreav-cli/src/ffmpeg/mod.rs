@@ -614,6 +614,13 @@ fn run_command(
             ))
             .into());
         }
+        #[cfg(feature = "thumbnail")]
+        Ok(summary) => {
+            if command.errors && command.stage == Stage::Alone {
+                crate::strict_safe::Reported::warn([&command.reported]);
+            }
+            return Ok(summary);
+        }
         result => return result,
     };
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {

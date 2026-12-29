@@ -13,7 +13,7 @@ use std::io::{self, Read, Write};
 use std::time::Duration;
 
 use coreav_decode::{
-    Codec, CodecConfig, ConfigKind, DecodeErrors, ErrorKind, Limits, StreamConfig,
+    Codec, CodecConfig, ConfigKind, DecodeErrors, ErrorKind, Limits, StreamConfig, printable,
 };
 use coreav_frame::{Chroma, ChromaLocation, ColorInfo, PixelFormat};
 
@@ -763,7 +763,7 @@ impl WorkerMessage {
                 let kind = *ERROR_KINDS
                     .get(usize::from(w.u8()?))
                     .ok_or(ProtocolError("error kind"))?;
-                let text = String::from_utf8_lossy(w.bytes(MAX_ERROR_TEXT)?).into_owned();
+                let text = printable(&String::from_utf8_lossy(w.bytes(MAX_ERROR_TEXT)?));
                 Self::Error(kind, text)
             }
             _ => return Err(ProtocolError("unknown message type")),

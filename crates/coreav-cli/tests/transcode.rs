@@ -2747,6 +2747,68 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
             assert!(printed || messages.is_empty(), "{level}: {messages}");
         }
     }
+    // A value of flags alone keeps the level before it.
+    for (levels, printed) in [
+        (["-v", "quiet", "-v", "+repeat"], false),
+        (["-loglevel", "fatal", "-loglevel", "+level"], false),
+        (["-v", "quiet", "-v", "repeat+error"], true),
+    ] {
+        let (_, messages) = encode(&one, &levels);
+        assert_eq!(messages.contains(reported), printed, "{levels:?}");
+        assert!(printed || messages.is_empty(), "{levels:?}: {messages}");
+    }
+    for (level, printed) in [("error", true), ("fatal", false)] {
+        let mut command = Command::new(bin());
+        command.args(["ffmpeg", "-v", level, "-y", "-i"]).arg(&one);
+        command
+            .args(["-update", "1"])
+            .arg(dir.join("last.png"))
+            .env("COREAV_FFMPEG", &ffmpeg)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let (_, messages) = run(&mut command);
+        assert_eq!(messages.contains(reported), printed, "{level}: {messages}");
+    }
+    let mut command = Command::new(bin());
+    command
+        .args(["transcode", "--force"])
+        .arg(&one)
+        .arg(&output);
+    assert_eq!(run(command.env("COREAV_FFMPEG", &ffmpeg)).1, "");
+    let mut command = Command::new(bin());
+    command
+        .args(["ffmpeg", "-v", "error", "-y", "-i"])
+        .arg(&one);
+    command.args(["-c:v", "libx264", "-f", "hls"]);
+    command
+        .arg(dir.join("out.m3u8"))
+        .env("COREAV_FFMPEG", &ffmpeg)
+        .env("COREAV_FALLBACK", NO_FALLBACK);
+    assert_eq!(run(&mut command).1, encode(&one, &["-v", "error"]).1);
+    // The limit is the command's, and what every output reports counts once.
+    for (input, limit) in [(&one, 5), (&many, 6)] {
+        let mut command = Command::new(bin());
+        command.args(["ffmpeg", "-v", "error", "-y", "-i"]);
+        command.arg(input);
+        for name in ["1.mp4", "2.mp4", "3.mp4", "4.mp4"] {
+            command.args(["-c:v", "libx264"]).arg(dir.join(name));
+        }
+        command
+            .env("COREAV_FFMPEG", &ffmpeg)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let (_, messages) = run(&mut command);
+        assert!(
+            (1..=limit).contains(&messages.lines().count()),
+            "{messages}"
+        );
+        assert_eq!(
+            messages.matches(" more error").count(),
+            limit - 5,
+            "{messages}"
+        );
+        if limit == 5 {
+            assert_eq!(messages, encode(input, &["-v", "error"]).1);
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

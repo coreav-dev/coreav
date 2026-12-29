@@ -291,6 +291,43 @@ fn hostile_workers_end_in_errors() {
     }
 }
 
+/// The error names what the worker did wrong, and repeats none of its control
+/// characters.
+#[test]
+fn hostile_messages_end_in_the_error_that_names_them() {
+    let mut text = vec![3];
+    text.extend_from_slice(&9u32.to_le_bytes());
+    text.extend_from_slice(b"\x1b[31mbad\x07");
+    for (bytes, then, wanted) in [
+        (
+            decode_errors(&[&b"x"[..]; 6], 0),
+            "sleep 1",
+            "too many decode errors",
+        ),
+        (message(ERROR, &text), "sleep 1", "worker: [31mbad"),
+        (
+            Vec::new(),
+            "printf '\\033[31mred\\nnext' >&2; exit 1",
+            "[31mred\nnext)",
+        ),
+    ] {
+        let bytes = [ready(), bytes].concat();
+        let mut decoder = SandboxedDecoder::open(
+            &options(shell(&bytes, then)),
+            WorkerBackend::Ffmpeg,
+            &stream(),
+            &limits(),
+        )
+        .expect("open");
+        let error = match decoder.send_eof() {
+            Ok(()) => decoder.receive_frame().expect_err(wanted),
+            Err(error) => error,
+        };
+        assert!(error.message.contains(wanted), "{wanted}: {error:?}");
+        assert!(!error.message.contains('\x1b'), "{error:?}");
+    }
+}
+
 /// The parent trusts neither the text nor the number of the errors.
 #[test]
 fn decode_errors_stay_bounded_and_printable() {
@@ -320,6 +357,46 @@ fn decode_errors_stay_bounded_and_printable() {
         ["[2Jbad", "next", "[2Jbad", "next", "[2Jbad"]
     );
     assert_eq!(errors.more(), u64::MAX);
+}
+
+/// A process that left the worker's group outlives it. Once the decoder is
+/// dropped, the parent reads no more of its errors, which ends its writes.
+#[test]
+fn a_dropped_decoder_reads_no_more_errors() {
+    let dir = std::env::temp_dir().join(format!("coreav-errors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let ended = dir.join("ended");
+    let errors: String = decode_errors(&[&[b'x'; 200][..]; 5], 1)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let flood = format!(
+        "perl -MPOSIX -e 'setsid(); $SIG{{PIPE}} = \"IGNORE\"; alarm 30; \
+         my $m = pack(\"H*\", \"{errors}\") x 40; 1 while syswrite(STDOUT, $m); \
+         open(F, \">\", $ARGV[0]);' '{}' & exec sleep 30",
+        ended.display()
+    );
+    let reported = SharedDecodeErrors::default();
+    let decoder = SandboxedDecoder::open_reporting(
+        &options(shell(&ready(), &flood)),
+        WorkerBackend::Ffmpeg,
+        &stream(),
+        &limits(),
+        &reported,
+    )
+    .expect("open");
+    let wait = |until: &dyn Fn() -> bool| {
+        let started = Instant::now();
+        while !until() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        until()
+    };
+    assert!(wait(&|| reported.lock().expect("errors").more() > 0));
+    assert!(!ended.exists());
+    drop(decoder);
+    assert!(wait(&|| ended.exists()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn escaped(bytes: &[u8]) -> String {
