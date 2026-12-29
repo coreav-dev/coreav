@@ -219,6 +219,107 @@ pub(crate) fn row_to_rgb8(
     }
 }
 
+/// [`row_to_rgb8`] for 8-bit samples of a [`Matrix::Kr`] in whole numbers:
+/// what each sample adds to red, green and blue is looked up, in units of
+/// 2^-[`UNIT`] of a level. The result is the exact value rounded, halves up,
+/// as [`byte`] rounds it.
+pub(crate) struct Lookup {
+    luma: [i64; 256],
+    red: [i64; 256],
+    green: [[i64; 256]; 2],
+    blue: [i64; 256],
+}
+
+/// Every sum of three rounded addends is within 2 units of the exact value,
+/// and no value that isn't a half is within [`NEAR`] units of one. 32 bits
+/// hold too few units for that.
+const UNIT: u32 = 40;
+const NEAR: f64 = 4096.0;
+
+/// The levels from -[`BELOW`] to 639, clamped to 0 to 255. An 8-bit pixel of
+/// any matrix is within them.
+static CLAMPED: [u8; 1024] = {
+    let mut clamped = [0; 1024];
+    let mut rest: &mut [u8] = &mut clamped;
+    let mut level = 0usize;
+    while let Some((first, more)) = rest.split_first_mut() {
+        #[allow(clippy::cast_possible_truncation)]
+        let value = if level < BELOW {
+            0
+        } else if level > BELOW + 255 {
+            255
+        } else {
+            (level - BELOW) as u8
+        };
+        *first = value;
+        rest = more;
+        level += 1;
+    }
+    clamped
+};
+const BELOW: usize = 384;
+
+impl Lookup {
+    pub(crate) fn new(matrix: Matrix, levels: Levels) -> Option<Self> {
+        let Matrix::Kr {
+            cr_r,
+            cb_g,
+            cr_g,
+            cb_b,
+        } = matrix
+        else {
+            return None;
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let one = (1i64 << UNIT) as f64;
+        // Below 2^50 in size: exact in both types.
+        #[allow(clippy::cast_possible_truncation)]
+        let table = |offset: f64, scale: f64, first: f64| {
+            let mut sample = 0.0;
+            [(); 256].map(|()| {
+                let addend = ((sample - offset) * scale * 255.0 * one + first).round() as i64;
+                sample += 1.0;
+                addend
+            })
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let half = (0.5 + BELOW as f64) * one + NEAR;
+        let chroma = |factor| table(levels.chroma_offset, levels.chroma_scale * factor, 0.0);
+        Some(Self {
+            luma: table(levels.luma_offset, levels.luma_scale, half),
+            red: chroma(cr_r),
+            green: [chroma(-cb_g), chroma(-cr_g)],
+            blue: chroma(cb_b),
+        })
+    }
+
+    /// Converts one row: `luma` has a sample per pixel, `cb` and `cr` one per
+    /// `step` pixels (1 or 2).
+    pub(crate) fn row(&self, (luma, cb, cr): (&[u8], &[u8], &[u8]), step: usize, out: &mut [u8]) {
+        let of = |table: &[i64; 256], sample: u8| -> i64 {
+            table.get(usize::from(sample)).copied().unwrap_or(0)
+        };
+        for ((px, luma), (cb, cr)) in (out.chunks_mut(3 * step))
+            .zip(luma.chunks(step))
+            .zip(cb.iter().zip(cr))
+        {
+            let [green_cb, green_cr] = &self.green;
+            let red = of(&self.red, *cr);
+            let green = of(green_cb, *cb) + of(green_cr, *cr);
+            let blue = of(&self.blue, *cb);
+            for (px, luma) in px.chunks_exact_mut(3).zip(luma) {
+                let luma = of(&self.luma, *luma);
+                px.copy_from_slice(&[red, green, blue].map(|chroma| {
+                    // Not negative, and masked to the table's size.
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let level = ((luma + chroma) >> UNIT) as usize & (CLAMPED.len() - 1);
+                    CLAMPED.get(level).copied().unwrap_or(0)
+                }));
+            }
+        }
+    }
+}
+
 /// [`row_to_rgb8`] for one conversion `f`.
 #[inline(always)]
 fn fill(
@@ -320,13 +421,18 @@ mod tests {
 
     #[test]
     fn every_8_bit_colour_is_the_exact_value_rounded() {
-        let luma: Vec<f32> = (0..=255u8).map(f32::from).collect();
+        let samples: Vec<u8> = (0..=255).collect();
+        let luma: Vec<f32> = samples.iter().copied().map(f32::from).collect();
         for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
             let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+            let lookup = Lookup::new(matrix, levels).unwrap();
             for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
                 let mut row = [0u8; 768];
                 let chroma = (&[f64::from(cb); 256], &[f64::from(cr); 256]);
                 row_to_rgb8(matrix, levels, (&luma, chroma.0, chroma.1), 1, &mut row);
+                let mut looked_up = [0u8; 768];
+                lookup.row((&samples, &[cb; 256], &[cr; 256]), 1, &mut looked_up);
+                assert!(looked_up == row, "matrix {code}, full {full}: {cb} {cr}");
                 for (y, got) in (0..=255u8).zip(row.chunks_exact(3)) {
                     let want = exact((kr, kb), full, [y, cb, cr]);
                     assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");
