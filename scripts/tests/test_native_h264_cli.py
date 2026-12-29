@@ -531,6 +531,8 @@ class NativeCli(unittest.TestCase):
                  and isinstance(node.func, ast.Name) and node.func.id == 'native_pair']
         self.assertEqual(ast.unparse(pair.args[0]), 'args.candidate')
         self.assertEqual(ast.unparse(pair.args[1]), 'args.baseline_native')
+        self.assertEqual({word.arg: ast.unparse(word.value) for word in pair.keywords}['changed'],
+                         'None if clock else lambda output: pictures_changed(command, output)')
         matrix, = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'matroska_matrix']
         matrix_calls = [node for node in ast.walk(matrix) if isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Name) and node.func.id == 'native']
@@ -675,6 +677,74 @@ class NativeCli(unittest.TestCase):
                             cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
                                             groups=groups, facts=facts)
                         self.assertEqual(groups, {})
+
+    def test_only_an_output_whose_own_pictures_changed_may_differ_in_its_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'out.mp4'
+            for files, changed, compared in ((('one', 'other'), True, True), (('one', 'other'), False, None),
+                                             (('one', 'one'), False, False)):
+                def execute(argv, *, env):
+                    pathlib.Path(argv[-1]).write_text(files[argv[0] == 'base'])
+
+                asked, groups = [], {}
+                pair = lambda: cli.native_pair('candidate', 'base', [output], env={}, group='gop', label='251',
+                                               groups=groups, facts=lambda path: 'same',
+                                               changed=lambda path: asked.append(path) or changed)
+                with self.subTest(files=files, changed=changed), mock.patch.object(cli, 'run', side_effect=execute):
+                    if compared is None:
+                        with self.assertRaisesRegex(ValueError, 'actual-base/gop/251/whole MP4 bytes differs'):
+                            pair()
+                    else:
+                        self.assertIs(pair(), compared)
+                    self.assertEqual((asked, groups), ([output], {} if compared is None else {'gop': ['251']}))
+
+    def test_facts_refuse_media_bytes_of_no_sample_and_keep_what_stands_beside_the_slices(self):
+        def box(kind, *parts):
+            body = b''.join(parts)
+            return struct.pack('>I4s', len(body) + 8, kind) + body
+
+        def words(*values):
+            return struct.pack(f'>{len(values)}I', *values)
+
+        def movie(units, before=b'', between=b'', after=b'', sound=b'sound'):
+            samples = [b''.join(struct.pack('>I', len(unit)) + unit for unit in sample) for sample in units]
+            at = 24 + len(before)
+            starts = []
+            for sample in samples:
+                starts.append(at)
+                at += len(sample) + len(between)
+
+            def track(number, handler, entry, sizes, offsets):
+                table = box(b'stbl', box(b'stsd', words(0, 1), entry), box(b'stts', words(0, 1, len(sizes), 512)),
+                            box(b'stsc', words(0, 1, 1, 1, 1)), box(b'stsz', words(0, 0, len(sizes), *sizes)),
+                            box(b'stco', words(0, len(offsets), *offsets)))
+                return box(b'trak', box(b'tkhd', words(0, 0, 0, number, 0, 1), bytes(60)),
+                           box(b'mdia', box(b'mdhd', words(0, 0, 0, 12800, 1024, 0)),
+                               box(b'hdlr', words(0, 0), handler, bytes(13)), box(b'minf', table)))
+
+            media = b''.join([before, *(sample + between for sample in samples), sound, after])
+            return b''.join([box(b'ftyp', b'isom', bytes(4)), box(b'mdat', media),
+                             box(b'moov', box(b'mvhd', words(0, 0, 0, 1000, 80), bytes(80)),
+                                 track(1, b'vide', box(b'avc1', bytes(78)), [len(s) for s in samples], starts),
+                                 track(2, b'soun', box(b'mp4a', bytes(28)), [len(sound)], [at]))])
+
+        slices = [[b'\x65idr'], [b'\x41p slice']]
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / 'out.mp4'
+            for units, beside in ((slices, []), ([[b'\x65another idr'], [b'\x01b']], []),
+                                  ([[b'\x06sei', b'\x65idr'], [b'\x41p slice', b'\x0cfiller']],
+                                   [(0, b'\x06sei'), (1, b'\x0cfiller')])):
+                path.write_bytes(movie(units))
+                self.assertEqual(cli.beside_pictures(path), beside)
+            for change in ('before', 'between', 'after'):
+                with self.subTest(change=change):
+                    path.write_bytes(movie(slices, **{change: b'unreferenced media bytes'}))
+                    with self.assertRaisesRegex(ValueError, 'out.mp4: end of the samples in mdat differs'):
+                        cli.beside_pictures(path)
+            whole = movie(slices)
+            path.write_bytes(whole.replace(b'\0\0\0\x04\x65idr', b'\0\0\0\x03\x65idr'))
+            with self.assertRaises((ValueError, IndexError, struct.error)):
+                cli.beside_pictures(path)
 
     def test_container_facts_drop_only_what_the_coded_samples_decide(self):
         report = {'format': {'size': '10', 'bit_rate': '5', 'duration': '0.1', 'tags': {'major_brand': 'isom'}},
@@ -1081,6 +1151,20 @@ class NativeCli(unittest.TestCase):
                 self.assertEqual(driver[1:5], [16, 16, '30', 3])
                 self.assertEqual(driver[-2:], ['true', 250])
 
+    def test_two_drivers_keep_their_reconstructions_apart(self):
+        def execute(argv):
+            if argv[0] == 'ffprobe':
+                return mock.Mock(stdout=cli.json.dumps(
+                    {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '1'}]}))
+            for path in argv[6:8] if argv[0] != 'ffmpeg' else argv[-1:]:
+                pathlib.Path(path).write_bytes(argv[0].encode() * 64)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=execute):
+            output = pathlib.Path(directory) / 'out.mp4'
+            found = [cli.driver_stream(driver, 'ffmpeg', 'ffprobe', ['-i', 'in.mp4', '-qp', 28, output], output, {})[1]
+                     for driver in ('head', 'base')]
+            self.assertEqual([path.read_bytes() for path in found], [b'head' * 64, b'base' * 64])
+
     def test_rate_argument_and_cavlc_slice_count_follow_the_command_and_stream(self):
         self.assertEqual(cli.rate_argument(['-i', 'in', '-crf', 16, 'out']), 'crf:16')
         self.assertEqual(cli.rate_argument(['-i', 'in', '-qp', '28', 'out']), '28')
@@ -1099,7 +1183,7 @@ class NativeCli(unittest.TestCase):
         self.assertIn('same_head_pictures(args.driver', ast.unparse(anchored[0]))
 
     def test_encoder_identity_runs_both_drivers_on_the_same_sequences(self):
-        for changed_call in (None, *range(1, 16, 2)):
+        for changed_call in (None, *range(1, 20, 2)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(changed_call=changed_call):
                 calls = []
 
@@ -1111,13 +1195,15 @@ class NativeCli(unittest.TestCase):
                     self.assertEqual(cli.encoder_output_changed('candidate', 'base', pathlib.Path(directory) / 'identity'),
                                      changed_call is not None)
                 identity = pathlib.Path(directory) / 'identity'
-                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 8)
-                self.assertEqual([c[3] for c in calls], [quality for quality in ('crf:10', 'crf:23', 'crf:51', '10', '28', '51', '28', 'crf:23')
+                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 10)
+                self.assertEqual([c[3] for c in calls], [quality for quality in ('crf:10', 'crf:23', 'crf:51', '10', '28', '51', '28', 'crf:23', '20', 'crf:23')
                                                           for _ in range(2)])
                 self.assertEqual([(c[1], c[2], c[4], str(c[5])) for c in calls[::2]],
                                  [(18, 34, 4, str(identity / 'source.yuv'))] * 6
-                                 + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2)
+                                 + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2
+                                 + [(64, 48, 16, str(identity / 'moving.yuv'))] * 2)
                 self.assertEqual((identity / 'noise.yuv').read_bytes(), cli.noise_pictures(48, 32, 6))
+                self.assertEqual((identity / 'moving.yuv').read_bytes(), cli.moving_pictures(64, 48, 16))
 
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):

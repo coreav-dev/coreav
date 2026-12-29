@@ -197,6 +197,15 @@ impl Tile {
         crate::kernels::satd(&source.0, &self.0, Self::at(x, y), STRIDE, n)
     }
 
+    /// The sum of the 16x16 samples.
+    fn sum(&self) -> u32 {
+        let samples = self.0.get(ORIGIN..).unwrap_or(&[]);
+        let rows = samples.chunks(STRIDE).take(16);
+        rows.flat_map(|row| row.iter().take(16))
+            .map(|&sample| u32::from(sample))
+            .sum()
+    }
+
     fn copy_block(&mut self, from: &Self, x: usize, y: usize, n: usize) -> Result<()> {
         self.copy_area(from, x, y, (n, n))
     }

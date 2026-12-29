@@ -366,7 +366,7 @@ fn a_flash_kept_earlier_refuses_no_later_picture_that_fits_without_it() {
                 (10, 16, 250),
                 late.clone(),
             ),
-            ("..#...#...#.................nx..", (16, 16, 250), 830..880),
+            ("..#...#...#.................nx..", (16, 16, 250), 850..900),
             // The last call codes x.
             (".....#.#.#.#x", (16, 16, 250), 1340..1370),
             // The lengths of runs differ after the IDR picture too.

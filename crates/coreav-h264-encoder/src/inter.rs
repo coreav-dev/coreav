@@ -17,6 +17,9 @@ const SUBPEL_ROUNDS: usize = 2;
 const SEARCH_POSITIONS: usize = 12 + 6 * HEXAGON_ROUNDS + 4 + 2 * SUBPEL_ROUNDS * 8;
 const NEAR_DIVISOR: u64 = 8;
 const FINALISTS: usize = 2;
+/// The second finalist's largest cost, in percent of the least cost, while the
+/// best candidate codes no chroma.
+const SECOND_FINALIST: u64 = 105;
 
 /// The lists of the two partitions of B mb_type 4 to 21 (Table 7-14), each
 /// pair coded as 16x8 and then as 8x16.
@@ -2029,7 +2032,19 @@ impl Search<'_> {
                 chosen += 1;
             }
         }
-        for plan in finalists.into_iter().flatten() {
+        let least = order
+            .first()
+            .and_then(|&index| plans.get(index)?.as_ref())
+            .map_or(0, |plan| plan.cost);
+        for (place, plan) in finalists.into_iter().flatten().enumerate() {
+            if place > 0
+                && plan.cost * 100 > least * SECOND_FINALIST
+                && slots
+                    .best()
+                    .is_some_and(|best| best.state.cabac.patterns().1 == 0)
+            {
+                continue;
+            }
             let floor = self.syntax_floor(&plan.inter)?;
             if super::enabled(super::Shortcut::Floors)
                 && slots
@@ -2317,11 +2332,12 @@ impl Search<'_> {
         }))
     }
 
-    /// The inter candidates of a B slice macroblock: B_Skip and
-    /// B_Direct_16x16 from spatial direct prediction, then a 16x16 partition
-    /// from list 0, list 1 or both and, when that leaves a large SATD, two
-    /// 16x8 or 8x16 partitions, ranked by SATD and header rate, with the
-    /// best [`FINALISTS`] scored exactly.
+    /// The inter candidates of a B slice macroblock: B_Skip from spatial
+    /// direct prediction, then a 16x16 partition from list 0, list 1 or both
+    /// and, when that leaves a large SATD, two 16x8 or 8x16 partitions, ranked
+    /// by SATD and header rate, with the best [`FINALISTS`] scored exactly.
+    /// B_Direct_16x16 is scored before them unless its SATD, without what an
+    /// even change of brightness adds, is above the best of those estimates.
     pub(super) fn b_candidates(
         &self,
         slots: &mut Slots,
@@ -2339,6 +2355,7 @@ impl Search<'_> {
             return Ok(IntraScope::None);
         }
         let direct = self.border.direct(self.colocated)?;
+        let mut direct_satd = None;
         if motion::admitted(self.previous, 8) {
             let skip = Inter::direct(&direct, true)?;
             let (luma, chroma) = &mut motions.skip;
@@ -2359,8 +2376,11 @@ impl Search<'_> {
                 if best.inter.as_ref().is_some_and(|i| i.skip) && self.quiet(best)? {
                     return Ok(IntraScope::None);
                 }
-                let direct = Inter::direct(&direct, false)?;
-                self.try_exact(slots, &direct, None, known, refusal)?;
+                let source = self.decision.source;
+                // An even change of brightness adds half its sum to the SATD, but
+                // is coded as DC levels alone.
+                let even = u64::from(luma.sum().abs_diff(source.sum()) / 2);
+                direct_satd = Some(luma.satd(source, 0, 0, 16)?.saturating_sub(even));
             }
         }
         let whole = Part {
@@ -2446,6 +2466,20 @@ impl Search<'_> {
                 .and_then(Option::as_ref)
                 .map_or(u64::MAX, |plan| plan.cost)
         });
+        let least = order
+            .first()
+            .and_then(|&index| plans.get(index)?.as_ref())
+            .map_or(u64::MAX, |plan| plan.cost);
+        if direct_satd.is_some_and(|satd| satd <= least) {
+            let (luma, chroma) = &motions.skip;
+            let known = Known {
+                luma,
+                chroma: Some(chroma),
+                derived: false,
+            };
+            let direct = Inter::direct(&direct, false)?;
+            self.try_exact(slots, &direct, None, known, refusal)?;
+        }
         for plan in order
             .iter()
             .filter_map(|&index| plans.get(index).and_then(Option::as_ref))
@@ -2741,7 +2775,7 @@ mod tests {
         let whole = Inter::new(Layout::Whole).unwrap();
         let part = whole.first();
         let zero = search.header_rate(&whole).unwrap() - search.motion_rate(part, Mv::default());
-        for value in (-600..=600).chain([-8192, 8191]) {
+        for value in (-600..=600).chain([-16_384, -8192, 8191, 16_383]) {
             for difference in [
                 Mv { x: value, y: 0 },
                 Mv { x: 0, y: value },
@@ -2855,7 +2889,7 @@ mod tests {
                 left: None,
                 p_slice: true,
                 b_slice: false,
-                active: [1, 0],
+                active: [2, 0],
                 eight: false,
             },
             contexts: &cabac::Contexts::new(28, 1).unwrap(),
@@ -2881,9 +2915,10 @@ mod tests {
                 x: phase,
                 y: 8 - phase,
             };
-            for origin in 0..2 {
+            for (origin, picture) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let reference = Reference::of(&reference);
                 let search = Search {
-                    lists: [&[&Reference::of(&reference)], &[]],
+                    lists: [&[&reference, &reference], &[]],
                     index: 0,
                     distances: [1; REFERENCES],
                     list: 0,
@@ -2904,24 +2939,23 @@ mod tests {
                     let mut original = Inter::new(Layout::Sub([0; 4])).unwrap();
                     for (part, mv) in original.parts.iter_mut().zip(vectors) {
                         part.mv = Short::of(mv);
+                        part.refs[0] = picture;
                     }
                     original.derive(search.border).unwrap();
                     let mut bits = Bits::new(usize::MAX);
-                    original.syntax(&mut bits, [1, 0]).unwrap();
+                    original.syntax(&mut bits, [2, 0]).unwrap();
                     PROBES.with(|count| count.set(0));
                     let mut merged = original.clone();
                     let merged_rate = search.coalesce(&mut merged).unwrap();
                     assert_eq!(merged_rate, search.header_rate(&merged).unwrap());
                     let mut merged_bits = Bits::new(usize::MAX);
-                    merged.syntax(&mut merged_bits, [1, 0]).unwrap();
+                    merged.syntax(&mut merged_bits, [2, 0]).unwrap();
                     let merged_bits = merged_bits.len;
                     assert_eq!(PROBES.with(|count| count.get()), 0);
                     assert_eq!(merged.layout, layout);
                     assert!(motion::admitted(search.previous, merged.len));
-                    assert_eq!(
-                        merged.motion().unwrap().vectors,
-                        original.motion().unwrap().vectors
-                    );
+                    let (kept, given) = (merged.motion().unwrap(), original.motion().unwrap());
+                    assert_eq!((kept.vectors, kept.refs), (given.vectors, given.refs));
                     let before = search.evaluated(original).unwrap();
                     let after = search.evaluated(merged).unwrap();
                     assert_eq!(before.luma.tile.0, after.luma.tile.0);
@@ -3546,6 +3580,168 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn planes(sample_at: impl Fn(usize, usize) -> u8) -> Reference {
+        let mut planes = [
+            FramePlane::new(64, 48).unwrap(),
+            FramePlane::new(32, 24).unwrap(),
+            FramePlane::new(32, 24).unwrap(),
+        ];
+        for plane in &mut planes {
+            let width = plane.width;
+            for (p, sample) in plane.data.iter_mut().enumerate() {
+                *sample = sample_at(p % width, p / width);
+            }
+        }
+        Reference::of(&planes)
+    }
+
+    fn waves(phase: f64) -> Reference {
+        planes(|x, y| {
+            let (x, y) = (x as f64 * 0.31 + phase, y as f64 * 0.23 - phase);
+            (128.0 + 60.0 * x.sin() + 50.0 * y.cos()) as u8
+        })
+    }
+
+    /// The candidates of the macroblock at (1, 1) that were scored exactly,
+    /// and the best of them.
+    fn scored(lists: Refs<'_>, source: &Tile, csources: &[Tile; 2]) -> (usize, Inter) {
+        let b_slice = !lists[1].is_empty();
+        let decision = Decision {
+            source,
+            csources,
+            context: MbContext {
+                top: None,
+                left: None,
+                p_slice: !b_slice,
+                b_slice,
+                active: [1, b_slice.into()],
+                eight: false,
+            },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
+            qp: 28,
+            compact: false,
+            shifted: false,
+            pending_skip: 0,
+        };
+        let search = Search {
+            lists,
+            index: 0,
+            distances: [1; REFERENCES],
+            list: 0,
+            decision: &decision,
+            border: Border::default(),
+            mx: 1,
+            my: 1,
+            previous: 0,
+            colocated: None,
+            hint: None,
+        };
+        let mut slots = Slots::seeded(None).unwrap();
+        let (motions, refusal) = (&mut Motions::new(), &mut Error::Coefficient);
+        EVALUATIONS.with(|count| count.set(0));
+        if b_slice {
+            search.b_candidates(&mut slots, motions, refusal)
+        } else {
+            search.candidates(&mut slots, motions, refusal)
+        }
+        .unwrap();
+        let best = slots.best().unwrap().inter.clone().unwrap();
+        (EVALUATIONS.with(|count| count.get()), best)
+    }
+
+    #[test]
+    fn a_distant_second_finalist_is_scored_only_after_coded_chroma() {
+        let past = waves(0.0);
+        let mut halves = Inter::new(Layout::Vertical).unwrap();
+        halves.parts[0].mv = Short::of(Mv { x: 12, y: 0 });
+        halves.parts[1].mv = Short::of(Mv { x: -8, y: 4 });
+        let mut source = Tile::empty();
+        let mut csources = [Tile::empty(), Tile::empty()];
+        let lists: Refs<'_> = [&[&past], &[]];
+        predict_inter(
+            lists,
+            &halves,
+            Some(&mut source),
+            Some(&mut csources),
+            (1, 1),
+        )
+        .unwrap();
+        let (without, best) = scored(lists, &source, &csources);
+        assert!(best.layout == Layout::Vertical);
+        for tile in &mut csources {
+            for sample in &mut tile.0 {
+                *sample = sample.wrapping_add(40);
+            }
+        }
+        let (with, best) = scored(lists, &source, &csources);
+        assert!(best.layout == Layout::Vertical);
+        assert_eq!((without, with), (3, 4));
+    }
+
+    #[test]
+    fn a_close_second_finalist_is_scored() {
+        let flat = planes(|_, _| 128);
+        let mut source = Tile::empty();
+        for y in 0..16 {
+            for x in 0..16 {
+                source.0[Tile::at(x, y)] = if (x + y) % 2 == 0 { 188 } else { 68 };
+            }
+        }
+        let mut csources = [Tile::empty(), Tile::empty()];
+        for tile in &mut csources {
+            tile.0.fill(128);
+        }
+        assert_eq!(scored([&[&flat], &[]], &source, &csources).0, 4);
+    }
+
+    #[test]
+    fn the_direct_prediction_is_coded_only_while_its_satd_can_win() {
+        let (past, future) = (waves(0.0), waves(2.0));
+        let lists: Refs<'_> = [&[&past], &[&future]];
+        let mut trials = [(0, false); 2];
+        for (trial, mv) in trials.iter_mut().zip([Mv::default(), Mv { x: 24, y: 8 }]) {
+            let moved = Inter::b(Layout::Whole, &[(motion::BI, mv, mv)]).unwrap();
+            let mut source = Tile::empty();
+            let mut csources = [Tile::empty(), Tile::empty()];
+            predict_inter(
+                lists,
+                &moved,
+                Some(&mut source),
+                Some(&mut csources),
+                (1, 1),
+            )
+            .unwrap();
+            for (p, sample) in source.0.iter_mut().enumerate() {
+                *sample = sample.wrapping_add((p * p % 23) as u8);
+            }
+            let (count, best) = scored(lists, &source, &csources);
+            *trial = (count, best.direct && !best.skip);
+        }
+        assert_eq!(trials, [(4, true), (3, false)]);
+    }
+
+    #[test]
+    fn an_even_change_of_brightness_does_not_leave_out_the_direct_prediction() {
+        let noisy = planes(|x, y| (30 + 2 * x + (x * 7 + y * 13 + x * y * 5) % 17) as u8);
+        let lists: Refs<'_> = [&[&noisy], &[&noisy]];
+        let still = Inter::b(Layout::Whole, &[(motion::BI, Mv::default(), Mv::default())]).unwrap();
+        let mut source = Tile::empty();
+        let mut csources = [Tile::empty(), Tile::empty()];
+        predict_inter(
+            lists,
+            &still,
+            Some(&mut source),
+            Some(&mut csources),
+            (1, 1),
+        )
+        .unwrap();
+        for sample in &mut source.0 {
+            *sample += 40;
+        }
+        let (count, best) = scored(lists, &source, &csources);
+        assert_eq!((count, best.direct, best.skip), (4, true, false));
     }
 
     #[test]

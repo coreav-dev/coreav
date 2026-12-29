@@ -282,7 +282,7 @@ The first part of step 13 codes one B picture between reference pictures, placed
 - Only an IDR access unit carries the SPS and the picture parameter sets. The SPS grew with reordering, and repeating it before every picture cost four bytes a picture once B pictures were on.
 - Each picture's luma is averaged over 4x4 blocks, so each macroblock is a 4x4 block of samples. The search starts from the best of the zero vector and the left, above and above-right vectors, searches the square of radius 2 around it, then takes single steps while one is better. A picture waiting as a B picture became a P picture instead when the next picture cost more than 5/4 as much to predict from the last reference picture as from the waiting picture, after adding 4 per macroblock to the second cost; [adaptive B pictures](#adaptive-b-pictures) removed this rule.
 - The lookahead's vectors seed motion search, scaled to quarter samples. A P picture uses them in place of the last reference picture's motion. A B picture's list 0 and list 1 searches use them beside the neighbours' and direct vectors.
-- A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are.
+- A B slice has one reference picture in each list: the reference picture before it and the one after it in output order. It uses spatial direct prediction with `direct_8x8_inference_flag = 1`. Its macroblocks are B_Skip, B_Direct_16x16, one 16x16 partition or two 16x8 or 8x16 partitions, each from list 0, list 1 or both (averaged), or intra. The 16x16 and two-partition candidates are ranked by SATD and header rate, and the finalists, with skip and direct, are scored exactly as P candidates are. [Later](#fewer-candidates-scored-exactly) direct is scored only when its SATD can win.
 - A B picture's QP is four above that of the reference pictures around it, at a fixed QP and with CRF.
 - Clause A.3.1's MaxMvsPer2Mb counts a skipped or direct macroblock as eight vectors, the most its four quadrants can have.
 - `Encoder::encode` returns the access units a picture completes, in decoding order: none while the picture waits, otherwise the reference picture and the B picture before it. `AccessUnit::presentation` is a picture's position in output order, and `Encoder::finish` codes the picture still waiting as a reference picture. A failed call keeps its pictures waiting and changes no sequence state.
@@ -971,6 +971,66 @@ Variants, weighted BD-rate mean at 250 and 32 and instructions at 250 against ma
 | One level refined | −1.32 | −1.05 | +2.8% |
 
 The second row also carries the rule for few dense blocks, whose first form kept the compiler from inlining the level rates in the rest of the encoder. Skipping the trial where the 4x4 levels cost less than 64 bits made one generated clip 2.4% larger. Deciding by the ratio of the Hadamard sums of 4x4 and 8x8 blocks kept no more than −1.0% of mean BD-rate and cost A 0.2%.
+
+### Fewer candidates scored exactly
+
+Scoring a candidate exactly codes its residual, reconstructs it and counts its bits. Two of these trials are left out where the search's estimates rank them behind another candidate. The estimates are not exact, so a trial that would have won is left out now and then; the figures below include that loss:
+
+- **B_Direct_16x16 with a residual.** It was scored for every B macroblock whose skip candidate leaves something to code. It is now scored after the search, and only when its estimate is at most the lowest estimate (SATD, vector and header rate) of the searched plans. Its own header costs next to nothing, so its estimate is the SATD, less half of the absolute difference between the sums of the 16x16 luma samples of source and prediction. That is what an even change of brightness adds to the SATD, and such a change is coded as DC levels alone. Without this term, 120 clips of six pictures with one to three flashes lost 1.3% in BD-rate on average, and 18 of them more than 3%.
+- **The second finalist in P.** The two plans with the lowest estimates were both scored. The second is now left out when its estimate is more than 5% above the lowest and the best candidate so far codes no chroma. The estimates measure luma alone, so they say little about a macroblock whose chroma changed.
+
+Both rules act only once another candidate has been admitted, so neither can leave a macroblock without one.
+
+Encode time against main at `7bc0255c8`, mean over the ten timing cells of the ratio of medians, with 30 calls per arm and cell at one thread and 24 at default threads. Mean, lowest and highest of 16 jobs on five kinds of host:
+
+| C library | One thread | Default threads |
+|---|---:|---:|
+| glibc | 0.987 (0.977 to 0.995) | 0.990 (0.985 to 0.995) |
+| musl with mimalloc | 0.987 (0.980 to 0.991) | 0.989 (0.981 to 0.995) |
+
+In eight other jobs the first rule alone, without the term for brightness, took 0.990 and 0.992 with glibc. Instructions at one thread, with both rules, are 0.988 of main's at an interval of 250 and 0.989 at 32.
+
+BD-rate against main at QP 22, 28, 34 and 40, percent, Y / U / V:
+
+| IDR interval | A | B | C | D | E | Weighted mean |
+|---:|---|---|---|---|---|---:|
+| 250 | +0.02 / +0.02 / 0.00 | 0.00 / 0.00 / 0.00 | +0.03 / +0.05 / +0.07 | +0.08 / +0.19 / −0.19 | −0.10 / +0.34 / −0.16 | +0.01 |
+| 32 | +0.01 / +0.06 / −0.01 | 0.00 / 0.00 / 0.00 | −0.02 / −0.01 / +0.01 | +0.07 / +0.18 / −0.37 | −0.13 / −0.28 / +0.05 | −0.02 |
+
+At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 the weighted mean is at most +0.02. One plane loses more than 0.5% there: E's U at the second set and an interval of 32, by 0.83%.
+
+Generated clips of 320x192, weighted BD-rate, and size as the mean of the four QPs' ratios, against main, percent, mean over the kind:
+
+| Clips | Interval 250 | Interval 32 |
+|---|---:|---:|
+| Fades, 50 | −0.01 / −0.01 | 0.00 / 0.00 |
+| Scrolling, 21 | +0.20 / +0.23 | +0.13 / +0.09 |
+| Typed text, 5 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Flashes and strobes, 66 | 0.00 / 0.00 | 0.00 / 0.00 |
+| Motion in chroma, isolated motion, 20 | −0.01 / +0.03 | −0.03 / +0.04 |
+| Captions and cuts, 16 | +0.01 / +0.03 | +0.01 / 0.00 |
+| Blinking lights, slides and text, 288 | +0.02 | +0.02 |
+
+In the first six rows the worst BD-rate is +1.6% and the largest growth in size, again as the mean over the four QPs, +2.7%, both on scrolling. The largest growth at a single QP is 10.4%: a clip of scrolling text at QP 40 and an interval of 250 goes from 49,320 to 54,446 bytes, with 0.13 dB more luma PSNR. Main codes the same clip in 67,493 bytes at QP 39 and in 52,809 at QP 41. Among the 576 results of the last row two lose more than 3%: +12.6% at 250 and +4.8% at 32. In both the size jumps at one of the four QPs. Whether such a clip keeps an earlier flash as a reference, or finds the same picture again, turns on small differences: main itself codes the worst one in 17,824 bytes at QP 26, 24,070 at QP 27 and 15,900 at QP 28.
+
+Photographs of 480x272 with a still or moving crop and exposure that drifts, steps or flickers, 129 clips, average +0.03%, and the 120 short clips with flashes 0.00% (43 have one flash, 50 two and 27 three). One kind loses more: four clips whose exposure wobbles slowly average +0.87% at 250 and +1.23% at 32, with +6.7% and +4.1% on one of them. Its size does not fall evenly with QP on main either, which grows by 14.4% from QP 35 to 36. Over five sets of QPs, starting at 20 to 24 in steps of 6, the four clips average +0.67% and +0.26%.
+
+Other rules measured with these, each alone at an interval of 250. None is built: every one breaks 0.5% on a plane or 3% on a clip, or saves nothing. Instructions are against the same build without a rule.
+
+| Rule | Instructions | Worst plane | Worst clip |
+|---|---:|---:|---:|
+| No second finalist in B when its estimate is more than 5% above the lowest and the best candidate codes no chroma | 0.995 | D U +0.85 | +1.2 |
+| P 8x8 split searched only when 16x8 or 8x16 beats 16x16 | 0.984 | D V +0.83 | +4.3 |
+| The same, only where the 16x16 prediction is already close | 0.986 | A V +0.70 | +4.2 |
+| No B partition search where the skip prediction is as good as 16x16 | 0.988 | C U +0.66 | +4.7 |
+| The same, only where the 16x16 prediction is already close | 0.990 | C U +0.67 | +0.8 |
+| Rescoring only vectors within 3% of the best | 0.982 | C U +1.03 | +7.0 |
+| Refining only levels of 1 | 0.990 | C Y +0.52 | +5.9 |
+| Intra limit also beside coded chroma | 0.995 | none | +40.8 |
+| No trial of a B finalist predicted no better than skip | 0.995 | none | +83.9 |
+| Coded twin of the P skip vector left to the search | 1.003 | C U +0.57 | +20.6 |
+
+Sets that joined several of them saved 3% to 5% of the time. At an interval of 250 each of these sets had at least one plane over 0.5%; the closest lost 0.70% on A's V and coded one clip of scrolling text 5% larger, as the mean over the four QPs.
 
 ### Two streams that Apple's software decoder misreads
 

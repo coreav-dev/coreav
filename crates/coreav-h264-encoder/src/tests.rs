@@ -2702,7 +2702,7 @@ fn a_flash_over_a_pan_is_predicted_from_where_the_last_one_was() {
 #[test]
 fn a_flash_too_large_as_a_reference_picture_is_a_b_picture() {
     let kept = unit_size(&flashing(&[3, 8], 18, 32, UNCAPPED)[9][3]);
-    let calls = flashing(&[3, 8], 18, 32, (8, kept - 7));
+    let calls = flashing(&[3, 8], 18, 32, (8, kept - 10));
     // The groups are those of a flash that did not repeat.
     assert_eq!(presentations(&calls[8]), []);
     assert_eq!(presentations(&calls[9]), [6, 5]);
