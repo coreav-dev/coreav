@@ -59,11 +59,13 @@ def rebrand(path):
     path.write_bytes(struct.pack('>I', len(ftyp) + 4) + ftyp + moved[size:])
 
 
-def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
+def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None, changed=None):
     """Runs one native command with the candidate and the base binary and
-    compares the MP4 files: whole bytes, or, when the encoder's own output
-    changed, `facts` of each file that exclude the coded H.264 samples. The
-    base's file is compared with FFmpeg's brands (`rebrand`)."""
+    compares the MP4 files: whole bytes, or `facts` of each file that exclude
+    the coded H.264 samples. With `changed`, the facts are enough only when it
+    says that the encoder codes the pictures of this output differently. The
+    base's file is compared with FFmpeg's brands (`rebrand`). Returns whether
+    the facts were compared."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -72,11 +74,14 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups, fact
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
     rebrand(previous)
+    if facts is not None and changed is not None and not changed(output):
+        facts = None
     if facts is None:
         same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
     else:
         same(facts(output), facts(previous), f'actual-base/{group}/{label}/MP4 container facts')
     groups.setdefault(group, []).append(label)
+    return facts is not None
 
 
 CODED_SAMPLE_FIELDS = {'format': {'filename', 'size', 'bit_rate'},
@@ -218,10 +223,37 @@ def mp4_structure(data):
     return tree(0, len(data), False)
 
 
+def beside_pictures(path):
+    """The NAL units other than slices in the video samples of an MP4 file.
+    Refuses a file with `mdat` bytes that belong to no sample."""
+    data = Path(path).read_bytes()
+    samples = [(track['handler'] == 'vide', at, at + size) for track in track_boxes.read_movie(path)['tracks']
+               for at, size in zip(track['samples']['offsets'], track['samples']['sizes'])]
+    for kind, at, stop in track_boxes.boxes(data):
+        if kind != b'mdat':
+            continue
+        for start, end in sorted((start, end) for _, start, end in samples if at <= start < stop):
+            if start > at:
+                break
+            at = max(at, end)
+        same(at, stop, f'{Path(path).name}: end of the samples in mdat')
+    units = []
+    for number, (_, at, stop) in enumerate(sample for sample in samples if sample[0]):
+        while at < stop:
+            end = at + 4 + track_boxes.u32(data, at)
+            if data[at + 4] & 31 not in (1, 5):
+                units.append((number, data[at + 4:end]))
+            at = end
+        same(at, stop, f'{Path(path).name}: end of the NAL units of video sample {number}')
+    return units
+
+
 def native_facts(ffprobe, path):
-    """The MP4 structure and what ffprobe reports of a native file, both
-    without what the coded H.264 samples decide."""
-    return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path))
+    """The MP4 structure, what ffprobe reports of a native file and what its
+    video samples hold beside slices, without what the coded H.264 samples
+    decide."""
+    return dict(structure=mp4_structure(Path(path).read_bytes()), probe=container_facts(ffprobe, path),
+                beside=beside_pictures(path))
 
 
 def clock_facts(ffprobe, path):
@@ -488,33 +520,41 @@ def output_positions(units):
     return positions
 
 
-def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
-    """The coded pictures of a native MP4 against the same head's encoder
-    driver on the decoded source, at the command's rate, with deblocking and
-    the native IDR interval of 250. Each sample's presentation time must be
-    the one at the output position its picture order count gives. Returns
-    the driver's reconstruction."""
+def driver_stream(driver, ffmpeg, ffprobe, command, output, cache):
+    """The stream and the reconstruction of an encoder driver on the decoded
+    source of a native command, at the command's rate and with as many
+    pictures as its output holds, with deblocking and the native IDR interval
+    of 250."""
     command = [str(part) for part in command]
     source = Path(command[command.index('-i') + 1])
     stream, = json.loads(run([ffprobe, '-v', 'error', '-select_streams', 'v:0', '-show_entries',
                               'stream=width,height', '-count_packets', '-show_entries', 'stream=nb_read_packets',
                               '-of', 'json', output]).stdout)['streams']
     width, height, frames = stream['width'], stream['height'], int(stream['nb_read_packets'])
-    key = (source, rate_argument(command), width, height, frames)
+    key = (driver, source, rate_argument(command), width, height, frames)
     if key not in cache:
-        prefix = output.with_name(f'{output.name}.same-head')
+        prefix = output.with_name(f'{output.name}.driver-{len(cache)}')
         raw = prefix.with_suffix('.source.yuv')
         run([ffmpeg, '-v', 'error', '-y', '-i', source, '-map', '0:v:0', '-an', '-fps_mode', 'passthrough',
              '-frames:v', frames, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
         same(raw.stat().st_size, frames * width * height * 3 // 2, f'{output.name}: decoded source pictures')
         reference, reconstruction = prefix.with_suffix('.h264'), prefix.with_suffix('.recon.yuv')
-        run([driver, width, height, key[1], frames, raw, reference, reconstruction,
+        run([driver, width, height, key[2], frames, raw, reference, reconstruction,
              prefix.with_suffix('.own.yuv'), 'true', 250])
-        cache[key] = (coded_pictures(annexb_units(reference.read_bytes())), reconstruction)
+        cache[key] = (reference.read_bytes(), reconstruction)
+    return cache[key]
+
+
+def same_head_pictures(driver, ffmpeg, ffprobe, command, output, cache):
+    """The coded pictures of a native MP4 against the same head's encoder
+    driver (`driver_stream`). Each sample's presentation time must be the one
+    at the output position its picture order count gives. Returns the driver's
+    reconstruction."""
+    stream, reconstruction = driver_stream(driver, ffmpeg, ffprobe, command, output, cache)
+    pictures = coded_pictures(annexb_units(stream))
     elementary = output.with_name(f'{output.name}.stored.h264')
     run([ffmpeg, '-v', 'error', '-y', '-i', output, '-map', '0:v:0', '-c:v', 'copy', '-an',
          '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', elementary])
-    pictures, reconstruction = cache[key]
     stored = coded_pictures(annexb_units(elementary.read_bytes()))
     same([n for n in stored if n[0] & 31 != 8], [n for n in pictures if n[0] & 31 != 8],
          f'{output.name}: same-head coded slices')
@@ -886,7 +926,7 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
         axes.append((label, path, rate, ['-c:a', 'copy', '-fps_mode', 'passthrough']))
     axes.append(('mapped-audio-copy', audio_sources[0][1], Fraction(30),
                  ['-map', '0:v:0', '-map', '0:a:0', '-c:a', 'copy', '-fps_mode', 'passthrough']))
-    own_clock = {mkv_source: lambda path: clock_facts(tools.ffprobe, path)}
+    own_clock = {mkv_source: lambda path: dict(clock_facts(tools.ffprobe, path), beside=beside_pictures(path))}
     for label, path, rate, extra in axes:
         command = ['-i', path, '-c:v:0', 'libx264', *extra, root / f'axis-{label}.mp4']
         native(command, 'source-audio-selection', label, own_clock.get(path))
@@ -1050,7 +1090,7 @@ def verify(args):
     baseline_groups = {}
     encoder_changed = encoder_output_changed(args.driver, args.baseline_driver, root / 'encoder-identity')
     facts = (lambda path: native_facts(tools.ffprobe, path)) if encoder_changed else None
-    anchors = {}
+    anchors, base_streams, fact_cases = {}, {}, {}
 
     reshapes = []
 
@@ -1072,9 +1112,16 @@ def verify(args):
                  'one changed bit in the parameter sets')
         return found
 
+    def pictures_changed(command, output):
+        streams = [driver_stream(driver, tools.ffmpeg, tools.ffprobe, command, output, cache)[0]
+                   for driver, cache in ((args.driver, anchors), (args.baseline_driver, base_streams))]
+        return streams[0] != streams[1]
+
     def native(command, group, label, clock=None):
-        native_pair(args.candidate, args.baseline_native, command, env=native_only,
-                    group=group, label=label, groups=baseline_groups, facts=clock or facts)
+        if native_pair(args.candidate, args.baseline_native, command, env=native_only,
+                       group=group, label=label, groups=baseline_groups, facts=clock or facts,
+                       changed=None if clock else lambda output: pictures_changed(command, output)):
+            fact_cases.setdefault(group, []).append(label)
         if encoder_changed:
             same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
 
@@ -1510,8 +1557,8 @@ def verify(args):
                    encoder_output_changed=encoder_changed,
                    same_head_picture_references=len(anchors),
                    cavlc_fallback=dict(crf=fallback_crf, slices=fallback_slices), size_cap=size_cap,
-                   **{'actual_base_mp4_container_facts' if encoder_changed else 'actual_base_mp4_whole_bytes':
-                      byte_groups(baseline_groups)},
+                   actual_base_mp4=byte_groups(baseline_groups),
+                   actual_base_mp4_container_facts=byte_groups(fact_cases),
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
@@ -1524,8 +1571,8 @@ def verify(args):
                    native_matroska=matroska_rows,
                    ordinary_matroska_opus_edit=ordinary_opus_edit)
     (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 '
-          f'{"container-fact" if encoder_changed else "byte"} cases, '
+    print(f'native CLI: {sum(map(len, baseline_groups.values()))} actual-base MP4 cases, '
+          f'{sum(map(len, fact_cases.values()))} of them by container facts, '
           f'{sum(map(len, unchanged_groups.values()))} default/unselected/external byte cases, '
           f'{len(matroska_rows)} native Matroska cases; named groups in summary.json')
 
