@@ -728,6 +728,19 @@ pub(super) fn write(
     result
 }
 
+/// Whether the header of this MP4 track states a turn or half turn by itself.
+fn track_is_turned(source: &mut BufferedSource<FileSource>, stream: usize) -> bool {
+    coreav_isobmff::probe(
+        source,
+        &coreav_isobmff::Limits::default(),
+        &coreav_isobmff::Allowlist::listing(),
+    )
+    .is_ok_and(|movie| {
+        let track = movie.tracks.iter().find(|t| t.stream_index == stream);
+        track.is_some_and(|t| t.rotation.is_some_and(|turn| turn != 0))
+    })
+}
+
 /// The end of a command that writes images to a pipe, whose first byte decides
 /// who writes them all: until it is `started`, FFmpeg can still write the
 /// whole pipe, and from then on it must not write to it.
@@ -787,6 +800,15 @@ fn decode(
     if raw_rgb(command).is_some() && video.orientation.is_none() && !command.noautorotate {
         return Err(unsupported(
             "raw RGB from video shown at an angle that is not a quarter turn",
+        ));
+    }
+    if command.muxer == Muxer::Yuv4mpeg
+        && video.orientation.is_none()
+        && !command.noautorotate
+        && track_is_turned(&mut source, stream)
+    {
+        return Err(unsupported(
+            "YUV4MPEG from a turned track in a movie shown at another angle",
         ));
     }
     if command.muxer == Muxer::Yuv4mpeg

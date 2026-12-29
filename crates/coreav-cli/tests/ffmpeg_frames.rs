@@ -2497,6 +2497,14 @@ fn raw_colours_at_other_angles_are_left_to_the_fallback() {
     for input in inputs {
         f.input = input;
         check_left_to_ffmpeg(&f, &rgb);
+        let y4m = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg", "-y", "-i"])
+            .arg(&f.input)
+            .arg(f.dir.join("angle.y4m"))
+            .output()
+            .unwrap();
+        let expected = if f.input.ends_with("movie.mp4") { 4 } else { 0 };
+        assert_eq!(y4m.status.code(), Some(expected), "{}", f.input.display());
         // The samples as they are stored need no turn.
         let stored = [&rgb[..], &["-frames:v", "1"]].concat();
         let native = Command::new(env!("CARGO_BIN_EXE_coreav"))

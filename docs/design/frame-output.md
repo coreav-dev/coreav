@@ -108,7 +108,7 @@ Some differences from FFmpeg remain:
 - When every frame of a file is in fragments, FFmpeg also shows the frames that lie wholly before the start of the edit list, for example the 5 frames before a copy that was cut 5 frames after a keyframe. The edit list leaves them out (ISO/IEC 14496-12 8.6.6), as FFmpeg does itself in a file without fragments, and CoreAV doesn't write them.
 - In a damaged file the two decoders can recover different frames.
 - When the matrix or the range changes within the video, raw video in the decoded format keeps each frame's samples. FFmpeg converts later frames to the first matrix and range.
-- Images and raw video in the decoded format aren't turned where the file asks for an angle other than a quarter turn. FFmpeg turns them with its `rotate` filter. Nor do they follow an H.264 or HEVC display orientation message, which FFmpeg does.
+- Images and raw video in the decoded format aren't turned where the file asks for an angle other than a quarter turn. FFmpeg turns them with its `rotate` filter. Raw RGB goes to the fallback there, and so does YUV4MPEG2 when the track header alone states a quarter turn. Nor do they follow an H.264 or HEVC display orientation message, which FFmpeg does.
 - A movie matrix of zeros beside a turned track leaves the track's turn. FFmpeg multiplies by it and shows the pictures as stored.
 
 ## RGB values
