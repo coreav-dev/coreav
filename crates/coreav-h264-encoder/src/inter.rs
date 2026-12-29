@@ -2053,6 +2053,8 @@ impl Search<'_> {
             let rank = |plan: &Option<Plan>| plan.as_ref().map_or(u64::MAX >> 16, |plan| plan.rank);
             if limit == 0
                 || !quiet_enough(rank(whole), super::lab().GH, self.decision.qp)
+                || super::lab().HC > 0
+                    && !(slots.best().is_some() && self.muted(motions, super::lab().HC)?)
                 || rank(horizontal).min(rank(vertical)) * 100 < rank(whole) * limit
             {
                 *split = self.propose(
@@ -2147,6 +2149,16 @@ impl Search<'_> {
         } else {
             IntraScope::Quick(rank.filter(|_| slots.best().is_some()))
         })
+    }
+
+    /// Whether the skip prediction misses neither chroma plane by much.
+    fn muted(&self, motions: &Motions, times: u64) -> Result<bool> {
+        for (tile, source) in motions.skip.1.iter().zip(self.decision.csources) {
+            if tile.satd(source, 0, 0, 8)? > (SPLIT_SATD / 4 * times) << (self.decision.qp / 6) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Evaluates `inter` exactly into the trial slot and keeps it when it
@@ -2522,7 +2534,10 @@ impl Search<'_> {
             });
         }
         let whole_rank = plans.iter().flatten().map(|plan| plan.rank).min();
-        let skipped = if super::lab().HB == 1 && motion::admitted(self.previous, 8) {
+        let skipped = if super::lab().HB == 1
+            && motion::admitted(self.previous, 8)
+            && (super::lab().BC == 0 || self.muted(motions, super::lab().BC)?)
+        {
             motions.skip.0.satd(self.decision.source, 0, 0, 16)?
         } else {
             u64::MAX
