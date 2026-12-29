@@ -315,6 +315,22 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
     oracle(dir, &scaled("theirs.mp4"));
     assert!(encode(dir, &scaled("ours.mp4")).status.success());
     assert_eq!(stated(dir, "ours.mp4"), stated(dir, "theirs.mp4"));
+    // The encoder that no option names, also with the size before the turn.
+    for options in [&[][..], &["-s", "64x48"]] {
+        let args = |out| [&["-i", "in.mp4"], options, &[out]].concat();
+        oracle(dir, &args("theirs.mp4"));
+        let done = encode(dir, &args("ours.mp4"));
+        assert!(
+            done.status.success(),
+            "{options:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        assert_eq!(
+            stated(dir, "ours.mp4"),
+            stated(dir, "theirs.mp4"),
+            "{options:?}"
+        );
+    }
 }
 
 #[test]
@@ -331,6 +347,14 @@ fn encodes_leave_other_angles_of_the_track_to_the_fallback() {
         std::fs::write(dir.join("in.mp4"), turned(&source, track, movie)).unwrap();
         let done = encode(dir, &["-i", "in.mp4", "-c:v", "libx264", "out.mp4"]);
         assert_eq!(done.status.code(), Some(4), "{track:?}, {movie:?}");
+        assert!(!dir.join("out.mp4").exists());
+    }
+    for (matrix, option) in [(TURN_30, None), (MIRROR, Some("-noautorotate"))] {
+        std::fs::write(dir.join("in.mp4"), turned(&source, matrix, IDENTITY_MATRIX)).unwrap();
+        oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
+        let mut args: Vec<&str> = option.into_iter().collect();
+        args.extend(["-i", "in.mkv", "-c:v", "libx264", "out.mp4"]);
+        assert_eq!(encode(dir, &args).status.code(), Some(4), "{args:?}");
         assert!(!dir.join("out.mp4").exists());
     }
 }

@@ -306,6 +306,9 @@ mod tests {
             }
         }
         assert_eq!(read(0, 3 * ONE, -ONE, 0), "transpose=1");
+        // Each axis is taken without its scale: a third of a degree here.
+        assert_eq!(read(ONE, 10 * 381, -381, 10 * ONE), "null");
+        assert_eq!(read(10 * ONE, 381, 10 * -381, ONE), "null");
         for (a, b, c, d) in [(0, 0, 0, 0), (0, ONE, 0, ONE), (ONE, 0, -ONE, 0)] {
             assert_eq!(read(a, b, c, d), "null");
         }

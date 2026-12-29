@@ -708,6 +708,39 @@ fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
         }
     }
     assert_eq!(seen.len(), 8, "each orientation gives other samples");
+
+    // The roll of an equirectangular projection turns the viewer.
+    let mirrored = std::fs::read(f.dir.join("transpose-matroska.mkv")).unwrap();
+    let yaw = [&[0x76, 0x73, 0x88][..], &180_f64.to_be_bytes()].concat();
+    let at = (0..mirrored.len() - yaw.len())
+        .find(|at| mirrored[*at..].starts_with(&yaw))
+        .unwrap();
+    let mut sphere = mirrored;
+    // ProjectionType 1, then a Void element in the rest of the yaw's place.
+    sphere[at..at + yaw.len()].copy_from_slice(&[0x76, 0x71, 0x81, 1, 0xEC, 0x85, 0, 0, 0, 0, 0]);
+    f.input = f.dir.join("sphere.mkv");
+    std::fs::write(&f.input, sphere).unwrap();
+    assert!(f.decode("sphere.mkv", "yuv420p") == stored);
+    assert!(f.success(&["-f", "rawvideo"], "-") == stored, "a sphere");
+
+    let wide = f.dir.join("wide.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(f.dir.join("input.mp4"))
+            .args(["-vf", "setsar=4/3", "-c:v", "libx264"])
+            .arg(&wide),
+    );
+    let wide = placed(
+        &std::fs::read(wide).unwrap(),
+        matrix(TURN_90),
+        matrix(UPRIGHT),
+    );
+    f.input = f.dir.join("wide-90.mp4");
+    std::fs::write(&f.input, wide).unwrap();
+    f.success(&[], "wide.y4m");
+    let shape = &f.fields("wide.y4m")["streams"][0]["sample_aspect_ratio"];
+    assert_eq!(shape, "3:4");
 }
 
 fn input_is_track_alone(label: &str) -> bool {
