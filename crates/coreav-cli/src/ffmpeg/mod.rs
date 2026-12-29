@@ -2066,14 +2066,12 @@ fn transcode_job(
         match sizes(report, *video).position(|stated| Some(stated) == asked) {
             Some(0) => {
                 asked_size = asked;
-                let coded = report.coded_sizes.iter().find(|(i, _)| i == video);
+                let mut stated = report.other_sizes.iter();
+                let coded = stated.any(|(i, _, coded)| i == video && *coded);
                 let shown = report.streams.get(*video).and_then(picture);
                 // HLS encodes keep the size of the frames.
-                frame_size = asked.filter(|size| {
-                    !command.encoding.exact_rate
-                        && coded.is_some_and(|(_, coded)| coded == size)
-                        && shown != asked
-                });
+                frame_size =
+                    asked.filter(|_| !command.encoding.exact_rate && coded && shown != asked);
             }
             Some(_) => frame_size = asked,
             None => {
@@ -2271,9 +2269,9 @@ fn picture(video: &Stream) -> Option<(u32, u32)> {
 /// last. The decoded picture can have another size than the reported one, so
 /// an `-s` that repeats only that one is checked against the frames.
 fn sizes(report: &Report, index: usize) -> impl Iterator<Item = (u32, u32)> + '_ {
-    let other = report.other_sizes.iter().filter(move |(i, _)| *i == index);
+    let other = report.other_sizes.iter().filter(move |(i, ..)| *i == index);
     let shown = report.streams.get(index).and_then(picture);
-    other.map(|(_, size)| *size).chain(shown)
+    other.map(|(_, size, _)| *size).chain(shown)
 }
 
 /// The pixel shape as `ffprobe` gives it, from the container or the stream.
@@ -4382,7 +4380,6 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
-            coded_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             printed: None,
@@ -4448,7 +4445,6 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
-            coded_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             printed: None,

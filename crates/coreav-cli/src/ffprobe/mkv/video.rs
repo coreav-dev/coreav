@@ -26,8 +26,8 @@ pub struct Params {
     pub size: Option<(u32, u32)>,
     /// The picture size before that crop (H.265).
     pub coded: Option<(u32, u32)>,
-    /// The picture size before that crop (H.264).
-    pub whole: Option<(u32, u32)>,
+    /// Whether a crop makes the picture smaller (H.264).
+    pub cropped: bool,
     /// Whether the crop keeps the top left corner (H.264).
     pub corner: bool,
     /// `aspect_ratio_idc` resolved to a sample aspect ratio, when stored.
@@ -356,7 +356,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
     let height_mbs = height_units.checked_mul(if p.frame_mbs_only { 1 } else { 2 })?;
     let mut width = width_mbs.checked_mul(16)?;
     let mut height = height_mbs.checked_mul(16)?;
-    p.whole = Some((width, height));
+    let whole = (width, height);
     p.corner = true;
     if bits.flag()? {
         let (l, r, t, b) = (bits.ue()?, bits.ue()?, bits.ue()?, bits.ue()?);
@@ -371,6 +371,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Params> {
         height = height.checked_sub(t.checked_add(b)?.checked_mul(cy)?)?;
     }
     p.size = Some((width, height));
+    p.cropped = whole != (width, height);
     if !bits.flag()? {
         return Some(p);
     }
