@@ -281,6 +281,7 @@
     "a_map_selects_by_the_tags_that_a_long_one_leaves",
     "a_matroska_file_made_from_mp4_encodes_natively_as_the_mp4_does",
     "a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does",
+    "a_shape_that_only_the_stream_states_survives_a_copy_through_matroska",
     "a_subtitle_before_zero_does_not_move_the_copied_video",
     "aac_copy_keeps_interior_samples_when_the_container_clock_shortens_a_packet",
     "an_encode_drops_what_the_source_says_of_its_own_encoding",

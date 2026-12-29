@@ -1256,6 +1256,40 @@ fn a_copy_to_mp4_states_the_pixel_shape_as_the_oracle_does() {
     }
 }
 
+/// Neither the `pasp` nor the track header of the MP4 file states the shape.
+#[test]
+fn a_shape_that_only_the_stream_states_survives_a_copy_through_matroska() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("stream-shape");
+    let input = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=s=176x144:r=25:d=0.08")
+        .args(["-vf", "setsar=4/3", "-c:v", "libx264"])
+        .arg(&input));
+    let mut bytes = std::fs::read(&input).unwrap();
+    let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|at| at == kind).unwrap();
+    let pasp = find(&bytes, b"pasp");
+    bytes[pasp..pasp + 4].copy_from_slice(b"free");
+    let size = find(&bytes, b"tkhd") + 80;
+    bytes[size..size + 4].copy_from_slice(&(176_u32 << 16).to_be_bytes());
+    bytes[size + 4..size + 8].copy_from_slice(&(144_u32 << 16).to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    let (matroska, back) = (dir.join("copy.mkv"), dir.join("back.mp4"));
+    success(core(&input, &matroska, &["-c", "copy"], &ffmpeg, true));
+    success(core(&matroska, &back, &["-c", "copy"], &ffmpeg, true));
+    for file in [&input, &matroska, &back] {
+        let shape = run(Command::new(&ffprobe)
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .arg("stream=sample_aspect_ratio")
+            .arg(file));
+        let shape = String::from_utf8_lossy(&shape);
+        assert_eq!(shape.trim(), "4:3", "{}", file.display());
+    }
+}
+
 #[test]
 fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does() {
     let Some((ffmpeg, ffprobe)) = tools() else {
