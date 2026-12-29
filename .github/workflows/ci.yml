@@ -328,6 +328,7 @@ jobs:
           cargo clippy -p coreav-cli --no-default-features --features cli,native-av1 --all-targets -- -D warnings
           cargo clippy -p coreav-decode-oracle --features native-vp9,native-h264,native-av1 --all-targets -- -D warnings
           cargo test -p coreav-cli --no-default-features --features cli,native-av1 --lib threads_reach_the_av1_decoder
+          cargo test -p coreav-cli --no-default-features --features cli,native-h264,native-vp9,native-av1,native-hevc --lib of_a_native_decoder
           cargo test -p coreav-backend-libopus --features libopus
           cargo test -p coreav-worker --features libopus
       # CoreAV's own Opus encoder, an opt-in feature
@@ -1474,7 +1475,7 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_gop --test ffmpeg_matroska_rate --test ffmpeg_mp3_mp4 --test ffmpeg_several_outputs \
+            --test ffmpeg_encode_limits --test ffmpeg_encode_seek --test ffmpeg_gop --test ffmpeg_matroska_rate --test ffmpeg_mp3_mp4 --test ffmpeg_mp3_pipe --test ffmpeg_several_outputs \
             --test ffmpeg_pcm_mp4_video --test ffmpeg_hls --test ffmpeg_null --test ffmpeg_raw_video --target-dir target/fallback
       - name: Identity audio options run without whole-command fallback
         env:
@@ -1482,7 +1483,7 @@ jobs:
           COREAV_FFMPEG: ${{ runner.temp }}/coreav-oracle-bin/ffmpeg
         run: |
           cargo test --locked --release -p coreav-cli --features native-h264,aac,libopus \
-            --test ffmpeg_audio_options --test ffmpeg_audio_gaps --test ffmpeg_late_audio --test ffmpeg_inputs \
+            --test ffmpeg_audio_options --test ffmpeg_audio_gaps --test ffmpeg_chapters --test ffmpeg_late_audio --test ffmpeg_inputs \
             --test ffmpeg_ogg --test ffmpeg_opus_matroska --test ffmpeg_strict \
             --test ffmpeg_copied_video --test ffmpeg_flv --test ffmpeg_matroska --test ffmpeg_pcm_mp4 --test fallback \
             --target-dir target/fallback

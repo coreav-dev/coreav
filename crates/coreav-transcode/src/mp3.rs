@@ -8,6 +8,9 @@ use std::ops::Range;
 
 use coreav_audio::mp3::{Header, Version};
 use coreav_isobmff::Source;
+use coreav_isobmff_write::mkv_output::SourceChapter;
+
+use crate::pipeline::Error;
 
 /// The decoder's filterbank delay plus its one-sample alignment.
 pub const DECODER_DELAY: u32 = 529;
@@ -27,6 +30,17 @@ pub enum Mode {
     Constant(Option<u32>),
     /// Variable bit rate quality from 0 (highest) to 9.
     Quality(f32),
+}
+
+impl Mode {
+    /// The constant bit rate asked for, once a quality is one of the encoder's.
+    pub(crate) fn bitrate(self) -> Result<Option<u32>, Error> {
+        match self {
+            Self::Constant(rate) => Ok(rate),
+            Self::Quality(q) if q.is_finite() && (0.0..=9.0).contains(&q) => Ok(None),
+            Self::Quality(_) => Err(Error::Unsupported("MP3 quality outside 0 to 9".into())),
+        }
+    }
 }
 
 /// One source audio stream encoded to MP3 by the operator's FFmpeg.
@@ -247,11 +261,7 @@ pub fn read_output<S: Source>(
     expected: &Expected,
     limits: &coreav_mkv::Limits,
 ) -> Result<Output, ReadError> {
-    let frame_samples = if expected.sample_rate >= 32_000 {
-        1152
-    } else {
-        576
-    };
+    let frame_samples = frame_samples(expected.sample_rate);
     if !takes_rate(expected.sample_rate)
         || !matches!(expected.channels, 1 | 2)
         || expected.samples <= u64::from(expected.guard)
@@ -264,55 +274,27 @@ pub fn read_output<S: Source>(
     if length > most_bytes(expected.samples) {
         return Err(refused("output exceeds its submitted PCM bound"));
     }
-    let mut header = [0u8; 10];
+    let mut header = [0u8; ID3_HEADER];
     source
         .read_exact_at(0, &mut header)
         .map_err(|e| refused(e.to_string()))?;
-    if header.get(..6) != Some(b"ID3\x04\0\0") {
-        return Err(refused("not an unflagged ID3v2.4 header"));
-    }
-    let size = read_syncsafe(header.get(6..10).unwrap_or_default())?;
-    if !(10..=256).contains(&size) || u64::from(size) + 10 > length {
+    let size = metadata_size(&header)?;
+    if u64::from(size) + 10 > length {
         return Err(refused("invalid encoder metadata size"));
     }
     let mut metadata = vec![0; usize::try_from(size).map_err(|_| refused("ID3 size overflow"))?];
     source
         .read_exact_at(10, &mut metadata)
         .map_err(|e| refused(e.to_string()))?;
-    if metadata.get(..4) != Some(b"TSSE") || metadata.get(8..11) != Some(&[0, 0, 3]) {
-        return Err(refused("not the encoder software text frame"));
-    }
-    let text_size = usize::try_from(read_syncsafe(metadata.get(4..8).unwrap_or_default())?)
-        .map_err(|_| refused("text size overflow"))?;
-    let end = 10usize
-        .checked_add(text_size)
-        .ok_or_else(|| refused("text size overflow"))?;
-    let software = metadata
-        .get(11..end)
-        .and_then(|bytes| bytes.strip_suffix(&[0]))
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .filter(|text| version(text, "Lavf"))
-        .ok_or_else(|| refused("no bounded encoder software identity"))?
-        .to_owned();
-    if !metadata
-        .get(end..)
-        .is_some_and(|bytes| bytes.iter().all(|&b| b == 0))
-    {
-        return Err(refused("unexpected encoder metadata"));
-    }
-    let count = expected
-        .samples
-        .checked_add(1152)
-        .map(|n| n / u64::from(frame_samples))
-        .ok_or_else(|| refused("sample count overflow"))?;
+    let software = metadata_software(&metadata)?;
+    let count = frame_count(expected.samples, expected.sample_rate);
     if count > limits.max_index_bytes / std::mem::size_of::<Frame>() as u64 {
         return Err(refused("frame index exceeds its limit"));
     }
     let mut frames = Vec::new();
     let mut offset = u64::from(size) + 10;
     let mut first = None;
-    let mut first_rate = None;
-    let mut variable = false;
+    let mut run = Run::new(expected.sample_rate, expected.channels, expected.variable);
     let mut music_crc = 0;
     let mut bytes = Vec::new();
     while offset < length {
@@ -323,44 +305,17 @@ pub fn read_output<S: Source>(
         source
             .read_exact_at(offset, &mut word)
             .map_err(|e| refused(e.to_string()))?;
-        let header = Header::parse(&word).map_err(|e| refused(e.to_string()))?;
-        let size = header
-            .frame_bytes()
-            .filter(|&n| (4..=MAX_FRAME_BYTES as usize).contains(&n))
-            .ok_or_else(|| refused("invalid frame size"))?;
-        if header.sample_rate != expected.sample_rate
-            || header.channels() != usize::from(expected.channels)
-            || header.samples() as u32 != frame_samples
-            || size as u64 > length - offset
-        {
+        let size = run.frame_bytes(word)?;
+        if size as u64 > length - offset {
             return Err(refused("a frame does not match its size, rate or channels"));
         }
-        variable |= first_rate.is_some_and(|rate| rate != header.bit_rate);
-        if !expected.variable && variable {
-            return Err(refused(
-                "different frame bit rates in a constant-rate encode",
-            ));
-        }
-        first_rate.get_or_insert(header.bit_rate);
         first.get_or_insert(u32::from_be_bytes(word));
         bytes.resize(size, 0);
         source
             .read_exact_at(offset, &mut bytes)
             .map_err(|e| refused(e.to_string()))?;
-        let side = match (header.version, header.channels()) {
-            (Version::Mpeg1, 1) => 17,
-            (Version::Mpeg1, _) => 32,
-            (_, 1) => 9,
-            _ => 17,
-        };
-        if frames.is_empty()
-            && bytes
-                .get(4 + side..8 + side)
-                .is_some_and(|tag| matches!(tag, b"Xing" | b"Info"))
-        {
-            return Err(refused(
-                "an unexpected information frame in the encoder pipe",
-            ));
+        if frames.is_empty() {
+            no_information(&bytes)?;
         }
         music_crc = crc(music_crc, &bytes);
         frames
@@ -387,11 +342,218 @@ pub fn read_output<S: Source>(
             software,
             delay: 576,
             padding: 576 + u32::from(expected.guard),
-            bit_rate: if expected.variable { None } else { first_rate },
-            variable,
+            bit_rate: if expected.variable {
+                None
+            } else {
+                run.first_rate
+            },
+            variable: run.varies,
             music_crc,
         },
     })
+}
+
+/// Bytes of an ID3v2.4 header.
+const ID3_HEADER: usize = 10;
+
+fn frame_samples(rate: u32) -> u32 {
+    if rate >= 32_000 { 1152 } else { 576 }
+}
+
+/// The frames libmp3lame makes of `samples`: the last one filled with
+/// silence, and 1,152 samples more for its delay.
+fn frame_count(samples: u64, rate: u32) -> u64 {
+    let frame = u64::from(frame_samples(rate));
+    if samples == 0 {
+        return 0;
+    }
+    samples.div_ceil(frame).saturating_add(1152 / frame)
+}
+
+/// The bytes of metadata after the encoder's ID3 `header`.
+fn metadata_size(header: &[u8]) -> Result<u32, ReadError> {
+    if header.get(..6) != Some(b"ID3\x04\0\0") {
+        return Err(refused("not an unflagged ID3v2.4 header"));
+    }
+    let size = read_syncsafe(header.get(6..ID3_HEADER).unwrap_or_default())?;
+    if !(10..=256).contains(&size) {
+        return Err(refused("invalid encoder metadata size"));
+    }
+    Ok(size)
+}
+
+/// The software the encoder's `metadata` names, which is all it may hold.
+fn metadata_software(metadata: &[u8]) -> Result<String, ReadError> {
+    if metadata.get(..4) != Some(b"TSSE") || metadata.get(8..11) != Some(&[0, 0, 3]) {
+        return Err(refused("not the encoder software text frame"));
+    }
+    let text_size = usize::try_from(read_syncsafe(metadata.get(4..8).unwrap_or_default())?)
+        .map_err(|_| refused("text size overflow"))?;
+    let end = 10usize
+        .checked_add(text_size)
+        .ok_or_else(|| refused("text size overflow"))?;
+    let software = metadata
+        .get(11..end)
+        .and_then(|bytes| bytes.strip_suffix(&[0]))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|text| version(text, "Lavf"))
+        .ok_or_else(|| refused("no bounded encoder software identity"))?
+        .to_owned();
+    if !metadata
+        .get(end..)
+        .is_some_and(|bytes| bytes.iter().all(|&b| b == 0))
+    {
+        return Err(refused("unexpected encoder metadata"));
+    }
+    Ok(software)
+}
+
+/// What every frame of one encode has in common.
+#[derive(Debug)]
+struct Run {
+    sample_rate: u32,
+    channels: u8,
+    /// Whether the frames may differ in bit rate.
+    variable: bool,
+    /// Whether they do.
+    varies: bool,
+    first_rate: Option<u32>,
+}
+
+impl Run {
+    fn new(sample_rate: u32, channels: u8, variable: bool) -> Self {
+        Self {
+            sample_rate,
+            channels,
+            variable,
+            varies: false,
+            first_rate: None,
+        }
+    }
+
+    /// The bytes of the next frame, which starts with `word`.
+    fn frame_bytes(&mut self, word: [u8; 4]) -> Result<usize, ReadError> {
+        let header = Header::parse(&word).map_err(|e| refused(e.to_string()))?;
+        let size = header
+            .frame_bytes()
+            .filter(|&n| (4..=MAX_FRAME_BYTES as usize).contains(&n))
+            .ok_or_else(|| refused("invalid frame size"))?;
+        if header.sample_rate != self.sample_rate
+            || header.channels() != usize::from(self.channels)
+            || header.samples() as u32 != frame_samples(self.sample_rate)
+        {
+            return Err(refused("a frame does not match its size, rate or channels"));
+        }
+        self.varies |= self.first_rate.is_some_and(|rate| rate != header.bit_rate);
+        if !self.variable && self.varies {
+            return Err(refused(
+                "different frame bit rates in a constant-rate encode",
+            ));
+        }
+        self.first_rate.get_or_insert(header.bit_rate);
+        Ok(size)
+    }
+}
+
+/// Refuses a first `frame` that is an information frame, not audio.
+fn no_information(frame: &[u8]) -> Result<(), ReadError> {
+    let header = Header::parse(frame).map_err(|e| refused(e.to_string()))?;
+    let side = match (header.version, header.channels()) {
+        (Version::Mpeg1, 1) => 17,
+        (Version::Mpeg1, _) => 32,
+        (_, 1) => 9,
+        _ => 17,
+    };
+    if frame
+        .get(4 + side..8 + side)
+        .is_some_and(|tag| matches!(tag, b"Xing" | b"Info"))
+    {
+        return Err(refused(
+            "an unexpected information frame in the encoder pipe",
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the encoder's output while it arrives, and passes on only its
+/// metadata and frames that are complete.
+#[derive(Debug)]
+pub struct FrameReader {
+    run: Run,
+    /// What does not yet make a complete metadata block or frame.
+    held: Vec<u8>,
+    named: bool,
+    frames: u64,
+}
+
+impl FrameReader {
+    /// For an encode at `sample_rate`, whose frames may differ in bit rate
+    /// when `variable`.
+    pub fn new(sample_rate: u32, channels: u8, variable: bool) -> Self {
+        Self {
+            run: Run::new(sample_rate, channels, variable),
+            held: Vec::new(),
+            named: false,
+            frames: 0,
+        }
+    }
+
+    /// Takes the next `bytes`; returns what they complete. `samples` is what
+    /// the encoder got so far.
+    pub fn push(&mut self, bytes: &[u8], samples: u64) -> Result<Vec<u8>, ReadError> {
+        self.held.extend_from_slice(bytes);
+        let most = frame_count(samples, self.run.sample_rate);
+        let mut done = 0;
+        while let Some(rest) = self.held.get(done..) {
+            let size = if !self.named {
+                let Some(header) = rest.get(..ID3_HEADER) else {
+                    break;
+                };
+                let size = usize::try_from(metadata_size(header)?)
+                    .map_err(|_| refused("ID3 size overflow"))?;
+                let Some(metadata) = rest.get(ID3_HEADER..ID3_HEADER + size) else {
+                    break;
+                };
+                metadata_software(metadata)?;
+                self.named = true;
+                ID3_HEADER + size
+            } else {
+                let Some(word) = rest.first_chunk::<4>() else {
+                    break;
+                };
+                if self.frames >= most {
+                    return Err(refused("frames after the submitted PCM"));
+                }
+                let size = self.run.frame_bytes(*word)?;
+                let Some(frame) = rest.get(..size) else {
+                    break;
+                };
+                if self.frames == 0 {
+                    no_information(frame)?;
+                }
+                self.frames += 1;
+                size
+            };
+            done += size;
+        }
+        Ok(self.held.drain(..done).collect())
+    }
+
+    /// Checks that the output ended with the last frame of `samples`.
+    pub fn finish(&self, samples: u64) -> Result<(), ReadError> {
+        if !self.named {
+            return Err(refused("no encoder metadata"));
+        }
+        if !self.held.is_empty() {
+            return Err(refused("an incomplete last frame"));
+        }
+        if self.frames != frame_count(samples, self.run.sample_rate) {
+            return Err(refused(
+                "the decoded sample total does not match the submitted PCM",
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn read_syncsafe(bytes: &[u8]) -> Result<u32, ReadError> {
@@ -427,7 +589,13 @@ fn crc(mut value: u16, bytes: &[u8]) -> u16 {
     value
 }
 
-pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>, ReadError> {
+/// The ID3v2.4 tag. The chapters are `CHAP` frames, which a `CTOC` frame lists
+/// (ID3v2 Chapter Frame Addendum 1.0) unless it can't count them.
+pub(crate) fn metadata(
+    info: &Info,
+    tags: &[(String, String)],
+    chapters: &[SourceChapter],
+) -> Result<Vec<u8>, ReadError> {
     let size = tags
         .iter()
         .try_fold(info.software.len() + 32, |sum, (key, value)| {
@@ -441,12 +609,67 @@ pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>
                 .ok_or_else(|| refused("ID3 metadata exceeds 128 MiB"))
         })?;
     let mut frames = Vec::with_capacity(size);
-    for (key, value) in tags
+    let tags = tags
         .iter()
         .filter(|(key, _)| !key.eq_ignore_ascii_case("encoder"))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .chain(std::iter::once(("encoder", info.software.as_str())))
-    {
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    let encoder = std::iter::once(("encoder", info.software.as_str()));
+    text_frames(&mut frames, tags.chain(encoder))?;
+    if let Some(count) = u8::try_from(chapters.len()).ok().filter(|n| *n > 0) {
+        // The only table, whose entries are in order.
+        let mut data = b"toc\0\x03".to_vec();
+        data.push(count);
+        for n in 0..count {
+            data.extend(format!("ch{n}\0").bytes());
+        }
+        frame(&mut frames, b"CTOC", &data)?;
+    }
+    for (n, chapter) in chapters.iter().enumerate() {
+        let mut data = format!("ch{n}\0").into_bytes();
+        for ns in [chapter.start_ns, chapter.end_ns] {
+            let ms = ns.saturating_add(500_000) / 1_000_000;
+            data.extend(u32::try_from(ms).unwrap_or(u32::MAX).to_be_bytes());
+        }
+        // No byte offsets: the times decide.
+        data.extend([0xff; 8]);
+        let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
+        // A text ends at its first NUL.
+        let text = |text: &'_ String| text.split('\0').next().unwrap_or_default().to_owned();
+        let tags: Vec<_> = chapter
+            .tags
+            .iter()
+            .chain(shared)
+            .map(|(key, value)| (text(key), text(value)))
+            .collect();
+        text_frames(
+            &mut data,
+            tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
+        frame(&mut frames, b"CHAP", &data)?;
+        if frames.len() > crate::audio::MAX_TAG_BYTES {
+            return Err(refused("ID3 metadata exceeds 128 MiB"));
+        }
+    }
+    frames.extend_from_slice(&[0; 10]);
+    let mut out = b"ID3\x04\0\0".to_vec();
+    out.extend_from_slice(&syncsafe(frames.len())?);
+    out.extend_from_slice(&frames);
+    Ok(out)
+}
+
+fn frame(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) -> Result<(), ReadError> {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&syncsafe(data.len())?);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+fn text_frames<'a>(
+    out: &mut Vec<u8>,
+    tags: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), ReadError> {
+    for (key, value) in tags {
         let id = match key.to_ascii_lowercase().as_str() {
             "title" => b"TIT2",
             "artist" => b"TPE1",
@@ -468,16 +691,9 @@ pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>
         }
         data.extend_from_slice(value.as_bytes());
         data.push(0);
-        frames.extend_from_slice(id);
-        frames.extend_from_slice(&syncsafe(data.len())?);
-        frames.extend_from_slice(&[0, 0]);
-        frames.extend_from_slice(&data);
+        frame(out, id, &data)?;
     }
-    frames.extend_from_slice(&[0; 10]);
-    let mut out = b"ID3\x04\0\0".to_vec();
-    out.extend_from_slice(&syncsafe(frames.len())?);
-    out.extend_from_slice(&frames);
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn info_frame(info: &Info, sizes: &[u32]) -> Result<Vec<u8>, ReadError> {
@@ -581,7 +797,7 @@ pub(crate) mod tests {
             variable: false,
             music_crc: 0,
         };
-        let mut out = metadata(&info, &[]).unwrap();
+        let mut out = metadata(&info, &[], &[]).unwrap();
         for frame in frames {
             out.extend_from_slice(frame);
         }
@@ -610,6 +826,51 @@ pub(crate) mod tests {
             &expected,
             &coreav_mkv::Limits::default(),
         )
+    }
+
+    #[test]
+    fn frames_pass_on_only_whole_and_checked_however_they_arrive() {
+        let whole = fixture(&[frame(), frame()]);
+        let read = |bytes: &[u8], part: usize, samples: u64| {
+            let mut reader = FrameReader::new(48_000, 1, false);
+            let mut passed = Vec::new();
+            for part in bytes.chunks(part) {
+                passed.extend(reader.push(part, samples)?);
+                let frames = passed.len().saturating_sub(whole.len() - 2 * 192);
+                assert_eq!(frames % 192, 0);
+            }
+            reader.finish(samples).map(|()| passed)
+        };
+        for part in [1, 7, 191, 193, 1000] {
+            assert_eq!(read(&whole, part, 1).unwrap(), whole);
+            assert_eq!(read(&whole, part, 1152).unwrap(), whole);
+        }
+        let metadata = &whole[..whole.len() - 2 * 192];
+        assert_eq!(read(metadata, 9, 0).unwrap(), metadata);
+        let mut wrong_rate = whole.clone();
+        wrong_rate[metadata.len() + 192 + 2] = 0x50;
+        let mut wrong_bit_rate = whole.clone();
+        wrong_bit_rate[metadata.len() + 192 + 2] = 0x64;
+        wrong_bit_rate.extend_from_slice(&[0; 32]);
+        let mut other_metadata = whole.clone();
+        other_metadata[10] = b'X';
+        let mut information = whole.clone();
+        information[metadata.len() + 21..metadata.len() + 25].copy_from_slice(b"Info");
+        for (bytes, samples, says) in [
+            (&whole[..whole.len() - 1], 1152, "incomplete last frame"),
+            (&whole[..whole.len() - 192], 1152, "does not match"),
+            (&whole[..], 1153, "does not match"),
+            (&whole[..], 0, "frames after"),
+            (&whole[1..], 1152, "ID3v2.4"),
+            (&whole[..9], 1152, "no encoder metadata"),
+            (&other_metadata, 1152, "software text frame"),
+            (&wrong_rate, 1152, "rate or channels"),
+            (&wrong_bit_rate, 1152, "different frame bit rates"),
+            (&information, 1152, "information frame"),
+        ] {
+            let error = read(bytes, 50, samples).unwrap_err().to_string();
+            assert!(error.contains(says), "{says}: {error}");
+        }
     }
 
     #[test]
@@ -778,12 +1039,55 @@ pub(crate) mod tests {
                 ("title".into(), "A tone".into()),
                 ("custom".into(), "value".into()),
             ],
+            &[],
         )
         .unwrap();
         assert_eq!(&id3[..6], b"ID3\x04\0\0");
         assert!(id3.windows(4).any(|s| s == b"TIT2"));
         assert!(id3.windows(4).any(|s| s == b"TXXX"));
-        assert!(metadata(&output.info, &[("title".into(), "bad\0text".into())]).is_err());
+        assert!(metadata(&output.info, &[("title".into(), "bad\0text".into())], &[]).is_err());
         assert!(info_frame(&output.info, &[u32::MAX]).is_err());
+    }
+
+    /// The frames of the ID3v2 Chapter Frame Addendum 1.0.
+    #[test]
+    fn chapters_are_listed_in_a_table_that_can_count_them() {
+        let info = read(&fixture(&[frame(), frame()]), expected())
+            .unwrap()
+            .info;
+        let second = 1_000_000_000;
+        let chapter = |n: u64| SourceChapter {
+            id: n,
+            start_ns: n * second + 500_000,
+            end_ns: (n + 1) * second + 499_999,
+            tags: vec![("title".into(), format!("T{n}\0cut"))],
+            shared_tags: None,
+        };
+        let count = |bytes: &[u8], id: &[u8]| bytes.windows(4).filter(|w| *w == id).count();
+        let plain = metadata(&info, &[], &[]).unwrap();
+        assert_eq!((count(&plain, b"CTOC"), count(&plain, b"CHAP")), (0, 0));
+
+        let two = metadata(&info, &[], &[chapter(0), chapter(1)]).unwrap();
+        let frames = [
+            &b"CTOC\0\0\0\x0e\0\0toc\0\x03\x02ch0\0ch1\0"[..],
+            b"CHAP\0\0\0\x22\0\0ch0\0\0\0\0\x01\0\0\x03\xe8\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"TIT2\0\0\0\x04\0\0\x03T0\0",
+            b"CHAP\0\0\0\x22\0\0ch1\0\0\0\x03\xe9\0\0\x07\xd0\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"TIT2\0\0\0\x04\0\0\x03T1\0",
+            &[0; 10],
+        ]
+        .concat();
+        assert!(two.ends_with(&frames), "{two:02x?}");
+        let size = two[6..10]
+            .iter()
+            .fold(0, |size, b| size << 7 | usize::from(*b));
+        assert_eq!(size + 10, two.len());
+
+        for (chapters, tables) in [(255, 1), (256, 0), (300, 0)] {
+            let listed: Vec<_> = (0..chapters).map(chapter).collect();
+            let many = metadata(&info, &[], &listed).unwrap();
+            assert_eq!(count(&many, b"CTOC"), tables);
+            assert_eq!(count(&many, b"CHAP") as u64, chapters);
+        }
     }
 }

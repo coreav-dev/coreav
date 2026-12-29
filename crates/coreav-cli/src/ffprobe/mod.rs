@@ -398,8 +398,9 @@ pub struct Report {
     /// By stream index, a size that the file states for an H.264 or H.265
     /// picture and that can differ from the entries: the container's, or for
     /// H.264 in Matroska the parameter set's. An `-s` that repeats it is
-    /// taken as one that changes nothing. Never printed.
-    pub(crate) other_sizes: Vec<(usize, (u32, u32))>,
+    /// taken as one that changes nothing. Then whether it is the picture's size
+    /// before cropping. Never printed.
+    pub(crate) other_sizes: Vec<(usize, (u32, u32), bool)>,
     /// Each stream's time base, for the packets' times.
     pub time_bases: Vec<(i64, i64)>,
     /// The format's entries.
@@ -420,6 +421,8 @@ pub struct Report {
     /// The file has chapters that `chapters` leaves out for a limit, or lists
     /// with the shorter title of its Nero list.
     pub chapters_incomplete: bool,
+    /// The title of a chapter of an ISO file is not stored as valid UTF-8.
+    pub chapters_converted: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the
@@ -650,6 +653,10 @@ impl<S: Source> Unopened<S> {
     }
 }
 
+/// The bytes of a transport stream packet with parity. A stream cut within a
+/// packet has the next one before it.
+const LONGEST_TS_PACKET: u64 = 204;
+
 type Buffered<'a, S> = coreav_isobmff::BufferedSource<&'a mut S>;
 
 fn read<'a, S: Source>(
@@ -722,9 +729,19 @@ fn read<'a, S: Source>(
     if wanted(args::Container::Mpegts) {
         let limits = limits::mpegts(limits);
         match coreav_mpegts::detect(&mut buffered, &limits) {
-            Ok(_) => {
-                return ts::probe(buffered, size, name, limits)
-                    .map(|(report, packets)| (report, Unopened::Mpegts(packets)));
+            Ok((packet, start)) => {
+                let probed = ts::probe(buffered, size, name, limits);
+                // Sync bytes can be other data by chance: three far from the
+                // start in one of six files of a mebibyte or more, and the one
+                // or two that a file too short for three packets needs, each a
+                // `G`, in half of the short playlists and subtitle files.
+                let short = start.saturating_add(3 * packet.stride()) > size;
+                let chance =
+                    |failure: &Failure| (short || start >= LONGEST_TS_PACKET) && !failure.is_io();
+                if force.is_none() && probed.as_ref().err().is_some_and(chance) {
+                    return Err(Failure::Library(coreav_isobmff::Error::NotIsobmff));
+                }
+                return probed.map(|(report, packets)| (report, Unopened::Mpegts(packets)));
             }
             Err(coreav_mpegts::Error::Io(kind)) => {
                 return Err(Failure::Mpegts(coreav_mpegts::Error::Io(kind)));

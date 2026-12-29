@@ -4,9 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use coreav_decode::{BackendKind, ConfigKind, Decoder, Frame, Isolation, Packet};
+use coreav_decode::picture_pool::Pool;
+use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
@@ -14,6 +16,7 @@ use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source,
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 
 use super::args::{Command, Muxer, VideoEncoder};
+use super::in_order::InOrder;
 use super::pacing::{Pacer, Window, Writes};
 use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
@@ -709,6 +712,52 @@ pub(super) fn write(
     strict_safe: StrictSafe,
     capture: Option<&Path>,
 ) -> Result<serde_json::Value, Stop> {
+    let mut started = false;
+    let result = decode(
+        command,
+        stream,
+        encoder,
+        report,
+        strict_safe,
+        capture,
+        &mut started,
+    );
+    if command.muxer == Muxer::Image2Pipe {
+        return pipe_result(started, result);
+    }
+    result
+}
+
+/// The end of a command that writes images to a pipe, whose first byte decides
+/// who writes them all: until it is `started`, FFmpeg can still write the
+/// whole pipe, and from then on it must not write to it.
+fn pipe_result<T>(started: bool, result: Result<T, Stop>) -> Result<T, Stop> {
+    match result {
+        Err(Stop::Failed(failure)) if !started && !failure.is_strict_safe() => Err(
+            super::handed_over("images to a pipe that fail before any is written", &failure),
+        ),
+        Err(Stop::Refused(Refusal::NotNative(reason))) if started => Err(refused_late(reason)),
+        result => result,
+    }
+}
+
+/// A refusal that comes once output is written, as an error.
+fn refused_late(reason: super::NotNative) -> Stop {
+    decode_error(coreav_decode::Error::new(
+        coreav_decode::ErrorKind::InvalidData,
+        reason.message,
+    ))
+}
+
+fn decode(
+    command: &Command,
+    stream: usize,
+    encoder: VideoEncoder,
+    report: &Report,
+    strict_safe: StrictSafe,
+    capture: Option<&Path>,
+    started: &mut bool,
+) -> Result<serde_json::Value, Stop> {
     #[cfg(not(feature = "input-capture"))]
     if capture.is_some() {
         return Err(unsupported("image capture is not enabled in this build"));
@@ -814,20 +863,30 @@ pub(super) fn write(
         source = BufferedSource::new(file);
     }
     let this = std::env::current_exe().ok();
+    let image_pipe = command.muxer == Muxer::Image2Pipe;
     let threads = command
         .encoding
         .threads
         .as_deref()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let backends = crate::thumbnail::backends(this.as_deref(), threads, false, strict_safe);
+    let backends =
+        crate::thumbnail::backends(this.as_deref(), threads, false, image_pipe, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
+    let placed = if image_pipe {
+        choice.clone().placed(&video)?
+    } else {
+        None
+    };
     #[cfg(feature = "transcode")]
     raise_limits(
         &mut options.decode_limits,
         video.packets.len(),
         video.stream.width.zip(video.stream.height),
     );
+    if let Some(placed) = placed {
+        ends_in_time(&video, &placed, &options.decode_limits)?;
+    }
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
@@ -835,19 +894,7 @@ pub(super) fn write(
         &backends.list(),
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
-    // Its two numbers change places when the pictures are turned. Frames of
-    // another decoder stay whole, so that FFmpeg scales them.
-    let native = opened.decoder.info().backend == BackendKind::Native;
-    let asked = video
-        .stream
-        .width
-        .zip(video.stream.height)
-        .filter(|_| native)
-        .filter(|(w, h)| {
-            let size = command.encoding.size.as_deref();
-            size.is_some_and(|size| size == format!("{w}x{h}") || size == format!("{h}x{w}"))
-        });
-    let decoder = video.cut(&mut source, opened.decoder, asked);
+    let decoder = video.cut(&mut source, opened.decoder, None);
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
@@ -858,13 +905,66 @@ pub(super) fn write(
         choice,
         rate,
         last: None,
+        images: InOrder::new(
+            Image::encoded,
+            image_threads(command, encoder, capture.is_some()),
+            WAITING_IMAGES,
+        ),
+        pictures: Arc::default(),
+        times: VecDeque::new(),
+        written: None,
+        count: 0,
         header: None,
         shape: None,
         input_shape: None,
         continuous: None,
+        started,
+        held: Vec::new(),
+        waited: Duration::ZERO,
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
+    if let Err(stop) = give_frames(&video, &mut source, &mut decoder, &options, &mut run) {
+        let written = run.write_images(true);
+        run.kept_from_ffmpeg(written)?;
+        return Err(stop);
+    }
+    drop(decoder);
+    run.finish()?;
+    if command.muxer != Muxer::Image2 {
+        let empty = run.continuous.is_none() || (from.unsure.is_some() && run.choice.count == 0);
+        if command.muxer == Muxer::Yuv4mpeg && empty {
+            return Err(unsupported("YUV4MPEG output without a selected frame"));
+        }
+        if command.muxer == Muxer::Image2Pipe && run.choice.count == 0 {
+            return Err(unsupported("image2pipe output without an image"));
+        }
+        if command.muxer == Muxer::Image2Pipe {
+            run.start()?;
+        }
+        let output = match run.continuous.take() {
+            Some(output) => output,
+            None => Continuous::open(command)?,
+        };
+        output.finish()?;
+    }
+    let summary = serde_json::json!({"frames": run.choice.count});
+    #[cfg(feature = "input-capture")]
+    if let Some(capture) = run.capture.take() {
+        capture.finish()?;
+        return Ok(serde_json::json!({"frames": run.choice.count, "image_capture_stream": stream}));
+    }
+    Ok(summary)
+}
+
+/// Gives every frame of `video` that `run` needs to it.
+fn give_frames<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    decoder: &mut Decoding,
+    options: &ThumbnailOptions,
+    run: &mut Run<'_>,
+) -> Result<(), Stop> {
     let mut pending = decoder.queue(options.decode_limits.max_pending_bytes / 4);
     let mut progress = Instant::now();
     let mut unread = None;
@@ -878,7 +978,7 @@ pub(super) fn write(
             }
             match decoder.receive()? {
                 Some(frame) => {
-                    run.take(frame)?;
+                    decoder.give(run, frame)?;
                     queue.retire();
                     progress = Instant::now();
                 }
@@ -892,7 +992,7 @@ pub(super) fn write(
         if run.complete() {
             break;
         }
-        let read = video.read_packet(&mut source, index, options.decode_limits.max_packet_bytes);
+        let read = video.read_packet(source, index, options.decode_limits.max_packet_bytes);
         let data = match read {
             Ok(data) => data,
             Err(error) => {
@@ -918,7 +1018,7 @@ pub(super) fn write(
                 queue.retire();
             }
             progress = Instant::now();
-            run.take(frame)?;
+            decoder.give(run, frame)?;
             if run.complete() {
                 break;
             }
@@ -928,7 +1028,7 @@ pub(super) fn write(
         let Some(frame) = decoder.settled()? else {
             break;
         };
-        run.take(frame)?;
+        decoder.give(run, frame)?;
     }
     if !run.complete() {
         if let Some(stop) = unread {
@@ -936,32 +1036,13 @@ pub(super) fn write(
         }
         decoder.inner.send_eof().map_err(decode_error)?;
         while let Some(frame) = decoder.receive()? {
-            run.take(frame)?;
+            decoder.give(run, frame)?;
             if run.complete() {
                 break;
             }
         }
     }
-    drop(decoder);
-    run.finish()?;
-    if command.muxer != Muxer::Image2 {
-        let empty = run.continuous.is_none() || (from.unsure.is_some() && run.choice.count == 0);
-        if command.muxer == Muxer::Yuv4mpeg && empty {
-            return Err(unsupported("YUV4MPEG output without a selected frame"));
-        }
-        let output = match run.continuous.take() {
-            Some(output) => output,
-            None => Continuous::open(command)?,
-        };
-        output.finish()?;
-    }
-    let summary = serde_json::json!({"frames": run.choice.count});
-    #[cfg(feature = "input-capture")]
-    if let Some(capture) = run.capture.take() {
-        capture.finish()?;
-        return Ok(serde_json::json!({"frames": run.choice.count, "image_capture_stream": stream}));
-    }
-    Ok(summary)
+    Ok(())
 }
 
 /// Where FFmpeg starts to decode, and so which packets give a frame.
@@ -1114,6 +1195,36 @@ fn first_decoded(
         packet.keyframe && time.is_some_and(|time| time <= target) && found(packet)
     };
     Some(video.packets.iter().rposition(reached).unwrap_or(0))
+}
+
+/// How many bytes of the first images of a pipe wait in memory, so that FFmpeg
+/// can still take over a file that turns out to be damaged.
+const HELD_IMAGES: usize = 64 << 20;
+
+/// Pixels a second that every decoder and image encoder here handles, with a
+/// wide margin.
+const SURE_PIXELS: u64 = 1 << 20;
+
+/// Refuses an image pipe whose frames could reach the decoder's limits: FFmpeg
+/// has none, and can't take over once an image is written.
+fn ends_in_time(
+    video: &VideoStream,
+    placed: &Placed,
+    limits: &coreav_decode::Limits,
+) -> Result<(), Stop> {
+    let last = (video.packets.iter()).rposition(|p| p.presented && p.pts <= placed.last);
+    let frames = last.map_or(0, |last| last as u64 + 1);
+    let declared = video.stream.width.zip(video.stream.height);
+    let area = |size: Option<(u32, u32)>| size.map(|(w, h)| u64::from(w) * u64::from(h));
+    let pixels = area(declared).max(area(video.configured_start().size));
+    let pixels = pixels.unwrap_or(limits.max_pixels).saturating_mul(frames);
+    // Six bytes a pixel: 4:4:4 of 16 bits.
+    if pixels.saturating_mul(6) > limits.max_decoded_bytes
+        || pixels / SURE_PIXELS > limits.timeout.as_secs()
+    {
+        return Err(unsupported("an image pipe of a video this long"));
+    }
+    Ok(())
 }
 
 /// Refuses, before any output, what the first bytes of the sync samples
@@ -1300,10 +1411,25 @@ struct Run<'a> {
     choice: Choice,
     rate: Rational,
     last: Option<Last>,
+    images: InOrder<Image, Result<Encoded, Stop>>,
+    /// Keeps the RGB pictures of written images for the next ones.
+    pictures: Arc<Pool>,
+    /// How often to write each of `images`.
+    times: VecDeque<u64>,
+    /// The image written last, which may be written again.
+    written: Option<Encoded>,
+    /// How many images are written. `choice` also counts those that wait.
+    count: u64,
     header: Option<String>,
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
     continuous: Option<Continuous>,
+    started: &'a mut bool,
+    /// The first images of a pipe, up to [`HELD_IMAGES`], as long as FFmpeg can
+    /// still take over.
+    held: Vec<u8>,
+    /// How long writing the output took.
+    waited: Duration,
     #[cfg(feature = "input-capture")]
     capture: Option<super::image_capture::Recorder>,
 }
@@ -1315,19 +1441,29 @@ impl Run<'_> {
 
     fn take(&mut self, frame: Frame) -> Result<(), Stop> {
         let taken = self.take_frame(frame);
-        self.kept_from_ffmpeg(taken)
+        self.after_images(taken)
+    }
+
+    /// `result`, an error only once the images before it are written, or the
+    /// error of one of those.
+    fn after_images(&mut self, result: Result<(), Stop>) -> Result<(), Stop> {
+        let result = match result {
+            Err(stop) => self.write_images(true).and(Err(stop)),
+            result => result,
+        };
+        self.kept_from_ffmpeg(result)
     }
 
     /// `result`, but no refusal once output is written: FFmpeg must not
     /// start the command again.
     fn kept_from_ffmpeg(&self, result: Result<(), Stop>) -> Result<(), Stop> {
+        let written = if self.command.muxer == Muxer::Image2Pipe {
+            *self.started
+        } else {
+            self.count > 0
+        };
         match result {
-            Err(Stop::Refused(Refusal::NotNative(reason))) if self.choice.count > 0 => {
-                Err(decode_error(coreav_decode::Error::new(
-                    coreav_decode::ErrorKind::InvalidData,
-                    reason.message,
-                )))
-            }
+            Err(Stop::Refused(Refusal::NotNative(reason))) if written => Err(refused_late(reason)),
             result => result,
         }
     }
@@ -1355,9 +1491,8 @@ impl Run<'_> {
         if self.last.is_none() {
             return Ok(());
         }
-        let times = checked(self.choice.pacer.finish())?;
-        let written = self.write_last(times);
-        self.kept_from_ffmpeg(written)?;
+        let written = checked(self.choice.pacer.finish()).and_then(|times| self.write_last(times));
+        self.after_images(written)?;
         // A frame shown too briefly to be written still gives the header, but
         // FFmpeg refuses an output that `-to` ends where it starts.
         let ends_at_start =
@@ -1365,35 +1500,101 @@ impl Run<'_> {
         let empty = self.choice.count == 0 && !ends_at_start;
         if self.command.muxer == Muxer::Yuv4mpeg && empty {
             if let Some(Last::Decoded(frame)) = self.last.take() {
-                self.encode(frame)?;
+                self.prepare(frame)?;
                 let mut output = Continuous::open(self.command)?;
                 output.write(self.header.take().unwrap_or_default().as_bytes())?;
                 self.continuous = Some(output);
             }
         }
-        Ok(())
+        let written = self.write_images(true);
+        self.kept_from_ffmpeg(written)
     }
 
-    /// Writes the last frame `times` times. It is converted and encoded
-    /// once.
+    /// Writes the last frame `times` times, once the images before it are
+    /// written. It is converted and encoded once.
     fn write_last(&mut self, times: u64) -> Result<(), Stop> {
-        for _ in 0..times {
-            if (self.choice.limit).is_some_and(|limit| self.choice.count >= limit) {
-                break;
-            }
-            let image = match self.last.take() {
-                Some(Last::Decoded(frame)) => self.encode(frame)?,
-                Some(Last::Encoded(image)) => image,
-                None => break,
-            };
-            self.write_image(&image)?;
-            self.choice.count += 1;
-            self.last = Some(Last::Encoded(image));
+        let more = (self.choice.limit).map_or(u64::MAX, |n| n.saturating_sub(self.choice.count));
+        let times = times.min(more);
+        if times == 0 {
+            return Ok(());
         }
+        match self.last.take() {
+            Some(Last::Decoded(frame)) => {
+                let image = self.prepare(frame)?;
+                let bytes = image.bytes();
+                if image.color.is_some() {
+                    let (width, height) = (image.picture.width(), image.picture.height());
+                    let slots = usize::try_from(WAITING_IMAGES / bytes.max(1)).unwrap_or(1);
+                    (self.pictures).configure(
+                        width,
+                        height,
+                        PixelFormat::Rgb24,
+                        WAITING_IMAGES,
+                        slots,
+                    );
+                    self.pictures.pending(0);
+                }
+                while self.images.full(bytes) {
+                    self.write_first(true)?;
+                }
+                self.images.give(image, bytes);
+                self.times.push_back(times);
+            }
+            Some(Last::Given) => match self.times.back_mut() {
+                Some(more) => *more = more.saturating_add(times),
+                None => self.write_again(times)?,
+            },
+            None => return Ok(()),
+        }
+        self.last = Some(Last::Given);
+        self.choice.count = self.choice.count.saturating_add(times);
+        self.write_images(false)
+    }
+
+    /// Writes the images that are ready, or `all` that wait.
+    fn write_images(&mut self, all: bool) -> Result<(), Stop> {
+        while self.write_first(all)? {}
         Ok(())
     }
 
-    fn encode(&mut self, mut frame: Frame) -> Result<Encoded, Stop> {
+    /// Writes the first image that waits, if any, or without `wait` if it is
+    /// ready. After an error none waits.
+    fn write_first(&mut self, wait: bool) -> Result<bool, Stop> {
+        let Some(image) = self.images.take(wait) else {
+            return Ok(false);
+        };
+        let times = self.times.pop_front().unwrap_or(0);
+        let failed = || Failure::Invalid("an image thread failed");
+        let written = image
+            .unwrap_or_else(|| Err(Stop::Failed(WriteFailure::Rejected(failed()))))
+            .and_then(|image| {
+                self.written = Some(image);
+                self.write_again(times)
+            });
+        if let Err(stop) = written {
+            self.images.clear();
+            self.times.clear();
+            return Err(stop);
+        }
+        Ok(true)
+    }
+
+    /// Writes the image written last `times` times.
+    fn write_again(&mut self, times: u64) -> Result<(), Stop> {
+        let Some(image) = self.written.take() else {
+            return Ok(());
+        };
+        for _ in 0..times {
+            self.write_image(&image)?;
+            self.count += 1;
+        }
+        self.written = Some(image);
+        Ok(())
+    }
+
+    /// Checks `frame` and says what its image holds, before any of the work
+    /// on its samples.
+    fn prepare(&mut self, mut frame: Frame) -> Result<Image, Stop> {
         let input_shape = (frame.width(), frame.height(), frame.format());
         if self.input_shape.is_some_and(|old| old != input_shape) {
             return Err(decode_error(coreav_decode::Error::new(
@@ -1404,7 +1605,7 @@ impl Run<'_> {
         self.input_shape = Some(input_shape);
         frame.color =
             coreav_thumbnail::frame_color(self.stream.codec, frame.color, self.stream.color);
-        let mut picture = frame.pixels.into_cpu().map_err(frame_error)?;
+        let picture = frame.pixels.into_cpu().map_err(frame_error)?;
         let turns = if self.command.noautorotate {
             0
         } else {
@@ -1416,22 +1617,24 @@ impl Run<'_> {
             ));
         }
         let raw_rgb = raw_rgb(self.command);
-        let convert_first = (self.encoder != VideoEncoder::Rawvideo || raw_rgb.is_some())
-            && turns % 2 != 0
-            && matches!(
-                picture.format(),
-                PixelFormat::Yuv {
-                    chroma: Chroma::Cs422,
-                    ..
-                }
-            );
-        if turns != 0 && !convert_first {
-            picture = picture.rotate(turns).map_err(frame_error)?;
-        }
-        let mut picture = match self.encoder {
-            VideoEncoder::Png
+        let content = match self.encoder {
+            VideoEncoder::Png => Content::Png(self.aspect()),
+            VideoEncoder::Bmp => Content::Bmp,
+            VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => Content::BlueFirst,
+            VideoEncoder::Rawvideo => Content::Samples,
+        };
+        let format = picture.format();
+        let mono = matches!(
+            format,
+            PixelFormat::Yuv {
+                chroma: Chroma::Mono,
+                ..
+            }
+        );
+        let color = match content {
+            Content::Png(_)
                 if matches!(
-                    picture.format(),
+                    format,
                     PixelFormat::Rgb24
                         | PixelFormat::Rgba
                         | PixelFormat::Yuv {
@@ -1440,44 +1643,34 @@ impl Run<'_> {
                         }
                 ) =>
             {
-                picture
+                None
             }
-            VideoEncoder::Rawvideo if raw_rgb.is_none() => picture,
-            _ => {
-                if picture.format().depth() > 8 {
-                    return Err(unsupported("high-bit-depth colour image conversion"));
-                }
-                let mono = matches!(
-                    picture.format(),
-                    PixelFormat::Yuv {
-                        chroma: Chroma::Mono,
-                        ..
-                    }
-                );
-                if raw_rgb.is_some() && !converted_by_ffmpeg(picture.format(), &frame.color) {
-                    return Err(unsupported("raw RGB from this colour matrix"));
-                }
-                // FFmpeg keeps grey samples as they are, in any stated range.
-                let kept = ColorInfo {
-                    full_range: Some(true),
-                    ..ColorInfo::default()
-                };
-                picture
-                    .resize_to_rgb(
-                        picture.width(),
-                        picture.height(),
-                        Filter::Bicubic,
-                        if mono { &kept } else { &frame.color },
-                        ChromaUpsampling::FfmpegCompatible,
-                    )
-                    .map_err(frame_error)?
+            Content::Samples if raw_rgb.is_none() => None,
+            _ if format.depth() > 8 => {
+                return Err(unsupported("high-bit-depth colour image conversion"));
             }
+            _ if raw_rgb.is_some() && !converted_by_ffmpeg(format, &frame.color) => {
+                return Err(unsupported("raw RGB from this colour matrix"));
+            }
+            // FFmpeg keeps grey samples as they are, in any stated range.
+            _ if mono => Some(ColorInfo {
+                full_range: Some(true),
+                ..ColorInfo::default()
+            }),
+            _ => Some(frame.color),
         };
-        if convert_first {
-            picture = picture.rotate(turns).map_err(frame_error)?;
-        }
+        #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
+        let mut image = Image {
+            picture,
+            turns,
+            color,
+            content,
+            threads: self.images.runs_here() && !one_thread(self.command),
+            pictures: Arc::clone(&self.pictures),
+        };
+        let shape = image.shape();
         if let Some(size) = &self.command.encoding.size {
-            if *size != format!("{}x{}", picture.width(), picture.height()) {
+            if *size != format!("{}x{}", shape.0, shape.1) {
                 return Err(unsupported("scaling of raw video"));
             }
         }
@@ -1485,7 +1678,7 @@ impl Run<'_> {
             VideoEncoder::Bmp => "bgr24".to_owned(),
             VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => "bgr24".to_owned(),
             VideoEncoder::Png
-                if picture.format()
+                if shape.2
                     == (PixelFormat::Yuv {
                         chroma: Chroma::Mono,
                         depth: 16,
@@ -1493,7 +1686,7 @@ impl Run<'_> {
             {
                 "gray16be".to_owned()
             }
-            _ => pixel_name(picture.format()),
+            _ => pixel_name(shape.2),
         };
         if self
             .command
@@ -1504,14 +1697,13 @@ impl Run<'_> {
         {
             return Err(unsupported("a pixel format that requires conversion"));
         }
-        let shape = (picture.width(), picture.height(), picture.format());
         if self.shape.is_some_and(|old| old != shape) {
             return Err(Stop::Failed(WriteFailure::Rejected(Failure::Invalid(
                 "video dimensions or pixel format changed",
             ))));
         }
         if self.shape.is_none() && self.command.muxer == Muxer::Yuv4mpeg {
-            self.header = Some(self.y4m(&picture, &frame.color)?);
+            self.header = Some(self.y4m(shape, &frame.color)?);
         }
         self.shape = Some(shape);
         #[cfg(feature = "input-capture")]
@@ -1520,21 +1712,16 @@ impl Run<'_> {
                 .pts
                 .and_then(|pts| Some((pts, self.choice.times.get(&pts)?.front()?.shown)))
                 .ok_or_else(|| unsupported("a video without known presentation times"))?;
-            capture.picture(&picture, pts, time, pixel_name(input_shape.2), &frame.color)?;
+            image.convert()?;
+            capture.picture(
+                &image.picture,
+                pts,
+                time,
+                pixel_name(input_shape.2),
+                &frame.color,
+            )?;
         }
-        Ok(match self.encoder {
-            VideoEncoder::Png => Encoded::Bytes(
-                coreav_thumbnail::encode_png_with_aspect(&picture, self.aspect())
-                    .map_err(image_error)?,
-            ),
-            VideoEncoder::Bmp => {
-                Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
-            }
-            VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => {
-                Encoded::Bytes(blue_first(&picture))
-            }
-            VideoEncoder::Rawvideo => Encoded::Raw(picture),
-        })
+        Ok(image)
     }
 
     fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
@@ -1544,11 +1731,11 @@ impl Run<'_> {
             } else if let Some(pattern) = Pattern::parse(&self.command.output) {
                 PathBuf::from(
                     pattern.name(
-                        usize::try_from(self.choice.count + 1)
+                        usize::try_from(self.count + 1)
                             .map_err(|_| unsupported("too many image files"))?,
                     ),
                 )
-            } else if self.choice.count == 0 {
+            } else if self.count == 0 {
                 PathBuf::from(&self.command.output)
             } else {
                 return Err(Refusal::Usage(
@@ -1556,7 +1743,7 @@ impl Run<'_> {
                 )
                 .into());
             };
-            let force = if self.command.frames.update && self.choice.count != 0 {
+            let force = if self.command.frames.update && self.count != 0 {
                 if let Some(why) = output::refuse(Path::new(&self.command.input), &path, true) {
                     return Err(Refusal::Usage(why).into());
                 }
@@ -1572,9 +1759,17 @@ impl Run<'_> {
                 capture.output(&path)?;
             }
         } else {
-            if self.continuous.is_none() {
-                self.continuous = Some(Continuous::open(self.command)?);
+            if self.command.muxer == Muxer::Image2Pipe && !*self.started {
+                let room = HELD_IMAGES.saturating_sub(self.held.len());
+                if image.len() <= room {
+                    return image.write(|chunk| {
+                        self.held.extend_from_slice(chunk);
+                        Ok(())
+                    });
+                }
             }
+            let writing = Instant::now();
+            self.start()?;
             if let Some(output) = &mut self.continuous {
                 if let Some(header) = self.header.take() {
                     output.write(header.as_bytes())?;
@@ -1584,12 +1779,31 @@ impl Run<'_> {
                 }
                 image.write(|chunk| output.write(chunk))?;
             }
+            self.waited = self.waited.saturating_add(writing.elapsed());
         }
         Ok(())
     }
 
-    fn y4m(&self, picture: &Picture, color: &ColorInfo) -> Result<String, Stop> {
-        let chroma = match picture.format() {
+    /// Opens the output and writes the images held back from it. From here on
+    /// FFmpeg can't take over.
+    fn start(&mut self) -> Result<(), Stop> {
+        if self.continuous.is_none() {
+            self.continuous = Some(Continuous::open(self.command)?);
+        }
+        *self.started = true;
+        let held = std::mem::take(&mut self.held);
+        match &mut self.continuous {
+            Some(output) if !held.is_empty() => output.write(&held),
+            _ => Ok(()),
+        }
+    }
+
+    fn y4m(
+        &self,
+        (width, height, format): (u32, u32, PixelFormat),
+        color: &ColorInfo,
+    ) -> Result<String, Stop> {
+        let chroma = match format {
             PixelFormat::Yuv {
                 chroma: Chroma::Cs420,
                 depth: 8,
@@ -1620,10 +1834,7 @@ impl Run<'_> {
         };
         Ok(format!(
             "YUV4MPEG2 W{} H{} F{}:{} Ip A{a}:{b} C{chroma}{range}\n",
-            picture.width(),
-            picture.height(),
-            self.rate.num,
-            self.rate.den
+            width, height, self.rate.num, self.rate.den
         ))
     }
 
@@ -1665,14 +1876,6 @@ fn converted_by_ffmpeg(format: PixelFormat, color: &ColorInfo) -> bool {
     }
 }
 
-/// The packed rows of an RGB picture with each pixel's blue byte first.
-fn blue_first(picture: &Picture) -> Vec<u8> {
-    let pixels = picture.rows(0).flat_map(|row| row.chunks_exact(3));
-    pixels
-        .flat_map(|pixel| pixel.iter().rev().copied())
-        .collect()
-}
-
 fn pixel_name(format: PixelFormat) -> String {
     match format {
         PixelFormat::Rgb24 => "rgb24".into(),
@@ -1706,39 +1909,206 @@ fn pixel_name(format: PixelFormat) -> String {
 }
 
 /// The last frame taken, kept because it may be written again: decoded
-/// until it is first written, then as the bytes written.
+/// until its image is given to [`Run::images`].
 enum Last {
     Decoded(Frame),
-    Encoded(Encoded),
+    Given,
+}
+
+/// The most bytes that the pictures of the waiting images may take, as
+/// [`Image::bytes`] counts them. A larger image waits alone.
+const WAITING_IMAGES: u64 = 512 << 20;
+
+/// How many threads make images. None when there is nothing to do at once,
+/// and then the thread that decodes makes them.
+fn image_threads(command: &Command, encoder: VideoEncoder, captured: bool) -> usize {
+    let as_decoded = encoder == VideoEncoder::Rawvideo && raw_rgb(command).is_none();
+    if captured || as_decoded || command.frames.limit == Some(1) || one_thread(command) {
+        return 0;
+    }
+    let asked = command.encoding.threads.as_deref();
+    let threads = (asked.and_then(|n| n.parse().ok()))
+        .filter(|n| *n != 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
+        .unwrap_or(1);
+    if threads == 1 { 0 } else { threads.min(16) }
+}
+
+fn one_thread(command: &Command) -> bool {
+    let asked = command.encoding.threads.as_deref();
+    asked.is_some_and(|n| n.parse() == Ok(1))
+}
+
+/// An image to make from a decoded picture, on any thread.
+struct Image {
+    picture: Picture,
+    /// Quarter turns.
+    turns: u8,
+    /// What the samples mean, where they become RGB.
+    color: Option<ColorInfo>,
+    content: Content,
+    /// Whether the conversion of a large picture may start threads.
+    threads: bool,
+    pictures: Arc<Pool>,
+}
+
+enum Content {
+    /// With a pixel width-to-height ratio.
+    Png(Option<(u64, u64)>),
+    Bmp,
+    /// The samples as they are, planes packed.
+    Samples,
+    /// RGB samples with each pixel's blue byte first.
+    BlueFirst,
+}
+
+impl Image {
+    /// The size and format of the picture turned and converted.
+    fn shape(&self) -> (u32, u32, PixelFormat) {
+        let (width, height) = (self.picture.width(), self.picture.height());
+        let format = match self.color {
+            Some(_) => PixelFormat::Rgb24,
+            None => self.picture.format(),
+        };
+        if self.turns % 2 == 0 {
+            (width, height, format)
+        } else {
+            (height, width, format)
+        }
+    }
+
+    /// About what the picture, its RGB samples and the image take.
+    fn bytes(&self) -> u64 {
+        let pixels = u64::from(self.picture.width()) * u64::from(self.picture.height());
+        pixels.saturating_mul(8)
+    }
+
+    /// Turns the picture and converts it to RGB where it must be.
+    fn convert(&mut self) -> Result<(), Stop> {
+        let turns = std::mem::take(&mut self.turns);
+        let color = self.color.take();
+        // A quarter turn of 4:2:2 would need chroma between samples.
+        let turned_last = color.is_some()
+            && turns % 2 != 0
+            && matches!(
+                self.picture.format(),
+                PixelFormat::Yuv {
+                    chroma: Chroma::Cs422,
+                    ..
+                }
+            );
+        if turns != 0 && !turned_last {
+            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+        }
+        if let Some(color) = color {
+            let (width, height) = (self.picture.width(), self.picture.height());
+            let mut rgb = (self.pictures)
+                .take(width, height, PixelFormat::Rgb24)
+                .map_err(decode_error)?;
+            if !self.picture.unscaled_to_rgb(&color, &mut rgb) {
+                rgb = self
+                    .picture
+                    .resize_to_rgb_with_parallelism(
+                        width,
+                        height,
+                        Filter::Bicubic,
+                        &color,
+                        ChromaUpsampling::FfmpegCompatible,
+                        self.threads,
+                    )
+                    .map_err(frame_error)?;
+            }
+            self.picture = rgb;
+        }
+        if turned_last {
+            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+        }
+        Ok(())
+    }
+
+    fn encoded(mut self) -> Result<Encoded, Stop> {
+        self.convert()?;
+        let mut picture = self.picture;
+        Ok(match self.content {
+            Content::Png(aspect) => Encoded::Bytes(
+                coreav_thumbnail::encode_png_with_aspect(&picture, aspect).map_err(image_error)?,
+            ),
+            Content::Bmp => {
+                let headers = coreav_thumbnail::encode_bmp_in_place(&mut picture);
+                match headers.map_err(image_error)? {
+                    Some(headers) => Encoded::Bmp(headers, picture),
+                    None => {
+                        Encoded::Bytes(coreav_thumbnail::encode_bmp(&picture).map_err(image_error)?)
+                    }
+                }
+            }
+            Content::Samples => Encoded::Raw(picture),
+            Content::BlueFirst => {
+                let mut y = 0;
+                while let Some(row) = picture.row_mut(0, y) {
+                    row.chunks_exact_mut(3).for_each(<[u8]>::reverse);
+                    y += 1;
+                }
+                Encoded::Raw(picture)
+            }
+        })
+    }
 }
 
 enum Encoded {
     Bytes(Vec<u8>),
+    /// The headers of a bitmap and the samples that follow them.
+    Bmp([u8; 54], Picture),
     Raw(Picture),
 }
 
 impl Encoded {
+    /// How many bytes [`Self::write`] writes.
+    fn len(&self) -> usize {
+        let samples = |picture: &Picture| {
+            (0..picture.planes().len())
+                .filter_map(|plane| picture.plane_rows(plane))
+                .fold(0usize, |sum, (rows, bytes)| {
+                    sum.saturating_add(rows.saturating_mul(bytes))
+                })
+        };
+        match self {
+            Self::Bytes(bytes) => bytes.len(),
+            Self::Bmp(headers, picture) => headers.len().saturating_add(samples(picture)),
+            Self::Raw(picture) => samples(picture),
+        }
+    }
+
     fn write<E>(&self, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
         match self {
             Self::Bytes(bytes) => write(bytes),
-            Self::Raw(picture) => {
-                for (index, plane) in picture.planes().iter().enumerate() {
-                    if let Some((rows, bytes)) = picture.plane_rows(index) {
-                        if plane.stride() == bytes {
-                            if let Some(packed) = plane.data().get(..rows.saturating_mul(bytes)) {
-                                write(packed)?;
-                                continue;
-                            }
-                        }
-                        for row in picture.rows(index) {
-                            write(row)?;
-                        }
-                    }
+            Self::Bmp(headers, picture) => {
+                write(headers)?;
+                write_samples(picture, write)
+            }
+            Self::Raw(picture) => write_samples(picture, write),
+        }
+    }
+}
+
+fn write_samples<E>(
+    picture: &Picture,
+    mut write: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    for (index, plane) in picture.planes().iter().enumerate() {
+        if let Some((rows, bytes)) = picture.plane_rows(index) {
+            if plane.stride() == bytes {
+                if let Some(packed) = plane.data().get(..rows.saturating_mul(bytes)) {
+                    write(packed)?;
+                    continue;
                 }
-                Ok(())
+            }
+            for row in picture.rows(index) {
+                write(row)?;
             }
         }
     }
+    Ok(())
 }
 
 struct Continuous {
@@ -1750,7 +2120,7 @@ struct Continuous {
 
 enum Sink {
     File(BufWriter<File>),
-    Stdout(BufWriter<Box<dyn Write>>),
+    Stdout(BufWriter<Box<dyn Write + Send>>),
 }
 
 #[cfg(feature = "transcode")]
@@ -1794,6 +2164,23 @@ impl Decoding {
             bytes: 0,
             budget,
         })
+    }
+
+    /// Gives `run` a frame. The time in which nobody reads an image pipe
+    /// doesn't count toward the decoder's deadline.
+    fn give(&mut self, run: &mut Run<'_>, frame: Frame) -> Result<(), Stop> {
+        if run.command.muxer != Muxer::Image2Pipe {
+            return run.take(frame);
+        }
+        let (mut frame, mut taken) = (Some(frame), Ok(()));
+        self.inner.hold(&mut || {
+            let before = run.waited;
+            if let Some(frame) = frame.take() {
+                taken = run.take(frame);
+            }
+            run.waited.saturating_sub(before)
+        });
+        taken
     }
 
     /// [`Decoder::settled_frame`], within the limits.
@@ -2110,6 +2497,7 @@ mod tests {
             #[cfg(feature = "input-capture")]
             shown: Rational::from_int(0),
         };
+        let mut started = false;
         let mut run = Run {
             command: &command,
             stream: &stream,
@@ -2127,10 +2515,18 @@ mod tests {
             },
             rate,
             last: None,
+            images: InOrder::new(Image::encoded, 0, 0),
+            pictures: Arc::default(),
+            times: VecDeque::new(),
+            written: None,
+            count: 0,
             header: None,
             shape: Some(original_shape),
             input_shape: Some(original_shape),
             continuous: None,
+            started: &mut started,
+            held: Vec::new(),
+            waited: Duration::ZERO,
             #[cfg(feature = "input-capture")]
             capture: None,
         };
@@ -2150,14 +2546,20 @@ mod tests {
         assert_eq!(run.choice.count, 3);
     }
 
-    /// What `args` writes for one decoded picture of limited range.
+    /// Runs `work` on a run of `args` that has no frames yet.
     #[allow(clippy::unwrap_used)]
-    fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
+    fn running<T>(
+        args: &str,
+        encoder: VideoEncoder,
+        quarter_turns: u8,
+        work: impl FnOnce(&mut Run<'_>) -> T,
+    ) -> T {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         let command = crate::ffmpeg::args::parse(&args).unwrap();
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
         let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
         let rate = Rational::from_int(5);
+        let mut started = false;
         let mut run = Run {
             command: &command,
             stream: &stream,
@@ -2175,13 +2577,27 @@ mod tests {
             },
             rate,
             last: None,
+            images: InOrder::new(Image::encoded, 0, 0),
+            pictures: Arc::default(),
+            times: VecDeque::new(),
+            written: None,
+            count: 0,
             header: None,
             shape: None,
             input_shape: None,
             continuous: None,
+            started: &mut started,
+            held: Vec::new(),
+            waited: Duration::ZERO,
             #[cfg(feature = "input-capture")]
             capture: None,
         };
+        work(&mut run)
+    }
+
+    /// What `args` writes for one decoded picture of limited range.
+    #[allow(clippy::unwrap_used)]
+    fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
         let frame = Frame {
             pts: Some(0),
             color: ColorInfo {
@@ -2190,7 +2606,69 @@ mod tests {
             },
             pixels: pixels.clone().into(),
         };
-        run.encode(frame).ok().unwrap()
+        running(args, encoder, quarter_turns, |run| {
+            run.prepare(frame).and_then(Image::encoded).ok().unwrap()
+        })
+    }
+
+    /// Or FFmpeg would write its images after those that still waited.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_refused_frame_leaves_nothing_to_ffmpeg_while_an_image_waits() {
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 8,
+        };
+        let give = |run: &mut Run<'_>, matrix| {
+            run.last = Some(Last::Decoded(Frame {
+                pts: Some(0),
+                color: ColorInfo {
+                    matrix,
+                    ..ColorInfo::default()
+                },
+                pixels: Picture::zeroed(16, 16, format).unwrap().into(),
+            }));
+            let given = run.write_last(1);
+            run.after_images(given)
+        };
+        running(args, VideoEncoder::Rawvideo, 0, |run| {
+            assert!(matches!(give(run, Some(3)), Err(Stop::Refused(_))));
+            let slow = |image| {
+                std::thread::sleep(Duration::from_millis(200));
+                Image::encoded(image)
+            };
+            run.images = InOrder::new(slow, 1, u64::MAX);
+            run.continuous = Some(Continuous {
+                writer: Some(Sink::Stdout(BufWriter::new(Box::new(std::io::sink())))),
+                temporary: PathBuf::new(),
+                path: PathBuf::new(),
+                force: false,
+            });
+            assert!(give(run, Some(1)).is_ok());
+            assert_eq!(run.count, 0);
+            assert!(matches!(give(run, Some(3)), Err(Stop::Failed(_))));
+            assert_eq!(run.count, 1);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn images_get_the_threads_asked_for() {
+        let threads = |args: &str, encoder| {
+            let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            image_threads(&crate::ffmpeg::args::parse(&args).unwrap(), encoder, false)
+        };
+        for (asked, started) in [("1", 0), ("3", 3), ("40", 16)] {
+            let images = format!("-i in.mp4 -threads {asked} %d.png");
+            assert_eq!(threads(&images, VideoEncoder::Png), started);
+            let colours = format!("-i in.mp4 -threads {asked} -f rawvideo -pix_fmt bgr24 -");
+            assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
+        }
+        let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
+        assert_eq!(threads(one, VideoEncoder::Png), 0);
+        let as_decoded = "-i in.mp4 -threads 3 -f rawvideo -";
+        assert_eq!(threads(as_decoded, VideoEncoder::Rawvideo), 0);
     }
 
     #[test]
@@ -2210,7 +2688,7 @@ mod tests {
             let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
             match written(args, VideoEncoder::Rawvideo, quarter_turns, &pixels) {
                 Encoded::Raw(picture) => picture,
-                Encoded::Bytes(_) => panic!("no raw picture"),
+                _ => panic!("no raw picture"),
             }
         };
         assert!(raw(1) == raw(0).rotate(1).unwrap());
@@ -2265,6 +2743,11 @@ mod tests {
                 picture.write_packed(&mut bytes).unwrap();
                 bytes
             }
+            Encoded::Bmp(headers, picture) => {
+                let mut bytes = headers.to_vec();
+                picture.write_packed(&mut bytes).unwrap();
+                bytes
+            }
         };
         for args in [
             "-i input.mp4 -f rawvideo -pix_fmt rgb24 -",
@@ -2306,6 +2789,10 @@ mod tests {
         fn info(&self) -> &coreav_decode::DecoderInfo {
             &self.0
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     fn endless(isolation: Isolation, packets: usize) -> Decoding {
@@ -2315,6 +2802,258 @@ mod tests {
             decoder: "endless".to_owned(),
         };
         Decoding::new(Box::new(Endless(info)), packets, 5 * 24)
+    }
+
+    /// Keeps what each [`Decoder::hold`] returned.
+    struct Held(Endless, std::sync::mpsc::Sender<Duration>);
+
+    impl Decoder for Held {
+        fn send_packet(&mut self, packet: &Packet<'_>) -> Result<(), coreav_decode::Error> {
+            self.0.send_packet(packet)
+        }
+
+        fn send_eof(&mut self) -> Result<(), coreav_decode::Error> {
+            self.0.send_eof()
+        }
+
+        fn receive_frame(&mut self) -> Result<Option<Frame>, coreav_decode::Error> {
+            self.0.receive_frame()
+        }
+
+        fn info(&self) -> &coreav_decode::DecoderInfo {
+            self.0.info()
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+            let _ = self.1.send(work());
+        }
+    }
+
+    /// A reader that takes [`SLOW`] for each write.
+    struct SlowReader;
+
+    const SLOW: Duration = Duration::from_millis(200);
+
+    impl Write for SlowReader {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(SLOW);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Runs `work` on a run of `args` that writes the frame of timestamp 1 to
+    /// a slow reader.
+    #[allow(clippy::unwrap_used)]
+    fn piped<T>(args: &str, encoder: VideoEncoder, work: impl FnOnce(&mut Run<'_>) -> T) -> T {
+        let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+        let command = crate::ffmpeg::args::parse(&args).unwrap();
+        let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
+        let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
+        let rate = Rational::from_int(5);
+        let time = |start| FrameTime {
+            start,
+            duration: 1,
+            #[cfg(feature = "input-capture")]
+            shown: Rational::from_int(0),
+        };
+        let mut started = false;
+        let mut run = Run {
+            command: &command,
+            stream: &stream,
+            encoder,
+            pixel_aspect: None,
+            quarter_turns: 0,
+            choice: Choice {
+                times: BTreeMap::from([(1, [time(0)].into())]),
+                left_out: BTreeMap::new(),
+                believed: Believed::default(),
+                pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
+                limit: None,
+                count: 0,
+                any: false,
+            },
+            rate,
+            last: None,
+            images: InOrder::new(Image::encoded, 0, 0),
+            pictures: Arc::default(),
+            times: VecDeque::new(),
+            written: None,
+            count: 0,
+            header: None,
+            shape: None,
+            input_shape: None,
+            continuous: Some(Continuous {
+                writer: Some(Sink::Stdout(BufWriter::new(Box::new(SlowReader)))),
+                temporary: PathBuf::new(),
+                path: PathBuf::new(),
+                force: false,
+            }),
+            started: &mut started,
+            held: Vec::new(),
+            waited: Duration::ZERO,
+            #[cfg(feature = "input-capture")]
+            capture: None,
+        };
+        work(&mut run)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn picture(pts: i64, format: PixelFormat) -> Frame {
+        Frame {
+            pts: Some(pts),
+            color: ColorInfo::default(),
+            pixels: Picture::zeroed(64, 64, format).unwrap().into(),
+        }
+    }
+
+    /// The times the decoder was held for while the output was given a frame
+    /// that it leaves out and one that it writes.
+    fn held(args: &str, encoder: VideoEncoder) -> Vec<Duration> {
+        let (sender, times) = std::sync::mpsc::channel();
+        let mut decoder = endless(Isolation::InProcess, 2);
+        let info = decoder.inner.info().clone();
+        decoder.inner = Box::new(Held(Endless(info), sender));
+        piped(args, encoder, |run| {
+            // The next image writes them.
+            run.held = vec![0; HELD_IMAGES];
+            for pts in 0..2 {
+                let frame = picture(pts, PixelFormat::Rgb24);
+                assert!(decoder.give(run, frame).is_ok());
+            }
+            assert_eq!(run.choice.count, 1);
+        });
+        drop(decoder);
+        times.iter().collect()
+    }
+
+    /// The writes of the six images take longer than the time limit.
+    #[cfg(any(
+        feature = "native-h264",
+        feature = "native-vp9",
+        feature = "native-av1",
+        feature = "native-hevc"
+    ))]
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn a_slow_reader_gets_every_image_of_a_native_decoder() {
+        let limit = Duration::from_secs(1);
+        let names: &[&str] = &[
+            #[cfg(feature = "native-h264")]
+            "h264",
+            #[cfg(feature = "native-vp9")]
+            "vp9",
+            #[cfg(feature = "native-av1")]
+            "av1",
+            #[cfg(feature = "native-hevc")]
+            "hevc",
+        ];
+        for name in names {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/six-images")
+                .join(format!("{name}.mp4"));
+            let mut source = BufferedSource::new(FileSource::open(&path).unwrap());
+            let mut options = ThumbnailOptions::at(Rational::from_int(0));
+            options.decode_limits.timeout = limit;
+            let video = coreav_thumbnail::video_stream(&mut source, &options).unwrap();
+            let backends = crate::thumbnail::backends(None, 0, false, true, StrictSafe::new(false));
+            let opened = coreav_decode::open(
+                &video.stream,
+                &options.policy,
+                &options.decode_limits,
+                &backends.list(),
+            )
+            .unwrap();
+            assert_eq!(
+                opened.decoder.info().backend,
+                coreav_decode::BackendKind::Native,
+                "{name}"
+            );
+            let decoder = video.cut(&mut source, opened.decoder, None);
+            let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
+            let args = "-i in.mp4 -c:v bmp -f image2pipe -";
+            piped(args, VideoEncoder::Bmp, |run| {
+                run.held = vec![0; HELD_IMAGES];
+                let shown: BTreeSet<_> = video.packets.iter().map(|p| p.pts).collect();
+                run.choice.times = (0..)
+                    .zip(shown)
+                    .map(|(start, pts)| {
+                        let mut time = run.choice.times[&1].clone();
+                        time.iter_mut().for_each(|time| time.start = start);
+                        (pts, time)
+                    })
+                    .collect();
+                let given = give_frames(&video, &mut source, &mut decoder, &options, run);
+                assert!(given.is_ok(), "{name}");
+                assert_eq!(run.choice.count, 6, "{name}");
+                assert!(run.waited > limit, "{name} {:?}", run.waited);
+            });
+        }
+    }
+
+    /// Or FFmpeg would write its images after ours.
+    #[test]
+    fn an_image_pipe_refuses_nothing_once_it_has_written() {
+        let deep = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 10,
+        };
+        let args = "-i in.mp4 -c:v bmp -f image2pipe -";
+        let taken = |written| {
+            piped(args, VideoEncoder::Bmp, |run| {
+                run.choice.count = 1;
+                *run.started = written;
+                run.take(picture(1, deep))
+            })
+        };
+        assert!(matches!(taken(false), Err(Stop::Refused(_))));
+        assert!(matches!(taken(true), Err(Stop::Failed(_))));
+    }
+
+    #[test]
+    fn the_first_byte_in_an_image_pipe_ends_every_way_to_ffmpeg() {
+        let failed = || Err::<(), _>(checked::<()>(None).unwrap_err());
+        let refused = || Err::<(), _>(unsupported("a late refusal"));
+        assert!(matches!(
+            pipe_result(false, failed()),
+            Err(Stop::Refused(_))
+        ));
+        assert!(matches!(
+            pipe_result(false, refused()),
+            Err(Stop::Refused(_))
+        ));
+        assert!(matches!(pipe_result(true, failed()), Err(Stop::Failed(_))));
+        assert!(matches!(pipe_result(true, refused()), Err(Stop::Failed(_))));
+    }
+
+    #[test]
+    fn an_image_pipe_holds_its_first_images_back() {
+        let args = "-i in.mp4 -c:v bmp -f image2pipe -";
+        let after = |held| {
+            piped(args, VideoEncoder::Bmp, |run| {
+                run.held = vec![0; held];
+                assert!(run.take(picture(1, PixelFormat::Rgb24)).is_ok());
+                (*run.started, run.held.len() - held.min(run.held.len()))
+            })
+        };
+        let image = 54 + 64 * 64 * 3;
+        assert_eq!(after(0), (false, image));
+        assert_eq!(after(HELD_IMAGES - image), (false, image));
+        assert_eq!(after(HELD_IMAGES - image + 1), (true, 0));
+    }
+
+    #[test]
+    fn only_the_reader_of_an_image_pipe_moves_the_decoders_deadline() {
+        let times = held("-i in.mp4 -c:v bmp -f image2pipe -", VideoEncoder::Bmp);
+        assert!(
+            matches!(times[..], [first, second] if first.is_zero() && second >= SLOW),
+            "{times:?}"
+        );
+        let raw = held("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo);
+        assert!(raw.is_empty());
     }
 
     #[test]

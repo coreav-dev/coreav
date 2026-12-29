@@ -465,6 +465,15 @@ impl Decoder for NativeDecoder {
         &self.info
     }
 
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        if let Some(later) = self.output.deadline.checked_add(work()) {
+            self.output.deadline = later;
+            if let Some(decoder) = &mut self.decoder {
+                decoder.set_deadline(later);
+            }
+        }
+    }
+
     fn settle_native_hevc_refusal(&mut self, refusal: Error) -> Error {
         match self.terminal_result::<core::convert::Infallible>(Err(refusal)) {
             Err(error) => error,

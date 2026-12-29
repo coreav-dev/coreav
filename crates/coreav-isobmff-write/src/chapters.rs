@@ -2,12 +2,13 @@
 //! text sample per chapter, written from the text media of the QuickTime File
 //! Format, which the other tracks name with a `chap` reference.
 
-use crate::Chapter;
 use crate::moov::{Media, TrackBox, TrackFlags, overflow};
-use crate::mux::{Edit, Muxer, Sample, TrackHeader, TrackMedia};
+use crate::mux::{Edit, Muxer, RawBox, Sample, TrackHeader, TrackMedia};
+use crate::rational::{round, scale, to_u64};
 use crate::remux::lcm;
 use crate::tables::Tables;
-use coreav_isobmff::Error;
+use crate::{Chapter, Chapters};
+use coreav_isobmff::{Error, FourCc, Limits, Rational};
 
 /// The clock of the chapter track that `ffmpeg` writes beside streams with these
 /// clocks: their least common multiple, and 1,000 where that is less or does not
@@ -17,6 +18,71 @@ pub(crate) fn clock(streams: impl IntoIterator<Item = u32>) -> u32 {
     let common = streams.into_iter().try_fold(1, lcm);
     let fits = common.filter(|clock| *clock < i32::MAX.unsigned_abs());
     fits.unwrap_or(0).max(1_000)
+}
+
+/// Those of `chapters` that lie at least partly in the range from `origin` to
+/// `end`, in seconds, or touch it, with their times in it.
+pub fn chapters_within(
+    chapters: &[Chapter],
+    origin: Rational,
+    end: Option<Rational>,
+) -> Vec<Chapter> {
+    let ns = |time: Rational| to_u64(round(scale(time, 1_000_000_000, 1).ok()?)).ok();
+    let (from, to) = (ns(origin), end.map_or(Some(u64::MAX), ns));
+    let Some((from, to)) = from.zip(to) else {
+        return Vec::new();
+    };
+    let within = chapters
+        .iter()
+        .filter(|c| c.end_ns >= from && c.start_ns <= to);
+    let moved = within.map(|c| Chapter {
+        start_ns: c.start_ns.saturating_sub(from),
+        end_ns: c.end_ns.min(to).saturating_sub(from),
+        title: c.title.clone(),
+    });
+    moved.collect()
+}
+
+/// The bytes that the tables of a chapter track can take beside `tracks` others,
+/// which take `used`: none where the limits allow no further track.
+pub(crate) fn table_room(limits: &Limits, tracks: usize, used: u64) -> u64 {
+    if u64::try_from(tracks).is_ok_and(|n| n < u64::from(limits.max_tracks)) {
+        limits.max_table_bytes.saturating_sub(used)
+    } else {
+        0
+    }
+}
+
+/// The start of `title` that fits `limit` bytes.
+fn cut_title(title: &str, limit: usize) -> &str {
+    let mut length = title.len().min(limit);
+    while !title.is_char_boundary(length) {
+        length = length.saturating_sub(1);
+    }
+    title.get(..length).unwrap_or_default()
+}
+
+/// The user data box with a Nero list (`chpl`) of these chapters: their starts
+/// in units of 100 ns, and their titles. `None` without chapters, or where
+/// those with a title have no `track`.
+pub(crate) fn nero_list(chapters: &[Chapter], track: bool) -> Option<RawBox> {
+    if chapters.is_empty() || !track && chapters.iter().any(|c| c.title.is_some()) {
+        return None;
+    }
+    let listed = chapters.get(..chapters.len().min(255)).unwrap_or_default();
+    let mut list = b"chpl\x01\0\0\0\0\0\0\0".to_vec();
+    list.push(u8::try_from(listed.len()).unwrap_or(u8::MAX));
+    for chapter in listed {
+        let title = cut_title(chapter.title.as_deref().unwrap_or_default(), 255);
+        list.extend((chapter.start_ns / 100).to_be_bytes());
+        list.push(u8::try_from(title.len()).unwrap_or(u8::MAX));
+        list.extend(title.as_bytes());
+    }
+    let size = u32::try_from(list.len().saturating_add(4)).unwrap_or(u32::MAX);
+    Some(RawBox {
+        kind: FourCc(*b"udta"),
+        payload: [&size.to_be_bytes()[..], &list].concat(),
+    })
 }
 
 /// Follows the text of a sample: it is UTF-8.
@@ -69,14 +135,14 @@ impl<'a> ChapterCursor<'a> {
 impl ChapterTrack {
     /// The track of these chapters. A sample lasts until the next one starts,
     /// so the first starts at 0, and a gap belongs to the chapter before it.
-    /// `None` for chapters that all end at 0.
-    pub(crate) fn new(
-        chapters: &[Chapter],
-        clock: u32,
-        movie_timescale: u32,
-    ) -> Result<Option<Self>, Error> {
-        let mut ends: Vec<u64> = chapters.iter().skip(1).map(|c| c.start_ns).collect();
-        ends.extend(chapters.last().map(|c| c.end_ns));
+    /// `None` for chapters that all end at 0 or have no title.
+    fn new(chapters: &[Chapter], clock: u32, movie_timescale: u32) -> Result<Option<Self>, Error> {
+        let titled: Vec<_> = chapters
+            .iter()
+            .filter_map(|c| Some((c, c.title.as_deref()?)))
+            .collect();
+        let mut ends: Vec<u64> = titled.iter().skip(1).map(|(c, _)| c.start_ns).collect();
+        ends.extend(titled.last().map(|(c, _)| c.end_ns));
         let mut last = 0;
         for end in &mut ends {
             last = last.max(*end);
@@ -99,14 +165,10 @@ impl ChapterTrack {
             timescale /= 2;
         }
         let (mut samples, mut data, mut at) = (Vec::new(), Vec::new(), 0);
-        for (chapter, end) in chapters.iter().zip(&ends) {
+        for ((_, title), end) in titled.iter().zip(&ends) {
             let end = ticks(*end, timescale)?;
-            let mut length = chapter.title.len().min(usize::from(u16::MAX));
-            while !chapter.title.is_char_boundary(length) {
-                length = length.saturating_sub(1);
-            }
-            let title = chapter.title.get(..length).unwrap_or_default();
-            let length = u16::try_from(length).map_err(|_| overflow())?;
+            let title = cut_title(title, usize::from(u16::MAX));
+            let length = u16::try_from(title.len()).map_err(|_| overflow())?;
             data.extend(length.to_be_bytes());
             data.extend(title.as_bytes());
             data.extend(ENCODING);
@@ -130,7 +192,7 @@ impl ChapterTrack {
 
     /// [`ChapterTrack::new`] with its tables, of at most `limit` bytes, for a
     /// writer without a [`Muxer`].
-    pub(crate) fn with_tables(
+    fn with_tables(
         chapters: &[Chapter],
         clock: u32,
         movie_timescale: u32,
@@ -146,6 +208,19 @@ impl ChapterTrack {
         tables.decode_start = first(track.timescale);
         tables.finish();
         Ok(Some((track, tables)))
+    }
+
+    /// [`Self::with_tables`], or `None` for chapters that do not fit.
+    pub(crate) fn with_tables_that_fit(
+        chapters: &[Chapter],
+        clock: u32,
+        movie_timescale: u32,
+        limit: u64,
+    ) -> Result<Option<(Self, Tables)>, Error> {
+        match Self::with_tables(chapters, clock, movie_timescale, limit) {
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => Ok(None),
+            chapters => chapters,
+        }
     }
 
     /// The track as `track_id`, with the tables of [`Self::with_tables`].
@@ -193,8 +268,39 @@ impl ChapterTrack {
         }
     }
 
+    /// Adds the track of these chapters after all others, which then refer to
+    /// it. `None` for chapters that do not fit.
+    pub(crate) fn add_that_fits(
+        chapters: &Chapters,
+        muxer: &mut Muxer,
+        clock: u32,
+        movie_timescale: u32,
+    ) -> Result<Option<Self>, Error> {
+        let others = muxer.track_count();
+        let clock = chapters.clock.filter(|own| *own > 0).unwrap_or(clock);
+        let added = Self::new(&chapters.list, clock, movie_timescale).and_then(|track| {
+            if let Some(track) = &track {
+                track.add(muxer, others)?;
+            }
+            Ok(track)
+        });
+        let added = match added {
+            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
+                while muxer.track_count() > others {
+                    muxer.pop_track();
+                }
+                None
+            }
+            added => added?,
+        };
+        if chapters.nero_list {
+            muxer.replace_nero_list(nero_list(&chapters.list, added.is_some()));
+        }
+        Ok(added)
+    }
+
     /// Adds the track, which the first `others` tracks then refer to.
-    pub(crate) fn add(&self, muxer: &mut Muxer, others: usize) -> Result<(), Error> {
+    fn add(&self, muxer: &mut Muxer, others: usize) -> Result<(), Error> {
         let track = muxer.add_track(TrackHeader {
             media: TrackMedia::Chapters,
             timescale: self.timescale,

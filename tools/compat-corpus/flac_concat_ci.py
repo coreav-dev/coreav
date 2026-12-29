@@ -1,6 +1,7 @@
 """Current fixture CI policy. Never use this adapter to judge a frozen round."""
 import argparse
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import timecode_copy_ci
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT
 
 LEGACY_ORACLE = copy_check.oracle
+LEGACY_SELECTION = copy_check.selection
 MAX_PACKET = 16 << 20
 MAX_PACKETS = 1 << 16
 FROZEN = ('scripts/clip_check.py', 'scripts/join_check.py', 'scripts/remux_check.py',
@@ -263,6 +265,10 @@ def current_oracle(record, tools):
     return untimecoded_oracle(record, tools)
 
 
+def current_selection(ffprobe, record, ffmpeg):
+    return chapter_copy_ci.selection(record, {'ffmpeg': ffmpeg, 'ffprobe': ffprobe}, LEGACY_SELECTION)
+
+
 def untimecoded_oracle(record, tools):
     if chapter_copy_ci.applies(record, tools):
         return chapter_copy_ci.problems(record, tools, enabled_oracle)
@@ -300,6 +306,7 @@ def main():
     for record in exact_cases(json.loads(Path(args.records).read_text())):
         qualified_format(record, {'ffprobe': args.ffprobe})
     copy_check.oracle = current_oracle
+    copy_check.selection = functools.partial(current_selection, args.ffprobe)
     return copy_check.main()
 
 

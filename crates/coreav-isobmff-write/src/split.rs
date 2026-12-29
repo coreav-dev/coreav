@@ -235,6 +235,8 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
             plan,
             video_tables: video_built,
             audio: cut_audio,
+            chapters: Vec::new(),
+            chapter_bytes: 0,
         };
         let mut out = open(index)?;
         let mut cut = cut;

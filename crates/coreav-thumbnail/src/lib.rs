@@ -61,6 +61,8 @@ use coreav_frame::{ChromaUpsampling, Filter, Frame, FrameError, Picture};
 use coreav_isobmff::{PlanningBudget, Rational, Source};
 
 pub use bmp::encode as encode_bmp;
+#[doc(hidden)]
+pub use bmp::encode_in_place as encode_bmp_in_place;
 #[cfg(feature = "native-h264")]
 pub use bounded::{thumbnail_bounded, thumbnail_bounded_with_budgets};
 pub use color::frame_color;
@@ -1966,6 +1968,10 @@ mod skip_tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     /// One length-prefixed (4 bytes) HEVC unit of `kind` at TemporalId
@@ -2142,6 +2148,10 @@ mod skip_tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     #[test]
@@ -2286,6 +2296,10 @@ mod skip_tests {
         }
         fn info(&self) -> &DecoderInfo {
             &self.info
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
         }
     }
 

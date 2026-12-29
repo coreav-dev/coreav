@@ -60,6 +60,7 @@
     "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
+    "cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "first_input_only_maps_reuse_ordinary_copy_timing",
     "leading_negative_maps_preserve_destinations_and_match_pinned_fallback",
     "mapped_inputs_agree_with_the_pinned_ffmpeg",
@@ -100,6 +101,10 @@
     "ignored_copy_bitrates_match_the_native_default",
     "matroska_copy_bitrate_keeps_complete_native_files",
     "nonidentity_and_copy_audio_options_preserve_destinations"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
+    "chapters_change_neither_the_program_nor_the_media",
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",
@@ -146,12 +151,16 @@
     "valid_reconstructed_range_boundaries_match_complete_pinned_bytes"
   ],
   "crates/coreav-cli/tests/ffmpeg_frames.rs": [
+    "a_damaged_image_pipe_reaches_the_fallback_only_before_it_is_written",
     "a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg",
     "a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does",
     "a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg",
     "a_late_seek_does_not_wait_for_the_frames_it_leaves_out",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
+    "a_long_image_pipe_is_whole_or_left_to_the_fallback",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
+    "a_non_blocking_pipe_gets_every_frame",
+    "a_refusal_behind_a_damaged_packet_starts_no_fallback",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
     "a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe",
     "a_seek_past_a_damaged_offset_keeps_the_pinned_ffmpegs_frames",
@@ -165,9 +174,11 @@
     "a_video_past_the_limit_of_a_thumbnail_decodes_whole",
     "a_window_that_ends_by_its_start_writes_nothing_as_in_the_pinned_ffmpeg",
     "ac3_after_a_long_gap_leaves_the_start_to_the_video_as_in_the_pinned_ffmpeg",
+    "ac3_whose_first_packet_is_damaged_keeps_the_pinned_ffmpegs_frames",
     "an_empty_window_beside_a_part_of_a_sample_runs_no_ffmpeg",
     "an_h265_cut_beside_sound_starts_as_in_the_pinned_ffmpeg",
     "an_h265_cut_copied_to_mp4_keeps_every_frame_of_the_pinned_ffmpeg",
+    "an_image_pipe_with_a_size_change_has_the_pinned_ffmpegs_sizes",
     "an_input_seek_past_a_size_change_stays_native",
     "an_open_gop_h264_cut_beside_sound_starts_as_in_the_pinned_ffmpeg",
     "colours_at_odd_sizes_place_chroma_as_the_pinned_ffmpeg_does",
@@ -179,8 +190,11 @@
     "hidden_frames_cost_no_wait",
     "image_names_limits_seeking_and_update_are_codec_independent",
     "image_output_inherits_h264_container_colour_without_vui_signalling",
+    "image_pipes_outside_the_native_set_reach_the_pinned_ffmpeg",
     "images_and_raw_output_never_replace_the_input",
+    "images_are_the_same_at_every_thread_count",
     "images_repeat_held_frames_as_the_pinned_ffmpeg_does",
+    "images_to_a_pipe_are_the_pinned_ffmpegs",
     "late_video_beside_opus_starts_as_in_the_pinned_ffmpeg",
     "matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg",
     "matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames",
@@ -294,6 +308,19 @@
     "the_esds_states_the_buffer_and_the_bit_rates",
     "unmatched_mp3_encodes_refuse_without_touching_the_destination"
   ],
+  "crates/coreav-cli/tests/ffmpeg_mp3_pipe.rs": [
+    "a_closed_reader_of_mp3_output_ends_it_quietly",
+    "a_live_encoder_has_the_limits_of_others_and_a_day_of_processor_time",
+    "a_refused_command_leaves_the_pipe_to_the_fallback",
+    "a_signal_after_the_end_of_the_input_has_the_same_exit_status",
+    "a_signal_ends_the_input_and_keeps_what_was_read",
+    "a_signal_keeps_every_block_read_while_the_output_waits",
+    "an_encoder_that_ends_ends_the_command_while_the_input_is_open",
+    "an_encoder_that_fails_after_the_input_started_is_an_error",
+    "mp3_frames_arrive_while_the_input_is_still_open",
+    "pcm_without_one_whole_sample_fails_as_the_oracle_does",
+    "piped_pcm_to_mp3_matches_the_oracle"
+  ],
   "crates/coreav-cli/tests/ffmpeg_mpegts.rs": [
     "a_failed_write_keeps_the_destination_and_starts_no_fallback",
     "audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it",
@@ -316,6 +343,7 @@
     "a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads",
     "an_encoder_failure_beside_copied_video_reaches_the_fallback",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
+    "copied_video_beside_encoded_audio_keeps_the_chapters",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
     "damaged_audio_beside_copied_video_reaches_the_fallback",
@@ -328,6 +356,7 @@
     "a_copy_too_large_to_order_is_still_written",
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
     "automatic_copies_take_the_streams_the_oracle_takes",
+    "copies_from_several_inputs_keep_the_chapters_of_the_first_with_any",
     "copies_mapped_from_one_later_input_keep_the_oracle_packet_order",
     "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",
@@ -589,6 +618,7 @@
     "the_opus_encode_selects_the_first_decoded_stream_before_flac",
     "the_opus_encode_takes_opus_before_a_flac_stream",
     "times_in_decode_order_keep_every_frame",
+    "uneven_frames_are_told_a_rate_only_where_it_helps",
     "unscaled_encoding_preserves_declared_sar_without_changing_scale",
     "unsnapped_h264_times_keep_the_vui_rate",
     "variable_rate_sources_encode_as_ffmpeg_does"

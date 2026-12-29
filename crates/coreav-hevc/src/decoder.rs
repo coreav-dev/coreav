@@ -765,6 +765,18 @@ impl PictureDecoder {
         result
     }
 
+    /// Moves [`DecodeLimits::deadline`]. Complete pictures that still decode on
+    /// other threads keep the one they started with.
+    pub fn set_deadline(&mut self, deadline: std::time::Instant) {
+        self.limits.deadline = Some(deadline);
+        if let Some(session) = self.session.first_mut() {
+            session.pictures.limits.deadline = Some(deadline);
+            if let Some(frame) = session.pictures.frame.active.first_mut() {
+                frame.deadline = Some(deadline);
+            }
+        }
+    }
+
     /// Sets retained external capacity between operations, charging live codec state too.
     /// Reservation failure is terminal, like a decode or output-callback failure.
     pub fn set_external_memory(&mut self, bytes: usize) -> Result<()> {

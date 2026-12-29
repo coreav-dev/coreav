@@ -7,6 +7,7 @@
 //! [`CopyWindow`]. Nothing is decoded.
 
 use crate::audio;
+use crate::chapters::{self, ChapterTrack};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, esds, visual_sample_entry,
@@ -14,7 +15,7 @@ use crate::mux::{
 use crate::replace::{
     Replacement, Replacements, audio_edits, list_audio, roll_boxes, validate, validate_audio,
 };
-use crate::{ExtractError, OnUnsupported, TrackDropReason};
+use crate::{Chapters, ExtractError, OnUnsupported, TrackDropReason};
 use core::fmt;
 use coreav_isobmff::{FourCc, Profile};
 use coreav_mkv::{Allowlist, Codec, Encoding, Segment, SliceSource, Source, Track, TrackKind};
@@ -208,6 +209,9 @@ pub struct MatroskaRemuxOptions {
     /// stream fails the remux ([`MatroskaRemuxError::VideoNotCopied`]), so
     /// that a video never silently becomes an audio-only file.
     pub drop_video: bool,
+    /// The chapters to write, as [`RemuxOptions::chapters`](crate::RemuxOptions::chapters)
+    /// describes. The source's own are not read.
+    pub chapters: Chapters,
     /// List the compatible brands that `ffmpeg` lists for the tracks, in its
     /// order. The default keeps the native list.
     pub ffmpeg_brands: bool,
@@ -959,6 +963,12 @@ fn remux<S: Source, R: Source, W: Write>(
     if options.ffmpeg_brands {
         muxer.set_ffmpeg_file_type()?;
     }
+    // The clock of every stream of the source.
+    let clock = chapters::clock([video_timescale(&segment)]);
+    let chapters =
+        ChapterTrack::add_that_fits(&options.chapters, &mut muxer, clock, movie_timescale)?;
+    let mut chapter_samples = chapters.as_ref().map(ChapterTrack::cursor);
+
     let head = muxer.write_head(&mut out)?;
     let mut window = CopyWindow::new();
     // The replacements' samples, each read through a window of their own
@@ -968,6 +978,10 @@ fn remux<S: Source, R: Source, W: Write>(
     let mut next = vec![0usize; written.len()];
     let mut nals = Vec::new();
     muxer.for_each_chunk(|index, count| -> Result<(), MatroskaRemuxError> {
+        if let Some(chapters) = chapter_samples.as_mut().filter(|_| index == written.len()) {
+            let next = chapters.next(count);
+            return Ok(out.write_all(next.ok_or(MatroskaRemuxError::SourceChanged)?)?);
+        }
         let plan = written.get(index).and_then(|k| kept.get(*k));
         let (Some(plan), Some(position)) = (plan, next.get_mut(index)) else {
             return Err(MatroskaRemuxError::SourceChanged);

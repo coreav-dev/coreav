@@ -36,6 +36,8 @@ pub struct TextSample {
     pub text: String,
     /// Whether any sequence was replaced while decoding.
     pub invalid_text: bool,
+    /// Whether the text starts with a UTF-16 byte order mark.
+    pub utf16: bool,
     /// Modifier boxes after the text, counted by type.
     pub modifiers: ModifierCounts,
     /// Bytes after the text that do not form whole boxes: ignored.
@@ -49,6 +51,7 @@ pub fn parse_sample(data: &[u8]) -> Result<TextSample, SampleError> {
     let mut sample = TextSample {
         text: String::new(),
         invalid_text: false,
+        utf16: false,
         modifiers: [0; MODIFIERS.len() + 1],
         trailing_bytes: false,
     };
@@ -63,6 +66,7 @@ pub fn parse_sample(data: &[u8]) -> Result<TextSample, SampleError> {
         .split_at_checked(length)
         .ok_or(SampleError::Truncated)?;
     (sample.text, sample.invalid_text) = decode(text);
+    sample.utf16 = matches!(text, [0xFE, 0xFF, ..] | [0xFF, 0xFE, ..]);
     while !boxes.is_empty() {
         let Some((size, kind)) = boxes
             .split_first_chunk::<4>()

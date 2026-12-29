@@ -79,6 +79,8 @@ pub enum Muxer {
     F32le,
     /// One encoded image per file.
     Image2,
+    /// Encoded images one after another (`-f image2pipe`).
+    Image2Pipe,
     /// Encoded video packets without a container.
     Rawvideo,
     /// YUV4MPEG2 frames and their stream header.
@@ -88,7 +90,10 @@ pub enum Muxer {
 impl Muxer {
     /// Whether this muxer writes decoded video rather than a remux.
     pub fn frames(self) -> bool {
-        matches!(self, Self::Image2 | Self::Rawvideo | Self::Yuv4mpeg)
+        matches!(
+            self,
+            Self::Image2 | Self::Image2Pipe | Self::Rawvideo | Self::Yuv4mpeg
+        )
     }
     /// Whether this muxer writes Ogg.
     pub fn ogg(self) -> bool {
@@ -1399,6 +1404,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     let mut encoders = Vec::new();
     let mut audio_encoders = Vec::new();
     let mut movflags = false;
+    let update = output_options
+        .iter()
+        .any(|(option, _)| *option == "-update");
     for (option, value) in output_options {
         let text = value.unwrap_or_default();
         if let Some(spec) = codec_option(option) {
@@ -1698,6 +1706,13 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     } else if movflags || command.experimental || command.aac_filter {
         return Err(Refusal::not_native("these options on HLS output"));
     }
+    if command.muxer == Muxer::Image2Pipe && update {
+        return Err(not_native(
+            "-update",
+            None,
+            "it is native only for image files",
+        ));
+    }
     if movflags && command.muxer == Muxer::Flv {
         return Err(not_native(
             "-movflags",
@@ -1708,17 +1723,22 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     if command.experimental && raw {
         return Err(Refusal::not_native("-strict with raw PCM input"));
     }
-    if stdin(input) && raw_frames.is_none() && !matches!(command.muxer, Muxer::S16le | Muxer::F32le)
+    let raw_to_mp3 = raw && command.muxer == Muxer::Mp3 && stdout(output);
+    if stdin(input)
+        && raw_frames.is_none()
+        && !raw_to_mp3
+        && !matches!(command.muxer, Muxer::S16le | Muxer::F32le)
     {
         return Err(Refusal::not_native("an input from a pipe"));
     }
     if (output == "-" || output.starts_with("pipe:"))
         && !(stdout(output)
-            && (command.muxer.ogg()
+            && (raw_to_mp3
+                || command.muxer.ogg()
                 || command.muxer.matroska().is_some()
                 || matches!(
                     command.muxer,
-                    Muxer::S16le | Muxer::F32le | Muxer::Wav | Muxer::Rawvideo
+                    Muxer::S16le | Muxer::F32le | Muxer::Wav | Muxer::Rawvideo | Muxer::Image2Pipe
                 )))
     {
         return Err(Refusal::not_native("an output to a pipe"));
@@ -2160,6 +2180,12 @@ fn muxer(format: Option<&str>, output: &str) -> Result<Muxer, Refusal> {
         Some("f32le") => Ok(Muxer::F32le),
         Some("segment") => Ok(Muxer::Segment),
         Some("image2") => Ok(Muxer::Image2),
+        Some("image2pipe") if stdout(output) => Ok(Muxer::Image2Pipe),
+        Some("image2pipe") => Err(not_native(
+            "-f",
+            Some("image2pipe"),
+            "it is native only to standard output",
+        )),
         Some("rawvideo") => Ok(Muxer::Rawvideo),
         Some("yuv4mpegpipe") => Ok(Muxer::Yuv4mpeg),
         Some("matroska") => Ok(Muxer::Matroska),
@@ -2169,7 +2195,7 @@ fn muxer(format: Option<&str>, output: &str) -> Result<Muxer, Refusal> {
         Some(other) => Err(not_native(
             "-f",
             Some(other),
-            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, ogg, opus, flac, wav, s16le, f32le, image2, rawvideo, yuv4mpegpipe, matroska, webm, mpegts, flv and segment",
+            "coreav ffmpeg writes avi, mp4, ipod (M4A), mp3, ogg, opus, flac, wav, s16le, f32le, image2, image2pipe, rawvideo, yuv4mpegpipe, matroska, webm, mpegts, flv and segment",
         )),
         None => extension_muxer(output)
             .ok_or_else(|| Refusal::not_native("an unsupported output container")),
@@ -2403,6 +2429,11 @@ mod tests {
         }
         assert!(parse(&args("-i in.mp4 -f rawvideo -")).is_ok());
         assert!(parse(&args("-i in.mp4 -c:v png -f rawvideo -")).is_ok());
+        for output in ["-", "pipe:", "pipe:1"] {
+            let command =
+                parse(&args(&format!("-i in.mp4 -c:v png -f image2pipe {output}"))).unwrap();
+            assert_eq!(command.muxer, Muxer::Image2Pipe);
+        }
         for text in [
             "-r 1 -i in.mp4 out.png",
             "-i in.mp4 -frames:v -1 out.png",
@@ -2410,6 +2441,9 @@ mod tests {
             "-i in.mp4 -r 1/0 out.png",
             "-i in.mp4 -c copy -frames:v 1 out.mp4",
             "-i in.mp4 -f image2 -",
+            "-i in.mp4 -c:v png -f image2pipe out.png",
+            "-i in.mp4 -c:v png -f image2pipe pipe:2",
+            "-i in.mp4 -c:v png -update 0 -f image2pipe -",
         ] {
             assert!(parse(&args(text)).is_err(), "{text}");
         }

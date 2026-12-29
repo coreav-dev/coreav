@@ -114,6 +114,8 @@ pub struct Request {
     pub left_out_covers: Vec<u64>,
     /// `RemuxOptions::enable_first_tracks`: only `coreav ffmpeg` asks.
     pub enable_first_tracks: bool,
+    /// The chapters of MP4 output: only `coreav ffmpeg` asks.
+    pub chapters: coreav_isobmff_write::Chapters,
     /// `RemuxOptions::ffmpeg_brands`: only `coreav ffmpeg` asks.
     pub ffmpeg_brands: bool,
     /// `--audio opus`: one audio stream encoded to Opus instead.
@@ -268,6 +270,7 @@ pub fn make<S: Source>(
         },
         left_out_covers: request.left_out_covers.clone(),
         enable_first_tracks: request.enable_first_tracks,
+        chapters: request.chapters.clone(),
         ffmpeg_brands: request.ffmpeg_brands,
         aac_mp4_tail: request.aac_mp4_tail,
         start: request.start,
@@ -292,7 +295,7 @@ pub fn make<S: Source>(
     // dav1d and libvpx before the fallback), as `coreav thumbnail` without
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, request.strict_safe);
+    let decoders = crate::thumbnail::backends(Some(this), 0, true, false, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));

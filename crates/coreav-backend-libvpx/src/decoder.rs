@@ -302,6 +302,12 @@ impl Decoder for LibvpxDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        if let Some(later) = self.deadline.checked_add(work()) {
+            self.deadline = later;
+        }
+    }
 }
 
 /// The fixed part of libvpx's memory in [`fits_memory`]'s estimate.

@@ -1712,7 +1712,6 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
         ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 4),
         ("-i IN -an -c:v libx264 OUT", "size_inband_sps.mp4", 4),
         ("-i IN -an -c:v libx264 OUT", "timecode.mov", 4),
-        ("-i IN -an -c:v libx264 OUT", "chapters.mov", 4),
         ("-i IN -c:v libx264 -pix_fmt yuv444p OUT", "basic.mp4", 4),
         ("-i IN -c:v libx264 -vf hflip OUT", "basic.mp4", 4),
         (
@@ -1742,6 +1741,20 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
             std::fs::remove_file(&out).unwrap();
         }
     }
+    let (code, stderr) = run("-i IN -an -c:v libx264 OUT", "chapters.mov", &out);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        probe_json(
+            &tools,
+            &["-show_entries", "stream=codec_type,codec_tag_string"],
+            &out
+        )["streams"],
+        serde_json::json!([
+            {"codec_type": "video", "codec_tag_string": "avc1"},
+            {"codec_type": "data", "codec_tag_string": "text"},
+        ]),
+    );
+    std::fs::remove_file(&out).unwrap();
     let (code, stderr) = run(
         "-noautorotate -i IN -an -c:v libx264 -preset ultrafast OUT",
         "rotate_ccw90.mp4",
@@ -2649,9 +2662,10 @@ fn raw_rgb_encodes_state_the_pinned_ffmpegs_header_fields() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// Either encoder program spends `-b:v` as FFmpeg does, so the pictures are
-/// the same. The presets are those without MB-tree, with which the x264
-/// program and libx264 can code a short stream differently on some machines.
+/// Either encoder program is told the source's rate and spends `-b:v` as
+/// FFmpeg does, so the pictures and the header fields are the same. The presets
+/// are those without MB-tree, with which the x264 program and libx264 can code a
+/// short stream differently on some machines.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
@@ -2674,6 +2688,9 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
         ("30000/1001", &["-b:v", "300k", "-preset", "superfast"][..]),
         ("7.3", &["-b:v", "80k", "-preset", "ultrafast"]),
         ("50", &["-b:v", "1500k", "-g", "20", "-preset", "superfast"]),
+        ("7.3", &["-crf", "28", "-preset", "superfast"]),
+        ("60", &["-preset", "ultrafast"]),
+        ("50", &["-frames:v", "1", "-preset", "superfast"]),
     ] {
         let source = dir.join("source.mp4");
         let filter = format!("testsrc2=size=320x240:rate={rate}:duration=3");
@@ -2715,10 +2732,119 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The source's rate is told only where it brings an encode closer to FFmpeg's.
+/// FFmpeg finds the rate of uneven frames itself, here another one than
+/// `coreav ffprobe` states. And with a first frame before the start, which
+/// FFmpeg leaves out, x264 keeps the times. Above 210 frames a second it also
+/// keeps them where a long last frame makes FFmpeg state the average rate, and
+/// the level is then the same. Above 60 a late frame makes FFmpeg find another
+/// rate, so both encoder programs keep the times. At 60 it brings the pictures
+/// to FFmpeg's.
+#[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
+#[test]
+fn uneven_frames_are_told_a_rate_only_where_it_helps() {
+    let Some(tools) = tools() else { return };
+    let dir = dir("uneven-rates");
+    let successful = |command: &mut Command| {
+        let limit = std::time::Duration::from_secs(90);
+        let output = bounded::output(command, None, limit).unwrap();
+        assert!(output.status.success(), "{command:?}: {output:?}");
+        output.stdout
+    };
+    let encodes_to = |kind: &str, times: &str, frames: &str, options: &[&str], encoder: &Path| {
+        let source = dir.join("source.mp4");
+        let [reference, output] =
+            ["ffmpeg", "coreav"].map(|name| dir.join(name).with_extension(kind));
+        let filter = format!("settb=1/90000,setpts='{times}'");
+        let mut command = Command::new(&tools.ffmpeg);
+        command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+        command
+            .args(["testsrc2=size=322x182:rate=12.5"])
+            .args(["-frames:v", frames]);
+        command.args(["-vf", &filter, "-fps_mode", "passthrough"]);
+        command.args(["-enc_time_base", "1/90000"]);
+        command.args(["-video_track_timescale", "90000", "-pix_fmt", "yuv420p"]);
+        command.args(["-c:v", "libx264", "-preset", "veryfast", "-bf", "0"]);
+        successful(command.arg(&source));
+        for (command, file) in [
+            (
+                Command::new(&tools.ffmpeg).args(["-v", "error"]),
+                &reference,
+            ),
+            (
+                Command::new(bin())
+                    .arg("ffmpeg")
+                    .env("COREAV_FFMPEG", &tools.ffmpeg)
+                    .env("COREAV_X264", encoder)
+                    .env("COREAV_FALLBACK", NO_FALLBACK),
+                &output,
+            ),
+        ] {
+            command.args(["-y", "-i"]).arg(&source);
+            if kind == "mp4" {
+                command.args(["-fps_mode", "passthrough"]);
+            }
+            command.args(["-c:v", "libx264"]);
+            successful(command.args(options).arg(file));
+        }
+        let facts = |file: &Path| {
+            let mut command = Command::new(&tools.ffmpeg);
+            command.args(["-v", "error", "-i"]).arg(file);
+            command.args(["-map", "0:v", "-fps_mode", "passthrough"]);
+            let pictures = successful(command.args(["-f", "framemd5", "-"]));
+            (header_fields(&tools, file), pictures)
+        };
+        (facts(&output), facts(&reference))
+    };
+    let encodes = |times: &str, frames: &str, options: &[&str], encoder: &Path| {
+        encodes_to("mp4", times, frames, options, encoder)
+    };
+    let early = "PTS-0.2*90000/12.5*eq(N,2)";
+    let options = ["-crf", "28", "-preset", "slow"];
+    let (found, expected) = encodes(early, "3", &options, &dir.join("no-x264-program"));
+    assert!(found == expected, "{:?} {:?}", found.0, expected.0);
+    let before = "PTS-0.2*90000/12.5*eq(N,0)";
+    let options = ["-crf", "18", "-preset", "superfast"];
+    let (found, expected) = encodes(before, "12", &options, &tools.x264);
+    assert_ne!(found.0, expected.0);
+    let level = |fields: &[String]| {
+        let mut lines = fields.iter().filter(|line| line.contains("level_idc"));
+        lines.next().unwrap().clone()
+    };
+    let (found, expected) = encodes("N*90000/240", "4", &[], &tools.x264);
+    assert_ne!(found.0, expected.0);
+    assert_eq!(level(&found.0), level(&expected.0));
+    let (found, expected) = encodes_to("m3u8", "N*375", "4", &[], &tools.x264);
+    assert_eq!(level(&found.0), level(&expected.0));
+    let late = "N*300+100*eq(N,23)";
+    let (found, expected) = encodes(late, "24", &[], &dir.join("no-x264-program"));
+    assert_eq!(level(&found.0), level(&expected.0));
+    let no_x264 = dir.join("no-x264-program");
+    let late = ("N*1000+100*eq(N,23)", "24", &["-crf", "28"][..]);
+    let late_at_60 = ("N*1500+150*eq(N,59)", "60", &["-preset", "superfast"][..]);
+    for ((times, frames, options), encoder) in [
+        (late, &tools.x264),
+        (late, &no_x264),
+        (late_at_60, &tools.x264),
+    ] {
+        let (found, expected) = encodes(times, frames, options, encoder);
+        let [found, expected] = [found.1, expected.1].map(|listing| {
+            let text = String::from_utf8(listing).unwrap();
+            let frames = text.lines().filter(|line| !line.starts_with('#'));
+            let hash = |line: &str| line.rsplit(',').next().unwrap().to_owned();
+            frames.map(hash).collect::<Vec<_>>()
+        });
+        assert!(found == expected, "{times} {}", encoder.display());
+    }
+    let (found, expected) = encodes("round(N*90000/11)", "5", &[], &tools.x264);
+    assert!(found == expected, "{:?} {:?}", found.0, expected.0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// An `-s` with the size that the container states cuts the frames of an encode
 /// to it, in every pixel format that a decoder of the build gives. An odd size
 /// leaves the frames of another decoder than the native one whole. Raw video
-/// and images from such a decoder go to FFmpeg, which scales them.
+/// and images go to FFmpeg, which scales them.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn ffmpeg_cuts_every_pixel_format_to_the_container_size() {
@@ -2773,32 +2899,20 @@ fn ffmpeg_cuts_every_pixel_format_to_the_container_size() {
             let native = cfg!(feature = "native-h264") && ["yuv420p", "gray"].contains(format);
             let (raw, expected) = (dir.join("sized.yuv"), dir.join("expected.yuv"));
             let _ = std::fs::remove_file(&raw);
-            let result = sized(&raw);
-            if native {
-                assert!(result.status.success(), "{format} {width}: {result:?}");
-                successful(
-                    Command::new(&tools.ffmpeg)
-                        .args(["-v", "error", "-y", "-i"])
-                        .arg(&whole)
-                        .args(["-vf", &format!("crop={width}:{height}:0:0:exact=1")])
-                        .arg(&expected),
-                );
-            } else {
-                for output in [&raw, &dir.join("sized.png")] {
-                    let result = sized(output);
-                    assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
-                    assert!(!output.exists(), "{format} {width}");
-                }
-                let result = encode(&raw, &tools.ffmpeg);
-                assert!(result.status.success(), "{format} {width}: {result:?}");
-                successful(
-                    Command::new(&tools.ffmpeg)
-                        .args(["-v", "error", "-y", "-i"])
-                        .arg(&source)
-                        .args(["-s", &size])
-                        .arg(&expected),
-                );
+            for output in [&raw, &dir.join("sized.png")] {
+                let result = sized(output);
+                assert_eq!(result.status.code(), Some(4), "{format}: {result:?}");
+                assert!(!output.exists(), "{format} {width}");
             }
+            let result = encode(&raw, &tools.ffmpeg);
+            assert!(result.status.success(), "{format} {width}: {result:?}");
+            successful(
+                Command::new(&tools.ffmpeg)
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&source)
+                    .args(["-s", &size])
+                    .arg(&expected),
+            );
             assert!(
                 std::fs::read(&raw).unwrap() == std::fs::read(&expected).unwrap(),
                 "{format} {width}: other pixels"

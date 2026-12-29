@@ -18,8 +18,8 @@ mod mkv;
 
 use coreav_isobmff::{Budget, EditList, FourCc, Movie, Packet};
 use coreav_isobmff_write::{
-    MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary, OnUnsupported, TrackDropReason,
-    remux_matroska,
+    Chapter, MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary, OnUnsupported,
+    TrackDropReason, remux_matroska,
 };
 use coreav_mkv::{Allowlist, Codec, Encoding, SliceSource, Source};
 
@@ -380,6 +380,86 @@ fn vp9_and_opus_from_webm() {
     assert_eq!(media_time, 312);
     // The same input gives the same output.
     assert_eq!(remux(&source).1, output);
+}
+
+/// The chapters given become one more track, which the others refer to.
+#[test]
+fn chapters_become_a_text_track_after_the_streams() {
+    let source = mkv::small_webm();
+    let copy = |listed: &[(u64, u64, &str)], max_table_bytes: u64| {
+        let chapter = |(start, end, title): &(u64, u64, &str)| Chapter {
+            start_ns: start * 1_000_000,
+            end_ns: end * 1_000_000,
+            title: Some((*title).to_owned()),
+        };
+        let options = MatroskaRemuxOptions {
+            chapters: listed.iter().map(chapter).collect(),
+            ..MatroskaRemuxOptions::default()
+        };
+        let mut out = Vec::new();
+        let summary = remux_matroska(
+            SliceSource::new(&source),
+            &coreav_mkv::Limits::default(),
+            &coreav_isobmff::Limits {
+                max_table_bytes,
+                ..coreav_isobmff::Limits::default()
+            },
+            &Allowlist::default(),
+            &options,
+            &mut out,
+        )?;
+        assert_eq!(summary.bytes_written, out.len() as u64);
+        Ok::<_, MatroskaRemuxError>(out)
+    };
+    let most = coreav_isobmff::Limits::default().max_table_bytes;
+    let plain = copy(&[], most).unwrap();
+    let out = copy(&[(100, 700, "one"), (1_333, 5_000, "zw\u{f6}lf")], most).unwrap();
+    let limits = coreav_isobmff::Limits::default();
+    let listed = coreav_isobmff::Allowlist::new(&[
+        coreav_isobmff::Codec::Vp9,
+        coreav_isobmff::Codec::Opus,
+        coreav_isobmff::Codec::QuickTimeText,
+    ]);
+    let read = |data: &[u8]| {
+        let source = coreav_isobmff::SliceSource::new(data);
+        coreav_isobmff::probe(source, &limits, &listed).unwrap()
+    };
+    let (movie, before) = (read(&out), read(&plain));
+    assert_eq!((movie.tracks.len(), before.tracks.len()), (3, 2));
+    assert_eq!(movie.chapter_tracks, [3]);
+    let reference = [b"tref", &[0, 0, 0, 12][..], b"chap", &[0, 0, 0, 3]].concat();
+    let references = out.windows(reference.len()).filter(|w| *w == reference);
+    assert_eq!(references.count(), 2);
+    let samples = |data: &[u8], movie: &Movie, track: usize| -> Vec<_> {
+        let mut budget = Budget::new(&limits);
+        let source = coreav_isobmff::SliceSource::new(data);
+        let packets = movie.packets(track, source, &limits, &mut budget).unwrap();
+        let packets = packets.map(|p| p.unwrap());
+        let sample = |p: Packet| {
+            let at = p.offset as usize;
+            let bytes = data[at..at + p.size as usize].to_vec();
+            (p.dts, p.duration, bytes)
+        };
+        packets.map(sample).collect()
+    };
+    let text = |title: &str| {
+        let length = (title.len() as u16).to_be_bytes();
+        [&length, title.as_bytes(), b"\0\0\0\x0cencd\0\0\x01\0"].concat()
+    };
+    let wanted = [(0, 1_333, text("one")), (1_333, 3_667, text("zw\u{f6}lf"))];
+    assert_eq!(samples(&out, &movie, 2), wanted);
+    for track in 0..2 {
+        assert_eq!(
+            samples(&out, &movie, track),
+            samples(&plain, &before, track)
+        );
+        assert_eq!(movie.tracks[track].edits, before.tracks[track].edits);
+    }
+
+    // What does not fit is left out.
+    let least = (0..20_000).find(|bytes| copy(&[], *bytes).is_ok()).unwrap();
+    let many: Vec<_> = (0..1_000).map(|n| (n, n + 1, "x")).collect();
+    assert_eq!(copy(&many, least).unwrap(), plain);
 }
 
 /// Named streams are written in the order named, a stream named twice as

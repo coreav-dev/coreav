@@ -714,11 +714,6 @@ fn several_inputs_refuse_what_would_differ() {
         &ENCODE,
         "chapters with several inputs",
     );
-    inputs.refused(
-        &["small.mp4", "chapters.mp4"],
-        &COPY,
-        "chapters with several inputs",
-    );
     // Edits that end before the media does.
     inputs.make("trimmed.mp4", &["160x96"], &["2"], &[]);
     let mut bytes = std::fs::read(inputs.path("trimmed.mp4")).unwrap();
@@ -742,6 +737,98 @@ fn several_inputs_refuse_what_would_differ() {
         let result = inputs.native(&["small.mp4", "large.mp4"], options, "large.mp4");
         assert_eq!(result.status.code(), Some(2), "{result:?}");
         assert_eq!(std::fs::read(inputs.path("large.mp4")).unwrap(), before);
+    }
+}
+
+#[test]
+fn copies_from_several_inputs_keep_the_chapters_of_the_first_with_any() {
+    let inputs = Inputs::new("chapters");
+    inputs.make("none.mp4", &["320x192"], &["2"], &[]);
+    let list = |titles: &[(u32, u32, &str)]| {
+        let of = |(start, end, title): &(u32, u32, &str)| {
+            format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={title}\n")
+        };
+        format!(
+            ";FFMETADATA1\n{}",
+            titles.iter().map(of).collect::<String>()
+        )
+    };
+    let many: Vec<(u32, u32, &str)> = (0..10_001).map(|n| (n, n + 1, "x")).collect();
+    for (name, chapters) in [
+        ("a.mp4", &[(0, 150, "A1"), (150, 400, "A2")][..]),
+        ("b.mp4", &[(0, 250, "B1"), (250, 333, "B2")]),
+        ("empty.mp4", &[(0, 0, "zero")]),
+        ("many.mp4", &many),
+        ("late.mp4", &[(0, 150, "L1"), (150, 400, "L2")]),
+    ] {
+        let path = inputs.path("chapters.txt");
+        std::fs::write(&path, list(chapters)).unwrap();
+        let (source, output) = (inputs.path("none.mp4"), inputs.path(name));
+        let maps = ["-map", "0", "-map_chapters", "1", "-c", "copy"];
+        let maps = [&maps[..], &["-movie_timescale", "1000"]].concat();
+        let track_only = ["-movflags", "disable_chpl", &output];
+        let late = ["-itsoffset", "0.1", "-i", &source, "-i", &path];
+        let written = if name == "late.mp4" {
+            // With a Nero list, whose times have to move too.
+            [&late, &maps[..], &["-copyts", &output]].concat()
+        } else {
+            [&["-i", &source, "-i", &path], &maps[..], &track_only].concat()
+        };
+        oracle(&written);
+    }
+    let chapters = |name: &str| {
+        let shown = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-show_chapters", "-of", "csv=p=0"])
+            .arg(inputs.path(name))
+            .output()
+            .unwrap();
+        assert!(shown.status.success());
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    let nero_list = |name: &str| {
+        let bytes = std::fs::read(inputs.path(name)).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"chpl")?;
+        let size = u32::from_be_bytes(bytes[at - 4..at].try_into().unwrap());
+        Some(bytes[at..at + size as usize - 4].to_vec())
+    };
+    let every = ["-map", "0", "-map", "1", "-c", "copy"];
+    let later = ["-map", "1:v", "-map", "1:a", "-c", "copy"];
+    let mixed = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+    let first = ["-map", "0:v", "-map", "0:a", "-c", "copy"];
+    for (names, titles) in [
+        (["none.mp4", "a.mp4"], ["A1", "A2"]),
+        (["a.mp4", "none.mp4"], ["A1", "A2"]),
+        (["a.mp4", "b.mp4"], ["A1", "A2"]),
+        (["b.mp4", "a.mp4"], ["B1", "B2"]),
+        (["late.mp4", "none.mp4"], ["L1", "L2"]),
+        (["none.mp4", "late.mp4"], ["L1", "L2"]),
+    ] {
+        for options in [&every[..], &later, &mixed, &first, &COPY] {
+            // FFmpeg keeps titles of both chapter tracks.
+            if options == every && !names.contains(&"none.mp4") {
+                inputs.refused(&names, options, "");
+                continue;
+            }
+            inputs.oracle(&names, options, "theirs.mp4");
+            inputs.written(&names, options, "mine.mp4");
+            let mine = chapters("mine.mp4");
+            assert_eq!(mine, chapters("theirs.mp4"), "{names:?} {options:?}");
+            // The list of a first input that starts at 0 is copied as it is.
+            if names[0] == "none.mp4" || names[0] == "late.mp4" {
+                let list = nero_list("mine.mp4");
+                assert!(list.is_some(), "{names:?} {options:?}");
+                assert_eq!(list, nero_list("theirs.mp4"), "{names:?} {options:?}");
+            }
+            for title in titles {
+                assert!(mine.contains(title), "{names:?} {options:?}: {mine}");
+            }
+        }
+    }
+    // The chapters of the first input that CoreAV does not write are not
+    // replaced with those of the second.
+    for name in ["empty.mp4", "many.mp4"] {
+        inputs.written(&[name, "a.mp4"], &mixed, "mine.mp4");
+        assert_eq!(chapters("mine.mp4"), "", "{name}");
     }
 }
 

@@ -12,6 +12,8 @@
 //! decode, or one of more than two channels, is refused before the video
 //! encoder starts.
 
+mod live;
+
 use core::ops::Range;
 use std::borrow::Cow;
 use std::fs::File;
@@ -25,6 +27,7 @@ use coreav_audio::{Gaps, LimitKind, OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
 use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
+use coreav_isobmff_write::mkv_output::SourceChapter;
 use coreav_isobmff_write::mux::{
     RawBox, audio_sample_entry, esds, mpeg_audio_esds, pcm_s16_sample_entry,
 };
@@ -34,6 +37,7 @@ use coreav_worker::opus::{
     packets_for,
 };
 use coreav_worker::{ExecLauncher, HugePages};
+pub use live::LiveMp3;
 
 use crate::aac::{self, AacAudio};
 use crate::encoder::{EncoderLimits, Process, Sink, command, is_path};
@@ -458,6 +462,7 @@ impl EncodedAudio {
     pub fn write_mp3<W: Write + ?Sized>(
         &self,
         tags: &[(String, String)],
+        chapters: &[SourceChapter],
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
@@ -465,7 +470,8 @@ impl EncodedAudio {
             return Err(Error::Unsupported("non-MP3 audio in MP3 output".into()));
         };
         let sizes: Vec<_> = self.samples.iter().map(|sample| sample.size).collect();
-        let metadata = mp3::metadata(info, tags).map_err(|e| encoder_error(e.to_string()))?;
+        let metadata =
+            mp3::metadata(info, tags, chapters).map_err(|e| encoder_error(e.to_string()))?;
         let frame = mp3::info_frame(info, &sizes).map_err(|e| encoder_error(e.to_string()))?;
         out.write_all(&metadata)
             .and_then(|()| out.write_all(&frame))
@@ -517,15 +523,19 @@ impl EncodedAudio {
     /// Writes this checked stream alone as MP4 or M4A, without opening
     /// the source again. `file_type` selects the brands. The edit list
     /// presents exactly the submitted samples after any leading silence.
+    /// `chapters`, on the output's timeline, become a track of their own.
     /// A partial output must be discarded if writing fails.
     pub fn write_mp4<W: Write + ?Sized>(
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
+        chapters: Vec<coreav_isobmff_write::Chapter>,
         limits: &coreav_isobmff::Limits,
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
-        self.write_mp4_head(file_type, self.timescale, *b"und", limits, deadline, out)?;
+        let chapters = coreav_isobmff_write::Chapters::beside(chapters, [self.timescale]);
+        let (clock, language) = (self.timescale, *b"und");
+        self.write_mp4_head(file_type, clock, language, &chapters, limits, deadline, out)?;
         self.write_packets(deadline, out)
     }
 
@@ -571,6 +581,7 @@ impl EncodedAudio {
             file_type,
             movie_timescale,
             language,
+            &coreav_isobmff_write::Chapters::default(),
             limits,
             deadline,
             &mut head,
@@ -587,11 +598,13 @@ impl EncodedAudio {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_mp4_head<W: Write + ?Sized>(
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
         movie_timescale: u32,
         language: [u8; 3],
+        chapters: &coreav_isobmff_write::Chapters,
         limits: &coreav_isobmff::Limits,
         deadline: Instant,
         mut out: &mut W,
@@ -673,8 +686,10 @@ impl EncodedAudio {
                 )
                 .map_err(writer)?;
         }
+        let chapters = muxer.add_chapters(chapters).map_err(writer)?;
         muxer.write_head(&mut out).map_err(Error::Remux)?;
-        Ok(())
+        out.write_all(&chapters)
+            .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))
     }
 
     fn write_packets<W: Write + ?Sized>(
@@ -1018,6 +1033,29 @@ pub fn encode_pcm(
     )
 }
 
+/// Refuses a `bitrate` outside `range`, and a `program` that is only a name.
+fn check_encoder(
+    codec: &str,
+    bitrate: Option<u32>,
+    range: std::ops::RangeInclusive<u32>,
+    program: &Path,
+) -> Result<(), Error> {
+    if bitrate.is_some_and(|b| !range.contains(&b)) {
+        return Err(Error::Unsupported(format!(
+            "an {codec} bit rate outside {} to {} bits a second",
+            range.start(),
+            range.end()
+        )));
+    }
+    if !is_path(program) {
+        return Err(encoder_error(format!(
+            "the {codec} encoder program must be a path, not a name: {}",
+            program.display()
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_with(
     decode: impl FnOnce(Option<usize>, &mut Feed<'_>) -> Result<(coreav_audio::Summary, u64), Error>,
@@ -1033,32 +1071,11 @@ fn encode_with(
         Encode::Opus(s) => (s.stream, s.bitrate, MIN_BITRATE..=max_bitrate(8)),
         Encode::Aac(s, _) => (s.stream, s.bitrate, aac::MIN_BITRATE..=aac::MAX_BITRATE),
         Encode::Mp3(s, _) => {
-            let bitrate = match s.mode {
-                mp3::Mode::Constant(rate) => rate,
-                mp3::Mode::Quality(q) if q.is_finite() && (0.0..=9.0).contains(&q) => None,
-                mp3::Mode::Quality(_) => {
-                    return Err(Error::Unsupported("MP3 quality outside 0 to 9".into()));
-                }
-            };
+            let bitrate = s.mode.bitrate()?;
             (s.stream, bitrate, mp3::MIN_BITRATE..=mp3::MAX_BITRATE)
         }
     };
-    if bitrate.is_some_and(|b| !range.contains(&b)) {
-        return Err(Error::Unsupported(format!(
-            "an {} bit rate outside {} to {} bits a second",
-            encode.codec(),
-            range.start(),
-            range.end()
-        )));
-    }
-    let program = encode.program();
-    if !is_path(program) {
-        return Err(encoder_error(format!(
-            "the {} encoder program must be a path, not a name: {}",
-            encode.codec(),
-            program.display()
-        )));
-    }
+    check_encoder(encode.codec(), bitrate, range, encode.program())?;
     let spool = Spool::create(
         output,
         match encode {
@@ -2880,7 +2897,7 @@ mod tests {
     /// A directory of its own for `name`, with `body` in it as a `/bin/sh`
     /// script that stands in for the `ffmpeg` program.
     #[cfg(unix)]
-    fn ffmpeg_stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn ffmpeg_stand_in(name: &str, body: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("coreav-aac-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("ffmpeg");

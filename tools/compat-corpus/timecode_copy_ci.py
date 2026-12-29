@@ -91,6 +91,17 @@ def header_problems(output, reference, positions):
     return found
 
 
+def boxes(data, at, end):
+    while at + 8 <= end:
+        size = int.from_bytes(data[at:at + 4], 'big')
+        if size == 1:
+            size = int.from_bytes(data[at + 8:at + 16], 'big')
+        if size < 8 or at + size > end:
+            raise ValueError('stage=timecode_copy_boxes')
+        yield at, at + size, bytes(data[at + 4:at + 8])
+        at += size
+
+
 def without_timecode(data):
     return without_tracks(data, b'tmcd', b'tmcd')
 
@@ -100,24 +111,14 @@ def without_tracks(data, handler, reference):
     free space, so that no other byte moves."""
     data = bytearray(data)
 
-    def boxes(at, end):
-        while at + 8 <= end:
-            size = int.from_bytes(data[at:at + 4], 'big')
-            if size == 1:
-                size = int.from_bytes(data[at + 8:at + 16], 'big')
-            if size < 8 or at + size > end:
-                raise ValueError('stage=timecode_copy_boxes')
-            yield at, at + size, bytes(data[at + 4:at + 8])
-            at += size
-
     def visit(at, end):
-        for start, stop, kind in boxes(at, end):
+        for start, stop, kind in boxes(data, at, end):
             if kind == b'trak' and b'hdlr' in data[start:stop] and data[
                     data.index(b'hdlr', start, stop) + 12:][:4] == handler or kind == reference:
                 data[start + 4:start + 8] = b'free'
             elif kind in PARENTS:
                 visit(start + 8, stop)
-                if kind == b'tref' and all(name == b'free' for _, _, name in boxes(start + 8, stop)):
+                if kind == b'tref' and all(name == b'free' for _, _, name in boxes(data, start + 8, stop)):
                     data[start + 4:start + 8] = b'free'
 
     visit(0, len(data))

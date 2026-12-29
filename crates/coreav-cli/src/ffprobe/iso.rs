@@ -480,6 +480,7 @@ pub(super) fn probe<S: Source>(
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
     report.chapters_incomplete = meta.chapters_incomplete;
+    report.chapters_converted = meta.chapters_converted;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
@@ -657,7 +658,14 @@ pub(super) fn probe<S: Source>(
             track.description.height,
         ) {
             let index = report.streams.len();
-            report.other_sizes.push((index, (w.into(), h.into())));
+            let size = (w.into(), h.into());
+            let coded = info
+                .as_ref()
+                .and_then(|info| match track.description.codec {
+                    Codec::H264 => info.h264_whole,
+                    _ => info.coded_size,
+                });
+            report.other_sizes.push((index, size, coded == Some(size)));
         }
         let mut audio_header = Vec::new();
         if matches!(&track.description.fourcc.0, b"ac-3" | b"ec-3") {
@@ -795,7 +803,12 @@ pub(super) fn probe<S: Source>(
             (st.kind, *ts, get("start_pts"), get("duration_ts"))
         })
         .collect();
-    let unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    let mut unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    if !movie.fragmented && gapless.is_some() {
+        // `ffprobe` then states a start of 0 for the audio too, which is not
+        // done here.
+        unread.clear();
+    }
     let file_end = output_span(&spans);
     let lasting = without_unread(&mut spans, &unread);
     let [printed, listed] = printed_spans(movie, &spans, &first_starts, &mut *source, limits)
@@ -833,7 +846,12 @@ pub(super) fn probe<S: Source>(
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
-        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .zip(&movie.tracks)
+        .map(|((&(kind, timescale, _, duration), start), track)| {
+            // The start of an unread chapter track counts for no command.
+            let start = start.filter(|_| !unread_chapters(movie, track));
+            (kind, timescale, start, duration)
+        })
         .collect();
     if copied != spans {
         report.copy_timing = Some(super::CopyTiming {
@@ -1281,7 +1299,7 @@ fn start_lost<S: Source>(
     let mut budget = Budget::new(limits);
     let second = match movie
         .packets(track.index, &mut *source, limits, &mut budget)
-        .and_then(|mut packets| packets.nth(1).transpose())
+        .and_then(|mut packets| packets.next().transpose()?.and(packets.next()).transpose())
     {
         Ok(packet) => packet.map(|p| (p.dts, p.offset)),
         Err(error) => return quiet(error).map(|()| false),
@@ -1363,9 +1381,13 @@ pub(super) fn head<S: Source>(
     let decode_times = read.iter().map(|p| p.dts).collect();
     let packets = read.get(..START_PACKETS).unwrap_or(&read);
     let mut reorder = 0;
+    let mut latest = i64::MIN;
     for (i, p) in packets.iter().enumerate() {
-        let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
-        reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        if p.cts < latest {
+            let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
+            reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        }
+        latest = latest.max(p.cts);
     }
     Ok(Head {
         start: packets
@@ -1414,10 +1436,15 @@ fn shown_start<S: Source>(
         return Ok(start);
     };
     let mut budget = Budget::new(limits);
-    let packets: Vec<_> = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-        Ok(packets) => packets.take(START_PACKETS).map_while(Result::ok).collect(),
+    let mut packets = Vec::new();
+    let listed = match movie.packets(track.index, &mut *source, limits, &mut budget) {
+        Ok(listed) => listed.take(START_PACKETS).try_for_each(|packet| {
+            packets.push(packet?);
+            Ok(())
+        }),
         Err(error) => return quiet(error).map(|()| None),
     };
+    listed.or_else(quiet)?;
     let mut skipped = 0;
     for packet in packets.iter().skip(1) {
         let read =
@@ -2848,6 +2875,14 @@ fn extradata_size(track: &Track) -> Option<usize> {
     }
 }
 
+/// Whether `track` is a chapter track whose start `ffprobe` never learns: it
+/// reads no packets of one, and takes a start from an edit list only in a movie
+/// without an `mvex` box.
+fn unread_chapters(movie: &Movie, track: &Track) -> bool {
+    chapter_data(movie, track)
+        && (movie.fragmented || track.edit_list == coreav_isobmff::EditList::None)
+}
+
 /// The text and data tracks of a movie with an `mvex` box, also one without any
 /// fragment, that start before its audio and video, but whose packets `ffprobe`
 /// has not read when it states the streams: it reads until every audio and
@@ -2857,7 +2892,8 @@ fn extradata_size(track: &Track) -> Option<usize> {
 /// a track takes the times of the format. Its start does not count for them,
 /// and its length does where it is less than one second longer. Found with
 /// files by `ffmpeg` in which the text is stored before and after each of these
-/// bounds. None where the fragments cannot be read.
+/// bounds. None where the fragments cannot be read. In a movie without `mvex`
+/// only a chapter track without an edit list is such a track.
 fn unread_text<S: Source>(
     movie: &Movie,
     spans: &[Span],
@@ -2865,7 +2901,7 @@ fn unread_text<S: Source>(
     source: &mut S,
     limits: &Limits,
 ) -> Vec<usize> {
-    let Some(first) = span(spans).0.filter(|_| movie.fragmented) else {
+    let Some(first) = span(spans).0 else {
         return Vec::new();
     };
     let media = |track: &Track| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
@@ -2875,6 +2911,7 @@ fn unread_text<S: Source>(
         .zip(spans)
         .filter(|(track, (_, timescale, start, _))| {
             !media(track)
+                && (movie.fragmented || unread_chapters(movie, track))
                 && start
                     .and_then(|s| us(s, *timescale))
                     .is_some_and(|s| s < first)
@@ -5508,38 +5545,95 @@ mod tests {
         ));
     }
 
+    /// Fails the read at `at`, and keeps where all of them were.
+    #[cfg(feature = "transcode")]
+    struct Failing {
+        inner: crate::test_isobmff::fragments::Fragmented,
+        at: Option<u64>,
+        reads: Vec<u64>,
+    }
+
+    #[cfg(feature = "transcode")]
+    impl Source for Failing {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.inner.len()
+        }
+
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            self.reads.push(offset);
+            if Some(offset) == self.at {
+                return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
+            }
+            self.inner.read_exact_at(offset, buf)
+        }
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_first_packets_of_ac3_and_h265_pass_on_every_error() {
+        use crate::test_isobmff::fragments::{Fragmented, Track};
+        use coreav_isobmff::{Error, LimitKind};
+
+        type Search = fn(&Movie, &mut Failing, &Limits) -> Result<(), Error>;
+        let searches: [(TrackKind, Codec, Search); 2] = [
+            (TrackKind::Audio, Codec::Ac3, |movie, source, limits| {
+                let track = movie.tracks.first().unwrap();
+                start_lost(movie, track, source, limits).map(|_| ())
+            }),
+            (TrackKind::Video, Codec::Hevc, |movie, source, limits| {
+                let track = movie.tracks.first().unwrap();
+                shown_start(movie, track, Some(-1), source, limits).map(|_| ())
+            }),
+        ];
+        let limits = Limits::default();
+        let mut source = Failing {
+            inner: Fragmented::new(&[Track::H264], 2),
+            at: None,
+            reads: Vec::new(),
+        };
+        let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+        let record = super::super::video::hevc_test_record();
+        let track = movie.tracks.first_mut().unwrap();
+        track.description.codec_config.as_mut().unwrap().data = record;
+        for (kind, codec, search) in searches {
+            let track = movie.tracks.first_mut().unwrap();
+            (track.kind, track.description.codec) = (kind, codec);
+            source.at = None;
+            source.reads.clear();
+            search(&movie, &mut source, &limits).unwrap();
+            assert!(!source.reads.is_empty());
+            for at in std::mem::take(&mut source.reads) {
+                source.at = Some(at);
+                let found = search(&movie, &mut source, &limits);
+                assert!(matches!(found, Err(Error::Io(_))), "{at}: {found:?}");
+            }
+            source.at = None;
+            let small = Limits {
+                max_packet_bytes: 1,
+                ..Limits::default()
+            };
+            let found = search(&movie, &mut source, &small);
+            let limit = LimitKind::PacketBytes;
+            assert!(matches!(found, Err(Error::LimitExceeded { limit: l, .. }) if l == limit));
+        }
+    }
+
     #[cfg(feature = "transcode")]
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_start_of_an_h265_cut_passes_on_a_read_error() {
         use crate::test_isobmff::fragments::{Fragmented, Track};
 
-        struct Failing {
-            inner: Fragmented,
-            at: Option<u64>,
-        }
-
-        impl Source for Failing {
-            fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
-                self.inner.len()
-            }
-
-            fn read_exact_at(
-                &mut self,
-                offset: u64,
-                buf: &mut [u8],
-            ) -> Result<(), coreav_isobmff::Error> {
-                if Some(offset) == self.at {
-                    return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::Other));
-                }
-                self.inner.read_exact_at(offset, buf)
-            }
-        }
-
         let limits = Limits::default();
         let mut source = Failing {
             inner: Fragmented::new(&[Track::H264], 1),
             at: None,
+            reads: Vec::new(),
         };
         let mut movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
         let track = movie.tracks.first_mut().unwrap();

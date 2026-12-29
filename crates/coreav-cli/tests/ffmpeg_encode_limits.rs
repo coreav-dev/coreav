@@ -374,8 +374,9 @@ fn an_ffv1_encode_states_the_pixel_shape_that_ffmpeg_finds() {
 }
 
 /// `-s` is taken where it repeats the size of the container, or the stream's
-/// if the output has it. The Matroska stream leaves out its cropping, as some
-/// encoders do.
+/// if the output has it. The size before the cropping goes to FFmpeg, which
+/// scales to it, except for HLS. The Matroska stream leaves out its cropping,
+/// as some encoders do.
 #[test]
 fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
     let fixture = Fixture::new("encode-repeated-size");
@@ -394,24 +395,37 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
         dir,
     );
     for (source, size, code) in [
-        ("cropped.mp4", "192x160", 0),
+        ("cropped.mp4", "192x160", 4),
         ("cropped.mp4", "178x146", 0),
         ("cropped.mp4", "190x160", 4),
-        ("uncropped.mkv", "192x160", 0),
+        ("uncropped.mkv", "192x160", 4),
         ("uncropped.mkv", "192x152", 0),
         ("uncropped.mkv", "190x152", 4),
     ] {
+        let _ = std::fs::remove_file(dir.join("out.mp4"));
         let result = native(dir, &[], source, &["-s", size], "out.mp4");
         assert_eq!(
             result.status.code(),
             Some(code),
             "{source} {size}: {result:?}"
         );
+        if code == 0 {
+            let entries = ["-show_entries", "stream=width,height", "-of", "csv=p=0:s=x"];
+            let shown = probe(dir, &[&entries[..], &["out.mp4"]].concat());
+            assert_eq!(shown.trim(), size, "{source}");
+        } else {
+            assert!(!dir.join("out.mp4").exists(), "{source} {size}");
+        }
+    }
+    for source in ["cropped.mp4", "uncropped.mkv"] {
+        let result = native(dir, &[], source, &["-s", "192x160"], "out.m3u8");
+        assert!(result.status.success(), "{source}: {result:?}");
     }
     // A container that states one row of macroblocks less than the stream.
     state_height(dir, "whole.mp4", 144, "short.mp4");
     for output in ["out.yuv", "out.mp4", "out.m3u8"] {
-        for (size, code) in [("192x144", 0), ("192x152", 0), ("190x144", 4)] {
+        let cut = if output == "out.yuv" { 4 } else { 0 };
+        for (size, code) in [("192x144", cut), ("192x152", 0), ("190x144", 4)] {
             let result = native(dir, &[], "short.mp4", &["-s", size], output);
             assert_eq!(
                 result.status.code(),
@@ -428,6 +442,21 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
     ffmpeg(&["-i", "half.mp4", "-c", "copy", "half.mkv"], dir);
     let result = native(dir, &[], "half.mkv", &["-s", "192x8"], "out.mp4");
     assert_eq!(result.status.code(), Some(4), "{result:?}");
+    // Only the size before cropping is checked, not another one that the file
+    // states, larger or smaller.
+    let some = ["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=2"];
+    ffmpeg(
+        &[&["-i", "whole.mp4"], &some[..], &["partly.mkv"]].concat(),
+        dir,
+    );
+    let result = native(dir, &[], "partly.mkv", &["-s", "192x158"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    state_height(dir, "whole.mp4", 170, "tall.mp4");
+    let result = native(dir, &[], "tall.mp4", &["-s", "192x170"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    state_height(dir, "whole.mp4", 136, "far.mp4");
+    let result = native(dir, &[], "far.mp4", &["-s", "192x136"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
 }
 
 /// Copies the MP4 file `from` with another height in its sample entry.
@@ -440,7 +469,8 @@ fn state_height(dir: &Path, from: &str, height: u16, to: &str) {
 
 /// The container's size is the picture's only where it ends in the same
 /// macroblocks as the stream's: 146 lines of 152 do, 144 do not. An `-s` that
-/// repeats it still gives that size.
+/// repeats it still gives that size in an encode. Raw video goes to FFmpeg
+/// where it would scale.
 #[test]
 fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
     let fixture = Fixture::new("encode-container-size");
@@ -483,6 +513,11 @@ fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
         let stated = shown("sized.mp4");
         assert!(stated.starts_with(&format!("192,{height},")), "{stated}");
         let result = native(dir, &[], "in.mp4", &["-s", &size], "sized.yuv");
+        if height == 144 {
+            assert_eq!(result.status.code(), Some(4), "raw {size}: {result:?}");
+            assert!(!dir.join("sized.yuv").exists());
+            continue;
+        }
         assert!(result.status.success(), "raw {size}: {result:?}");
         let bytes = std::fs::metadata(dir.join("sized.yuv")).unwrap().len();
         assert_eq!(bytes, 5 * 192 * u64::from(height) * 3 / 2, "raw {size}");
@@ -491,9 +526,12 @@ fn a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it() {
     ffmpeg(&[&turned[..], &["turned.mp4"]].concat(), dir);
     state_height(dir, "turned.mp4", 144, "in.mp4");
     let result = native(dir, &[], "in.mp4", &["-s", "144x192"], "turned.yuv");
+    assert_eq!(result.status.code(), Some(4), "turned: {result:?}");
+    state_height(dir, "turned.mp4", 146, "in.mp4");
+    let result = native(dir, &[], "in.mp4", &["-s", "146x192"], "turned.yuv");
     assert!(result.status.success(), "turned: {result:?}");
     let bytes = std::fs::metadata(dir.join("turned.yuv")).unwrap().len();
-    assert_eq!(bytes, 5 * 144 * 192 * 3 / 2);
+    assert_eq!(bytes, 5 * 146 * 192 * 3 / 2);
 }
 
 /// An H.264 stream whose headers state several sizes: an avcC record with one

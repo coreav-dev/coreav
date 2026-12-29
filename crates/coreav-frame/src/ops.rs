@@ -1,7 +1,7 @@
 //! Frame operations on CPU pictures: crop, rotate, resize, conversion to
 //! RGB and the thumbnail path that resizes and converts in one pass.
 
-use crate::color::{Levels, Matrix, row_to_rgb8};
+use crate::color::{Levels, Lookup, Matrix, row_to_rgb8};
 use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
@@ -316,7 +316,10 @@ impl Picture {
         self.resize_to_rgb_with_parallelism(width, height, filter, color, chroma, false)
     }
 
-    fn resize_to_rgb_with_parallelism(
+    /// [`Self::resize_to_rgb`], on the caller's thread alone unless
+    /// `parallel`.
+    #[doc(hidden)]
+    pub fn resize_to_rgb_with_parallelism(
         &self,
         width: u32,
         height: u32,
@@ -329,7 +332,7 @@ impl Picture {
         if let PixelFormat::SemiPlanar { .. } = format {
             return self
                 .to_planar()?
-                .resize_to_rgb(width, height, filter, color, chroma);
+                .resize_to_rgb_with_parallelism(width, height, filter, color, chroma, parallel);
         }
         if matches!(format, PixelFormat::Rgb24 | PixelFormat::Rgba) {
             let resized = self.resize(width, height, filter, None)?;
@@ -340,6 +343,10 @@ impl Picture {
             };
         }
         let mut out = Picture::zeroed(width, height, PixelFormat::Rgb24)?;
+        let unscaled = width == self.width() && height == self.height();
+        if chroma == ChromaUpsampling::FfmpegCompatible && self.unscaled_to_rgb(color, &mut out) {
+            return Ok(out);
+        }
         let compatible = chroma == ChromaUpsampling::FfmpegCompatible
             && !matches!(format, PixelFormat::Gbr { .. });
         let siting = if compatible {
@@ -352,7 +359,6 @@ impl Picture {
         let lw = f64::from(self.width()) / f64::from(width);
         let lh = f64::from(self.height()) / f64::from(height);
         let (dst_w, dst_h) = (to_usize(width)?, to_usize(height)?);
-        let unscaled = width == self.width() && height == self.height();
         // In the FFmpeg-compatible mode chroma has half the output width.
         let chroma_w = if compatible && !unscaled {
             dst_w.div_ceil(2)
@@ -444,6 +450,47 @@ impl Picture {
             }
         }
         Ok(out)
+    }
+
+    /// Fills `out`, an RGB picture of the same size, with what
+    /// [`Self::resize_to_rgb`] gives in [`ChromaUpsampling::FfmpegCompatible`]
+    /// where each chroma sample is repeated over the pixels it covers and
+    /// every sample has 8 bits. `false` elsewhere, with `out` as it was.
+    #[doc(hidden)]
+    pub fn unscaled_to_rgb(&self, color: &ColorInfo, out: &mut Picture) -> bool {
+        let format = self.format();
+        let size = (self.width(), self.height());
+        if !matches!(format, PixelFormat::Yuv { depth: 8, .. })
+            || size.1 % 2 != 0
+            || (out.width(), out.height(), out.format()) != (size.0, size.1, PixelFormat::Rgb24)
+        {
+            return false;
+        }
+        let levels = Levels::new(8, color.full_range.unwrap_or(false));
+        let Some(lookup) = Lookup::new(Matrix::from_code(color.matrix), levels) else {
+            return false;
+        };
+        // Shared rows are copied before the first write, which can lack memory.
+        if out.row_mut(0, 0).is_none() {
+            return false;
+        }
+        let (sx, sy) = subsampling(format);
+        // Monochrome has no chroma planes: neutral chroma.
+        let neutral = vec![
+            128;
+            if format.plane_count() == 1 {
+                self.row(0, 0).map_or(0, <[u8]>::len)
+            } else {
+                0
+            }
+        ];
+        for (y, luma) in self.rows(0).enumerate() {
+            let chroma = |plane| self.row(plane, y >> sy).unwrap_or(&neutral);
+            if let Some(row) = out.row_mut(0, y) {
+                lookup.row((luma, chroma(1), chroma(2)), 1 << sx, row);
+            }
+        }
+        true
     }
 
     fn drop_alpha(&self) -> Result<Picture, FrameError> {
@@ -1160,5 +1207,52 @@ mod tests {
         .expect("mono");
         let grey = mono.to_rgb(&ColorInfo::default()).expect("rgb");
         assert!(grey.rows(0).all(|r| r.iter().all(|v| *v == 0)));
+    }
+
+    /// At the source size every pixel is its own samples' colour, whatever
+    /// the width, the chroma format and the padding of the rows.
+    #[test]
+    fn unscaled_colours_are_those_of_each_pixels_samples() {
+        for chroma in [Chroma::Cs420, Chroma::Cs422, Chroma::Cs444, Chroma::Mono] {
+            let format = PixelFormat::Yuv { chroma, depth: 8 };
+            for (w, h) in [(1, 2), (2, 2), (5, 4), (16, 6), (33, 8)] {
+                let mut seed = w * 31 + h;
+                let planes = (0..format.plane_count()).map(|plane| {
+                    let (width, height) = format.plane_size(plane, w, h).unwrap();
+                    let stride = width as usize + 3;
+                    let noise = (0..stride * height as usize).map(|_| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                        (seed >> 16) as u8
+                    });
+                    Plane::new(noise.collect(), stride)
+                });
+                let picture = Picture::new(w, h, format, planes.collect()).unwrap();
+                let (sx, sy) = subsampling(format);
+                for (code, full) in [(1, false), (6, true), (8, false), (9, false)] {
+                    let color = ColorInfo {
+                        matrix: Some(code),
+                        full_range: Some(full),
+                        ..ColorInfo::default()
+                    };
+                    let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
+                    let upsampling = ChromaUpsampling::FfmpegCompatible;
+                    let rgb = picture
+                        .resize_to_rgb(w, h, Filter::Bicubic, &color, upsampling)
+                        .unwrap();
+                    for (y, row) in rgb.rows(0).enumerate() {
+                        for (x, got) in row.chunks_exact(3).enumerate() {
+                            let sample = |plane: usize, x: usize, y: usize| {
+                                picture.row(plane, y).map_or(128.0, |row| f64::from(row[x]))
+                            };
+                            let (cx, cy) = (x >> sx, y >> sy);
+                            let (cb, cr) = (sample(1, cx, cy), sample(2, cx, cy));
+                            let want =
+                                crate::color::to_rgb8(matrix, levels, sample(0, x, y), cb, cr);
+                            assert_eq!(got, want, "{format:?} {w}x{h}, {code} {full}: {x} {y}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

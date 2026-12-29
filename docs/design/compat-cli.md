@@ -59,7 +59,7 @@ What `native` means, option by option. Anything not here is refused.
 | Flags | `-y`, `-n`, `-an`, `-vn`, `-sn`, `-dn`, `-hide_banner`, `-nostdin`, `-copyts`, `-start_at_zero`, `-ignore_unknown`, `-shortest`, and `-xerror` with `-f null` |
 | Frame-output values | `-frames:v`, `-vframes`, `-update`, `-r`, `-pix_fmt` and, for raw video, `-s`, within the limits in [frame-output.md](frame-output.md) |
 | Demuxers (`-f` before the first `-i`) | `concat`, `mov,mp4,m4a,3gp,3g2,mj2`, `matroska,webm`, and the aliases FFmpeg matches against those names: `mp4`, `mov`, `m4a`, `3gp`, `matroska`, `webm`. **Not** `mpegts`: `coreav probe` reads transport streams, no writer of step 1 does |
-| Muxers (`-f` after it) | `mp4`, `ipod`, `matroska`, `webm`, `hls`, `segment`; builds with a decoder backend also write `image2`, `rawvideo` and `yuv4mpegpipe`. Matroska/WebM support is described in [Matroska output](mkv-write.md) |
+| Muxers (`-f` after it) | `mp4`, `ipod`, `matroska`, `webm`, `hls`, `segment`; builds with a decoder backend also write `image2`, `image2pipe`, `rawvideo` and `yuv4mpegpipe`. Matroska/WebM support is described in [Matroska output](mkv-write.md) |
 | Containers written | MP4, M4A, Matroska (`.mkv`, audio-only `.mka`), WebM, HLS (`.m3u8`), and numbered segments. Builds with a decoder backend also write PNG/BMP images, image sequences, raw video and YUV4MPEG2 |
 | `-f null` | the job is a decode without output ([null-output.md](null-output.md)) |
 | `-f concat` | the input is a list file, and the job is `coreav join` (`docs/design/join.md`), which takes files sharing a codec configuration |
@@ -107,13 +107,15 @@ Native H.264 output accepts `-b:v`, `-crf`, `-g`, `-preset` and `-s` within the 
 
 Headerless audio output accepts `-f f32le` and `-f s16le`, their matching PCM codecs, and stdin/stdout descriptors through the [registered raw audio pipeline](raw-audio-pipes.md). Decoder eligibility distinguishes exact and conformance-only paths, while downmix, rate conversion and packing always require exact registration. Unregistered stages keep the fallback and strict-safe exit 4. [Bounded standalone WAVE PCM input](wav-pcm-source.md) reuses the existing parser's validated data spans; probing support alone never grants source eligibility.
 
+Raw `s16le` input from a pipe or a regular file also encodes to MP3 on standard output, frame by frame while the input arrives ([transcode.md](transcode.md), "MP3 while the input arrives"). Every refusal comes before the first read, so the fallback still gets the whole pipe.
+
 [Bounded standalone FLAC input](standalone-flac-pcm.md) supports known-length 16/24-bit mono/stereo to unchanged-rate/channel raw S16/F32. Its source loader reuses the metadata walk and retains the complete encoded payload under existing caps. A two-phase audio API validates integrity before publication and emits the same immutable bytes; it does not buffer a decoded file or relax decoder eligibility.
 
 [Integer WAVE-to-WAV output](wave-pcm-wav-output.md) supports file input and output with unchanged mono/stereo channels and sample rate, using S16 output by default or explicit `pcm_s16le`. It preserves complete pinned WAV bytes, including the encoder tag. Other input metadata requires `-map_metadata -1`; changed channels/rates, float sources, timing and WAV pipes retain fallback.
 
 Builds with a decoder backend also accept explicit `-c:v ffv1` for one progressive 8-bit planar YUV stream into `.mkv`. The encoder is native and adds no pixel conversion. Other selected streams require explicit exclusion. RGB, higher bit depths, changing geometry, transformations, trim and rate-control options are not native. The [FFV1 design](ffv1-encode.md) defines slice alignment, resource limits and exact decoded-pixel verification. Existing strict-safe and announced fallback rules are unchanged.
 
-Builds with a decoder backend also accept the image and raw-video output described in [frame-output.md](frame-output.md): `-c:v png`, `bmp` or `rawvideo`, `-f image2`, `rawvideo` or `yuv4mpegpipe`, `-frames:v`/`-vframes`, `-update`, output `-r` that only drops frames, `-pix_fmt` for the decoded format, or `rgb24` or `bgr24` in raw video, and `-s` for raw video at the size it has. Their extension defaults are limited to `.png`, `.bmp`, `.yuv` and `.y4m`. Builds without a decoder backend still refuse these jobs. The historical command-coverage labels stay unchanged.
+Builds with a decoder backend also accept the image and raw-video output described in [frame-output.md](frame-output.md): `-c:v png`, `bmp` or `rawvideo`, `-f image2`, `image2pipe`, `rawvideo` or `yuv4mpegpipe`, `-frames:v`/`-vframes`, `-update`, output `-r` that only drops frames, `-pix_fmt` for the decoded format, or `rgb24` or `bgr24` in raw video, and `-s` for raw video at the size it has. Their extension defaults are limited to `.png`, `.bmp`, `.yuv` and `.y4m`. Builds without a decoder backend still refuse these jobs. The historical command-coverage labels stay unchanged.
 
 Every refused option or property is **named** in the error, and the exit status is non-zero. A
 refused command never runs differently: in strict-safe mode it is refused,
@@ -1027,15 +1029,15 @@ status 4**, a status no other `coreav` command uses, so a script can tell
 "not supported here" from a failure. Rejected: reusing 1 (a rejected file)
 or 2 (a usage error), which would make a refusal look like a bad file or a
 typo. The other statuses keep their meaning in every `coreav` command: 1 the
-input was rejected (unrecognized or invalid; the
-message names the input, as `ffprobe`'s does), 2 a malformed command (a
+input was rejected (invalid, or unrecognized by a command without a fallback
+such as `coreav probe`; the message names the input, as `ffprobe`'s does), 2 a malformed command (a
 missing value, a second input, a value that does not parse; `ffprobe` also
 refuses those), 3 the input could not be read (missing, unreadable, a
 failed remote read), 141 standard output closed by its reader. `ffprobe`
 itself exits 1 for all of 1 to 3; a script that tests for success sees the
 same answer.
 
-Recognized standalone MP3, FLAC and WAV inputs are unsupported containers, not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
+Inputs in a format that CoreAV does not read, such as AVI, FLV and standalone MP3, are not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
 
 Audio bitrate and quality expressions outside the native numeric grammar are passed unchanged to FFmpeg, whose exit status is preserved. Strict-safe mode refuses them with status 4 without attempting to validate FFmpeg's expression grammar.
 
@@ -1216,8 +1218,9 @@ This path requires copied audio/video streams. Every
 input must be unfragmented, and its movie timescale must divide the first
 input's. An input that
 starts later than presentation time zero is moved to start there, as
-`ffmpeg` does (`copy-video-origin.md`). Input options,
-trimming, chapters, selected cover pictures, other input/output
+`ffmpeg` does (`copy-video-origin.md`). The copy has the chapters of the
+first input with any ([remux.md](remux.md#chapter-tracks)). Input options,
+trimming, selected cover pictures, other input/output
 containers and explicit metadata mapping are refused by name. The output
 is checked against every input, including hard links, before writing. The copy
 has the packet order of `ffmpeg`. When all streams are of one later input and
@@ -1246,7 +1249,8 @@ files, because a pipe read here could not be read again by the fallback.
 A command that encodes to MP4 runs when every selected stream, mapped or
 automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
 file it writes with that input alone, and so does CoreAV, with the same
-options and refusals. Chapters in any input are refused, because `ffmpeg`
+options and refusals. Chapters are written when the first input has them. When
+only a later one does, the command is refused, because `ffmpeg`
 takes them from any input. Encoding a stream of another input is refused,
 except one video stream, copied or encoded with libx264, beside one AAC stream
 ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).
@@ -1607,8 +1611,8 @@ runs the command as given ("Fallback to FFmpeg"). Each refusal
 leaves the files as they were, so FFmpeg finds them so: most come before
 any output is written, the ones found once the input is read included (an
 output that exists without `-y` or `-n`), and a join's come at its end,
-with the join written to a temporary file that is then removed. A file CoreAV
-rejects exits 1, a malformed command 2, an unreadable input 3.
+with the join written to a temporary file that is then removed. A damaged
+file that CoreAV rejects exits 1, a malformed command 2, an unreadable input 3.
 
 With `-n`, an output that exists is kept and the command exits 0, as
 FFmpeg's does, also when it is the input itself. FFmpeg looks only for a
@@ -2778,10 +2782,10 @@ and that the worker run directly refuses to open the FFmpeg backend.
    there the bytes are compared, which skips a copy of `coreav` too.
 3. None found: the refusal stands, exit 4, as today.
 
-Only a refusal is handed on. A file CoreAV rejects (exit 1), a malformed
-command (2) and an input that cannot be read (3) keep their status: the
-rejection of a file is CoreAV's verdict on that file, and handing it on
-would send FFmpeg exactly the files the checks stopped. No refusal writes
+Only a refusal is handed on. A file in a format CoreAV reads that it rejects
+(exit 1), a malformed command (2) and an input that cannot be read (3) keep
+their status: the rejection of a file is CoreAV's verdict on that file, and
+handing it on would send FFmpeg exactly the files the checks stopped. No refusal writes
 output, so no partial output exists. A refusal while the command line is
 parsed comes before the input is opened, so FFmpeg gets standard input
 unread; one while the job is planned or run comes once the input is read
@@ -2789,6 +2793,38 @@ unread; one while the job is planned or run comes once the input is read
 back on exit 1 too, which a drop-in would like but which defeats the
 checks; and a per-tool pair of variables, where one directory is how FFmpeg
 installs both tools.
+
+An input that no reader of CoreAV recognizes is a refusal, so FFmpeg reads
+AVI, FLV, ASF, MPEG-PS, HLS playlists, AIFF, images, subtitle files and the
+rest, or gives its own error. The first bytes decide, not the name:
+
+- **Damage.** A damaged MP4, MOV, Matroska, WebM, WAVE or FLAC file still
+  starts as one, and keeps exit 1 where CoreAV rejects it. `-f null` is the
+  exception: a fault is a refusal there ([null-output.md](null-output.md)). A
+  file whose start is lost too, or an empty one, is in no format that CoreAV
+  can tell, and FFmpeg gets it.
+- **Transport streams.** They have no signature but a sync byte every 188, 192
+  or 204 bytes, and may start after other bytes. In a mebibyte of compressed
+  data three such bytes stand in a row by chance in one file of six. So a stream
+  that starts after 204 bytes or more, longer than the rest of a cut packet,
+  and that cannot be read is no transport stream. Neither is one too short for
+  three packets: one such byte then makes a stream, and it is the letter `G`,
+  which `#EXT-X-TARGETDURATION` puts into every short playlist. A short stream
+  that can be read stays native.
+- **`-f` before `-i`.** The command names the format, so a file in another one
+  keeps exit 1, and a missing one exit 3, whatever its name. An `ffprobe`
+  command without sections hands every failure on, this one too.
+- **Numbered images.** A name with one `%d` or `%03d` that is no file is a
+  refusal too, because FFmpeg looks for the images it stands for, also as an
+  entry of a concat list. Two percent signs, with or without decimal digits
+  between them (`%%`, `%2%`, `%12%`), stand for one percent sign. FFmpeg finds
+  no images for a name with a second number or with a `%` in any other use. Any
+  other missing file keeps exit 3.
+- **Concat lists.** With an output that is one of the listed files the command
+  keeps exit 1 or 3: FFmpeg would write over its own input.
+- **Pipes.** Neither tool opens a named pipe or a device as an input: FFmpeg
+  gets it unread. Only a concat list is read from one, which
+  is why a listed file in an unknown format then keeps exit 1.
 
 ### Running it
 

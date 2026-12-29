@@ -1131,7 +1131,11 @@ fn report(
             _ => None,
         };
         if let Some(size) = other {
-            report.other_sizes.push((index, size));
+            let coded = info.params.is_some_and(|p| match track.codec {
+                Codec::H264 => !p.cropped,
+                _ => p.coded == Some(size),
+            });
+            report.other_sizes.push((index, size, coded));
         }
         report.summary_aspects.push(match track.codec {
             Codec::H264 => info

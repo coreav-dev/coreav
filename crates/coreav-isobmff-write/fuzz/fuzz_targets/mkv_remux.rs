@@ -8,7 +8,9 @@
 #![no_main]
 
 use coreav_isobmff::{Budget, Packet, SliceSource, Source, probe};
-use coreav_isobmff_write::{MatroskaRemuxOptions, OnUnsupported, remux_matroska};
+use coreav_isobmff_write::{
+    Chapter, Chapters, MatroskaRemuxOptions, OnUnsupported, remux_matroska,
+};
 use coreav_mkv::{Allowlist, BufferedSource, Encoding, TrackKind};
 use libfuzzer_sys::fuzz_target;
 
@@ -127,6 +129,17 @@ fuzz_target!(|data: &[u8]| {
             OnUnsupported::Fail
         },
         drop_video: choice & 0x40 != 0,
+        chapters: Chapters {
+            nero_list: choice & 4 != 0,
+            ..(choice & 0x10 != 0)
+                .then(|| Chapter {
+                    start_ns: 0,
+                    end_ns: 1_500_000_000,
+                    title: Some("chapter".into()),
+                })
+                .into_iter()
+                .collect()
+        },
         ffmpeg_brands: choice & 0x20 != 0,
     };
     let mut out = Vec::new();

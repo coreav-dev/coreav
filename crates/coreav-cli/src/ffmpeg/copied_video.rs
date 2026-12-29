@@ -9,7 +9,7 @@ use super::{
 use crate::ffprobe::args::Kind2;
 use crate::ffprobe::model::Value;
 use crate::ffprobe::{Report, Stream, StreamKind};
-use coreav_isobmff_write::{InputStream, StreamTimecode};
+use coreav_isobmff_write::{Chapters, InputStream, StreamTimecode};
 
 /// The streams of the output and what the copy writes beside them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub(super) struct CopiedVideo {
     language: [u8; 3],
     left_out_covers: Vec<u64>,
     timecodes: Vec<StreamTimecode>,
+    chapters: Chapters,
     /// The video's encode, or `None` to copy it.
     encode: Option<VideoEncode>,
 }
@@ -117,9 +118,14 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
         return refuse("video encoder options while the video is copied");
     }
     super::non_pcm_audio_options(command, &output, &decided)?;
-    if reports.iter().any(|report| !report.chapters.is_empty()) {
-        return refuse("chapters with video beside encoded audio");
-    }
+    super::whole_chapters(reports)?;
+    super::audio_kept_late(command, reports)?;
+    let chapters = super::inputs_chapters(reports);
+    let nero_list = chapters.nero_list;
+    let mut chapters = super::encoded_chapters(command, chapters.list, &output);
+    // The list of a late source goes even where all its chapters end before
+    // the start.
+    chapters.nero_list |= nero_list;
     if reports
         .iter()
         .any(|report| input_start(report).num < 0 || copy_origin(report).num < 0)
@@ -198,6 +204,7 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
             .map(|report| super::left_out_covers(report, &first_input))
             .unwrap_or_default(),
         timecodes,
+        chapters,
         encode,
     }))
 }
@@ -438,6 +445,7 @@ fn encode_and_copy(
         ffmpeg_brands: true,
         origins,
         timecodes: Vec::new(),
+        chapters: job.chapters.clone(),
         movie_timescale: Some(movie.timescale),
     };
     let request = if let Some(VideoEncode { command, job }) = &job.encode {

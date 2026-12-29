@@ -932,6 +932,92 @@ class NativeCli(unittest.TestCase):
             with self.subTest(change=str(change)[:80]):
                 self.assertFalse(accepts(**change))
 
+    def test_a_stated_rate_excuses_only_the_header_of_ffmpeg(self):
+        def box(kind, body=b''):
+            return struct.pack('>I', 8 + len(body)) + kind + body
+
+        def accepts(sets='new', wanted='new', base_sets='old', options=('-crf', '23'), suffix='mp4', rows=(),
+                    file=None, **changed):
+            names = [f'{name}.{suffix}' for name in ('now', 'base', 'retimed')]
+            headers = dict(zip(names, (sets, base_sets, wanted)))
+
+            def run(argv, **_):
+                argv = [str(part) for part in argv]
+                if '-bsf:v' in argv:
+                    now = argv[argv.index('-i') + 1].endswith(names[0])
+                    fields = {**dict(level_idc=13 if now else 62, time_scale=2002 if now else 9, sps_id=0,
+                                     rbsp_alignment_zero_bit=0), **dict(rows if now else ())}
+                    return mock.Mock(stderr=''.join(f'[trace_headers @ 0x1] {8 if now else 9}  {name} 01 = {value}\n'
+                                                    for name, value in fields.items()).encode())
+                if '-show_packets' not in argv:
+                    return None
+                name = pathlib.Path(argv[-1]).name
+                fields = dict(pts=0, flags='K__', packet='coded', sound='sound', extra=48)
+                if name == names[0]:
+                    fields.update(changed)
+                video = dict(stream_index=0, pts=fields['pts'], flags=fields['flags'], size='40',
+                             data_hash=fields['packet'])
+                return mock.Mock(stdout=cli.json.dumps(dict(
+                    format=dict(filename=name),
+                    streams=[dict(index=0, codec_type='video', level=name, extradata_size=fields['extra'],
+                                  extradata_hash=headers[name]), dict(index=1, codec_type='audio')],
+                    packets=[video, dict(stream_index=1, size='4', data_hash=fields['sound'])])))
+
+            with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=run):
+                root = pathlib.Path(directory)
+                for name in names:
+                    (root / name).write_bytes(box(b'ftyp', b'isom') + box(b'mdat', bytes(40)))
+                if file is not None:
+                    (root / names[0]).write_bytes(file)
+                return cli.retimed('ffmpeg', 'ffprobe', root, root / names[0], root / names[1],
+                                   ['-i', 'in.mp4', '-c:v', 'libx264', *options])
+
+        self.assertTrue(accepts())
+        for change in (dict(options=('-b:v', '100k')), dict(suffix='flv'), dict(wanted='other'), dict(base_sets='new'),
+                       dict(rows=[('sps_id', 1)]), dict(rows=[('fixed_frame_rate_flag', 1)]), dict(pts=1),
+                       dict(flags='___'), dict(packet='other pictures'), dict(sound='other sound'), dict(extra=47),
+                       dict(file=box(b'ftyp', b'isom') + box(b'free') + box(b'mdat', bytes(40)))):
+            with self.subTest(change=str(change)[:80]):
+                self.assertFalse(accepts(**change))
+        with mock.patch.object(cli, 'run', return_value=mock.Mock(stderr=b'')):
+            with self.assertRaisesRegex(ValueError, 'no parameter sets'):
+                cli.rateless_sets('ffmpeg', 'now.mp4')
+
+    def test_matroska_elements_beside_the_coded_video(self):
+        def el(kind, *body):
+            body = b''.join(body)
+            return bytes.fromhex(kind) + bytes([0x40 | len(body) >> 8, len(body) & 255]) + body
+
+        def mkv_file(private=b'sets', coded=b'picture', sound=b'sound', block_time=b'\0\0', cue_time=b'\0',
+                     scale=b'\x0f\x42\x40', language=b'und', shift=0, seek_shift=0, tail=b''):
+            info = el('1549a966', el('2ad7b1', scale))
+            tracks = el('1654ae6b', el('ae', el('d7', b'\1'), el('83', b'\1'), el('22b59c', language),
+                                       el('63a2', private)), el('ae', el('d7', b'\2'), el('83', b'\2')))
+            cluster = el('1f43b675', el('e7', b'\0'), el('a3', b'\x81' + block_time + b'\x80' + coded),
+                         el('a0', el('a1', b'\x82\0\0\0' + sound)))
+
+            def seek(at):
+                return el('114d9b74', el('4dbb', el('53ab', bytes.fromhex('1c53bb6b')),
+                                         el('53ac', at.to_bytes(2, 'big'))))
+
+            before = len(seek(0)) + len(info) + len(tracks)
+            cues = el('1c53bb6b', el('bb', el('b3', cue_time), el('b7', el('f7', b'\1'),
+                                                                 el('f1', (before + shift).to_bytes(2, 'big')))))
+            return el('1a45dfa3', b'') + el('18538067', seek(before + len(cluster) + seek_shift), info, tracks,
+                                            cluster, cues) + tail
+
+        kept = mkv.without_coded_video(mkv_file())
+        self.assertEqual(mkv.without_coded_video(mkv_file(private=b'other sets', coded=b'another picture')), kept)
+        for change in (dict(sound=b'other'), dict(block_time=b'\0\1'), dict(cue_time=b'\1'),
+                       dict(scale=b'\x0f\x42\x41'), dict(language=b'eng')):
+            with self.subTest(change=change):
+                self.assertNotEqual(mkv.without_coded_video(mkv_file(**change)), kept)
+        for data in (mkv_file(shift=1), mkv_file(seek_shift=1), mkv.with_broken_index(mkv_file())):
+            with self.assertRaisesRegex(ValueError, 'position of another element'):
+                mkv.without_coded_video(data)
+        with self.assertRaises(ValueError):
+            mkv.without_coded_video(mkv_file(tail=el('ec', b'')))
+
     def test_matroska_display_size_and_unit(self):
         def element(kind, body):
             return kind + bytes([0x80 | len(body)]) + body
@@ -978,6 +1064,11 @@ class NativeCli(unittest.TestCase):
                                                         + box(b'stco', struct.pack('>III', 0, 1, offset + 30))))))
             return box(b'ftyp', b'isom') + box(b'moov', track + sound) + box(b'mdat', media + audio)
 
+        # An edit that only shifts the media leaves the structure, not the order.
+        shifted, longer = (mp4(edits=[(length, 512, 65536)]) for length in (100, 101))
+        self.assertEqual(cli.mp4_structure(shifted), cli.mp4_structure(longer))
+        self.assertNotEqual(cli.frame_order(shifted), cli.frame_order(longer))
+        self.assertNotEqual(cli.frame_order(mp4(composition=[0, 1])), cli.frame_order(mp4(composition=[1, 0])))
         original = cli.mp4_structure(mp4())
         self.assertEqual(cli.mp4_structure(mp4(config=record(sets=((b'\x68\xce', b'\x68\x4b\x01'),)),
                                                sizes=(11, 25), offset=52, media=b'other coded samples')), original)

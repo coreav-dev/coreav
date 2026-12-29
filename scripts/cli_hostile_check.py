@@ -10,11 +10,13 @@ manifest marks each file `reject` (a structured error at probe time) or
     stream dropped and reported (W1-4), in
     which case `--strict` must then reject the file with exit code 1;
     ffprobe exit code 1 requires its JSON error object on stdout.
+    A file in a format that CoreAV doesn't read ends ffprobe with exit code 4
+    instead, the refusal of strict-safe mode, which every run here sets;
     ffprobe lists disallowed codecs without decoding them; an accepted
     reject case is allowed only when native strict probe rejects its codec;
   - `bounded`: exit code 0 with one JSON object on stdout, or exit code 1 as
     above;
-  - never a crash (signal), a timeout or an exit code other than 0 or 1.
+  - never a crash (signal), a timeout or another exit code.
 Matroska and WebM files also go through the commands that walk their
 blocks: `probe --scan-frame-sizes`, `check` under the
 web-upload policy and `remux`; transport streams through
@@ -54,6 +56,7 @@ import sys
 import tempfile
 
 TIMEOUT = 10
+UNREAD = b'an input in no format that CoreAV reads'
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MATROSKA = ('.mkv', '.webm', '.mka')
 MPEGTS = ('.ts', '.m2ts', '.mts', '.m2t')
@@ -132,6 +135,8 @@ def check(coreav, path, outcome, compat, strict=False):
                 return 'accepted a file that must be rejected'
             # Dropped at probe time; strict mode must reject the file.
             return check(coreav, path, outcome, compat, strict=True)
+        return None
+    if compat and done.returncode == 4 and not done.stdout and UNREAD in done.stderr:
         return None
     return f'unexpected exit code {done.returncode}'
 

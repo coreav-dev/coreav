@@ -58,7 +58,7 @@ use coreav_isobmff::metadata::{
     Timestamp, TrackMetadata,
 };
 use coreav_isobmff::{Error, FourCc, Limits, Movie, Source};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 /// What `ffprobe` prints of a file's metadata.
@@ -83,6 +83,8 @@ pub struct IsoMeta {
     pub chapters: Vec<Listed>,
     /// A chapter of a text track is not in `chapters` for a limit.
     pub chapters_incomplete: bool,
+    /// A chapter's title is not stored as valid UTF-8.
+    pub chapters_converted: bool,
     /// Per track: what a protected sample entry wraps.
     pub protected: Vec<Option<Protected>>,
     /// Per track: a timecode entry's `timescale` and `frameDuration`, the
@@ -311,7 +313,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             matches!(&item.value, ItemValue::ListItem { data, .. }
                 if data.iter().any(|data| data.value.len() as u64 + 8 > limits.max_box_bytes))
         });
-    let (listed, chapters_incomplete) = chapters(
+    let (listed, chapters_incomplete, chapters_converted) = chapters(
         &chapter_list,
         &meta,
         &mut *source,
@@ -331,6 +333,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         format_tags: format.entries,
         chapters: listed,
         chapters_incomplete,
+        chapters_converted,
         summary_complete,
         chapter_pictures,
         protection_headers: meta.protection_headers > 0,
@@ -389,8 +392,9 @@ fn stream_group_count(meta: &Metadata) -> Option<usize> {
 #[derive(Default)]
 struct Dict {
     entries: Vec<(String, String)>,
-    /// Each key's position in `entries`.
-    positions: HashMap<String, usize>,
+    /// Each key's position in `entries`. Without a random order, the keys are
+    /// freed alike in every run, and so a command counts the same instructions.
+    positions: BTreeMap<String, usize>,
     incomplete: bool,
 }
 
@@ -1301,15 +1305,16 @@ fn chapter_list(meta: &Metadata) -> Vec<u32> {
 }
 
 /// The chapters: those of the Nero chapter list, each replaced by the one of
-/// its number in the text tracks of the chapter list ([`chapter_list`]), and
-/// whether one of those is left out for a limit.
+/// its number in the text tracks of the chapter list ([`chapter_list`]),
+/// whether one of those is left out for a limit, and whether a title is not
+/// stored as valid UTF-8.
 fn chapters<S: Source>(
     list: &[u32],
     meta: &Metadata,
     source: &mut S,
     limits: &Limits,
     summary_complete: &mut bool,
-) -> Result<(Vec<Listed>, bool), Failure> {
+) -> Result<(Vec<Listed>, bool, bool), Failure> {
     let text_limits = coreav_text::TextLimits::default();
     // Every referenced text track in turn, each chapter replacing the one
     // of the same number before it (found black box: of `chap` 2, 1 with
@@ -1337,12 +1342,15 @@ fn chapters<S: Source>(
             title: utf8(&c.title),
         })
         .collect();
+    let mut nero = meta.nero_chapters.iter().flatten();
+    let mut converted = nero.any(|c| std::str::from_utf8(c_str(&c.title)).is_err());
     let mut title_bytes = 0u64;
     let mut incomplete = false;
     let read =
         coreav_text::read_chapter_tracks(&mut *source, &ids, limits, &text_limits, |result| {
             match result {
                 Ok((list, exceeded)) => {
+                    converted |= list.utf16 || list.dropped.invalid_text > 0;
                     if exceeded.is_some() {
                         *summary_complete = false;
                         incomplete = true;
@@ -1401,7 +1409,7 @@ fn chapters<S: Source>(
     if chapter_read_failed {
         *summary_complete = false;
     }
-    Ok((listed, incomplete))
+    Ok((listed, incomplete, converted))
 }
 
 /// Ticks of a Nero chapter list in a second.
@@ -1759,6 +1767,29 @@ mod tests {
             result.covers.first().map(|cover| cover.data.as_slice()),
             Some(b"image".as_slice())
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn a_nero_title_that_is_not_utf_8_is_marked() {
+        fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = u32::try_from(payload.len() + 8).unwrap().to_be_bytes();
+            [&size[..], kind, payload].concat()
+        }
+        for (title, converted) in [(b"one", false), (b"o\xe2\x82", true)] {
+            let mvhd = [0u32, 0, 0, 1000, 2000].map(u32::to_be_bytes).concat();
+            let list = [&[0, 0, 0, 0, 1][..], &[0; 8], &[3], title].concat();
+            let user_data = boxed(b"udta", &boxed(b"chpl", &list));
+            let bytes = boxed(b"moov", &[boxed(b"mvhd", &mvhd), user_data].concat());
+            let mut source = coreav_isobmff::SliceSource::new(&bytes);
+            let limits = Limits::default();
+            let listing = coreav_isobmff::Allowlist::listing();
+            let movie = coreav_isobmff::probe(&mut source, &limits, &listing).unwrap();
+            let result =
+                read(&movie, &mut source, &limits).unwrap_or_else(|e| panic!("{}", e.to_json()));
+            assert_eq!(result.chapters.len(), 1);
+            assert_eq!(result.chapters_converted, converted);
+        }
     }
 
     #[test]

@@ -609,6 +609,12 @@ impl Decoder for FfmpegDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        if let Some(later) = self.deadline.checked_add(work()) {
+            self.deadline = later;
+        }
+    }
 }
 
 impl Drop for FfmpegDecoder {

@@ -1041,8 +1041,9 @@ of the first 64 packets, or begin inside one: their silence is the whole
 output.
 
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, video encoder settings, trim options, chapters or source metadata
-that this writer does not preserve are refused before encoding. M4A accepts
+streams, video encoder settings, trim options or source metadata
+that this writer does not preserve are refused before encoding, and so are
+chapters in another output than MP4, M4A or MP3. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
 to FFmpeg's, since CoreAV writes the container and decodes the source.
@@ -1437,6 +1438,10 @@ documented by the [LAME technical FAQ](https://lame.sourceforge.io/tech-FAQ.txt)
 it is not counted twice in the stored encoder-delay field. ID3 text uses
 the [ID3v2.4 structure](https://id3.org/id3v2.4.0-structure) and
 [frame specification](https://id3.org/id3v2.4.0-frames).
+Chapters are `CHAP` frames with their titles, and a `CTOC` frame lists them
+([Chapter Frame Addendum](https://id3.org/id3v2-chapters-1.0)). The table
+counts its entries in one byte. With more than 255 chapters it is left out,
+where FFmpeg writes a wrong count.
 The raw output's `Lavf` software identity is retained in ID3. The real
 encoding command's bounded standard-error tail supplies its declared
 `Lavc` encoder identity for the information tag. Progress statistics are
@@ -1475,6 +1480,65 @@ resolution changes at 400, 800 and 1,600 frames. The matrix includes mono
 and stereo, MPEG-1, MPEG-2 and MPEG-2.5, tonal and silent input, with no change to encoder selection
 or native command admission. Existing non-frame-aligned EOF differences
 remain outside complete-file equality.
+
+**MP3 while the input arrives.** A program can write raw PCM into
+`coreav ffmpeg` and read the MP3 as it is made, for speech or a live stream,
+so an encode of `-f s16le` input to `-f mp3` on standard output has a path of
+its own (`audio::LiveMp3`) with no spool file:
+
+- *Same encoder and samples.* The encoder's command is the one above, and it
+  gets the samples as floats. FFmpeg writes the same bytes for them as for
+  the 16-bit samples.
+- *Same bytes.* A pipe has no place for an information frame, whose counts are
+  known only at the end. FFmpeg leaves it out and writes the ID3 metadata and
+  the frames, which is what the encoder process writes too. There is no zero
+  guard, because nothing could tell a reader to trim it.
+- *Checked in passing.* `mp3::FrameReader` applies the readback's checks to
+  each frame and passes it on once it is complete, so that an encoder that
+  writes something else is stopped at that frame. The number of frames is
+  checked at the end.
+- *Same delay.* The PCM goes to the encoder as each read returns it, and every
+  frame is flushed. At 8, 16, 24 and 48 kHz the output is as far behind the
+  input as FFmpeg's.
+- *No refusal after the first read.* The options, the strict-safe mode, the
+  encoder program and its libmp3lame are all checked before the input is read,
+  so the fallback gets the whole pipe. A failure after that ends the command
+  with status 1.
+- *A signal ends the input.* After the first SIGINT or SIGTERM the PCM read so
+  far is encoded and written whole, and the command exits with 255, as
+  FFmpeg does. It stops at once also when the pipe is open and idle, where
+  FFmpeg waits for the next bytes or the end. A signal more than half a second
+  after the first has its default effect and ends the process.
+- *A limit on standing still, not on the time.* Whoever writes the input or
+  reads the output sets the pace, and a live stream may never end, so the
+  encode has no deadline. Instead, an encoder that takes no input and gives no output for an hour, the
+  time limit of the other encodes, is killed and the command fails
+  (`encoder::Limit::Stall`). The hour runs only while a block waits for the
+  encoder or after the input has ended. Waiting for the input does not count,
+  nor does the time a reader of the output takes, or time in which `coreav`
+  itself is stopped. An encoder that stops while the input is silent is noticed
+  once more input waits for it or the input ends.
+- *A day of processor time.* The sandbox gives the encoder 24 hours of processor
+  time, so that one that loops ends even after `coreav` was killed and nothing
+  watches it. On an Apple M5 Pro that is enough for about 100 days of 48 kHz
+  stereo or 320 days of 24 kHz mono. A longer stream ends with an error. The
+  limits on memory and open files and the rest of the sandbox are those of other
+  encodes.
+- *Every byte counts as progress.* The samples go into the encoder's pipe in
+  writes that a pipe takes whole, and what the pipe still holds is read with
+  `FIONREAD` on Linux and `fstat` on macOS, so a single byte the encoder takes
+  is seen. The pipe is closed only once it is empty, because nothing says
+  afterwards what the encoder still has to take. On other systems each write
+  of 4,096 bytes that the pipe takes counts, and the end of the input does.
+- *The end of the encoder ends the command.* The input is read on a thread of
+  its own, because a read that waits cannot be interrupted. When the encoder
+  exits or is killed, the command fails at once, also when whoever writes the
+  input keeps it open and sends nothing.
+
+An input that ends inside a sample loses that part, as with FFmpeg; one that
+has no whole sample is an error. `-ar` and `-ac` after the input may only
+repeat the input's rate and channels. Output to a file, and MP3 on standard
+output from other inputs, still go to the fallback.
 
 The compatibility surface is `-c:a` or `-acodec libmp3lame`, default MP3
 encoding for `.mp3` or `-f mp3`, `-b:a` and `-q:a`/`-qscale:a`/`-q`, with `-vn`
@@ -1711,8 +1775,11 @@ preserving the source aspect ratio. Where the container and an H.264 or
 H.265 stream state different sizes, the output keeps the size of the decoded
 picture. The container's size counts as the source's, or for H.264 in Matroska
 the stream's. The other size that `coreav ffprobe` reports counts only if the
-first frame decodes to it. Otherwise the command reaches fallback before
-anything is encoded. Implicit
+first frame decodes to it, and so does the size before cropping, such as
+1440x1088 for a stream shown at 1440x1080. Otherwise the command reaches fallback
+before anything is encoded. HLS output still takes the size before cropping and
+keeps the frames' own, and so does every encode for a larger size that only the
+sample entry states. Implicit
 `-vf scale`, `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach
 fallback. The existing scaler does not produce frame-identical output to the
 pinned FFmpeg. Explicit libx264 commands keep their previous behavior.
@@ -1724,10 +1791,10 @@ The H.264 decoder cuts a picture to the container's size only where FFmpeg does
 and `coreav transcode` then cut each picture to that size themselves
 (`VideoStream::cut`), and FFmpeg scales pictures instead:
 
-- **`-s` asks for the container's size.** This holds for every pixel format. An
-  odd size is not cut from the frames of another decoder than the native one,
-  because the encoder may not take it. Raw video and images are not cut from
-  the frames of such a decoder: the command goes to FFmpeg, which scales them.
+- **`-s` asks an encode for the container's size.** This holds for every pixel
+  format. An odd size is not cut from the frames of another decoder than the
+  native one, because the encoder may not take it. Raw video and images are not
+  cut for `-s`: the command goes to FFmpeg, which scales them.
 - **The headers of the stream state several sizes**, those in the decoder's
   configuration and those at the start of each sync sample, and the native
   decoder decodes it. A 720x486 stream joined to a 720x480 one is an example.
@@ -1750,22 +1817,24 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
-### Bit rates as FFmpeg spends them
+### The rates as FFmpeg gives them to libx264
 
-With `-b:v`, x264's rate control chooses each frame's quality from the bits
-spent so far, so a small difference at the start changes every picture. Two
-things differ between an FFmpeg encode to a file and the encoder commands of
+Two things differ between an FFmpeg encode to a file and the encoder commands of
 "The encoder program":
 
-- **The parameter sets.** FFmpeg's MP4, Matroska, FLV and HLS outputs count no
-  parameter sets as spent. In a raw stream they are part of the first picture
-  and are counted.
 - **The frame rate.** x264 takes 25 frames a second when it reads times from a
-  file (`--tcfile-in`), whatever the times are. A 4-second source at 7.3
-  frames a second got a third of FFmpeg's bytes.
+  file (`--tcfile-in`), whatever the times are. It weighs a frame's quality by
+  how long the frame lasts, and finds the level from the rate. So the level, the
+  timing fields of the SPS and some pictures differed, most of all in clips of
+  one frame. With `-b:v 80k`, a 4-second source at 7.3 frames a second got a
+  third of FFmpeg's bytes.
+- **The parameter sets.** With `-b:v`, x264 chooses each frame's quality from the
+  bits spent so far, so a small difference at the start changes every picture.
+  FFmpeg's MP4, Matroska, FLV and HLS outputs count no parameter sets as spent.
+  In a raw stream they are part of the first picture and are counted.
 
-`Constraints::ffmpeg_bitrate`, which every libx264 encode of `coreav ffmpeg`
-sets, changes the commands for `RateControl::Bitrate`:
+`Constraints::ffmpeg_rates`, which every libx264 encode of `coreav ffmpeg`
+sets, changes the commands:
 
 - x264 writes Matroska (`--muxer mkv`), where the parameter sets stand in the
   track's `CodecPrivate`. `x264mkv::Reader` turns the output into the Annex B
@@ -1778,14 +1847,58 @@ sets, changes the commands for `RateControl::Bitrate`:
 - With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
   written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
   libx264 never sets it. The reader clears the bit and keeps every other one;
-  an SPS that cannot be read is an encoder error. Encodes of raw RGB always
-  give x264 a rate, so x264 writes Matroska for them with every rate control.
-- FFmpeg gets `-flags:v +global_header`, and `-bsf:v
+  an SPS that cannot be read is an encoder error.
+- FFmpeg gets the same rate (`-r` before the input), as for HLS.
+- Without `-b:v`, some sources keep their times, because the rate would get
+  the encode further from FFmpeg's. HLS follows the same rules with x264; FFmpeg
+  as the encoder always gets the rate there:
+  - a clip of which one frame is a tick or more from its place, if it has fewer
+    than eight frames or more than 60 frames a second. FFmpeg can find another
+    rate for it than `coreav ffprobe`, up to 90,000 a second for one late
+    frame. With 75 frames a second as the rate, half of the pictures of such a
+    clip were no longer FFmpeg's;
+  - with the x264 program, a source whose first frame lies before the start.
+    FFmpeg leaves that frame out and CoreAV encodes it, and with the rate the
+    size of uneven frames then got further from FFmpeg's;
+  - with the x264 program, a source above 210 frames a second whose average
+    rate is 70 or less, as with a long last frame. FFmpeg states the average
+    for it. Up to 210, or with a higher average, it states the rate that its
+    `ffprobe` prints as `r_frame_rate` (black box).
+- With `-b:v`, FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
-The pictures are then FFmpeg's for evenly spaced frames with either encoder
-program. With FFmpeg as the encoder they also are for frames left out of an
-even grid.
+The pictures and the fields of the SPS and PPS are then FFmpeg's for evenly
+spaced frames with either encoder program. The stream of the x264 program is 14
+or 15 bytes longer, by its settings text. With FFmpeg as the encoder the
+pictures also are for frames left out of an even grid. An evenly spaced source
+differs in two cases: where `coreav ffprobe` states another rate than FFmpeg
+finds, as for some MP4 files that count 7.3 frames a second in milliseconds, and
+above 210 frames a second where FFmpeg states the average rate.
+
+**Known limit:** the rate can still get the size of an uneven encode further
+from FFmpeg's. With FFmpeg as the encoder this was so for 54 of 1,477 encodes
+of eight frames or more whose first frame lies before the start, by 116 bytes
+in the median and at most 1.5% of the file. FFmpeg leaves that frame out. The
+header is FFmpeg's more often. With the x264 program it was one of 1,494
+encodes of mostly uneven frames: 16 frames at 30 a second with one late frame, for which FFmpeg states
+120. It has 10,133 bytes where FFmpeg writes 10,025, and 10,029 without the
+rate.
+
+**Known limit:** at 60 frames a second or less, a clip of eight frames or more
+with one or two frames off their places can lose every picture that equals
+FFmpeg's, or state another level, a lower one too. `coreav ffprobe` states
+another `r_frame_rate` for such a clip than FFmpeg finds. It was seen at 7.5,
+12.5, 20, 33.3 and 56.25 frames a second, in random clips of 5 to 60.5 frames a
+second:
+
+| | FFmpeg as the encoder | x264 program |
+|---|---:|---:|
+| Encodes | 1,686 | 1,669 |
+| Every picture is FFmpeg's, without the rate | 1,107 | 507 |
+| Every picture is FFmpeg's, with it | 1,158 | 1,147 |
+| Lost all of FFmpeg's pictures by the rate | 6 | 0 |
+| Fewer pictures of FFmpeg's | 6 | 3 |
+| Level further from FFmpeg's | 4 | 5 |
 
 **Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
 random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
@@ -1802,10 +1915,9 @@ apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
 
 **Known limit:** the SPS of uneven frames can state another
 `num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
-other motion vector limits and another `constraint_set3_flag`. Of 120 such
-encodes with the x264 program, 12 have FFmpeg's parameter sets, 56 differ in
-the two timing fields only and 52 in the level. With FFmpeg as the encoder all
-120 are equal, but for other uneven sources the same fields can differ.
+other motion vector limits and another `constraint_set3_flag`. Without `-b:v`,
+84 of 165 such encodes with the x264 program have FFmpeg's parameter sets, and
+162 with FFmpeg as the encoder.
 
 The x264 program and the libx264 inside FFmpeg can also code a short stream
 differently from each other on some machines, although both are one version and
@@ -2077,7 +2189,10 @@ a limit so do a time limit reached and an encoder that fails. With `-g`, `-re`
 or FLV output every failure is a refusal instead ([flv-output.md](flv-output.md),
 "What is refused"). Encodes to AVI or
 with FFV1 and lists of files fail on a damaged source, and so do stream copies
-and audio-only encodes, except of some cut files (below). An output that is also
+and audio-only encodes, except of some cut files (below) and of files with
+chapters. For these, any failure of an encode to MP4, M4A or MP3 is a refusal,
+and so is one of an MP4 copy that selects the chapter track, has several inputs
+or moves a late file to 0. An output that is also
 an input is the usual usage error (exit status 2): FFmpeg would write over a
 source that it does not recognize through another name or a link.
 
@@ -2221,9 +2336,17 @@ output, before the encoder starts:
   0.77 dB below FFmpeg against the source). `TranscodeOptions::one_size`
   refuses such a stream when the first other size comes, before anything
   is written.
-- **Chapters and timecodes.** FFmpeg writes a source's chapters as a text
-  track and its timecode as a `tmcd` track; this pipeline writes neither.
-  A source with chapters, or a stream with a `timecode` tag, is refused.
+- **Chapters.** MP4 output has them as FFmpeg writes them, in a text track
+  and a Nero list ([remux.md](remux.md#chapter-tracks)). The track's clock is
+  the least common multiple of the encoders' clocks: the numerator of the
+  video's frame rate and the audio's sample rate, or the source's clock for a
+  copied stream. A source with chapters is refused for other outputs, and so
+  is one whose chapters `coreav ffprobe` lists only in part. With
+  `-fps_mode passthrough` a source with chapters that does not start at 0 is
+  refused too: FFmpeg moves its start to 0, and the encoded video keeps the
+  source's.
+- **Timecodes.** FFmpeg writes a source's timecode as a `tmcd` track; this
+  pipeline does not. A stream with a `timecode` tag is refused.
 - **Stream order.** FFmpeg writes the selected video first, then the
   audio; this pipeline keeps the source's order. A source whose selected
   audio comes before its video is refused.

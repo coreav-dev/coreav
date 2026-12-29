@@ -81,6 +81,7 @@ pub(super) fn write(
         asked_size: None,
         frame_size: None,
         left_out_covers: Vec::new(),
+        chapters: coreav_isobmff_write::Chapters::default(),
         flv_tags: None,
         pace: None,
     };
