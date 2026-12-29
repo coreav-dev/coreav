@@ -1205,6 +1205,91 @@ fn a_copy_states_the_display_size_as_the_oracle_does() {
     }
 }
 
+/// Square pixels, others, an unknown shape, and no display size at all, as in
+/// the files that Chrome records.
+#[test]
+fn a_copy_to_mp4_states_the_pixel_shape_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("pixel-shape");
+    let shape = |file: &Path| {
+        run(Command::new(&ffprobe)
+            .args(["-v", "error", "-of", "csv", "-show_entries"])
+            .arg("stream=sample_aspect_ratio,display_aspect_ratio")
+            .arg(file))
+    };
+    for codec in ["libx264", "libvpx-vp9"] {
+        for (sar, recorded) in [("0", false), ("0", true), ("1", false), ("4/3", false)] {
+            let input = dir.join("in.mkv");
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("color=s=176x144:r=25:d=0.08")
+                .args(["-vf", &format!("setsar={sar}"), "-c:v", codec])
+                .arg(&input));
+            if recorded {
+                let mut bytes = std::fs::read(&input).unwrap();
+                let unknown = b"\x54\xb2\x81\x04";
+                let at = bytes.windows(4).position(|at| at == unknown).unwrap();
+                bytes[at + 3] = 0;
+                std::fs::write(&input, bytes).unwrap();
+            }
+            let (mut mine, mut theirs) = (input.clone(), input);
+            for copy in ["first.mp4", "second.mp4", "third.mkv"] {
+                let actual = dir.join(format!("actual-{copy}"));
+                let expected = dir.join(format!("expected-{copy}"));
+                let _ = std::fs::remove_file(&actual);
+                success(core(&mine, &actual, &["-c", "copy"], &ffmpeg, true));
+                run(Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&theirs)
+                    .args(["-c", "copy"])
+                    .arg(&expected));
+                assert_eq!(
+                    String::from_utf8_lossy(&shape(&actual)),
+                    String::from_utf8_lossy(&shape(&expected)),
+                    "{codec} {sar} {recorded} {copy}"
+                );
+                (mine, theirs) = (actual, expected);
+            }
+        }
+    }
+}
+
+/// Neither the `pasp` nor the track header of the MP4 file states the shape.
+#[test]
+fn a_shape_that_only_the_stream_states_survives_a_copy_through_matroska() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("stream-shape");
+    let input = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=s=176x144:r=25:d=0.08")
+        .args(["-vf", "setsar=4/3", "-c:v", "libx264"])
+        .arg(&input));
+    let mut bytes = std::fs::read(&input).unwrap();
+    let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|at| at == kind).unwrap();
+    let pasp = find(&bytes, b"pasp");
+    bytes[pasp..pasp + 4].copy_from_slice(b"free");
+    let size = find(&bytes, b"tkhd") + 80;
+    bytes[size..size + 4].copy_from_slice(&(176_u32 << 16).to_be_bytes());
+    bytes[size + 4..size + 8].copy_from_slice(&(144_u32 << 16).to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    let (matroska, back) = (dir.join("copy.mkv"), dir.join("back.mp4"));
+    success(core(&input, &matroska, &["-c", "copy"], &ffmpeg, true));
+    success(core(&matroska, &back, &["-c", "copy"], &ffmpeg, true));
+    for file in [&input, &matroska, &back] {
+        let shape = run(Command::new(&ffprobe)
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .arg("stream=sample_aspect_ratio")
+            .arg(file));
+        let shape = String::from_utf8_lossy(&shape);
+        assert_eq!(shape.trim(), "4:3", "{}", file.display());
+    }
+}
+
 #[test]
 fn a_picture_whose_container_states_another_size_is_reported_and_copied_as_the_oracle_does() {
     let Some((ffmpeg, ffprobe)) = tools() else {

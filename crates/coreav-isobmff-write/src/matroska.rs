@@ -2455,17 +2455,34 @@ fn sample_entry(track: &Track, plan: &Plan) -> Result<Vec<u8>, MatroskaRemuxErro
         });
         children.push(raw(b"colr", nclx));
     }
-    if let (Some((dw, dh)), true) = (video.display_aspect(), w > 0 && h > 0) {
-        let h_spacing = u64::from(h).saturating_mul(dw);
-        let v_spacing = u64::from(w).saturating_mul(dh);
-        let g = gcd(h_spacing, v_spacing);
-        if h_spacing != v_spacing && g > 0 {
-            let (hs, vs) = (h_spacing / g, v_spacing / g);
-            if let (Ok(hs), Ok(vs)) = (u32::try_from(hs), u32::try_from(vs)) {
-                let mut pasp = hs.to_be_bytes().to_vec();
-                pasp.extend_from_slice(&vs.to_be_bytes());
-                children.push(raw(b"pasp", pasp));
-            }
+    // The display size is that of the cropped picture, which is also what a
+    // size in pixels that isn't stated defaults to (RFC 9559 5.1.4.1.28.12
+    // and 13).
+    let [top, bottom, left, right] = video.crop;
+    let cropped_w = u64::from(w).saturating_sub(left.saturating_add(right));
+    let cropped_h = u64::from(h).saturating_sub(top.saturating_add(bottom));
+    let display = match video.display_unit {
+        0 => (
+            video.display_width.or(Some(cropped_w)),
+            video.display_height.or(Some(cropped_h)),
+        ),
+        1..=3 => (video.display_width, video.display_height),
+        _ => (None, None),
+    };
+    // It is one eye's where the packing of both into a picture halves each
+    // eye's columns or rows (RFC 9559 5.1.4.1.28.3 and 18.10).
+    let (across, down) = match video.stereo_mode {
+        1 | 8 | 9 | 11 => (2, 1),
+        2 | 3 | 6 | 7 => (1, 2),
+        _ => (1, 1),
+    };
+    if let (Some(dw), Some(dh)) = display {
+        let h_spacing = u128::from(cropped_h) * u128::from(dw) * across;
+        let v_spacing = u128::from(cropped_w) * u128::from(dh) * down;
+        if let Some((h_spacing, v_spacing)) = spacing(h_spacing, v_spacing) {
+            let mut pasp = h_spacing.to_be_bytes().to_vec();
+            pasp.extend_from_slice(&v_spacing.to_be_bytes());
+            children.push(raw(b"pasp", pasp));
         }
     }
     Ok(visual_sample_entry(
@@ -2473,8 +2490,35 @@ fn sample_entry(track: &Track, plan: &Plan) -> Result<Vec<u8>, MatroskaRemuxErro
     )?)
 }
 
-fn gcd(a: u64, b: u64) -> u64 {
-    if b == 0 { a } else { gcd(b, a % b) }
+/// The closest ratio to `width` by `height` whose terms are below 2^31, as
+/// FFmpeg writes it: the ratio itself in lowest terms where they are. `None`
+/// where a term is 0.
+fn spacing(width: u128, height: u128) -> Option<(u32, u32)> {
+    const MAX: u128 = i32::MAX as u128;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    // The convergents of the continued fraction, the last two at a time.
+    let (mut a, mut b) = (width, height);
+    let (mut before, mut last) = ((0, 1), (1, 0));
+    while b > 0 {
+        let whole = a / b;
+        let most = [(before.0, last.0), (before.1, last.1)]
+            .into_iter()
+            .filter(|(_, step)| *step > 0)
+            .map(|(from, step)| (MAX - from) / step)
+            .fold(whole, u128::min);
+        let next = (most * last.0 + before.0, most * last.1 + before.1);
+        if most < whole {
+            let closer = a * last.1 < b * (2 * most * last.1 + before.1);
+            last = if closer { next } else { last };
+            break;
+        }
+        (before, last) = (last, next);
+        (a, b) = (b, a % b);
+    }
+    let term = |term: u128| u32::try_from(term).ok().filter(|term| *term > 0);
+    Some((term(last.0)?, term(last.1)?))
 }
 
 fn raw(kind: &[u8; 4], payload: Vec<u8>) -> RawBox {
