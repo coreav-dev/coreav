@@ -448,6 +448,22 @@ fn an_encoder_that_fails_is_reported_while_the_pipe_stalls() {
     assert_eq!(temporaries(dir), [""; 0]);
 }
 
+/// The encoder fails once it has every frame that was written, so none may
+/// wait for the next one.
+#[test]
+fn frames_of_a_stalled_pipe_reach_the_encoder() {
+    let fixture = Fixture::new("raw-video-stalled-frames");
+    let dir = &fixture.0;
+    for count in [2, 3] {
+        let bytes = count * FRAME / 2;
+        let encoder = script(dir, "encoder", &format!("head -c {bytes} >&2; exit 1"));
+        let (mut child, pipe) = live(dir, &vec![0; count * FRAME], &encoder);
+        assert_eq!(ended(&mut child), Some(1), "{count} frames");
+        drop(pipe);
+        assert_eq!(temporaries(dir), [""; 0]);
+    }
+}
+
 /// The writer of the pipe is still running, so only a command that reads
 /// nothing before it is refused ends. FFmpeg opens the encoder after reading
 /// more than one frame, so only the end of the pipe shows its answer to some.

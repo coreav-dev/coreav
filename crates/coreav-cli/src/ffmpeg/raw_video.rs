@@ -132,7 +132,7 @@ fn write_raw(
     } else {
         File::open(&command.input).map_err(read)?
     });
-    let mut frames = RawFrames::new(&mut input, video);
+    let mut frames = RawFrames::new(&mut input, video, piped);
     let Some(first) = frames.next(&mut || Ok(())).map_err(read)? else {
         if interrupt::requested() {
             return Err(Stop::Interrupted);

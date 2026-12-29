@@ -2022,7 +2022,9 @@ them, so there is no probe and no decoder: each frame is read, converted and
 sent to the encoder, whose queue holds up to two more. One thread per CPU, and
 at most 16, convert the frames, which reach the encoder in their order
 (`pipeline/in_order.rs`). The frames being converted or waiting take at most
-512 MiB together. With one CPU no thread is started. The encoder program,
+512 MiB together. With one CPU no thread is started, nor for standard input: a
+program can still be writing it, and frames taken ahead would hold back
+finished ones. The encoder program,
 its options, its sandbox and the spool are those of every other H.264
 encode; the MP4 file is written by `coreav_isobmff_write::mux`.
 

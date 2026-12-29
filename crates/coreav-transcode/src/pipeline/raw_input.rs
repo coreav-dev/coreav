@@ -100,17 +100,20 @@ fn program(options: &TranscodeOptions) -> Result<EncoderProgram, Error> {
 pub struct RawFrames<'a> {
     input: &'a mut dyn Read,
     video: RawVideo,
+    live: bool,
     /// Memory of frames that were converted.
     spare: Vec<Vec<u8>>,
     left_over: Vec<u8>,
 }
 
 impl<'a> RawFrames<'a> {
-    /// The frames of `input`, of the size that `video` states.
-    pub fn new(input: &'a mut dyn Read, video: RawVideo) -> Self {
+    /// The frames of `input`, of the size that `video` states. `live` says
+    /// that the input can still be written, as a pipe can.
+    pub fn new(input: &'a mut dyn Read, video: RawVideo, live: bool) -> Self {
         Self {
             input,
             video,
+            live,
             spare: Vec::new(),
             left_over: Vec::new(),
         }
@@ -147,6 +150,10 @@ impl Frames for RawFrames<'_> {
         // The converted picture takes half as much.
         let bytes = u64::try_from(size).unwrap_or(u64::MAX);
         Ok(Some(((self.video, frame), bytes.saturating_add(bytes / 2))))
+    }
+
+    fn live(&self) -> bool {
+        self.live
     }
 
     fn make((): &mut (), (video, frame): Self::Job) -> Self::Made {

@@ -41,6 +41,13 @@ pub trait Frames {
     /// the order of [`Frames::take`], and nothing ends the video.
     fn give(&mut self, made: Self::Made) -> io::Result<Option<Picture>>;
 
+    /// Whether [`Frames::take`] can wait for a source that is still being
+    /// written. Taking pictures ahead would then hold back finished ones, so
+    /// they are made one at a time.
+    fn live(&self) -> bool {
+        false
+    }
+
     /// The next picture, made on this thread.
     fn next(&mut self, idle: &mut Idle<'_>) -> io::Result<Option<Picture>> {
         match self.take(idle)? {
@@ -57,12 +64,14 @@ pub fn workers() -> usize {
 }
 
 /// Calls `run` with a function that returns the next picture of `frames`. The
-/// pictures are made by `workers` threads, or by this one if that is 1.
+/// pictures are made by `workers` threads, or by this one if that is 1 or the
+/// source is live.
 pub fn run<F: Frames, R>(
     frames: &mut F,
     workers: usize,
     run: impl FnOnce(&mut dyn FnMut(&mut Idle<'_>) -> io::Result<Option<Picture>>) -> R,
 ) -> R {
+    let workers = if frames.live() { 1 } else { workers };
     let (jobs, taken) = channel();
     let taken = Mutex::new(taken);
     thread::scope(|scope| {
