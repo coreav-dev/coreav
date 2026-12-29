@@ -122,7 +122,8 @@ fn constrain(diff: i64, threshold: i64, damping: i64) -> i64 {
 }
 
 /// The CDEF filter process (section 7.15.3) for the `w` by `h` block at
-/// `(x0, y0)`: reads `src` (`CurrFrame`) and writes `dst` (`CdefFrame`).
+/// `(x0, y0)`: reads `src` (`CurrFrame`) and writes `dst` (`CdefFrame`),
+/// whose row `to_y` is row `y0` of `src`.
 /// A sample outside `src` is not available (`CdefAvailable` 0), so `src`
 /// is the plane's part of the region `is_inside_filter_region` accepts.
 /// Returns `None`, writing nothing, when the block is not inside both.
@@ -132,17 +133,18 @@ pub fn cdef_filter<P: Pixel>(
     dst: &mut PlaneMut<'_, P>,
     x0: usize,
     y0: usize,
+    to_y: usize,
     w: usize,
     h: usize,
     strength: CdefStrength,
     bit_depth: BitDepth,
 ) -> Option<()> {
-    if !src.holds(x0, y0, w, h) || !dst.holds(x0, y0, w, h) {
+    if !src.holds(x0, y0, w, h) || !dst.holds(x0, to_y, w, h) {
         return None;
     }
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(avx2) = Avx2::detect()
-        && let Some(()) = avx2.cdef_filter(&src, dst, (x0, y0), (w, h), strength, bit_depth)
+        && let Some(()) = avx2.cdef_filter(&src, dst, (x0, y0, to_y), (w, h), strength, bit_depth)
     {
         return Some(());
     }
@@ -186,7 +188,7 @@ pub fn cdef_filter<P: Pixel>(
                 }
             }
             let v = (x + ((8 + sum - i64::from(sum < 0)) >> 4)).clamp(min, max);
-            dst.put(x0 + j, y0 + i, P::clip(v, bit_depth));
+            dst.put(x0 + j, to_y + i, P::clip(v, bit_depth));
         }
     }
     Some(())

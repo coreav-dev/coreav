@@ -5,7 +5,6 @@
 //! `coreav-kernels-av1`.
 
 use std::ops::Range;
-use std::sync::Arc;
 
 use coreav_kernels_av1::{
     BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, Plane, PlaneMut, RestorationBlock,
@@ -16,9 +15,8 @@ use coreav_kernels_av1::{
 use crate::blocks::{FrameBlocks, LrUnit, TileBlocks};
 use crate::error::{Error, LimitKind, Result};
 use crate::frame::{FrameHeader, RestorationType};
-use crate::recon::{Held, Planes, Samples};
+use crate::recon::{Planes, Samples, SharedFrame};
 use crate::sequence::SequenceHeader;
-use crate::stored::{Buffers, Run};
 use crate::tables::{
     CDEF_UV_DIR, GLOBAL_GLOBALMV, GLOBALMV, INTRA_FRAME, MAX_LOOP_FILTER, MI_SIZE, NEARESTMV,
     NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE, RESTORE_SGRPROJ, RESTORE_WIENER, SEG_LVL_ALT_LF_Y_V,
@@ -225,12 +223,13 @@ impl<'a> Frame<'a> {
     }
 
     /// One pass of the loop filter over the 4x4 rows `rows` of `plane`
-    /// (7.14.1), in the part of the frame it filters (`onScreen`). It goes
+    /// (7.14.1), in the part of the frame it filters (`onScreen`), whose row
+    /// `first` is the first of `view`. It goes
     /// along the edges: a filter reads what the one before it on the same
     /// lines wrote, and no other lines.
     fn loop_filter_plane<P: Pixel>(
         &self,
-        view: &mut PlaneMut<'_, P>,
+        view: (&mut PlaneMut<'_, P>, usize),
         plane: usize,
         pass: Pass,
         rows: Range<usize>,
@@ -242,13 +241,16 @@ impl<'a> Frame<'a> {
         let cols = mi_cols.min((size.frame_width as usize).div_ceil(MI_SIZE));
         let rows = rows.start..rows.end.min(rows_on_screen);
         let mut known = Strengths([None; 128]);
+        let (view, first) = view;
         match pass {
             Pass::Vertical => {
                 for col in (0..cols).step_by(1 << sub_x) {
                     let mut row = rows.start;
                     while row < rows.end {
                         let left = (rows.end - row).div_ceil(1 << sub_y);
-                        row += self.edge(view, plane, pass, (row, col), left, &mut known)? << sub_y;
+                        row +=
+                            self.edge((view, first), plane, pass, (row, col), left, &mut known)?
+                                << sub_y;
                     }
                 }
             }
@@ -257,7 +259,9 @@ impl<'a> Frame<'a> {
                     let mut col = 0;
                     while col < cols {
                         let left = (cols - col).div_ceil(1 << sub_x);
-                        col += self.edge(view, plane, pass, (row, col), left, &mut known)? << sub_x;
+                        col +=
+                            self.edge((view, first), plane, pass, (row, col), left, &mut known)?
+                                << sub_x;
                     }
                 }
             }
@@ -273,7 +277,7 @@ impl<'a> Frame<'a> {
     /// filtered.
     fn edge<P: Pixel>(
         &self,
-        view: &mut PlaneMut<'_, P>,
+        view: (&mut PlaneMut<'_, P>, usize),
         plane: usize,
         pass: Pass,
         (row, col): (usize, usize),
@@ -341,10 +345,11 @@ impl<'a> Frame<'a> {
         }
         let (lvl, strength) = strength;
         if lvl > 0 {
+            let (view, first) = view;
             loop_filter_edge(
                 view,
                 x4 * MI_SIZE,
-                y4 * MI_SIZE,
+                (y4 * MI_SIZE).checked_sub(first).ok_or(FILTER_ERROR)?,
                 pass,
                 same * MI_SIZE,
                 filter_size,
@@ -587,13 +592,15 @@ impl<'a> Frame<'a> {
         }
         let (sub_x, sub_y) = self.subsampling(plane);
         let first = src.first_row(plane);
-        let rows = first..src.end(plane);
+        let y = (r * MI_SIZE) >> sub_y;
+        let rows = y..y + (8 >> sub_y);
         let mut view = dst.band_mut(plane, rows).ok_or(FILTER_ERROR)?;
         cdef_filter(
             self.cdef_source(src, plane)?,
             &mut view,
             (c * MI_SIZE) >> sub_x,
-            ((r * MI_SIZE) >> sub_y) - first,
+            y - first,
+            0,
             8 >> sub_x,
             8 >> sub_y,
             strength,
@@ -875,10 +882,10 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
         let level = self.f.hdr.loop_filter.level;
         for plane in 0..self.f.num_planes {
             if plane == 0 || at(&level, 1 + plane) != 0 {
-                let mut view = curr.plane_mut(plane).ok_or(FILTER_ERROR)?;
+                let (mut view, first) = curr.open(plane).ok_or(FILTER_ERROR)?;
                 for pass in [Pass::Vertical, Pass::Horizontal] {
                     self.f
-                        .loop_filter_plane(&mut view, plane, pass, rows.clone())?;
+                        .loop_filter_plane((&mut view, first), plane, pass, rows.clone())?;
                 }
             }
         }
@@ -1012,9 +1019,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
             stripe_start_y: above as isize,
             stripe_end_y: (above + rows.len() - 1) as isize,
         };
-        let mut dst = frame
-            .band_mut(plane, rows.start - above..rows.end)
-            .ok_or(FILTER_ERROR)?;
+        let mut dst = frame.band_mut(plane, rows.clone()).ok_or(FILTER_ERROR)?;
         for (unit_col, unit) in units_of_row.iter().enumerate() {
             let start = unit_col * unit_size;
             let end = if unit_col + 1 == units.cols {
@@ -1028,6 +1033,7 @@ impl<'a, P: Pixel> FilterRows<'a, P> {
                     y: above,
                     w: (end - x).min(64),
                     h: rows.len(),
+                    to_y: 0,
                 };
                 let done = match usize::from(unit.lr_type) {
                     RESTORE_WIENER => wiener_filter(
@@ -1089,18 +1095,33 @@ impl<'a> RowFilter<'a> {
         }
     }
 
-    /// A copy of the final luma rows `rows` and the chroma rows beside them.
-    pub(crate) fn run(
-        &self,
-        samples: &Samples,
-        rows: Range<usize>,
-        buffers: &Arc<Buffers>,
-    ) -> Result<Run> {
+    /// `LrFrame`, whose rows [`RowFilter::finish_rows`] makes final, for later
+    /// frames to read.
+    pub(crate) fn shared(&self, samples: &Samples) -> SharedFrame {
+        let upscaled = match self {
+            RowFilter::Eight(f) => f
+                .rows
+                .upscaled
+                .as_ref()
+                .map(|p| SharedFrame::Eight(p.shared())),
+            RowFilter::High(f) => f
+                .rows
+                .upscaled
+                .as_ref()
+                .map(|p| SharedFrame::High(p.shared())),
+        };
+        upscaled.unwrap_or_else(|| samples.shared())
+    }
+
+    /// Makes the first `rows` luma rows of `LrFrame`, and the chroma rows
+    /// beside them, final.
+    pub(crate) fn finish_rows(&mut self, samples: &mut Samples, rows: usize) -> Result<()> {
         match (self, samples) {
-            (RowFilter::Eight(f), Samples::Eight(planes)) => f.run(planes, rows, buffers),
-            (RowFilter::High(f), Samples::High(planes)) => f.run(planes, rows, buffers),
-            _ => Err(FILTER_ERROR),
+            (RowFilter::Eight(f), Samples::Eight(planes)) => f.finish_rows(planes, rows),
+            (RowFilter::High(f), Samples::High(planes)) => f.finish_rows(planes, rows),
+            _ => return Err(FILTER_ERROR),
         }
+        Ok(())
     }
 
     /// `LrFrame`, once every row is reconstructed.
@@ -1173,16 +1194,13 @@ impl<'a, P: Pixel> Behind<'a, P> {
         Ok(self.rows.cdef * MI_SIZE)
     }
 
-    fn run(&self, curr: &Planes<P>, rows: Range<usize>, buffers: &Arc<Buffers>) -> Result<Run>
-    where
-        P: Held,
-    {
-        let frame = self.rows.upscaled.as_ref().unwrap_or(curr);
-        let planes = std::array::from_fn(|plane| {
-            let sub_y = self.rows.f.subsampling(plane).1;
-            rows.start >> sub_y..rows.end >> sub_y
-        });
-        frame.run(rows, planes, buffers)
+    fn finish_rows(&mut self, curr: &mut Planes<P>, rows: usize) {
+        let planes = std::array::from_fn(|plane| rows >> self.rows.f.subsampling(plane).1);
+        self.rows
+            .upscaled
+            .as_mut()
+            .unwrap_or(curr)
+            .finish_rows(planes);
     }
 
     fn finish(mut self, mut curr: Planes<P>) -> Result<Planes<P>> {
@@ -1407,7 +1425,7 @@ mod tests {
                     }
                 }
             }
-            let before = samples.try_clone().unwrap();
+            let before = samples.clone();
             let after = postfilter(&seq, &hdr, &blocks, samples).unwrap();
             let same = match (&before, &after) {
                 (Samples::Eight(a), Samples::Eight(b)) => a == b,

@@ -246,6 +246,7 @@ name = "coreav-backend-av1"
 version = "0.0.1"
 dependencies = [
  "coreav-av1",
+ "coreav-counting-alloc",
  "coreav-decode",
  "coreav-frame",
  "md-5",

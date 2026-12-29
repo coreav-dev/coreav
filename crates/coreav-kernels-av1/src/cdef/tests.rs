@@ -39,6 +39,7 @@ fn filtered(src: &[u8], w: usize, h: usize, s: CdefStrength) -> Vec<u8> {
         &mut dst,
         4,
         4,
+        4,
         8,
         8,
         s,
@@ -101,8 +102,13 @@ fn blocks_outside_the_planes_are_refused() {
     let mut dst = PlaneMut::new(&mut out, 16, 16, 16).unwrap();
     let src = Plane::new(&samples, 16, 10, 16).unwrap();
     assert_eq!(
-        cdef_filter(src, &mut dst, 4, 4, 8, 8, strength(15, 4, 0), DEPTH),
+        cdef_filter(src, &mut dst, 4, 4, 4, 8, 8, strength(15, 4, 0), DEPTH),
         None
     );
     assert_eq!(cdef_direction(src, 4, 4, DEPTH), None);
+    let src = Plane::new(&samples, 16, 16, 16).unwrap();
+    for (to_y, held) in [(0, true), (8, true), (9, false)] {
+        let done = cdef_filter(src, &mut dst, 4, 4, to_y, 8, 8, strength(15, 4, 0), DEPTH);
+        assert_eq!(done.is_some(), held, "{to_y}");
+    }
 }
