@@ -101,15 +101,42 @@ pub(super) fn pose(matrix: &[i32; 9]) -> Pose {
     let [a, b, u, c, d, v, ..] = matrix.map(i64::from);
     let turns = a == d && b == -c;
     let mirrors = a == -d && b == c;
-    if (u, v) != (0, 0) || !(turns || mirrors) {
+    if (u, v) != (0, 0) || (c, d) == (0, 0) || !(turns || mirrors) {
         return Pose::default();
     }
-    #[allow(clippy::cast_precision_loss)]
-    let roll = (c as f64).atan2(d as f64).to_degrees();
     Pose {
         yaw: if turns { 0.0 } else { 180.0 },
-        roll,
+        roll: angle(c, d),
     }
+}
+
+/// The angle of the point `(x, y)`, not both 0, in degrees from -180 to 180.
+/// Written out because `f64::atan2` makes the default `coreav` link the C math
+/// library.
+#[allow(clippy::cast_precision_loss)]
+fn angle(y: i64, x: i64) -> f64 {
+    let (up, across) = (y.unsigned_abs() as f64, x.unsigned_abs() as f64);
+    let steep = up > across;
+    let mut r = if steep { across / up } else { up / across };
+    let mut angle = 0.0;
+    // Above tan 22.5, atan r = 45 degrees + atan((r - 1) / (r + 1)).
+    if r > core::f64::consts::SQRT_2 - 1.0 {
+        r = (r - 1.0) / (r + 1.0);
+        angle = 45.0;
+    }
+    // The Taylor series of atan; the next term is below 2^-64.
+    let r2 = r * r;
+    let series = (0..24)
+        .rev()
+        .fold(0.0, |sum, k| 1.0 / f64::from(2 * k + 1) - r2 * sum);
+    angle += (r * series).to_degrees();
+    if steep {
+        angle = 90.0 - angle;
+    }
+    if x < 0 {
+        angle = 180.0 - angle;
+    }
+    if y < 0 { -angle } else { angle }
 }
 
 pub(super) fn description(
@@ -370,6 +397,29 @@ fn be32(b: &[u8], at: usize) -> Result<u32, Error> {
 mod tests {
     use super::*;
     use coreav_isobmff::Color;
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn angles_are_those_of_atan2() {
+        for step in 0..3600 {
+            let (sin, cos) = (f64::from(step) / 10.0).to_radians().sin_cos();
+            for scale in [100.0, 65_536.0, 2_147_483_647.0] {
+                #[allow(clippy::cast_possible_truncation)]
+                let (y, x) = ((sin * scale).round() as i64, (cos * scale).round() as i64);
+                let expected = (y as f64).atan2(x as f64).to_degrees();
+                assert!((angle(y, x) - expected).abs() < 1e-12, "{y} {x}");
+            }
+        }
+        for (y, x, exact) in [
+            (0, 5, 0.0),
+            (5, 5, 45.0),
+            (5, 0, 90.0),
+            (0, -5, 180.0),
+            (-5, 0, -90.0),
+        ] {
+            assert_eq!(angle(y, x), exact);
+        }
+    }
 
     #[test]
     fn only_an_even_turn_or_mirror_has_a_pose() {

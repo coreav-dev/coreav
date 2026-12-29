@@ -191,11 +191,11 @@ fn copies_turn_the_picture_as_the_pinned_ffmpeg_does() {
         }
         oracle(dir, &["-i", "in.mp4", "-c", "copy", "theirs.mkv"]);
         native(dir, &["-i", "in.mp4", "-c", "copy", "ours.mkv"]);
-        assert_eq!(
-            pose(&dir.join("ours.mkv")),
-            pose(&dir.join("theirs.mkv")),
-            "{case}"
-        );
+        let (ours, theirs) = (pose(&dir.join("ours.mkv")), pose(&dir.join("theirs.mkv")));
+        assert_eq!(ours.0, theirs.0, "{case}");
+        for (ours, theirs) in ours.1.iter().zip(theirs.1) {
+            assert!((ours - theirs).abs() < 1e-9, "{case}: {ours} {theirs}");
+        }
         if [TURN_90, MIRROR, TRANSPOSE].contains(&movie) {
             native(dir, &["-i", "in.mp4", "-c", "copy", "ours.mp4"]);
             for ours in ["ours.mp4", "ours.mkv"] {
