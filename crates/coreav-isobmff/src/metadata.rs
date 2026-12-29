@@ -1590,6 +1590,11 @@ mod tests {
             assert_eq!(cover.size, 300);
             assert_eq!(file[at..at + 300], large);
         }
+        let cover = data(13, &large).repeat(MAX_LARGE_COVERS + 1);
+        let list = boxed(b"ilst", &boxed(b"covr", &cover));
+        let many = boxed(b"moov", &boxed(b"udta", &meta(&[&hdlr, &list])));
+        let found = read(SliceSource::new(&many), &limits).unwrap();
+        assert_eq!(found.large_covers.len(), MAX_LARGE_COVERS);
         // Neither a track's covers nor a list without a handler is the movie's.
         let udta = boxed(b"udta", &meta(&[&hdlr, &list]));
         for moov in [boxed(b"trak", &udta), boxed(b"udta", &meta(&[&list]))] {

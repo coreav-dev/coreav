@@ -918,7 +918,7 @@ pub(super) fn probe<S: Source>(
         });
     }
     report.covers.clone_from(&covers);
-    report.unlisted_covers.extend(&meta.large_covers);
+    report.unlisted_covers.extend(&meta.unlisted_covers);
     let covers = covers
         .into_iter()
         .map(|(index, cover)| (index, in_file.then_some(cover.offset), cover.size))

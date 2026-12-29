@@ -1299,19 +1299,37 @@ fn a_copy_names_a_cover_picture_that_cannot_be_read() {
         .args(["-frames:v", "1", "-y"])
         .arg(&picture));
     let input = dir.join("in.m4a");
-    for (size, flat) in [(2_000, false), (1_100_000, false), (1_100_000, true)] {
+    for (size, fault) in [
+        (2_000, "scan"),
+        (1_100_000, "scan"),
+        (1_100_000, "flat"),
+        (2_000, "bmp"),
+        (1_100_000, "bmp"),
+        (1_100_000, "compressed"),
+    ] {
         let mut data = std::fs::read(&picture).unwrap();
         data.resize(size.max(data.len()), 0);
         std::fs::write(dir.join("padded.jpg"), &data).unwrap();
         covered(&ffmpeg, &input, &[&dir.join("padded.jpg")]);
         let mut file = std::fs::read(&input).unwrap();
         let at = file.windows(64).rposition(|w| w == &data[..64]).unwrap();
-        if flat {
-            let frame = file[at..].windows(4).position(|w| w == [0xFF, 0xC0, 0, 17]);
-            file[at + frame.unwrap() + 5..][..2].fill(0);
-        } else {
+        match fault {
+            "flat" => {
+                let frame = file[at..].windows(4).position(|w| w == [0xFF, 0xC0, 0, 17]);
+                file[at + frame.unwrap() + 5..][..2].fill(0);
+            }
             // Its first segment is now a scan, which no frame header precedes.
-            file[at + 3] = 0xDA;
+            "scan" => file[at + 3] = 0xDA,
+            "bmp" => {
+                file[at - 5] = 27;
+                file[at..][..2].copy_from_slice(b"BM");
+            }
+            _ => {
+                // Its place in the inflated box holds a picture in the file.
+                let movie = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+                file[at - movie..][..1_000].copy_from_slice(&data[..1_000]);
+                file = compressed(&file);
+            }
         }
         std::fs::write(&input, file).unwrap();
         let warning = format!(
@@ -1329,12 +1347,39 @@ fn a_copy_names_a_cover_picture_that_cannot_be_read() {
             let args = [args, &["-y"]].concat();
             let result = core(&input, &output, &args, &ffmpeg, true);
             let stderr = String::from_utf8(result.stderr).unwrap();
-            assert!(result.status.success(), "{args:?}: {stderr}");
-            assert_eq!(stderr, if warned { &*warning } else { "" }, "{args:?}");
+            assert!(result.status.success(), "{fault} {args:?}: {stderr}");
+            let expected = if warned { &*warning } else { "" };
+            assert_eq!(stderr, expected, "{fault} {args:?}");
             let (streams, _) = streams_and_data(&ffprobe, &output);
             assert_eq!(streams.as_array().unwrap().len(), 1, "{args:?}");
         }
     }
+    // A listed picture whose place in the file is unknown is not copied.
+    covered(&ffmpeg, &input, &[&picture]);
+    let file = std::fs::read(&input).unwrap();
+    std::fs::write(&input, compressed(&file)).unwrap();
+    let output = dir.join("listed.mkv");
+    let result = core(&input, &output, &["-map", "0", "-c", "copy"], &ffmpeg, true);
+    assert_eq!(result.status.code(), Some(4));
+    assert!(!output.exists());
+}
+
+/// `file`, whose movie box comes last, with that box compressed (`cmov`).
+fn compressed(file: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    };
+    let at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let movie = &file[at..];
+    let size = u32::try_from(movie.len()).unwrap().to_be_bytes();
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(movie, 0);
+    let body = [
+        boxed(b"dcom", b"zlib"),
+        boxed(b"cmvd", &[&size[..], &packed].concat()),
+    ];
+    let movie = boxed(b"moov", &boxed(b"cmov", &body.concat()));
+    [&file[..at], &movie].concat()
 }
 
 #[test]

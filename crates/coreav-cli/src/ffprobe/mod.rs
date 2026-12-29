@@ -464,8 +464,8 @@ pub struct Report {
     /// The streams that are cover pictures of an ISO base media file's item
     /// lists, not tracks, by its index in `streams`.
     pub covers: Vec<(usize, CoverPlace)>,
-    /// The others, which `streams` lacks: those over the reader's limits and
-    /// those without a JPEG or PNG header.
+    /// The others, which `streams` lacks: those over the reader's limits,
+    /// those without a JPEG or PNG header and BMP pictures.
     pub unlisted_covers: Vec<CoverPlace>,
     /// ISO clean aperture is present or a visual child layout is incomplete.
     pub iso_clean_aperture: bool,
