@@ -985,7 +985,7 @@ Encode time against main at `7bc0255c8`, mean over the ten timing cells of the r
 
 | C library | One thread | Default threads |
 |---|---:|---:|
-| glibc | 0.985 (0.977 to 0.991) | 0.987 (0.984 to 0.990) |
+| glibc | 0.984 (0.977 to 0.991) | 0.987 (0.984 to 0.990) |
 | musl with mimalloc | 0.983 (0.973 to 0.993) | 0.985 (0.982 to 0.992) |
 
 In eight of these jobs the first rule alone also ran: 0.990 and 0.992 with glibc, where both rules take 0.984 and 0.988. Instructions at one thread are 0.985 of main's at an interval of 250 and 0.987 at 32.
