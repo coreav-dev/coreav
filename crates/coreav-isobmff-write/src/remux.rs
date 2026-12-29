@@ -1661,7 +1661,7 @@ pub(crate) fn tags_without<S: Source>(
                     &mut left,
                 )?,
             };
-            let removed = matches!(edited, Edited::Removed);
+            let removed = matches!(edited, Edited::Removed(_));
             let unreached = match exclude {
                 Exclude::Extraction {
                     item: Some(item), ..
@@ -1672,12 +1672,15 @@ pub(crate) fn tags_without<S: Source>(
                 (left.gone)(Gone::not_carried(parent, *header));
                 continue;
             }
+            if marked {
+                covers.marked.push(boxes.len());
+            }
             boxes.push(match edited {
                 Edited::Changed(payload) => RawBox {
                     kind: tag.kind,
                     payload,
                 },
-                Edited::Same | Edited::Removed => tag,
+                Edited::Same | Edited::Removed(_) => tag,
             });
         }
     }
@@ -1767,7 +1770,7 @@ impl Level {
 /// What [`without_covers`] did to a box.
 enum Edited {
     Same,
-    Removed,
+    Removed(BoxDropReason),
     Changed(Vec<u8>),
 }
 
@@ -1836,7 +1839,7 @@ fn without_covers(
                 .ok_or_else(overflow)?;
             // Without every key, a keyed cover could not be told apart.
             let Some(keys) = metadata::keys(body) else {
-                return Ok(Edited::Removed);
+                return Ok(Edited::Removed(BoxDropReason::NotCarried));
             };
             keys
         }
@@ -1856,21 +1859,22 @@ fn without_covers(
         if marker.is_some() {
             stored.kind = FourCc(*b"data");
         }
-        let mut reason = BoxDropReason::NotCarried;
         let cover_item = || level == Level::List && metadata::is_cover_entry(child.kind, keys);
         let edited = match exclude {
             Exclude::Values { gapless: false, .. }
                 if level == Level::List && is_gapless_item(&child, bytes) =>
             {
-                Edited::Removed
+                Edited::Removed(BoxDropReason::NotCarried)
             }
             Exclude::Extraction { item, .. }
                 if level == Level::List && item == Some(stored.offset) =>
             {
                 left.found.push(stored.offset);
-                Edited::Removed
+                Edited::Removed(BoxDropReason::NotCarried)
             }
-            Exclude::Extraction { keep: [], .. } if cover_item() => Edited::Removed,
+            Exclude::Extraction { keep: [], .. } if covers.is_none() && cover_item() => {
+                Edited::Removed(BoxDropReason::NotCarried)
+            }
             _ if level == Level::Item && stored.kind.0 == *b"data" => {
                 let value = marker.map_or(stored.payload_offset().saturating_add(8), |place| {
                     left.cut = left.cut.saturating_add(place.cut);
@@ -1881,10 +1885,12 @@ fn without_covers(
                     Edited::Same
                 } else {
                     left.found.push(value);
-                    if marker.is_some_and(|place| place.over) {
-                        reason = BoxDropReason::TooLarge;
-                    }
-                    Edited::Removed
+                    let over = marker.is_some_and(|place| place.over);
+                    Edited::Removed(if over {
+                        BoxDropReason::TooLarge
+                    } else {
+                        BoxDropReason::NotCarried
+                    })
                 }
             }
             // Only the items of cover pictures lose `data` boxes.
@@ -1909,7 +1915,7 @@ fn without_covers(
         changed |= !matches!(edited, Edited::Same);
         match edited {
             Edited::Same => out.extend_from_slice(bytes),
-            Edited::Removed => removed.push((stored, reason)),
+            Edited::Removed(reason) => removed.push((stored, reason)),
             Edited::Changed(body) => {
                 let size = u32::try_from(body.len().saturating_add(8)).map_err(|_| overflow())?;
                 out.extend(size.to_be_bytes());
@@ -1926,7 +1932,8 @@ fn without_covers(
         return Ok(Edited::Same);
     }
     if level == Level::Item && !data_kept {
-        return Ok(Edited::Removed);
+        let reason = removed.last().map(|(_, reason)| *reason);
+        return Ok(Edited::Removed(reason.unwrap_or(BoxDropReason::NotCarried)));
     }
     for (header, reason) in removed {
         (left.gone)(Gone {

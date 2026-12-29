@@ -41,6 +41,8 @@ pub(crate) struct Place {
 /// The cover pictures taken out of the movie's metadata boxes.
 pub(crate) struct Covers {
     places: Vec<Place>,
+    /// Which of the movie's copied boxes have markers.
+    pub(crate) marked: Vec<usize>,
     left: u64,
 }
 
@@ -48,6 +50,7 @@ impl Default for Covers {
     fn default() -> Self {
         Self {
             places: Vec::new(),
+            marked: Vec::new(),
             left: COVER_BYTES,
         }
     }
@@ -56,7 +59,11 @@ impl Default for Covers {
 impl Covers {
     /// The picture that a box of type `kind` in an item stands for.
     pub(crate) fn place(&self, kind: FourCc) -> Option<Place> {
-        self.places.get(marked(kind)?).copied()
+        let [0xFF, high, middle, low] = kind.0 else {
+            return None;
+        };
+        let index = u32::from_be_bytes([0, high, middle, low]);
+        self.places.get(usize::try_from(index).ok()?).copied()
     }
 
     /// The payload of the `udta` or `meta` box `header` without the values of
@@ -86,14 +93,6 @@ impl Covers {
         }
         Ok(payload)
     }
-}
-
-/// The number of the picture that a box of type `kind` marks.
-fn marked(kind: FourCc) -> Option<usize> {
-    let [0xFF, high, middle, low] = kind.0 else {
-        return None;
-    };
-    usize::try_from(u32::from_be_bytes([0, high, middle, low])).ok()
 }
 
 struct Reader<'a, S> {
@@ -266,29 +265,13 @@ pub(crate) fn copied<'a>(
     covers: &Covers,
 ) -> Result<Vec<CopiedBox<'a>>, Error> {
     let mut out = crate::mux::copied(boxes);
-    if covers.places.is_empty() {
-        return Ok(out);
-    }
-    // Each picture goes to one place, also when a box that was not read by
-    // [`Covers::reduce`] has markers of its own.
-    let mut places: Vec<Option<Place>> = covers.places.iter().copied().map(Some).collect();
-    for copied in &mut out {
+    for index in &covers.marked {
+        let copied = out.get_mut(*index).ok_or_else(overflow)?;
         let level = Level::of(FourCc(copied.kind));
-        if level == Level::Other {
-            continue;
-        }
         let (mut payload, mut pictures) = (Vec::new(), Vec::new());
-        restore(
-            level,
-            &copied.payload,
-            &mut places,
-            &mut payload,
-            &mut pictures,
-        )?;
-        if !pictures.is_empty() {
-            copied.payload = Cow::Owned(payload);
-            copied.pictures = pictures;
-        }
+        restore(level, &copied.payload, covers, &mut payload, &mut pictures)?;
+        copied.payload = Cow::Owned(payload);
+        copied.pictures = pictures;
     }
     Ok(out)
 }
@@ -298,7 +281,7 @@ pub(crate) fn copied<'a>(
 fn restore(
     level: Level,
     payload: &[u8],
-    places: &mut [Option<Place>],
+    covers: &Covers,
     out: &mut Vec<u8>,
     pictures: &mut Vec<(usize, Range)>,
 ) -> Result<u64, Error> {
@@ -318,9 +301,7 @@ fn restore(
         let size = usize::try_from(child.size).map_err(|_| overflow())?;
         let bytes = rest.get(..size).ok_or_else(overflow)?;
         let start = out.len();
-        let place = marked(child.kind)
-            .filter(|_| level == Level::Item)
-            .and_then(|index| places.get_mut(index)?.take());
+        let place = covers.place(child.kind).filter(|_| level == Level::Item);
         let inner = level.child(child.kind);
         if let Some(place) = place {
             out.extend_from_slice(bytes);
@@ -336,7 +317,7 @@ fn restore(
             out.extend_from_slice(bytes.get(..head).ok_or_else(overflow)?);
             let body = bytes.get(head..).ok_or_else(overflow)?;
             let before = pictures.len();
-            let whole = restore(inner, body, places, out, pictures)?;
+            let whole = restore(inner, body, covers, out, pictures)?;
             if pictures.len() > before {
                 set_size(out, start, whole.saturating_add(head as u64))?;
                 added = added.saturating_add(whole.saturating_sub(body.len() as u64));

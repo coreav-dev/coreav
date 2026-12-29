@@ -4056,14 +4056,22 @@ fn fixtures(out_var: &str, keep: Option<Keep>) {
 /// `data` box of an item that keeps another, an item that keeps none (an
 /// `ilst` item, or a QuickTime keyed one), each listed as dropped; every
 /// other box is copied as stored. An offset that starts no `data` value
-/// fails before anything is written.
+/// fails before anything is written. A box over 1 MiB is read without its
+/// pictures, with the same output.
 #[test]
 fn left_out_covers_leave_the_copied_item_lists() {
+    for padding in [0, 1_100_000] {
+        covers_leave_the_item_lists(padding);
+    }
+}
+
+fn covers_leave_the_item_lists(padding: usize) {
+    let picture = |head: &[u8]| cat(&[head.to_vec(), vec![0; padding]]);
     let data = |kind: u32, value: &[u8]| bx(b"data", &cat(&[u32s(&[kind, 0]), value.to_vec()]));
     let (jpeg, png, art) = (
-        data(13, &[0xFF, 0xD8, 1]),
-        data(14, &[0x89, b'P', 2]),
-        data(13, &[0xFF, 0xD8, 3]),
+        data(13, &picture(&[0xFF, 0xD8, 1])),
+        data(14, &picture(&[0x89, b'P', 2])),
+        data(13, &picture(&[0xFF, 0xD8, 3])),
     );
     let title = bx(b"\xa9nam", &data(1, b"title"));
     let udta = bx(
@@ -4136,5 +4144,70 @@ fn left_out_covers_leave_the_copied_item_lists() {
             left_out(offsets),
             Err(ExtractError::Source(Error::NoSuchTrack))
         ));
+    }
+}
+
+/// The item list of a `udta` box with these items.
+fn listed(items: &[Vec<u8>]) -> Vec<u8> {
+    let handler = full(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+    let list = bx(b"ilst", &cat(items));
+    bx(b"udta", &full(b"meta", 0, 0, &cat(&[handler, list])))
+}
+
+fn with_movie_boxes(extra: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut f = file(vec![video(10, 5), aac(10, false)]);
+    f.moov_extra = extra;
+    build(&f)
+}
+
+/// An output holds 16 MiB of pictures from boxes over 1 MiB, in their order,
+/// and every tag beside them.
+#[test]
+fn covers_past_the_limit_leave_the_tags() {
+    let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
+    let cover = |mark: u8, size: usize| bx(b"covr", &data(vec![mark; size]));
+    let title = bx(b"\xa9nam", &data(b"title".to_vec()));
+    let comment = bx(b"\xa9cmt", &data(vec![b'c'; 2 << 20]));
+    let (most, more) = (cover(1, 15 << 20), cover(2, (1 << 20) + 1));
+    let last = cover(3, 1 << 20);
+    let items = [
+        most.clone(),
+        title.clone(),
+        more.clone(),
+        last.clone(),
+        comment.clone(),
+    ];
+    let source = with_movie_boxes(vec![listed(&items)]);
+    let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    assert_round_trip(&source, &output, &summary);
+    let kept = listed(&[most, title, last, comment]);
+    assert!(output.windows(kept.len()).any(|w| w == kept));
+    assert_eq!(paths(&summary), ["moov/udta/meta/ilst/covr"]);
+    let gone = &summary.dropped_boxes[0];
+    let at = source.windows(more.len()).position(|w| w == more).unwrap();
+    assert_eq!((gone.offset, gone.size), (at as u64, more.len() as u64));
+    assert_eq!(gone.reason, BoxDropReason::TooLarge);
+}
+
+/// The writer marks the pictures of a large box with types that no file uses.
+/// A file that uses them is copied as it is.
+#[test]
+fn boxes_with_the_types_of_markers_are_copied() {
+    let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
+    let marked = |size: usize| {
+        let marker = bx(&[0xFF, 0, 0, 0], &[7; 8]);
+        bx(b"covr", &cat(&[data(vec![5; size]), marker]))
+    };
+    let large = listed(&[bx(b"covr", &data(vec![6; 1_100_000]))]);
+    for extra in [
+        vec![listed(&[marked(3)])],
+        vec![listed(&[marked(1_100_000)])],
+        vec![listed(&[marked(1_100_000)]), large],
+    ] {
+        let source = with_movie_boxes(extra.clone());
+        let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        for wanted in extra {
+            assert!(output.windows(wanted.len()).any(|w| w == wanted));
+        }
     }
 }

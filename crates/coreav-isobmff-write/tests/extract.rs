@@ -497,6 +497,7 @@ fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, Extrac
         HeaderMetadata::Copy,
         origin,
         &[],
+        &[],
         &mut out,
     )?;
     let movie = probe(
@@ -580,6 +581,7 @@ fn an_origin_moves_the_nero_chapters() {
             HeaderMetadata::Copy,
             origin,
             &[],
+            &[],
             &mut out,
         )
         .unwrap();
@@ -643,6 +645,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
             HeaderMetadata::Copy,
             Rational::from_int(0),
             &chapters,
+            &[],
             &mut out,
         )
         .unwrap();
@@ -1399,6 +1402,63 @@ fn every_cover_picture_is_left_out() {
     }
     assert!(!has(&output, b"covr"));
     assert!(has(&output, b"A title") && has(&output, b"Track title"));
+}
+
+/// The gapless item that the edit list stands for is found behind a cover.
+#[test]
+fn a_cover_before_the_gapless_item_changes_nothing() {
+    let gapless = " 00000000 00000840 00000120 00000000000186A0 00000000";
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let plain = aac_movie(100, 10, None, false);
+    let output = |items: &[Vec<u8>]| {
+        let source = with_moov_children(&plain, &items_udta(items));
+        extract(&source, TrackChoice::FirstAudio).unwrap().1
+    };
+    let bare = output(&[title.clone(), smpb_item(gapless)]);
+    assert!(!has(&bare, b"iTunSMPB"));
+    for size in [100, 1_100_000] {
+        let cover = list_item(b"covr", 13, &vec![1; size]);
+        let covered = output(&[title.clone(), cover, smpb_item(gapless)]);
+        assert!(covered == bare, "{size}");
+    }
+}
+
+/// The pictures that the caller names stay, of any size.
+#[test]
+fn named_cover_pictures_stay() {
+    for size in [100, 1_100_000] {
+        let data = |mark: u8| bx(b"data", &cat(&[u32s(&[13, 0]), vec![mark; size]]));
+        let pictures = [1, 2, 3].map(data);
+        let title = list_item(b"\xa9nam", 1, b"A title");
+        let list = |pictures: &[Vec<u8>]| items_udta(&[title.clone(), bx(b"covr", &cat(pictures))]);
+        let plain = aac_movie(100, 10, None, false);
+        let source = with_moov_children(&plain, &list(&pictures));
+        let at = |picture: &Vec<u8>| {
+            let found = source.windows(picture.len()).position(|w| w == picture);
+            found.unwrap() as u64 + 16
+        };
+        let kept = [at(&pictures[2]), at(&pictures[0])];
+        let mut out = Vec::new();
+        extract_audio_from(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            Rational::from_int(0),
+            &[],
+            &kept,
+            &mut out,
+        )
+        .unwrap();
+        let [first, _, last] = pictures;
+        assert!(has(&out, &list(&[first, last])), "{size}");
+        let none = extract(&source, TrackChoice::FirstAudio).unwrap().1;
+        assert!(
+            has(&none, &items_udta(std::slice::from_ref(&title))),
+            "{size}"
+        );
+    }
 }
 
 /// A QuickTime `meta` box (no version and flags) with handler `mdta`, a
