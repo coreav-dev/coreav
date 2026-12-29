@@ -3,12 +3,13 @@
 
 use std::io::{ErrorKind as IoKind, Read, Seek, SeekFrom};
 
-use coreav_frame::{Picture, Plane};
+use coreav_frame::{FrameError, Picture, Plane};
 use coreav_isobmff::FourCc;
 use coreav_isobmff_write::mux::{
     Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
 };
 
+use super::in_order::{self, Frames, Idle};
 use super::*;
 
 /// The size and rate of packed 8-bit R, G, B frames.
@@ -20,6 +21,8 @@ pub struct RawVideo {
     pub height: u32,
     /// Frames a second, in lowest terms.
     pub rate: FrameRate,
+    /// The width of a pixel to its height, where the source states it.
+    pub aspect: Option<(u32, u32)>,
 }
 
 /// What [`encode_raw`] wrote.
@@ -27,8 +30,6 @@ pub struct RawVideo {
 pub struct RawSummary {
     /// Frames encoded.
     pub frames: u64,
-    /// Bytes after the last whole frame, which are left out.
-    pub left_over: usize,
     /// The encoder program: `x264` or `ffmpeg`.
     pub encoder: &'static str,
     /// Bytes of the MP4 file.
@@ -54,14 +55,6 @@ impl RawVideo {
         (ticks > 0 && frame > 0).then_some((ticks, frame))
     }
 
-    fn picture(&self, bytes: Vec<u8>) -> Result<Picture, coreav_frame::FrameError> {
-        let stride = PixelFormat::Rgb24
-            .row_bytes(0, self.width, self.height)
-            .unwrap_or_default();
-        let planes = vec![Plane::new(bytes, stride)];
-        Picture::new(self.width, self.height, PixelFormat::Rgb24, planes)?.to_yuv420p()
-    }
-
     fn settings(&self, options: &TranscodeOptions) -> Result<EncoderSettings, Error> {
         let settings = EncoderSettings {
             preset: options.preset.clone(),
@@ -69,6 +62,7 @@ impl RawVideo {
             rate: options.rate,
             threads: options.threads,
             keyint: options.keyint,
+            sample_aspect: self.aspect,
             ..EncoderSettings::new(self.width, self.height, PixelFormat::YUV420P, self.rate)
         };
         settings
@@ -102,35 +96,92 @@ fn program(options: &TranscodeOptions) -> Result<EncoderProgram, Error> {
     .ok_or_else(|| unsupported("no encoder program: install x264 or ffmpeg with libx264"))
 }
 
-/// Fills `buffer` from `input` as far as the input goes, and returns how far.
-/// `idle` runs whenever the input has nothing yet (`WouldBlock`); its error
-/// ends the wait.
-pub fn read_frame(
-    input: &mut dyn Read,
-    buffer: &mut [u8],
-    idle: &mut dyn FnMut() -> std::io::Result<()>,
-) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while let Some(rest) = buffer.get_mut(filled..).filter(|rest| !rest.is_empty()) {
-        match input.read(rest) {
-            Ok(0) => break,
-            Ok(count) => filled += count,
-            Err(error) if error.kind() == IoKind::Interrupted => {}
-            Err(error) if error.kind() == IoKind::WouldBlock => idle()?,
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
+/// Packed R'G'B' frames of a stream.
+pub struct RawFrames<'a> {
+    input: &'a mut dyn Read,
+    video: RawVideo,
+    live: bool,
+    /// Memory of frames that were converted.
+    spare: Vec<Vec<u8>>,
+    left_over: Vec<u8>,
 }
 
-/// Encodes `first` and the frames that follow it in `input` to H.264 as
-/// limited-range BT.601 4:2:0, and writes an MP4 file with `movie_boxes` at
-/// the end of its movie box to `out`. The spool file is created next to
-/// `output` and removed before this returns.
+impl<'a> RawFrames<'a> {
+    /// The frames of `input`, of the size that `video` states. `live` says
+    /// that the input can still be written, as a pipe can.
+    pub fn new(input: &'a mut dyn Read, video: RawVideo, live: bool) -> Self {
+        Self {
+            input,
+            video,
+            live,
+            spare: Vec::new(),
+            left_over: Vec::new(),
+        }
+    }
+
+    /// The bytes after the last whole frame, once there are no more frames.
+    pub fn left_over(&self) -> &[u8] {
+        &self.left_over
+    }
+}
+
+/// The bytes of a frame and of the converted picture, which takes half as much.
+fn with_converted(frame: u64) -> u64 {
+    frame.saturating_add(frame / 2)
+}
+
+impl Frames for RawFrames<'_> {
+    type Job = (RawVideo, Vec<u8>);
+    type Made = (Result<Picture, FrameError>, Option<Vec<u8>>);
+
+    fn take(&mut self, idle: &mut Idle<'_>) -> std::io::Result<Option<(Self::Job, u64)>> {
+        let size = self.video.frame_bytes().ok_or(IoKind::InvalidInput)?;
+        let mut frame = self.spare.pop().unwrap_or_else(|| vec![0; size]);
+        let mut filled = 0;
+        while let Some(rest) = frame.get_mut(filled..).filter(|rest| !rest.is_empty()) {
+            match self.input.read(rest) {
+                Ok(0) => {
+                    frame.truncate(filled);
+                    self.left_over = frame;
+                    return Ok(None);
+                }
+                Ok(count) => filled += count,
+                Err(error) if error.kind() == IoKind::Interrupted => {}
+                Err(error) if error.kind() == IoKind::WouldBlock => idle()?,
+                Err(error) => return Err(error),
+            }
+        }
+        let bytes = u64::try_from(size).map_or(u64::MAX, with_converted);
+        Ok(Some(((self.video, frame), bytes)))
+    }
+
+    fn usual_bytes(&self) -> Option<u64> {
+        let frame = self.video.frame_bytes().filter(|_| !self.live)?;
+        u64::try_from(frame).ok().map(with_converted)
+    }
+
+    fn make((video, frame): Self::Job) -> Self::Made {
+        let (size, frame) = (frame.len(), Arc::new(frame));
+        let stride = PixelFormat::Rgb24.row_bytes(0, video.width, video.height);
+        let plane = Plane::shared(frame.clone(), 0..size, stride.unwrap_or_default());
+        let picture = Picture::new(video.width, video.height, PixelFormat::Rgb24, vec![plane])
+            .and_then(|picture| picture.to_yuv420p());
+        (picture, Arc::into_inner(frame))
+    }
+
+    fn give(&mut self, (picture, frame): Self::Made) -> std::io::Result<Option<Picture>> {
+        self.spare.extend(frame);
+        picture.map(Some).map_err(std::io::Error::other)
+    }
+}
+
+/// Encodes `first` and the pictures that follow it to H.264, and writes an MP4
+/// file with `movie_boxes` at the end of its movie box to `out`. The spool file
+/// is created next to `output` and removed before this returns.
 #[allow(clippy::too_many_arguments)]
-pub fn encode_raw(
-    first: Vec<u8>,
-    input: &mut dyn Read,
+pub fn encode_raw<F: Frames>(
+    first: Picture,
+    rest: &mut F,
     video: RawVideo,
     options: &TranscodeOptions,
     movie_boxes: Vec<RawBox>,
@@ -146,9 +197,6 @@ pub fn encode_raw(
     let (ticks_a_second, frame_ticks) = video
         .clock()
         .ok_or_else(|| unsupported("this frame rate"))?;
-    let frame_bytes = video
-        .frame_bytes()
-        .ok_or_else(|| unsupported("this size"))?;
     let spool = Spool::create(output, "spool")?;
     let sent = Arc::new(AtomicU64::new(0));
     let sink = SpoolSink::new(&spool, Arc::clone(&sent), options)?;
@@ -159,34 +207,30 @@ pub fn encode_raw(
     ));
     let mut encoder = Encoder::spawn(&program, &settings, launcher, &limits, deadline, sink)
         .map_err(Error::Encode)?;
-    let mut frame = first;
-    let left_over = loop {
-        let picture = video
-            .picture(frame)
-            .map_err(|e| unsupported(format!("frame: {e}")))?;
-        // Before the frame is queued, as the encoder may write its picture at
-        // once.
-        sent.fetch_add(1, Ordering::SeqCst);
-        encoder.send_frame(picture).map_err(Error::Encode)?;
-        if Instant::now() >= deadline {
-            return Err(timed_out());
+    in_order::run(rest, in_order::workers(), |rest| {
+        let mut next = Some(first);
+        while let Some(picture) = next {
+            // Before the frame is queued, as the encoder may write its picture
+            // at once.
+            sent.fetch_add(1, Ordering::SeqCst);
+            encoder.send_frame(picture).map_err(Error::Encode)?;
+            if Instant::now() >= deadline {
+                return Err(timed_out());
+            }
+            let mut failed = None;
+            let read = rest(&mut || {
+                encoder.check().map_err(|error| {
+                    failed = Some(error);
+                    IoKind::Other.into()
+                })
+            });
+            if let Some(error) = failed {
+                return Err(Error::Encode(error));
+            }
+            next = read.map_err(|e| Error::Isobmff(coreav_isobmff::Error::Io(e.kind())))?;
         }
-        frame = vec![0; frame_bytes];
-        let mut failed = None;
-        let read = read_frame(input, &mut frame, &mut || {
-            encoder.check().map_err(|error| {
-                failed = Some(error);
-                IoKind::Other.into()
-            })
-        });
-        if let Some(error) = failed {
-            return Err(Error::Encode(error));
-        }
-        let read = read.map_err(|e| Error::Isobmff(coreav_isobmff::Error::Io(e.kind())))?;
-        if read < frame_bytes {
-            break read;
-        }
-    };
+        Ok(())
+    })?;
     let frames = encoder.frames_sent();
     let encoded = encoder.finish().map_err(Error::Encode)?.close(frames)?;
     if (encoded.config.width, encoded.config.height) != (settings.width, settings.height) {
@@ -286,7 +330,6 @@ pub fn encode_raw(
     }
     Ok(RawSummary {
         frames,
-        left_over,
         encoder: program.name(),
         bytes_written: head.total(),
     })
@@ -317,6 +360,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 rate: FrameRate { num, den },
+                aspect: None,
             };
             assert_eq!(video.clock(), Some((ticks, frame)), "{num}/{den}");
         }

@@ -33,6 +33,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
     it is encoded with libmp3lame while it arrives
   -f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] before -i: packed RGB frames
     from a file or stdin, encoded with libx264 and -pix_fmt yuv420p to .mp4
+  -i NAME-%d.png or %0Nd, with [-framerate RATE] [-start_number N]: numbered
+    8-bit RGB or RGBA files, encoded like raw RGB frames
   -threads 0..16 or auto before -i: audio decoder workers
   raw audio requires registered decoder eligibility; channel conversion,
     rate conversion and packing require exact registrations

@@ -9,7 +9,9 @@ use super::Refusal;
 use crate::clip::parse_time;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
+use crate::split::Pattern;
 use coreav_isobmff::{Error, FileSource, Rational, Source};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -20,6 +22,8 @@ pub enum Demuxer {
     S16le(coreav_audio::raw::RawS16Format),
     /// `rawvideo` with packed 8-bit R, G, B frames.
     RawVideo(RawVideo),
+    /// `image2` with the numbered PNG files that the input names.
+    PngFiles(PngFiles),
     /// `mov,mp4,m4a,3gp,3g2,mj2` and its aliases.
     Isobmff,
     /// `matroska,webm` and its aliases.
@@ -38,6 +42,15 @@ pub struct RawVideo {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// `-r` or else `-framerate`, in lowest terms.
+    pub rate: (u32, u32),
+}
+
+/// Which of the numbered files are read, and how fast they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PngFiles {
+    /// `-start_number`: the lowest number the first file can have.
+    pub start: u32,
     /// `-r` or else `-framerate`, in lowest terms.
     pub rate: (u32, u32),
 }
@@ -1327,6 +1340,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     let raw_frames = (input_format == Some("rawvideo"))
         .then(|| raw_video(&input_options, &output_options))
         .transpose()?;
+    let png_files = (matches!(input_format, None | Some("image2")) && names_png_files(input))
+        .then(|| png_files(&input_options, &output_options))
+        .transpose()?;
     let mut input_rate = None;
     let mut input_channels = None;
     let mut safe = None;
@@ -1338,6 +1354,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "-to" => command.input_until = Some(time(option, text)?),
             "-f" => {}
             _ if raw_frames.is_some() && RAW_VIDEO.contains(&option) => {}
+            _ if png_files.is_some() && PNG_FILES.contains(&option) => {}
             "-ar" if raw => input_rate = Some(rate(option, text)?),
             "-ac" if raw => {
                 input_channels =
@@ -1384,6 +1401,8 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         ))
     } else if let Some(video) = raw_frames {
         Some(Demuxer::RawVideo(video))
+    } else if let Some(files) = png_files {
+        Some(Demuxer::PngFiles(files))
     } else {
         input_format.map(demuxer).transpose()?
     };
@@ -2000,14 +2019,15 @@ const RAW_VIDEO_OUTPUT: [&str; 14] = [
     "-dn",
 ];
 
-/// The raw frames that the options before the input describe: `-r` goes
-/// before `-framerate`, and 25 frames a second are the default. Every other
-/// option is refused here, because a pipe can be read only once.
-fn raw_video(
+/// Refuses every option that an encode of raw frames does not carry out,
+/// because a pipe can be read only once. `described` are the options that
+/// describe the input.
+fn only_carried_out(
     options: &[(&str, Option<&str>)],
     output_options: &[(&str, Option<&str>)],
-) -> Result<RawVideo, Refusal> {
-    let taken = |option: &str| option == "-f" || RAW_VIDEO.contains(&option);
+    described: &[&str],
+) -> Result<(), Refusal> {
+    let taken = |option: &str| option == "-f" || described.contains(&option);
     let carried =
         |option: &str| RAW_VIDEO_OUTPUT.contains(&option) || codec_option(option).is_some();
     let other = |(option, _): &&(&str, _)| !taken(option);
@@ -2016,20 +2036,27 @@ fn raw_video(
         return Err(not_native(
             option,
             None,
-            "it is not native before raw video input",
+            "it is not native before raw video or PNG input",
         ));
     }
     if let Some((option, _)) = output_options.iter().find(left) {
         return Err(not_native(
             option,
             None,
-            "it is not native after raw video input",
+            "it is not native after raw video or PNG input",
         ));
     }
-    let last = |name: &str| {
-        let mut given = options.iter().rev();
-        given.find_map(|(option, value)| (*option == name).then_some(*value).flatten())
-    };
+    Ok(())
+}
+
+/// The raw frames that the options before the input describe: `-r` goes
+/// before `-framerate`, and 25 frames a second are the default.
+fn raw_video(
+    options: &[(&str, Option<&str>)],
+    output_options: &[(&str, Option<&str>)],
+) -> Result<RawVideo, Refusal> {
+    only_carried_out(options, output_options, &RAW_VIDEO)?;
+    let last = |name| last(options, name);
     let one = |a, b| match (last(a), last(b)) {
         (Some(_), Some(_)) => Err(not_native(a, None, "it is given beside its other name")),
         (Some(value), None) => Ok(Some((a, value))),
@@ -2061,21 +2088,79 @@ fn raw_video(
         .split_once('x')
         .and_then(|(width, height)| side(width).zip(side(height)))
         .ok_or_else(|| not_native(option, Some(size), "the size must be WxH in pixels"))?;
-    let (option, rate) = ["-r", "-framerate"]
-        .into_iter()
-        .find_map(|option| last(option).map(|rate| (option, rate)))
-        .unwrap_or(("-framerate", "25"));
-    let rate = raw_rate(rate).ok_or_else(|| {
+    Ok(RawVideo {
+        width,
+        height,
+        rate: frame_rate(options)?,
+    })
+}
+
+/// The input options that describe numbered PNG files.
+const PNG_FILES: [&str; 3] = ["-r", "-framerate", "-start_number"];
+
+/// Whether the input is a pattern of numbered PNG files. A file that has this
+/// name itself is read as what it holds, unless that is a PNG file.
+fn names_png_files(input: &str) -> bool {
+    let png = |file: std::fs::File| {
+        let mut head = Vec::new();
+        let read = file.take(8).read_to_end(&mut head);
+        read.is_ok() && head == *b"\x89PNG\r\n\x1a\n"
+    };
+    input.ends_with(".png")
+        && local(input, cfg!(windows))
+        && Pattern::parse(input).is_some()
+        && std::fs::metadata(input).map_or(true, |found| {
+            found.is_file() && std::fs::File::open(input).is_ok_and(png)
+        })
+}
+
+/// The numbered PNG files that the options before the input describe.
+/// FFmpeg reads the value of `-framerate` also when `-r` replaces it.
+fn png_files(
+    options: &[(&str, Option<&str>)],
+    output_options: &[(&str, Option<&str>)],
+) -> Result<PngFiles, Refusal> {
+    only_carried_out(options, output_options, &PNG_FILES)?;
+    let option = "-start_number";
+    let start = last(options, option).unwrap_or("0");
+    let digits = !start.is_empty() && start.bytes().all(|b| b.is_ascii_digit());
+    let number = digits.then(|| start.parse::<u32>().ok()).flatten();
+    let start = number
+        .filter(|number| *number <= 1_000_000_000)
+        .ok_or_else(|| not_native(option, Some(start), "it must be up to 1000000000"))?;
+    stated_rate(options, "-framerate")?;
+    let rate = frame_rate(options)?;
+    Ok(PngFiles { start, rate })
+}
+
+/// The value of the last option named `name`.
+fn last<'a>(options: &[(&str, Option<&'a str>)], name: &str) -> Option<&'a str> {
+    let mut given = options.iter().rev();
+    given.find_map(|(option, value)| (*option == name).then_some(*value).flatten())
+}
+
+/// `-r` before `-framerate`, or 25 frames a second.
+fn frame_rate(options: &[(&str, Option<&str>)]) -> Result<(u32, u32), Refusal> {
+    let rate = match stated_rate(options, "-r")? {
+        None => stated_rate(options, "-framerate")?,
+        rate => rate,
+    };
+    Ok(rate.unwrap_or((25, 1)))
+}
+
+fn stated_rate(
+    options: &[(&str, Option<&str>)],
+    option: &str,
+) -> Result<Option<(u32, u32)>, Refusal> {
+    let Some(rate) = last(options, option) else {
+        return Ok(None);
+    };
+    raw_rate(rate).map(Some).ok_or_else(|| {
         not_native(
             option,
             Some(rate),
             "the rate must be a ratio of whole numbers or a decimal of up to three places",
         )
-    })?;
-    Ok(RawVideo {
-        width,
-        height,
-        rate,
     })
 }
 
@@ -2257,6 +2342,51 @@ mod tests {
         ] {
             let expected = expected.map(|rate| (64, 48, rate));
             assert_eq!(video(options), expected, "{options}");
+        }
+    }
+
+    #[test]
+    fn numbered_png_files_state_their_rate_and_first_number() {
+        let files = |options: &str, input: &str| {
+            let line = format!("{options} -i {input} -pix_fmt yuv420p out.mp4");
+            match parse(&args(&line)) {
+                Ok(command) => match command.demuxer {
+                    Some(Demuxer::PngFiles(files)) => Some((files.start, files.rate)),
+                    None => None,
+                    other => panic!("{other:?}"),
+                },
+                Err(Refusal::NotNative(_)) => None,
+                Err(other) => panic!("{other:?}"),
+            }
+        };
+        for (options, expected) in [
+            ("", Some((0, (25, 1)))),
+            ("-f image2", Some((0, (25, 1)))),
+            ("-framerate 10", Some((0, (10, 1)))),
+            ("-framerate 10 -r 30000/1001", Some((0, (30_000, 1_001)))),
+            ("-r 12.5 -start_number 7", Some((7, (25, 2)))),
+            ("-start_number 007", Some((7, (25, 1)))),
+            ("-start_number -1", None),
+            ("-start_number 1k", None),
+            ("-start_number 1000000001", None),
+            ("-framerate 0", None),
+            ("-framerate nope -r 30", None),
+            ("-framerate nope -framerate 10", Some((0, (10, 1)))),
+            ("-pattern_type glob", None),
+            ("-loop 1", None),
+            ("-ss 1", None),
+            ("-f png_pipe", None),
+        ] {
+            assert_eq!(files(options, "a-%02d.png"), expected, "{options}");
+        }
+        for input in [
+            "a.png",
+            "a-%2d.png",
+            "a-%d-%d.png",
+            "a-%d.jpg",
+            "file:a-%d.png",
+        ] {
+            assert_eq!(files("", input), None, "{input}");
         }
     }
 

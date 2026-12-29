@@ -342,6 +342,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
     it is encoded with libmp3lame while it arrives
   -f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] before -i: packed RGB frames
     from a file or stdin, encoded with libx264 and -pix_fmt yuv420p to .mp4
+  -i NAME-%d.png or %0Nd, with [-framerate RATE] [-start_number N]: numbered
+    8-bit RGB or RGBA files, encoded like raw RGB frames
   -threads 0..16 or auto before -i: audio decoder workers
   raw audio requires registered decoder eligibility; channel conversion,
     rate conversion and packing require exact registrations
@@ -837,15 +839,14 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
-    if let Some(Demuxer::RawVideo(video)) = command.demuxer {
+    if let Some(Demuxer::RawVideo(_) | Demuxer::PngFiles(_)) = command.demuxer {
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("raw video input that is captured or stored").into());
         }
         #[cfg(feature = "transcode")]
-        return raw_video::write(&command, video, strict_safe);
+        return raw_video::write(&command, strict_safe);
         #[cfg(not(feature = "transcode"))]
         {
-            let _ = video;
             return Err(Refusal::not_native("raw video input in a build without encoding").into());
         }
     }
@@ -946,7 +947,7 @@ fn plan_and_write(
         }
         Some(Demuxer::Concat { safe }) => (Some(list(&input, safe)?), None),
         // Taken above.
-        Some(Demuxer::RawVideo(_)) => {
+        Some(Demuxer::RawVideo(_) | Demuxer::PngFiles(_)) => {
             return Err(Refusal::not_native("raw video input here").into());
         }
         Some(Demuxer::Isobmff) => (None, Some(crate::ffprobe::args::Container::Isobmff)),

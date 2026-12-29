@@ -4,112 +4,117 @@
 use crate::{FrameError, Picture, PixelFormat};
 
 /// The luma weights of ITU-R BT.601, in thousandths.
-const LUMA: [i64; 3] = [299, 587, 114];
-/// `1000 (B' - Y')` and `1000 (R' - Y')` as weights of R', G' and B'.
-const BLUE: [i64; 3] = [-299, -587, 886];
-const RED: [i64; 3] = [701, -587, -114];
-/// The scale that takes each difference to the range -0.5 to 0.5, in
-/// thousandths: `2 (1 - 0.114)` and `2 (1 - 0.299)`.
-const BLUE_SCALE: i64 = 1_772;
-const RED_SCALE: i64 = 1_402;
+const LUMA: [i32; 3] = [299, 587, 114];
 /// The Keys cubic with a = -0.6 stretched over two rows, at 0.25, 0.75, 1.25
 /// and 1.75 rows of chroma on both sides, in 640ths.
-const TAPS: [i64; 8] = [-9, -27, 77, 279, 279, 77, -27, -9];
-const TAPS_SUM: i64 = 640;
+const TAPS: usize = 8;
+const NEAR: [i32; 4] = [279, 77, -27, -9];
+/// A chroma sample is `128 + 7 sum / (4 BLUE_QUARTER)`, where the sum is of
+/// `1000 (B' - Y')` over two pixels and the taps. The scale is 224 / 255 over
+/// `2 (1 - 0.114)`, both pixels, 640 and 1000. For red it is `2 (1 - 0.299)`.
+const BLUE_QUARTER: i32 = 4_518_600;
+const RED_QUARTER: i32 = 3_575_100;
 
-/// `numerator / denominator` rounded to the nearest integer, halves up.
-fn round(numerator: i64, denominator: i64) -> i64 {
-    (2 * numerator + denominator).div_euclid(2 * denominator)
+/// `16 + 219 weighed / 255000`, rounded to the nearest integer, halves up.
+fn luma(weighed: i32) -> u8 {
+    let scaled = weighed.unsigned_abs() * 146 + 85_000;
+    (16 + scaled / 170_000) as u8
 }
 
-fn byte(value: i64) -> u8 {
-    u8::try_from(value.clamp(0, 255)).unwrap_or_default()
+/// `128 + 7 sum / (4 quarter)`, rounded to the nearest integer, halves up, and
+/// limited to a byte. Everything is divided by 4 first, as 7 sums don't fit.
+fn chroma(sum: i32, quarter: i32) -> u8 {
+    let scaled = sum + ((3 * sum) >> 2) + quarter / 2 + 128 * quarter;
+    (scaled.max(0).unsigned_abs() / quarter.unsigned_abs()).min(255) as u8
 }
 
-fn weigh(pixel: &[u8], weights: [i64; 3]) -> i64 {
-    pixel
-        .iter()
-        .zip(weights)
-        .map(|(sample, weight)| i64::from(*sample) * weight)
-        .sum()
-}
-
-/// The differences of one row, each summed over a pair of pixels.
+/// What the chroma of one row is made of, for each pair of its pixels.
 #[derive(Clone, Default)]
 struct Differences {
-    blue: Vec<i64>,
-    red: Vec<i64>,
+    /// `1000 (B' - Y')`.
+    blue: Vec<i32>,
+    /// `1000 (R' - Y')`.
+    red: Vec<i32>,
 }
 
-impl Differences {
-    fn read(&mut self, row: &[u8]) {
-        let pairs = |weights| {
-            row.chunks_exact(6)
-                .map(move |pair| weigh_pair(pair, weights))
-        };
-        self.blue.clear();
-        self.blue.extend(pairs(BLUE));
-        self.red.clear();
-        self.red.extend(pairs(RED));
+/// Reads a row of pixels of `N` bytes, writes its luma and keeps what its
+/// chroma needs. `weighed` is only scratch space.
+fn read<const N: usize>(row: &[u8], weighed: &mut [i32], out: &mut [u8], kept: &mut Differences) {
+    for (sum, pixel) in weighed.iter_mut().zip(row.chunks_exact(N)) {
+        if let [r, g, b, ..] = *pixel {
+            let [red, green, blue] = LUMA;
+            *sum = red * i32::from(r) + green * i32::from(g) + blue * i32::from(b);
+        }
+    }
+    for (sample, sum) in out.iter_mut().zip(&*weighed) {
+        *sample = luma(*sum);
+    }
+    let kept = kept.blue.iter_mut().zip(&mut kept.red);
+    let pairs = row.chunks_exact(2 * N).zip(weighed.chunks_exact(2));
+    for ((blue, red), (pair, sums)) in kept.zip(pairs) {
+        let (one, two) = pair.split_at(N);
+        if let ([r, _, b, ..], [s, _, c, ..], [y, z]) = (one, two, sums) {
+            *blue = 1_000 * (i32::from(*b) + i32::from(*c)) - y - z;
+            *red = 1_000 * (i32::from(*r) + i32::from(*s)) - y - z;
+        }
     }
 }
 
-fn weigh_pair(pair: &[u8], weights: [i64; 3]) -> i64 {
-    pair.chunks_exact(3)
-        .map(|pixel| weigh(pixel, weights))
-        .sum()
+/// One row of chroma from the eight rows around it.
+fn filter([a, b, c, d, e, f, g, h]: [&[i32]; TAPS], quarter: i32, out: &mut [u8]) {
+    let [first, second, third, fourth] = NEAR;
+    let near = d.iter().zip(e).zip(c.iter().zip(f));
+    let far = b.iter().zip(g).zip(a.iter().zip(h));
+    for (sample, (((d, e), (c, f)), ((b, g), (a, h)))) in out.iter_mut().zip(near.zip(far)) {
+        let sum = first * (d + e) + second * (c + f) + third * (b + g) + fourth * (a + h);
+        *sample = chroma(sum, quarter);
+    }
 }
 
 impl Picture {
-    /// Converts a [`PixelFormat::Rgb24`] picture of even width and height to
-    /// limited-range BT.601 [`PixelFormat::YUV420P`]. Chroma is the mean of two
+    /// Converts a [`PixelFormat::Rgb24`] or [`PixelFormat::Rgba`] picture of
+    /// even width and height to limited-range BT.601
+    /// [`PixelFormat::YUV420P`], without its alpha. Chroma is the mean of two
     /// pixels across and the scaler's cubic down, centred between two rows.
     /// Every sample is the exact value rounded to the nearest integer.
     pub fn to_yuv420p(&self) -> Result<Picture, FrameError> {
-        if self.format() != PixelFormat::Rgb24 {
-            return Err(FrameError::Unsupported("Y'CbCr from other than packed RGB"));
-        }
+        let read = match self.format() {
+            PixelFormat::Rgb24 => read::<3>,
+            PixelFormat::Rgba => read::<4>,
+            _ => return Err(FrameError::Unsupported("Y'CbCr from other than packed RGB")),
+        };
         if self.width() % 2 != 0 || self.height() % 2 != 0 {
             return Err(FrameError::InvalidGeometry("4:2:0 needs an even size"));
         }
         let mut out = Self::zeroed(self.width(), self.height(), PixelFormat::YUV420P)?;
-        let rows = usize::try_from(self.height())
-            .map_err(|_| FrameError::InvalidGeometry("size does not fit"))?;
-        for (y, row) in self.rows(0).enumerate() {
-            let luma = out.row_mut(0, y).ok_or(FrameError::OutOfMemory)?;
-            for (sample, pixel) in luma.iter_mut().zip(row.chunks_exact(3)) {
-                *sample = byte(16 + round(219 * weigh(pixel, LUMA), 255 * 1_000));
-            }
-        }
-        let mut window = vec![Differences::default(); TAPS.len()];
-        let mut read = 0;
+        let fit = |_| FrameError::InvalidGeometry("size does not fit");
+        let rows = usize::try_from(self.height()).map_err(fit)?;
+        let width = usize::try_from(self.width()).map_err(fit)?;
+        let mut weighed = vec![0; width];
+        let empty = Differences {
+            blue: vec![0; width / 2],
+            red: vec![0; width / 2],
+        };
+        let mut window = vec![empty; TAPS];
+        let mut done = 0;
         for y in 0..rows / 2 {
-            while read < rows.min(2 * y + 5) {
-                let row = self.row(0, read).ok_or(FrameError::OutOfMemory)?;
-                if let Some(slot) = window.get_mut(read % TAPS.len()) {
-                    slot.read(row);
+            while done < rows.min(2 * y + 5) {
+                let row = self.row(0, done).ok_or(FrameError::OutOfMemory)?;
+                let luma = out.row_mut(0, done).ok_or(FrameError::OutOfMemory)?;
+                if let Some(kept) = window.get_mut(done % TAPS) {
+                    read(row, &mut weighed, luma, kept);
                 }
-                read += 1;
+                done += 1;
             }
-            let lines: Vec<&Differences> = (0..TAPS.len())
-                .filter_map(|tap| {
-                    let row = (2 * y + tap).saturating_sub(3).min(rows - 1);
-                    window.get(row % TAPS.len())
-                })
-                .collect();
-            for (plane, scale) in [(1, BLUE_SCALE), (2, RED_SCALE)] {
-                let chroma = out.row_mut(plane, y).ok_or(FrameError::OutOfMemory)?;
-                for (x, sample) in chroma.iter_mut().enumerate() {
-                    let sum: i64 = lines
-                        .iter()
-                        .zip(TAPS)
-                        .map(|(line, tap)| {
-                            let values = if plane == 1 { &line.blue } else { &line.red };
-                            values.get(x).copied().unwrap_or_default() * tap
-                        })
-                        .sum();
-                    *sample = byte(128 + round(224 * sum, 255 * 2 * TAPS_SUM * scale));
-                }
+            let lines: [Option<&Differences>; TAPS] = std::array::from_fn(|tap| {
+                let row = (2 * y + tap).saturating_sub(3).min(rows - 1);
+                window.get(row % TAPS)
+            });
+            let blue = lines.map(|line| line.map_or(&[][..], |line| &line.blue));
+            let red = lines.map(|line| line.map_or(&[][..], |line| &line.red));
+            for (plane, lines, quarter) in [(1, blue, BLUE_QUARTER), (2, red, RED_QUARTER)] {
+                let samples = out.row_mut(plane, y).ok_or(FrameError::OutOfMemory)?;
+                filter(lines, quarter, samples);
             }
         }
         Ok(out)
@@ -148,6 +153,49 @@ mod tests {
                     assert!(out.rows(plane).flatten().all(|s| *s == value), "{rgb:?}");
                 }
             }
+        }
+    }
+
+    /// The 32-bit quotients against the formulas in wide integers, for every
+    /// luma and for chroma sums as far as the taps reach.
+    #[test]
+    fn quotients_are_exact() {
+        let round = |over: i64, under: i64| (2 * over + under).div_euclid(2 * under);
+        for weighed in 0..=255_000 {
+            let exact = 16 + round(219 * i64::from(weighed), 255_000);
+            assert_eq!(i64::from(luma(weighed)), exact, "{weighed}");
+        }
+        let largest = 2 * 2 * 255 * 886 * (279 + 77 + 27 + 9);
+        for (quarter, scale) in [(BLUE_QUARTER, 1_772), (RED_QUARTER, 1_402)] {
+            let under = 255 * 2 * 640 * scale;
+            // The least sum of every value and the one before it. Between
+            // them nothing changes.
+            let steps = (0..=256_i64).flat_map(|value| {
+                let least = -((257 - 2 * value) * under).div_euclid(2 * 224);
+                [least - 1, least].map(|sum| i32::try_from(sum).unwrap())
+            });
+            let steps = steps.filter(|sum| sum.abs() <= largest);
+            for sum in (-largest..=largest).step_by(997).chain(steps) {
+                let exact = 128 + round(224 * i64::from(sum), under);
+                let exact = exact.clamp(0, 255);
+                assert_eq!(i64::from(chroma(sum, quarter)), exact, "{sum}");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_left_out() {
+        let pixel = |x: usize, y: usize| [x * 37, y * 91, x * y * 13].map(|c| (c % 256) as u8);
+        let rgb = picture(18, 14, pixel);
+        let rgba = |i: usize| {
+            let [r, g, b] = pixel(i % 18, i / 18);
+            [r, g, b, (i * 7 % 256) as u8]
+        };
+        let planes = vec![Plane::new((0..18 * 14).flat_map(rgba).collect(), 18 * 4)];
+        let rgba = Picture::new(18, 14, PixelFormat::Rgba, planes).unwrap();
+        let (rgb, rgba) = (rgb.to_yuv420p().unwrap(), rgba.to_yuv420p().unwrap());
+        for plane in 0..3 {
+            assert!(rgb.rows(plane).eq(rgba.rows(plane)), "{plane}");
         }
     }
 
