@@ -653,10 +653,14 @@ fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static st
     if failure.is_unrecognized() && !forced && replayable {
         return Some(fallback::UNREAD_INPUT);
     }
-    let mut inputs = std::iter::once(&command.input).chain(&command.more_inputs);
-    let missing = matches!(failure, Failure::Io(std::io::ErrorKind::NotFound));
-    (missing && inputs.any(|input| fallback::numbered_images(input)))
-        .then_some("a sequence of images as an input")
+    if !matches!(failure, Failure::Io(std::io::ErrorKind::NotFound)) {
+        return None;
+    }
+    std::iter::once(&command.input)
+        .chain(&command.more_inputs)
+        .find(|input| fallback::is_missing(input))
+        .filter(|input| fallback::numbered_images(input))
+        .map(|_| "a sequence of images as an input")
 }
 
 /// Whether `command` encodes the video of one Matroska file to H.264 in MP4 or

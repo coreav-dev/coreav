@@ -97,6 +97,10 @@ Only a refusal goes to FFmpeg. These keep their own exit status and never reach 
 
 An input in a format that CoreAV doesn't read, such as AVI, FLV or an HLS playlist, is a refusal. So is a sequence of images, such as `frame%03d.png`. FFmpeg then opens these files itself, without CoreAV's checks. If you process files from others, turn on strict-safe mode, which refuses them with exit status 4.
 
+Two cases keep exit status 1: a file in another format than the one that `-f` before the input names, and a file in a `-f concat` list that CoreAV read from a named pipe, because FFmpeg could not read the list again.
+
+A damaged file can still reach FFmpeg when a command is refused for another reason. `coreav ffmpeg -i in.mp4 -f null -` always leaves a file with a fault to FFmpeg, for its messages and exit status.
+
 ### Log the commands that were not native
 
 Set `COREAV_FALLBACK_LOG` to a file path, and CoreAV appends one JSON line for each command line that was not native, whether FFmpeg ran it or CoreAV refused it:

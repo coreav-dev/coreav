@@ -1027,8 +1027,8 @@ status 4**, a status no other `coreav` command uses, so a script can tell
 "not supported here" from a failure. Rejected: reusing 1 (a rejected file)
 or 2 (a usage error), which would make a refusal look like a bad file or a
 typo. The other statuses keep their meaning in every `coreav` command: 1 the
-input was rejected (invalid, in a format CoreAV reads; the
-message names the input, as `ffprobe`'s does), 2 a malformed command (a
+input was rejected (invalid, or unrecognized by a command without a fallback
+such as `coreav probe`; the message names the input, as `ffprobe`'s does), 2 a malformed command (a
 missing value, a second input, a value that does not parse; `ffprobe` also
 refuses those), 3 the input could not be read (missing, unreadable, a
 failed remote read), 141 standard output closed by its reader. `ffprobe`
@@ -2795,8 +2795,10 @@ AVI, FLV, ASF, MPEG-PS, HLS playlists, AIFF, images, subtitle files and the
 rest, or gives its own error. The first bytes decide, not the name:
 
 - **Damage.** A damaged MP4, MOV, Matroska, WebM, WAVE or FLAC file still
-  starts as one, and keeps exit 1. A file whose start is lost too, or an empty
-  one, is in no format that CoreAV can tell, and FFmpeg gets it.
+  starts as one, and keeps exit 1 where CoreAV rejects it. `-f null` is the
+  exception: a fault is a refusal there ([null-output.md](null-output.md)). A
+  file whose start is lost too, or an empty one, is in no format that CoreAV
+  can tell, and FFmpeg gets it.
 - **Transport streams.** They have no signature but a sync byte every 188, 192
   or 204 bytes, and may start after other bytes. In a mebibyte of compressed
   data three such bytes stand in a row by chance in one file of six. So a stream

@@ -1543,9 +1543,18 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
             assert_eq!(run.code, 7, "{args:?}: {}", run.stderr);
         }
     }
-    let input = path("100%.png");
-    let run = coreav(&["ffmpeg", "-y", "-i", &input, written], &[stand_in()], &[]);
-    assert_eq!(run.code, 3, "{}", run.stderr);
+    let [plain, escaped, images] = ["100%.png", "100%%d.png", "frame%d.png"].map(path);
+    for (first, second, code) in [
+        (&plain, &images, 3),
+        (&escaped, &images, 3),
+        (&images, &plain, 7),
+        (&movie, &images, 7),
+        (&movie, &escaped, 3),
+    ] {
+        let args = ["ffmpeg", "-y", "-i", first, "-i", second, written];
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+    }
     assert_eq!(std::fs::read(&output).unwrap(), b"kept");
 }
 
@@ -1596,6 +1605,7 @@ fn a_named_pipe_is_never_opened() {
     ] {
         let mut child = Command::new(bin())
             .args(args)
+            .env_clear()
             .env("PATH", stand_in())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
