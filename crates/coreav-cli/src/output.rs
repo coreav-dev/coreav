@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 /// The buffer is std's default 8 KiB, as for a file output: a larger one
 /// would copy the sample runs that now go to the kernel straight from the
 /// source's buffer (`docs/design/cli-stdout.md`).
-pub fn media_stdout() -> BufWriter<Box<dyn Write>> {
+pub fn media_stdout() -> BufWriter<Box<dyn Write + Send>> {
     let stdout = std::io::stdout();
     let _ = stdout.lock().flush();
     #[cfg(unix)]
@@ -47,9 +47,9 @@ pub fn media_stdout() -> BufWriter<Box<dyn Write>> {
     };
     #[cfg(not(any(unix, windows)))]
     let duplicate: std::io::Result<std::fs::File> = Err(std::io::ErrorKind::Unsupported.into());
-    let inner: Box<dyn Write> = match duplicate {
+    let inner: Box<dyn Write + Send> = match duplicate {
         Ok(file) => Box::new(file),
-        Err(_) => Box::new(stdout.lock()),
+        Err(_) => Box::new(stdout),
     };
     BufWriter::new(inner)
 }

@@ -328,7 +328,8 @@ writers, with ffmpeg's stream selection (-map, -vn, -an, -sn, -dn):
   standalone integer WAVE to .wav: S16 with unchanged rate and
     mono/stereo channels; other metadata requires -map_metadata -1
   -f s16le -ar RATE -ac CHANNELS before -i: mono/stereo raw S16 input,
-    including streaming stdin without a whole-input spool
+    including streaming stdin without a whole-input spool; with -f mp3 -
+    it is encoded with libmp3lame while it arrives
   -f rawvideo -pix_fmt rgb24 -s WxH [-r RATE] before -i: packed RGB frames
     from a file or stdin, encoded with libx264 and -pix_fmt yuv420p to .mp4
   -threads 0..16 or auto before -i: audio decoder workers
@@ -803,7 +804,11 @@ fn plan_and_write(
     }
     if args::stdin(&command.input)
         && (!command.more_inputs.is_empty()
-            || !matches!(command.muxer, Muxer::S16le | Muxer::F32le))
+            || !matches!(command.muxer, Muxer::S16le | Muxer::F32le)
+                && !matches!(
+                    (command.muxer, &command.demuxer),
+                    (Muxer::Mp3, Some(Demuxer::S16le(_)))
+                ))
     {
         return Err(Refusal::not_native("stdin without a single raw audio output").into());
     }
@@ -833,6 +838,12 @@ fn plan_and_write(
     }
     let input = PathBuf::from(&command.input);
     let (list, force) = match command.demuxer {
+        #[cfg(feature = "transcode")]
+        Some(Demuxer::S16le(format))
+            if command.muxer == Muxer::Mp3 && args::stdout(&command.output) =>
+        {
+            return raw_audio::write_mp3(&command, format, strict_safe);
+        }
         Some(Demuxer::S16le(format)) => {
             return if matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
                 raw_audio::write_raw(&command, format)
