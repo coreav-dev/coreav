@@ -39,7 +39,10 @@ fn pictures(ffmpeg: &Path, dir: &Path, sizes: &[usize]) -> (PathBuf, Vec<PathBuf
 
 /// `covered` with a title and an artist, and any video first.
 fn tagged(ffmpeg: &Path, path: &Path, covers: &[&Path]) {
-    let bare = path.with_file_name(format!("bare-{}", path.file_name().unwrap().display()));
+    let bare = path.with_file_name(format!(
+        "bare-{}",
+        path.file_name().unwrap().to_string_lossy()
+    ));
     covered(ffmpeg, &bare, covers);
     let mut command = Command::new(ffmpeg);
     command.args(["-v", "error", "-i"]).arg(&bare);
