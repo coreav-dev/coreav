@@ -178,6 +178,63 @@ fn fragment_bit_rates_pair_bytes_with_their_encoded_duration() {
     }
 }
 
+/// The durations are the pinned `ffprobe`'s for the same files.
+#[test]
+fn a_fragmented_track_lasts_to_the_latest_end_of_its_fragments() {
+    let first = fragment(1, 0, &[(1024, 300); 2], true);
+    let follows = |start| fragment(2, start, &[(2048, 400); 3], true);
+    let mut untimed = follows(9_000);
+    let tfdt = untimed.windows(4).position(|w| w == b"tfdt").unwrap();
+    untimed[tfdt..tfdt + 4].copy_from_slice(b"free");
+    let mut after_movie_box = hybrid(false);
+    let tfdt = after_movie_box
+        .windows(4)
+        .position(|w| w == b"tfdt")
+        .unwrap();
+    after_movie_box[tfdt..tfdt + 4].copy_from_slice(b"free");
+    for (name, header, fragments, ticks) in [
+        (
+            "gap",
+            header(&[Track::AAC]),
+            vec![first.clone(), follows(10_000)],
+            16_144,
+        ),
+        (
+            "untimed",
+            header(&[Track::AAC]),
+            vec![first.clone(), untimed],
+            8_192,
+        ),
+        (
+            "overlap",
+            header(&[Track::AAC]),
+            vec![first.clone(), fragment(2, 1_024, &[(512, 300)], true)],
+            2_048,
+        ),
+        (
+            "two-gaps",
+            header(&[Track::AAC]),
+            vec![
+                first.clone(),
+                follows(10_000),
+                fragment(3, 20_000, &[(1024, 300)], true),
+            ],
+            21_024,
+        ),
+        (
+            "movie-box-first",
+            hybrid(false),
+            vec![follows(10_000)],
+            16_144,
+        ),
+        ("movie-box-untimed", after_movie_box, vec![], 4_096),
+    ] {
+        let bytes = [header, fragments.concat()].concat();
+        let result = stream(&format!("fragment-duration-{name}.m4a"), &bytes);
+        assert_eq!(result["duration_ts"], ticks, "{name}");
+    }
+}
+
 #[test]
 fn a_zero_duration_first_fragment_does_not_borrow_a_later_span() {
     let result = stream("fragment-bit-rate-zero.m4a", &movie(true, 0, true, 0));

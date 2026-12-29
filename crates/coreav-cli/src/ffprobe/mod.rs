@@ -794,34 +794,44 @@ struct Counts {
     frames: Vec<Option<u64>>,
 }
 
+/// Seconds in microseconds, the unit in which `ffprobe` compares an interval's
+/// end: 1.44 s and one second later is 2.44 s there.
+fn micros(seconds: f64) -> i64 {
+    (seconds * 1e6).round() as i64
+}
+
 /// Where a packet falls against the read intervals.
 struct IntervalState {
     intervals: Vec<Interval>,
     /// The interval being read and the packets read in it.
     current: usize,
     read: u64,
-    /// The first timestamp of the current interval, seconds.
-    start: Option<f64>,
+    /// The first timestamp of the current interval, in microseconds.
+    start: Option<i64>,
+    /// The file's start time, which stands for that of a first packet
+    /// without one, such as a cover picture.
+    file_start: Option<i64>,
 }
 
 impl IntervalState {
-    /// Whether to list a packet at `time` seconds (`None` unknown);
+    /// Whether to list a packet at `time` microseconds (`None` unknown);
     /// `Err(())` when reading stops. One interval, from the start of the
     /// file, with an end ([`args::parse`] refuses the others): reading
-    /// stops at the first packet past the end, whatever its stream.
-    fn take(&mut self, time: Option<f64>) -> Result<bool, ()> {
+    /// stops at the first packet at or past the end, whatever its stream.
+    fn take(&mut self, mut time: Option<i64>) -> Result<bool, ()> {
         let Some(interval) = self.intervals.get(self.current).copied() else {
             return Err(());
         };
         if self.start.is_none() {
+            time = time.or(self.file_start);
             self.start = time;
         }
         let past = match interval.end {
             None => true,
             Some(IntervalEnd::Packets(n)) => self.read >= n,
-            Some(IntervalEnd::At(end)) => time.is_some_and(|t| t > end),
+            Some(IntervalEnd::At(end)) => time.is_some_and(|t| t >= micros(end)),
             Some(IntervalEnd::After(d)) => match (self.start, time) {
-                (Some(first), Some(t)) => t > first + d,
+                (Some(first), Some(t)) => t >= first.saturating_add(micros(d)),
                 _ => false,
             },
         };
@@ -965,6 +975,10 @@ fn list(
             current: 0,
             read: 0,
             start: None,
+            file_start: report.format.iter().find_map(|(key, value)| match value {
+                Value::Time(t) if *key == "start_time" => Some(micros(*t)),
+                _ => None,
+            }),
         });
         let streams = &report.streams;
         let spec = options.select_streams;
@@ -988,7 +1002,7 @@ fn list(
                 if let Some(state) = intervals.as_mut() {
                     let t = packet.pts.or(packet.dts).and_then(|ts| {
                         match model::time(ts, tb.0, tb.1) {
-                            Value::Time(t) => Some(t),
+                            Value::Time(t) => Some(micros(t)),
                             _ => None,
                         }
                     });

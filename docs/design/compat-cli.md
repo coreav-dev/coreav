@@ -1997,7 +1997,8 @@ prefixed entries (`TAG:`) unless it is an element of an array
 (`[SIDE_DATA]`); `flat` quotes everything but integers and escapes `"`,
 `\`, `` ` ``, `$` and line breaks. `-show_entries stream=...` names the
 streams of programs and of stream groups too, so their arrays are printed
-(empty ones included), while `stream_tags` names only the streams'.
+(empty ones included; in `compact` and `csv` a program's line then ends with
+the separator), while `stream_tags` names only the streams'.
 Numbers are formatted from the binary value as C's `%f` does (half to
 even on the exact value; `writer::fixed`), not by Rust's formatter, which
 rounds differently.
@@ -2009,9 +2010,11 @@ with `-count_frames`, even without `-show_frames` ("Frames", below).
 
 **`-read_intervals`.** One interval from the start of the file with an
 end (`%END`, `%+DURATION`, `%+#PACKETS`); reading stops at the first packet
-past the end, of any stream. A start needs a seek, which is not emulated
-(`ffprobe` seeks to it and reads on: to the end of the file without an
-end, and from the last packet for a start past the end), and an interval
+at or past the end, of any stream, with times compared in microseconds. A
+duration counts from the first packet's time, or from the file's start time
+when that packet has none, such as a cover picture. A start needs a seek,
+which is not emulated (`ffprobe` seeks to it and reads on: to the end of the
+file without an end, and from the last packet for a start past the end), and an interval
 with no end reads every packet or none depending on the sections asked
 for (`%` lists every packet with `-show_entries` and none with
 `-show_packets` alone): both are refused by name, so `999999` and `10%20`
@@ -2083,12 +2086,11 @@ stream oracle checks. The other fields include:
   but not that end
   ([KD-FF9-EMPTY-EDIT-PADDING](../known-divergences-ffprobe9.md#kd-ff9-empty-edit-padding)).
 - Stream durations: without an edit list, the shorter of the media
-  header's and the samples' (the samples' when fragments follow, and
-  when every sample is in fragments the first of which is decoded from a
-  later time, `tfdt`, that start plus the samples' durations; `ffprobe`
-  follows a later jump of `tfdt` between fragments, which CoreAV does not
-  yet); with an edit list and no fragments, at most the durations of all its
-  entries together, whatever their rate and order, empty ones and repeats
+  header's and the samples'; when fragments follow, the latest decode time
+  at which the movie box's samples or one of the fragments end, each
+  fragment counted from its `tfdt`, so gaps between fragments count (Chrome's
+  recordings have them); with an edit list and no fragments, at most the
+  durations of all its entries together, whatever their rate and order, empty ones and repeats
   included, each rounded to the nearest tick. A file whose streams last
   zero ticks has no format duration. With an edit list and every sample in
   fragments, see [fragmented files with an edit

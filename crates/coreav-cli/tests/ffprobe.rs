@@ -717,6 +717,66 @@ fn packets_are_counted_and_listed() {
     assert_eq!(r.stdout.lines().count(), 2);
 }
 
+/// The packets listed are the pinned `ffprobe`'s for the same files.
+#[test]
+fn reading_stops_at_the_first_packet_at_the_end_of_an_interval() {
+    let listed = |interval: &str, path: &str| {
+        let r = ffprobe(&[
+            "-v",
+            "error",
+            "-read_intervals",
+            interval,
+            "-show_entries",
+            "packet=pts",
+            "-of",
+            "default=nokey=1:noprint_wrappers=1",
+            path,
+        ]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        r.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // Frames 40 ms apart.
+    let path = movie("ffprobe-interval-end.mp4");
+    for (interval, pts) in [
+        ("%+0.04", "0"),
+        ("%+0.040001", "0 512"),
+        ("%0.08", "0 512"),
+        ("%+0.08", "0 512"),
+        ("%+0.1", "0 512 1024"),
+    ] {
+        assert_eq!(listed(interval, &path), pts, "{interval}");
+    }
+    // Frames of 1,024 samples at 48 kHz, the first of them before 0. After a
+    // cover picture, a packet without a time, the interval counts from the
+    // file's start at 0, else from the first frame.
+    let edit: Option<&[(u32, i32)]> = Some(&[(150, 1024)]);
+    let picture = [common::u32s(&[14, 0]), COVER.to_vec()].concat();
+    let list = common::bx(
+        b"ilst",
+        &common::bx(b"covr", &common::bx(b"data", &picture)),
+    );
+    let handler = common::full(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+    let meta = common::full(b"meta", 0, 0, &[handler, list].concat());
+    for (name, udta, pts) in [
+        ("ffprobe-interval-plain.m4a", Vec::new(), "-1024 0"),
+        (
+            "ffprobe-interval-cover.m4a",
+            common::bx(b"udta", &meta),
+            "N/A -1024 0 1024",
+        ),
+    ] {
+        let path = file(name, &aac_movie(&[(8, 1024)], 8192, edit, &udta));
+        assert_eq!(listed("%+0.04", &path.to_string_lossy()), pts, "{name}");
+    }
+}
+
+/// A grey PNG picture of one pixel.
+const COVER: [u8; 67] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 0, 0,
+    0, 0, 58, 126, 155, 85, 0, 0, 0, 10, 73, 68, 65, 84, 120, 156, 99, 96, 0, 0, 0, 2, 0, 1, 72,
+    175, 164, 113, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
+
 #[test]
 fn the_binary_named_ffprobe_is_coreav_ffprobe() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("multicall");
@@ -1107,6 +1167,54 @@ fn transport_streams_are_numbered_and_their_programs_listed_as_ffprobe_does() {
         "1,0x100\n0x101\n\n2,0x202\n0x201\n0x200\n\n3,0x300\n\n\
          0x100\n0x101\n0x201\n0x300\n0x202\n0x200\n"
     );
+}
+
+/// The lines are the pinned `ffprobe`'s for the same file.
+#[test]
+fn a_program_without_a_selected_stream_ends_with_the_separator() {
+    let mut mux = ts::Mux::default();
+    mux.pat(&[(1, 0x1000), (2, 0x1001)]);
+    // A service description table (ETSI EN 300 468, 5.2.3) names program 1.
+    let service = [
+        0, 1, 0xFF, 0, 1, 0xFC, 0x80, 7, 0x48, 5, 1, 0, 2, b'T', b'V',
+    ];
+    mux.section(0x11, 0x42, 1, &service);
+    mux.pmt(0x1000, 1, &[(0x0F, 0x100)]);
+    mux.pmt(0x1001, 2, &[(0x0F, 0x200)]);
+    for pid in [0x100, 0x200].repeat(4) {
+        mux.pes(pid, 0xC0, 90_000, &ts::adts(300), true);
+    }
+    let path = file("ffprobe-empty-programs.ts", &mux.out);
+    for (writer, entries, printed) in [
+        ("csv=p=0", "program=program_id:stream=id", "1,\n2,\n"),
+        (
+            "csv",
+            "program=program_id:stream=id",
+            "program,1,\nprogram,2,\n",
+        ),
+        (
+            "compact",
+            "program=program_id:stream=id",
+            "program|program_id=1|\nprogram|program_id=2|\n",
+        ),
+        ("csv=p=0", "program=program_id", "1,\n2,\n"),
+        ("csv=p=0", "program_tags=service_name:stream=id", "TV,\n\n"),
+        ("csv=p=0", "program_tags=other:stream=id", ",\n\n"),
+    ] {
+        let r = ffprobe(&[
+            "-v",
+            "error",
+            "-select_streams",
+            "v",
+            "-show_entries",
+            entries,
+            "-of",
+            writer,
+            &path.to_string_lossy(),
+        ]);
+        assert_eq!(r.code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, printed, "{writer} {entries}");
+    }
 }
 
 /// A movie of one AAC LC track at 48 kHz (`mdhd` time scale 48,000, movie

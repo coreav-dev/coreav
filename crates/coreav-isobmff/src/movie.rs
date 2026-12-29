@@ -283,6 +283,12 @@ pub struct Track {
     /// that has samples, once [`Movie::scan_fragments`] has read the
     /// fragments; `None` before, or when that fragment has no `tfdt`.
     pub fragment_start: Option<i64>,
+    /// The latest time at which the samples of the movie box or of one of the
+    /// fragments end decoding, in media ticks, once [`Movie::scan_fragments`]
+    /// has read the fragments. A fragment starts at its `tfdt`, else where the
+    /// one before ends, so gaps and overlaps between fragments count as they
+    /// are; `None` before, or when a time overflows.
+    pub decode_end: Option<i64>,
     /// Matched byte and duration totals of the track's first fragment with
     /// samples, once [`Movie::scan_fragments`] has read the fragments;
     /// `None` before, without fragments, or when they cannot be counted.
@@ -1066,6 +1072,11 @@ impl Movie {
         // that fragment has none), and whether it was seen.
         let mut starts: Vec<(bool, Option<i64>)> =
             crate::planning::filled(planning, (false, None), self.tracks.len(), 0)?;
+        // Where each track's last fragment ends decoding, and the latest end.
+        let mut ends = crate::planning::filled(planning, None, self.tracks.len(), 0)?;
+        for (end, track) in ends.iter_mut().zip(&self.tracks) {
+            *end = i64::try_from(track.stts_duration).ok().map(|e| (e, e));
+        }
         let mut bytes = crate::planning::filled(planning, Some(0u64), self.tracks.len(), 0)?;
         let mut first_totals: Vec<Option<SampleTotals>> =
             crate::planning::filled(planning, None, self.tracks.len(), 0)?;
@@ -1109,7 +1120,7 @@ impl Movie {
                     planning,
                 )?;
                 let boxes = Cell::new(0u64);
-                for (((((track, total), sum), first_offset), first_start), first_sum) in self
+                for ((((((track, total), sum), first_offset), first_start), first_sum), end) in self
                     .tracks
                     .iter()
                     .zip(totals.iter_mut())
@@ -1117,6 +1128,7 @@ impl Movie {
                     .zip(first_offsets.iter_mut())
                     .zip(starts.iter_mut())
                     .zip(first_totals.iter_mut())
+                    .zip(ends.iter_mut())
                 {
                     let Some(trex) = track.trex else { continue };
                     // A track whose media is in another file gets no
@@ -1148,6 +1160,14 @@ impl Movie {
                         .checked_add(duration)
                         .ok_or(Error::Overflow { offset: at })?;
                     total.1 = total.1.saturating_add(samples);
+                    if samples > 0 {
+                        *end = end.and_then(|(last, latest)| {
+                            let last = start
+                                .unwrap_or(last)
+                                .checked_add(i64::try_from(duration).ok()?)?;
+                            Some((last, latest.max(last)))
+                        });
+                    }
                     // Sum the sample sizes run by run, with the
                     // work accounting of packet iteration. Walking runs also
                     // advances data positions and decode times; when those
@@ -1264,7 +1284,7 @@ impl Movie {
             stream.fragment_first_offset = first_offset;
             stream.fragment_start = start.1;
         }
-        for (((((track, (duration, samples)), sum), first_offset), start), first_sum) in self
+        for ((((((track, (duration, samples)), sum), first_offset), start), first_sum), end) in self
             .tracks
             .iter_mut()
             .zip(totals)
@@ -1272,10 +1292,12 @@ impl Movie {
             .zip(first_offsets)
             .zip(starts)
             .zip(first_totals)
+            .zip(ends)
         {
             track.fragment_first_offset = first_offset;
             track.first_fragment_totals = first_sum;
             track.fragment_start = start.1;
+            track.decode_end = end.map(|(_, latest)| latest);
             track.sample_bytes = match (track.stsz_bytes, sum) {
                 (Some(stsz), Some(fragments)) => Some(
                     stsz.checked_add(fragments)
@@ -2352,6 +2374,7 @@ fn parse_trak<S: Source>(
         sample_count: parts.tables.sample_count(),
         fragment_samples: 0,
         fragment_start: None,
+        decode_end: None,
         first_fragment_totals: None,
         external_data,
         tables_valid: problem.is_none(),

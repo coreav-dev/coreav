@@ -2483,19 +2483,13 @@ fn hdr_boxes(entry_boxes: &[coreav_isobmff::CodecConfig]) -> Option<Vec<SideData
     Some(out)
 }
 
-/// The durations of all samples of a track in a movie with fragments. With
-/// fragments only, the first of them decoded from a later time (`tfdt`), that
-/// start plus the samples' durations (the development set: 9 files whose
-/// duration differed now agree, none that agreed changed). A later jump of
-/// `tfdt` between fragments, which `ffprobe` follows, is not counted.
+/// How long a track of a movie with fragments lasts: to the latest decode time
+/// at which its movie box's samples or one of its fragments end, whatever its
+/// edit list. Gaps between fragments count, as Chromium's recordings have them.
 fn whole_duration(track: &Track) -> Option<i64> {
-    let samples = i64::try_from(track.sample_duration)
-        .ok()
-        .filter(|d| *d > 0)?;
-    let start = track
-        .fragment_start
-        .filter(|t| *t > 0 && track.sample_count == 0);
-    samples.checked_add(start.unwrap_or(0))
+    track
+        .decode_end
+        .filter(|end| *end > 0 && track.sample_duration > 0)
 }
 
 /// A track's own duration in its ticks, as `ffprobe` reads it: without
