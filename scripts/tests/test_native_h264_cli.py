@@ -1008,7 +1008,7 @@ class NativeCli(unittest.TestCase):
         self.assertIn('same_head_pictures(args.driver', ast.unparse(anchored[0]))
 
     def test_encoder_identity_runs_both_drivers_on_the_same_sequences(self):
-        for changed_call in (None, *range(1, 16, 2)):
+        for changed_call in (None, *range(1, 20, 2)):
             with tempfile.TemporaryDirectory() as directory, self.subTest(changed_call=changed_call):
                 calls = []
 
@@ -1020,13 +1020,15 @@ class NativeCli(unittest.TestCase):
                     self.assertEqual(cli.encoder_output_changed('candidate', 'base', pathlib.Path(directory) / 'identity'),
                                      changed_call is not None)
                 identity = pathlib.Path(directory) / 'identity'
-                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 8)
-                self.assertEqual([c[3] for c in calls], [quality for quality in ('crf:10', 'crf:23', 'crf:51', '10', '28', '51', '28', 'crf:23')
+                self.assertEqual([c[0] for c in calls], ['candidate', 'base'] * 10)
+                self.assertEqual([c[3] for c in calls], [quality for quality in ('crf:10', 'crf:23', 'crf:51', '10', '28', '51', '28', 'crf:23', '20', 'crf:23')
                                                           for _ in range(2)])
                 self.assertEqual([(c[1], c[2], c[4], str(c[5])) for c in calls[::2]],
                                  [(18, 34, 4, str(identity / 'source.yuv'))] * 6
-                                 + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2)
+                                 + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2
+                                 + [(64, 48, 8, str(identity / 'moving.yuv'))] * 2)
                 self.assertEqual((identity / 'noise.yuv').read_bytes(), cli.noise_pictures(48, 32, 6))
+                self.assertEqual((identity / 'moving.yuv').read_bytes(), cli.moving_pictures(64, 48, 8))
 
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):

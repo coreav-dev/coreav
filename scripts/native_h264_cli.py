@@ -542,6 +542,20 @@ def noise_pictures(width, height, frames):
     return bytes(generator.randrange(256) for _ in range(width * height * 3 // 2 * frames))
 
 
+def moving_pictures(width, height, frames):
+    """Random 4x4 blocks that move 3 luma samples left and 1 up, and 2
+    and 1 chroma samples, from each picture to the next."""
+    generator = random.Random(15)
+    out = bytearray()
+    planes = [(w, h, step, [[generator.randrange(256) for _ in range((w + step * frames) // 4 + 1)]
+                            for _ in range((h + frames) // 4 + 1)])
+              for w, h, step in ((width, height, 3), (width // 2, height // 2, 2), (width // 2, height // 2, 2))]
+    for frame in range(frames):
+        for w, h, step, blocks in planes:
+            out += bytes(blocks[(y + frame) // 4][(x + step * frame) // 4] for y in range(h) for x in range(w))
+    return bytes(out)
+
+
 CONTAINER_QUALITIES = (('crf', 10), ('crf', 23), ('crf', 51), ('qp', 10), ('qp', 28), ('qp', 51))
 
 
@@ -553,10 +567,13 @@ def encoder_output_changed(candidate, baseline, root):
     """Whether the candidate's encoder driver codes fixed sequences
     differently from the base's: the smooth sequence of the container cases
     at each of their qualities, and, at a fixed QP and a CRF, noise, whose
-    motion reaches the partitioned modes the smooth sequence leaves unused."""
+    motion reaches the partitioned modes the smooth sequence leaves unused,
+    and moving blocks, where the choice between close motion candidates
+    decides the stream."""
     root.mkdir()
     sequences = (('source', 18, 34, 4, crf.pictures(18, 34, 4), CONTAINER_QUALITIES),
-                 ('noise', 48, 32, 6, noise_pictures(48, 32, 6), (('qp', 28), ('crf', 23))))
+                 ('noise', 48, 32, 6, noise_pictures(48, 32, 6), (('qp', 28), ('crf', 23))),
+                 ('moving', 64, 48, 8, moving_pictures(64, 48, 8), (('qp', 20), ('crf', 23))))
     changed = False
     for name, width, height, frames, pictures, qualities in sequences:
         raw = root / f'{name}.yuv'
