@@ -73,6 +73,29 @@ fn failed(error: coreav_mkv::Error) -> Error {
     }
 }
 
+/// The title, the stream's name and the tags of a file with one stream, which
+/// `encoder` wrote and which ends at `end` milliseconds, if that is known.
+pub(crate) fn tags_of_one(
+    file_tags: &[(String, String)],
+    stream_tags: &[(String, String)],
+    encoder: String,
+    end: Option<u64>,
+) -> (Option<String>, Option<String>, Vec<Tag>) {
+    let left_out = ["CREATION_TIME", "ENCODER", "DURATION", "STEREO_MODE"];
+    let with = |name| [&left_out[..], &[name]].concat();
+    let (title, mut tags) = source_tags(Target::File, file_tags, &with("ENCODING_TOOL"));
+    let (name, stream) = source_tags(Target::Track(0), stream_tags, &with("LANGUAGE"));
+    tags.push(Tag {
+        target: Target::Track(0),
+        name: "ENCODER".to_owned(),
+        language: None,
+        value: encoder,
+    });
+    tags.extend(stream);
+    tags.extend(end.map(|end| duration_tag(0, end)));
+    (title, name, tags)
+}
+
 impl EncodedAudio {
     /// Writes this checked Opus stream alone as Matroska or WebM, with the
     /// source's stream and file tags. The stream's `language` tag, in
@@ -96,36 +119,8 @@ impl EncodedAudio {
         let language = stream_tags
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("language"));
-        let (title, mut tags) = source_tags(
-            Target::File,
-            file_tags,
-            &[
-                "CREATION_TIME",
-                "ENCODER",
-                "DURATION",
-                "ENCODING_TOOL",
-                "STEREO_MODE",
-            ],
-        );
-        let (name, stream) = source_tags(
-            Target::Track(0),
-            stream_tags,
-            &[
-                "CREATION_TIME",
-                "ENCODER",
-                "DURATION",
-                "LANGUAGE",
-                "STEREO_MODE",
-            ],
-        );
-        tags.push(Tag {
-            target: Target::Track(0),
-            name: "ENCODER".to_owned(),
-            language: None,
-            value: self.encoder_tag(),
-        });
-        tags.extend(stream);
-        tags.push(duration_tag(0, end));
+        let (title, name, tags) =
+            tags_of_one(file_tags, stream_tags, self.encoder_tag(), Some(end));
         let delay = u64::try_from(ns(i64::from(self.summary.pre_skip))).map_err(|_| overflow())?;
         let tracks = [Track {
             codec: CodecId::Opus,
