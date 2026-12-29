@@ -278,6 +278,54 @@ fn kernels_allocate_no_more_than_they_say() {
     println!("test kernels_allocate_no_more_than_they_say ... ok");
 }
 
+/// A 16x16 key frame, then three intra-only 8192x8192 frames that no slot
+/// holds, written by hand: each tile is bytes of 0 and a trailing bit.
+const LARGE: &[u8] = include_bytes!("data/intra-only-8192x8192.ivf");
+const LARGE_SAMPLES: usize = 8192 * 8192 * 3 / 2;
+/// The least budget that lets two of the frames of [`LARGE`] be in flight.
+const LARGE_BUDGET: u64 = 4_977_470_210;
+
+/// Decodes [`LARGE`] while the caller holds the first of its large frames
+/// and the copy of it that the budget has room for. Returns the frames in
+/// flight at the end, and the most bytes allocated at once.
+fn beside_a_copy(budget: u64) -> (usize, u64) {
+    let limits = Limits {
+        max_memory_bytes: budget,
+        ..Limits::default()
+    };
+    let units = units(LARGE);
+    let (depth, counters) = measure_process(|| {
+        let mut parser = Parser::new(limits).with_threads(2);
+        let mut read = |mut unit: &[u8]| {
+            while !unit.is_empty() {
+                unit = &unit[parser.read_obu(unit).unwrap().1..];
+            }
+            (parser.frames_in_flight(), parser.picture().unwrap().clone())
+        };
+        read(units[0]).1.wait().unwrap();
+        let first = read(units[1]).1;
+        first.wait().unwrap();
+        read(units[2]);
+        let (depth, _) = read(units[3]);
+        let copy = vec![1u8; LARGE_SAMPLES];
+        parser.finish().unwrap();
+        drop((copy, first));
+        depth
+    });
+    (depth, counters.peak_bytes)
+}
+
+/// What grows with the number of superblocks is most of what a frame of this
+/// size could hold uncounted.
+fn the_largest_frames_keep_to_the_budget() {
+    let (depth, peak) = beside_a_copy(LARGE_BUDGET);
+    println!("8192x8192: {depth} frames in flight, peak {peak}");
+    assert!(peak <= LARGE_BUDGET, "a budget passed");
+    let below = beside_a_copy(LARGE_BUDGET - 1).0;
+    assert_eq!((depth, below), (2, 1), "LARGE_BUDGET is not the least");
+    println!("test the_largest_frames_keep_to_the_budget ... ok");
+}
+
 fn main() {
     kernels_allocate_no_more_than_they_say();
     for (name, ivf) in STREAMS {
@@ -294,4 +342,5 @@ fn main() {
         every_small_budget(name, &units(ivf));
     }
     println!("test very_small_frames_keep_to_every_budget ... ok");
+    the_largest_frames_keep_to_the_budget();
 }

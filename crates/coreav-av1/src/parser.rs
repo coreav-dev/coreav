@@ -1166,9 +1166,10 @@ pub(crate) fn one_thread_bytes(sequence: &SequenceHeader, header: &FrameHeader) 
 /// The most bytes a frame of `header` holds while it is decoded, beside the
 /// records of its blocks, the buffers of its reconstruction and what it
 /// leaves for later frames to parse from. First its samples with its block
-/// state, CDFs, motion field (7.9) and loaded segment ids, what parsing and the kernels allocate, the upscaled frame (7.16) and the rows
-/// the in-loop filters buffer; then its samples with the copy of a shown
-/// frame that film grain is added to (7.18.3).
+/// state, CDFs, motion field (7.9) and loaded segment ids, what parsing and
+/// the kernels allocate, the upscaled frame (7.16) and the rows the in-loop
+/// filters buffer; then its samples with the copy of a shown frame that film
+/// grain is added to (7.18.3).
 pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
     let (mi_rows, mi_cols) = (header.size.mi_rows, header.size.mi_cols);
     let motion_field = if !header.frame_type.is_intra() && header.use_ref_frame_mvs {

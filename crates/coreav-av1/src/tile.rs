@@ -428,10 +428,12 @@ impl ParsedFrame {
         done.map(|()| (tile.sd, tile.cdf))
     }
 
-    /// Orders the superblocks by rows of the frame, whatever their tiles.
+    /// Orders the superblocks by rows of the frame, whatever their tiles. No
+    /// two are at one position, and a stable sort would allocate.
     pub(crate) fn order_by_rows(&mut self) {
         debug_assert_eq!(self.capacities, self.allocated());
-        self.superblocks.sort_by_key(|mark| mark.at.0);
+        self.superblocks.sort_unstable_by_key(|mark| mark.at);
+        debug_assert!(self.superblocks.is_sorted_by(|a, b| a.at < b.at));
     }
 
     /// Reconstructs each row of superblocks in turn, then calls `row_done`
