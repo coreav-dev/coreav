@@ -1706,6 +1706,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         drop_video: args.drop_unsupported,
         chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
+        enable_default_tracks: false,
     };
     write_output(&args.input, &args.output, args.force, |out| {
         match (remote.as_mut(), detected) {

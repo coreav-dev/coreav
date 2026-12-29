@@ -1,6 +1,6 @@
 use super::{
     Data, Display, Error, Flags, Held, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
-    Rational, Source, Stored, Track, cadence, config, iso, ns, ns_u, origin_ticks, overflow,
+    Rational, Source, Stored, Track, config, copied_cadence, iso, ns, ns_u, origin_ticks, overflow,
     unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
@@ -326,7 +326,7 @@ pub(super) fn isobmff<S: Source>(
         }) {
             track.packets.pop();
         }
-        cadence(&mut track);
+        copied_cadence(&mut track);
         tracks.push(track);
     }
     Ok(tracks)
