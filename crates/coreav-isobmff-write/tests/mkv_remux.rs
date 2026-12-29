@@ -1344,6 +1344,14 @@ fn the_display_size_gives_the_pixel_shape() {
         (cropped(80, 0, display(Some(16), Some(9), 1)), Some((16, 9))),
         (cropped(320, 0, display(None, None, 0)), None),
         (cropped(u64::MAX, 1, display(Some(320), None, 0)), None),
+        (cropped(0, 60, display(Some(640), None, 0)), Some((2, 1))),
+        (
+            cat(&[
+                uint(0x54CC, 1),
+                cropped(u64::MAX, 0, display(Some(320), None, 0)),
+            ]),
+            None,
+        ),
         // Sizes whose products pass 64 bits, and FFmpeg's fractions for ratios
         // whose terms pass 31.
         (display(Some(32 << 58), Some(18 << 58), 1), Some((4, 3))),
