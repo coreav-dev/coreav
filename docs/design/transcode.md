@@ -1770,10 +1770,11 @@ preserving the source aspect ratio. Where the container and an H.264 or
 H.265 stream state different sizes, the output keeps the size of the decoded
 picture. The container's size counts as the source's, or for H.264 in Matroska
 the stream's. The other size that `coreav ffprobe` reports counts only if the
-first frame decodes to it, and so does the first size where it is larger than
-the reported one, such as 1440x1088 for a stream shown at 1440x1080. Otherwise
-the command reaches fallback before anything is encoded. HLS output still takes
-such a larger size and keeps the frames' own. Implicit
+first frame decodes to it, and so does the size before cropping, such as
+1440x1088 for a stream shown at 1440x1080. Otherwise the command reaches fallback
+before anything is encoded. HLS output still takes the size before cropping and
+keeps the frames' own, and so does every encode for a larger size that only the
+sample entry states. Implicit
 `-vf scale`, `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach
 fallback. The existing scaler does not produce frame-identical output to the
 pinned FFmpeg. Explicit libx264 commands keep their previous behavior.

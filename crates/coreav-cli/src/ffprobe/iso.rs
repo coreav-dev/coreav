@@ -659,6 +659,16 @@ pub(super) fn probe<S: Source>(
             let index = report.streams.len();
             report.other_sizes.push((index, (w.into(), h.into())));
         }
+        let coded = info
+            .as_ref()
+            .and_then(|info| match track.description.codec {
+                Codec::H264 => info.h264_whole,
+                Codec::Hevc => info.coded_size,
+                _ => None,
+            });
+        if let Some(size) = coded {
+            report.coded_sizes.push((report.streams.len(), size));
+        }
         let mut audio_header = Vec::new();
         if matches!(&track.description.fourcc.0, b"ac-3" | b"ec-3") {
             if let Some((offset, size)) = head.first {

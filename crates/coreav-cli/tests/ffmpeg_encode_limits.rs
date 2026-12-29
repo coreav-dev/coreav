@@ -442,7 +442,18 @@ fn an_encode_takes_a_size_that_the_container_or_the_stream_states() {
     ffmpeg(&["-i", "half.mp4", "-c", "copy", "half.mkv"], dir);
     let result = native(dir, &[], "half.mkv", &["-s", "192x8"], "out.mp4");
     assert_eq!(result.status.code(), Some(4), "{result:?}");
-    // A container size that is smaller than the stream's is not checked.
+    // Only the size before cropping is checked, not another one that the file
+    // states, larger or smaller.
+    let some = ["-c", "copy", "-bsf:v", "h264_metadata=crop_bottom=2"];
+    ffmpeg(
+        &[&["-i", "whole.mp4"], &some[..], &["partly.mkv"]].concat(),
+        dir,
+    );
+    let result = native(dir, &[], "partly.mkv", &["-s", "192x158"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    state_height(dir, "whole.mp4", 170, "tall.mp4");
+    let result = native(dir, &[], "tall.mp4", &["-s", "192x170"], "out.mp4");
+    assert!(result.status.success(), "{result:?}");
     state_height(dir, "whole.mp4", 136, "far.mp4");
     let result = native(dir, &[], "far.mp4", &["-s", "192x136"], "out.mp4");
     assert!(result.status.success(), "{result:?}");

@@ -1133,6 +1133,14 @@ fn report(
         if let Some(size) = other {
             report.other_sizes.push((index, size));
         }
+        let coded = info.params.and_then(|p| match track.codec {
+            Codec::H264 => p.whole,
+            Codec::Hevc => p.coded,
+            _ => None,
+        });
+        if let Some(size) = coded {
+            report.coded_sizes.push((index, size));
+        }
         report.summary_aspects.push(match track.codec {
             Codec::H264 => info
                 .params

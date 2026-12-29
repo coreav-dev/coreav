@@ -400,6 +400,9 @@ pub struct Report {
     /// H.264 in Matroska the parameter set's. An `-s` that repeats it is
     /// taken as one that changes nothing. Never printed.
     pub(crate) other_sizes: Vec<(usize, (u32, u32))>,
+    /// By stream index, the size of an H.264 or H.265 picture before its
+    /// cropping, from the parameter set. Never printed.
+    pub(crate) coded_sizes: Vec<(usize, (u32, u32))>,
     /// Each stream's time base, for the packets' times.
     pub time_bases: Vec<(i64, i64)>,
     /// The format's entries.

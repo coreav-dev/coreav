@@ -2066,13 +2066,13 @@ fn transcode_job(
         match sizes(report, *video).position(|stated| Some(stated) == asked) {
             Some(0) => {
                 asked_size = asked;
+                let coded = report.coded_sizes.iter().find(|(i, _)| i == video);
                 let shown = report.streams.get(*video).and_then(picture);
                 // HLS encodes keep the size of the frames.
-                frame_size = asked.filter(|(width, height)| {
+                frame_size = asked.filter(|size| {
                     !command.encoding.exact_rate
-                        && shown.is_some_and(|(w, h)| {
-                            (*width, *height) != (w, h) && *width >= w && *height >= h
-                        })
+                        && coded.is_some_and(|(_, coded)| coded == size)
+                        && shown != asked
                 });
             }
             Some(_) => frame_size = asked,
@@ -4382,6 +4382,7 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
+            coded_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             printed: None,
@@ -4447,6 +4448,7 @@ mod tests {
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
+            coded_sizes: Vec::new(),
             iso_format_output: None,
             copy_timing: None,
             printed: None,
