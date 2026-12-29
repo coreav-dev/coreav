@@ -484,6 +484,8 @@ mod tests {
         std::thread::scope(|scope| {
             let reader = scope.spawn(move || {
                 assert_eq!(read(&mut view, 0, 63, 16), Err(FAILED));
+                assert_eq!(read(&mut view, 1, 31, 8), Err(FAILED));
+                assert_eq!(read(&mut view, 1, 31, 7), Ok((7, 7)));
                 assert_eq!(read(&mut view, 0, 63, 15), Ok((7, 15)));
             });
             drop(planes);
