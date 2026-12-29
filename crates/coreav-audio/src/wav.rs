@@ -2,9 +2,10 @@
 //! for floats) for interleaved little-endian PCM.
 //!
 //! The header carries `WAVE_FORMAT_EXTENSIBLE` with the channel mask when
-//! there are more than two channels, integers of more than 16 bits or a rate
-//! above 48 kHz. The high-rate choice preserves the pinned oracle's explicit
-//! speaker layout. Otherwise it uses the plain `WAVE_FORMAT_PCM` (1)
+//! there are more than two channels, integers of more than 16 bits, floats for
+//! other speakers than the usual ones of mono and stereo, or a rate above
+//! 48 kHz. The high-rate choice preserves the pinned oracle's explicit speaker
+//! layout. Otherwise it uses the plain `WAVE_FORMAT_PCM` (1)
 //! or `WAVE_FORMAT_IEEE_FLOAT` (3). Every format but `WAVE_FORMAT_PCM` states
 //! the size of its extension, and floats their number of samples in a `fact`
 //! chunk, 0 while it is unknown. The sizes are written as
@@ -19,9 +20,9 @@ use std::io::Write;
 /// The header for `channels` channels of `format` at `sample_rate` with
 /// the speaker positions `mask` (`dwChannelMask`), for `data_bytes` bytes
 /// of samples, or an unknown length: 44 bytes for plain integers, 58 for
-/// plain floats, and 68 and 80 for the extensible format. Its length depends
-/// only on the format and the channel count and rate, so it can be rewritten
-/// in place once the length is known.
+/// plain floats, and 68 and 80 for the extensible format. Its length does not
+/// depend on `data_bytes`, so it can be rewritten in place once the length is
+/// known.
 pub fn header(
     format: SampleFormat,
     channels: u16,
@@ -33,7 +34,9 @@ pub fn header(
     let block_align = channels.saturating_mul(bits / 8);
     let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
     let float = format == SampleFormat::F32;
-    let extensible = channels > 2 || (bits > 16 && !float) || sample_rate > 48_000;
+    let usual = mask == 0 || mask == crate::convert::default_mask(channels);
+    let wide = if float { !usual } else { bits > 16 };
+    let extensible = channels > 2 || wide || sample_rate > 48_000;
     let (tag, format_bytes): (u16, u32) = match (extensible, float) {
         (true, _) => (0xFFFE, 40),
         (false, true) => (3, 18),
@@ -88,9 +91,13 @@ pub fn header(
     out
 }
 
-/// Whether `data_bytes` fits the header's 32-bit sizes.
-pub fn fits(data_bytes: u64) -> bool {
-    data_bytes < u64::from(u32::MAX) - 72
+/// Whether the 32-bit sizes of `header`, one from [`header()`], can state
+/// `data_bytes` bytes of samples.
+pub fn fits(header: &[u8], data_bytes: u64) -> bool {
+    let riff_size = data_bytes
+        .saturating_add(header.len() as u64)
+        .saturating_sub(8);
+    riff_size < u64::from(u32::MAX)
 }
 
 /// A [`Sink`] that writes a WAV file ([`crate::wav`]) to `out`.
@@ -123,15 +130,17 @@ impl<W: Write> WavSink<W> {
     /// its 32-bit fields; `None` before [`Sink::start`].
     pub fn header(&self) -> Option<(Vec<u8>, bool)> {
         let format = self.format?;
-        let fits = fits(self.data_bytes);
-        let header = header(
-            format.format,
-            format.channels,
-            format.sample_rate,
-            format.channel_mask,
-            fits.then_some(self.data_bytes),
-        );
-        Some((header, fits))
+        let header = |data_bytes| {
+            header(
+                format.format,
+                format.channels,
+                format.sample_rate,
+                format.channel_mask,
+                data_bytes,
+            )
+        };
+        let fits = fits(&header(None), self.data_bytes);
+        Some((header(fits.then_some(self.data_bytes)), fits))
     }
 
     /// The writer.
@@ -184,15 +193,19 @@ mod tests {
 
     #[test]
     fn float_headers_state_their_samples() {
-        for (channels, rate, tag, length) in [
-            (1, 48_000, 3, 58),
-            (2, 44_100, 3, 58),
-            (2, 96_000, 0xFFFE, 80),
-            (6, 48_000, 0xFFFE, 80),
+        for (channels, rate, mask, tag, length) in [
+            (1, 48_000, 0x4, 3, 58),
+            (2, 44_100, 0x3, 3, 58),
+            (2, 48_000, 0, 3, 58),
+            (1, 48_000, 0x1, 0xFFFE, 80),
+            (1, 48_000, 0x100, 0xFFFE, 80),
+            (2, 48_000, 0x600, 0xFFFE, 80),
+            (2, 96_000, 0x3, 0xFFFE, 80),
+            (6, 48_000, 0x3F, 0xFFFE, 80),
         ] {
             let bytes = u32::from(channels) * 4 * 480;
-            let known = header(SampleFormat::F32, channels, rate, 3, Some(bytes.into()));
-            let unknown = header(SampleFormat::F32, channels, rate, 3, None);
+            let known = header(SampleFormat::F32, channels, rate, mask, Some(bytes.into()));
+            let unknown = header(SampleFormat::F32, channels, rate, mask, None);
             let field = |header: &[u8], at: usize| {
                 u32::from_le_bytes(header[at..at + 4].try_into().unwrap())
             };
@@ -206,10 +219,41 @@ mod tests {
             assert_eq!(field(&unknown, length - 12), 0);
             assert_eq!(&known[length - 8..length - 4], b"data");
             assert_eq!(field(&known, length - 4), bytes);
-            let most = u64::from(u32::MAX) - 73;
-            assert!(fits(most) && !fits(most + 1));
-            let longest = header(SampleFormat::F32, channels, rate, 3, Some(most));
-            assert!(field(&longest, 4) < u32::MAX);
+            if tag == 0xFFFE {
+                assert_eq!(field(&known, 40), mask);
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_size_is_the_one_the_header_can_state() {
+        for (format, channels, mask, length) in [
+            (SampleFormat::S16, 1, 0x4, 44),
+            (SampleFormat::S16, 6, 0x3F, 68),
+            (SampleFormat::F32, 2, 0x3, 58),
+            (SampleFormat::F32, 2, 0x600, 80),
+        ] {
+            let largest = u64::from(u32::MAX) - 1 - (length - 8);
+            for (data_bytes, fitting) in [(largest, true), (largest + 1, false)] {
+                let mut sink = WavSink::new(std::io::sink());
+                sink.start(&OutputFormat {
+                    format,
+                    channels,
+                    sample_rate: 48_000,
+                    channel_mask: mask,
+                })
+                .unwrap();
+                sink.data_bytes = data_bytes;
+                let (header, fits) = sink.header().unwrap();
+                assert_eq!((header.len() as u64, fits), (length, fitting));
+                let field = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+                let sizes = (field(4), field(header.len() - 4));
+                if fitting {
+                    assert_eq!(sizes, (u32::MAX - 1, largest as u32));
+                } else {
+                    assert_eq!(sizes, (u32::MAX, u32::MAX));
+                }
+            }
         }
     }
 

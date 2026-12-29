@@ -61,7 +61,7 @@ pub(super) fn output_header(
     if let Some(bytes) = bytes {
         let with_info = bytes
             .checked_add(info.len() as u64)
-            .filter(|size| coreav_audio::wav::fits(*size))
+            .filter(|size| coreav_audio::wav::fits(&header, *size))
             .ok_or(Error::Unsupported(
                 "PCM output larger than the WAV size fields",
             ))?;

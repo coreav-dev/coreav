@@ -274,7 +274,8 @@ def without_frame_duration(data):
     """The elements `without_tags`, without the video's DefaultDuration, and
     with each of its blocks as its track and time, flags, whether it is a
     keyframe, duration in ticks, other elements and coded bytes. A block
-    without a BlockDuration lasts the default (RFC 9559 5.1.3.5.3)."""
+    without a BlockDuration lasts the default (RFC 9559 5.1.3.5.3). A block of
+    several laced frames equals no other: the default is the duration of each."""
     found, default = without_tags(data), frame_duration(data)
     info, = [value for kind, value in found if kind == 0x1549a966]
     ticks = round_half_up(Fraction(default, uint(one(info, 0x2ad7b1, 'TimestampScale'))))
@@ -294,7 +295,8 @@ def without_frame_duration(data):
             return name, field
         referring = any(kind == 0xfb for kind, _ in group)
         key = not referring if name == 0xa0 else bool(body[at + 2] & 0x80)
-        lasts = uint(one(group, 0x9b, 'BlockDuration', ticks.to_bytes(8, 'big')))
+        laced = body[at + 2] & 0x06
+        lasts = object() if laced else uint(one(group, 0x9b, 'BlockDuration', ticks.to_bytes(8, 'big')))
         others = [(kind, value) for kind, value in group
                   if kind not in (0xa1, 0x9b) and not (kind == 0xfb and uint(value) == 0)]
         flags = body[at + 2] & (0xff if name == 0xa0 else 0x7f)

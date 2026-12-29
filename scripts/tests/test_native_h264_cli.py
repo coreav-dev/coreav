@@ -473,13 +473,14 @@ class NativeCli(unittest.TestCase):
             return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
 
         def copy(default=0, *, lasts=33, time=33, late=b'late', language=b'und', simple=True, key=False,
-                 refers=0, flags=b'\0'):
+                 refers=0, flags=b'\0', lacing=0):
             info = el('1549a966', el('2ad7b1', b'\x0f\x42\x40'))
             stated = el('23e383', default.to_bytes(4, 'big')) if default else b''
             tracks = el('1654ae6b', el('ae', el('d7', b'\1') + el('83', b'\1') + stated + el('22b59c', language)))
             first, second = b'\x81\0\0', b'\x81' + time.to_bytes(2, 'big')
             if default and simple:
-                blocks = el('a3', first + b'\x80key') + el('a3', second + (b'\x80' if key else b'\0') + late)
+                blocks = el('a3', first + b'\x80key') + el(
+                    'a3', second + bytes([(0x80 if key else 0) | lacing]) + late)
             else:
                 own = b'' if default else el('9b', bytes([lasts]))
                 blocks = el('a0', own + el('a1', first + b'\0key')) + el(
@@ -505,6 +506,11 @@ class NativeCli(unittest.TestCase):
                 self.assertFalse(paced(changed))
             for changed in (copy(stated, simple=False, refers=999), copy(stated, simple=False, flags=b'\x80')):
                 self.assertFalse(paced(changed))
+            for lacing in (b'\2', b'\4', b'\6'):
+                laced = copy(flags=lacing, late=b'\1\1ab')
+                for simple in (True, False):
+                    self.assertFalse(paced(copy(stated, simple=simple, flags=lacing, lacing=lacing[0], late=b'\1\1ab'),
+                                           base=laced))
             self.assertFalse(paced(copy(stated), base=copy(lasts=34)))
             self.assertFalse(paced(copy(stated), base=copy(stated + 1)))
             self.assertFalse(paced(copy(stated), options=('-i', 'in.mp4', '-c:v', 'libx264')))

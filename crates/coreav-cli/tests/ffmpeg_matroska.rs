@@ -337,19 +337,24 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     };
     let dir = scratch("rate");
     // Frames after a gap, one frame half a millisecond late, one frame shown
-    // late, and a last frame twice as long.
+    // late, a last frame twice as long, and every other frame a tick late.
     let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
     let late = "setts=ts='TS+if(eq(N,10),45,0)'";
     let shown = "setts=pts='PTS+if(eq(N,10),900,0)'";
     let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
+    let uneven = "setts=ts='TS+mod(N,2)'";
     for (rate, clock, frames, times, reordered, stated) in [
         ("30", "15360", 30, "null", "0", Some(33_333_333)),
         ("30", "15360", 30, "null", "2", Some(33_333_333)),
         ("25", "90000", 30, "null", "2", Some(40_000_000)),
         ("60000/1001", "60000", 30, "null", "0", Some(16_683_333)),
-        // 3,753 and 3,754 ticks in turn: 150,150 in 40 frames, 153,904 in 41.
+        // 3,753 or 3,754 ticks: 150,150 in 40 frames, 153,904 in 41.
         ("24000/1001", "90000", 40, "null", "0", Some(41_708_333)),
         ("24000/1001", "90000", 41, "null", "0", Some(41_708_401)),
+        ("30", "1000", 30, "null", "0", Some(33_333_333)),
+        ("25", "1000", 30, uneven, "0", None),
+        ("25", "1000", 29, uneven, "0", None),
+        ("25", "90000", 30, uneven, "0", Some(40_000_000)),
         ("30", "90000", 30, gap, "0", None),
         ("30", "90000", 30, late, "0", None),
         ("30", "90000", 30, shown, "0", None),
@@ -378,10 +383,17 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         let source = coreav_mkv::SliceSource::new(&bytes);
         let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
         assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
-        // FFmpeg counts a longer last frame in its average.
-        if stated.is_some() && times == "null" {
-            let [mine, theirs] = [&mine, &theirs].map(|file| {
-                let entries = "stream=avg_frame_rate,r_frame_rate:packet=pts,duration";
+        // FFmpeg counts a longer last frame in its average, and writes 40 ms
+        // for some frames of 41, so uneven ones are compared with the source.
+        if stated.is_some() && times == "null" || stated.is_none() && times == uneven {
+            let (wanted, entries) = match stated {
+                Some(_) => (
+                    &theirs,
+                    "stream=avg_frame_rate,r_frame_rate:packet=pts,duration",
+                ),
+                None => (&input, "packet=pts,duration"),
+            };
+            let [mine, theirs] = [&mine, wanted].map(|file| {
                 run(Command::new(&ffprobe)
                     .args(["-v", "error", "-of", "csv", "-show_entries", entries])
                     .arg(file))

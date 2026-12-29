@@ -1133,13 +1133,22 @@ fn cadence(t: &mut InputTrack) {
     }
 }
 
+/// Whether `ticks` is `length / steps` ticks, or that rounded up or down where
+/// it is no whole number.
+fn rounded(ticks: i128, length: i128, steps: i128) -> bool {
+    (ticks * steps - length).abs() < steps
+}
+
 /// States the frame duration of a copied video track whose frames are evenly
-/// spaced, up to one tick of the source's clock: a 90 kHz clock has 23.976
-/// frames a second alternately 3,753 and 3,754 ticks apart. The presentation
-/// times are rounded to milliseconds already, so the decode times give the
-/// step: with the last frame's duration as FFmpeg averages them, or without it
-/// where that frame lasts longer or shorter than the others.
+/// spaced: exactly where the source's clock can hold their duration, otherwise
+/// up to its rounding. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
+/// ticks apart. The presentation times are rounded to milliseconds already, so
+/// the decode times give the step: with the last frame's duration as FFmpeg
+/// averages them, or without it where that frame lasts longer or shorter than
+/// the others. Frames that are even only in milliseconds get the step of
+/// `cadence`, and keep their own durations where those differ.
 fn copied_cadence(t: &mut InputTrack) {
+    cadence(t);
     const SECOND: i128 = 1_000_000_000;
     if !matches!(t.header.media, Media::Video { .. }) {
         return;
@@ -1153,10 +1162,17 @@ fn copied_cadence(t: &mut InputTrack) {
     let length = ticks(last.dts_ns) - first;
     let own = last.packet.duration_ns.and_then(|d| i64::try_from(d).ok());
     let whole = own.map(|own| (length + ticks(own), steps + 1));
+    let places: Vec<_> = t.packets.iter().map(|s| ticks(s.dts_ns) - first).collect();
     let even = |&(length, steps): &(i128, i128)| {
-        let slack = i128::from(length >= 10 * steps);
-        let mut places = t.packets.iter().map(|s| ticks(s.dts_ns) - first).zip(0..);
-        length > 0 && places.all(|(at, n)| (at * steps - length * n).abs() <= slack * steps)
+        length > 0
+            && (length >= 10 * steps || length % steps == 0)
+            && places
+                .iter()
+                .zip(0..)
+                .all(|(at, n)| rounded(*at, length * n, steps))
+            && places
+                .windows(2)
+                .all(|pair| matches!(pair, [a, b] if rounded(b - a, length, steps)))
     };
     let mut lengths = whole.into_iter().chain([(length, steps)]);
     let Some((length, steps)) = lengths.find(even).filter(|_| steps > 0) else {
@@ -1181,7 +1197,8 @@ fn copied_cadence(t: &mut InputTrack) {
     t.header.default_duration_ns = Some(step);
     for stored in &mut t.packets {
         let own = stored.packet.duration_ns;
-        if own.is_some_and(|own| i128::from(own.abs_diff(step)) <= tick) {
+        let own = own.and_then(|own| i64::try_from(own).ok());
+        if own.is_some_and(|own| rounded(ticks(own), length, steps)) {
             stored.packet.duration_ns = Some(step);
         }
     }

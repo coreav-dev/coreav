@@ -840,10 +840,19 @@ pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value,
         let summary = before
             .converted
             .ok_or_else(|| Refusal::not_native("WAV without a qualified sample count"))?;
+        let header = |length| {
+            coreav_audio::wav::header(
+                summary.output.format,
+                summary.output.channels,
+                summary.output.sample_rate,
+                summary.output.channel_mask,
+                length,
+            )
+        };
         let bytes = summary
             .output_frames
             .checked_mul(u64::from(summary.output.channels) * summary.output.format.bytes() as u64)
-            .filter(|bytes| coreav_audio::wav::fits(*bytes))
+            .filter(|bytes| coreav_audio::wav::fits(&header(None), *bytes))
             .ok_or_else(|| Refusal::not_native("WAV output exceeds its size fields"))?;
         let length = (!args::stdout(&command.output)).then_some(bytes);
         let tagged = if plan.eligibility == DecoderEligibilityKind::DecodeTolerance
@@ -858,15 +867,7 @@ pub(super) fn write(command: &Command, plan: &Plan) -> Result<serde_json::Value,
         } else {
             None
         };
-        Some(tagged.unwrap_or_else(|| {
-            coreav_audio::wav::header(
-                summary.output.format,
-                summary.output.channels,
-                summary.output.sample_rate,
-                summary.output.channel_mask,
-                length,
-            )
-        }))
+        Some(tagged.unwrap_or_else(|| header(length)))
     } else {
         None
     };
