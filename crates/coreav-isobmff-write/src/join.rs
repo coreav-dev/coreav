@@ -107,7 +107,7 @@ pub fn join_mp4<S: Source, W: Write>(
     }
     let first = picks.first().ok_or(JoinError::NoInputs)?;
     for (input, pick) in picks.iter().enumerate().skip(1) {
-        if let Some(mismatch) = compare(first, pick) {
+        if let Some(mismatch) = compare(first, pick, options.compatibility.is_none()) {
             return Err(JoinError::Mismatch { input, mismatch });
         }
     }
@@ -325,7 +325,7 @@ pub fn join_mp4<S: Source, W: Write>(
         track_id: VIDEO_ID,
         header: TrackFlags::DEFAULT,
         media: Media::Video {
-            matrix: first.video.matrix,
+            matrix: first.video.display_matrix,
             size: first.video.presentation_size,
         },
         created: first.video.creation_time,
@@ -1013,7 +1013,9 @@ impl<'a> Pick<'a> {
 /// everything a decoder or a reader of the one sample entry and track
 /// header of the output depends on. Declared bit rates (`btrt`, the bit
 /// rates of `esds`) are not compared; the output keeps the first input's.
-fn compare(first: &Pick<'_>, this: &Pick<'_>) -> Option<Mismatch> {
+/// Without `strict_matrix` neither are the matrices, as FFmpeg's concat
+/// demuxer turns every input as the first.
+fn compare(first: &Pick<'_>, this: &Pick<'_>, strict_matrix: bool) -> Option<Mismatch> {
     let (a, b) = (&first.video.description, &this.video.description);
     let video = JoinTrack::Video;
     if a.codec != b.codec {
@@ -1063,7 +1065,7 @@ fn compare(first: &Pick<'_>, this: &Pick<'_>) -> Option<Mismatch> {
             this: this.video.timescale,
         });
     }
-    if first.video.matrix != this.video.matrix {
+    if strict_matrix && first.video.display_matrix != this.video.display_matrix {
         return Some(Mismatch::Matrix);
     }
     if first.video.presentation_size != this.video.presentation_size {

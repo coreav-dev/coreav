@@ -72,10 +72,12 @@ pub(super) fn isobmff<S: Source>(
             return Err(unsupported("Matroska output needs a simple edit list"));
         }
         if t.kind == TrackKind::Video
-            && (t.rotation != Some(0) || t.matrix != coreav_isobmff::IDENTITY_MATRIX)
+            && (replacement.is_some() || movie.matrix == [0; 9])
+            && t.matrix != coreav_isobmff::IDENTITY_MATRIX
         {
             return Err(unsupported(
-                "a rotated or transformed ISO track in Matroska output",
+                "a transformed ISO track in Matroska output, with a replaced picture or a movie \
+                 matrix of zeros",
             ));
         }
         let d = &t.description;
@@ -116,8 +118,9 @@ pub(super) fn isobmff<S: Source>(
                 0,
             )?;
             let mut header = iso_mapping(d)?;
-            if let Media::Video { colour, .. } = &mut header.media {
+            if let Media::Video { colour, pose, .. } = &mut header.media {
                 *colour = d.color;
+                *pose = config::pose(&t.display_matrix);
             }
             header
         };
@@ -358,6 +361,7 @@ pub(super) fn matroska<S: Source>(
                 Media::Video {
                     width: u32::try_from(v.pixel_width.unwrap_or(0)).map_err(|_| overflow())?,
                     height: u32::try_from(v.pixel_height.unwrap_or(0)).map_err(|_| overflow())?,
+                    pose: coreav_mkv::write::Pose::default(),
                     colour: t.colour,
                     interlaced: u8::try_from(v.interlaced).map_err(|_| overflow())?,
                     field_order: u8::try_from(v.field_order).map_err(|_| overflow())?,

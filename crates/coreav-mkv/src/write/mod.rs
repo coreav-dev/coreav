@@ -37,8 +37,19 @@ pub enum Display {
     Unknown,
 }
 
+/// How the picture is turned for presentation, in degrees from -180 to 180
+/// (RFC 9559 5.1.4.1.28.44 and 5.1.4.1.28.46). A yaw of 180 mirrors it left to
+/// right; the roll then turns it counter-clockwise.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pose {
+    /// `ProjectionPoseYaw`.
+    pub yaw: f64,
+    /// `ProjectionPoseRoll`.
+    pub roll: f64,
+}
+
 /// The parameters that differ between video and audio tracks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Media {
     /// Pixel dimensions, and those at which the picture is shown.
     Video {
@@ -48,6 +59,8 @@ pub enum Media {
         height: u32,
         /// How the picture is shown, without changing the encoded size.
         display: Display,
+        /// How the picture is turned; the default leaves it as encoded.
+        pose: Pose,
         /// Container colour primaries, transfer, matrix and range overrides.
         /// Unspecified fields are omitted, not inferred from codec bytes.
         colour: coreav_isobmff::Color,
@@ -68,7 +81,7 @@ pub enum Media {
 }
 
 /// One output TrackEntry. Track numbers are the one-based slice positions.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     /// Mapping that defines the payload and initialization representation.
     pub codec: CodecId,

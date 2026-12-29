@@ -1945,7 +1945,12 @@ pub(super) fn stream(
     let audio = track.kind == TrackKind::Audio;
     let codec_name = codec_name(movie, track);
     let lossless_bits = d.configured_bits.filter(|_| audio);
-    let matrix = compose(&track.matrix, &movie.matrix);
+    // FFmpeg multiplies by a movie matrix of zeros too.
+    let matrix = if movie.matrix == [0; 9] {
+        movie.matrix
+    } else {
+        track.display_matrix
+    };
     let mut e: Entries = Vec::with_capacity(48);
     e.push(("index", int(track.stream_index)));
     match &codec_name {
@@ -2754,28 +2759,6 @@ pub fn disposition(default: bool) -> Entries {
     .into_iter()
     .map(|k| (k, Value::Int(i64::from(k == "default" && default))))
     .collect()
-}
-
-/// A track's matrix followed by the movie's, as a point is transformed
-/// through them (ISO/IEC 14496-12 6.2.2): the first two columns 16.16
-/// fixed point, the third 2.30.
-fn compose(track: &[i32; 9], movie: &[i32; 9]) -> [i32; 9] {
-    if *movie == coreav_isobmff::IDENTITY_MATRIX {
-        return *track;
-    }
-    let mut out = [0i32; 9];
-    for (at, cell) in out.iter_mut().enumerate() {
-        let (row, col) = (at / 3, at % 3);
-        let sum: i64 = (0..3)
-            .map(|k| {
-                let a = i64::from(track.get(row * 3 + k).copied().unwrap_or(0));
-                let b = i64::from(movie.get(k * 3 + col).copied().unwrap_or(0));
-                (a * b) >> if k == 2 { 30 } else { 16 }
-            })
-            .sum();
-        *cell = i32::try_from(sum).unwrap_or(0);
-    }
-    out
 }
 
 /// The sample aspect ratio a track header's size gives, scaled by a matrix

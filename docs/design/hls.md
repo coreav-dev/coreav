@@ -276,8 +276,8 @@ libavformat's open does on such a file; listing every fragment is not
 - **Init segment:** `ftyp` (major `iso6`, compatible `iso6`, `cmfc` and the
   codec brand `avc1` or `av01` where the binding defines one), `moov` with
   `mvhd`, one `trak` (track 1: the source's sample entry rebuilt as for
-  clips, its language, creation times, matrix and
-  size; empty `stts`, `stsc`, `stsz`, `stco`; the edit list if any) and
+  clips, its language, creation times, matrix
+  (multiplied by the movie header's) and size; empty `stts`, `stsc`, `stsz`, `stco`; the edit list if any) and
   `mvex`/`trex` with no defaults. Durations are 0: the samples are in the
   fragments and the playlists give the durations. MediaInfo names the
   `iso6` major brand by its code rather than "MPEG-4"; the track fields

@@ -51,7 +51,7 @@ differs is what the output's boxes say besides the media:
   track and media headers (written as 0, "not set"); the visual sample
   entries' compressor name (written empty: cameras and encoders put their
   model or name there); what the allowlisted boxes held beyond their
-  fields and the spherical metadata source, above; and, unless kept, the track header's matrix (the
+  fields and the spherical metadata source, above; and, unless kept, the track header's matrix multiplied by the movie header's (the
   display rotation, written as the identity) and the media header's
   language (written as `und`).
 - **Kept by default**: what decides how the file plays and says nothing

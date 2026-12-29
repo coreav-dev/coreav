@@ -380,6 +380,7 @@ impl Run<'_> {
                     } else {
                         display(shape.0, shape.1, self.aspect)?
                     },
+                    pose: coreav_mkv::write::Pose::default(),
                     colour: Color {
                         primaries: colour.primaries.map(u16::from),
                         transfer: colour.transfer.map(u16::from),

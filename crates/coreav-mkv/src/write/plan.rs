@@ -434,6 +434,7 @@ fn track_entries(
                 width,
                 height,
                 display,
+                pose,
                 colour,
                 interlaced,
                 field_order,
@@ -480,6 +481,18 @@ fn track_entries(
                 }
                 if !colors.is_empty() {
                     media.extend(element(ids::COLOUR, &colors)?);
+                }
+                let mut projection = Vec::new();
+                for (id, angle) in [
+                    (ids::PROJECTION_POSE_YAW, pose.yaw),
+                    (ids::PROJECTION_POSE_ROLL, pose.roll),
+                ] {
+                    if angle != 0.0 {
+                        projection.extend(element(id, &angle.to_be_bytes())?);
+                    }
+                }
+                if !projection.is_empty() {
+                    media.extend(element(ids::PROJECTION, &projection)?);
                 }
                 data.extend(element(ids::VIDEO, &media)?);
             }

@@ -84,7 +84,7 @@ pub struct IndexTrack {
     pub created: u64,
     /// Media creation time.
     pub media_created: u64,
-    /// The source track header's transformation matrix.
+    /// The source track's transformation matrix, with the movie header's.
     pub matrix: [i32; 9],
     /// The source track header's width and height (16.16 fixed point).
     pub presentation_size: (u32, u32),

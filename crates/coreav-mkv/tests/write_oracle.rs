@@ -98,6 +98,7 @@ fn rewrite(source: &[u8], doc_type: DocType) -> Vec<u8> {
                 Media::Video {
                     width: v.pixel_width.unwrap() as u32,
                     height: v.pixel_height.unwrap() as u32,
+                    pose: Default::default(),
                     colour: track.colour,
                     interlaced: u8::try_from(v.interlaced).unwrap(),
                     field_order: u8::try_from(v.field_order).unwrap(),

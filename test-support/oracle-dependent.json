@@ -116,6 +116,12 @@
     "rate_mixed_later_idr_and_aud_controls_qualify_separately",
     "twelve_primed_concat_recipes_preserve_continuous_presentation"
   ],
+  "crates/coreav-cli/tests/ffmpeg_display_matrix.rs": [
+    "a_concat_turns_every_input_as_the_first",
+    "a_movie_matrix_of_zeros_leaves_the_track_as_it_is",
+    "copies_turn_the_picture_as_the_pinned_ffmpeg_does",
+    "coreavs_own_commands_keep_the_turn_of_the_movie_header"
+  ],
   "crates/coreav-cli/tests/ffmpeg_encode_limits.rs": [
     "a_picture_is_cut_to_the_container_size_only_where_the_oracle_cuts_it",
     "an_encode_takes_a_size_that_the_container_or_the_stream_states",

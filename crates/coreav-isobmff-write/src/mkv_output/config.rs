@@ -1,5 +1,5 @@
 use super::{Error, Media, Track, ns_u, overflow, unsupported};
-use coreav_mkv::write::{CodecId, Display, Flags};
+use coreav_mkv::write::{CodecId, Display, Flags, Pose};
 
 pub(super) fn iso_codec(codec: coreav_isobmff::Codec) -> Result<CodecId, Error> {
     use coreav_isobmff::Codec;
@@ -93,6 +93,25 @@ pub(super) fn unstated(header: &mut Track, aspect: Option<(u32, u32)>) {
     }
 }
 
+/// How a track with this transformation matrix is turned in Matroska: a
+/// mirror as a yaw of 180 degrees, then the turn as a roll. Only a matrix
+/// that turns, mirrors and scales both axes alike has such angles; any other
+/// (a shear, a perspective, two scales) gives none, as in FFmpeg.
+pub(super) fn pose(matrix: &[i32; 9]) -> Pose {
+    let [a, b, u, c, d, v, ..] = matrix.map(i64::from);
+    let turns = a == d && b == -c;
+    let mirrors = a == -d && b == c;
+    if (u, v) != (0, 0) || !(turns || mirrors) {
+        return Pose::default();
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let roll = (c as f64).atan2(d as f64).to_degrees();
+    Pose {
+        yaw: if turns { 0.0 } else { 180.0 },
+        roll,
+    }
+}
+
 pub(super) fn description(
     codec: CodecId,
     size: Option<(u32, u32)>,
@@ -106,6 +125,7 @@ pub(super) fn description(
         Media::Video {
             width,
             height,
+            pose: Pose::default(),
             colour: coreav_isobmff::Color::default(),
             interlaced: 0,
             field_order: 2,
@@ -350,6 +370,36 @@ fn be32(b: &[u8], at: usize) -> Result<u32, Error> {
 mod tests {
     use super::*;
     use coreav_isobmff::Color;
+
+    #[test]
+    fn only_an_even_turn_or_mirror_has_a_pose() {
+        const ONE: i32 = 0x1_0000;
+        const W: i32 = 0x4000_0000;
+        let of = |a, b, u, c, d, v| {
+            let Pose { yaw, roll } = pose(&[a, b, u, c, d, v, 5, 7, W]);
+            (yaw, roll)
+        };
+        assert_eq!(of(ONE, 0, 0, 0, ONE, 0), (0.0, 0.0));
+        assert_eq!(of(0, ONE, 0, -ONE, 0, 0), (0.0, -90.0));
+        assert_eq!(of(-ONE, 0, 0, 0, -ONE, 0), (0.0, 180.0));
+        assert_eq!(of(0, -2 * ONE, 0, 2 * ONE, 0, 0), (0.0, 90.0));
+        assert_eq!(of(-ONE, 0, 0, 0, ONE, 0), (180.0, 0.0));
+        assert_eq!(of(ONE, 0, 0, 0, -ONE, 0), (180.0, 180.0));
+        assert_eq!(of(0, ONE, 0, ONE, 0, 0), (180.0, 90.0));
+        assert_eq!(of(0, -ONE, 0, -ONE, 0, 0), (180.0, -90.0));
+        assert_eq!(of(0, i32::MIN, 0, i32::MIN, 0, 0), (180.0, -90.0));
+        for (a, b, u, c, d, v) in [
+            (0, 0, 0, 0, 0, 0),
+            (0, ONE, 1, -ONE, 0, 0),
+            (0, ONE, 0, -ONE, 0, 1),
+            (0, ONE, 0, -ONE - 1, 0, 0),
+            (1, ONE, 0, -ONE, 0, 0),
+            (-ONE, 0, 0, 0, ONE + 1, 0),
+            (0, i32::MAX, 0, i32::MIN, 0, 0),
+        ] {
+            assert_eq!(of(a, b, u, c, d, v), (0.0, 0.0), "{a} {b} {u} {c} {d} {v}");
+        }
+    }
 
     fn colour(config: &[u8], declared: Option<crate::mux::Nclx>) -> Color {
         let bytes = crate::mux::avc1_sample_entry(320, 240, config, None, declared).unwrap();
