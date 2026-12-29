@@ -234,11 +234,16 @@ round (below), so:
   the decode durations' sum (a media edit of that sum left the last
   presented frame out); a last edit of duration 0, which in
   a fragmented file lasts to the end of the media, ends where that frame
-  does too. A file states how long after a frame the next one is decoded, not
-  how long it is shown, and with reordered frames the gap between two earlier
-  frames can stand there. So the frame presented last is shown for its own
-  decode duration, but for the last decoded sample's if its own is 0 or longer
-  than that by more than a tick. These
+  does too. Where that frame is not the last one decoded, the samples do not
+  state how long it is shown, only how long after it the next one is decoded,
+  which with reordered frames is the time between two earlier frames. The
+  length then reaches past the start of that frame and is an estimate beyond
+  it: the frame's own decode duration, or the last decoded sample's if its own
+  is 0 or longer than that by more than a tick. For example, of 19 frames 100
+  ms apart one follows 1 ms after the frame before it, and the frame presented
+  last has that 1 ms as its decode duration: the copy, like `ffmpeg`'s, states
+  1.801 s where the source's segment index says 1.900 s. The segment index is
+  not read for this. These
   and the track durations are computed. Where one would round in the
   source's movie timescale, the movie timescale becomes the least common
   multiple of it and that stream's media timescale, when it fits 32 bits

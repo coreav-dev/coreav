@@ -37,7 +37,9 @@ def declared(data, ticks):
 
 @unittest.skipUnless(os.environ.get('COREAV_CURRENT_CI_ORACLE') == '1', 'needs the pinned ffmpeg and a build')
 class Copies(unittest.TestCase):
-    # Frames at 10 a second; the second source waits 10 s before its 13th.
+    # The third value is the length in ms known from how the source is made, not
+    # from the checker's rule: 20 frames of 100 ms, and in the second source 10 s
+    # more before the 13th. The last value is a length that is too long.
     SOURCES = (('even', 'null', 2_000, 1_800),
                ('gap', 'setpts=PTS+if(gte(N\\,12)\\,100\\,0)', 12_000, 21_600))
 

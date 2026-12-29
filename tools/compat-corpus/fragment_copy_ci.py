@@ -4,7 +4,10 @@ Never use this adapter to judge a frozen round.
 The registered remux oracle ends the last edit of such a copy with the decode
 durations, which leaves out the last frames of a stream with B-frames. Here it
 ends where the frame presented last does, computed from the source's samples.
-Everything else is judged by the registered oracle.
+Where another frame is decoded after that one, the samples do not state how long
+it is shown: the length must reach past its start and is an estimate beyond it.
+The estimate here is the writer's own, so the test also compares with lengths
+known from how its sources are made. Everything else is judged by the registered oracle.
 """
 from pathlib import Path
 import struct
@@ -61,10 +64,13 @@ def fragment_samples(path, stream_index):
 
 
 def presented_end(samples):
-    """Where the frame presented last ends (8.6.1.4). The file states only how
-    long after it the next one is decoded: with reordered frames that is the
-    time between two earlier frames. One that is longer than the last decoded
-    sample's, by more than a tick of rounding, or 0, gives way to that."""
+    """Where the frame presented last ends (8.6.1.4), an estimate where another
+    is decoded after it. The file states only how long after it the next one is
+    decoded: with reordered frames that is the time between two earlier frames.
+    One that is longer than the last decoded sample's, by more than a tick of
+    rounding, or 0, gives way to that. A shorter one is taken: of 19 frames 100
+    ms apart, one of which follows after 1 ms, the last can count for 1 ms, and
+    the length is 1.801 s instead of 1.900 s."""
     time, own = max(samples, key=lambda sample: sample[0])
     decoded = next((duration for _, duration in reversed(samples) if duration), 0)
     return time + (decoded if own == 0 or decoded and own > decoded + 1 else own)

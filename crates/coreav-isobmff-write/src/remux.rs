@@ -2694,7 +2694,8 @@ fn list<S: Source>(
     Ok((first, composition_end, start))
 }
 
-/// How long the frame presented last is shown, in media ticks. The composition
+/// How long the frame presented last is shown, in media ticks: an estimate
+/// where another frame is decoded after it. The composition
 /// ends with the composition duration of the sample with the greatest
 /// composition time (ISO/IEC 14496-12 8.6.1.4), of which a file states only
 /// `own`, the time to the next sample's decoding. With reordered frames that
