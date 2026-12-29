@@ -1400,7 +1400,7 @@ impl Run<'_> {
         }
         let times = checked(self.choice.pacer.finish())?;
         let written = self.write_last(times);
-        self.kept_from_ffmpeg(written)?;
+        self.after_images(written)?;
         // A frame shown too briefly to be written still gives the header, but
         // FFmpeg refuses an output that `-to` ends where it starts.
         let ends_at_start =
@@ -2394,9 +2394,14 @@ mod tests {
         assert_eq!(run.choice.count, 3);
     }
 
-    /// What `args` writes for one decoded picture of limited range.
+    /// Runs `work` on a run of `args` that has no frames yet.
     #[allow(clippy::unwrap_used)]
-    fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
+    fn running<T>(
+        args: &str,
+        encoder: VideoEncoder,
+        quarter_turns: u8,
+        work: impl FnOnce(&mut Run<'_>) -> T,
+    ) -> T {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         let command = crate::ffmpeg::args::parse(&args).unwrap();
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
@@ -2431,6 +2436,12 @@ mod tests {
             #[cfg(feature = "input-capture")]
             capture: None,
         };
+        work(&mut run)
+    }
+
+    /// What `args` writes for one decoded picture of limited range.
+    #[allow(clippy::unwrap_used)]
+    fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
         let frame = Frame {
             pts: Some(0),
             color: ColorInfo {
@@ -2439,7 +2450,69 @@ mod tests {
             },
             pixels: pixels.clone().into(),
         };
-        run.prepare(frame).and_then(Image::encoded).ok().unwrap()
+        running(args, encoder, quarter_turns, |run| {
+            run.prepare(frame).and_then(Image::encoded).ok().unwrap()
+        })
+    }
+
+    /// Or FFmpeg would write its images after those that still waited.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_refused_frame_leaves_nothing_to_ffmpeg_while_an_image_waits() {
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 8,
+        };
+        let give = |run: &mut Run<'_>, matrix| {
+            run.last = Some(Last::Decoded(Frame {
+                pts: Some(0),
+                color: ColorInfo {
+                    matrix,
+                    ..ColorInfo::default()
+                },
+                pixels: Picture::zeroed(16, 16, format).unwrap().into(),
+            }));
+            let given = run.write_last(1);
+            run.after_images(given)
+        };
+        running(args, VideoEncoder::Rawvideo, 0, |run| {
+            assert!(matches!(give(run, Some(3)), Err(Stop::Refused(_))));
+            let slow = |image| {
+                std::thread::sleep(Duration::from_millis(200));
+                Image::encoded(image)
+            };
+            run.images = InOrder::new(slow, 1, u64::MAX);
+            run.continuous = Some(Continuous {
+                writer: Some(Sink::Stdout(BufWriter::new(Box::new(std::io::sink())))),
+                temporary: PathBuf::new(),
+                path: PathBuf::new(),
+                force: false,
+            });
+            assert!(give(run, Some(1)).is_ok());
+            assert_eq!(run.count, 0);
+            assert!(matches!(give(run, Some(3)), Err(Stop::Failed(_))));
+            assert_eq!(run.count, 1);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn images_get_the_threads_asked_for() {
+        let threads = |args: &str, encoder| {
+            let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            image_threads(&crate::ffmpeg::args::parse(&args).unwrap(), encoder, false)
+        };
+        for (asked, started) in [("1", 0), ("3", 3), ("40", 16)] {
+            let images = format!("-i in.mp4 -threads {asked} %d.png");
+            assert_eq!(threads(&images, VideoEncoder::Png), started);
+            let colours = format!("-i in.mp4 -threads {asked} -f rawvideo -pix_fmt bgr24 -");
+            assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
+        }
+        let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
+        assert_eq!(threads(one, VideoEncoder::Png), 0);
+        let as_decoded = "-i in.mp4 -threads 3 -f rawvideo -";
+        assert_eq!(threads(as_decoded, VideoEncoder::Rawvideo), 0);
     }
 
     #[test]
