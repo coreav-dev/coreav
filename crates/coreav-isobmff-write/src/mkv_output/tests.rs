@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use crate::{Replacement, ReplacementSample};
+use crate::{Replacement, ReplacementSample, Rotation};
 use coreav_isobmff::SliceSource;
 use coreav_mkv::write::{CodecId, plan};
 
@@ -13,7 +13,7 @@ struct Fixture {
     samples: Vec<ReplacementSample>,
     data: Vec<u8>,
     last_duration: u32,
-    turned: bool,
+    rotation: Rotation,
 }
 
 impl Fixture {
@@ -60,7 +60,7 @@ impl Fixture {
                 .collect(),
             data: vec![7; times.len()],
             last_duration,
-            turned: false,
+            rotation: Rotation::Follow,
         }
     }
 
@@ -79,7 +79,7 @@ impl Fixture {
                 height: 16 << 16,
                 samples: &self.samples,
                 last_duration: self.last_duration,
-                turned: self.turned,
+                rotation: self.rotation,
                 own_timeline: None,
                 clock: None,
                 data: SliceSource::new(&self.data),
@@ -592,8 +592,12 @@ fn a_replaced_picture_keeps_the_tracks_turn_unless_it_is_turned_itself() {
         assert_eq!(fixture.input[at..at + 4], 0x1_0000i32.to_be_bytes());
         fixture.input[at..at + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
     }
-    for (turned, roll) in [(false, 180.0), (true, 0.0)] {
-        fixture.turned = turned;
+    for (rotation, roll) in [
+        (Rotation::Follow, 180.0),
+        (Rotation::Keep, 180.0),
+        (Rotation::Applied, 0.0),
+    ] {
+        fixture.rotation = rotation;
         let mut bytes = Vec::new();
         fixture.write(None, 0, &options, &mut bytes).unwrap();
         let segment = coreav_mkv::probe(

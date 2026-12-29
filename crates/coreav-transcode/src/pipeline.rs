@@ -39,7 +39,7 @@ use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
     AudioReplacement, ExtractError, FrameClock, MatroskaRemuxError, MatroskaRemuxOptions,
     MatroskaRemuxSummary, Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
-    ReplacementSample, Replacements, remux_matroska_replacing, remux_mp4_replacing,
+    ReplacementSample, Replacements, Rotation, remux_matroska_replacing, remux_mp4_replacing,
 };
 use coreav_thumbnail::{Container, ThumbnailOptions, VideoStream};
 use coreav_worker::ExecLauncher;
@@ -267,11 +267,11 @@ pub struct TranscodeOptions {
     pub scale: Option<Scale>,
     /// A literal even crop of fixed-size planar 8-bit 4:2:0 frames, without scaling.
     pub crop: Option<Rect>,
-    /// Encode the pictures turned and mirrored as the source's container
-    /// shows them, instead of keeping its rotation in the output. H.264
-    /// output only. Pictures shown at an angle that isn't a quarter turn are
-    /// encoded as stored, and the output states no rotation.
-    pub turn: bool,
+    /// What the output states of the rotation in the source's container. With
+    /// [`Rotation::Applied`], for H.264 output only, the pictures are encoded
+    /// turned and mirrored as the container shows them. Those shown at an angle
+    /// that isn't a quarter turn are encoded as stored.
+    pub rotation: Rotation,
     /// The size asked for without a scaler. Where the container states it for
     /// an H.264 source, the frames are cut to it ([`VideoStream::cut`]).
     pub asked_size: Option<(u32, u32)>,
@@ -281,7 +281,9 @@ pub struct TranscodeOptions {
     /// `None` for the decoded format.
     pub pixel_format: Option<PixelFormat>,
     /// The size that the source's frames must decode to; a source of another
-    /// size is refused before the encoder starts. `None` for any size.
+    /// size is refused before the encoder starts. Frames that
+    /// [`Self::rotation`] turns or mirrors are resized to it instead. `None`
+    /// for any size.
     pub frame_size: Option<(u32, u32)>,
     /// Refuse a stream whose frame size changes instead of resizing its
     /// frames to the first one's (`coreav ffmpeg`: FFmpeg resizes them with
@@ -377,7 +379,7 @@ impl Default for TranscodeOptions {
             constraints: crate::encoder::Constraints::default(),
             scale: None,
             crop: None,
-            turn: false,
+            rotation: Rotation::Follow,
             asked_size: None,
             pixel_format: None,
             frame_size: None,
@@ -788,11 +790,11 @@ fn execute<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
-    if options.turn && !matches!(mode, VideoMode::H264) {
+    if options.rotation == Rotation::Applied && !matches!(mode, VideoMode::H264) {
         return Err(unsupported("turned pictures for an AV1 encoder"));
     }
     let orientation = match video.orientation {
-        Some(orientation) if options.turn => orientation,
+        Some(orientation) if options.rotation == Rotation::Applied => orientation,
         _ => Orientation::UPRIGHT,
     };
     if orientation.swaps_sides() {
@@ -1205,7 +1207,7 @@ fn execute<S: Source, W: Write>(
         sample_entry: &completed.sample_entry,
         width: completed.presentation_size.0,
         height: completed.presentation_size.1,
-        turned: options.turn,
+        rotation: options.rotation,
         samples: &completed.samples,
         last_duration: completed.last_duration,
         own_timeline: (part && clock.is_none()).then_some(match options.start {

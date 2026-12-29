@@ -382,7 +382,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         replacement_headers.push(source::Replaced {
             index: v.stream_index,
             header: config::replacement(v.sample_entry, false, options.unknown_shape)?,
-            turned: v.turned,
+            turned: v.rotation == crate::Rotation::Applied,
         });
     }
     if let Some(a) = &replacements.audio {

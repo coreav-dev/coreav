@@ -10,13 +10,13 @@ use std::time::Instant;
 use coreav_frame::{Orientation, Rect};
 use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse_box_header};
 use coreav_thumbnail::ThumbnailOptions;
-use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
 use coreav_transcode::encoder::{
     Constraints, LEVELS, MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS, PixelShape, Profile,
 };
 use coreav_transcode::mp3;
+use coreav_transcode::{PixelFormat, Rotation};
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
 use super::args::{AudioEncoder, Codec, Command, Encoding, whole_micros};
@@ -541,7 +541,11 @@ pub fn request(
         constraints,
         scale,
         crop,
-        turn: !command.noautorotate,
+        rotation: if command.noautorotate {
+            Rotation::Keep
+        } else {
+            Rotation::Applied
+        },
         asked_size: job.asked_size,
         no_audio: audio.is_empty(),
         audio_streams: Some(audio.clone()),

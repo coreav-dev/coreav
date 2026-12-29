@@ -18,8 +18,8 @@ use crate::mux::{
     audio_sample_entry, visual_sample_entry,
 };
 use crate::replace::{
-    OwnEnd, ReplacementSample, Replacements, audio_edits, audio_edits_exact, durations, list_audio,
-    roll_boxes, validate, validate_audio,
+    OwnEnd, ReplacementSample, Replacements, Rotation, audio_edits, audio_edits_exact, durations,
+    list_audio, roll_boxes, validate, validate_audio,
 };
 use crate::sanitize::{AUDIO_KEPT, EntryBox, Removed, VISUAL_KEPT, describe, entry_box, rewrite};
 use crate::scan::{FileScan, MAX_PATH, Path, Skipped, TrakScan, read_elst, scan};
@@ -31,8 +31,8 @@ use crate::{
 use core::cell::RefCell;
 use coreav_isobmff::{
     Allowlist, BoxHeader, Budget, Codec, EditList, Error, FourCc, LimitKind, Limits, Movie,
-    Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, parse_box_header,
-    probe,
+    Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, multiplied,
+    parse_box_header, probe,
 };
 use std::io::Write;
 
@@ -491,7 +491,11 @@ fn remux<S: Source, R: Source, W: Write>(
                 entry: r.sample_entry,
                 width: r.width,
                 height: r.height,
-                turned: r.turned,
+                matrix: match r.rotation {
+                    Rotation::Follow => replaced_matrix(track, &movie.matrix, (r.width, r.height))?,
+                    Rotation::Keep => track.display_matrix,
+                    Rotation::Applied => UNITY,
+                },
             }),
             (_, Some(a)) if a.stream_index == track.stream_index => Some(Replace::Audio {
                 entry: a.sample_entry,
@@ -1963,16 +1967,12 @@ fn plan<'m, S: Source>(
                 entry,
                 width,
                 height,
-                turned,
+                matrix,
             }),
             TrackKind::Video,
         ) => (
             TrackMedia::Video {
-                matrix: if turned {
-                    UNITY
-                } else {
-                    replaced_matrix(track, (width, height))?
-                },
+                matrix,
                 width,
                 height,
             },
@@ -2269,7 +2269,7 @@ enum Replace<'r> {
         entry: &'r [u8],
         width: u32,
         height: u32,
-        turned: bool,
+        matrix: [i32; 9],
     },
     Audio {
         entry: &'r [u8],
@@ -2354,11 +2354,15 @@ fn first_composition<S: Source>(
 }
 
 /// The replaced stream's matrix: [`moved_matrix`] of the matrix that shows
-/// the source track in its movie, or of the track's alone where the movie
-/// header's leaves a translation that does not follow the new size.
-fn replaced_matrix(track: &Track, new: (u32, u32)) -> Result<[i32; 9], Error> {
+/// the source track in its movie, or without the translation of the `movie`
+/// header's where that one does not follow the new size.
+fn replaced_matrix(track: &Track, movie: &[i32; 9], new: (u32, u32)) -> Result<[i32; 9], Error> {
     let old = track.presentation_size;
-    moved_matrix(track.display_matrix, old, new).or_else(|_| moved_matrix(track.matrix, old, new))
+    moved_matrix(track.display_matrix, old, new).or_else(|_| {
+        let own = moved_matrix(track.matrix, old, new)?;
+        let [a, b, u, c, d, v, _, _, w] = *movie;
+        Ok(multiplied(&own, &[a, b, u, c, d, v, 0, 0, w]))
+    })
 }
 
 /// `matrix` for a picture of another presentation size. Its translation

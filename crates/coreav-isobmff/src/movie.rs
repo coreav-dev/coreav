@@ -3055,7 +3055,8 @@ fn handler_name_with_planning(
 
 /// The product of two transformation matrices, `first` applied first. The
 /// first two columns are 16.16 fixed point, the third 2.30.
-fn multiplied(first: &[i32; 9], second: &[i32; 9]) -> [i32; 9] {
+#[must_use]
+pub fn multiplied(first: &[i32; 9], second: &[i32; 9]) -> [i32; 9] {
     let [r0, r1, r2, s0, s1, s2, t0, t1, t2] = second.map(i64::from);
     let columns = [[r0, s0, t0], [r1, s1, t1], [r2, s2, t2]];
     let [a, b, u, c, d, v, x, y, w] = first.map(i64::from);

@@ -462,7 +462,7 @@ same rule (`decode.md`, "The FFmpeg fallback").
 - **Orientation.** `coreav transcode` encodes frames as decoded and keeps
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav
-  ffmpeg` turns the frames instead (`TranscodeOptions::turn`,
+  ffmpeg` turns the frames instead (`TranscodeOptions::rotation`,
   "Autorotation" below).
 - **Which frames.** Every frame the source presents, in presentation
   order: frames the source's edit list does not present are decoded as
@@ -2345,7 +2345,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-movflags +faststart`, `faststart` | nothing: the movie box is always first |
 | `-f mp4`, an output named `.mp4` | the output container |
 | `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
-| `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::turn`) |
+| `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::rotation`) |
 | `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps |
 
 FFmpeg's defaults, where the command leaves them, are this pipeline's:
@@ -2362,7 +2362,7 @@ output, before the encoder starts:
   is refused, and one stated by the movie header alone is left out, frames
   and matrix. A turned track beside a movie matrix of zeros is refused too.
   With `-noautorotate` both write the source's matrix, translation and
-  projection included, or its Matroska projection. A Matroska source with a
+  projection included and whatever the output's size, or its Matroska projection. A Matroska source with a
   pose other than zero is then refused, and one with a projection other than
   a rectangle always is.
 - **Constant rate.** Of a source in MP4 or MOV: without

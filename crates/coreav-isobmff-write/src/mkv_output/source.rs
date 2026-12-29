@@ -9,7 +9,7 @@ use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 pub(super) struct Replaced {
     pub index: usize,
     pub header: Track,
-    /// As `Replacement::turned`.
+    /// Whether the samples show the rotation, `Rotation::Applied`.
     pub turned: bool,
 }
 

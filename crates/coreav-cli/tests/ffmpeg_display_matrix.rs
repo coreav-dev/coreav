@@ -310,6 +310,26 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
     compared("in.mp4", &[], &sized, "the size of the turned picture");
     let cropped = [&x264[..], &["-vf", "crop=32:48:8:10"]].concat();
     compared("in.mp4", &[], &cropped, "a crop of the turned picture");
+    // With `-noautorotate` the matrix stays as it is, also at another size.
+    for (track, movie) in [
+        (MOVED, IDENTITY_MATRIX),
+        (MOVED_90, IDENTITY_MATRIX),
+        (MOVED_90, TURN_90),
+        (TURN_90, MOVED),
+    ] {
+        std::fs::write(dir.join("kept.mp4"), turned(&source, track, movie)).unwrap();
+        for options in [["-vf", "scale=32:24"], ["-vf", "crop=32:24:8:10"]] {
+            let input = ["-noautorotate", "-i", "kept.mp4"];
+            let args = |out| [&input[..], &x264, &options, &[out]].concat();
+            oracle(dir, &args("theirs.mp4"));
+            let done = encode(dir, &args("ours.mp4"));
+            let error = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{track:?}, {movie:?}: {error}");
+            let ours = matrices(&dir.join("ours.mp4"));
+            let theirs = matrices(&dir.join("theirs.mp4"));
+            assert_eq!(ours, theirs, "{track:?}, {movie:?}, {options:?}");
+        }
+    }
     // The two scale with other rounding, so their pictures differ a little.
     let scaled = |out| ["-i", "in.mp4", "-c:v", "libx264", "-s", "64x48", out];
     oracle(dir, &scaled("theirs.mp4"));

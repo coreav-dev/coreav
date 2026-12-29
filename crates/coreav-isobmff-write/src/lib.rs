@@ -72,7 +72,7 @@ pub use remux::{
 };
 pub use replace::{
     AudioReplacement, AudioSample, FrameClock, OwnEnd, Replacement, ReplacementSample,
-    Replacements, mp4_audio_samples, roll_boxes,
+    Replacements, Rotation, mp4_audio_samples, roll_boxes,
 };
 pub use split::split_mp4;
 pub use timecode::Timecode;

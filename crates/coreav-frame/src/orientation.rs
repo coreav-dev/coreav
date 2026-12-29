@@ -226,7 +226,10 @@ impl Rows<'_> {
             return Some(());
         }
         let columns = self.row_bytes / N;
-        for (block, out) in out.chunks_mut(out_row_bytes * BLOCK).enumerate() {
+        for (block, out) in out
+            .chunks_mut(out_row_bytes.saturating_mul(BLOCK))
+            .enumerate()
+        {
             let first = block * BLOCK;
             let count = out.len() / out_row_bytes;
             for x in 0..self.rows {

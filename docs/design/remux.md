@@ -548,8 +548,9 @@ fixture against the previous build).
   computed again for the new size; another translated matrix fails with
   `Unsupported` when the size changes, since its meaning for another size
   is unknown. Where only the movie header's matrix brings such a
-  translation, the track header's is written alone. A matrix without a
-  translation is kept as stored.
+  translation, that translation is left out. A matrix without a
+  translation is kept as stored. With `Rotation::Keep`, as for
+  `coreav ffmpeg -noautorotate`, every matrix is, as FFmpeg does.
 - **Kept from the source track:** its place in the track order, language,
   matrix (rotation, its translation as above), flags, layer, alternate
   group, creation times, media timescale, and its `udta` and `meta` boxes
