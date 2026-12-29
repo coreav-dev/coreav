@@ -34,6 +34,15 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
+def without_new_tags(actual, expected, container):
+    """Two outputs and the name of what of them is compared: whole bytes, or,
+    of a Matroska file whose bytes changed, all but its tags, title and track
+    names, which `ffmpeg_matroska.rs` compares with FFmpeg's."""
+    if container != 'mkv' or actual == expected:
+        return actual, expected, 'whole bytes'
+    return matroska.without_tags(actual), matroska.without_tags(expected), 'elements without tags'
+
+
 def rebrand(path):
     """Gives a base binary's MP4 the compatible brands that FFmpeg lists for
     H.264, `avc1` before `mp41` and no `Opus`. A copy from Matroska listed no
@@ -675,10 +684,8 @@ def oracle_rates(stream, rate, common):
 
 def unchanged_outputs(args, root, source_path, environment, fallback_environment, *, commands=None,
                       skip=(), reshaped=None):
-    """Compares outputs with those of the base binaries: whole bytes, or, of
-    a Matroska copy whose bytes changed, all but its tags, title and track
-    names, which `ffmpeg_matroska.rs` compares with FFmpeg's. `reshaped` says
-    whether only the pixel shape was corrected."""
+    """Compares outputs with those of the base binaries, as `without_new_tags`
+    has them. `reshaped` says whether only the pixel shape was corrected."""
     if commands is None:
         commands = [('default-copy', ['-c', 'copy']),
                     ('external', ['-an', '-c:v', 'libx264', '-crf', '23'])]
@@ -697,10 +704,7 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 for binary, output in ((baseline, previous), (candidate, current)):
                     run([binary, 'ffmpeg', '-i', source_path, *command, output], env=selected_environment)
                 rebrand(previous)
-                actual, expected, compared = current.read_bytes(), previous.read_bytes(), 'whole bytes'
-                if actual != expected and (container, label) == ('mkv', 'default-copy'):
-                    actual, expected = map(matroska.without_tags, (actual, expected))
-                    compared = 'elements without tags'
+                actual, expected, compared = without_new_tags(current.read_bytes(), previous.read_bytes(), container)
                 if actual == expected or not reshaped or not reshaped(current, previous, ['-i', source_path, *command]):
                     same(actual, expected, f'actual-base/{container}/{label}/{mode}/{compared}')
                 groups.setdefault(f'{container}-{mode}', []).append(label)
@@ -1430,15 +1434,16 @@ def verify(args):
                          env=comparison_environment, success=False)
             same(result.returncode, statuses[0], f'actual-base/fallback/{label}/{name}/status')
             rebrand(output)
-            if output.read_bytes() != outputs[0] and newly_native(binary, selected, source_path, extra, container):
+            actual, expected, compared = without_new_tags(outputs[0], output.read_bytes(), container)
+            if actual != expected and newly_native(binary, selected, source_path, extra, container):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
                 newly.append(f'{label}/{name}')
-            elif output.read_bytes() == outputs[0] or not any(
+            elif actual == expected or not any(
                     corrected(root / f'fallback-{label}-{selected}.{container}', output,
                               ['-i', source_path, '-an', '-c:v', 'libx264', *extra])
                     for corrected in (reshape, respend, retime)):
-                same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
+                same(actual, expected, f'actual-base/fallback/{label}/{name}/{compared}')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
             receipt[name] = result.returncode

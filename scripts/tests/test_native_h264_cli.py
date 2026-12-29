@@ -408,7 +408,7 @@ class NativeCli(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'actual-base/mp4/default-copy/default/whole bytes differs'):
                 cli.unchanged_outputs(args, root, root / 'source.mp4', None, None)
 
-    def test_a_matroska_copy_may_change_only_its_tags(self):
+    def test_a_matroska_output_may_change_only_its_tags(self):
         def el(kind, body):
             return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
 
@@ -462,8 +462,11 @@ class NativeCli(unittest.TestCase):
             for moved in (1, len(el('1549a966', el('2ad7b1', bytes(3))))):
                 with self.assertRaisesRegex(ValueError, 'SeekHead: position of another element'):
                     compare(copy(seek=moved))
-            with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/whole bytes differs'):
-                compare(tagged, [('external', ['-c:v', 'libx264'])])
+            encode = [('external', ['-c:v', 'libx264'])]
+            compare(tagged, encode)
+            for changed in (copy(payload=b'pocket'), copy(language=b'eng'), copy(el('1254c367', b't'), payload=b'p')):
+                with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/elements without tags differs'):
+                    compare(changed, encode)
 
     def test_unchanged_matroska_uses_deterministic_full_fallback_without_changing_native_encoder(self):
         with tempfile.TemporaryDirectory() as directory:
