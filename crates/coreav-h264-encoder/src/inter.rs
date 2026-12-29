@@ -17,9 +17,6 @@ const SUBPEL_ROUNDS: usize = 2;
 const SEARCH_POSITIONS: usize = 12 + 6 * HEXAGON_ROUNDS + 4 + 2 * SUBPEL_ROUNDS * 8;
 const NEAR_DIVISOR: u64 = 8;
 const FINALISTS: usize = 2;
-/// The second finalist's largest cost, in percent of the least cost, while the
-/// best candidate codes no chroma.
-const SECOND_FINALIST: u64 = 105;
 
 /// The lists of the two partitions of B mb_type 4 to 21 (Table 7-14), each
 /// pair coded as 16x8 and then as 8x16.
@@ -2032,19 +2029,7 @@ impl Search<'_> {
                 chosen += 1;
             }
         }
-        let least = order
-            .first()
-            .and_then(|&index| plans.get(index)?.as_ref())
-            .map_or(0, |plan| plan.cost);
-        for (place, plan) in finalists.into_iter().flatten().enumerate() {
-            if place > 0
-                && plan.cost * 100 > least * SECOND_FINALIST
-                && slots
-                    .best()
-                    .is_some_and(|best| best.state.cabac.patterns().1 == 0)
-            {
-                continue;
-            }
+        for plan in finalists.into_iter().flatten() {
             let floor = self.syntax_floor(&plan.inter)?;
             if super::enabled(super::Shortcut::Floors)
                 && slots
@@ -2462,11 +2447,8 @@ impl Search<'_> {
                 .and_then(Option::as_ref)
                 .map_or(u64::MAX, |plan| plan.cost)
         });
-        let least = order
-            .first()
-            .and_then(|&index| plans.get(index)?.as_ref())
-            .map_or(u64::MAX, |plan| plan.cost);
-        if direct_satd.is_some_and(|satd| satd <= least) {
+        let least = plans.iter().flatten().map(|plan| plan.cost).min();
+        if direct_satd.is_some_and(|satd| least.is_none_or(|least| satd <= least)) {
             let (luma, chroma) = &motions.skip;
             let known = Known {
                 luma,
@@ -3645,51 +3627,6 @@ mod tests {
         .unwrap();
         let best = slots.best().unwrap().inter.clone().unwrap();
         (EVALUATIONS.with(|count| count.get()), best)
-    }
-
-    #[test]
-    fn a_distant_second_finalist_is_scored_only_after_coded_chroma() {
-        let past = waves(0.0);
-        let mut halves = Inter::new(Layout::Vertical).unwrap();
-        halves.parts[0].mv = Short::of(Mv { x: 12, y: 0 });
-        halves.parts[1].mv = Short::of(Mv { x: -8, y: 4 });
-        let mut source = Tile::empty();
-        let mut csources = [Tile::empty(), Tile::empty()];
-        let lists: Refs<'_> = [&[&past], &[]];
-        predict_inter(
-            lists,
-            &halves,
-            Some(&mut source),
-            Some(&mut csources),
-            (1, 1),
-        )
-        .unwrap();
-        let (without, best) = scored(lists, &source, &csources);
-        assert!(best.layout == Layout::Vertical);
-        for tile in &mut csources {
-            for sample in &mut tile.0 {
-                *sample = sample.wrapping_add(40);
-            }
-        }
-        let (with, best) = scored(lists, &source, &csources);
-        assert!(best.layout == Layout::Vertical);
-        assert_eq!((without, with), (3, 4));
-    }
-
-    #[test]
-    fn a_close_second_finalist_is_scored() {
-        let flat = planes(|_, _| 128);
-        let mut source = Tile::empty();
-        for y in 0..16 {
-            for x in 0..16 {
-                source.0[Tile::at(x, y)] = if (x + y) % 2 == 0 { 188 } else { 68 };
-            }
-        }
-        let mut csources = [Tile::empty(), Tile::empty()];
-        for tile in &mut csources {
-            tile.0.fill(128);
-        }
-        assert_eq!(scored([&[&flat], &[]], &source, &csources).0, 4);
     }
 
     #[test]
