@@ -1031,7 +1031,7 @@ fn raw_video_of_4_2_2_on_its_side_follows_the_track_alone() {
     f.input = f.dir.join("90.mp4");
     std::fs::write(&f.input, placed(&plain, matrix(TURN_90), matrix(UPRIGHT))).unwrap();
     check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
-    let copy = f.dir.join("90.mkv");
+    let copy = f.dir.join("90-matroska.mkv");
     checked(
         Command::new(f.oracle.ffmpeg())
             .args(["-v", "error", "-i"])
