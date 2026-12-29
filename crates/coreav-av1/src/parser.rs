@@ -659,7 +659,8 @@ impl Parser {
                 let tiles = if decoded {
                     self.limits.check_memory(
                         self.retained_bytes()
-                            .saturating_add(frame_bytes(&sequence, &frame)),
+                            .saturating_add(frame_bytes(&sequence, &frame))
+                            .saturating_add(Stored::saved_bytes(&frame)),
                     )?;
                     let sources = Sources::new(&frame, &refs, &self.stored)?;
                     if self.threads.is_some() {

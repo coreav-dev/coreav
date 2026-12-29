@@ -173,16 +173,20 @@ impl Stored {
 
     /// The frame of `hdr`, still to decode.
     pub(crate) fn frame(seq: &SequenceHeader, hdr: &FrameHeader) -> Stored {
-        let samples = Samples::bytes_for(seq, hdr);
+        Stored {
+            referenced: hdr.refresh_frame_flags != 0,
+            ..Stored::new(Samples::bytes_for(seq, hdr) + Stored::saved_bytes(hdr))
+        }
+    }
+
+    /// The bytes of what parsing the frame of `hdr` leaves for later ones.
+    pub(crate) fn saved_bytes(hdr: &FrameHeader) -> u64 {
         if hdr.refresh_frame_flags == 0 {
-            return Stored::new(samples);
+            return 0;
         }
         let (rows, cols) = (u64::from(hdr.size.mi_rows), u64::from(hdr.size.mi_cols));
         let mvs = (rows >> 1) * (cols >> 1) * size_of::<SavedMv>() as u64;
-        Stored {
-            referenced: true,
-            ..Stored::new(samples + size_of::<Cdfs>() as u64 + mvs + rows * cols)
-        }
+        size_of::<Cdfs>() as u64 + mvs + rows * cols
     }
 
     /// A finished frame of `samples`.
