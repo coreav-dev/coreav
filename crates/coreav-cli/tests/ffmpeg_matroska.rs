@@ -1027,6 +1027,7 @@ fn a_copy_to_matroska_keeps_cover_pictures_as_the_oracle_does() {
     };
     let jpeg = image("cover.jpg", &["-pix_fmt", "yuvj420p"]);
     let small = image("cover.png", &["-pix_fmt", "rgb24", "-vf", "setsar=2/1"]);
+    let wide = image("wide.jpg", &["-vf", "scale=132:100"]);
     let large = dir.join("large.png");
     let data = png(&std::fs::read(&small).unwrap(), 1_100_000);
     std::fs::write(&large, data).unwrap();
@@ -1034,6 +1035,7 @@ fn a_copy_to_matroska_keeps_cover_pictures_as_the_oracle_does() {
         ("jpeg.m4a", &[&*jpeg][..]),
         ("png.m4a", &[&small]),
         ("both.m4a", &[&small, &jpeg]),
+        ("wide.m4a", &[&small, &wide]),
         ("large.m4a", &[&large, &jpeg]),
         ("jpeg.mp4", &[&jpeg]),
         ("both.mp4", &[&jpeg, &large, &small]),
@@ -1059,10 +1061,169 @@ fn a_copy_to_matroska_keeps_cover_pictures_as_the_oracle_does() {
                 .arg(source)
                 .args(&args)
                 .arg(&expected));
+            // A copy of a Matroska file keeps the duration that it states.
+            if kind != "second" {
+                assert_eq!(headers(&actual), headers(&expected), "{name} {kind}");
+            }
             let expected = streams_and_data(&ffprobe, &expected);
             let actual = streams_and_data(&ffprobe, &actual);
             assert_eq!(actual, expected, "{name} {kind}");
         }
+    }
+}
+
+/// What the file says of each picture beside its size.
+fn headers(path: &Path) -> Vec<(Option<Vec<u8>>, Option<u64>)> {
+    let bytes = std::fs::read(path).unwrap();
+    let source = coreav_mkv::SliceSource::new(&bytes);
+    let limits = coreav_mkv::Limits::default();
+    let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+    let tracks = segment.tracks.into_iter();
+    tracks
+        .filter(|track| track.codec_id != "A_AAC" && track.codec_id != "V_MPEG4/ISO/AVC")
+        .map(|track| (track.codec_private, track.default_duration))
+        .collect()
+}
+
+/// The long tag makes the source be read again.
+#[test]
+fn a_long_tag_does_not_hide_a_large_cover_picture() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-long-tag");
+    let [small, large, metadata, one, input, output, expected] = [
+        "small.png",
+        "large.png",
+        "tags.txt",
+        "one.m4a",
+        "in.m4a",
+        "out.mkv",
+        "expected.mkv",
+    ]
+    .map(|name| dir.join(name));
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    std::fs::write(&large, png(&std::fs::read(&small).unwrap(), 1_100_000)).unwrap();
+    covered(&ffmpeg, &one, &[&large]);
+    let comment = "c".repeat(3 << 19);
+    std::fs::write(
+        &metadata,
+        format!(
+            ";FFMETADATA1
+comment={comment}
+"
+        ),
+    )
+    .unwrap();
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&one)
+        .arg("-i")
+        .arg(&metadata)
+        .args(["-map", "0", "-map_metadata", "1", "-c", "copy"])
+        .args(["-disposition:v:0", "attached_pic", "-y"])
+        .arg(&input));
+    let args = ["-map", "0", "-c", "copy", "-y"];
+    let result = core(&input, &output, &args, &ffmpeg, true);
+    assert!(result.stderr.is_empty());
+    success(result);
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(args)
+        .arg(&expected));
+    let written = streams_and_data(&ffprobe, &output);
+    assert_eq!(written.0.as_array().unwrap().len(), 2);
+    assert_eq!(written, streams_and_data(&ffprobe, &expected));
+    let kept = tags(&ffprobe, &output);
+    assert_eq!(kept[0]["COMMENT"], comment.as_str());
+}
+
+/// Each command is another kind of job, and an encode holds no cover.
+#[cfg(all(feature = "native-h264", feature = "libopus"))]
+#[test]
+fn every_encode_that_leaves_a_cover_picture_out_names_it() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-encodes");
+    let small = dir.join("small.png");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    let large = dir.join("large.png");
+    std::fs::write(&large, png(&std::fs::read(&small).unwrap(), 1_100_000)).unwrap();
+    let [sound, both, video] = ["in.m4a", "both.mp4", "in.mp4"].map(|name| dir.join(name));
+    covered(&ffmpeg, &sound, &[&large]);
+    covered(&ffmpeg, &both, &[&large]);
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&both)
+        .args([
+            "-map", "0:v:0", "-map", "0:a", "-map", "0:v:1", "-c", "copy",
+        ])
+        .args(["-disposition:v:1", "attached_pic"])
+        .arg(&video));
+    let x264 = ["-map", "0", "-c:v:0", "libx264", "-c:v:1", "copy", "-c:a"];
+    let ffv1 = ["-map", "0:v", "-c:v:0", "ffv1", "-c:v:1", "copy"];
+    for (input, args, output, stream, codecs) in [
+        (&sound, &["-c:a", "libopus"][..], "out.mkv", 1, "opus"),
+        (&sound, &["-c:a", "libopus"], "out.webm", 1, "opus"),
+        (
+            &sound,
+            &["-map", "0", "-c:v", "copy", "-c:a", "libopus"],
+            "out.mkv",
+            1,
+            "opus",
+        ),
+        (
+            &sound,
+            &["-map", "0:a", "-c:a", "libopus"],
+            "out.mkv",
+            0,
+            "opus",
+        ),
+        (
+            &video,
+            &[&x264[..], &["copy"]].concat(),
+            "out.mkv",
+            2,
+            "h264,aac",
+        ),
+        (
+            &video,
+            &[&x264[..], &["libopus"]].concat(),
+            "out.mkv",
+            2,
+            "h264,opus",
+        ),
+        (
+            &video,
+            &["-c:v", "libx264", "-c:a", "copy"],
+            "out.mkv",
+            0,
+            "h264,aac",
+        ),
+        (&video, &ffv1, "out.mkv", 2, "ffv1"),
+    ] {
+        let output = dir.join(output);
+        let result = core(input, &output, &[args, &["-y"]].concat(), &ffmpeg, false);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{args:?}: {stderr}");
+        let warning = format!(
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} (png, 66x50, \
+             1100000 bytes) is not in the output: only a copy of every stream into Matroska \
+             keeps it\n"
+        );
+        assert_eq!(stderr, if stream == 0 { "" } else { &*warning }, "{args:?}");
+        let (streams, _) = streams_and_data(&ffprobe, &output);
+        let streams = streams.as_array().unwrap().iter();
+        let names: Vec<_> = streams.map(|s| s["codec_name"].as_str().unwrap()).collect();
+        assert_eq!(names.join(","), codecs, "{args:?}");
     }
 }
 
@@ -1138,15 +1299,20 @@ fn a_copy_names_a_cover_picture_that_cannot_be_read() {
         .args(["-frames:v", "1", "-y"])
         .arg(&picture));
     let input = dir.join("in.m4a");
-    for size in [2_000, 1_100_000] {
+    for (size, flat) in [(2_000, false), (1_100_000, false), (1_100_000, true)] {
         let mut data = std::fs::read(&picture).unwrap();
         data.resize(size.max(data.len()), 0);
         std::fs::write(dir.join("padded.jpg"), &data).unwrap();
         covered(&ffmpeg, &input, &[&dir.join("padded.jpg")]);
         let mut file = std::fs::read(&input).unwrap();
         let at = file.windows(64).rposition(|w| w == &data[..64]).unwrap();
-        // Its first segment is now a scan, which no frame header precedes.
-        file[at + 3] = 0xDA;
+        if flat {
+            let frame = file[at..].windows(4).position(|w| w == [0xFF, 0xC0, 0, 17]);
+            file[at + frame.unwrap() + 5..][..2].fill(0);
+        } else {
+            // Its first segment is now a scan, which no frame header precedes.
+            file[at + 3] = 0xDA;
+        }
         std::fs::write(&input, file).unwrap();
         let warning = format!(
             "coreav ffmpeg: warning: the cover picture in stream #0:1 ({} bytes) \

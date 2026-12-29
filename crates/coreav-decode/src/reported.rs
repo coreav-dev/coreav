@@ -151,6 +151,7 @@ mod tests {
             '\u{2069}',
             '\u{feff}',
             '\u{fffd}',
+            '\u{1d173}',
             '\u{e0041}',
         ] {
             assert_eq!(

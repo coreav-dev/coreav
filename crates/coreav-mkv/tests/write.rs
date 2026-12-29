@@ -683,9 +683,14 @@ fn a_still_image_does_not_hide_the_audio_from_the_index() {
     let packets = [packet(0, 0, true), audio(0), audio(3), audio(6), audio(12)];
     for (codec, times) in [
         (CodecId::Mjpeg, &[0, 6007, 12_007][..]),
+        (CodecId::Png, &[0, 6007, 12_007]),
         (CodecId::Vp9, &[0]),
     ] {
-        let data = output(&[video(codec), opus()], &packets, Options::default());
+        let mut image = video(codec);
+        if codec == CodecId::Png {
+            image.private = [&[40, 0, 0, 0][..], &[0; 12], b"MPNG", &[0; 20]].concat();
+        }
+        let data = output(&[image, opus()], &packets, Options::default());
         let limits = Limits::default();
         let segment = probe(SliceSource::new(&data), &limits, &Allowlist::any()).unwrap();
         let index = segment.index(SliceSource::new(&data), &limits).unwrap();
