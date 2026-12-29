@@ -11,6 +11,11 @@ three x264 anchors given the same raw samples:
     medium       medium preset at CRF Q with every other default
     medium-psnr  medium preset with PSNR tuning at CRF Q
 
+The native encoder runs twice, at CRF Q and at fixed QP Q. CRF is what a
+command without a rate option uses, so it is compared with the two medium
+anchors, CRF on both sides, and those are the headline figures. The arm at
+fixed QP is compared with all three; only `matched` uses a fixed QP as well.
+
 --gop selects the IDR interval basis. `default` (the default) codes the
 native encoder with the interval `coreav ffmpeg` uses without -g, libx264's
 250, and leaves x264's keyint at its default, 250. `32` codes both with an
@@ -27,7 +32,8 @@ is measured at every step as well.
     check-result RESULTS --expected-candidate SHA
 
 `measure` expects `native-candidate` (and `native-baseline` with --baseline),
-`x264`, `ffmpeg` and `ffprobe` in --bin. Every native stream is decoded by the
+`x264`, `ffmpeg` and `ffprobe` in --bin. A baseline whose driver takes no CRF
+runs at fixed QP only. Every native stream is decoded by the
 pinned FFmpeg without pixel-format conversion and must equal the encoder's
 reconstruction, and the stream must not depend on the worker count; a failure
 stops the run. Every call starts with its outputs removed and must write them. Quality uses QP or
@@ -80,10 +86,12 @@ QUALITY_QPS = tuple(int(q) for q in quantizer.QPS)
 TIMING_QPS = (22, 28)
 THREADS = ('1', 'default')
 ANCHORS = ('matched', 'medium', 'medium-psnr')
+CRF_ANCHORS = ('medium', 'medium-psnr')
 SPEED_ANCHOR = 'medium'
 BD_ANCHOR = 'medium-psnr'
 AVX2_ONLY = 'MMX2,SSE2Fast,SSSE3,SSE4.2,AVX,FMA3,BMI2,AVX2'
 TIMED_X264 = ('matched', 'medium', 'medium-psnr', 'matched-avx2', 'medium-avx2')
+PROFILED_X264 = ('matched', 'medium')
 RETAINED = 5
 # The RECON of a native call that nothing checks: the driver then neither asks
 # the encoder for its reconstruction nor writes it.
@@ -115,7 +123,8 @@ def command(bins, arm, label, q, threads, source, stream, recon, gop):
     """The process for one call; one-thread calls are pinned to CPU 0."""
     _, _, w, h, _ = INPUTS[label]
     if arm.startswith('native-'):
-        argv = [str(bins / arm), str(w), str(h), str(q), str(FRAMES), str(source), str(stream), str(recon),
+        driver = arm.removesuffix('-crf')
+        argv = [str(bins / driver), str(w), str(h), str(q) if arm == driver else f'crf:{q}', str(FRAMES), str(source), str(stream), str(recon),
                 str(GOPS[gop][0]), '1' if threads == '1' else '0']
     else:
         anchor = arm.removeprefix('x264-').removesuffix('-avx2')
@@ -126,6 +135,11 @@ def command(bins, arm, label, q, threads, source, stream, recon, gop):
                  '--colorprim', 'bt709', '--transfer', 'bt709', '--colormatrix', 'bt709', '--frames', str(FRAMES),
                  '--no-progress', '-o', str(stream), str(source)]
     return (['taskset', '-c', '0'] if threads == '1' else []) + argv
+
+
+def takes_crf(driver):
+    """Whether a native driver's usage line, printed for a call without arguments, names CRF."""
+    return 'crf:' in subprocess.run([str(driver)], capture_output=True, text=True, timeout=60).stderr
 
 
 def decode_command(ffmpeg, stream, decoded):
@@ -306,7 +320,7 @@ def profile(bins, work, natives, out, cells, calls, gop):
     for label in INPUTS:
         source = work / f'{label}.yuv'
         for q in TIMING_QPS:
-            for arm in [*natives, 'x264-matched', 'x264-medium']:
+            for arm in [*natives, *(f'x264-{a}' for a in PROFILED_X264)]:
                 keep = arm.startswith('native-')
                 argv = command(bins, arm if keep else f'{arm}-avx2', label, q, '1', source, stream, UNREAD, gop)[3:]
                 record = reports / f'{arm}-{label}-{q}.callgrind'
@@ -338,7 +352,12 @@ def measure(args):
     for sha in [args.candidate, args.baseline]:
         if sha is not None and not SHA.fullmatch(sha):
             raise SystemExit('commit identities must be full lowercase SHA-1 values')
-    natives = ['native-candidate'] + (['native-baseline'] if args.baseline else [])
+    if not takes_crf(args.bin / 'native-candidate'):
+        raise SystemExit('the candidate has a driver without CRF')
+    natives = ['native-candidate-crf', 'native-candidate']
+    if args.baseline:
+        natives += ['native-baseline-crf'] if takes_crf(args.bin / 'native-baseline') else []
+        natives += ['native-baseline']
     args.out.mkdir(parents=True, exist_ok=True)
     version = subprocess.run([str(args.bin / 'x264'), '--version'], capture_output=True, text=True, check=True).stdout
     results = dict(method='docs/design/h264-encoder-redesign.md', candidate=args.candidate, baseline=args.baseline,
@@ -385,53 +404,80 @@ def bd(cells, reference, candidate, threads, label, plane):
         return None
 
 
+def require(kind, found, wanted):
+    missing = [key for key in wanted if key not in found]
+    if missing:
+        more = f' ({len(missing)} cells missing)' if len(missing) > 1 else ''
+        raise RuntimeError(f"no {kind} result for {' '.join(map(str, missing[0]))}{more}")
+
+
+def compare(results, candidate, others):
+    """BD-rate, whole-call time and instructions of one native arm against the other arms.
+
+    A missing arm or cell stops the summary, because a mean over the others would hide it.
+    """
+    cells, arms = results['quality'], [candidate, *others]
+    require('quality', {(c['arm'], c['input'], c['q'], c['threads']) for c in cells},
+            [(arm, label, q, threads) for arm in arms if not arm.endswith('-avx2')
+             for label in INPUTS for q in QUALITY_QPS for threads in THREADS])
+    out = dict(bd_rate={}, speed={}, instructions={})
+    for arm in others:
+        if arm.endswith('-avx2'):
+            continue
+        for threads in THREADS if arm.startswith('x264-') else ('1',):
+            rows = {label: {plane: bd(cells, arm, candidate, threads, label, plane)
+                            for plane in quantizer.PLANES} for label in INPUTS}
+            rows['mean'] = {plane: statistics.mean(rows[label][plane] for label in INPUTS)
+                            if all(rows[label][plane] is not None for label in INPUTS) else None
+                            for plane in quantizer.PLANES}
+            out['bd_rate'][f'{arm}@{threads}'] = rows
+    retained = {}
+    for call in results['timing']:
+        if not call['warmup']:
+            retained.setdefault((call['arm'], call['input'], call['q'], call['threads']), []).append(call['wall'])
+    require('timing', retained, [(arm, label, q, threads) for arm in arms for label in INPUTS for q in TIMING_QPS for threads in THREADS])
+    for threads in THREADS:
+        for arm in sorted(others):
+            walls = [statistics.median(retained[(candidate, label, q, threads)]) / statistics.median(retained[(arm, label, q, threads)])
+                     for label in INPUTS for q in TIMING_QPS]
+            out['speed'][f'{arm}@{threads}'] = dict(wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
+    if 'instructions' in results:
+        counts = {(r['arm'], r['input'], r['q']): r['instructions'] for r in results['instructions']}
+        profiled = [arm for arm in others if arm.startswith('native-') or arm.removeprefix('x264-') in PROFILED_X264]
+        require('instruction', counts, [(arm, label, q) for arm in [candidate, *profiled] for label in INPUTS for q in TIMING_QPS])
+        for arm in sorted(profiled):
+            out['instructions'][arm] = statistics.mean(
+                counts[(candidate, label, q)] / counts[(arm, label, q)] for label in INPUTS for q in TIMING_QPS)
+    return out
+
+
 def summarize(results):
-    cells = results['quality']
+    """The comparison with CRF on both sides, and under `fixed_qp` the native encoder at fixed QP."""
+    def anchors(names):
+        return [f'x264-{name}' for name in names] + [f'x264-{name}-avx2' for name in names if f'{name}-avx2' in TIMED_X264]
+    measured = {c['arm'] for c in results['quality']} | {c['arm'] for c in results['timing']}
     summary = dict(candidate=results['candidate'], baseline=results['baseline'], host=results['host'],
-                   gop=results['gop'], speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR, bd_rate={}, speed={},
-                   instructions={}, x264_i_pictures={})
-    for c in cells:
+                   gop=results['gop'], speed_anchor=SPEED_ANCHOR, bd_anchor=BD_ANCHOR,
+                   **compare(results, 'native-candidate-crf',
+                             anchors(CRF_ANCHORS) + (['native-baseline-crf'] if 'native-baseline-crf' in measured else [])),
+                   fixed_qp=compare(results, 'native-candidate',
+                                    anchors(ANCHORS) + (['native-baseline'] if results['baseline'] else [])),
+                   x264_i_pictures={})
+    for c in results['quality']:
         if 'i_positions' in c:
             positions = summary['x264_i_pictures'].setdefault(c['arm'], {}).setdefault(c['input'], [])
             if c['i_positions'] not in positions:
                 positions.append(c['i_positions'])
                 positions.sort()
-    references = [(f'x264-{a}', threads) for a in ANCHORS for threads in THREADS]
-    if results.get('baseline'):
-        references.append(('native-baseline', '1'))
-    for reference, threads in references:
-        rows = {label: {plane: bd(cells, reference, 'native-candidate', threads, label, plane)
-                        for plane in quantizer.PLANES} for label in INPUTS}
-        rows['mean'] = {plane: statistics.mean(rows[label][plane] for label in INPUTS)
-                        if all(rows[label][plane] is not None for label in INPUTS) else None
-                        for plane in quantizer.PLANES}
-        summary['bd_rate'][f'{reference}@{threads}'] = rows
-    retained = {}
-    for call in results['timing']:
-        if not call['warmup']:
-            retained.setdefault((call['input'], call['q'], call['threads'], call['arm']), []).append(call)
-    arms = sorted({key[3] for key in retained} - {'native-candidate'})
-    for threads in THREADS:
-        for arm in arms:
-            walls = []
-            for label in INPUTS:
-                for q in TIMING_QPS:
-                    native = retained[(label, q, threads, 'native-candidate')]
-                    other = retained.get((label, q, threads, arm))
-                    if not other:
-                        continue
-                    walls.append(statistics.median(c['wall'] for c in native) / statistics.median(c['wall'] for c in other))
-            if walls:
-                summary['speed'][f'{arm}@{threads}'] = dict(
-                    wall=statistics.mean(walls), wall_range=[min(walls), max(walls)], cells=len(walls))
-    counts = {(r['input'], r['q'], r['arm']): r['instructions'] for r in results.get('instructions', [])}
-    for arm in sorted({k[2] for k in counts} - {'native-candidate'}):
-        ratios = [counts[(label, q, 'native-candidate')] / counts[(label, q, arm)]
-                  for label in INPUTS for q in TIMING_QPS if (label, q, arm) in counts]
-        summary['instructions'][arm] = statistics.mean(ratios)
     summary['x264_timing_stream_mismatches'] = sum(
         not c['stream_matches'] for c in results['timing'] if c['arm'].startswith('x264-'))
     return summary
+
+
+def rate_modes(native, arm):
+    """How the native arm and the arm it is compared with choose their quantizers."""
+    other = 'CRF' if arm.startswith(('x264-medium', 'native-baseline-crf')) else 'fixed QP'
+    return f'{native} / {other}'
 
 
 def markdown(summary):
@@ -441,20 +487,26 @@ def markdown(summary):
     lines = [f"# H.264 encoder against x264 at `{summary['candidate']}`", '',
              f"Host: {summary['host']['cpu']}, {summary['host']['logical_cpus']} logical CPUs.", '',
              f"IDR interval: native {native}, x264 medium anchors {keyint or 'default (250)'}, matched {native}.", '',
-             f"## Speed (native time / x264 time; the target anchor is `{summary['speed_anchor']}`)", '',
-             '| Against | Threads | Whole call | Range |', '|---|---|---:|---|']
-    for key, row in summary['speed'].items():
-        arm, threads = key.split('@')
-        lines.append(f"| {arm} | {threads} | {number(row['wall'], False)} | "
-                     f"{row['wall_range'][0]:.2f} to {row['wall_range'][1]:.2f} |")
-    if summary['instructions']:
-        lines += ['', '## Instructions (native / other, one thread, x264 capped at AVX2)', '', '| Against | Ratio |', '|---|---:|']
-        lines += [f'| {arm} | {ratio:.3f} |' for arm, ratio in summary['instructions'].items()]
-    lines += ['', f"## BD-rate of the native encoder, percent (the target anchor is `{summary['bd_anchor']}`)", '',
-              '| Against | Input | Y | U | V | Weighted |', '|---|---|---:|---:|---:|---:|']
-    for key, rows in summary['bd_rate'].items():
-        for label, row in rows.items():
-            lines.append(f'| {key} | {label} | ' + ' | '.join(number(row[p]) for p in quantizer.PLANES) + ' |')
+             f"## Speed (native time / x264 time; the target is `{summary['speed_anchor']}`, CRF on both sides)", '',
+             '| Against | Threads | Whole call | Range | Rate modes (native / other) |', '|---|---|---:|---|---|']
+    sides = [('CRF', summary), ('fixed QP', summary['fixed_qp'])]
+    for native_rate, side in sides:
+        for key, row in side['speed'].items():
+            arm, threads = key.split('@')
+            lines.append(f"| {arm} | {threads} | {number(row['wall'], False)} | {row['wall_range'][0]:.2f} to "
+                         f"{row['wall_range'][1]:.2f} | {rate_modes(native_rate, arm)} |")
+    if summary['instructions'] or summary['fixed_qp']['instructions']:
+        lines += ['', '## Instructions (native / other, one thread, x264 capped at AVX2)', '',
+                  '| Against | Ratio | Rate modes (native / other) |', '|---|---:|---|']
+        lines += [f'| {arm} | {ratio:.3f} | {rate_modes(native_rate, arm)} |'
+                  for native_rate, side in sides for arm, ratio in side['instructions'].items()]
+    lines += ['', f"## BD-rate of the native encoder, percent (the target is `{summary['bd_anchor']}`, CRF on both sides)", '',
+              '| Against | Input | Y | U | V | Weighted | Rate modes (native / other) |', '|---|---|---:|---:|---:|---:|---|']
+    for native_rate, side in sides:
+        for key, rows in side['bd_rate'].items():
+            for label, row in rows.items():
+                lines.append(f'| {key} | {label} | ' + ' | '.join(number(row[p]) for p in quantizer.PLANES)
+                             + f' | {rate_modes(native_rate, key)} |')
     lines += ['', '## Presented positions of x264 I pictures (each input; distinct sets over its quality points and threads)', '',
               '| Anchor | ' + ' | '.join(INPUTS) + ' |', '|---|' + '---:|' * len(INPUTS)]
     for arm, rows in summary['x264_i_pictures'].items():

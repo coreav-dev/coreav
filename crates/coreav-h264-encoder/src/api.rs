@@ -255,6 +255,7 @@ impl<'a> Plane<'a> {
             height,
         })
     }
+    #[cfg(test)]
     pub(crate) fn sample(self, x: usize, y: usize) -> Result<u8> {
         self.bytes
             .get(y.min(self.height - 1) * self.stride + x.min(self.width - 1))
@@ -338,6 +339,8 @@ struct Held {
     costs: Costs,
     /// The QP offset of a flash coded as the long-term reference picture.
     kept: Option<i8>,
+    /// What a CRF quantizes this picture by, measured when it arrives.
+    activity: Option<u64>,
 }
 
 impl Held {
@@ -364,6 +367,7 @@ impl Held {
             forward: duplicate(&self.forward)?,
             costs: self.costs,
             kept: self.kept,
+            activity: self.activity,
         })
     }
 }
@@ -615,6 +619,10 @@ impl Encoder {
                 self.follow(current)?;
             }
         }
+        current.activity = match self.settings.rate_mode {
+            RateMode::Crf(_) => Some(crate::rate::activity(picture.y)?),
+            RateMode::FixedQp(_) => None,
+        };
         if !self.lit.is_empty() {
             if current.change() != Change::Large {
                 let kept = self.attempt(|copy| {
@@ -1497,8 +1505,9 @@ impl Encoder {
         }
         let order = |i: u64| u32::try_from(i % interval).map_err(|_| Error::Internal);
         let mode = self.settings.rate_mode;
-        let picture_qp = |luma: Plane<'_>, intra, offset| {
-            crate::rate::picture_qp(mode, luma, intra, offset).map(|qp| (qp + extra).min(51))
+        let picture_qp = |picture: &Held, intra, offset| {
+            crate::rate::picture_qp(mode, picture.activity, intra, offset)
+                .map(|qp| (qp + extra).min(51))
         };
         let mut units = Vec::new();
         units
@@ -1565,7 +1574,7 @@ impl Encoder {
             frame_num,
             order: order(index)?,
             qp: picture_qp(
-                anchor.y,
+                look,
                 interval == 1 || (idr && compact),
                 if idr && interval > 1 && !compact {
                     crate::rate::I_QP_OFFSET
@@ -1633,7 +1642,7 @@ impl Encoder {
             let first = index - 3;
             let outer = (frame_num + 1) % 16;
             let b_slice =
-                |reference: bool, presentation: u64, input: Picture<'_>| -> Result<syntax::Slice> {
+                |reference: bool, presentation: u64, picture: &Held| -> Result<syntax::Slice> {
                     Ok(syntax::Slice {
                         idr: false,
                         b: true,
@@ -1647,7 +1656,7 @@ impl Encoder {
                         frame_num: if reference { frame_num } else { outer },
                         order: order(presentation)?,
                         qp: picture_qp(
-                            input.y,
+                            picture,
                             false,
                             if reference {
                                 crate::rate::MIDDLE_QP_OFFSET.max(offset)
@@ -1666,7 +1675,7 @@ impl Encoder {
                 self,
                 codec::Job {
                     input,
-                    slice: b_slice(true, first + 1, input)?,
+                    slice: b_slice(true, first + 1, centre)?,
                     refs: [&before_list[..], &after_list[..]],
                     distances: [1; REFERENCES],
                     colocated: &motion,
@@ -1706,7 +1715,7 @@ impl Encoder {
                 let input = self.view(picture)?;
                 jobs.push(codec::Job {
                     input,
-                    slice: b_slice(false, presentation, input)?,
+                    slice: b_slice(false, presentation, picture)?,
                     refs,
                     distances: [1; REFERENCES],
                     colocated,
@@ -1783,7 +1792,7 @@ impl Encoder {
                         id: self.next_idr_id,
                         frame_num,
                         order: order(presentation)?,
-                        qp: picture_qp(input.y, false, crate::rate::B_QP_OFFSET.max(offset))?,
+                        qp: picture_qp(held, false, crate::rate::B_QP_OFFSET.max(offset))?,
                         compact,
                         brightness,
                         eight,
