@@ -2623,19 +2623,21 @@ mod tests {
         }
     }
 
-    /// The error of a session whose encoder runs `script`. `sink` takes its
-    /// output once the encoder has ended if `late`, else at once, and the caller
-    /// asks once the sink is done and the limit has passed.
+    /// The error of a session whose encoder runs `script` once it has the first
+    /// byte of its input. `sink` takes its output once the encoder has ended if
+    /// `late`, else at once, and the caller asks once the sink is done and the
+    /// limit has passed.
     #[cfg(unix)]
     fn ends(script: &str, late: bool, sink: fn(&TimeLimit) -> Result<bool, Error>) -> Error {
         let program = Path::new("/bin/sh");
+        let waits = format!("head -c 1 >/dev/null; {script}");
         let limit = TimeLimit::progress(Duration::from_secs(1)).unwrap();
         let clock = limit.clone();
         let (go, wait) = mpsc::channel::<()>();
         let mut process = Process::spawn(
             "a stand-in",
             "blocks",
-            exec::direct_command(program, &["-c".into(), script.into()]),
+            exec::direct_command(program, &["-c".into(), waits.into()]),
             program,
             limit.clone(),
             move |_: &[u8]| {
