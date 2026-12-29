@@ -461,7 +461,60 @@ fn chapters_change_neither_the_program_nor_the_media() {
             }
         }
     }
+
+    // Copies of a file with the iTunes gapless tag have two possible starts,
+    // and neither is taken where the chapters would be others.
+    for (title, native) in [(*b"four", true), (*b"\xfe\xff\0A", false)] {
+        std::fs::write(
+            dir.join("four.txt"),
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=900\ntitle=four\n",
+        )
+        .unwrap();
+        ffmpeg(
+            "-i both.mp4 -i four.txt -map 0 -c copy -use_editlist 0 \
+             -movflags disable_chpl -map_chapters 1 -y with.mp4",
+        );
+        add_gapless_tag(&dir.join("with.mp4"));
+        let mut bytes = std::fs::read(dir.join("with.mp4")).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"four").unwrap();
+        bytes[at..at + 4].copy_from_slice(&title);
+        std::fs::write(dir.join("with.mp4"), bytes).unwrap();
+        let reason = refusal("-i with.mp4 -map 0:v -c copy with_out.mp4");
+        assert_eq!(reason.is_none(), native, "{reason:?}");
+        assert!(reason.is_none_or(|r| r.contains("titles or an order")));
+        if native {
+            ffmpeg("-i with.mp4 -map 0:v -c copy -y theirs.mp4");
+            let entries = "stream=codec_type,start_time";
+            assert_eq!(media(entries, "with_out.mp4"), media(entries, "theirs.mp4"));
+        }
+    }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Adds the iTunes tag for the priming of its sound to a file that ends with
+/// its `moov` box.
+fn add_gapless_tag(path: &Path) {
+    let boxed = |kind: &[u8], payload: &[u8]| {
+        let size = u32::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        [&size[..], kind, payload].concat()
+    };
+    let text = b" 00000000 00000400 00000000 0000000000017700";
+    let item = [
+        boxed(b"mean", b"\0\0\0\0com.apple.iTunes"),
+        boxed(b"name", b"\0\0\0\0iTunSMPB"),
+        boxed(b"data", &[&b"\0\0\0\x01\0\0\0\0"[..], text].concat()),
+    ];
+    let item = boxed(b"----", &item.concat());
+    let mut bytes = std::fs::read(path).unwrap();
+    for kind in [b"moov", b"udta", b"meta", b"ilst"] {
+        let at = bytes.windows(4).rposition(|w| w == kind).unwrap() - 4;
+        let size = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(at + size as usize, bytes.len(), "{kind:?}");
+        let size = size + u32::try_from(item.len()).unwrap();
+        bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    bytes.extend(item);
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// Moves the start of the first track's last edit into a frame.

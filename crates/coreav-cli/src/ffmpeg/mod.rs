@@ -3626,6 +3626,17 @@ fn plan_admitted(
             Ok((Job::AudioClip(clip, Some(counted), chapters), None))
         }
         Ok(job) if job.copies() => {
+            // A late copy refused for its chapters is not made from another start.
+            let moves = matches!(
+                &job,
+                Job::Remux {
+                    origin: Some(_),
+                    ..
+                }
+            );
+            if stated.is_err() && (moves || reports.len() > 1) {
+                chapters_kept_late(reports)?;
+            }
             let corrected = stated.ok().filter(|other| *other != job);
             Ok((job, corrected))
         }
