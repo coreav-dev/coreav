@@ -26,6 +26,10 @@ pub struct SampleStart {
     /// An H.264 or HEVC message asks to turn or mirror the picture for
     /// display (ITU-T H.264 D.1.27, ITU-T H.265 D.2.17).
     pub turned: bool,
+    /// An H.264 or HEVC message says that decoding from here gives right
+    /// pictures only some pictures later (ITU-T H.264 D.2.8, ITU-T H.265
+    /// D.3.8, a recovery point).
+    pub gradual: bool,
     /// Several parameter sets state different things, so that `size`,
     /// `samples` and `color` are unknown.
     pub disagrees: bool,
@@ -104,6 +108,7 @@ const CUT: SampleStart = SampleStart {
     samples: None,
     color: None,
     turned: false,
+    gradual: false,
     disagrees: false,
     cut: true,
 };
@@ -150,7 +155,9 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
             Some(Unit::Sequence(read)) => sequences.push(read(unit)),
             Some(Unit::Messages(header)) => {
                 let messages = unit.get(header..).unwrap_or_default();
-                start.turned |= with_parameter_set_rbsp(messages, turns);
+                let (turned, gradual) = with_parameter_set_rbsp(messages, asked);
+                start.turned |= turned;
+                start.gradual |= gradual;
             }
         }
         let Some(after) = after else { break };
@@ -182,24 +189,30 @@ fn next_unit(data: &[u8], length_size: Option<u8>) -> Option<(&[u8], Option<&[u8
 }
 
 /// Whether supplemental enhancement information holds a display orientation
-/// message (type 47) that doesn't cancel an earlier one.
-fn turns(messages: &[u8]) -> bool {
+/// message (type 47) that doesn't cancel an earlier one, and a recovery point
+/// message (type 6) that counts pictures up to the first right one. Both start
+/// with what decides it: a flag, and an Exp-Golomb code, whose first bit is 1
+/// only for 0.
+fn asked(messages: &[u8]) -> (bool, bool) {
+    let (mut turned, mut gradual) = (false, false);
     let mut at = 0usize;
     while messages.get(at).is_some_and(|b| *b != 0x80) {
         let Some(kind) = sei_value(messages, &mut at) else {
             break;
         };
-        if kind == 47 {
-            let body = sei_value(messages, &mut at).and_then(|_| messages.get(at));
-            return body.is_some_and(|flags| flags & 0x80 == 0);
-        }
-        let size = sei_value(messages, &mut at).and_then(|size| usize::try_from(size).ok());
-        let Some(next) = size.and_then(|size| at.checked_add(size)) else {
+        let Some(size) = sei_value(messages, &mut at) else {
+            break;
+        };
+        let clear = messages.get(at).is_some_and(|byte| byte & 0x80 == 0);
+        turned |= kind == 47 && clear;
+        gradual |= kind == 6 && clear;
+        let next = usize::try_from(size).ok().and_then(|n| at.checked_add(n));
+        let Some(next) = next else {
             break;
         };
         at = next;
     }
-    false
+    (turned, gradual)
 }
 
 /// AV1 specification 5.3 and 5.9.1: the sequence header, then the frame.
@@ -478,6 +491,27 @@ mod tests {
     }
 
     #[test]
+    fn a_recovery_point_counts_the_pictures_up_to_the_first_right_one() {
+        let gradual = |format, header: &[u8], message: &[u8], picture: &[u8]| {
+            let unit = [header, &[5, 2, 0xAA, 0xBB], message, &[0x80]].concat();
+            sample_start(format, &sized(&[&unit, picture])).gradual
+        };
+        let avc = FrameFormat::H264 { length_size: 4 };
+        let hevc = FrameFormat::Hevc { length_size: 4 };
+        for (format, header, picture) in [
+            (avc, &[0x06][..], &[0x41][..]),
+            (hevc, &[0x4E, 0x01], &[0x02, 0x01]),
+        ] {
+            let gradual = |message: &[u8]| gradual(format, header, message, picture);
+            // Exp-Golomb codes for 0 and for 24.
+            assert!(!gradual(&[6, 1, 0xC4]));
+            assert!(gradual(&[6, 2, 0x0C, 0xA0]));
+            assert!(!gradual(&[45, 2, 0x0C, 0xA0]));
+            assert!(!gradual(&[]));
+        }
+    }
+
+    #[test]
     fn a_display_orientation_turns_the_picture_unless_it_cancels() {
         let format = FrameFormat::H264 { length_size: 4 };
         let turned = |message: &[u8]| {
@@ -485,6 +519,7 @@ mod tests {
             sample_start(format, &sized(&[&unit, &[0x65]])).turned
         };
         assert!(turned(&[47, 3, 0x48, 0, 0x14]));
+        assert!(turned(&[6, 1, 0xc4, 47, 3, 0x48, 0, 0x14]));
         assert!(!turned(&[47, 1, 0x80]));
         assert!(!turned(&[45, 3, 0x48, 0, 0x14]));
         assert!(!turned(&[]));

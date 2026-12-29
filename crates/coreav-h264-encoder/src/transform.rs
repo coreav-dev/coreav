@@ -89,6 +89,14 @@ impl Forward {
     pub(crate) fn coefficients(&self) -> &[i32; 16] {
         &self.0
     }
+
+    pub(crate) const ZERO: Self = Self([0; 16]);
+
+    /// The coefficients of four blocks, to write.
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    pub(crate) fn rows(blocks: &mut [Self; 4]) -> [&mut [i32; 16]; 4] {
+        blocks.each_mut().map(|block| &mut block.0)
+    }
 }
 
 /// The largest sum of coefficient magnitudes for which every intermediate
@@ -366,40 +374,41 @@ pub(crate) fn forward(
     forward_scalar(source, predicted, at, stride)
 }
 
-/// The forward core transforms of the 4x4 blocks of the `W` by `W` area
-/// at `at` (`W` 8 or 16, with `N` its number of blocks), in raster order of
-/// the blocks.
-pub(crate) fn forward_blocks<const W: usize, const N: usize>(
+/// The forward core transforms of four 4x4 blocks into `out`: the band 16
+/// samples wide at `at` (`W` 16), or the 8 by 8 area there (`W` 8) in raster
+/// order.
+#[inline]
+pub(crate) fn forward_four<const W: usize>(
     source: &[u8],
     predicted: &[u8],
     at: usize,
     stride: usize,
-) -> Result<[Forward; N]> {
+    out: &mut [Forward; 4],
+) -> Result<()> {
     #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
     if let Some(simd) = crate::kernels::arithmetic() {
         return simd
-            .forward_blocks::<W, N>(source, predicted, at, stride)
-            .map(|blocks| blocks.map(Forward))
+            .forward_four::<W>(source, predicted, at, stride, out)
             .ok_or(Error::Internal);
     }
-    forward_blocks_scalar::<W, N>(source, predicted, at, stride)
+    forward_four_scalar::<W>(source, predicted, at, stride, out)
 }
 
-pub(crate) fn forward_blocks_scalar<const W: usize, const N: usize>(
+pub(crate) fn forward_four_scalar<const W: usize>(
     source: &[u8],
     predicted: &[u8],
     at: usize,
     stride: usize,
-) -> Result<[Forward; N]> {
-    if !matches!((W, N), (8, 4) | (16, 16)) || stride < W {
+    out: &mut [Forward; 4],
+) -> Result<()> {
+    if !matches!(W, 8 | 16) || stride < W {
         return Err(Error::Internal);
     }
-    let mut out = [Forward([0; 16]); N];
     for (b, block) in out.iter_mut().enumerate() {
-        let offset = at + (b / (W / 4)) * 4 * stride + (b % (W / 4)) * 4;
+        let offset = at + b / (W / 4) * 4 * stride + b % (W / 4) * 4;
         *block = forward_scalar(source, predicted, offset, stride)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn forward_scalar(
@@ -694,11 +703,17 @@ mod tests {
 
     #[test]
     fn block_forwards_match_one_block_at_a_time() -> Result<()> {
-        fn check<const W: usize, const N: usize>() -> Result<()> {
+        type Run = fn(&[u8], &[u8], usize, usize, &mut [Forward; 4]) -> Result<()>;
+        fn check<const W: usize>() -> Result<()> {
+            let rows = 64 / W;
+            let run = |four: Run, a: &[u8], b: &[u8], at, stride| {
+                let mut out = [Forward::ZERO; 4];
+                four(a, b, at, stride, &mut out).map(|()| out.map(|f| f.0))
+            };
             for stride in 0..40 {
                 for at in [0, 1, 7, 17] {
                     for pattern in 0..3 {
-                        let extent = at + (W - 1) * stride + W;
+                        let extent = at + (rows - 1) * stride + W;
                         let sample = |i: usize, k: usize| match pattern {
                             0 => (i * k + 37) as u8,
                             1 => 255 * (i % 2) as u8,
@@ -706,50 +721,38 @@ mod tests {
                         };
                         let a: Vec<_> = (0..extent).map(|i| sample(i, 171)).collect();
                         let b: Vec<_> = (0..extent).map(|i| sample(i + 1, 59)).collect();
-                        let values = |blocks: [Forward; N]| blocks.map(|f| f.0);
-                        let scalar = forward_blocks_scalar::<W, N>(&a, &b, at, stride).map(values);
-                        let blocks = forward_blocks::<W, N>(&a, &b, at, stride).map(values);
-                        if stride < W {
-                            assert_eq!(scalar.err(), Some(Error::Internal));
-                            assert_eq!(blocks.err(), Some(Error::Internal));
-                            continue;
+                        let short_a = a.get(..extent - 1).ok_or(Error::Internal)?;
+                        let short_b = b.get(..extent - 1).ok_or(Error::Internal)?;
+                        for four in [forward_four::<W> as Run, forward_four_scalar::<W>] {
+                            let blocks = run(four, &a, &b, at, stride);
+                            if stride < W {
+                                assert_eq!(blocks, Err(Error::Internal));
+                                continue;
+                            }
+                            for (k, block) in blocks?.iter().enumerate() {
+                                let offset = at + k / (W / 4) * 4 * stride + k % (W / 4) * 4;
+                                assert_eq!(
+                                    block,
+                                    forward_scalar(&a, &b, offset, stride)?.coefficients()
+                                );
+                            }
+                            assert_eq!(run(four, short_a, &b, at, stride), Err(Error::Internal));
+                            assert_eq!(run(four, &a, short_b, at, stride), Err(Error::Internal));
                         }
-                        let scalar = scalar?;
-                        assert_eq!(blocks?, scalar);
-                        for (k, block) in scalar.iter().enumerate() {
-                            let offset = at + k / (W / 4) * 4 * stride + k % (W / 4) * 4;
-                            assert_eq!(
-                                block,
-                                forward_scalar(&a, &b, offset, stride)?.coefficients()
-                            );
-                        }
-                        let short = a.get(..extent - 1).ok_or(Error::Internal)?;
-                        assert_eq!(
-                            forward_blocks::<W, N>(short, &b, at, stride)
-                                .map(values)
-                                .err(),
-                            Some(Error::Internal)
-                        );
-                        let short = b.get(..extent - 1).ok_or(Error::Internal)?;
-                        assert_eq!(
-                            forward_blocks::<W, N>(&a, short, at, stride)
-                                .map(values)
-                                .err(),
-                            Some(Error::Internal)
-                        );
                     }
                 }
             }
             Ok(())
         }
-        check::<8, 4>()?;
-        check::<16, 16>()?;
-        assert_eq!(
-            forward_blocks::<8, 16>(&[0; 256], &[0; 256], 0, 16)
-                .map(|blocks| blocks.map(|f| f.0))
-                .err(),
-            Some(Error::Internal)
-        );
+        check::<8>()?;
+        check::<16>()?;
+        for four in [forward_four::<4> as Run, forward_four_scalar::<4>] {
+            let mut out = [Forward::ZERO; 4];
+            assert_eq!(
+                four(&[0; 256], &[0; 256], 0, 16, &mut out),
+                Err(Error::Internal)
+            );
+        }
         Ok(())
     }
 

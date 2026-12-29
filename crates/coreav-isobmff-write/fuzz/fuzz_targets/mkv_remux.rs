@@ -127,6 +127,7 @@ fuzz_target!(|data: &[u8]| {
             OnUnsupported::Fail
         },
         drop_video: choice & 0x40 != 0,
+        ffmpeg_brands: choice & 0x20 != 0,
     };
     let mut out = Vec::new();
     let source = BufferedSource::new(SliceSource::new(&input));

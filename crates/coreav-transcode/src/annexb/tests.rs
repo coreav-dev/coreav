@@ -79,6 +79,8 @@ struct SpsSpec {
     frame_mbs_only: bool,
     crop: Option<[u64; 4]>,
     sar: Option<(u8, u16, u16)>,
+    /// With `sar`: num_units_in_tick, time_scale and fixed_frame_rate_flag.
+    timing: Option<(u32, u32, bool)>,
 }
 
 impl Default for SpsSpec {
@@ -98,6 +100,7 @@ impl Default for SpsSpec {
             frame_mbs_only: true,
             crop: None,
             sar: None,
+            timing: None,
         }
     }
 }
@@ -163,13 +166,16 @@ fn sps(s: &SpsSpec) -> Vec<u8> {
         if idc == 255 {
             w.u(16, u64::from(sw)).u(16, u64::from(sh));
         }
-        // The rest of the VUI, which the reader does not read.
         w.flag(false)
             .flag(false)
             .flag(false)
-            .flag(false)
-            .flag(false);
-        w.flag(false).flag(false).flag(false);
+            .flag(s.timing.is_some());
+        if let Some((units, scale, fixed)) = s.timing {
+            w.u(32, u64::from(units))
+                .u(32, u64::from(scale))
+                .flag(fixed);
+        }
+        w.flag(false).flag(false).flag(false).flag(false);
     }
     w.nal(0x67)
 }
@@ -1172,6 +1178,38 @@ fn aspect_location_counts_rbsp_bits_not_prevention_bytes() {
     assert!(sps_aspect_ratio_info(&nal[..4]).is_err());
     assert!(sps_aspect_ratio_info(&[0x68, 0]).is_err());
     assert!(sps_aspect_ratio_info(&vec![0x67; 65_536]).is_err());
+}
+
+#[test]
+fn only_the_fixed_frame_rate_flag_is_cleared() {
+    let mut lengths = std::collections::BTreeSet::new();
+    for shift in 0..32 {
+        for width_mbs in [4, 8, 16, 1 << 27] {
+            for sar in [(1, 1, 1), (255, 1, 256)] {
+                let with = |timing| {
+                    sps(&SpsSpec {
+                        width_mbs,
+                        sar: Some(sar),
+                        timing,
+                        ..SpsSpec::default()
+                    })
+                };
+                let fixed = with(Some((1, 1 << shift, true)));
+                let free = with(Some((1, 1 << shift, false)));
+                assert_ne!(fixed, free);
+                assert_eq!(without_fixed_frame_rate(&fixed).unwrap(), free);
+                assert_eq!(without_fixed_frame_rate(&free).unwrap(), free);
+                lengths.insert(free.len() - fixed.len());
+                let none = with(None);
+                assert_eq!(without_fixed_frame_rate(&none).unwrap(), none);
+            }
+        }
+    }
+    // In some of them the cleared bit needs another prevention byte.
+    assert_eq!(lengths.into_iter().collect::<Vec<_>>(), [0, 1]);
+    let plain = sps(&SpsSpec::default());
+    assert_eq!(without_fixed_frame_rate(&plain).unwrap(), plain);
+    assert!(without_fixed_frame_rate(&plain[..4]).is_err());
 }
 
 /// The `avcC` record and the samples, with 4-byte lengths, of a stream of

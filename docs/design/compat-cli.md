@@ -1495,7 +1495,14 @@ the video starts. Where CoreAV would refuse such a range, it counts from the
 first audio or video instead. An input
 `-ss` moves the output's time 0 to it, so an output `-to` counts from there;
 an input `-t` or `-to` stops reading the input; an output `-t` counts from
-the output `-ss`; `-t` wins over `-to` given with it. Minutes and seconds of
+the output `-ss`; `-t` wins over `-to` given with it. Without a `-t`, a `-to`
+no later than the `-ss` for the same file (0 when there is none) is a usage
+error, as in `ffmpeg` (black box), after both times are cut to whole
+microseconds. It is found while the command line is read, before a file is
+opened or a fallback runs, so no output is touched; `ffmpeg` has emptied the
+outputs before the one it refuses. Two cases still go on to the fallback: an
+option or a time that CoreAV does not read, and an earlier output that exists
+without `-y`, where `ffmpeg` stops with success. Minutes and seconds of
 `[HH:]MM:SS` are below 60, or the command is a usage error, as in `ffmpeg`.
 The clip starts at the keyframe at or before the start, as `coreav clip` does, with an
 edit list that presents from the start. `ffmpeg`'s output seeking with `-c

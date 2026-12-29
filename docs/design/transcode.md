@@ -337,9 +337,12 @@ same rule (`decode.md`, "The FFmpeg fallback").
     7.3 frames a second FFmpeg found 175/12, and 17 of 43 pictures differed
     from the baseline's. A rate with a term above 30,000 is not named, as
     FFmpeg does not find it again from the duration (60000/1001 became
-    19001/317, and it finds that one from the times). Other streams name
-    none: FFmpeg times the frames by a rate it is told, which changed the
-    encode of frames at irregular times. On
+    19001/317, and it finds that one from the times). Unevenly spaced
+    frames of a Matroska source ("Matroska sources at FFmpeg's rate") name
+    the source's rate, whatever its terms: from the times of some sources
+    FFmpeg found another one, and the pictures differed with `-crf` and
+    `-b:v`. Other streams name none: FFmpeg times the frames by a rate it is
+    told, which changed the encode of frames at irregular times. On
     `vfr.mp4` the H.264 stream is then byte for byte the baseline's
     (`ffmpeg -noautorotate -i vfr.mp4 -map 0:0 -c:v libx264 -preset
     veryfast -crf 23 -fps_mode passthrough`), and x264's decodes to the
@@ -1770,9 +1773,8 @@ the stream's. The other size that `coreav ffprobe` reports counts only if the
 first frame decodes to it. Otherwise the command reaches fallback before
 anything is encoded. Implicit
 `-vf scale`, `-filter:v scale`, resizing `-s` and `-b:v` still refuse and reach
-fallback: the existing scaler and bitrate encoder path do not produce
-frame-identical output to the pinned FFmpeg. Explicit libx264 commands keep
-their previous behavior; scaling and bitrate parity are not extended here.
+fallback. The existing scaler does not produce frame-identical output to the
+pinned FFmpeg. Explicit libx264 commands keep their previous behavior.
 An ignored `-q:v` needs no explicit encoder name when the effective video
 encoder is libx264.
 
@@ -1807,6 +1809,71 @@ unmatched choices. This does not add bitrate metadata overrides for copied
 audio; those declarations can differ from the pinned FFmpeg. Other encoder
 options retain their existing gates.
 
+### Bit rates as FFmpeg spends them
+
+With `-b:v`, x264's rate control chooses each frame's quality from the bits
+spent so far, so a small difference at the start changes every picture. Two
+things differ between an FFmpeg encode to a file and the encoder commands of
+"The encoder program":
+
+- **The parameter sets.** FFmpeg's MP4, Matroska, FLV and HLS outputs count no
+  parameter sets as spent. In a raw stream they are part of the first picture
+  and are counted.
+- **The frame rate.** x264 takes 25 frames a second when it reads times from a
+  file (`--tcfile-in`), whatever the times are. A 4-second source at 7.3
+  frames a second got a third of FFmpeg's bytes.
+
+`Constraints::ffmpeg_bitrate`, which every libx264 encode of `coreav ffmpeg`
+sets, changes the commands for `RateControl::Bitrate`:
+
+- x264 writes Matroska (`--muxer mkv`), where the parameter sets stand in the
+  track's `CodecPrivate`. `x264mkv::Reader` turns the output into the Annex B
+  stream that the rest of the pipeline reads. It keeps one element at a time,
+  of at most twice a raw frame and 1 MiB. x264's FLV output is no choice: it
+  is broken, without an error, when a picture passes 16 MiB.
+- x264 gets the source's rate (`--fps`) in place of the times when every frame
+  is less than half a frame from its place at that rate, as times rounded to
+  milliseconds are.
+- With `--fps`, x264 sets `fixed_frame_rate_flag` in the SPS, also where the
+  written times are not even, which H.264 E.2.1 does not allow. FFmpeg's
+  libx264 never sets it. The reader clears the bit and keeps every other one;
+  an SPS that cannot be read is an encoder error. Encodes of raw RGB always
+  give x264 a rate, so x264 writes Matroska for them with every rate control.
+- FFmpeg gets `-flags:v +global_header`, and `-bsf:v
+  dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
+
+The pictures are then FFmpeg's for evenly spaced frames with either encoder
+program. With FFmpeg as the encoder they also are for frames left out of an
+even grid.
+
+**Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
+random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
+MP4 with `-fps_mode passthrough`, 12 are equal. The sizes differ by 9.5% to
+24% on average; before this section's changes it was 15% to 44%.
+
+**Known limit:** with the x264 program, unevenly spaced frames still differ in
+most files whose rate is not 25. The program has no option that states a rate
+beside a file of times, and it takes only whole kilobits, so scaling the times
+is no way around it. Such frames come from `-fps_mode passthrough`, or from a
+Matroska source with gaps and no `-r`; an even one can also get a gap after
+its first frame from `-ss`. Another case is a clip of two frames 0.011 ms
+apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
+
+**Known limit:** the SPS of uneven frames can state another
+`num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
+other motion vector limits and another `constraint_set3_flag`. Of 120 such
+encodes with the x264 program, 12 have FFmpeg's parameter sets, 56 differ in
+the two timing fields only and 52 in the level. With FFmpeg as the encoder all
+120 are equal, but for other uneven sources the same fields can differ.
+
+The x264 program and the libx264 inside FFmpeg can also code a short stream
+differently from each other on some machines, although both are one version and
+get the same settings. This was seen with MB-tree, which the presets
+`ultrafast` and `superfast` leave out, so the test of the x264 program uses
+these two.
+
+`coreav transcode --bitrate` and the native H.264 encoder are unchanged.
+
 ### Matroska sources at FFmpeg's rate
 
 Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
@@ -1821,8 +1888,8 @@ rate" in [`frame-output.md`](frame-output.md)):
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
-  next free number is left out. Only with `-r` is a frame written again to fill
-  numbers.
+  next free number is left out. Only with `-r` and for HLS output is a frame
+  written again to fill numbers.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
@@ -1874,7 +1941,15 @@ Differences from the pinned FFmpeg that remain:
 
 - FFmpeg drops the only frame of some one-frame files whose times are far from
   the file's start. CoreAV keeps it.
-- A Matroska output of one or two frames can be read back with another rate.
+- Where a file has only one or two frames and its sound starts after them,
+  FFmpeg can take the start of the sound for the start of the file and write
+  no video. CoreAV writes the frames.
+- A Matroska output of one or two frames can be read back with another rate, and
+  so with another duration of its first frame. The sources found state 5 frames
+  a second.
+- FFmpeg writes the length of each stream of a Matroska output as a `DURATION`
+  tag. CoreAV doesn't. The packets, their times and the length of the file are
+  the same.
 - Copied AAC keeps its last frame whole in MP4. FFmpeg cuts the frame to the
   time that Matroska states, so its file can be up to one frame shorter.
 - Where a file ends in the middle of a copied sound packet, FFmpeg's Matroska
@@ -1915,10 +1990,7 @@ decoded samples differ by up to 78, and those of FFmpeg's Linux and macOS
 builds by up to 80 from each other. In a sweep of other options it is up to
 87 at CRF 51 and up to 167 for noise with `-b:v 300k`. x264 can also choose
 other picture types. Given CoreAV's converted frames, the pinned FFmpeg
-gives the same packets and pictures, except with `-b:v`. There the packets
-have the same times and the pictures differ. One cause is that x264's rate
-control counts the parameter sets that CoreAV has it write into the stream;
-an FFmpeg encode to a plain H.264 stream also differs from one to MP4.
+gives the same packets and pictures.
 
 **Clocks.** The media clock is the rate's numerator, doubled until it is at
 least 10,000, and the movie clock is the numerator, but at least 1,000, as
@@ -2556,9 +2628,9 @@ information command once).
    every case ends with an error, never a panic or a hang past the
    deadline.
 7. **B7, fuzz targets**: the Annex B reader (units, access
-   units, parameter sets, slice headers, picture order counts, `avcC`)
-   and the sample timing from presentation indices
-   (`coreav-transcode/fuzz`), the replaced-stream remux with arbitrary
+   units, parameter sets, slice headers, picture order counts, `avcC`),
+   the reader of x264's Matroska output (`x264mkv`) and the sample
+   timing from presentation indices (`coreav-transcode/fuzz`), the replaced-stream remux with arbitrary
    samples (`coreav-isobmff-write/fuzz`), and the `--scale` parser. The
    input files are parsed only by the existing demuxers and decoders,
    which keep their own targets.

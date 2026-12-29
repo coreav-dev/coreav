@@ -25,6 +25,8 @@ pub struct Start {
     pub color: Option<ColorInfo>,
     /// A message asks to turn or mirror them for display.
     pub turned: bool,
+    /// Pictures are right only some time after a start here.
+    pub gradual: bool,
     /// Several parameter sets state different things, so that the rest is
     /// unknown.
     pub disagrees: bool,
@@ -98,6 +100,7 @@ impl VideoStream {
             format,
             color: keyframe_color(self.stream.codec, start.color, head, self.stream.color),
             turned: start.turned,
+            gradual: start.gradual,
             disagrees: start.disagrees,
         }
     }

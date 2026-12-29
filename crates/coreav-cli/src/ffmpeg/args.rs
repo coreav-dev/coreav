@@ -231,8 +231,9 @@ pub struct Encoding {
     pub video_quality: bool,
     /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
     pub passthrough: bool,
-    /// Not an option: whether FFmpeg as the encoder program times the frames
-    /// by the source's rate.
+    /// Not an option: whether the output has the source's constant rate, as
+    /// FFmpeg gives HLS. FFmpeg as the encoder program then times the frames
+    /// by it, and frames of a Matroska source are written again in its gaps.
     pub exact_rate: bool,
 }
 
@@ -834,6 +835,15 @@ fn time(option: &str, value: &str) -> Result<Rational, Refusal> {
     })
 }
 
+/// A time as `ffmpeg` reads it: to whole microseconds, dropping the rest.
+pub(super) fn whole_micros(seconds: Rational) -> Rational {
+    seconds
+        .num
+        .checked_mul(1_000_000)
+        .and_then(|us| Rational::new(us / i128::from(seconds.den), 1_000_000))
+        .unwrap_or(seconds)
+}
+
 fn audio_rate(text: &str) -> Option<u32> {
     let (number, scale) = match text.as_bytes().last() {
         Some(b'k' | b'K') => (text.get(..text.len() - 1)?, 1_000u128),
@@ -979,6 +989,16 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
             _ => group.push((arg, value)),
         }
     }
+    for (_, options) in &inputs {
+        window_ends_after_it_starts(options)?;
+    }
+    for (output, options) in &outputs {
+        window_ends_after_it_starts(options)?;
+        // Without `-y`, `ffmpeg` ends here with success and reads no later output.
+        if !yes && std::path::Path::new(&file_path(output)).exists() {
+            break;
+        }
+    }
     if !group.is_empty() {
         return Err(Refusal::not_native("an option after the last output file"));
     }
@@ -990,6 +1010,26 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
         null: false,
         level,
     })
+}
+
+/// Fails as `ffmpeg` does before it opens the file of these options, when their
+/// `-to`, without a `-t`, is no later than their `-ss`. Times that
+/// [`parse_duration`] does not read are left to what reads the options next.
+fn window_ends_after_it_starts(options: &Group) -> Result<(), Refusal> {
+    let last = |name: &str| {
+        let mut values = options.iter().rev().filter(|(option, _)| *option == name);
+        values.next().and_then(|(_, value)| *value)
+    };
+    let micros = |text: &str| parse_duration(text).ok().map(whole_micros);
+    let start = last("-ss").map_or(Some(Rational::from_int(0)), micros);
+    let until = last("-to").and_then(micros);
+    let empty = start
+        .zip(until)
+        .is_some_and(|(start, until)| start.checked_lt(until) == Some(false));
+    if empty && last("-t").is_none() {
+        return Err(usage("-to value smaller than -ss; aborting."));
+    }
+    Ok(())
 }
 
 /// The validated input probes of a command without output files.
@@ -2491,6 +2531,36 @@ mod tests {
             c.codecs,
             vec![(Spec::Kind(Kind2::Audio, None), Codec::Copy)]
         );
+    }
+
+    #[test]
+    fn an_empty_window_fails_before_anything_else_is_read() {
+        let empty = |text: &str| matches!(parse_outputs(&args(text)), Err(Refusal::Usage(m)) if m.starts_with("-to value"));
+        for text in [
+            "-to 0 -i in.mp4 out.y4m",
+            "-i in.mp4 -ss 1 -to 1.0000009 out.y4m",
+            "-ss 1:00 -to 60 -i in.mp4 out.y4m",
+            "-to 2 -to 1 -ss 1 -i in.mp4 out.y4m",
+            "-i in.mp4 a.mp4 -to 0 b.mp4",
+            "-i in.mp4 -to 0 a.mp4 b.mp4",
+            "-i a.mp4 -to 0 -i b.mp4 out.mp4",
+            "-to 0 -i pipe:0 -vf scale=2:2 -c:v libx264 out.mp4",
+            "-to 0 -i in.mp4",
+        ] {
+            assert!(empty(text), "{text}");
+        }
+        for text in [
+            "-i in.mp4 -ss 1 -to 1.000001 out.y4m",
+            "-i in.mp4 -ss 1 -to 1 -t 1 out.y4m",
+            "-to 0 -to 1 -i in.mp4 out.y4m",
+            "-ss 1 -i in.mp4 -to 1 out.y4m",
+            "-i in.mp4 out.y4m -to 0",
+            "-to 0 -i in.mp4 -h",
+            "-to 0 -i in.mp4 -af volume=2 out.wav",
+            "-ss -1 -to 0 -i in.mp4 out.y4m",
+        ] {
+            assert!(!empty(text), "{text}");
+        }
     }
 
     #[test]

@@ -218,7 +218,8 @@ impl Decision<'_> {
                 Err(error) => return Err(error),
             }
         }
-        match admit(luma, &candidate.chroma, Some(inter), self.context) {
+        let packed = pack(luma, &candidate.chroma, false);
+        match admit(&packed, luma, &candidate.chroma, Some(inter), self.context) {
             Ok(()) => {}
             Err(Error::Coefficient | Error::Syntax | Error::MacroblockLimit) => return Ok(()),
             Err(error) => return Err(error),
@@ -413,5 +414,80 @@ mod tests {
             seen.kept > 100 && seen.eight > 100 && seen.emptied > 0,
             "{seen:?}"
         );
+    }
+
+    /// Gives the 8x8 transform a macroblock whose 4x4 levels are one level,
+    /// so that it costs less for any levels, up to layers too large to code.
+    #[test]
+    fn a_chosen_transform_keeps_to_the_macroblock_limit() {
+        let mut seed = 0x3c6e_f372u32;
+        let mut next = move |count: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) % count
+        };
+        let (mut chosen, mut refused) = (0, 0);
+        let mut eight = Eight::new();
+        let predicted = Tile::empty();
+        let csources = [Tile::empty(), Tile::empty()];
+        let contexts = cabac::Contexts::new(0, 1).unwrap();
+        let context = MbContext {
+            top: None,
+            left: None,
+            p_slice: true,
+            b_slice: false,
+            active: [1, 0],
+            eight: true,
+        };
+        for round in 0..2000 {
+            let mut source = Tile::empty();
+            let swing = 24 + next(64) as i32;
+            for y in 0..16 {
+                for x in 0..16 {
+                    let sample = 128 + if next(2) == 0 { swing } else { -swing };
+                    source.0[Tile::at(x, y)] = sample.clamp(0, 255) as u8;
+                }
+            }
+            let decision = Decision {
+                source: &source,
+                csources: &csources,
+                context,
+                contexts: &contexts,
+                qp: 0,
+                compact: false,
+                shifted: false,
+                pending_skip: 0,
+            };
+            let mut luma = Luma::empty();
+            luma.levels[0][0] = 1;
+            let inter = inter::Inter::new(Layout::Whole).unwrap();
+            let before = decision
+                .candidate(luma, Chroma::empty(), Some(inter), 0)
+                .unwrap();
+            let mut after = before.clone();
+            decision.eight(&mut after, &predicted, &mut eight).unwrap();
+            let counted = |luma: &Luma| {
+                let mut rate = levels::LayerRate::new(0, None);
+                macroblock(
+                    &mut rate,
+                    luma,
+                    &after.chroma,
+                    after.inter.as_ref(),
+                    context,
+                )
+                .map(|_| ())
+            };
+            if after.luma.eight {
+                assert_eq!(counted(&after.luma), Ok(()), "{round}");
+                chosen += 1;
+            } else {
+                assert!(after.key == before.key, "{round}");
+                assert_eq!(after.luma.levels, before.luma.levels);
+                assert_eq!(counted(&eight.luma), Err(Error::MacroblockLimit), "{round}");
+                refused += 1;
+            }
+        }
+        assert!(chosen > 200 && refused > 200, "{chosen} {refused}");
     }
 }

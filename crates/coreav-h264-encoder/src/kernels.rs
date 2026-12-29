@@ -151,6 +151,119 @@ pub(crate) fn arithmetic() -> Option<crate::simd::Avx2> {
     *SIMD.get_or_init(crate::simd::Avx2::detect)
 }
 
+/// The 4x4 blocks of a macroblock, luma before Cb and Cr, as bytes.
+pub(crate) struct Packed {
+    /// The magnitudes of each block's levels in scanning order, 255 for any
+    /// larger.
+    pub(crate) magnitudes: [[u8; 16]; 24],
+    /// A bit for each level of each block that is not 0.
+    pub(crate) coded: [u16; 24],
+    /// The bitwise or of the magnitudes of each four blocks.
+    pub(crate) wide: [u8; 6],
+}
+
+impl Packed {
+    pub(crate) const EMPTY: Self = Self {
+        magnitudes: [[0; 16]; 24],
+        coded: [0; 24],
+        wide: [0; 6],
+    };
+
+    /// The magnitudes and bits of the block `index`.
+    #[inline]
+    pub(crate) fn block(&self, index: usize) -> Option<([u8; 16], u16)> {
+        Some((*self.magnitudes.get(index)?, *self.coded.get(index)?))
+    }
+
+    /// The number of levels that are not 0 in each four blocks, and the
+    /// bitwise or of their magnitudes.
+    #[inline]
+    pub(crate) fn groups(&self) -> [(usize, u8); 6] {
+        let mut groups = self.wide.map(|wide| (0, wide));
+        for ((count, _), coded) in groups.iter_mut().zip(self.coded.chunks_exact(4)) {
+            let bits = coded
+                .iter()
+                .fold(0, |bits, &block| bits << 16 | u64::from(block));
+            *count = bits.count_ones() as usize;
+        }
+        groups
+    }
+}
+
+/// The magnitudes of the levels of one 4x4 block, given in raster order, and
+/// a bit for each that is not 0, as [`Packed`] holds them.
+#[inline]
+pub(crate) fn pack(levels: &[i32; 16]) -> ([u8; 16], u16) {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd.pack(levels);
+    }
+    pack_scalar(levels)
+}
+
+/// The patterns reorder as [`crate::transform::SCAN`] does and compile to one
+/// shuffle.
+#[inline]
+pub(crate) fn pack_scalar(levels: &[i32; 16]) -> ([u8; 16], u16) {
+    let [a, b, f, g, c, e, h, m, d, i, l, n, j, k, o, p] =
+        levels.map(|level| level.unsigned_abs().min(255) as u8);
+    let magnitudes = [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p];
+    let all = u128::from_le_bytes(magnitudes);
+    let high = u16::from(coded((all >> 64) as u64));
+    (magnitudes, high << 8 | u16::from(coded(all as u64)))
+}
+
+/// A bit for each byte of `bytes` that is not 0, the lowest first.
+#[inline]
+fn coded(bytes: u64) -> u8 {
+    const LOW: u64 = u64::from_le_bytes([0x7f; 8]);
+    let nonzero = (((bytes & LOW) + LOW) | bytes) >> 7 & u64::from_le_bytes([1; 8]);
+    (nonzero.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
+}
+
+/// Packs the 4x4 blocks of a macroblock. The first level of each chroma
+/// block, and with `separate_dc` of each luma block, counts as 0.
+#[inline]
+pub(crate) fn pack_macroblock(
+    luma: &[[i32; 16]; 16],
+    chroma: &[[[i32; 16]; 4]; 2],
+    separate_dc: bool,
+) -> Packed {
+    #[cfg(all(target_arch = "x86_64", not(feature = "scalar")))]
+    if let Some(simd) = arithmetic() {
+        return simd.pack_macroblock(luma, chroma, separate_dc);
+    }
+    pack_macroblock_scalar(luma, chroma, separate_dc)
+}
+
+pub(crate) fn pack_macroblock_scalar(
+    luma: &[[i32; 16]; 16],
+    chroma: &[[[i32; 16]; 4]; 2],
+    separate_dc: bool,
+) -> Packed {
+    let mut packed = Packed::EMPTY;
+    let groups = luma.chunks_exact(4).map(|group| (group, separate_dc));
+    let groups = groups.chain(chroma.iter().map(|group| (group.as_slice(), true)));
+    let slots = packed.magnitudes.chunks_exact_mut(4);
+    let slots = slots.zip(packed.coded.chunks_exact_mut(4));
+    for ((group, dc), ((magnitudes, bits), wide)) in groups.zip(slots.zip(&mut packed.wide)) {
+        let mut all = 0;
+        for ((levels, magnitudes), bits) in group.iter().zip(magnitudes).zip(bits) {
+            (*magnitudes, *bits) = pack_scalar(levels);
+            if dc {
+                magnitudes[0] = 0;
+                *bits &= !1;
+            }
+            all |= u128::from_le_bytes(*magnitudes);
+        }
+        *wide = all
+            .to_le_bytes()
+            .iter()
+            .fold(0, |wide, &level| wide | level);
+    }
+    packed
+}
+
 /// Writes the rounded averages of the `width` by `height` samples of `a` and
 /// `b`, whose rows are `stride` apart, to `out`, for widths 4, 8 and 16 and
 /// up to 16 rows.
@@ -346,6 +459,78 @@ pub(crate) fn satd(
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::transform::SCAN;
+
+    #[test]
+    fn packed_blocks_hold_the_saturated_levels_in_scanning_order() {
+        const WIDE: [i32; 12] = [
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MAX,
+            -65_536,
+            65_536,
+            65_535,
+            -32_768,
+            32_767,
+            -256,
+            256,
+            -255,
+            254,
+        ];
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..4000 {
+            let mut block = || -> [i32; 16] {
+                std::array::from_fn(|_| match (next() % 8, round % 4) {
+                    (0..5, _) => 0,
+                    (5, _) => (next() % 5) as i32 - 2,
+                    (6, 3) => WIDE[next() as usize % WIDE.len()],
+                    _ => (next() % 520) as i32 - 260,
+                })
+            };
+            let luma: [[i32; 16]; 16] = std::array::from_fn(|_| block());
+            let chroma: [[[i32; 16]; 4]; 2] =
+                std::array::from_fn(|_| std::array::from_fn(|_| block()));
+            let want = |levels: &[i32; 16]| {
+                let level = |i: usize| levels[SCAN[i]].unsigned_abs().min(255) as u8;
+                let coded = (0..16)
+                    .filter(|&i| level(i) != 0)
+                    .map(|i| 1 << i)
+                    .sum::<u16>();
+                (std::array::from_fn(level), coded)
+            };
+            for levels in luma.iter().chain(chroma.as_flattened()) {
+                assert_eq!(pack(levels), want(levels));
+                assert_eq!(pack_scalar(levels), want(levels));
+            }
+            for separate_dc in [false, true] {
+                for packed in [
+                    pack_macroblock(&luma, &chroma, separate_dc),
+                    pack_macroblock_scalar(&luma, &chroma, separate_dc),
+                ] {
+                    let mut groups = [(0, 0); 6];
+                    for (k, levels) in luma.iter().chain(chroma.as_flattened()).enumerate() {
+                        let mut levels = *levels;
+                        if separate_dc || k >= 16 {
+                            levels[0] = 0;
+                        }
+                        assert_eq!(packed.block(k), Some(want(&levels)), "{round} {k}");
+                        for level in want(&levels).0 {
+                            groups[k / 4].0 += usize::from(level != 0);
+                            groups[k / 4].1 |= level;
+                        }
+                    }
+                    assert_eq!(packed.block(24), None);
+                    assert_eq!(packed.groups(), groups, "{round}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn quarter_rows_hold_the_rounded_means_of_four_rows_of_blocks() {

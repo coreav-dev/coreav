@@ -150,6 +150,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
         enable_first_tracks: options.enable_first_tracks,
+        ffmpeg_brands: options.ffmpeg_brands,
         on_unsupported: OnUnsupported::Fail,
         left_out_covers: left_out_covers.to_vec(),
         ..RemuxOptions::default()
@@ -954,7 +955,11 @@ fn remux<S: Source, R: Source, W: Write>(
         )?;
         muxer.set_movie_boxes(movie_tags)?;
     }
-    muxer.set_file_type(file_type(&kept))?;
+    if options.ffmpeg_brands {
+        muxer.set_ffmpeg_file_type()?;
+    } else {
+        muxer.set_file_type(file_type(&kept))?;
+    }
 
     // The copy pass lists every kept stream again, with the work the first
     // listing took; both passes together stay within `max_sample_work`.

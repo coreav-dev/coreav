@@ -155,4 +155,55 @@ Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, a
 | 32 | EPYC 9V45 | 0.969 | 1.002 | 0.974 | 1.003 |
 | 32 | Xeon 6973P-C | 0.970 | 1.000 | 0.962 | 0.997 |
 
-Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 240 streams of the change equal main's.
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.932 of main's on average: 0.97 on A, 1.00 on B, 0.91 to 0.93 on C, 0.89 on D and 0.88 to 0.89 on E. The time follows them: E and D gain most, and B, where few blocks are searched, stays level. All 120 streams of the change equal main's.
+
+## Packed levels for the rate estimate
+
+The rate estimate of a macroblock read its levels several times: once for the coded block pattern and the number of levels that are not 0, again for the bound on its size, and then for each block to scan it, find its last level, walk the significance map forwards and walk the levels backwards. `kernels::pack_macroblock` now reads them once. It leaves each 4x4 block as sixteen bytes in scanning order, a mask of the levels that are not 0, and the bitwise or of each four blocks. The pattern, the count, the size bound and the rate all read that.
+
+- **Saturation.** A byte holds a magnitude up to 254, and 255 stands for any larger one. The rate then reads the level itself, and the size bound falls back to the bound by blocks.
+- **One pass.** The significance map and the levels are rated together, from the last level to the first. Each entry of the level rate table also says which entries the next level reads, so the walk does not work out the context state again.
+- **AVX2.** `Avx2::pack` and `Avx2::pack_macroblock` take absolute values, limit them to 255, narrow them with two packs and reorder them with one shuffle.
+- **Fallback.** The scalar path packs in the same way in safe code and stays the reference. It runs without AVX2 and with the `scalar` feature. On an M5 Pro it needs 0.3% to 0.7% fewer instructions than before on three clips.
+
+Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at default threads. Encoding time against the encoder with the search ring kernel, arithmetic mean over the ten cells, with a second build of it as the control:
+
+| Interval | Host | One thread | Control | Default threads | Control |
+|---|---|---:|---:|---:|---:|
+| 250 | EPYC 7763 | 0.974 | 0.999 | 0.982 | 1.000 |
+| 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.001 |
+| 250 | Xeon 8573C | 0.973 | 1.002 | 0.982 | 1.000 |
+| 250 | Xeon 8573C | 0.972 | 1.000 | 0.982 | 1.002 |
+| 32 | EPYC 7763 | 0.971 | 0.999 | 0.982 | 1.000 |
+| 32 | EPYC 7763 | 0.971 | 1.002 | 0.983 | 0.999 |
+| 32 | EPYC 9V45 | 0.949 | 0.987 | 0.971 | 0.994 |
+| 32 | EPYC 9V74 | 0.975 | 1.001 | 0.978 | 0.999 |
+
+The whole call, with the driver's reading and writing, takes 0.952 to 0.978 of the time at one thread and 0.974 to 0.984 at default threads.
+
+Instructions at one thread, over the first 30 pictures at an interval of 250, are 0.982 of the previous encoder's on average: 0.99 on A and B, 0.98 to 0.99 on C, 0.97 to 0.98 on D and 0.96 to 0.97 on E. All 120 streams are the same.
+
+## Smaller records and fixed-size copies
+
+After the rate estimate, copying was the largest cost that did not change a decision: about an eighth of the time at one thread with glibc, and about a quarter with musl's own `memcpy`, which starts slowly. Three changes remove part of it.
+
+- **Partition records.** A candidate is copied whenever it is proposed, merged or tried. It kept room for sixteen partitions of 56 bytes and 32 vector differences of 8 bytes. Positions and sizes now take a byte each and vectors 16 bits per component, so the partitions take 256 bytes instead of 896 and the differences 128 instead of 256. Search still works on the wide `Part`, which is built when a partition is read. A vector outside 16 bits is clamped, so it stays outside the range of the level and is refused as before.
+- **Transforms in place.** The forward transforms of a prediction came back by value, sixteen blocks at a time. `forward_four` writes four blocks into a buffer of the caller, which quantizes them before the next four. The test for an empty macroblock stops at the first four blocks with a level.
+- **Row copies.** Areas of a prediction are 4, 8 or 16 samples wide. Their rows are copied as arrays of that size, which compiles to a load and a store instead of a call. The arithmetic coder appends its usual four bytes in the same way.
+
+Four jobs at an IDR interval of 250 and four at 32, 60 pictures, QP 22 and 28, arms in shuffled order, 30 calls per arm and cell at one thread and 24 at default threads. The musl arms are linked statically with mimalloc, as the Linux release is. Encoding time against the encoder with packed levels, built for the same C library, arithmetic mean over the ten cells:
+
+| Interval | Host | glibc, one thread | glibc, default | musl, one thread | musl, default |
+|---|---|---:|---:|---:|---:|
+| 250 | EPYC 9V45 | 0.965 | 0.968 | 0.917 | 0.926 |
+| 250 | EPYC 9V74 | 0.961 | 0.968 | 0.944 | 0.942 |
+| 250 | EPYC 9V74 | 0.962 | 0.965 | 0.935 | 0.938 |
+| 250 | Xeon 8573C | 0.969 | 0.972 | 0.876 | 0.914 |
+| 32 | EPYC 7763 | 0.971 | 0.978 | 0.927 | 0.944 |
+| 32 | EPYC 9V45 | 0.971 | 0.972 | 0.931 | 0.929 |
+| 32 | EPYC 9V45 | 0.962 | 0.966 | 0.927 | 0.928 |
+| 32 | EPYC 9V74 | 0.966 | 0.969 | 0.934 | 0.939 |
+
+A second build of the same base takes 0.996 to 1.004 with glibc and 0.994 to 1.012 with musl. The whole call, with the driver's reading and writing, takes 0.962 to 0.980 with glibc and 0.878 to 0.946 with musl.
+
+Instructions at one thread, over the first 30 pictures, are 0.976 of the previous encoder's on average at an interval of 250 and 0.977 at 32, between 0.973 and 0.981 on every input. All streams are the same.

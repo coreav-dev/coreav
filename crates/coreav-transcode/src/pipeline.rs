@@ -293,6 +293,8 @@ pub struct TranscodeOptions {
     /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
     /// source.
     pub enable_first_tracks: bool,
+    /// As `RemuxOptions::ffmpeg_brands`, for MP4 output.
+    pub ffmpeg_brands: bool,
     /// Which encoder program.
     pub encoder: EncoderChoice,
     /// The `x264` program (`--x264`); else `COREAV_X264`, else `PATH`.
@@ -373,6 +375,7 @@ impl Default for TranscodeOptions {
             copied_audio_bit_rate: None,
             left_out_covers: Vec::new(),
             enable_first_tracks: false,
+            ffmpeg_brands: false,
             encoder: EncoderChoice::Auto,
             x264: None,
             ffmpeg: None,
@@ -1306,6 +1309,7 @@ fn execute<S: Source, W: Write>(
                         origin: None,
                         rebuild_durations: false,
                         enable_first_tracks: options.enable_first_tracks,
+                        ffmpeg_brands: options.ffmpeg_brands,
                         streams,
                         on_unsupported: OnUnsupported::Drop,
                         metadata: Metadata::Copy,
@@ -1333,6 +1337,7 @@ fn execute<S: Source, W: Write>(
                         // Another video stream that MP4 cannot carry is dropped
                         // and listed: the replaced one is the output's video.
                         drop_video: true,
+                        ffmpeg_brands: options.ffmpeg_brands,
                     },
                     replacements,
                     out,
@@ -1689,6 +1694,29 @@ impl Presented {
         });
         let step = steps.next()?.filter(|step| *step > 0)?;
         steps.all(|s| s == Some(step)).then_some(step)
+    }
+
+    /// Whether every frame is presented within half a frame of its place at
+    /// a constant `rate`, as frames timed in milliseconds are.
+    fn follows(&self, rate: FrameRate, time_base: Rational) -> bool {
+        let Some(first) = self.times.first().map(|time| i128::from(*time)) else {
+            return false;
+        };
+        let seconds = i128::from(time_base.den).checked_mul(i128::from(rate.den));
+        let frames = time_base.num.checked_mul(i128::from(rate.num));
+        let (Some(den), Some(num)) = (seconds, frames) else {
+            return false;
+        };
+        frames != Some(0)
+            && den > 0
+            && (0i128..).zip(&self.times).all(|(index, time)| {
+                let place = index.checked_mul(den);
+                let at = (i128::from(*time) - first).checked_mul(num);
+                place
+                    .zip(at)
+                    .and_then(|(place, at)| at.checked_sub(place)?.checked_abs()?.checked_mul(2))
+                    .is_some_and(|off| off < den)
+            })
     }
 }
 
@@ -2565,14 +2593,12 @@ impl Run<'_> {
         };
         let (num, den) = time_base_terms(self.video.time_base)?;
         let rate = self.options.rate_of(self.video.stream_index);
+        let interval = self.presented.interval();
         let settings = EncoderSettings {
             timing: Timing::Timestamps {
                 num,
                 den,
-                interval: self
-                    .presented
-                    .interval()
-                    .and_then(|ticks| u64::try_from(ticks).ok()),
+                interval: interval.and_then(|ticks| u64::try_from(ticks).ok()),
                 timecodes: self.timecodes.clone(),
             },
             color,
@@ -2583,7 +2609,14 @@ impl Run<'_> {
             threads: self.options.threads,
             keyint: self.options.keyint,
             min_keyint: rate.map(|rate| min_keyint(rate, self.options.keyint)),
-            even_rate: rate.filter(|_| self.options.constraints.exact_rate),
+            even_rate: rate.filter(|rate| {
+                let constraints = self.options.constraints;
+                constraints.exact_rate
+                    || constraints.ffmpeg_bitrate
+                        && matches!(self.options.rate, RateControl::Bitrate(_))
+                        && self.presented.follows(*rate, self.video.time_base)
+            }),
+            uneven_rate: rate.filter(|_| self.options.numbered.is_some() && interval.is_none()),
             ..EncoderSettings::new(out_w, out_h, frame.format(), self.frame_rate)
         };
         #[cfg(feature = "h264-native")]

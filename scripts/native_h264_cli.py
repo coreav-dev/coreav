@@ -34,10 +34,36 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
+def rebrand(path):
+    """Gives a base binary's MP4 the compatible brands that FFmpeg lists for
+    H.264, `avc1` before `mp41` and no `Opus`. A copy from Matroska listed no
+    `avc1`. A list of another length moves the chunk offsets. Every other file
+    stays as it is."""
+    data = path.read_bytes()
+    if data[4:28] != b'ftypisom\0\0\2\0isomiso2mp41':
+        return
+    size = track_boxes.u32(data, 0)
+    if data[28:size] not in (b'', b'avc1', b'avc1Opus'):
+        return
+    ftyp = data[4:24] + b'avc1mp41'
+    grown = len(ftyp) + 4 - size
+    moved = bytearray(data)
+    if grown:
+        for start, end in track_boxes.children(data, (0, len(data)), b'moov'):
+            for trak in track_boxes.children(data, (start, end), b'trak'):
+                table = trak
+                for kind in (b'mdia', b'minf', b'stbl', b'stco'):
+                    table = track_boxes.child(data, table, kind)
+                for at in range(table[0] + 8, table[1], 4):
+                    struct.pack_into('>I', moved, at, track_boxes.u32(data, at) + grown)
+    path.write_bytes(struct.pack('>I', len(ftyp) + 4) + ftyp + moved[size:])
+
+
 def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None):
     """Runs one native command with the candidate and the base binary and
     compares the MP4 files: whole bytes, or, when the encoder's own output
-    changed, `facts` of each file that exclude the coded H.264 samples."""
+    changed, `facts` of each file that exclude the coded H.264 samples. The
+    base's file is compared with FFmpeg's brands (`rebrand`)."""
     output = Path(command[-1])
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
     for executable, destination in ((candidate, output), (baseline, previous)):
@@ -45,6 +71,7 @@ def native_pair(candidate, baseline, command, *, env, group, label, groups, fact
             run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
+    rebrand(previous)
     if facts is None:
         same(output.read_bytes(), previous.read_bytes(), f'actual-base/{group}/{label}/whole MP4 bytes')
     else:
@@ -318,6 +345,70 @@ def reshaped(ffmpeg, ffprobe, root, current, previous, options):
             and unshaped_facts(ffprobe, current) == unshaped_facts(ffprobe, previous))
 
 
+def parameter_sets(ffmpeg, path):
+    """The SPS and PPS units of an MP4 file, from its `avcC` and in-band."""
+    return annexb_units(run([ffmpeg, '-v', 'error', '-i', path, '-map', '0:v', '-c', 'copy', '-bsf:v',
+                             'h264_mp4toannexb,filter_units=pass_types=7-8', '-f', 'h264', '-']).stdout)
+
+
+def with_flipped_frame_rate_flag(ffmpeg, path):
+    """The file with `fixed_frame_rate_flag` flipped in its SPS, and no other
+    bit. FFmpeg states where the flag stands in the unit without emulation
+    prevention bytes."""
+    trace = run([ffmpeg, '-v', 'info', '-i', path, '-map', '0:v', '-c', 'copy', '-frames:v', '1',
+                 '-bsf:v', 'trace_headers', '-f', 'null', '-']).stderr
+    bit = int(next(row for row in trace.splitlines() if b'fixed_frame_rate_flag' in row).split(b']')[1].split()[0])
+    old = next(unit for unit in parameter_sets(ffmpeg, path) if unit[0] & 31 == 7)
+    kept = [at for at in range(len(old)) if not (at >= 2 and old[at - 2:at + 1] == b'\0\0\3')]
+    new = bytearray(old)
+    new[kept[bit // 8]] ^= 0x80 >> (bit % 8)
+    return Path(path).read_bytes().replace(old, new)
+
+
+def respent(ffmpeg, ffprobe, root, current, previous, options):
+    """Whether a `-b:v` encode to MP4 has the pinned FFmpeg's coded video,
+    every byte of its `avcC` record and packets, where the base's has other
+    pictures. The rest is the base's: times, keyframes, stream facts, the
+    audio, every box that the coded samples do not decide, and to the byte the
+    size of all but the packets. So are the `avcC` record and every SPS and
+    PPS: the encoder here is the pinned FFmpeg, and for it `-b:v` is meant to
+    change no field of them. Only the x264 program's sets change, which a test
+    in crates/coreav-cli/tests/transcode.rs compares field by field."""
+    if '-b:v' not in options or current.suffix != '.mp4':
+        return False
+    oracle = root / f'respent{current.suffix}'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
+
+    def pictures(path):
+        rows = run([ffmpeg, '-v', 'error', '-xerror', *AUDIO_DECODE_INPUT, '-i', path, '-map', '0:v',
+                    '-fps_mode', 'passthrough', '-f', 'framemd5', '-']).stdout.splitlines()
+        return [row for row in rows if not row.startswith(b'#')]
+
+    def facts(path):
+        """The hashes of the coded video, and what it does not decide."""
+        info = json.loads(run([ffprobe, '-v', 'error', '-show_streams', '-show_format', '-show_packets',
+                               '-show_data_hash', 'md5', '-of', 'json', path]).stdout)
+        data = Path(path).read_bytes()
+        rest = len(data) - sum(int(packet['size']) for packet in info['packets'])
+        video = {stream['index'] for stream in info['streams'] if stream['codec_type'] == 'video'}
+        coded = [stream['extradata_hash'] for stream in info['streams'] if stream['index'] in video]
+        for packet in info['packets']:
+            packet.pop('pos', None)
+            if packet['stream_index'] in video:
+                coded.append((packet.pop('size'), packet.pop('data_hash')))
+        for part, names in ((info['format'], ('filename', 'size', 'bit_rate')),
+                            *((stream, ('bit_rate',)) for stream in info['streams'])):
+            for name in names:
+                part.pop(name, None)
+        return coded, (info, mp4_structure(data), rest, parameter_sets(ffmpeg, path))
+
+    now, before = map(pictures, (current, previous))
+    if not now or now == before:
+        return False
+    (coded, kept), (_, base), (wanted, _) = map(facts, (current, previous, oracle))
+    return coded == wanted and kept == base
+
+
 def rate_argument(command):
     """The driver's rate argument for a native command: its -qp, its -crf,
     or the native default CRF 23."""
@@ -540,6 +631,7 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 selected_environment = fallback_environment if container == 'mkv' else environment
                 for binary, output in ((baseline, previous), (candidate, current)):
                     run([binary, 'ffmpeg', '-i', source_path, *command, output], env=selected_environment)
+                rebrand(previous)
                 actual, expected, compared = current.read_bytes(), previous.read_bytes(), 'whole bytes'
                 if actual != expected and (container, label) == ('mkv', 'default-copy'):
                     actual, expected = map(matroska.without_tags, (actual, expected))
@@ -951,6 +1043,18 @@ def verify(args):
             reshapes.append(current.name)
         return found
 
+    respends = []
+
+    def respend(current, previous, options):
+        found = respent(tools.ffmpeg, tools.ffprobe, root, current, previous, options)
+        if found:
+            respends.append(current.name)
+            flagged = root / f'flagged-{current.name}'
+            flagged.write_bytes(with_flipped_frame_rate_flag(tools.ffmpeg, current))
+            same(respent(tools.ffmpeg, tools.ffprobe, root, flagged, previous, options), False,
+                 'one changed bit in the parameter sets')
+        return found
+
     def native(command, group, label, clock=None):
         native_pair(args.candidate, args.baseline_native, command, env=native_only,
                     group=group, label=label, groups=baseline_groups, facts=clock or facts)
@@ -1241,13 +1345,15 @@ def verify(args):
                           '-y', '-i', source_path, '-an', '-c:v', 'libx264', *extra, output],
                          env=comparison_environment, success=False)
             same(result.returncode, statuses[0], f'actual-base/fallback/{label}/{name}/status')
+            rebrand(output)
             if output.read_bytes() != outputs[0] and newly_native(binary, selected, source_path, extra, container):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
                 newly.append(f'{label}/{name}')
-            elif output.read_bytes() == outputs[0] or not reshape(
-                    root / f'fallback-{label}-{selected}.{container}', output,
-                    ['-i', source_path, '-an', '-c:v', 'libx264', *extra]):
+            elif output.read_bytes() == outputs[0] or not any(
+                    corrected(root / f'fallback-{label}-{selected}.{container}', output,
+                              ['-i', source_path, '-an', '-c:v', 'libx264', *extra])
+                    for corrected in (reshape, respend)):
                 same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
@@ -1392,7 +1498,7 @@ def verify(args):
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
-                   actual_base_reshaped=reshapes,
+                   actual_base_reshaped=reshapes, actual_base_respent=respends,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

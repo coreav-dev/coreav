@@ -842,6 +842,7 @@ fn run_remux(
         origin: None,
         rebuild_durations: false,
         enable_first_tracks: false,
+        ffmpeg_brands: false,
         streams: streams.clone(),
         on_unsupported,
         metadata,
@@ -853,6 +854,7 @@ fn run_remux(
         streams,
         on_unsupported,
         drop_video: args.drop_unsupported,
+        ffmpeg_brands: false,
     };
     let (allow, strict, force, private_network) =
         (args.allow, args.strict, args.force, args.private_network);

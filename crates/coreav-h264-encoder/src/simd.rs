@@ -2,6 +2,8 @@
 
 use std::arch::x86_64::*;
 
+#[path = "simd/pack.rs"]
+mod pack;
 #[path = "simd/probe.rs"]
 mod probe;
 #[path = "simd/transform.rs"]
@@ -1609,24 +1611,23 @@ mod tests {
 
     #[test]
     fn block_forwards_read_only_checked_extents_next_to_guard_pages() {
+        use crate::transform::{Forward, forward_four_scalar};
+        type Check = fn(Avx2, &[u8], &[u8], usize, usize);
         let Some(simd) = avx2() else {
             return;
         };
-        let check = |a: &[u8], b: &[u8], at: usize, stride: usize, width: usize| {
-            if width == 16 {
-                let want = crate::transform::forward_blocks_scalar::<16, 16>(a, b, at, stride);
+        fn check<const W: usize>(simd: Avx2, a: &[u8], b: &[u8], at: usize, stride: usize) {
+            let mut want = [Forward::ZERO; 4];
+            let mut out = [Forward::ZERO; 4];
+            let scalar = forward_four_scalar::<W>(a, b, at, stride, &mut want).ok();
+            assert_eq!(simd.forward_four::<W>(a, b, at, stride, &mut out), scalar);
+            if scalar.is_some() {
                 assert_eq!(
-                    simd.forward_blocks::<16, 16>(a, b, at, stride),
-                    want.ok().map(|blocks| blocks.map(|f| *f.coefficients()))
-                );
-            } else {
-                let want = crate::transform::forward_blocks_scalar::<8, 4>(a, b, at, stride);
-                assert_eq!(
-                    simd.forward_blocks::<8, 4>(a, b, at, stride),
-                    want.ok().map(|blocks| blocks.map(|f| *f.coefficients()))
+                    out.map(|f| *f.coefficients()),
+                    want.map(|f| *f.coefficients())
                 );
             }
-        };
+        }
         let mut rng = Rng(0x1234_5678_9abc_def1);
         let mut source = Fence::new();
         let mut predicted = Fence::new();
@@ -1635,22 +1636,28 @@ mod tests {
             predicted.fill(|| if round == 1 { 0 } else { rng.next() as u8 });
             for stride in 0..=40 {
                 for at in [0, 1, 7, 31] {
-                    for width in [8, 16] {
-                        let len = at + (width - 1) * stride + width;
+                    for (width, check) in [(8, check::<8> as Check), (16, check::<16>)] {
+                        let len = at + (64 / width - 1) * stride + width;
                         let (a, b) = (source.tail(len), predicted.tail(len));
-                        check(a, b, at, stride, width);
-                        check(source.head(len), predicted.head(len), at, stride, width);
-                        check(source.tail(len - 1), b, at, stride, width);
-                        check(a, predicted.tail(len - 1), at, stride, width);
+                        check(simd, a, b, at, stride);
+                        check(simd, source.head(len), predicted.head(len), at, stride);
+                        check(simd, source.tail(len - 1), b, at, stride);
+                        check(simd, a, predicted.tail(len - 1), at, stride);
                     }
                 }
             }
         }
         let (a, b) = (source.tail(400), predicted.tail(400));
-        assert_eq!(simd.forward_blocks::<16, 4>(a, b, 0, 16), None);
-        assert_eq!(simd.forward_blocks::<8, 16>(a, b, 0, 16), None);
-        assert_eq!(simd.forward_blocks::<16, 16>(a, b, usize::MAX, 16), None);
-        assert_eq!(simd.forward_blocks::<16, 16>(a, b, 0, usize::MAX / 2), None);
+        let mut out = [Forward::ZERO; 4];
+        assert_eq!(simd.forward_four::<4>(a, b, 0, 16, &mut out), None);
+        assert_eq!(
+            simd.forward_four::<16>(a, b, usize::MAX, 16, &mut out),
+            None
+        );
+        assert_eq!(
+            simd.forward_four::<16>(a, b, 0, usize::MAX / 2, &mut out),
+            None
+        );
     }
 
     #[test]

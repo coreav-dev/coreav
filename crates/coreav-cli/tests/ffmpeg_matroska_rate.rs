@@ -86,6 +86,13 @@ fn compare_in(dir: &Path, input: &[&str], file: &str, options: &[&str], kind: &s
     let whole = kind == "mp4" && options.ends_with(&["-c:a", "copy"]);
     let most = if whole { AUDIO_FRAME } else { 0.0 };
     assert!((lengths.0 - lengths.1).abs() <= most, "{case}: {lengths:?}");
+    if kind == "mp4" {
+        let brands = |file: &str| {
+            let shown = "format_tags=major_brand,minor_version,compatible_brands";
+            probe(dir, &["-show_entries", shown, "-of", "csv", file])
+        };
+        assert_eq!(brands(&ours), brands(&theirs), "{case}");
+    }
     let (ours, theirs) = (observed(dir, &ours), observed(dir, &theirs));
     assert_eq!(ours.0, theirs.0, "{case}");
     assert_eq!(ours.1, theirs.1, "{case}");
@@ -272,6 +279,74 @@ fn copied_sound_with_a_long_delay_starts_at_its_first_packet() {
             ffmpeg(&cut, dir);
             ffmpeg(&["-i", "cut.mp4", "-c", "copy", "cut.mkv"], dir);
             compare_in(dir, &[], "cut.mkv", &["-c:a", "copy"], "mp4");
+        }
+    }
+}
+
+/// The sound of each part of a join begins before the last packet of the part
+/// before it ends, so a copy that keeps every packet whole gets later with
+/// each part. Here the packets after a join share the cut.
+#[test]
+fn copied_sound_of_joined_files_stays_beside_the_video() {
+    let fixture = Fixture::new("matroska-join");
+    let dir = &fixture.0;
+    let mut list = String::new();
+    for (part, frames) in [50, 51, 52, 53, 50, 51, 52, 53].into_iter().enumerate() {
+        let name = format!("part{part}.mp4");
+        source(dir, &name, "25", frames, &[], &[]);
+        list += &format!("file {name}\n");
+    }
+    std::fs::write(dir.join("list"), list).unwrap();
+    let join = ["-f", "concat", "-i", "list", "-c", "copy", "join.mkv"];
+    ffmpeg(&join, dir);
+    compare_in(dir, &[], "join.mkv", &["-c:a", "copy"], "mp4");
+    let sound = |output| observed(dir, output).2;
+    let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
+    assert_eq!(ours.len(), theirs.len());
+    for (a, b) in ours.iter().zip(&theirs) {
+        assert!((a - b).abs() <= AUDIO_FRAME + 0.001, "{a} {b}");
+    }
+    let end = ours.last().unwrap() - theirs.last().unwrap();
+    assert!(end.abs() <= 0.011, "{end}");
+}
+
+/// One packet that is early, a pause and an overlap move the packets that they
+/// move in the source, and no other. The 32 packets after a cut of less than
+/// one share it.
+#[test]
+fn copied_sound_comes_back_to_its_times_as_in_ffmpeg() {
+    let fixture = Fixture::new("matroska-early");
+    let dir = &fixture.0;
+    let encode = ["-c:v", "libx264", "-c:a", "copy"];
+    for (codec, rate, options) in [
+        ("aac", 48_000.0, &encode[..]),
+        ("aac", 8_000.0, &encode),
+        ("ac3", 48_000.0, &["-c", "copy"]),
+    ] {
+        let hertz = format!("{rate}");
+        let sound = ["-bf", "0", "-c:a", codec, "-ar", &hertz];
+        source(dir, "whole.mkv", "25", 150, &[], &sound);
+        let frame = if codec == "ac3" { 1536.0 } else { 1024.0 } / rate;
+        for (packets, frames) in [("eq", -0.6), ("gte", -0.7), ("gte", 1.6)] {
+            let moved = format!("setts=ts=PTS+{packets}(N\\,20)*{}/TB", frames * frame);
+            let moved = ["-c", "copy", "-bsf:a", &moved, "moved.mkv"];
+            ffmpeg(&[&["-i", "whole.mkv"][..], &moved].concat(), dir);
+            let result = native(dir, &[], "moved.mkv", options, "native.mp4");
+            assert!(result.status.success(), "{result:?}");
+            ffmpeg(
+                &[&["-i", "moved.mkv"][..], options, &["oracle.mp4"]].concat(),
+                dir,
+            );
+            let sound = |output| observed(dir, output).2;
+            let (ours, theirs) = (sound("native.mp4"), sound("oracle.mp4"));
+            assert_eq!(ours.len(), theirs.len());
+            for (n, (a, b)) in ours.iter().zip(&theirs).enumerate() {
+                let sharing = (-1.0..0.0).contains(&frames) && (20..52).contains(&n);
+                assert!(
+                    (a - b).abs() <= if sharing { frame } else { 0.002 },
+                    "{codec} {rate} {packets} {frames}, packet {n}: {a} {b}"
+                );
+            }
         }
     }
 }
