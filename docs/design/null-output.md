@@ -4,7 +4,7 @@
 
 ## Only success is native
 
-An input that decodes without a fault ends with exit code 0, as in the pinned FFmpeg 9.0.2. Nothing is printed, at any log level, as in the other native commands. FFmpeg prints nothing either with `-v error`. From `-v info` on, its default, it lists the streams and ends with the count of frames, which `coreav ffmpeg` leaves out. A script that reads these can ask for them with `-stats` or `-progress`, and FFmpeg then runs. Everything else goes to FFmpeg as a whole: its messages and its exit code are the result that the user asked for, and nothing has been written before. With the fallback off, the command ends with exit code 4.
+An input that decodes without a fault ends with exit code 0, as in the pinned FFmpeg 9.0.2. Nothing is printed, at any log level, as in the other native commands. FFmpeg prints nothing either with `-v error`. From `-v info` on, its default, it lists the streams and ends with the count of frames, which `coreav ffmpeg` leaves out. A script that reads these can ask for them with `-stats` or `-progress`, and FFmpeg then runs. A decode that gives nothing for an hour ends with exit code 1. Everything else goes to FFmpeg as a whole: its messages and its exit code are the result that the user asked for, and nothing has been written before. With the fallback off, the command ends with exit code 4.
 
 So the check must be at least as strict as FFmpeg's. A file that FFmpeg ends with an error must never pass here. The opposite costs only time: FFmpeg then decodes the file again and may find nothing.
 

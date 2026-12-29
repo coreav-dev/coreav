@@ -12,7 +12,9 @@
 
 use std::time::{Duration, Instant};
 
-use coreav_decode::{Codec, Decoder, ErrorKind, Limits, Packet, SharedDecodeErrors, StreamConfig};
+use coreav_decode::{
+    Codec, Decoder, ErrorKind, Limits, Packet, Progress, SharedDecodeErrors, StreamConfig,
+};
 use coreav_frame::Pixels;
 use coreav_worker::{SandboxedDecoder, TransferMode, WorkerBackend, WorkerCommand, WorkerOptions};
 
@@ -452,7 +454,7 @@ fn held(pausable: bool, counted: Duration) -> (ErrorKind, Duration) {
     let started = Instant::now();
     let command = shell(&ready(), "exec sleep 30");
     let options = WorkerOptions {
-        pausable,
+        clock: pausable.then(|| Progress::new(limits().timeout).expect("clock")),
         ..options(command)
     };
     let mut decoder = SandboxedDecoder::open(&options, WorkerBackend::Ffmpeg, &stream(), &limits())

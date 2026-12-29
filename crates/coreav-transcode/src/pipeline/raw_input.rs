@@ -189,9 +189,7 @@ pub fn encode_raw<F: Frames>(
     output: &Path,
     out: &mut dyn Write,
 ) -> Result<RawSummary, Error> {
-    let deadline = Instant::now()
-        .checked_add(options.timeout)
-        .ok_or_else(|| unsupported("timeout out of range"))?;
+    let time = options.time_limit()?;
     let settings = video.settings(options)?;
     let program = program(options)?;
     let (ticks_a_second, frame_ticks) = video
@@ -205,7 +203,7 @@ pub fn encode_raw<F: Frames>(
         options.decode_limits.max_memory_bytes,
         host_memory(),
     ));
-    let mut encoder = Encoder::spawn(&program, &settings, launcher, &limits, deadline, sink)
+    let mut encoder = Encoder::spawn(&program, &settings, launcher, &limits, &time, sink)
         .map_err(Error::Encode)?;
     in_order::run(rest, in_order::workers(), |rest| {
         let mut next = Some(first);
@@ -214,11 +212,13 @@ pub fn encode_raw<F: Frames>(
             // at once.
             sent.fetch_add(1, Ordering::SeqCst);
             encoder.send_frame(picture).map_err(Error::Encode)?;
-            if Instant::now() >= deadline {
-                return Err(timed_out());
+            if time.reached() {
+                return Err(timed_out(&time));
             }
             let mut failed = None;
             let read = rest(&mut || {
+                // Time without input doesn't count.
+                time.moved();
                 encoder.check().map_err(|error| {
                     failed = Some(error);
                     IoKind::Other.into()
@@ -227,6 +227,7 @@ pub fn encode_raw<F: Frames>(
             if let Some(error) = failed {
                 return Err(Error::Encode(error));
             }
+            time.moved();
             next = read.map_err(|e| Error::Isobmff(coreav_isobmff::Error::Io(e.kind())))?;
         }
         Ok(())
@@ -318,16 +319,22 @@ pub fn encode_raw<F: Frames>(
         };
         muxer.push_sample(track, sample).map_err(written)?;
     }
-    let mut out = out;
-    let head = muxer.write_head(&mut out).map_err(Error::Remux)?;
     let mut data = spool.handle()?;
     data.seek(SeekFrom::Start(0))
         .map_err(|e| Error::Spool(e.kind()))?;
-    let copied = std::io::copy(&mut data.take(head.data_bytes), &mut out)
-        .map_err(|e| Error::Remux(ExtractError::Write(e.kind())))?;
-    if copied != head.data_bytes {
-        return Err(Error::Spool(IoKind::UnexpectedEof));
-    }
+    let head = time.while_writing(
+        out,
+        |mut out| {
+            let head = muxer.write_head(&mut out).map_err(Error::Remux)?;
+            let copied = std::io::copy(&mut data.take(head.data_bytes), &mut out)
+                .map_err(|e| Error::Remux(ExtractError::Write(e.kind())))?;
+            if copied != head.data_bytes {
+                return Err(Error::Spool(IoKind::UnexpectedEof));
+            }
+            Ok(head)
+        },
+        Error::Decode,
+    )?;
     Ok(RawSummary {
         frames,
         encoder: program.name(),

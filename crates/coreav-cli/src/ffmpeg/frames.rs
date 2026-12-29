@@ -730,12 +730,13 @@ pub(super) fn write(
 
 /// The end of a command that writes images to a pipe, whose first byte decides
 /// who writes them all: until it is `started`, FFmpeg can still write the
-/// whole pipe, and from then on it must not write to it.
-fn pipe_result<T>(started: bool, result: Result<T, Stop>) -> Result<T, Stop> {
+/// whole pipe unless a time limit was reached, and from then on it must not write to it.
+pub(super) fn pipe_result<T>(started: bool, result: Result<T, Stop>) -> Result<T, Stop> {
     match result {
-        Err(Stop::Failed(failure)) if !started && !failure.is_strict_safe() => Err(
-            super::handed_over("images to a pipe that fail before any is written", &failure),
-        ),
+        Err(Stop::Failed(failure)) if !started && !failure.is_strict_safe() => {
+            let reason = "images to a pipe that fail before any is written";
+            Err(super::handed_over(reason, reason, failure))
+        }
         Err(Stop::Refused(Refusal::NotNative(reason))) if started => Err(refused_late(reason)),
         result => result,
     }
@@ -870,8 +871,13 @@ fn decode(
         .as_deref()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let backends =
-        crate::thumbnail::backends(this.as_deref(), threads, false, image_pipe, strict_safe);
+    #[cfg(feature = "transcode")]
+    let time = super::encode_limit()?;
+    #[cfg(feature = "transcode")]
+    let clock = time.clock().cloned();
+    #[cfg(not(feature = "transcode"))]
+    let clock = None;
+    let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
     let placed = if image_pipe {
         choice.clone().placed(&video)?
@@ -885,7 +891,7 @@ fn decode(
         video.stream.width.zip(video.stream.height),
     );
     if let Some(placed) = placed {
-        ends_in_time(&video, &placed, &options.decode_limits)?;
+        fits_decoded_bytes(&video, &placed, &options.decode_limits)?;
     }
     let opened = coreav_decode::open(
         &video.stream,
@@ -894,7 +900,10 @@ fn decode(
         &backends.list(),
     )
     .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
-    let decoder = video.cut(&mut source, opened.decoder, None);
+    let decoder = opened.decoder;
+    #[cfg(feature = "transcode")]
+    let decoder = coreav_transcode::progress::followed(decoder, &time);
+    let decoder = video.cut(&mut source, decoder, None);
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
@@ -1202,13 +1211,9 @@ fn first_decoded(
 /// can still take over a file that turns out to be damaged.
 const HELD_IMAGES: usize = 64 << 20;
 
-/// Pixels a second that every decoder and image encoder here handles, with a
-/// wide margin.
-const SURE_PIXELS: u64 = 1 << 20;
-
-/// Refuses an image pipe whose frames could reach the decoder's limits: FFmpeg
-/// has none, and can't take over once an image is written.
-fn ends_in_time(
+/// Refuses an image pipe whose frames could reach the limit of decoded bytes:
+/// FFmpeg has none, and can't take over once an image is written.
+fn fits_decoded_bytes(
     video: &VideoStream,
     placed: &Placed,
     limits: &coreav_decode::Limits,
@@ -1220,9 +1225,7 @@ fn ends_in_time(
     let pixels = area(declared).max(area(video.configured_start().size));
     let pixels = pixels.unwrap_or(limits.max_pixels).saturating_mul(frames);
     // Six bytes a pixel: 4:4:4 of 16 bits.
-    if pixels.saturating_mul(6) > limits.max_decoded_bytes
-        || pixels / SURE_PIXELS > limits.timeout.as_secs()
-    {
+    if pixels.saturating_mul(6) > limits.max_decoded_bytes {
         return Err(unsupported("an image pipe of a video this long"));
     }
     Ok(())
@@ -2167,12 +2170,9 @@ impl Decoding {
         })
     }
 
-    /// Gives `run` a frame. The time in which nobody reads an image pipe
-    /// doesn't count toward the decoder's deadline.
+    /// Gives `run` a frame. The time in which nobody reads a pipe doesn't
+    /// count toward the decoder's deadline.
     fn give(&mut self, run: &mut Run<'_>, frame: Frame) -> Result<(), Stop> {
-        if run.command.muxer != Muxer::Image2Pipe {
-            return run.take(frame);
-        }
         let (mut frame, mut taken) = (Some(frame), Ok(()));
         self.inner.hold(&mut || {
             let before = run.waited;
@@ -2830,14 +2830,14 @@ mod tests {
         }
     }
 
-    /// A reader that takes [`SLOW`] for each write.
-    struct SlowReader;
+    /// A reader that takes this long for each write.
+    struct SlowReader(Duration);
 
     const SLOW: Duration = Duration::from_millis(200);
 
     impl Write for SlowReader {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            std::thread::sleep(SLOW);
+            std::thread::sleep(self.0);
             Ok(bytes.len())
         }
 
@@ -2888,7 +2888,7 @@ mod tests {
             shape: None,
             input_shape: None,
             continuous: Some(Continuous {
-                writer: Some(Sink::Stdout(BufWriter::new(Box::new(SlowReader)))),
+                writer: Some(Sink::Stdout(BufWriter::new(Box::new(SlowReader(SLOW))))),
                 temporary: PathBuf::new(),
                 path: PathBuf::new(),
                 force: false,
@@ -2931,7 +2931,7 @@ mod tests {
         times.iter().collect()
     }
 
-    /// The writes of the six images take longer than the time limit.
+    /// The writes of each image take longer than the time without progress.
     #[cfg(any(
         feature = "native-h264",
         feature = "native-vp9",
@@ -2941,7 +2941,7 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     #[test]
     fn a_slow_reader_gets_every_image_of_a_native_decoder() {
-        let limit = Duration::from_secs(1);
+        let limit = Duration::from_millis(500);
         let names: &[&str] = &[
             #[cfg(feature = "native-h264")]
             "h264",
@@ -2960,7 +2960,7 @@ mod tests {
             let mut options = ThumbnailOptions::at(Rational::from_int(0));
             options.decode_limits.timeout = limit;
             let video = coreav_thumbnail::video_stream(&mut source, &options).unwrap();
-            let backends = crate::thumbnail::backends(None, 0, false, true, StrictSafe::new(false));
+            let backends = crate::thumbnail::backends(None, 0, false, None, StrictSafe::new(false));
             let opened = coreav_decode::open(
                 &video.stream,
                 &options.policy,
@@ -2974,10 +2974,18 @@ mod tests {
                 "{name}"
             );
             let decoder = video.cut(&mut source, opened.decoder, None);
+            let time = coreav_transcode::TimeLimit::Progress(
+                coreav_transcode::progress::Progress::new(limit).unwrap(),
+            );
+            let decoder = coreav_transcode::progress::followed(decoder, &time);
             let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
             let args = "-i in.mp4 -c:v bmp -f image2pipe -";
             piped(args, VideoEncoder::Bmp, |run| {
                 run.held = vec![0; HELD_IMAGES];
+                if let Some(output) = &mut run.continuous {
+                    let reader = SlowReader(Duration::from_millis(300));
+                    output.writer = Some(Sink::Stdout(BufWriter::new(Box::new(reader))));
+                }
                 let shown: BTreeSet<_> = video.packets.iter().map(|p| p.pts).collect();
                 run.choice.times = (0..)
                     .zip(shown)
@@ -2990,7 +2998,7 @@ mod tests {
                 let given = give_frames(&video, &mut source, &mut decoder, &options, run);
                 assert!(given.is_ok(), "{name}");
                 assert_eq!(run.choice.count, 6, "{name}");
-                assert!(run.waited > limit, "{name} {:?}", run.waited);
+                assert!(run.waited > limit * 6, "{name} {:?}", run.waited);
             });
         }
     }
@@ -3047,14 +3055,14 @@ mod tests {
     }
 
     #[test]
-    fn only_the_reader_of_an_image_pipe_moves_the_decoders_deadline() {
+    fn only_the_reader_of_a_pipe_moves_the_decoders_deadline() {
         let times = held("-i in.mp4 -c:v bmp -f image2pipe -", VideoEncoder::Bmp);
         assert!(
             matches!(times[..], [first, second] if first.is_zero() && second >= SLOW),
             "{times:?}"
         );
         let raw = held("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo);
-        assert!(raw.is_empty());
+        assert!(raw.iter().any(|time| *time >= SLOW), "{raw:?}");
     }
 
     #[test]

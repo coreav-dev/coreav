@@ -66,7 +66,7 @@ The live-allocation charge includes initialization, context storage, and actual 
 
 The adapter bounds the spool with the existing transcode spool limit. It charges packet metadata before retaining it, bounds frame count, and subtracts its retained index charge before passing the remaining index budget to the Matroska planner. This prevents producer metadata and the writer's 256-byte-per-packet layout allowance from each spending the full index budget. All derived dimensions, offsets, lengths, sample counts, timestamp products, and counters use checked arithmetic and fallible conversions. Errors distinguish unsupported settings, invalid frame input, resource exhaustion, timeout, and I/O failure.
 
-There is no production `unsafe`, unchecked indexing, `unwrap`, `expect`, panic, or unbounded recursion. Sample and context loops are bounded by admitted dimensions and fixed table sizes. The adapter checks the command deadline before decoding, after each returned frame, within encoding at least once per row, during spool copying, and before publication. No queued frames or worker threads are added for this synchronous encoder.
+There is no production `unsafe`, unchecked indexing, `unwrap`, `expect`, panic, or unbounded recursion. Sample and context loops are bounded by admitted dimensions and fixed table sizes. The adapter checks the time limit, an hour without a frame decoded, a packet encoded or a part of the spool copied, before decoding, after each returned frame, within encoding at least once per row, during spool copying, and before publication. No queued frames or worker threads are added for this synchronous encoder.
 
 ## Exact correctness gate
 

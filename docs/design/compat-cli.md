@@ -1583,7 +1583,8 @@ output's container does not take leaves both, unfinished. CoreAV does not
 imitate this. Whatever stops an output, a damaged input and a usage error
 included, refuses the whole command with every destination as it was, so the
 fallback runs it from the start and leaves what FFmpeg leaves; in strict-safe
-mode nothing is left. Only an output that is also an input, a file that a
+mode nothing is left. A time limit reached is no refusal: the command ends with
+exit status 1, with every destination as it was. Only an output that is also an input, a file that a
 concat list names included, is the usage error that its own command gives:
 FFmpeg would overwrite the source.
 

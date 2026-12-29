@@ -1,12 +1,13 @@
 //! Exact source-clock admission, separate from the native settings cadence.
 
-use std::{mem::size_of, num::NonZeroU64, time::Instant};
+use std::{mem::size_of, num::NonZeroU64};
 
 use coreav_decode::{Error, ErrorKind};
 use coreav_isobmff::Rational;
 use coreav_thumbnail::StreamPacket;
 
 use crate::encoder::FrameRate;
+use crate::progress::TimeLimit;
 
 /// Immutable expected presentation times with one checked nominal settings rate.
 /// The settings rate is the exact presented average, not a conversion to CFR.
@@ -16,7 +17,7 @@ pub struct Timeline {
     next: usize,
     rate: FrameRate,
     last_duration: NonZeroU64,
-    deadline: Instant,
+    deadline: TimeLimit,
 }
 
 impl Timeline {
@@ -29,9 +30,10 @@ impl Timeline {
         clock: Rational,
         max_frames: u64,
         max_metadata_bytes: u64,
-        deadline: Instant,
+        deadline: impl Into<TimeLimit>,
     ) -> Result<Self, Error> {
-        check_deadline(deadline)?;
+        let deadline = deadline.into();
+        check_deadline(&deadline)?;
         if max_frames == 0 || max_metadata_bytes < size_of::<i64>() as u64 {
             return Err(Error::new(ErrorKind::Limit, "invalid AV1 timeline limits"));
         }
@@ -50,7 +52,7 @@ impl Timeline {
         let mut count = 0usize;
         let mut last: Option<(i64, Option<u64>)> = None;
         for packet in packets {
-            check_deadline(deadline)?;
+            check_deadline(&deadline)?;
             if !packet.presented {
                 continue;
             }
@@ -96,14 +98,14 @@ impl Timeline {
             ));
         }
         for packet in packets {
-            check_deadline(deadline)?;
+            check_deadline(&deadline)?;
             if packet.presented {
                 times.push(packet.pts);
             }
         }
-        check_deadline(deadline)?;
+        check_deadline(&deadline)?;
         times.sort_unstable();
-        check_deadline(deadline)?;
+        check_deadline(&deadline)?;
         if times
             .windows(2)
             .any(|pair| matches!(pair, [a, b] if a == b))
@@ -173,7 +175,7 @@ impl Timeline {
         let last_duration = NonZeroU64::new(u64::from(duration)).ok_or_else(|| {
             Error::new(ErrorKind::Unsupported, "AV1 final source duration is zero")
         })?;
-        check_deadline(deadline)?;
+        check_deadline(&deadline)?;
         Ok(Self {
             times,
             next: 0,
@@ -206,12 +208,12 @@ impl Timeline {
         self.times.capacity() as u64 * size_of::<i64>() as u64
     }
 
-    pub(super) fn deadline(&self) -> Instant {
-        self.deadline
+    pub(super) fn deadline(&self) -> &TimeLimit {
+        &self.deadline
     }
 
     pub(super) fn admit(&mut self, pts: i64) -> Result<(), Error> {
-        check_deadline(self.deadline)?;
+        check_deadline(&self.deadline)?;
         if self.times.get(self.next) != Some(&pts) {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -223,7 +225,7 @@ impl Timeline {
     }
 
     pub(super) fn complete(self, duration: NonZeroU64) -> Result<(), Error> {
-        check_deadline(self.deadline)?;
+        check_deadline(&self.deadline)?;
         if self.next != self.times.len() || duration != self.last_duration {
             return Err(Error::new(
                 ErrorKind::InvalidData,
@@ -234,8 +236,8 @@ impl Timeline {
     }
 }
 
-fn check_deadline(deadline: Instant) -> Result<(), Error> {
-    if Instant::now() >= deadline {
+fn check_deadline(deadline: &TimeLimit) -> Result<(), Error> {
+    if deadline.reached() {
         return Err(Error::new(
             ErrorKind::Timeout,
             "AV1 timeline deadline expired",

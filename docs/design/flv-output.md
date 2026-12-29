@@ -65,11 +65,11 @@ These commands go to the fallback, and nothing is written:
   about 24 hours at 30 frames a second with 48 kHz audio. Like the line above,
   this is known only after the encode.
 - An encode to FLV, with `-re`, `-g`, `-profile:v` or `-level`, or any HLS
-  output, that fails for any reason once its input is read: it takes longer than an hour, the time limit of every native
-  encode, a picture or packet is above a limit, a table is damaged, the encoder
+  output, that fails once its input is read: a picture or packet is above a limit, a table is damaged, the encoder
   program fails, or the directory of the output takes no new file, where FFmpeg
   writes over an existing one. FFmpeg then starts from the beginning. Other
-  encodes end with an error (`ffmpeg::left_to_ffmpeg`).
+  encodes end with an error (`ffmpeg::left_to_ffmpeg`), and so does every encode
+  that makes no progress for an hour.
 
 ## Real-time input
 

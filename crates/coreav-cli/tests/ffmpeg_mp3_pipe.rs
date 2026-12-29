@@ -16,7 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NONE: &str = "/nonexistent/no-whole-command-fallback";
 
@@ -298,10 +298,13 @@ fn a_signal_keeps_every_block_read_while_the_output_waits() {
         }
     });
     let mut before = 0;
+    let begun = Instant::now();
     let written = loop {
         std::thread::sleep(Duration::from_secs(1));
+        assert!(begun.elapsed() < Duration::from_secs(120));
+        assert_eq!(child.try_wait().unwrap(), None);
         let now = sent.load(Ordering::SeqCst);
-        if now > 0 && now == before {
+        if now > PIPE && now == before {
             break now;
         }
         before = now;

@@ -2,14 +2,13 @@
 //! place of the libopus process: it takes the same samples and writes the same
 //! records, so that the same checks read both.
 
-use std::time::Instant;
-
 use coreav_decode::{Error, ErrorKind};
 use coreav_opus::Encoder;
 use coreav_worker::opus::{Application, FRAME_SAMPLES, MIN_BITRATE, Settings, Vbr, packets_for};
 
 use crate::audio::SAMPLE_RATE;
 use crate::encoder::{Sink, timeout};
+use crate::progress::TimeLimit;
 
 /// The least bit rate the encoder takes.
 const LEAST_BITRATE: u32 = 64_000;
@@ -58,14 +57,19 @@ pub(crate) struct NativeOpus<S> {
     packets: u64,
     packet: Vec<u8>,
     /// No packet is encoded after it, and the encode does not succeed.
-    deadline: Instant,
+    limit: TimeLimit,
     sink: S,
 }
 
 impl<S: Sink> NativeOpus<S> {
     /// An encoder of `settings`, or `sink` back where they are left to
     /// libopus.
-    pub(crate) fn new(settings: &Settings, deadline: Instant, sink: S) -> Result<Self, S> {
+    pub(crate) fn new(
+        settings: &Settings,
+        limit: impl Into<TimeLimit>,
+        sink: S,
+    ) -> Result<Self, S> {
+        let limit = limit.into();
         let Some(encoder) =
             packet_bytes(settings).and_then(|bytes| Encoder::new(settings.channels, bytes).ok())
         else {
@@ -79,7 +83,7 @@ impl<S: Sink> NativeOpus<S> {
             samples: 0,
             packets: 0,
             packet: Vec::with_capacity(Encoder::MAX_PACKET_BYTES),
-            deadline,
+            limit,
             sink,
         })
     }
@@ -114,7 +118,7 @@ impl<S: Sink> NativeOpus<S> {
     }
 
     fn in_time(&self) -> Result<(), Error> {
-        if Instant::now() >= self.deadline {
+        if !self.limit.step() {
             return Err(timeout());
         }
         Ok(())
@@ -136,7 +140,8 @@ impl<S: Sink> NativeOpus<S> {
         self.packets += 1;
         let length = u16::try_from(self.packet.len()).unwrap_or(u16::MAX);
         self.sink.write(&length.to_le_bytes())?;
-        self.sink.write(&self.packet)
+        self.sink.write(&self.packet)?;
+        Ok(())
     }
 }
 
@@ -144,7 +149,7 @@ impl<S: Sink> NativeOpus<S> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
     use coreav_worker::opus::{Bandwidth, PacketReader, ReadError};
@@ -243,9 +248,9 @@ mod tests {
     struct Bytes(Vec<u8>);
 
     impl Sink for Bytes {
-        fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        fn write(&mut self, bytes: &[u8]) -> Result<bool, Error> {
             self.0.extend_from_slice(bytes);
-            Ok(())
+            Ok(true)
         }
     }
 
@@ -261,7 +266,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::Timeout);
         let mut late = encode(later());
         late.enqueue(&frame).unwrap();
-        late.deadline = Instant::now();
+        late.limit = Instant::now().into();
         let error = late.finish().err().unwrap();
         assert_eq!(error.kind, ErrorKind::Timeout);
     }
@@ -271,9 +276,9 @@ mod tests {
     fn a_last_packet_that_ends_late_fails() {
         struct Slow(Duration);
         impl Sink for Slow {
-            fn write(&mut self, _: &[u8]) -> Result<(), Error> {
+            fn write(&mut self, _: &[u8]) -> Result<bool, Error> {
                 std::thread::sleep(self.0);
-                Ok(())
+                Ok(true)
             }
         }
         let deadline = Instant::now() + Duration::from_millis(200);

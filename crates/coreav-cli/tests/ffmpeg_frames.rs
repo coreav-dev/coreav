@@ -3251,22 +3251,19 @@ fn a_long_image_pipe_is_whole_or_left_to_the_fallback() {
             .args(["-pix_fmt", "yuv420p"])
             .arg(&f.input),
     );
-    // More than 4 GiB of decoded pictures.
-    let options = ["-t", "62", "-r", "1", "-c:v", "bmp", "-f", "image2pipe"];
-    let reference = checked(
-        Command::new(f.oracle.ffmpeg())
-            .args(["-v", "error", "-i"])
-            .arg(&f.input)
-            .args(options)
-            .arg("-"),
-    );
-    assert_eq!(f.success(&options, "-").len(), reference.len());
-    // Too many pixels for the time limit on a slow machine.
-    let output = f.coreav(&["-c:v", "bmp", "-f", "image2pipe"], "-");
-    let message = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(4), "{message}");
-    assert!(message.contains("a video this long"), "{message}");
-    assert!(output.stdout.is_empty());
+    // More than 4 GiB of decoded pictures, also without an end: only an hour
+    // without a frame ends a long command.
+    for end in [&["-t", "62"][..], &[]] {
+        let options = [end, &["-r", "1", "-c:v", "bmp", "-f", "image2pipe"]].concat();
+        let reference = checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .args(&options)
+                .arg("-"),
+        );
+        assert_eq!(f.success(&options, "-").len(), reference.len());
+    }
 }
 
 /// FFmpeg writes the whole pipe or nothing: its images must not follow ours.

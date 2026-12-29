@@ -69,7 +69,7 @@ impl LiveMp3 {
                 HugePages::Kept,
                 launcher,
                 &EncoderLimits::new(AAC_ENCODER_MEMORY),
-                limit,
+                limit.clone(),
             ),
             program,
             limit,
@@ -148,13 +148,13 @@ struct Frames {
 }
 
 impl Sink for Frames {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
         let whole = self
             .reader
             .push(bytes, self.sent.load(Ordering::SeqCst))
             .map_err(|error| coreav_decode::Error::new(ErrorKind::Backend, error.to_string()))?;
         if whole.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.out
             .write_all(&whole)
@@ -162,7 +162,8 @@ impl Sink for Frames {
             .map_err(|error| {
                 let _ = self.unwritten.set(error.kind());
                 coreav_decode::Error::new(ErrorKind::Io, format!("the output: {error}"))
-            })
+            })?;
+        Ok(true)
     }
 }
 

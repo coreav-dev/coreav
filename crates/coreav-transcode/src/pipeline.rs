@@ -54,6 +54,7 @@ use crate::encoder::{
 };
 use crate::mp3::Mp3Audio;
 use crate::pcm::PcmAudio;
+use crate::progress::{TimeLimit, followed};
 use crate::scale::Scale;
 use crate::timing;
 
@@ -323,8 +324,11 @@ pub struct TranscodeOptions {
     /// times, for H.264 output from a Matroska source. It then says which
     /// frames [`Self::start`] and [`Self::limit`] keep.
     pub numbered: Option<Numbered>,
-    /// Wall clock for the whole transcode.
+    /// Wall clock for the whole transcode, without [`Self::time`].
     pub timeout: Duration,
+    /// When the transcode ends, in place of [`Self::timeout`]: it may share a
+    /// clock with other work on the same output.
+    pub time: Option<TimeLimit>,
     /// Which codecs may be decoded, by which backends.
     pub policy: Policy,
     /// Limits of the MP4/MOV parser and the MP4 writer.
@@ -351,6 +355,16 @@ pub struct TranscodeOptions {
 }
 
 impl TranscodeOptions {
+    fn time_limit(&self) -> Result<TimeLimit, Error> {
+        if let Some(time) = &self.time {
+            return Ok(time.clone());
+        }
+        Instant::now()
+            .checked_add(self.timeout)
+            .map(TimeLimit::Deadline)
+            .ok_or_else(|| unsupported("timeout out of range"))
+    }
+
     /// The rate FFmpeg tells libx264 for the source stream at `index`.
     fn rate_of(&self, index: usize) -> Option<FrameRate> {
         let mut rates = self.frame_rates.iter();
@@ -393,6 +407,7 @@ impl Default for TranscodeOptions {
             frame_rates: Vec::new(),
             numbered: None,
             timeout: DEFAULT_TIMEOUT,
+            time: None,
             policy: Policy::default(),
             isobmff_limits: coreav_isobmff::Limits::default(),
             matroska_limits: coreav_mkv::Limits::default(),
@@ -554,11 +569,8 @@ fn unsupported(what: impl Into<String>) -> Error {
     Error::Unsupported(what.into())
 }
 
-fn timed_out() -> Error {
-    Error::Decode(coreav_decode::Error::new(
-        ErrorKind::Timeout,
-        "the transcode took longer than its timeout",
-    ))
+fn timed_out(time: &TimeLimit) -> Error {
+    Error::Decode(time.error())
 }
 
 /// Transcodes `source` (`docs/design/transcode.md`): its video stream to
@@ -579,16 +591,14 @@ pub fn transcode<S: Source, W: Write>(
     output: &Path,
     out: W,
 ) -> Result<Summary, Error> {
-    let deadline = Instant::now()
-        .checked_add(options.timeout)
-        .ok_or_else(|| unsupported("timeout out of range"))?;
+    let time = options.time_limit()?;
     execute(
         source,
         kind,
         Job {
             options,
             launcher,
-            deadline,
+            time,
             video: VideoMode::H264,
         },
         backends,
@@ -601,7 +611,7 @@ pub fn transcode<S: Source, W: Write>(
 struct Job<'a> {
     options: &'a TranscodeOptions,
     launcher: Option<&'a ExecLauncher>,
-    deadline: Instant,
+    time: TimeLimit,
     video: VideoMode,
 }
 
@@ -681,6 +691,22 @@ impl CompletedJob {
 }
 
 fn execute<S: Source, W: Write>(
+    source: S,
+    kind: SourceKind,
+    job: Job<'_>,
+    backends: &[&dyn Backend],
+    output: &Path,
+    out: W,
+) -> Result<CompletedJob, Error> {
+    let time = job.time.clone();
+    time.while_writing(
+        out,
+        |out| encode_and_mux(source, kind, job, backends, output, out),
+        Error::Decode,
+    )
+}
+
+fn encode_and_mux<S: Source, W: Write>(
     mut source: S,
     kind: SourceKind,
     job: Job<'_>,
@@ -691,7 +717,7 @@ fn execute<S: Source, W: Write>(
     let Job {
         options,
         launcher,
-        deadline,
+        time,
         video: mode,
     } = job;
     if let Some(crop) = options.crop {
@@ -888,7 +914,7 @@ fn execute<S: Source, W: Write>(
         }
         #[cfg(feature = "svt-av1")]
         VideoMode::Av1(runtime) => {
-            PreparedVideo::Av1(av1_input::Plan::new(&video, options, runtime, deadline)?)
+            PreparedVideo::Av1(av1_input::Plan::new(&video, options, runtime, &time)?)
         }
     };
     #[cfg(feature = "h264-native")]
@@ -985,7 +1011,7 @@ fn execute<S: Source, W: Write>(
                 ..coreav_audio::Limits::default()
             },
             launcher,
-            deadline,
+            &time,
             output,
             options.max_spool_bytes,
         ) {
@@ -1028,7 +1054,7 @@ fn execute<S: Source, W: Write>(
         .map_err(|_| unsupported("more packets than the Matroska writer takes"))?;
     }
     let mut limits = options.decode_limits.clone();
-    limits.timeout = deadline.saturating_duration_since(Instant::now());
+    limits.timeout = time.left();
     limits.max_decoded_bytes = decoded_bytes_cap(
         &limits,
         video.packets.len(),
@@ -1046,7 +1072,7 @@ fn execute<S: Source, W: Write>(
     let asked = options
         .asked_size
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
-    let decoder = video.cut(&mut source, opened.decoder, asked);
+    let decoder = video.cut(&mut source, followed(opened.decoder, &time), asked);
     #[cfg(not(feature = "av1-measurement"))]
     let mut decoder = decoder;
     #[cfg(feature = "av1-measurement")]
@@ -1089,7 +1115,7 @@ fn execute<S: Source, W: Write>(
             frame_rate,
             program,
             launcher,
-            deadline,
+            time: time.clone(),
             spool: &spool,
             encoder: None,
             first_size: None,
@@ -1109,7 +1135,7 @@ fn execute<S: Source, W: Write>(
             &video,
             options,
             launcher,
-            deadline,
+            time.clone(),
             Arc::clone(&spool),
         )?)),
     };
@@ -1122,8 +1148,8 @@ fn execute<S: Source, W: Write>(
     };
     let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate().take(end).skip(first) {
-        if Instant::now() >= deadline {
-            return Err(timed_out());
+        if time.reached() {
+            return Err(timed_out(&time));
         }
         // Past the cap, wait for the decoder before sending more: a decoder
         // slower than the reads (a long ProRes file through the fallback)
@@ -1131,7 +1157,7 @@ fn execute<S: Source, W: Write>(
         // fails it (`docs/design/transcode.md`, "Pacing").
         if pace.full() {
             pace.wait(
-                deadline,
+                &time,
                 || decoder.receive_frame().map_err(Error::Decode),
                 |frame| {
                     let counts = run.presented(&frame);
@@ -1182,8 +1208,8 @@ fn execute<S: Source, W: Write>(
     let decoder_info = decoder.info().clone();
     drop(decoder);
     let completed = run.finish()?;
-    if Instant::now() >= deadline {
-        return Err(timed_out());
+    if time.reached() {
+        return Err(timed_out(&time));
     }
     // Read back through the handle that created the file, never by path.
     let data = BufferedSource::new(FileSource::from_file(spool.handle()?).map_err(spool_read)?);
@@ -1993,14 +2019,15 @@ impl Pace {
     /// more), so every packet counted is retired.
     fn wait<T>(
         &mut self,
-        deadline: Instant,
+        time: impl Into<TimeLimit>,
         mut poll: impl FnMut() -> Result<Option<T>, Error>,
         mut take: impl FnMut(T) -> Result<bool, Error>,
     ) -> Result<(), Error> {
+        let time = time.into();
         let mut last = Instant::now();
         while self.full() {
-            if Instant::now() >= deadline {
-                return Err(timed_out());
+            if time.reached() {
+                return Err(timed_out(&time));
             }
             if let Some(frame) = poll()? {
                 if take(frame)? {
@@ -2257,7 +2284,7 @@ struct Run<'a> {
     frame_rate: FrameRate,
     program: H264Program,
     launcher: Option<&'a ExecLauncher>,
-    deadline: Instant,
+    time: TimeLimit,
     spool: &'a Spool,
     /// x264's timecode file.
     timecodes: Option<PathBuf>,
@@ -2502,7 +2529,7 @@ impl Run<'_> {
                             &settings,
                             self.launcher,
                             &limits,
-                            self.deadline,
+                            &self.time,
                             sink,
                         )
                         .map_err(|e| match e.kind {
@@ -2550,8 +2577,8 @@ impl Run<'_> {
                 "the frame size changes within the stream, and the frames are not resized",
             ));
         }
-        if Instant::now() >= self.deadline {
-            return Err(timed_out());
+        if self.time.reached() {
+            return Err(timed_out(&self.time));
         }
         let pixels = if let Some(crop) = self.options.crop {
             let picture = decoded.pixels.into_cpu().map_err(frame_error)?;
@@ -2578,15 +2605,15 @@ impl Run<'_> {
             )
         };
         // A resize of a large frame takes time of its own.
-        if Instant::now() >= self.deadline {
-            return Err(timed_out());
+        if self.time.reached() {
+            return Err(timed_out(&self.time));
         }
         let den = (self.options.numbered.as_ref()).map_or(0, |n| n.rate.den);
         let step = i64::from(den);
         let mut time = time;
         for _ in 1..self.repeats.get(&pts).copied().unwrap_or(1) {
-            if Instant::now() >= self.deadline {
-                return Err(timed_out());
+            if self.time.reached() {
+                return Err(timed_out(&self.time));
             }
             self.sent.fetch_add(1, Ordering::SeqCst);
             encoder.send_frame_at(pixels.clone(), time)?;
@@ -2605,10 +2632,11 @@ impl Run<'_> {
         self.sent.fetch_add(1, Ordering::SeqCst);
         let encoded = encoder.send_frame_at(pixels, time);
         #[cfg(feature = "h264-native")]
-        if self.options.native_h264.is_some() && Instant::now() >= self.deadline {
-            return Err(timed_out());
+        if self.options.native_h264.is_some() && self.time.reached() {
+            return Err(timed_out(&self.time));
         }
         encoded?;
+        self.time.moved();
         self.sent_pts.push(time);
         self.last = Some((pts, time));
         Ok(())
@@ -3096,13 +3124,15 @@ fn sink_error(kind: ErrorKind, message: &str) -> coreav_decode::Error {
 }
 
 impl Sink for SpoolSink {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
+        let before = self.pictures.len();
         self.reader
             .set_max_pictures(self.sent.load(Ordering::SeqCst));
         self.reader.push(bytes).map_err(|e| {
             coreav_decode::Error::new(ErrorKind::Backend, format!("the encoder's output: {e}"))
         })?;
-        self.drain()
+        self.drain()?;
+        Ok(self.pictures.len() > before)
     }
 }
 
@@ -3208,6 +3238,288 @@ mod tests {
     }
 
     #[cfg(feature = "h264-native")]
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes()[..], kind, body].concat()
+    }
+    #[cfg(feature = "h264-native")]
+    fn full(kind: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
+        bx(kind, &[&flags.to_be_bytes()[..], body].concat())
+    }
+    #[cfg(feature = "h264-native")]
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    /// A 16x16 H.264 MP4 of `frames` frames, each a tick long and of 8 zero
+    /// bytes.
+    #[cfg(feature = "h264-native")]
+    fn movie(timescale: u32, frames: u32) -> Vec<u8> {
+        let mut entry = vec![0u8; 6];
+        entry.extend_from_slice(&1u16.to_be_bytes());
+        entry.extend_from_slice(&[0u8; 16]);
+        entry.extend_from_slice(&[0, 16, 0, 16]);
+        entry.extend_from_slice(&[0u8; 50]);
+        entry.extend_from_slice(&bx(b"avcC", &[1, 66, 0, 30, 0xff, 0xe0, 0]));
+        let mut tkhd = words(&[0, 0, 1, 0, frames]);
+        tkhd.extend_from_slice(&[0u8; 16]);
+        tkhd.extend_from_slice(&words(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]));
+        tkhd.extend_from_slice(&words(&[16 << 16, 16 << 16]));
+        let mut hdlr = words(&[0]);
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0u8; 13]);
+        let dref = full(b"dref", 0, &[words(&[1]), full(b"url ", 1, &[])].concat());
+        let stbl = [
+            full(b"stsd", 0, &[words(&[1]), bx(b"avc1", &entry)].concat()),
+            full(b"stts", 0, &words(&[1, frames, 1])),
+            full(b"stsc", 0, &words(&[1, 1, frames, 1])),
+            full(b"stsz", 0, &words(&[8, frames])),
+            full(b"stco", 0, &words(&[1, 0])),
+        ]
+        .concat();
+        let minf = [
+            full(b"vmhd", 1, &[0; 8]),
+            bx(b"dinf", &dref),
+            bx(b"stbl", &stbl),
+        ]
+        .concat();
+        let mdia = [
+            full(
+                b"mdhd",
+                0,
+                &[words(&[0, 0, timescale, frames]), vec![0x55, 0xc4, 0, 0]].concat(),
+            ),
+            full(b"hdlr", 0, &hdlr),
+            bx(b"minf", &minf),
+        ]
+        .concat();
+        let trak = bx(
+            b"trak",
+            &[full(b"tkhd", 3, &tkhd), bx(b"mdia", &mdia)].concat(),
+        );
+        let mut mvhd = words(&[0, 0, timescale, frames]);
+        mvhd.extend_from_slice(&[0u8; 76]);
+        mvhd.extend_from_slice(&words(&[2]));
+        let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isom");
+        let moov = bx(b"moov", &[full(b"mvhd", 0, &mvhd), trak].concat());
+        let offset = u32::try_from(ftyp.len() + moov.len() + 8).unwrap();
+        let moov = moov
+            .windows(4)
+            .position(|w| w == b"stco")
+            .map(|at| {
+                let mut moov = moov.clone();
+                moov[at + 12..at + 16].copy_from_slice(&offset.to_be_bytes());
+                moov
+            })
+            .unwrap();
+        [ftyp, moov, bx(b"mdat", &vec![0u8; frames as usize * 8])].concat()
+    }
+
+    #[cfg(feature = "h264-native")]
+    fn blank(pts: Option<i64>) -> Frame {
+        let format = coreav_frame::PixelFormat::YUV420P;
+        Frame {
+            pts,
+            color: coreav_frame::ColorInfo::default(),
+            pixels: coreav_frame::Picture::zeroed(16, 16, format)
+                .unwrap()
+                .into(),
+        }
+    }
+
+    /// Gives a blank 16x16 frame for each packet after `each`, and none from
+    /// the packet at `stuck` on.
+    #[cfg(feature = "h264-native")]
+    struct Slow {
+        each: Duration,
+        stuck: Option<usize>,
+    }
+
+    #[cfg(feature = "h264-native")]
+    struct SlowDecoder {
+        each: Duration,
+        stuck: Option<usize>,
+        packets: usize,
+        ready: std::collections::VecDeque<Frame>,
+        info: coreav_decode::DecoderInfo,
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl Backend for Slow {
+        fn kind(&self) -> coreav_decode::BackendKind {
+            coreav_decode::BackendKind::Native
+        }
+        fn supports(
+            &self,
+            _: &coreav_decode::StreamConfig,
+            _: &coreav_decode::StreamTraits,
+        ) -> coreav_decode::Support {
+            coreav_decode::Support::Yes
+        }
+        fn open(
+            &self,
+            _: &coreav_decode::StreamConfig,
+            _: &coreav_decode::Limits,
+        ) -> Result<Box<dyn coreav_decode::Decoder>, coreav_decode::Error> {
+            Ok(Box::new(SlowDecoder {
+                each: self.each,
+                stuck: self.stuck,
+                packets: 0,
+                ready: std::collections::VecDeque::new(),
+                info: coreav_decode::DecoderInfo {
+                    backend: coreav_decode::BackendKind::Native,
+                    isolation: coreav_decode::Isolation::InProcess,
+                    decoder: "slow".into(),
+                },
+            }))
+        }
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl coreav_decode::Decoder for SlowDecoder {
+        fn send_packet(
+            &mut self,
+            packet: &coreav_decode::Packet<'_>,
+        ) -> Result<(), coreav_decode::Error> {
+            std::thread::sleep(self.each);
+            if self.stuck.is_none_or(|stuck| self.packets < stuck) {
+                self.ready.push_back(blank(packet.pts));
+            }
+            self.packets += 1;
+            Ok(())
+        }
+        fn send_eof(&mut self) -> Result<(), coreav_decode::Error> {
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> Result<Option<Frame>, coreav_decode::Error> {
+            Ok(self.ready.pop_front())
+        }
+        fn info(&self) -> &coreav_decode::DecoderInfo {
+            &self.info
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+            work();
+        }
+    }
+
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn an_encode_ends_only_after_a_time_without_progress() {
+        let patience = Duration::from_secs(2);
+        let data = movie(25, 12);
+        let output =
+            std::env::temp_dir().join(format!("coreav-progress-{}.mp4", std::process::id()));
+        let encode = |stuck, time| {
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                timeout: patience,
+                time,
+                ..TranscodeOptions::default()
+            };
+            let each = Duration::from_millis(300);
+            let source = coreav_isobmff::SliceSource::new(&data);
+            let backend = Slow { each, stuck };
+            let mut file = Vec::new();
+            let kind = SourceKind::Mp4;
+            transcode(
+                source,
+                kind,
+                &options,
+                &[&backend],
+                None,
+                &output,
+                &mut file,
+            )
+            .map(|done| done.video.frames)
+        };
+        let limit = || Some(TimeLimit::progress(patience).unwrap());
+        assert_eq!(encode(None, limit()).unwrap(), 12);
+        for (stuck, time) in [(Some(2), limit()), (None, None)] {
+            let ended = encode(stuck, time);
+            assert!(
+                matches!(&ended, Err(Error::Decode(e)) if e.kind == ErrorKind::Timeout),
+                "{stuck:?}: {ended:?}"
+            );
+        }
+    }
+
+    /// Takes `waits` as long as the clock lasts, each in one write.
+    #[cfg(feature = "h264-native")]
+    struct Stalled {
+        time: TimeLimit,
+        waits: std::ops::Range<usize>,
+        writes: usize,
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl Write for Stalled {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            while self.waits.contains(&self.writes) && !self.time.reached() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            self.writes += 1;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A write that outlasts the clock ends the encode, unless it was the last:
+    /// the output is complete then.
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn the_clock_runs_until_the_output_is_complete() {
+        let data = movie(25, 12);
+        let output = std::env::temp_dir().join(format!("coreav-mux-{}.mp4", std::process::id()));
+        let written = |waits: std::ops::Range<usize>| {
+            let time = TimeLimit::progress(Duration::from_secs(2)).unwrap();
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                time: Some(time.clone()),
+                ..TranscodeOptions::default()
+            };
+            let mut out = Stalled {
+                time: time.clone(),
+                waits,
+                writes: 0,
+            };
+            let backend = Slow {
+                each: Duration::ZERO,
+                stuck: None,
+            };
+            let source = coreav_isobmff::SliceSource::new(&data);
+            let backends: [&dyn Backend; 1] = [&backend];
+            let done = transcode(
+                source,
+                SourceKind::Mp4,
+                &options,
+                &backends,
+                None,
+                &output,
+                &mut out,
+            );
+            (done.map(|_| out.writes), time.reached())
+        };
+        let writes = written(0..0).0.unwrap();
+        assert!(writes > 2, "{writes}");
+        for stalled in [0, writes - 2] {
+            let Err(Error::Decode(error)) = written(stalled..stalled + 1).0 else {
+                panic!("write {stalled} of {writes} was slow and the encode went on");
+            };
+            assert_eq!(error.kind, ErrorKind::Timeout);
+        }
+        let (done, late) = written(writes - 1..writes);
+        assert_eq!((done.unwrap(), late), (writes, true));
+    }
+
+    #[cfg(feature = "h264-native")]
     #[test]
     fn native_matroska_cadence_is_refused_before_the_decoder_opens() {
         use coreav_decode::{BackendKind, Decoder, Limits, StreamConfig, StreamTraits, Support};
@@ -3229,77 +3541,6 @@ mod tests {
                 Err(sink_error(ErrorKind::Unsupported, "counted"))
             }
         }
-        fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-            let size = u32::try_from(body.len() + 8).unwrap();
-            [&size.to_be_bytes()[..], kind, body].concat()
-        }
-        fn full(kind: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
-            bx(kind, &[&flags.to_be_bytes()[..], body].concat())
-        }
-        fn words(values: &[u32]) -> Vec<u8> {
-            values.iter().flat_map(|v| v.to_be_bytes()).collect()
-        }
-        fn movie(timescale: u32) -> Vec<u8> {
-            let frames = 4u32;
-            let mut entry = vec![0u8; 6];
-            entry.extend_from_slice(&1u16.to_be_bytes());
-            entry.extend_from_slice(&[0u8; 16]);
-            entry.extend_from_slice(&[0, 16, 0, 16]);
-            entry.extend_from_slice(&[0u8; 50]);
-            entry.extend_from_slice(&bx(b"avcC", &[1, 66, 0, 30, 0xff, 0xe0, 0]));
-            let mut tkhd = words(&[0, 0, 1, 0, frames]);
-            tkhd.extend_from_slice(&[0u8; 16]);
-            tkhd.extend_from_slice(&words(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]));
-            tkhd.extend_from_slice(&words(&[16 << 16, 16 << 16]));
-            let mut hdlr = words(&[0]);
-            hdlr.extend_from_slice(b"vide");
-            hdlr.extend_from_slice(&[0u8; 13]);
-            let dref = full(b"dref", 0, &[words(&[1]), full(b"url ", 1, &[])].concat());
-            let stbl = [
-                full(b"stsd", 0, &[words(&[1]), bx(b"avc1", &entry)].concat()),
-                full(b"stts", 0, &words(&[1, frames, 1])),
-                full(b"stsc", 0, &words(&[1, 1, frames, 1])),
-                full(b"stsz", 0, &words(&[8, frames])),
-                full(b"stco", 0, &words(&[1, 0])),
-            ]
-            .concat();
-            let minf = [
-                full(b"vmhd", 1, &[0; 8]),
-                bx(b"dinf", &dref),
-                bx(b"stbl", &stbl),
-            ]
-            .concat();
-            let mdia = [
-                full(
-                    b"mdhd",
-                    0,
-                    &[words(&[0, 0, timescale, frames]), vec![0x55, 0xc4, 0, 0]].concat(),
-                ),
-                full(b"hdlr", 0, &hdlr),
-                bx(b"minf", &minf),
-            ]
-            .concat();
-            let trak = bx(
-                b"trak",
-                &[full(b"tkhd", 3, &tkhd), bx(b"mdia", &mdia)].concat(),
-            );
-            let mut mvhd = words(&[0, 0, timescale, frames]);
-            mvhd.extend_from_slice(&[0u8; 76]);
-            mvhd.extend_from_slice(&words(&[2]));
-            let ftyp = bx(b"ftyp", b"isom\0\0\x02\0isom");
-            let moov = bx(b"moov", &[full(b"mvhd", 0, &mvhd), trak].concat());
-            let offset = u32::try_from(ftyp.len() + moov.len() + 8).unwrap();
-            let moov = moov
-                .windows(4)
-                .position(|w| w == b"stco")
-                .map(|at| {
-                    let mut moov = moov.clone();
-                    moov[at + 12..at + 16].copy_from_slice(&offset.to_be_bytes());
-                    moov
-                })
-                .unwrap();
-            [ftyp, moov, bx(b"mdat", &[0u8; 32])].concat()
-        }
         let output =
             std::env::temp_dir().join(format!("coreav-native-cadence-{}.mkv", std::process::id()));
         for (timescale, doc_type, refused) in [
@@ -3307,7 +3548,7 @@ mod tests {
             (1000, Some(coreav_mkv::DocType::Matroska), false),
             (1001, None, false),
         ] {
-            let data = movie(timescale);
+            let data = movie(timescale, 4);
             let backend = Opens(AtomicUsize::new(0));
             let options = TranscodeOptions {
                 native_h264: Some(crate::native_h264::NativeH264::new(
@@ -3350,7 +3591,7 @@ mod tests {
                 ..TranscodeOptions::default()
             };
             let result = transcode(
-                coreav_isobmff::SliceSource::new(&movie(1000)),
+                coreav_isobmff::SliceSource::new(&movie(1000, 4)),
                 SourceKind::Mp4,
                 &options,
                 &[&backend],

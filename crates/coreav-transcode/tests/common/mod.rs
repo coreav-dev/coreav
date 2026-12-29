@@ -151,7 +151,7 @@ impl Collect {
 }
 
 impl Sink for Collect {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, Error> {
         if self.bytes.len() + bytes.len() > self.limit {
             return Err(Error::new(
                 coreav_decode::ErrorKind::Limit,
@@ -159,7 +159,7 @@ impl Sink for Collect {
             ));
         }
         self.bytes.extend_from_slice(bytes);
-        Ok(())
+        Ok(true)
     }
 }
 
