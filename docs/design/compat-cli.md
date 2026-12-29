@@ -1496,7 +1496,10 @@ command that would encode a cover picture (`-map 0 -c:v libx264`) is
 refused (`encoding a cover picture`): `ffmpeg` fails on it, exit status
 234, and writes nothing. The clip, segment and M4A jobs carry no cover
 picture: their selection rules refuse one by name (`one video and one
-audio stream`, `an M4A output of other than one audio stream`).
+audio stream`, `an M4A output of other than one audio stream`). Of several
+cover pictures without a video track, the default selection takes the first,
+whatever their sizes (black box). A copy into Matroska writes a selected
+cover picture as a video track ([`mkv-write.md`](mkv-write.md)).
 
 Ordinary single-input ISO copy rebuilds media durations from copied samples and track durations from validated edits or media, rather than keeping conflicting declared header overrides. Simple edits that cut the copied presentation refuse before output; AAC may retain a partial final sample. Edits extending beyond the complete end's movie-tick ceiling refuse unless they are AAC edits that can be shortened to an exactly representable end. Native `coreav remux` retains its separate default preservation policy. This changes neither sample selection nor source packet clocks; see [the copied-header plan](copy-header-durations.md).
 
@@ -1589,7 +1592,8 @@ output's container does not take leaves both, unfinished. CoreAV does not
 imitate this. Whatever stops an output, a damaged input and a usage error
 included, refuses the whole command with every destination as it was, so the
 fallback runs it from the start and leaves what FFmpeg leaves; in strict-safe
-mode nothing is left. Only an output that is also an input, a file that a
+mode nothing is left. A time limit reached is no refusal: the command ends with
+exit status 1, with every destination as it was. Only an output that is also an input, a file that a
 concat list names included, is the usage error that its own command gives:
 FFmpeg would overwrite the source.
 

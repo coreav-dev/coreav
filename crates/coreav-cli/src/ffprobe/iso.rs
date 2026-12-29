@@ -117,6 +117,7 @@
 //!   description's `samplesPerPacket` and `bytesPerFrame`, or the format's
 //!   own), as many as fit in 1,024 samples, at least one.
 
+use super::mkv::image;
 use super::model::{Unit, Value, s, time};
 use super::names;
 use super::video::{self, VideoInfo};
@@ -896,7 +897,8 @@ pub(super) fn probe<S: Source>(
         .zip(&spans)
         .map(|(st, (_, _, _, duration))| Listed::of(st, *duration))
         .collect();
-    let covers = cover_streams(&mut report, &spans, &meta.covers);
+    let in_file = !probed.movie.compressed;
+    let covers = cover_streams(&mut report, &spans, &meta.covers, in_file);
     if printed != spans || listed != spans {
         let times = |&(.., start, duration): &Span| (start, duration);
         let tracks = printed
@@ -906,7 +908,7 @@ pub(super) fn probe<S: Source>(
             .map(|(times, i)| (i, times));
         let covers = covers
             .iter()
-            .map(|(i, ..)| (*i, in_ticks(span(&printed), COVER_TIME_BASE)));
+            .map(|(i, _)| (*i, in_ticks(span(&printed), COVER_TIME_BASE)));
         let later = listed.iter().zip(&printed).zip(0..);
         let later = later.filter(|((listed, printed), _)| listed != printed);
         report.printed = Some(super::PrintedTiming {
@@ -915,11 +917,11 @@ pub(super) fn probe<S: Source>(
             format: format_timing(probed.size, output_span(&printed)),
         });
     }
-    report.covers = covers.iter().map(|(index, at, _)| (*index, *at)).collect();
-    let in_file = !probed.movie.compressed;
+    report.covers.clone_from(&covers);
+    report.unlisted_covers.extend(&meta.unlisted_covers);
     let covers = covers
         .into_iter()
-        .map(|(index, at, size)| (index, in_file.then_some(at), size))
+        .map(|(index, cover)| (index, in_file.then_some(cover.offset), cover.size))
         .collect();
     let pictures = probed
         .movie
@@ -943,58 +945,121 @@ pub(super) fn probe<S: Source>(
 /// The time base of a cover picture's stream.
 const COVER_TIME_BASE: i64 = 90_000;
 
-/// Each cover picture whose JPEG or PNG header can be read becomes an
-/// attached-picture stream after the tracks, as `ffprobe` lists it: the
-/// picture's own properties, `id` 0x0, the format's start and duration in
-/// 1/90000, and one untimed packet holding the picture. Returns each
-/// stream's index, and its packet's position and size.
+/// Appends the cover pictures as `ffprobe` lists them, those with a JPEG or PNG
+/// header that can be read, and returns their streams.
 fn cover_streams(
     report: &mut Report,
     spans: &[Span],
     covers: &[super::iso_meta::Cover],
-) -> Vec<(usize, u64, u64)> {
-    let (start, duration) = span(spans);
-    let ticks = |us: i64| {
-        let n = i128::from(us) * i128::from(COVER_TIME_BASE);
-        i64::try_from((2 * n + 1_000_000).div_euclid(2_000_000)).ok()
-    };
+    in_file: bool,
+) -> Vec<(usize, super::CoverPlace)> {
+    let times = in_ticks(span(spans), COVER_TIME_BASE);
     let mut out = Vec::new();
     for cover in covers {
-        let picture = match cover.data.get(..4) {
-            Some([0xff, 0xd8, ..]) => super::mkv::image::jpeg(&cover.data),
-            Some([0x89, b'P', b'N', b'G']) => super::mkv::image::png(&cover.data),
-            _ => None,
+        let place = super::CoverPlace {
+            offset: cover.offset,
+            size: u64::try_from(cover.data.len()).unwrap_or(u64::MAX),
+            in_file,
+            readable: true,
+            srgb: false,
         };
-        let Some(picture) = picture else {
-            continue;
-        };
-        let index = report.streams.len();
-        let mut stream = super::mkv::picture_stream(
-            &picture,
-            index,
-            start.and_then(ticks),
-            duration.and_then(ticks),
-            Vec::new(),
-        );
-        for (key, value) in &mut stream.entries {
-            if *key == "id" {
-                *value = s("0x0");
-            }
-        }
-        report.streams.push(stream);
-        report.time_bases.push((1, COVER_TIME_BASE));
-        let size = u64::try_from(cover.data.len()).unwrap_or(u64::MAX);
-        out.push((index, cover.offset, size));
-    }
-    if !out.is_empty() {
-        let streams = int(report.streams.len());
-        for (key, value) in &mut report.format {
-            if *key == "nb_streams" {
-                *value = streams.clone();
-            }
+        match picture(&cover.data) {
+            Some(picture) => out.push(cover_stream(report, &picture, place, times)),
+            None => report.unlisted_covers.push(place),
         }
     }
     out
+}
+
+fn picture(head: &[u8]) -> Option<image::Picture> {
+    match head.get(..4)? {
+        [0xff, 0xd8, ..] => image::jpeg(head),
+        [0x89, b'P', b'N', b'G'] => image::png(head),
+        _ => None,
+    }
+}
+
+/// Appends one cover picture.
+fn cover_stream(
+    report: &mut Report,
+    picture: &image::Picture,
+    place: super::CoverPlace,
+    (start, duration): super::Times,
+) -> (usize, super::CoverPlace) {
+    let index = report.streams.len();
+    let mut stream = super::mkv::picture_stream(picture, index, start, duration, Vec::new());
+    for (key, value) in &mut stream.entries {
+        if *key == "id" {
+            *value = s("0x0");
+        }
+    }
+    report.streams.push(stream);
+    report.time_bases.push((1, COVER_TIME_BASE));
+    let streams = int(report.streams.len());
+    for (key, value) in &mut report.format {
+        if *key == "nb_streams" {
+            *value = streams.clone();
+        }
+    }
+    let srgb = picture.srgb;
+    (index, super::CoverPlace { srgb, ..place })
+}
+
+/// Lists the unlisted cover pictures with the others in file order, as `ffmpeg`
+/// does, also one that cannot be read ([`super::CoverPlace::readable`]).
+pub fn list_all_covers<S: Source>(
+    report: &mut Report,
+    source: &mut S,
+) -> Result<(), coreav_isobmff::Error> {
+    let first = report
+        .covers
+        .first()
+        .map_or(report.streams.len(), |(i, _)| *i);
+    let mut listed = report.streams.split_off(first).into_iter();
+    report.time_bases.truncate(first);
+    let mut covers: Vec<_> = std::mem::take(&mut report.covers)
+        .into_iter()
+        .map(|(_, place)| (place, listed.next()))
+        .chain(report.unlisted_covers.drain(..).map(|place| (place, None)))
+        .collect();
+    covers.sort_by_key(|(place, _)| place.offset);
+    let len = source.len()?;
+    let mut reads = image::HEADER_READS;
+    for (place, listed) in covers {
+        let index = report.streams.len();
+        if let Some(mut stream) = listed {
+            for (key, value) in &mut stream.entries {
+                if *key == "index" {
+                    *value = int(index);
+                }
+            }
+            report.streams.push(stream);
+            report.time_bases.push((1, COVER_TIME_BASE));
+            report.covers.push((index, place));
+            continue;
+        }
+        let end = place.offset.checked_add(place.size);
+        let mut head = Vec::new();
+        if place.in_file && end.is_some_and(|end| end <= len) {
+            head = image::header(source, place.offset, place.size, &mut reads)?;
+        }
+        let picture = picture(&head).filter(|picture| picture.width > 0 && picture.height > 0);
+        let readable = picture.is_some();
+        let picture = picture.unwrap_or(image::Picture {
+            codec: "mjpeg",
+            width: 0,
+            height: 0,
+            pix_fmt: None,
+            profile: None,
+            bits: None,
+            srgb: false,
+            aspect: None,
+        });
+        let place = super::CoverPlace { readable, ..place };
+        let cover = cover_stream(report, &picture, place, (None, None));
+        report.covers.push(cover);
+    }
+    Ok(())
 }
 
 /// A track whose protected sample entry is described as the format it

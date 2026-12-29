@@ -450,7 +450,7 @@ never exceed one it inherited: a process cannot raise its hard limit.
 **Time.** Every wait in the parent ends at the decoder's deadline
 (`Limits::timeout`); past it the worker is killed and the call fails
 with `Timeout`. A keeper thread owns the worker process: it kills it at
-the deadline, when the decoder fails, or when the decoder is dropped,
+the deadline (a clock ends only the waits), when the decoder fails, or when the decoder is dropped,
 which also makes a write blocked on a worker that stopped reading fail.
 Writes go through a writer thread and the caller waits for each at most
 until the deadline, so even a worker that hands its input to a process
@@ -472,14 +472,17 @@ before, and the write would end the process. The worker's CPU limit bounds a
 decoder that spins without doing I/O, even if the parent has gone.
 
 `Decoder::hold` runs work of the caller that waits for something else, such as
-a write to a pipe, and moves the deadline by the time the caller measured in
-that wait. The keeper doesn't kill the worker meanwhile. A decoder that hangs
-gets no more time than that: afterwards it has what is left of its own. Only
-the parent can move the deadline, and only with `WorkerOptions::pausable`,
-which `-f image2pipe` sets. The method has no default, so a decoder that wraps
-another one can't lose the call. Such a worker keeps no deadline of its own,
-because that one could pass while it waits for a free slot. Its processor
-time, memory and open files stay limited as before.
+a write to a pipe, and leaves the time that the caller measured in that wait out
+of the decoder's time. For a worker that takes `WorkerOptions::clock`, which
+encodes and frame output set: the clock of the whole output (`transcode.md`,
+"Limits") then stands in for the deadline, and ends only calls that wait for the
+worker. The keeper has no deadline, because the caller can spend longer than
+that on other steps between two calls, and neither has the worker, because it
+can wait that long for a free slot. A
+worker that hangs is killed by the next call that waits for it. Its processor
+time is seven days for each CPU instead of what the timeout allows; its memory
+and open files stay limited as before. The method has no default, so a decoder
+that wraps another one can't lose the call.
 
 **Memory.** Each process of a sandboxed decoder has a memory budget,
 `Limits::max_memory_bytes` (default 8 GiB).
@@ -692,8 +695,10 @@ fixed:
   demuxer, filters and output are about the pipes between CoreAV and FFmpeg,
   so they are only kept for the report of a failure, as the other lines are.
   The text may repeat bytes of the source, and the worker may be compromised:
-  worker and parent each keep 5 lines of at most 240 printable ASCII
-  characters and count the rest. `SandboxedBackend::errors` holds them.
+  worker and parent each keep 5 lines of at most 240 bytes and count the
+  rest. `SandboxedBackend::errors` holds them. Control, format and
+  bidirectional characters, line separators, invalid UTF-8 and U+FFFD, which
+  stands for it, are left out.
   The text of a failed decode goes through the same filter in the parent.
 
 Rejected: elementary streams per codec (Annex B for H.264 and HEVC, IVF

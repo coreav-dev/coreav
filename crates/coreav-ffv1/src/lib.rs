@@ -178,7 +178,24 @@ impl Encoder {
     /// Encodes one independent frame, checking `deadline` at least every row.
     /// No picture, packet, or adaptive sample state is retained after return.
     pub fn encode(&mut self, picture: &Picture, deadline: Instant) -> Result<Vec<u8>, Error> {
-        check_deadline(deadline)?;
+        self.encode_while(picture, || Instant::now() < deadline)
+    }
+
+    /// [`Self::encode`], asking `goes_on` at least every row whether time is
+    /// left.
+    pub fn encode_while(
+        &mut self,
+        picture: &Picture,
+        goes_on: impl Fn() -> bool,
+    ) -> Result<Vec<u8>, Error> {
+        let check = || {
+            if goes_on() {
+                Ok(())
+            } else {
+                Err(Error::Timeout)
+            }
+        };
+        check()?;
         if picture.width() != self.settings.width
             || picture.height() != self.settings.height
             || picture.format() != self.settings.format
@@ -228,7 +245,7 @@ impl Encoder {
                         .get_mut(usize::from(p != 0))
                         .ok_or(Error::InvalidFrame)?;
                     for y in 0..region.height {
-                        check_deadline(deadline)?;
+                        check()?;
                         let row = picture.row(p, region.y + y).ok_or(Error::InvalidFrame)?;
                         let top = if y == 0 {
                             None
@@ -284,7 +301,7 @@ impl Encoder {
                 bytes.parity(start)?;
             }
         }
-        check_deadline(deadline)?;
+        check()?;
         Ok(bytes.into_vec())
     }
 }
@@ -346,14 +363,6 @@ fn quant(difference: i32) -> i32 {
         _ => 2,
     };
     if folded < 0 { -magnitude } else { magnitude }
-}
-
-fn check_deadline(deadline: Instant) -> Result<(), Error> {
-    if Instant::now() >= deadline {
-        Err(Error::Timeout)
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]

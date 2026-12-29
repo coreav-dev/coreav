@@ -943,6 +943,506 @@ fn a_copy_that_leaves_tags_out_says_so_unless_told_not_to() {
     }
 }
 
+/// A PNG of `size` bytes, most of them in a private chunk.
+fn png(small: &[u8], size: usize) -> Vec<u8> {
+    let data = vec![7; size - small.len() - 12];
+    let mut chunk = b"prVt".to_vec();
+    chunk.extend(data);
+    let mut crc = u32::MAX;
+    for byte in &chunk {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = crc >> 1 ^ 0xEDB8_8320 & (crc & 1).wrapping_neg();
+        }
+    }
+    let length = u32::try_from(size - small.len() - 12).unwrap();
+    [
+        &small[..33],
+        &length.to_be_bytes(),
+        &chunk,
+        &(!crc).to_be_bytes(),
+        &small[33..],
+    ]
+    .concat()
+}
+
+/// An M4A, or an MP4 with a picture without B-frames, that has these covers.
+fn covered(ffmpeg: &Path, output: &Path, covers: &[&Path]) {
+    let mut command = Command::new(ffmpeg);
+    command.args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1"]);
+    let video = output.extension().is_some_and(|name| name == "mp4");
+    if video {
+        command.args(["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=1"]);
+    }
+    for cover in covers {
+        command.arg("-i").arg(cover);
+    }
+    let inputs = 1 + usize::from(video) + covers.len();
+    for input in 0..inputs {
+        command.args(["-map", &input.to_string()]);
+    }
+    command.args(["-c", "copy", "-c:a", "aac"]);
+    if video {
+        command.args(["-c:v:0", "libx264", "-bf", "0"]);
+    }
+    for index in 0..covers.len() {
+        let stream = index + usize::from(video);
+        command.args([&format!("-disposition:v:{stream}"), "attached_pic"]);
+    }
+    run(command.arg("-y").arg(output));
+}
+
+/// Every stream with its flags and tags, and every packet with its data.
+fn streams_and_data(ffprobe: &Path, path: &Path) -> (Value, Vec<Value>) {
+    let entries = "stream=index,codec_name,width,height,pix_fmt,sample_aspect_ratio,\
+                   color_range,color_space,color_transfer,color_primaries,start_time,\
+                   r_frame_rate,avg_frame_rate,extradata_size:stream_disposition:\
+                   stream_tags=DURATION:packet=stream_index,pts_time,flags,data_hash";
+    let shown = run(Command::new(ffprobe)
+        .args(["-v", "error", "-show_data_hash", "md5", "-of", "json"])
+        .args(["-show_entries", &entries.replace(' ', "")])
+        .arg(path));
+    let mut shown: Value = serde_json::from_slice(&shown).unwrap();
+    let Value::Array(mut packets) = shown["packets"].take() else {
+        panic!("{shown}");
+    };
+    packets.sort_by_key(|packet| packet["stream_index"].as_u64());
+    (shown["streams"].take(), packets)
+}
+
+#[test]
+fn a_copy_to_matroska_keeps_cover_pictures_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers");
+    let image = |name: &str, args: &[&str]| {
+        let path = dir.join(name);
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+            .args(["-frames:v", "1", "-y"])
+            .args(args)
+            .arg(&path));
+        path
+    };
+    let jpeg = image("cover.jpg", &["-pix_fmt", "yuvj420p"]);
+    let small = image("cover.png", &["-pix_fmt", "rgb24", "-vf", "setsar=2/1"]);
+    let wide = image("wide.jpg", &["-vf", "scale=132:100"]);
+    let large = dir.join("large.png");
+    let data = png(&std::fs::read(&small).unwrap(), 1_100_000);
+    std::fs::write(&large, data).unwrap();
+    for (name, covers) in [
+        ("jpeg.m4a", &[&*jpeg][..]),
+        ("png.m4a", &[&small]),
+        ("both.m4a", &[&small, &jpeg]),
+        ("wide.m4a", &[&small, &wide]),
+        ("large.m4a", &[&large, &jpeg]),
+        ("jpeg.mp4", &[&jpeg]),
+        ("both.mp4", &[&jpeg, &large, &small]),
+    ] {
+        let input = dir.join(name);
+        covered(&ffmpeg, &input, covers);
+        let first = dir.join(format!("{name}-all.mkv"));
+        for (kind, source, maps) in [
+            ("default", &input, &[][..]),
+            ("all", &input, &["-map", "0"]),
+            ("video", &input, &["-map", "0:v"]),
+            ("swap", &input, &["-map", "0:v", "-map", "0:a"]),
+            ("second", &first, &["-map", "0"]),
+        ] {
+            let args = [maps, &["-c", "copy", "-y"]].concat();
+            let actual = dir.join(format!("{name}-{kind}.mkv"));
+            let expected = dir.join(format!("{name}-{kind}-expected.mkv"));
+            let result = core(source, &actual, &args, &ffmpeg, true);
+            assert!(result.stderr.is_empty(), "{name} {kind}");
+            success(result);
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(source)
+                .args(&args)
+                .arg(&expected));
+            // A copy of a Matroska file keeps the duration that it states.
+            if kind != "second" {
+                assert_eq!(headers(&actual), headers(&expected), "{name} {kind}");
+            }
+            let expected = streams_and_data(&ffprobe, &expected);
+            let actual = streams_and_data(&ffprobe, &actual);
+            assert_eq!(actual, expected, "{name} {kind}");
+        }
+    }
+}
+
+/// What the file says of each picture beside its size.
+fn headers(path: &Path) -> Vec<(Option<Vec<u8>>, Option<u64>)> {
+    let bytes = std::fs::read(path).unwrap();
+    let source = coreav_mkv::SliceSource::new(&bytes);
+    let limits = coreav_mkv::Limits::default();
+    let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+    let tracks = segment.tracks.into_iter();
+    tracks
+        .filter(|track| track.codec_id != "A_AAC" && track.codec_id != "V_MPEG4/ISO/AVC")
+        .map(|track| (track.codec_private, track.default_duration))
+        .collect()
+}
+
+/// The long tag makes the source be read again.
+#[test]
+fn a_long_tag_does_not_hide_a_large_cover_picture() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-long-tag");
+    let [small, large, metadata, one, input, output, expected] = [
+        "small.png",
+        "large.png",
+        "tags.txt",
+        "one.m4a",
+        "in.m4a",
+        "out.mkv",
+        "expected.mkv",
+    ]
+    .map(|name| dir.join(name));
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    std::fs::write(&large, png(&std::fs::read(&small).unwrap(), 1_100_000)).unwrap();
+    covered(&ffmpeg, &one, &[&large]);
+    let comment = "c".repeat(3 << 19);
+    std::fs::write(
+        &metadata,
+        format!(
+            ";FFMETADATA1
+comment={comment}
+"
+        ),
+    )
+    .unwrap();
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&one)
+        .arg("-i")
+        .arg(&metadata)
+        .args(["-map", "0", "-map_metadata", "1", "-c", "copy"])
+        .args(["-disposition:v:0", "attached_pic", "-y"])
+        .arg(&input));
+    let args = ["-map", "0", "-c", "copy", "-y"];
+    let result = core(&input, &output, &args, &ffmpeg, true);
+    assert!(result.stderr.is_empty());
+    success(result);
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(args)
+        .arg(&expected));
+    let written = streams_and_data(&ffprobe, &output);
+    assert_eq!(written.0.as_array().unwrap().len(), 2);
+    assert_eq!(written, streams_and_data(&ffprobe, &expected));
+    let kept = tags(&ffprobe, &output);
+    assert_eq!(kept[0]["COMMENT"], comment.as_str());
+}
+
+/// Each command is another kind of job, and an encode holds no cover.
+#[cfg(all(feature = "native-h264", feature = "libopus"))]
+#[test]
+fn every_encode_that_leaves_a_cover_picture_out_names_it() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-encodes");
+    let small = dir.join("small.png");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    let large = dir.join("large.png");
+    std::fs::write(&large, png(&std::fs::read(&small).unwrap(), 1_100_000)).unwrap();
+    let [sound, both, video] = ["in.m4a", "both.mp4", "in.mp4"].map(|name| dir.join(name));
+    covered(&ffmpeg, &sound, &[&large]);
+    covered(&ffmpeg, &both, &[&large]);
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&both)
+        .args([
+            "-map", "0:v:0", "-map", "0:a", "-map", "0:v:1", "-c", "copy",
+        ])
+        .args(["-disposition:v:1", "attached_pic"])
+        .arg(&video));
+    let x264 = ["-map", "0", "-c:v:0", "libx264", "-c:v:1", "copy", "-c:a"];
+    let ffv1 = ["-map", "0:v", "-c:v:0", "ffv1", "-c:v:1", "copy"];
+    for (input, args, output, stream, codecs) in [
+        (&sound, &["-c:a", "libopus"][..], "out.mkv", 1, "opus"),
+        (&sound, &["-c:a", "libopus"], "out.webm", 1, "opus"),
+        (
+            &sound,
+            &["-map", "0", "-c:v", "copy", "-c:a", "libopus"],
+            "out.mkv",
+            1,
+            "opus",
+        ),
+        (
+            &sound,
+            &["-map", "0:a", "-c:a", "libopus"],
+            "out.mkv",
+            0,
+            "opus",
+        ),
+        (
+            &video,
+            &[&x264[..], &["copy"]].concat(),
+            "out.mkv",
+            2,
+            "h264,aac",
+        ),
+        (
+            &video,
+            &[&x264[..], &["libopus"]].concat(),
+            "out.mkv",
+            2,
+            "h264,opus",
+        ),
+        (
+            &video,
+            &["-c:v", "libx264", "-c:a", "copy"],
+            "out.mkv",
+            0,
+            "h264,aac",
+        ),
+        (&video, &ffv1, "out.mkv", 2, "ffv1"),
+    ] {
+        let output = dir.join(output);
+        let result = core(input, &output, &[args, &["-y"]].concat(), &ffmpeg, false);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{args:?}: {stderr}");
+        let warning = format!(
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} (png, 66x50, \
+             1100000 bytes) is not in the output: only a copy of every stream into Matroska \
+             keeps it\n"
+        );
+        assert_eq!(stderr, if stream == 0 { "" } else { &*warning }, "{args:?}");
+        let (streams, _) = streams_and_data(&ffprobe, &output);
+        let streams = streams.as_array().unwrap().iter();
+        let names: Vec<_> = streams.map(|s| s["codec_name"].as_str().unwrap()).collect();
+        assert_eq!(names.join(","), codecs, "{args:?}");
+    }
+}
+
+/// The frame header of a JPEG and the colour of a PNG can follow more than
+/// 1 MiB of other data, as Pillow writes them for a large colour profile and
+/// for text before `sRGB`.
+#[test]
+fn a_cover_picture_can_state_what_it_is_after_a_mebibyte() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-late-header");
+    let image = |name: &str| {
+        let path = dir.join(name);
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+            .args(["-frames:v", "1", "-y"])
+            .arg(&path));
+        std::fs::read(path).unwrap()
+    };
+    let jpeg = image("small.jpg");
+    let mut late = jpeg[..2].to_vec();
+    for part in 1..=18u8 {
+        late.extend([0xFF, 0xE2, 0xFF, 0xFF]);
+        late.extend(b"ICC_PROFILE\0");
+        late.extend([part, 18]);
+        late.extend([0; 65_519]);
+    }
+    late.extend(&jpeg[2..]);
+    let small = image("small.png");
+    let srgb = b"\0\0\0\x01sRGB\0\xAE\xCE\x1C\xE9";
+    let early = [&small[..33], srgb, &small[33..]].concat();
+    let text = png(&small, 1_100_000);
+    let after = text.len() - (small.len() - 33);
+    let text = [&text[..after], srgb, &text[after..]].concat();
+    let (jpeg, png) = (dir.join("late.jpg"), dir.join("late.png"));
+    let before = dir.join("early.png");
+    std::fs::write(&jpeg, late).unwrap();
+    std::fs::write(&png, text).unwrap();
+    std::fs::write(&before, early).unwrap();
+    for (name, cover) in [("jpeg", &jpeg), ("png", &png), ("early", &before)] {
+        let input = dir.join(format!("{name}.m4a"));
+        covered(&ffmpeg, &input, &[cover]);
+        let output = dir.join(format!("{name}.mkv"));
+        let args = ["-map", "0", "-c", "copy", "-y"];
+        let result = core(&input, &output, &args, &ffmpeg, true);
+        assert!(result.stderr.is_empty(), "{name}");
+        success(result);
+        let expected = dir.join(format!("{name}-expected.mkv"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&input)
+            .args(args)
+            .arg(&expected));
+        let written = streams_and_data(&ffprobe, &output);
+        assert_eq!(written, streams_and_data(&ffprobe, &expected), "{name}");
+        let colour = |stream: &Value| stream["color_transfer"] == "iec61966-2-1";
+        let coloured = written.0.as_array().unwrap().iter().any(colour);
+        assert_eq!(coloured, name != "jpeg", "{name}");
+    }
+}
+
+/// FFmpeg writes no file for these.
+#[test]
+fn a_copy_names_a_cover_picture_that_cannot_be_read() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-unread");
+    let picture = dir.join("picture.jpg");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&picture));
+    let input = dir.join("in.m4a");
+    for (size, fault) in [
+        (2_000, "scan"),
+        (1_100_000, "scan"),
+        (1_100_000, "flat"),
+        (2_000, "bmp"),
+        (1_100_000, "bmp"),
+        (1_100_000, "compressed"),
+    ] {
+        let mut data = std::fs::read(&picture).unwrap();
+        data.resize(size.max(data.len()), 0);
+        std::fs::write(dir.join("padded.jpg"), &data).unwrap();
+        covered(&ffmpeg, &input, &[&dir.join("padded.jpg")]);
+        let mut file = std::fs::read(&input).unwrap();
+        let at = file.windows(64).rposition(|w| w == &data[..64]).unwrap();
+        match fault {
+            "flat" => {
+                let frame = file[at..].windows(4).position(|w| w == [0xFF, 0xC0, 0, 17]);
+                file[at + frame.unwrap() + 5..][..2].fill(0);
+            }
+            // Its first segment is now a scan, which no frame header precedes.
+            "scan" => file[at + 3] = 0xDA,
+            "bmp" => {
+                file[at - 5] = 27;
+                file[at..][..2].copy_from_slice(b"BM");
+            }
+            _ => {
+                // Its place in the inflated box holds a picture in the file.
+                let movie = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+                file[at - movie..][..1_000].copy_from_slice(&data[..1_000]);
+                file = compressed(&file);
+            }
+        }
+        std::fs::write(&input, file).unwrap();
+        let warning = format!(
+            "coreav ffmpeg: warning: the cover picture in stream #0:1 ({} bytes) \
+             is not in the output: it could not be read\n",
+            data.len()
+        );
+        for (args, output, warned) in [
+            (&["-c", "copy"][..], "out.mkv", true),
+            (&["-map", "0", "-c", "copy"], "out.mkv", true),
+            (&["-map", "0:a", "-c", "copy"], "out.mkv", false),
+            (&["-c:a", "copy"], "out.mkv", true),
+        ] {
+            let output = dir.join(output);
+            let args = [args, &["-y"]].concat();
+            let result = core(&input, &output, &args, &ffmpeg, true);
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert!(result.status.success(), "{fault} {args:?}: {stderr}");
+            let expected = if warned { &*warning } else { "" };
+            assert_eq!(stderr, expected, "{fault} {args:?}");
+            let (streams, _) = streams_and_data(&ffprobe, &output);
+            assert_eq!(streams.as_array().unwrap().len(), 1, "{args:?}");
+        }
+    }
+    // A listed picture whose place in the file is unknown is not copied.
+    covered(&ffmpeg, &input, &[&picture]);
+    let file = std::fs::read(&input).unwrap();
+    std::fs::write(&input, compressed(&file)).unwrap();
+    let output = dir.join("listed.mkv");
+    let result = core(&input, &output, &["-map", "0", "-c", "copy"], &ffmpeg, true);
+    assert_eq!(result.status.code(), Some(4));
+    assert!(!output.exists());
+}
+
+/// `file`, whose movie box comes last, with that box compressed (`cmov`).
+fn compressed(file: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    };
+    let at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let movie = &file[at..];
+    let size = u32::try_from(movie.len()).unwrap().to_be_bytes();
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(movie, 0);
+    let body = [
+        boxed(b"dcom", b"zlib"),
+        boxed(b"cmvd", &[&size[..], &packed].concat()),
+    ];
+    let movie = boxed(b"moov", &boxed(b"cmov", &body.concat()));
+    [&file[..at], &movie].concat()
+}
+
+#[test]
+fn a_copy_that_leaves_a_cover_picture_out_names_it() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("covers-left-out");
+    let small = dir.join("small.png");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=66x50"])
+        .args(["-frames:v", "1", "-y"])
+        .arg(&small));
+    let large = |name: &str, size: usize| {
+        let path = dir.join(name);
+        std::fs::write(&path, png(&std::fs::read(&small).unwrap(), size)).unwrap();
+        path
+    };
+    let most = large("most.png", 16 << 20);
+    let more = large("more.png", (16 << 20) + 1);
+    let input = dir.join("in.m4a");
+    let one = dir.join("one.m4a");
+    covered(&ffmpeg, &input, &[&more, &most, &small]);
+    covered(&ffmpeg, &one, &[&more]);
+    let named = |stream: u32, bytes: u32, why: &str| {
+        format!(
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} \
+             (png, 66x50, {bytes} bytes) is not in the output: {why}\n"
+        )
+    };
+    let small_bytes = u32::try_from(std::fs::metadata(&small).unwrap().len()).unwrap();
+    let bound = "the output holds up to 16 MiB of pictures";
+    let first = named(1, 16_777_217, bound);
+    let both = first.clone() + &named(3, small_bytes, bound);
+    let other = "only a copy of every stream into Matroska keeps it";
+    for (input, args, warnings, codecs) in [
+        (&input, &["-map", "0", "-c", "copy"][..], both, "aac,png"),
+        (&one, &["-c", "copy"], first, "aac"),
+        (&one, &["-v", "error", "-c", "copy"], String::new(), "aac"),
+        (&one, &["-map", "0:a", "-c", "copy"], String::new(), "aac"),
+        (&one, &["-c:a", "copy"], named(1, 16_777_217, other), "aac"),
+    ] {
+        let output = dir.join("out.mkv");
+        let args = [args, &["-y"]].concat();
+        let result = core(input, &output, &args, &ffmpeg, true);
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{args:?}: {stderr}");
+        assert_eq!(stderr, warnings, "{args:?}");
+        let (streams, _) = streams_and_data(&ffprobe, &output);
+        let streams = streams.as_array().unwrap().iter();
+        let names: Vec<_> = streams.map(|s| s["codec_name"].as_str().unwrap()).collect();
+        assert_eq!(names.join(","), codecs, "{args:?}");
+    }
+    let result = core(
+        &one,
+        &dir.join("alone.mkv"),
+        &["-map", "0:v", "-c", "copy"],
+        &ffmpeg,
+        true,
+    );
+    assert_eq!(result.status.code(), Some(4));
+}
+
 /// The titles are over what is read of a text track, and FFmpeg writes them
 /// again, up to 255 bytes, in the Nero list.
 #[test]
@@ -1202,6 +1702,91 @@ fn a_copy_states_the_display_size_as_the_oracle_does() {
                 }
             }
         }
+    }
+}
+
+/// Square pixels, others, an unknown shape, and no display size at all, as in
+/// the files that Chrome records.
+#[test]
+fn a_copy_to_mp4_states_the_pixel_shape_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("pixel-shape");
+    let shape = |file: &Path| {
+        run(Command::new(&ffprobe)
+            .args(["-v", "error", "-of", "csv", "-show_entries"])
+            .arg("stream=sample_aspect_ratio,display_aspect_ratio")
+            .arg(file))
+    };
+    for codec in ["libx264", "libvpx-vp9"] {
+        for (sar, recorded) in [("0", false), ("0", true), ("1", false), ("4/3", false)] {
+            let input = dir.join("in.mkv");
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("color=s=176x144:r=25:d=0.08")
+                .args(["-vf", &format!("setsar={sar}"), "-c:v", codec])
+                .arg(&input));
+            if recorded {
+                let mut bytes = std::fs::read(&input).unwrap();
+                let unknown = b"\x54\xb2\x81\x04";
+                let at = bytes.windows(4).position(|at| at == unknown).unwrap();
+                bytes[at + 3] = 0;
+                std::fs::write(&input, bytes).unwrap();
+            }
+            let (mut mine, mut theirs) = (input.clone(), input);
+            for copy in ["first.mp4", "second.mp4", "third.mkv"] {
+                let actual = dir.join(format!("actual-{copy}"));
+                let expected = dir.join(format!("expected-{copy}"));
+                let _ = std::fs::remove_file(&actual);
+                success(core(&mine, &actual, &["-c", "copy"], &ffmpeg, true));
+                run(Command::new(&ffmpeg)
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&theirs)
+                    .args(["-c", "copy"])
+                    .arg(&expected));
+                assert_eq!(
+                    String::from_utf8_lossy(&shape(&actual)),
+                    String::from_utf8_lossy(&shape(&expected)),
+                    "{codec} {sar} {recorded} {copy}"
+                );
+                (mine, theirs) = (actual, expected);
+            }
+        }
+    }
+}
+
+/// Neither the `pasp` nor the track header of the MP4 file states the shape.
+#[test]
+fn a_shape_that_only_the_stream_states_survives_a_copy_through_matroska() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("stream-shape");
+    let input = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("color=s=176x144:r=25:d=0.08")
+        .args(["-vf", "setsar=4/3", "-c:v", "libx264"])
+        .arg(&input));
+    let mut bytes = std::fs::read(&input).unwrap();
+    let find = |bytes: &[u8], kind: &[u8]| bytes.windows(4).position(|at| at == kind).unwrap();
+    let pasp = find(&bytes, b"pasp");
+    bytes[pasp..pasp + 4].copy_from_slice(b"free");
+    let size = find(&bytes, b"tkhd") + 80;
+    bytes[size..size + 4].copy_from_slice(&(176_u32 << 16).to_be_bytes());
+    bytes[size + 4..size + 8].copy_from_slice(&(144_u32 << 16).to_be_bytes());
+    std::fs::write(&input, bytes).unwrap();
+    let (matroska, back) = (dir.join("copy.mkv"), dir.join("back.mp4"));
+    success(core(&input, &matroska, &["-c", "copy"], &ffmpeg, true));
+    success(core(&matroska, &back, &["-c", "copy"], &ffmpeg, true));
+    for file in [&input, &matroska, &back] {
+        let shape = run(Command::new(&ffprobe)
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .arg("stream=sample_aspect_ratio")
+            .arg(file));
+        let shape = String::from_utf8_lossy(&shape);
+        assert_eq!(shape.trim(), "4:3", "{}", file.display());
     }
 }
 

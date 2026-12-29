@@ -2971,7 +2971,7 @@ fn an_encode_keeps_a_cover_picture_only_when_it_is_copied() {
         panic!("{input} is rejected");
     };
     let report = probed.report;
-    let [(2, at)] = report.covers[..] else {
+    let [(2, cover)] = report.covers[..] else {
         panic!("{:?}", report.covers);
     };
     let plan = |words: &[&str]| {
@@ -2983,12 +2983,12 @@ fn an_encode_keeps_a_cover_picture_only_when_it_is_copied() {
         coreav_cli::ffmpeg::plan(&command, &report, None)
     };
     let cases: [(&[&str], Vec<u64>); 3] = [
-        (&["-c:v", "libx264", "-c:a", "copy"], vec![at]),
+        (&["-c:v", "libx264", "-c:a", "copy"], vec![cover.offset]),
         (
             &[
                 "-map", "0:v:0", "-map", "0:a", "-c:v", "libx264", "-c:a", "copy",
             ],
-            vec![at],
+            vec![cover.offset],
         ),
         (
             &[

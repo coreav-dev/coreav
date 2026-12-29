@@ -222,9 +222,9 @@ mod tests {
     #[derive(Default)]
     struct Bytes(Vec<u8>);
     impl Sink for Bytes {
-        fn write(&mut self, data: &[u8]) -> Result<(), coreav_decode::Error> {
+        fn write(&mut self, data: &[u8]) -> Result<bool, coreav_decode::Error> {
             self.0.extend_from_slice(data);
-            Ok(())
+            Ok(true)
         }
     }
 

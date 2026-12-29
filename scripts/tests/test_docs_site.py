@@ -95,9 +95,10 @@ class DocsSite(unittest.TestCase):
         for name in ('docs/design/frame-output.md', 'docs-site/commands/ffmpeg.mdx'):
             text = (ROOT / name).read_text()
             with self.subTest(page=name):
-                for fact in ('one-hour decoder-session deadline', 'clock-supported', 'slow output'):
-                    self.assertTrue(fact in text, f'{name}: describe the native H.264 session deadline, including time spent writing output')
-                self.assertFalse('per decoder call' in text, f'{name}: the native H.264 deadline is not renewed for each call')
+                for fact in ('one-hour decoder-session deadline that starts again with every frame', 'clock-supported', 'slow output sink'):
+                    self.assertTrue(fact in text, f'{name}: describe the session deadline, what starts it again, and that a slow output sink does not use it up')
+                self.assertRegex(text, r"slow output sink[^.]*doesn't (use up that hour|count)", f'{name}: say that a slow output sink does not use up the hour')
+                self.assertFalse('per decoder call' in text, f'{name}: the deadline is not renewed for each call')
 
     def test_pnpm_approval_documents_both_supported_settings(self):
         platform = (SITE / 'platforms.mdx').read_text()

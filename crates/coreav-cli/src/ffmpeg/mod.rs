@@ -45,6 +45,14 @@ pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 #[cfg(feature = "transcode")]
 pub const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// A clock for one output, which ends its work after [`ENCODE_LIMIT`] without
+/// progress.
+#[cfg(feature = "transcode")]
+pub fn encode_limit() -> Result<coreav_transcode::TimeLimit, WriteFailure> {
+    coreav_transcode::TimeLimit::progress(ENCODE_LIMIT)
+        .map_err(|error| WriteFailure::Rejected(Failure::io(error)))
+}
+
 use crate::error::Failure;
 use crate::fallback::{self, NotNative};
 use crate::ffprobe::args::Kind2;
@@ -55,7 +63,7 @@ use crate::split::Pattern;
 use crate::strict_safe::StrictSafe;
 use args::{AviAudio, Codec, Command, Demuxer, MapMetadata, Muxer, Overwrite, Spec, Stage};
 use coreav_isobmff::{FileSource, Limits, Rational};
-use coreav_isobmff_write::mkv_output::{SourceChapter, SourceMetadata, SourceStream};
+use coreav_isobmff_write::mkv_output::{SourceChapter, SourceCover, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, Chapter, Chapters, ClipOptions, HeaderMetadata, InputStream,
     JoinAudio, JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions,
@@ -566,25 +574,20 @@ fn filtered_join(filtered: bool, stop: Stop) -> Stop {
         Stop::Failed(failure) if filtered => failure,
         stop => return stop,
     };
-    let json = failure.to_json();
-    let message = json.get("message").and_then(serde_json::Value::as_str);
-    Refusal::NotNative(NotNative::property(
+    handed_over(
         "bitstream filters: aac_adtstoasc on a join that fails",
-        format!(
-            "not supported by coreav ffmpeg: aac_adtstoasc on a join that fails: {}",
-            message.unwrap_or_default()
-        ),
-    ))
-    .into()
+        "aac_adtstoasc on a join that fails",
+        failure,
+    )
 }
 
 /// Runs `command`. An encode with video that a damaged source stops is a
 /// refusal: FFmpeg conceals what it cannot decode, reads a cut file as far as
 /// it goes, and writes the output, even over the source, which is refused
-/// here. So is any failure of a `-re`, `-g`, `-profile:v` or `-level` encode, of
+/// here. So is any failure but a time limit reached of a `-re`, `-g`, `-profile:v` or `-level` encode, of
 /// an H.264 encode of a Matroska source, of a command that [`moves_chapters`], or
-/// of FLV or HLS output: FFmpeg reads more formats and larger pictures, has no
-/// time limit, and writes over a file in a directory that takes no new ones.
+/// of FLV or HLS output: FFmpeg reads more formats and larger pictures,
+/// and writes over a file in a directory that takes no new ones.
 fn run_command(
     command: Command,
     strict_safe: StrictSafe,
@@ -630,17 +633,23 @@ fn run_command(
     if command.overwrite != Overwrite::No {
         also_an_input(&command, Path::new(&command.output), &[])?;
     }
-    Err(handed_over(reason, &failure))
+    Err(handed_over(reason, reason, failure))
 }
 
-/// `failure` as a refusal for `reason`, so that FFmpeg runs the command.
-fn handed_over(reason: &'static str, failure: &WriteFailure) -> Stop {
+/// `failure` as a refusal for `reason`, so that FFmpeg runs the command, with
+/// `what` in its message. A time limit reached stays an error: FFmpeg would
+/// start again after all that time. Every failure that becomes a refusal does
+/// so here.
+fn handed_over(reason: &'static str, what: &str, failure: WriteFailure) -> Stop {
+    if failure.is_timeout() {
+        return Stop::Failed(failure);
+    }
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
     Refusal::NotNative(NotNative::property(
         reason,
         format!(
-            "not supported by coreav ffmpeg: {reason}: {}",
+            "not supported by coreav ffmpeg: {what}: {}",
             message.unwrap_or_default()
         ),
     ))
@@ -653,6 +662,9 @@ fn left_to_ffmpeg(
     read: Option<&[Report]>,
     failure: &WriteFailure,
 ) -> Option<&'static str> {
+    if failure.is_timeout() {
+        return None;
+    }
     // The fallback would find the pipe already read.
     if args::stdin(&command.input) && matches!(command.demuxer, Some(Demuxer::RawVideo(_))) {
         return None;
@@ -667,11 +679,7 @@ fn left_to_ffmpeg(
         return Some("an encode or a copy with chapters that fails");
     }
     if read.is_some_and(|reports| encodes_matroska(command, reports)) {
-        return Some(if failure.is_timeout() {
-            "an encode of a Matroska source that takes over an hour"
-        } else {
-            "an encode of a Matroska source that fails"
-        });
+        return Some("an encode of a Matroska source that fails");
     }
     let handed = command.realtime
         || command.encoding.constrains()
@@ -685,8 +693,6 @@ fn left_to_ffmpeg(
     }
     Some(if read.is_none() {
         "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
-    } else if failure.is_timeout() {
-        "-re, -g, a profile, a level, or FLV or HLS output that takes over an hour"
     } else {
         "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
@@ -892,7 +898,7 @@ fn plan_and_write(
         });
     }
     #[cfg(feature = "native-h264-encoder")]
-    let native = attempt.and_then(|attempt| attempt.native);
+    let native = attempt.as_ref().and_then(|attempt| attempt.native);
     let io = |e| WriteFailure::Rejected(Failure::io(e));
     if command.realtime || command.muxer == Muxer::Flv {
         one_encode(&command)?;
@@ -1025,7 +1031,12 @@ fn plan_and_write(
             _ => {}
         }
     }
-    let report = probed.map_err(probe_failure)?;
+    let mut report = probed.map_err(probe_failure)?;
+    let mut covers = Vec::new();
+    if list.is_none() && command.more_inputs.is_empty() {
+        covers = list_covers(&command, &mut report, long_tags.as_mut(), &mut file)
+            .map_err(WriteFailure::from)?;
+    }
     let mut reports = vec![report];
     for path in &command.more_inputs {
         let size = std::fs::metadata(path).map_err(io)?.len();
@@ -1049,7 +1060,9 @@ fn plan_and_write(
         && image_capture.is_none()
         && let Some(job) = copied_video::plan(&command, reports)?
     {
-        return copied_video::write(&command, reports, &job, strict_safe);
+        let written = copied_video::write(&command, reports, &job, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, reports)? else {
@@ -1128,7 +1141,7 @@ fn plan_and_write(
             return Err(Refusal::not_native("input capture without a native AAC encode").into());
         }
         let encoder = encode::encoder(transcode, strict_safe)?;
-        return encode::write_inner(
+        let written = encode::write_inner(
             &command,
             report,
             transcode,
@@ -1137,7 +1150,9 @@ fn plan_and_write(
             capture,
             #[cfg(feature = "native-h264-encoder")]
             attempt,
-        );
+        )?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() {
@@ -1148,7 +1163,9 @@ fn plan_and_write(
     }
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
-        return ffv1::write(&command, report, video, strict_safe);
+        let written = ffv1::write(&command, report, video, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     #[cfg(feature = "transcode")]
     if let Job::AudioEncode {
@@ -1157,7 +1174,9 @@ fn plan_and_write(
         chapters,
     } = job
     {
-        return audio::write(&command, report, stream, encoder, &chapters, strict_safe);
+        let written = audio::write(&command, report, stream, encoder, &chapters, strict_safe)?;
+        warn_of_covers(&command, &covers);
+        return Ok(written);
     }
     drop(file);
     let mp4 = matches!(
@@ -1165,6 +1184,22 @@ fn plan_and_write(
         Job::Remux { .. } | Job::ExtractAudio { .. } | Job::Clip(..) | Job::AudioClip(..)
     );
     let missing = missing_chapters(report).filter(|_| mp4);
+    for (job, first) in [(Some(&mut job), true), (corrected.as_mut(), false)] {
+        if let Some(Job::MatroskaOutput { streams, .. }) = job {
+            let left_out = bound_covers(report, streams);
+            if streams.is_empty() {
+                return Err(Refusal::not_native(
+                    "only cover pictures that cannot be read or are over 16 MiB",
+                )
+                .into());
+            }
+            if first {
+                covers.extend(left_out);
+            }
+        } else if first {
+            covers.clear();
+        }
+    }
     let source = long_tags
         .as_mut()
         .or_else(|| read.as_mut().and_then(|reports| reports.first_mut()));
@@ -1190,6 +1225,7 @@ fn plan_and_write(
     }
     let written = write(&command, &job, corrected.as_ref())?;
     warn_of_missing_chapters(&command, missing);
+    warn_of_covers(&command, &covers);
     Ok(written)
 }
 
@@ -1298,7 +1334,7 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
 
 /// The tags of the source, and what its streams are for.
 fn source_tags(report: &Report) -> SourceMetadata {
-    let streams = report.streams.iter().map(|stream| {
+    let streams = report.streams.iter().enumerate().map(|(index, stream)| {
         let set = |name: &str| {
             let mut flags = stream.disposition.iter();
             flags.any(|(key, value)| *key == name && matches!(value, Value::Int(1)))
@@ -1319,12 +1355,167 @@ fn source_tags(report: &Report) -> SourceMetadata {
             },
             size: picture(stream),
             shape: shape(stream),
+            cover: source_cover(report, index),
         }
     });
     SourceMetadata {
         streams: streams.collect(),
         tags: report.format_tags.clone(),
         chapters: Vec::new(),
+    }
+}
+
+/// Where the stream at `index` is a cover picture that a copy can take from the
+/// file.
+fn source_cover(report: &Report, index: usize) -> Option<SourceCover> {
+    let mut covers = report.covers.iter();
+    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file && place.readable)?;
+    let png = codec_name(report.streams.get(index)?) == Some("png");
+    Some(SourceCover {
+        codec: if png {
+            coreav_mkv::write::CodecId::Png
+        } else {
+            coreav_mkv::write::CodecId::Mjpeg
+        },
+        offset: place.offset,
+        size: place.size,
+        colour: coreav_isobmff::Color {
+            primaries: place.srgb.then_some(1),
+            transfer: place.srgb.then_some(13),
+            matrix: Some(if png { 0 } else { 5 }),
+            full_range: Some(true),
+        },
+    })
+}
+
+fn codec_name(stream: &Stream) -> Option<&str> {
+    let mut entries = stream.entries.iter();
+    entries.find_map(|(key, value)| match value {
+        Value::Str(name) if *key == "codec_name" => Some(name.as_str()),
+        _ => None,
+    })
+}
+
+/// Why an output lacks a cover picture without a JPEG or PNG header.
+const UNREADABLE: &str = "it could not be read";
+
+/// The most bytes of cover pictures in one Matroska output.
+const COVER_BYTES: u64 = 16 << 20;
+
+/// Lists every cover picture in the reports where the output is a Matroska
+/// copy, which holds them. Returns those that another Matroska or WebM output
+/// leaves out though the command selects them.
+fn list_covers(
+    command: &Command,
+    report: &mut Report,
+    long_tags: Option<&mut Report>,
+    source: &mut impl coreav_isobmff::Source,
+) -> Result<Vec<LeftOutCover>, coreav_isobmff::Error> {
+    if report.unlisted_covers.is_empty() || command.muxer.matroska().is_none() {
+        return Ok(Vec::new());
+    }
+    let unlisted = report.unlisted_covers.clone();
+    let mut listed = report.clone();
+    crate::ffprobe::list_all_covers(&mut listed, source)?;
+    if command.muxer.matroska() == Some(coreav_mkv::DocType::Matroska)
+        && copies_to_matroska(command, &listed)
+    {
+        *report = listed;
+        if let Some(report) = long_tags {
+            crate::ffprobe::list_all_covers(report, source)?;
+        }
+        return Ok(Vec::new());
+    }
+    // The command is refused where a picture that it selects has no codec.
+    let selected = select(command, &listed.streams).ok();
+    let covers = listed.covers.iter().filter(|(stream, place)| {
+        let selected = selected.as_ref();
+        selected.is_none_or(|selected| selected.contains(stream))
+            && unlisted.iter().any(|cover| cover.offset == place.offset)
+    });
+    let why = "only a copy of every stream into Matroska keeps it";
+    Ok(covers
+        .filter_map(|(stream, _)| LeftOutCover::of(&listed, *stream, why))
+        .collect())
+}
+
+/// Takes the cover pictures that cannot be read and those past [`COVER_BYTES`]
+/// out of `streams`.
+fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> {
+    let mut left = COVER_BYTES;
+    let mut left_out = Vec::new();
+    streams.retain(|index| {
+        let Some((_, place)) = report.covers.iter().find(|(i, _)| i == index) else {
+            return true;
+        };
+        if !place.readable {
+            left_out.extend(LeftOutCover::of(report, *index, UNREADABLE));
+            return false;
+        }
+        let rest = left.checked_sub(place.size);
+        left = rest.unwrap_or(left);
+        if rest.is_none() {
+            let why = "the output holds up to 16 MiB of pictures";
+            left_out.extend(LeftOutCover::of(report, *index, why));
+        }
+        rest.is_some()
+    });
+    left_out
+}
+
+/// A cover picture that the command selects and the output lacks.
+struct LeftOutCover {
+    stream: usize,
+    /// Its codec and size, unless it cannot be read.
+    shape: Option<String>,
+    bytes: u64,
+    why: &'static str,
+}
+
+impl LeftOutCover {
+    fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
+        let picture = report.streams.get(stream)?;
+        let (_, place) = report.covers.iter().find(|(i, _)| *i == stream)?;
+        let codec = codec_name(picture)?;
+        let (width, height) = (int(picture, "width"), int(picture, "height"));
+        Some(Self {
+            stream,
+            shape: place
+                .readable
+                .then(|| format!("{codec}, {width}x{height}, ")),
+            bytes: place.size,
+            why: if place.readable { why } else { UNREADABLE },
+        })
+    }
+}
+
+/// The most cover pictures that warnings name.
+const NAMED_COVERS: usize = 5;
+
+fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
+    if !command.warnings {
+        return;
+    }
+    let mut out = std::io::stderr();
+    for cover in covers.iter().take(NAMED_COVERS) {
+        let LeftOutCover {
+            stream,
+            shape,
+            bytes,
+            why,
+        } = cover;
+        let shape = shape.as_deref().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
+        );
+    }
+    let more = covers.len().saturating_sub(NAMED_COVERS);
+    if more > 0 {
+        let _ = writeln!(
+            out,
+            "coreav ffmpeg: warning: {more} more cover pictures are not in the output"
+        );
     }
 }
 
@@ -2059,7 +2250,7 @@ fn left_out_covers(report: &Report, selected: &[usize]) -> Vec<u64> {
         .covers
         .iter()
         .filter(|(i, _)| !selected.contains(i))
-        .map(|(_, at)| *at)
+        .map(|(_, cover)| cover.offset)
         .collect()
 }
 
@@ -3168,7 +3359,9 @@ fn select_sources(
                         .iter()
                         .filter(|(_, s)| s.kind == kind && !disabled(s))
                         .fold(None::<(usize, (bool, bool, i64))>, |best, (i, s)| {
-                            let value = (!s.attached_pic, is_default(s), score(s));
+                            // Of several cover pictures, `ffmpeg` takes the first.
+                            let score = if s.attached_pic { 0 } else { score(s) };
+                            let value = (!s.attached_pic, is_default(s), score);
                             match best {
                                 Some((_, top)) if top >= value => best,
                                 _ => Some((*i, value)),
@@ -4468,8 +4661,34 @@ mod tests {
                 for kind in [ErrorKind::Timeout, ErrorKind::Io, ErrorKind::Limit] {
                     let failure = WriteFailure::Rejected(wrap(Error::new(kind, "")));
                     let reason = left_to_ffmpeg(&command, Some(&[]), &failure);
+                    let expected = expected && kind != ErrorKind::Timeout;
                     assert_eq!(reason.is_some(), expected, "{line} {kind:?}");
                 }
+            }
+        }
+    }
+
+    /// Whatever else would hand the command over.
+    #[test]
+    fn a_time_limit_reached_is_never_left_to_ffmpeg() {
+        use coreav_decode::{Error, ErrorKind};
+        for wrap in [Failure::VideoDecode, Failure::Encode] {
+            let failed = |kind| Stop::Failed(WriteFailure::Rejected(wrap(Error::new(kind, ""))));
+            let ways: &[fn(Stop) -> Stop] = &[
+                |stop| filtered_join(true, stop),
+                several::refused,
+                null::handed,
+                #[cfg(feature = "thumbnail")]
+                |stop| match frames::pipe_result::<()>(false, Err(stop)) {
+                    Err(stop) => stop,
+                    Ok(()) => Stop::Interrupted,
+                },
+            ];
+            for (at, way) in ways.iter().enumerate() {
+                let stop = way(failed(ErrorKind::Limit));
+                assert!(matches!(stop, Stop::Refused(_)), "{at}");
+                let stop = way(failed(ErrorKind::Timeout));
+                assert!(matches!(stop, Stop::Failed(_)), "{at}");
             }
         }
     }
@@ -4502,6 +4721,7 @@ mod tests {
             for kind in [ErrorKind::Timeout, ErrorKind::Limit] {
                 let failure = WriteFailure::Rejected(Failure::Encode(Error::new(kind, "")));
                 let reason = left_to_ffmpeg(&command, Some(&[report(format)]), &failure);
+                let expected = expected && kind != ErrorKind::Timeout;
                 assert_eq!(reason.is_some(), expected, "{line} {format} {kind:?}");
             }
         }
@@ -4542,6 +4762,7 @@ mod tests {
             ];
             for failure in failures {
                 let reason = left_to_ffmpeg(&command, Some(&[report(chapters)]), &failure);
+                let expected = expected && !failure.is_timeout();
                 assert_eq!(reason.is_some(), expected, "{line} {chapters}");
             }
         }
@@ -4897,6 +5118,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
+            unlisted_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };
@@ -4971,6 +5193,7 @@ mod tests {
             programs: vec![],
             setups: vec![],
             covers: vec![],
+            unlisted_covers: vec![],
             iso_clean_aperture: false,
             unreached: None,
         };

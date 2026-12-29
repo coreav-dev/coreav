@@ -44,6 +44,7 @@ mod native_opus;
 mod ogg;
 pub mod pcm;
 pub mod pipeline;
+pub mod progress;
 pub mod rawmkv;
 pub mod scale;
 pub mod selection;
@@ -60,6 +61,7 @@ pub use pipeline::{
     TranscodeOptions, VideoSummary, transcode,
 };
 pub use pipeline::{Frames, Idle, RawFrames, RawSummary, RawVideo, encode_raw};
+pub use progress::{Progress, TimeLimit};
 pub use scale::{Scale, Side, parse_scale};
 
 #[cfg(feature = "svt-av1")]

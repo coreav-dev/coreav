@@ -59,7 +59,8 @@ pub fn make<S: coreav_isobmff::Source>(
     } else {
         coreav_transcode::SourceKind::Mp4
     };
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, false, strict_safe);
+    let clock = job.time().clock().cloned();
+    let decoders = crate::thumbnail::backends(Some(this), 0, true, clock, strict_safe);
     let summary = job
         .run(source, kind, &decoders.list(), output, out)
         .map_err(|error| decoders.explain(super::failure(error)))?;

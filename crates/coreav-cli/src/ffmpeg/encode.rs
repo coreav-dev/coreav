@@ -531,8 +531,6 @@ pub fn request(
     Ok(Request {
         #[cfg(feature = "native-h264-encoder")]
         native_h264: None,
-        #[cfg(feature = "native-h264-encoder")]
-        deadline: None,
         matroska_output: command.muxer.matroska(),
         matroska_metadata: job.matroska_tags.as_ref().map(|tags| tags.metadata.clone()),
         flv_output: job.flv_tags.clone(),
@@ -587,7 +585,8 @@ pub fn request(
         x264: None,
         ffmpeg: None,
         threads,
-        timeout: super::ENCODE_LIMIT.as_secs(),
+        time: super::encode_limit()
+            .map_err(|_| Refusal::not_native("an encode without a thread for its clock"))?,
         strict_safe,
         reported: Some(command.reported.clone()),
     })
@@ -976,7 +975,10 @@ pub(super) fn write_inner(
         opus.options = opus_options(command, source)?;
     }
     #[cfg(feature = "native-h264-encoder")]
-    if attempt.is_some_and(|attempt| attempt.native.is_some()) {
+    if attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.native.is_some())
+    {
         request.constraints.shape = PixelShape::File;
     }
     if let PixelShape::Stream(Some((h, v))) = request.constraints.shape {
@@ -987,8 +989,8 @@ pub(super) fn write_inner(
     }
     #[cfg(feature = "native-h264-encoder")]
     let request = Request {
-        native_h264: attempt.and_then(|attempt| attempt.native),
-        deadline: attempt.map(|attempt| attempt.deadline),
+        native_h264: attempt.as_ref().and_then(|attempt| attempt.native),
+        time: attempt.map_or(request.time, |attempt| attempt.time),
         ..request
     };
     #[cfg(feature = "input-capture")]
@@ -1049,17 +1051,11 @@ pub(super) fn write_inner(
         Stop::Failed(failure)
             if (request.start.is_some() || request.limit.is_some()) && !failure.is_io() =>
         {
-            let object = failure.to_json();
-            let message = object
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            Stop::Refused(Refusal::NotNative(NotNative {
-                reason: Reason::Property(
-                    "a seek or limit in a source the transcode pipeline fails on",
-                ),
-                message: format!("not supported by coreav ffmpeg: a seek or limit: {message}"),
-            }))
+            super::handed_over(
+                "a seek or limit in a source the transcode pipeline fails on",
+                "a seek or limit",
+                failure,
+            )
         }
         stop => stop,
     })

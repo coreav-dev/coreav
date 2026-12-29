@@ -1305,6 +1305,90 @@ fn rotation_language_and_display_size() {
 }
 
 #[test]
+fn the_display_size_gives_the_pixel_shape() {
+    let display = |width: Option<u64>, height: Option<u64>, unit: u64| {
+        let size = [(0x54B0, width), (0x54BA, height)];
+        let mut stated: Vec<_> = size
+            .into_iter()
+            .filter_map(|(id, value)| Some(uint(id, value?)))
+            .collect();
+        stated.push(uint(0x54B2, unit));
+        cat(&stated)
+    };
+    let cropped = |right: u64, bottom: u64, display: Vec<u8>| {
+        cat(&[uint(0x54DD, right), uint(0x54AA, bottom), display])
+    };
+    let stereo = |mode: u64, display: Vec<u8>| cat(&[uint(0x53B8, mode), display]);
+    for (extra, shape) in [
+        (Vec::new(), Some((1, 1))),
+        (display(None, None, 0), Some((1, 1))),
+        (display(Some(320), Some(240), 0), Some((1, 1))),
+        (display(Some(640), None, 0), Some((2, 1))),
+        (display(None, Some(120), 0), Some((2, 1))),
+        // Centimetres, inches and a ratio.
+        (display(Some(32), Some(18), 1), Some((4, 3))),
+        (display(Some(32), Some(18), 2), Some((4, 3))),
+        (display(Some(16), Some(9), 3), Some((4, 3))),
+        (display(None, None, 3), None),
+        (display(Some(0), Some(0), 0), None),
+        (display(None, None, 4), None),
+        (display(Some(640), Some(240), 4), None),
+        // The display size is the cropped picture's.
+        (cropped(80, 0, display(None, None, 0)), Some((1, 1))),
+        (cropped(80, 0, display(Some(320), None, 0)), Some((4, 3))),
+        (cropped(80, 0, display(None, Some(120), 0)), Some((2, 1))),
+        (cropped(0, 60, display(None, Some(240), 0)), Some((3, 4))),
+        (
+            cropped(80, 0, display(Some(240), Some(240), 0)),
+            Some((1, 1)),
+        ),
+        (cropped(80, 0, display(Some(16), Some(9), 1)), Some((16, 9))),
+        (cropped(320, 0, display(None, None, 0)), None),
+        (cropped(u64::MAX, 1, display(Some(320), None, 0)), None),
+        (cropped(0, 60, display(Some(640), None, 0)), Some((2, 1))),
+        (
+            cat(&[
+                uint(0x54CC, 1),
+                cropped(u64::MAX, 0, display(Some(320), None, 0)),
+            ]),
+            None,
+        ),
+        // One eye's size, side by side and one above the other.
+        (stereo(1, display(None, None, 0)), Some((2, 1))),
+        (stereo(11, display(Some(160), Some(240), 0)), Some((1, 1))),
+        (stereo(9, display(Some(16), Some(9), 3)), Some((8, 3))),
+        (stereo(3, display(None, None, 0)), Some((1, 2))),
+        (stereo(6, display(Some(320), Some(120), 0)), Some((1, 1))),
+        (stereo(13, display(None, None, 0)), Some((1, 1))),
+        // Sizes whose products pass 64 bits, and FFmpeg's fractions for ratios
+        // whose terms pass 31.
+        (display(Some(32 << 58), Some(18 << 58), 1), Some((4, 3))),
+        (
+            display(Some(4_294_967_291), Some(4_294_967_279), 0),
+            Some((1_521_134_249, 2_028_178_993)),
+        ),
+        (display(Some(1 << 40), Some(3), 0), Some((2_147_483_647, 1))),
+        (
+            display(Some(1), Some(3_000_000_000), 0),
+            Some((1, 2_147_483_647)),
+        ),
+        (display(Some(1), Some(1 << 40), 0), None),
+    ] {
+        let source = file(
+            "webm",
+            &[
+                info(None),
+                tracks(&[entry(1, 1, "V_VP9", &video_el(320, 240, &extra), &[])]),
+                cluster(0, &[simple_block(1, 0, true, &VP9_KEY_FRAME)]),
+            ],
+        );
+        let (summary, output) = remux(&source);
+        let out = assert_round_trip(&source, &output, &summary);
+        assert_eq!(out.tracks[0].description.pixel_aspect, shape, "{extra:x?}");
+    }
+}
+
+#[test]
 fn poses_turn_and_mirror_the_picture() {
     const ONE: i32 = 0x1_0000;
     const WIDE: i32 = 320 << 16;

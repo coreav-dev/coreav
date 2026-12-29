@@ -340,18 +340,15 @@ impl Plan<'_> {
         let video = self
             .tracks
             .iter()
-            .any(|t| matches!(t.media, Media::Video { .. }));
+            .any(|t| matches!(t.media, Media::Video { .. }) && !t.codec.is_image());
         let mut entries = Vec::new();
         for cluster in &self.clusters {
             for index in cluster.packets.clone() {
                 let packet = self.packets.get(index).ok_or_else(overflow)?;
                 let block = self.blocks.get(index).ok_or_else(overflow)?;
                 let track = self.tracks.get(packet.track).ok_or_else(overflow)?;
-                let wanted = if video {
-                    matches!(track.media, Media::Video { .. })
-                } else {
-                    index == cluster.packets.start
-                };
+                let wanted = matches!(track.media, Media::Video { .. })
+                    || !video && index == cluster.packets.start;
                 if wanted && packet.keyframe && !packet.invisible && block.timestamp >= 0 {
                     entries.push((block.timestamp, packet.track as u64 + 1, cluster.position));
                 }

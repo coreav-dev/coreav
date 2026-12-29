@@ -10,8 +10,8 @@ pub(crate) use config::matrix;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target, Track,
-    describes_encoding, describes_sound, duration_tag, source_tags,
+    Chapter, CodecId, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target,
+    Track, describes_encoding, describes_sound, duration_tag, source_tags,
 };
 use coreav_mkv::{DocType, Error, samples};
 use std::collections::BTreeSet;
@@ -77,6 +77,23 @@ pub struct SourceStream {
     /// The width and height of a pixel in relation to each other, or nothing
     /// where neither the container nor the stream says.
     pub shape: Option<(u64, u64)>,
+    /// The cover picture that the stream is, where it is no track of an ISO
+    /// base media source. Its `size` is then needed.
+    pub cover: Option<SourceCover>,
+}
+
+/// A cover picture in the item list of an ISO base media source. A Matroska
+/// output holds it as FFmpeg's does: a video track with one packet at 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceCover {
+    /// `Mjpeg` or `Png`.
+    pub codec: CodecId,
+    /// Where the picture starts in the source.
+    pub offset: u64,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Its colour, as the image states it.
+    pub colour: coreav_isobmff::Color,
 }
 
 /// One chapter of a source.
@@ -771,7 +788,6 @@ fn whole_end(
 /// FFmpeg reads it from Matroska. A Vorbis packet's length depends on the one
 /// `before` it.
 fn packet_ns(header: &Track, before: Option<&[u8]>, packet: &[u8]) -> Option<u64> {
-    use coreav_mkv::write::CodecId;
     let Media::Audio { sample_rate, .. } = header.media else {
         return None;
     };
@@ -795,7 +811,7 @@ fn aac_frame_ns(header: &Track) -> Option<u64> {
     let Media::Audio { sample_rate, .. } = header.media else {
         return None;
     };
-    if header.codec != coreav_mkv::write::CodecId::Aac {
+    if header.codec != CodecId::Aac {
         return None;
     }
     crate::matroska::aac_frame_length(Some(&header.private))
@@ -973,8 +989,15 @@ fn set_flags(source: &SourceMetadata, outputs: &[OutputTrack], headers: &mut [Tr
         }
     }
     for video in [true, false] {
-        let of_kind = |header: &&mut Track| matches!(header.media, Media::Video { .. }) == video;
-        let mut kind: Vec<_> = headers.iter_mut().filter(of_kind).collect();
+        let cover = |output: &OutputTrack| {
+            let stream = source.streams.get(output.stream_index);
+            stream.is_some_and(|stream| stream.cover.is_some())
+        };
+        let of_kind = |(header, output): &(&mut Track, &OutputTrack)| {
+            matches!(header.media, Media::Video { .. }) == video && !cover(output)
+        };
+        let kind = headers.iter_mut().zip(outputs).filter(of_kind);
+        let mut kind: Vec<_> = kind.map(|(header, _)| header).collect();
         if kind.len() > 1 && kind.iter().all(|header| !header.flags.default) {
             if let Some(first) = kind.first_mut() {
                 first.flags.default = true;

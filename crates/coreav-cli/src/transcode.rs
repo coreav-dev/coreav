@@ -9,14 +9,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use coreav_isobmff::Source;
 use coreav_isobmff_write::mkv_output::SourceMetadata;
 use coreav_transcode::encoder::{FrameRate, RateControl};
 use coreav_transcode::mp3::Mp3Audio;
 use coreav_transcode::{
-    AacAudio, AudioMode, OpusAudio, PixelFormat, Remuxed, Scale, SourceKind, Summary,
+    AacAudio, AudioMode, OpusAudio, PixelFormat, Remuxed, Scale, SourceKind, Summary, TimeLimit,
     TranscodeOptions, parse_scale,
 };
 use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
@@ -82,9 +81,6 @@ pub struct Request {
     /// Explicit opt-in native H.264 preference.
     #[cfg(feature = "native-h264-encoder")]
     pub native_h264: Option<coreav_transcode::native_h264::NativeH264>,
-    /// An inherited command deadline, rather than a new attempt timeout.
-    #[cfg(feature = "native-h264-encoder")]
-    pub deadline: Option<Instant>,
     /// Matroska output profile, or the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
     /// What Matroska output keeps of the source; only `coreav ffmpeg` asks.
@@ -162,8 +158,8 @@ pub struct Request {
     pub ffmpeg: Option<PathBuf>,
     /// `--threads`.
     pub threads: Option<u32>,
-    /// `--timeout`, in seconds.
-    pub timeout: u64,
+    /// When the work ends: `--timeout`, or once nothing finishes any more.
+    pub time: TimeLimit,
     /// `--strict-safe`: no FFmpeg decoder.
     pub strict_safe: StrictSafe,
     /// Where the errors that the decoder reported go; only `coreav ffmpeg`
@@ -237,12 +233,7 @@ pub fn run<S: Source>(
     } else {
         SourceKind::Mp4
     };
-    #[cfg(not(feature = "native-h264-encoder"))]
-    let deadline = None;
-    #[cfg(feature = "native-h264-encoder")]
-    let deadline = request.deadline;
-    let (frame_rates, timeout) =
-        source_rates(&mut source, Duration::from_secs(request.timeout), deadline)?;
+    let frame_rates = source_rates(&mut source, &request.time)?;
     let options = TranscodeOptions {
         #[cfg(feature = "native-h264-encoder")]
         native_h264: request.native_h264,
@@ -304,7 +295,7 @@ pub fn run<S: Source>(
         ffmpeg: request.ffmpeg.clone(),
         threads: request.threads,
         frame_rates,
-        timeout,
+        time: Some(request.time.clone()),
         ..TranscodeOptions::default()
     };
     let launcher = ExecLauncher {
@@ -317,7 +308,8 @@ pub fn run<S: Source>(
     // dav1d and libvpx before the fallback), as `coreav thumbnail` without
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, false, request.strict_safe);
+    let clock = request.time.clock().cloned();
+    let decoders = crate::thumbnail::backends(Some(this), 0, true, clock, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));
@@ -358,7 +350,7 @@ fn raw_options(request: &Request) -> TranscodeOptions {
         x264: request.x264.clone(),
         ffmpeg: request.ffmpeg.clone(),
         threads: request.threads,
-        timeout: Duration::from_secs(request.timeout),
+        time: Some(request.time.clone()),
         ..TranscodeOptions::default()
     }
 }
@@ -400,24 +392,13 @@ pub(crate) fn make_raw<F: coreav_transcode::Frames>(
     .map_err(failure)
 }
 
-/// Reads source rates within the transcode budget and returns the time
-/// left for the pipeline. Read boundaries check the deadline; an ongoing
+/// Reads source rates within `time`. Read boundaries check it; an ongoing
 /// synchronous read cannot be interrupted.
 fn source_rates<S: Source>(
     source: &mut S,
-    timeout: Duration,
-    deadline: Option<Instant>,
-) -> Result<(Vec<(usize, FrameRate)>, Duration), WriteFailure> {
-    let expired = || {
-        failure(coreav_transcode::Error::Decode(coreav_decode::Error::new(
-            coreav_decode::ErrorKind::Timeout,
-            "the transcode took longer than its timeout",
-        )))
-    };
-    let deadline = deadline
-        .or_else(|| Instant::now().checked_add(timeout))
-        .ok_or_else(expired)?;
-    let mut source = RateSource { source, deadline };
+    time: &TimeLimit,
+) -> Result<Vec<(usize, FrameRate)>, WriteFailure> {
+    let mut source = RateSource { source, time };
     let rates = match source.len() {
         Ok(_) => crate::ffprobe::source_frame_rates(&mut source)
             .map(|rates| {
@@ -438,21 +419,26 @@ fn source_rates<S: Source>(
             .unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(expired)?;
-    Ok((rates, remaining))
+    if time.reached() {
+        return Err(failure(coreav_transcode::Error::Decode(match time {
+            TimeLimit::Progress(progress) => progress.error(),
+            TimeLimit::Deadline(_) => coreav_decode::Error::new(
+                coreav_decode::ErrorKind::Timeout,
+                "the transcode took longer than its timeout",
+            ),
+        })));
+    }
+    Ok(rates)
 }
 
 struct RateSource<'a, S> {
     source: &'a mut S,
-    deadline: Instant,
+    time: &'a TimeLimit,
 }
 
 impl<S> RateSource<'_, S> {
     fn check(&self) -> Result<(), coreav_isobmff::Error> {
-        if Instant::now() >= self.deadline {
+        if self.time.reached() {
             return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::TimedOut));
         }
         Ok(())
@@ -691,6 +677,8 @@ fn writer_failure(failure: WriteFailure) -> WriteFailure {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
     #[test]
@@ -729,15 +717,18 @@ mod tests {
             reads: 0,
             delay: Duration::from_millis(50),
         };
-        let error = source_rates(&mut source, Duration::ZERO, None).unwrap_err();
+        let within = |budget| TimeLimit::from(Instant::now() + budget);
+        let error = source_rates(&mut source, &within(Duration::ZERO)).unwrap_err();
         assert_eq!(error.to_json()["limit"], "timeout");
         assert_eq!((source.lengths, source.reads), (0, 0));
-        let error = source_rates(&mut source, Duration::from_millis(1), None).unwrap_err();
+        let error = source_rates(&mut source, &within(Duration::from_millis(1))).unwrap_err();
         assert_eq!(error.to_json()["limit"], "timeout");
         assert!(source.reads <= 1);
         let budget = Duration::from_secs(10);
-        let (rates, remaining) = source_rates(&mut source, budget, None)
-            .unwrap_or_else(|error| panic!("{}", error.to_json()));
+        let time = within(budget);
+        let rates =
+            source_rates(&mut source, &time).unwrap_or_else(|error| panic!("{}", error.to_json()));
+        let remaining = time.left();
         assert!(rates.is_empty());
         assert!(remaining <= budget - source.delay);
         assert!(!remaining.is_zero());
@@ -750,22 +741,17 @@ mod tests {
             reads: 0,
             delay: Duration::ZERO,
         };
-        let limit = Duration::from_secs(3600);
         let remaining = Duration::from_secs(2);
-        let deadline = Instant::now() + remaining;
-        let (_, left) = source_rates(&mut source, limit, Some(deadline))
-            .unwrap_or_else(|error| panic!("{}", error.to_json()));
+        let time = TimeLimit::from(Instant::now() + remaining);
+        source_rates(&mut source, &time).unwrap_or_else(|error| panic!("{}", error.to_json()));
+        let left = time.left();
         assert!(!left.is_zero());
         assert!(left <= remaining);
-        assert!(left < limit);
         source.lengths = 0;
         source.reads = 0;
-        let error = source_rates(&mut source, limit, Some(Instant::now())).unwrap_err();
+        let error = source_rates(&mut source, &Instant::now().into()).unwrap_err();
         assert_eq!(error.to_json()["limit"], "timeout");
         assert_eq!((source.lengths, source.reads), (0, 0));
-        let (_, left) = source_rates(&mut source, limit, None)
-            .unwrap_or_else(|error| panic!("{}", error.to_json()));
-        assert!(left > remaining);
     }
 
     #[test]
@@ -777,7 +763,7 @@ mod tests {
         };
         let mut probe = RateSource {
             source: &mut source,
-            deadline: Instant::now(),
+            time: &Instant::now().into(),
         };
         let expired = coreav_isobmff::Error::Io(std::io::ErrorKind::TimedOut);
         assert_eq!(probe.len(), Err(expired.clone()));
@@ -838,8 +824,9 @@ mod tests {
         );
         let file = [ftyp, bx(b"mdat", &vec![0; COUNT as usize]), moov].concat();
         let mut source = coreav_isobmff::SliceSource::new(&file);
-        let (rates, _) = source_rates(&mut source, Duration::from_secs(1), None)
-            .unwrap_or_else(|error| panic!("{}", error.to_json()));
+        let time = TimeLimit::from(Instant::now() + Duration::from_secs(1));
+        let rates =
+            source_rates(&mut source, &time).unwrap_or_else(|error| panic!("{}", error.to_json()));
         assert_eq!(rates, vec![(0, FrameRate { num: 5, den: 1 })]);
     }
 

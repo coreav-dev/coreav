@@ -183,7 +183,7 @@ pub fn make<S: Source>(
         options.policy.allowlist = coreav_decode::DecodeAllowlist::new(&codecs);
     }
     options.policy.order = order(request.exact);
-    let decoders = backends(this, request.threads, false, false, request.strict_safe);
+    let decoders = backends(this, request.threads, false, None, request.strict_safe);
     let made = coreav_thumbnail::thumbnail(source, &options, &decoders.list())
         .map_err(|e| decoders.explain(failure(e)))?;
     let document = document(&made, request.at);
@@ -241,7 +241,7 @@ pub(crate) fn backends(
     this: Option<&std::path::Path>,
     threads: u32,
     lend_frames: bool,
-    pausable: bool,
+    clock: Option<coreav_decode::Progress>,
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> crate::strict_safe::Decoders {
     let mut out = crate::strict_safe::Decoders::default();
@@ -269,7 +269,7 @@ pub(crate) fn backends(
         let options = WorkerOptions {
             threads,
             lend_frames,
-            pausable,
+            clock,
             ..WorkerOptions::new(WorkerCommand {
                 program: program.to_path_buf(),
                 args: strict_safe.entry(WORKER_ARG),
@@ -389,7 +389,7 @@ mod tests {
                 None,
                 threads,
                 false,
-                false,
+                None,
                 crate::strict_safe::StrictSafe::new(false),
             );
             let native = decoders.list();

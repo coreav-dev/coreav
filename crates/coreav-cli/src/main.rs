@@ -394,12 +394,26 @@ struct TranscodeArgs {
     /// Encoder threads (default: the encoder's own choice). AV1 refuses this option.
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=128))]
     threads: Option<u32>,
-    /// Seconds the whole transcode may take before it is stopped.
-    #[arg(long, value_name = "SECONDS", default_value_t = 3600,
+    /// Seconds the whole transcode may take before it is stopped (default: no
+    /// limit; it stops after an hour in which nothing was finished).
+    #[arg(long, value_name = "SECONDS",
           value_parser = clap::value_parser!(u64).range(1..=604_800))]
-    timeout: u64,
+    timeout: Option<u64>,
     #[arg(long, help = FORCE_HELP)]
     force: bool,
+}
+
+/// When a transcode ends: after `--timeout`, or without one once nothing has
+/// finished for an hour.
+#[cfg(feature = "transcode")]
+fn transcode_limit(seconds: Option<u64>) -> Result<coreav_transcode::TimeLimit, WriteFailure> {
+    match seconds {
+        Some(seconds) => {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+            Ok(end.into())
+        }
+        None => coreav_cli::ffmpeg::encode_limit(),
+    }
 }
 
 /// `--crf`: a number from 0 to 51.
@@ -1200,11 +1214,13 @@ fn run_transcode(
             return ExitCode::from(compat_cmd::EXIT_UNSUPPORTED);
         }
     }
+    let time = match transcode_limit(args.timeout) {
+        Ok(time) => time,
+        Err(failure) => return fail_write(&failure),
+    };
     let request = transcode::Request {
         #[cfg(feature = "native-h264-encoder")]
         native_h264: None,
-        #[cfg(feature = "native-h264-encoder")]
-        deadline: None,
         matroska_output: None,
         matroska_metadata: None,
         flv_output: None,
@@ -1248,7 +1264,7 @@ fn run_transcode(
         x264: args.x264.clone(),
         ffmpeg: args.ffmpeg.clone(),
         threads: args.threads,
-        timeout: args.timeout,
+        time,
         strict_safe,
         reported: None,
     };
@@ -1350,6 +1366,10 @@ fn run_av1_transcode(
             args: strict_safe.entry(coreav_worker::EXEC_ARG),
         },
     };
+    let time = match transcode_limit(args.timeout) {
+        Ok(time) => time,
+        Err(failure) => return fail_write(&failure),
+    };
     let mut options = Av1Options::default();
     options.scale = scale;
     options.common = CommonOptions {
@@ -1370,7 +1390,7 @@ fn run_av1_transcode(
             _ => AudioMode::Copy,
         },
         aac_program,
-        timeout: std::time::Duration::from_secs(args.timeout),
+        time: Some(time),
         ..CommonOptions::default()
     };
     let job = match transcode::av1::prepare(options, preset, crf, &launcher) {

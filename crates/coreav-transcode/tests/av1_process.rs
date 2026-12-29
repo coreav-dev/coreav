@@ -191,7 +191,7 @@ fn start(mode: u8, frames: u64, timeout: Duration, sandboxed: bool) -> (Temporar
         Launch {
             launcher: sandboxed.then_some(&launcher),
             limits: EncoderLimits::new(1 << 30),
-            deadline: Instant::now() + timeout,
+            deadline: (Instant::now() + timeout).into(),
             pixel_aspect: Some((4, 3)),
         },
     )
@@ -399,7 +399,7 @@ fn refuses_path_search() {
         Launch {
             launcher: None,
             limits: EncoderLimits::new(1 << 30),
-            deadline: Instant::now() + Duration::from_secs(10),
+            deadline: (Instant::now() + Duration::from_secs(10)).into(),
             pixel_aspect: None,
         },
     );
@@ -460,7 +460,8 @@ fn start_timed(origin: i64, change: &str) -> (Temporary, Result<Encoder, coreav_
                 deadline + Duration::from_millis(1)
             } else {
                 deadline
-            },
+            }
+            .into(),
             pixel_aspect: None,
         },
         source,

@@ -20,27 +20,25 @@ pub(super) fn run(command: &Command) -> Result<serde_json::Value, Stop> {
     if !std::fs::metadata(input).is_ok_and(|found| found.is_file()) {
         return Err(Refusal::not_native("an input that is not a regular file").into());
     }
-    decode(command, input).map_err(|stop| {
-        let message = match stop {
-            Stop::Failed(failure) => {
-                let json = failure.to_json();
-                let message = json.get("message").and_then(serde_json::Value::as_str);
-                message.unwrap_or_default().to_owned()
-            }
-            // Such as a map that matches no stream.
-            Stop::Refused(Refusal::Usage(message)) => message,
-            Stop::Refused(_) | Stop::Consumed(..) | Stop::Interrupted => return stop,
-        };
-        faulty(&message).into()
-    })
+    decode(command, input).map_err(handed)
 }
+
+/// Why [`decode`] stopped, as a refusal where FFmpeg takes over.
+pub(super) fn handed(stop: Stop) -> Stop {
+    match stop {
+        Stop::Failed(failure) => super::handed_over(FAULTY, FAULTY, failure),
+        // Such as a map that matches no stream.
+        Stop::Refused(Refusal::Usage(message)) => faulty(&message).into(),
+        Stop::Refused(_) | Stop::Consumed(..) | Stop::Interrupted => stop,
+    }
+}
+
+const FAULTY: &str = "-f null with an input that does not decode without a fault";
 
 fn faulty(message: &str) -> Refusal {
     Refusal::NotNative(NotNative::property(
-        "-f null with an input that does not decode without a fault",
-        format!(
-            "not supported by coreav ffmpeg: -f null with an input that does not decode without a fault: {message}"
-        ),
+        FAULTY,
+        format!("not supported by coreav ffmpeg: {FAULTY}: {message}"),
     ))
 }
 
@@ -146,7 +144,8 @@ fn video(input: &Path, index: usize) -> Result<u64, Stop> {
     let record = video.stream.config.as_ref();
     let record = record.ok_or_else(|| fault("no configuration record"))?;
     let mut headers = HeaderCheck::new(&record.data).map_err(header)?;
-    let mut decoder = backend.open(&video.stream, &limits).map_err(failed)?;
+    let decoder = backend.open(&video.stream, &limits).map_err(failed)?;
+    let mut decoder = coreav_transcode::progress::followed(decoder, &super::encode_limit()?);
     let (mut frames, mut last) = (0u64, None);
     type Next = fn(
         &mut dyn coreav_decode::Decoder,

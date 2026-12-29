@@ -45,6 +45,7 @@ use crate::mp3::{self, Mp3Audio};
 use crate::ogg;
 use crate::pcm::{PcmAudio, RUN_FRAMES};
 use crate::pipeline::{Error, Spool, spool_read};
+use crate::progress::TimeLimit;
 
 /// The sample rate of every Opus stream (RFC 7845 section 5.1): the
 /// decoded audio is resampled to it, and it is the track's timescale.
@@ -389,7 +390,12 @@ impl EncodedAudio {
     }
 
     /// Retains the checked MP3 frames for a bounded, per-frame container writer.
-    pub fn mp3_packets(&self, deadline: Instant, max_bytes: usize) -> Result<mp3::Packets, Error> {
+    pub fn mp3_packets(
+        &self,
+        limit: impl Into<TimeLimit>,
+        max_bytes: usize,
+    ) -> Result<mp3::Packets, Error> {
+        let limit = limit.into();
         if !matches!(self.description, Description::Mp3(_)) {
             return Err(Error::Unsupported("non-MP3 audio in AVI output".into()));
         }
@@ -417,7 +423,7 @@ impl EncodedAudio {
         let bytes_per_second = u32::try_from(length as u128 * u128::from(self.timescale) / decoded)
             .map_err(|_| encoder_error("MP3 byte rate overflows".into()))?;
         let mut data = Vec::with_capacity(length);
-        self.write_packets(deadline, &mut data)?;
+        self.write_packets(&limit, &mut data)?;
         Ok(mp3::Packets {
             data,
             frames,
@@ -463,9 +469,10 @@ impl EncodedAudio {
         &self,
         tags: &[(String, String)],
         chapters: &[SourceChapter],
-        deadline: Instant,
+        limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<(), Error> {
+        let limit = limit.into();
         let Description::Mp3(info) = &self.description else {
             return Err(Error::Unsupported("non-MP3 audio in MP3 output".into()));
         };
@@ -476,7 +483,7 @@ impl EncodedAudio {
         out.write_all(&metadata)
             .and_then(|()| out.write_all(&frame))
             .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))?;
-        self.write_packets(deadline, out)
+        self.write_packets(&limit, out)
     }
 
     /// Writes this checked Opus stream alone as Ogg (RFC 7845), with the
@@ -491,9 +498,10 @@ impl EncodedAudio {
         &self,
         stream_tags: &[(String, String)],
         file_tags: &[(String, String)],
-        deadline: Instant,
+        limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<(), Error> {
+        let limit = limit.into();
         if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in Ogg output".into()));
         }
@@ -513,7 +521,7 @@ impl EncodedAudio {
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
         let mut granule = self.start;
         let mut left = self.samples.len();
-        self.each_packet(deadline, |sample, packet| {
+        self.each_packet(&limit, |sample, packet| {
             left = left.saturating_sub(1);
             granule = granule.saturating_add(u64::from(sample.duration)).min(end);
             pages.packet(packet, granule, left == 0).map_err(failed)
@@ -530,13 +538,14 @@ impl EncodedAudio {
         file_type: coreav_isobmff_write::mux::FileType,
         chapters: Vec<coreav_isobmff_write::Chapter>,
         limits: &coreav_isobmff::Limits,
-        deadline: Instant,
+        limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<(), Error> {
+        let limit = limit.into();
         let chapters = coreav_isobmff_write::Chapters::beside(chapters, [self.timescale]);
         let (clock, language) = (self.timescale, *b"und");
-        self.write_mp4_head(file_type, clock, language, &chapters, limits, deadline, out)?;
-        self.write_packets(deadline, out)
+        self.write_mp4_head(file_type, clock, language, &chapters, limits, &limit, out)?;
+        self.write_packets(&limit, out)
     }
 
     /// The movie timescale of [`Self::into_mp4`]: `movie_timescale`, or the
@@ -568,8 +577,9 @@ impl EncodedAudio {
         movie_timescale: u32,
         language: [u8; 3],
         limits: &coreav_isobmff::Limits,
-        deadline: Instant,
+        limit: impl Into<TimeLimit>,
     ) -> Result<EncodedMp4, Error> {
+        let limit = limit.into();
         let file_type = coreav_isobmff_write::mux::FileType {
             major: FourCc(*b"isom"),
             minor: 512,
@@ -583,7 +593,7 @@ impl EncodedAudio {
             language,
             &coreav_isobmff_write::Chapters::default(),
             limits,
-            deadline,
+            &limit,
             &mut head,
         )?;
         let packets = self.samples.iter().map(|s| u64::from(s.size)).sum();
@@ -606,7 +616,7 @@ impl EncodedAudio {
         language: [u8; 3],
         chapters: &coreav_isobmff_write::Chapters,
         limits: &coreav_isobmff::Limits,
-        deadline: Instant,
+        limit: &TimeLimit,
         mut out: &mut W,
     ) -> Result<(), Error> {
         use coreav_isobmff_write::mux::{
@@ -668,7 +678,7 @@ impl EncodedAudio {
         let mp4a_end = (entry.get(4..8) == Some(b"mp4a"))
             .then(|| u64::from(self.summary.pre_skip) + self.summary.samples);
         for sample in coreav_isobmff_write::mp4_audio_samples(&self.samples, mp4a_end) {
-            if Instant::now() >= deadline {
+            if !limit.step() {
                 return Err(Error::Decode(coreav_decode::Error::new(
                     ErrorKind::Timeout,
                     "the audio encode took longer than its timeout",
@@ -694,10 +704,10 @@ impl EncodedAudio {
 
     fn write_packets<W: Write + ?Sized>(
         &self,
-        deadline: Instant,
+        limit: &TimeLimit,
         out: &mut W,
     ) -> Result<(), Error> {
-        self.each_packet(deadline, |_, packet| {
+        self.each_packet(limit, |_, packet| {
             out.write_all(packet)
                 .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))
         })
@@ -705,17 +715,17 @@ impl EncodedAudio {
 
     fn each_packet(
         &self,
-        deadline: Instant,
+        limit: &TimeLimit,
         mut take: impl FnMut(&AudioSample, &[u8]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut packets = self.packets(deadline)?;
+        let mut packets = self.packets(limit)?;
         while let Some((sample, packet)) = packets.read()? {
             take(sample, packet)?;
         }
         Ok(())
     }
 
-    pub(crate) fn packets(&self, deadline: Instant) -> Result<Spooled<'_>, Error> {
+    pub(crate) fn packets(&self, limit: &TimeLimit) -> Result<Spooled<'_>, Error> {
         Ok(Spooled {
             samples: self.samples.iter(),
             data: BufferedSource::new(
@@ -723,7 +733,7 @@ impl EncodedAudio {
             ),
             offset: 0,
             bytes: Vec::new(),
-            deadline,
+            limit: limit.clone(),
         })
     }
 }
@@ -734,7 +744,7 @@ pub(crate) struct Spooled<'a> {
     data: BufferedSource<FileSource>,
     offset: u64,
     bytes: Vec<u8>,
-    deadline: Instant,
+    limit: TimeLimit,
 }
 
 impl Spooled<'_> {
@@ -742,7 +752,7 @@ impl Spooled<'_> {
         let Some(sample) = self.samples.next() else {
             return Ok(None);
         };
-        if Instant::now() >= self.deadline {
+        if !self.limit.step() {
             return Err(Error::Decode(coreav_decode::Error::new(
                 ErrorKind::Timeout,
                 "the audio encode took longer than its timeout",
@@ -813,7 +823,7 @@ impl Source for EncodedMp4 {
 
 /// Decodes the stream `encode` names from `source` and encodes it. The
 /// encoder runs through `launcher` (or directly when it is `None`; for
-/// tests) and is killed at `deadline`; its packets go to a spool file next
+/// tests) and is killed at `limit`; its packets go to a spool file next
 /// to `output`, at most `max_spool_bytes` of them.
 #[allow(clippy::too_many_arguments)]
 pub fn encode<S: Source>(
@@ -823,10 +833,11 @@ pub fn encode<S: Source>(
     timing: Timing,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
-    deadline: Instant,
+    limit: impl Into<TimeLimit>,
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
+    let limit = limit.into();
     let mut attempt = |lead: u16, gaps: Gaps| {
         encode_after(
             &mut source,
@@ -836,7 +847,7 @@ pub fn encode<S: Source>(
             gaps,
             limits,
             launcher,
-            deadline,
+            &limit,
             output,
             max_spool_bytes,
         )
@@ -844,10 +855,9 @@ pub fn encode<S: Source>(
     let mut gaps = timing.gaps;
     let started = Instant::now();
     let mut encoded = attempt(0, gaps);
-    let time_left = deadline.saturating_duration_since(Instant::now());
     let join = match &encoded {
         // A second encode takes about as long.
-        Ok(encoded) => encoded.uneven_times && started.elapsed() < time_left,
+        Ok(encoded) => encoded.uneven_times && limit.allows(started.elapsed()),
         // The silence in the gaps can be what passes a limit.
         Err(
             Error::Audio(coreav_audio::Error::LimitExceeded(LimitKind::OutputSamples))
@@ -894,18 +904,18 @@ fn encode_after<S: Source>(
     gaps: Gaps,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
-    deadline: Instant,
+    limit: &TimeLimit,
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
     // The decoder reads and decodes samples `feed` never sees, so the reads
-    // check the deadline as well.
+    // check the limit as well.
     let mut source = TimedSource {
         source: &mut source,
-        deadline,
+        limit: limit.clone(),
     };
     let audio_error = |error| {
-        if Instant::now() >= deadline {
+        if limit.reached() {
             transcode_timeout()
         } else {
             Error::Audio(error)
@@ -918,10 +928,8 @@ fn encode_after<S: Source>(
     let mut encoded = encode_with(
         |requested, feed| {
             match encode {
-                Encode::Aac(_, program) => probe_encoder(program, launcher, deadline, "aac")?,
-                Encode::Mp3(_, program) => {
-                    probe_encoder(program, launcher, deadline, "libmp3lame")?
-                }
+                Encode::Aac(_, program) => probe_encoder(program, launcher, limit, "aac")?,
+                Encode::Mp3(_, program) => probe_encoder(program, launcher, limit, "libmp3lame")?,
                 Encode::Opus(_) => {}
             }
             let mut options = coreav_audio::Options {
@@ -982,7 +990,7 @@ fn encode_after<S: Source>(
         range,
         limits,
         launcher,
-        deadline,
+        limit,
         output,
         max_spool_bytes,
     )?;
@@ -1001,10 +1009,11 @@ pub fn encode_pcm(
     summary: &coreav_audio::Summary,
     encode: &Encode<'_>,
     launcher: Option<&ExecLauncher>,
-    deadline: Instant,
+    limit: impl Into<TimeLimit>,
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
+    let limit = limit.into();
     use coreav_audio::Sink as _;
     let frame = u64::from(summary.output.channels) * 4;
     if summary.output.format != SampleFormat::F32
@@ -1027,7 +1036,7 @@ pub fn encode_pcm(
         None,
         &coreav_audio::Limits::default(),
         launcher,
-        deadline,
+        &limit,
         output,
         max_spool_bytes,
     )
@@ -1063,10 +1072,11 @@ fn encode_with(
     part: Option<AudioRange>,
     limits: &coreav_audio::Limits,
     launcher: Option<&ExecLauncher>,
-    deadline: Instant,
+    limit: impl Into<TimeLimit>,
     output: &Path,
     max_spool_bytes: u64,
 ) -> Result<EncodedAudio, Error> {
+    let limit = limit.into();
     let (requested, bitrate, range) = match encode {
         Encode::Opus(s) => (s.stream, s.bitrate, MIN_BITRATE..=max_bitrate(8)),
         Encode::Aac(s, _) => (s.stream, s.bitrate, aac::MIN_BITRATE..=aac::MAX_BITRATE),
@@ -1092,7 +1102,7 @@ fn encode_with(
     let mut feed = Feed {
         encode,
         launcher,
-        deadline,
+        limit: limit.clone(),
         spool: raw.as_ref().unwrap_or(&spool),
         max_spool_bytes,
         range: part,
@@ -1228,7 +1238,7 @@ fn encode_with(
                 source: BufferedSource::new(
                     FileSource::from_file(raw.handle()?).map_err(spool_read)?,
                 ),
-                deadline,
+                limit: limit.clone(),
             };
             let (frames, pre_skip, description, duration) = match codec {
                 External::Aac => {
@@ -1239,7 +1249,7 @@ fn encode_with(
                     };
                     let read = checked_readback(
                         aac::read_output(&mut written, &expected, &limits.matroska),
-                        deadline,
+                        &limit,
                     )?;
                     let entry = aac_sample_entry(&read.config, rate, channels)?;
                     (
@@ -1274,7 +1284,7 @@ fn encode_with(
                     };
                     let mut read = checked_readback(
                         mp3::read_output(&mut written, &expected, &limits.matroska),
-                        deadline,
+                        &limit,
                     )?;
                     read.info.encoder =
                         mp3::encoder_identity(&stderr).map_err(|e| encoder_error(e.to_string()))?;
@@ -1292,7 +1302,7 @@ fn encode_with(
             let mut file = BufWriter::with_capacity(1 << 16, spool.handle()?);
             let mut frame = Vec::new();
             for &(offset, size) in &frames {
-                if Instant::now() >= deadline {
+                if !limit.step() {
                     return Err(Error::Decode(coreav_decode::Error::new(
                         ErrorKind::Timeout,
                         "the audio encode took longer than its timeout",
@@ -1430,16 +1440,17 @@ fn times(
 }
 
 /// Checks the requested encoder with an empty raw-PCM encode through
-/// `launcher`, killed at `deadline`, before decoding the source.
+/// `launcher`, killed at `limit`, before decoding the source.
 fn probe_encoder(
     program: &Path,
     launcher: Option<&ExecLauncher>,
-    deadline: Instant,
+    limit: impl Into<TimeLimit>,
     codec: &str,
 ) -> Result<(), Error> {
+    let limit = limit.into();
     struct Answer(Vec<u8>);
     impl Sink for Answer {
-        fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+        fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
             let room = PROBE_ANSWER.saturating_sub(self.0.len());
             if bytes.len() > room {
                 return Err(coreav_decode::Error::new(
@@ -1449,7 +1460,7 @@ fn probe_encoder(
             }
             self.0
                 .extend_from_slice(bytes.get(..room.min(bytes.len())).unwrap_or_default());
-            Ok(())
+            Ok(false)
         }
     }
     let args = if codec == "libmp3lame" {
@@ -1468,14 +1479,14 @@ fn probe_encoder(
         HugePages::Kept,
         launcher,
         &EncoderLimits::new(AAC_ENCODER_MEMORY),
-        deadline,
+        &limit,
     );
     let Answer(answer) = Process::spawn(
         name,
         "sample blocks",
         command,
         program,
-        deadline,
+        &limit,
         Answer(Vec::new()),
     )
     .and_then(Process::finish)
@@ -1684,12 +1695,12 @@ fn transcode_timeout() -> Error {
 
 struct TimedSource<S> {
     source: S,
-    deadline: Instant,
+    limit: TimeLimit,
 }
 
 impl<S> TimedSource<S> {
     fn check(&self) -> Result<(), coreav_isobmff::Error> {
-        if Instant::now() >= self.deadline {
+        if !self.limit.step() {
             return Err(coreav_isobmff::Error::Io(std::io::ErrorKind::TimedOut));
         }
         Ok(())
@@ -1717,9 +1728,10 @@ impl<S: Source> Source for TimedSource<S> {
 
 fn checked_readback<T, E: std::fmt::Display>(
     result: Result<T, E>,
-    deadline: Instant,
+    limit: impl Into<TimeLimit>,
 ) -> Result<T, Error> {
-    if Instant::now() >= deadline {
+    let limit = limit.into();
+    if limit.reached() {
         return Err(Error::Decode(coreav_decode::Error::new(
             ErrorKind::Timeout,
             "the audio encode took longer than its timeout",
@@ -1733,7 +1745,7 @@ fn checked_readback<T, E: std::fmt::Display>(
 struct Feed<'a> {
     encode: &'a Encode<'a>,
     launcher: Option<&'a ExecLauncher>,
-    deadline: Instant,
+    limit: TimeLimit,
     /// Where the encoder's output goes: the Opus packets, or the AAC
     /// encoder's Matroska.
     spool: &'a Spool,
@@ -1906,7 +1918,7 @@ impl Feed<'_> {
                 let output = Output::Opus(packets);
                 #[cfg(feature = "opus-native")]
                 let output = if options.native {
-                    match crate::native_opus::NativeOpus::new(&settings, self.deadline, output) {
+                    match crate::native_opus::NativeOpus::new(&settings, &self.limit, output) {
                         Ok(encoder) => {
                             return Ok(Started {
                                 process: Running::Native(Box::new(encoder)),
@@ -2014,7 +2026,7 @@ impl Feed<'_> {
             HugePages::Kept,
             self.launcher,
             &EncoderLimits::new(memory),
-            self.deadline,
+            &self.limit,
         );
         #[cfg(feature = "input-capture")]
         if let Some(capture) = capture.as_mut() {
@@ -2033,7 +2045,7 @@ impl Feed<'_> {
             "sample blocks",
             command,
             program,
-            self.deadline,
+            &self.limit,
             output,
         )
         .map_err(Error::Encode)?;
@@ -2043,7 +2055,7 @@ impl Feed<'_> {
                 self.encode.name(),
                 command,
                 program,
-                self.deadline,
+                &self.limit,
                 output,
                 recording,
             ),
@@ -2052,7 +2064,7 @@ impl Feed<'_> {
                 "sample blocks",
                 command,
                 program,
-                self.deadline,
+                &self.limit,
                 output,
             ),
         }
@@ -2175,7 +2187,7 @@ impl coreav_audio::Sink for Feed<'_> {
     }
 
     fn write(&mut self, samples: &[u8]) -> Result<(), coreav_audio::Error> {
-        if Instant::now() >= self.deadline {
+        if !self.limit.step() {
             return Err(self.stop(transcode_timeout()));
         }
         let Some(started) = self.started.as_mut() else {
@@ -2299,7 +2311,7 @@ enum Output {
 }
 
 impl Sink for Output {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
         match self {
             Self::Opus(packets) => packets.write(bytes),
             Self::External(stdout) => stdout.write(bytes),
@@ -2321,8 +2333,13 @@ struct Stdout {
     max_bytes: u64,
 }
 
+/// More than any AAC or Layer III frame, so that this much output has
+/// completed one. The frames themselves are read once the encoder has ended.
+const WHOLE_FRAME: u64 = 8 << 10;
+
 impl Sink for Stdout {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
+        let before = self.bytes / WHOLE_FRAME;
         self.bytes = self
             .bytes
             .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
@@ -2346,7 +2363,8 @@ impl Sink for Stdout {
         }
         self.file.write_all(bytes).map_err(|e| {
             coreav_decode::Error::new(ErrorKind::Io, format!("spool file: {}", e.kind()))
-        })
+        })?;
+        Ok(self.bytes / WHOLE_FRAME > before)
     }
 }
 
@@ -2372,7 +2390,8 @@ impl From<ReadError> for Refused {
 }
 
 impl Sink for Packets {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), coreav_decode::Error> {
+    fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
+        let before = self.sizes.len();
         let Self {
             reader,
             settings,
@@ -2410,7 +2429,8 @@ impl Sink for Packets {
                 sizes.push(size);
                 Ok(())
             })
-            .map_err(|Refused(e)| e)
+            .map_err(|Refused(e)| e)?;
+        Ok(self.sizes.len() > before)
     }
 }
 
@@ -2628,7 +2648,7 @@ mod tests {
                 until: deadline + std::time::Duration::from_millis(80),
                 reads: &reads,
             },
-            deadline,
+            limit: deadline.into(),
         };
         let expected = mp3::Expected {
             sample_rate: 48000,

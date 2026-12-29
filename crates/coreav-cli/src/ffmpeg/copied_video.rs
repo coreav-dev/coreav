@@ -353,14 +353,6 @@ fn refuse_damage(stop: super::Stop) -> super::Stop {
     }
 }
 
-/// `left` in seconds, rounded up: a timeout of 0 would end an encode that has
-/// time left.
-#[cfg(feature = "transcode")]
-fn whole_seconds(left: std::time::Duration) -> u64 {
-    left.as_secs()
-        .saturating_add(u64::from(left.subsec_nanos() > 0))
-}
-
 /// A file next to the output, removed with this.
 #[cfg(feature = "transcode")]
 struct Temporary {
@@ -403,7 +395,6 @@ fn encode_and_copy(
     use coreav_transcode::audio::{self, AudioPlacement, Encode};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
     use std::path::Path;
-    use std::time::Instant;
 
     super::encode::authorize_audio(AudioEncoder::Aac, strict_safe)?;
     let path = Path::new(&command.output);
@@ -516,7 +507,7 @@ fn encode_and_copy(
         let audio = report.streams.get(job.audio.stream)?;
         delay(report, audio)
     });
-    let deadline = Instant::now() + super::ENCODE_LIMIT;
+    let time = super::encode_limit()?;
     output::to_file(path, placement, |out| {
         let encoded = audio::encode(
             open(job.audio.input)?,
@@ -528,7 +519,7 @@ fn encode_and_copy(
             },
             &coreav_audio::Limits::default(),
             Some(&launcher),
-            deadline,
+            &time,
             path,
             coreav_transcode::pipeline::MAX_SPOOL_BYTES,
         )
@@ -541,7 +532,7 @@ fn encode_and_copy(
                 .mp4_timescale(options.movie_timescale.unwrap_or(movie.timescale))
                 .map_err(crate::transcode::failure)?;
             let request = crate::transcode::Request {
-                timeout: whole_seconds(deadline.saturating_duration_since(Instant::now())),
+                time: time.clone(),
                 ..request.clone()
             };
             let temporary =
@@ -569,7 +560,7 @@ fn encode_and_copy(
         }
         let clock = options.movie_timescale.unwrap_or(movie.timescale);
         let mut encoded = encoded
-            .into_mp4(clock, job.language, &limits, deadline)
+            .into_mp4(clock, job.language, &limits, &time)
             .map_err(crate::transcode::failure)?;
         let audio = InputStream {
             input: files.len(),
@@ -588,14 +579,20 @@ fn encode_and_copy(
             .map(|file| -> &mut dyn Source { file })
             .collect();
         sources.push(&mut encoded);
-        coreav_isobmff_write::remux_mp4_inputs_with_options(
-            sources,
-            &streams,
-            &job.left_out_covers,
-            &limits,
-            &allowlist,
-            &options,
+        time.while_writing(
             out,
+            |out| {
+                Ok(coreav_isobmff_write::remux_mp4_inputs_with_options(
+                    sources,
+                    &streams,
+                    &job.left_out_covers,
+                    &limits,
+                    &allowlist,
+                    &options,
+                    out,
+                )?)
+            },
+            |late| WriteFailure::Rejected(crate::error::Failure::Encode(late)),
         )?;
         Ok(serde_json::Value::Null)
     })
@@ -605,7 +602,7 @@ fn encode_and_copy(
 #[cfg(all(test, feature = "transcode"))]
 mod tests {
     use super::super::Stop;
-    use super::{Temporary, refuse_damage, whole_seconds};
+    use super::{Temporary, refuse_damage};
     use crate::error::Failure;
     use crate::output::WriteFailure;
     use coreav_decode::{Error, ErrorKind};
@@ -645,14 +642,6 @@ mod tests {
             let failure = WriteFailure::Rejected(Failure::VideoDecode(Error::new(kind, "stopped")));
             let stop = refuse_damage(Stop::Failed(failure));
             assert_eq!(matches!(stop, Stop::Refused(_)), refused, "{kind:?}");
-        }
-    }
-
-    #[test]
-    fn a_part_of_a_second_is_time_left() {
-        use std::time::Duration;
-        for (left, seconds) in [(0, 0), (1, 1), (999, 1), (1000, 1), (1001, 2)] {
-            assert_eq!(whole_seconds(Duration::from_millis(left)), seconds);
         }
     }
 }

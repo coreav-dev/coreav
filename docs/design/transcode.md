@@ -749,8 +749,8 @@ the encode does not take is refused before the video encoder starts:
    again with the hidden first argument `__coreav_opus_encode`, the
    channels and the bit rate, through the sandbox launcher with the
    encoder program's limits ("Sandbox": no file writes, no core files, an
-   address space of 1 GiB, the CPU time to the deadline, its own process
-   group, killed at the deadline or on an error). It gets nothing but
+   address space of 1 GiB, the CPU time of "Limits", its own process
+   group, killed at the time limit or on an error). It gets nothing but
    interleaved float samples on its standard input, never the file. The
    last frame is padded with silence, and silent frames follow until the
    packets cover the pre-skip and every sample.
@@ -903,15 +903,15 @@ terminal errors. The real encode retains its complete Matroska readback.
    f32le -ar RATE -ac CHANNELS -i pipe:0 -map 0:a:0 -c:a aac [-b:a BITS]
    -f matroska pipe:1`, through the sandbox launcher with the encoder
    program's limits ("Sandbox": no file writes, no core files, an address
-   space of 2 GiB, the CPU time to the deadline, its own process group,
-   killed at the deadline or on an error). It gets the samples on its
+   space of 2 GiB, the CPU time of "Limits", its own process group,
+   killed at the time limit or on an error). It gets the samples on its
    standard input, never the file. A sample more than 72 dB above full scale
    (4096) is sent at that limit: FFmpeg 9.0.2's encoder can loop without end
    from about 30,000. Valid AAC can state such samples, and damaged files do.
    Audio that holds 16-bit integers as floats can exceed the limit too, and
    is then clipped there. The encoder of FFmpeg 9.1 also loops on some
    ordinary audio, for example 0.6 s of silence and then noise at 16 kHz,
-   with `ffmpeg` alone too; there the deadline ends the encode. `libmp3lame`
+   with `ffmpeg` alone too; there the time limit ends the encode. `libmp3lame`
    gets every sample as decoded: it can abort on loud ones, at once and with
    `ffmpeg` alone too. Of the containers FFmpeg writes to a pipe, Matroska is
    the one that keeps the encoder's delay (`CodecDelay`): ADTS has no field
@@ -1514,8 +1514,8 @@ its own (`audio::LiveMp3`) with no spool file:
   after the first has its default effect and ends the process.
 - *A limit on standing still, not on the time.* Whoever writes the input or
   reads the output sets the pace, and a live stream may never end, so the
-  encode has no deadline. Instead, an encoder that takes no input and gives no output for an hour, the
-  time limit of the other encodes, is killed and the command fails
+  encode has no deadline, like other encodes ("Limits"). An encoder that takes
+  no input and gives no output for an hour is killed and the command fails
   (`encoder::Limit::Stall`). The hour runs only while a block waits for the
   encoder or after the input has ended. Waiting for the input does not count,
   nor does the time a reader of the output takes, or time in which `coreav`
@@ -2084,9 +2084,9 @@ the profiles allows.
 **After the first frame.** A failure ends the command with exit status 1,
 because the fallback would find the pipe already read. Reads wait for the
 pipe for 100 ms at a time and look in between whether the encoder has
-exited, so its failure is reported also while the writer is idle. The time
-limit is seven days instead of one hour, because a program can write to a
-pipe for as long as it runs.
+exited, so its failure is reported also while the writer is idle. Time spent waiting for the
+writer doesn't count toward the time limit ("Limits"), because a program can
+write to a pipe for as long as it runs.
 
 **Signals.** `interrupt::arm` is called just before the first read. The
 first SIGINT or SIGTERM then ends the input like the end of the pipe: whole
@@ -2240,16 +2240,16 @@ An encode that keeps video is a refusal (exit status 4) that reaches fallback
 when a damaged or cut source stops it, while it is read, decoded or encoded:
 FFmpeg conceals a frame it cannot decode, reads a cut file as far as it goes,
 and writes the output. With a seek or an output limit, any other decoding or
-encoding failure is one too. An I/O error always fails, and without a seek or
-a limit so do a time limit reached and an encoder that fails. With `-g`, `-re`
-or FLV output every failure is a refusal instead ([flv-output.md](flv-output.md),
-"What is refused"). Encodes to AVI or
+encoding failure is one too. An I/O error always fails, and so does a time limit
+reached. Without a seek or a limit, so does an encoder that fails. With `-g`,
+`-re` or FLV output every failure but a time limit reached is a refusal instead
+([flv-output.md](flv-output.md), "What is refused"). Encodes to AVI or
 with FFV1 and lists of files fail on a damaged source, and so do stream copies
 and audio-only encodes, except of some cut files (below) and of files with
-chapters. For these, any failure of an encode to MP4, M4A or MP3 is a refusal,
-and so is one of an MP4 copy that selects the chapter track, has several inputs
-or moves a late file to 0. An output that is also
-an input is the usual usage error (exit status 2): FFmpeg would write over a
+chapters. For these, any failure of an encode to MP4, M4A or MP3 except a time
+limit reached is a refusal, and so is one of an MP4 copy that selects the
+chapter track, has several inputs or moves a late file to 0. An output that is
+also an input is the usual usage error (exit status 2): FFmpeg would write over a
 source that it does not recognize through another name or a link.
 
 The streams the command would write decide which of these it is, as `-map` and
@@ -2516,7 +2516,7 @@ floor, so a caller cannot set a lower cap for a transcode than for a
 thumbnail; a stream that grows past four times its declared area (a
 recording that starts small and ramps up) can still reach the cap once
 past the configured 4 GiB, and a stream that declares a huge size gets
-room for frames of that size. Rejected: no cap, with `--timeout` as the
+room for frames of that size. Rejected: no cap, with the time limit as the
 only bound, which the limits policy rejects; and packets times `max_frame_bytes`
 (512 MiB), which never trips. Added:
 
@@ -2534,8 +2534,77 @@ only bound, which the limits policy rejects; and packets times `max_frame_bytes`
 | Pictures from the encoder | frames sent | More is a protocol error. |
 | Spool file | 64 GiB | Far above any CRF 23 output of a file within the decode limits. |
 | Encoder messages kept | 64 KiB of standard error | For the error message. |
-| `--timeout` | 3,600 s | Wall clock for the whole transcode; the decoder's `Limits::timeout` is set to it. |
+| Time without progress | 3,600 s | See "Time" below. `--timeout` replaces it by a limit on the whole transcode. |
+| Processor time of an encoder or a sandboxed decoder | 604,800 s for each CPU | See "Time" below. With `--timeout`, that time for each CPU. |
 | Encoder address space | `max_memory_bytes` (8 GiB), or more for large frames: the bytes of an output frame times 128 + 16 per encoder thread (x264's default is 1.5 a CPU), plus 1 GiB; at most 4 × `max_memory_bytes` and half the memory the process may use (`MemTotal`, or a container's cgroup limit at `/sys/fs/cgroup` where lower; 2 × `max_memory_bytes` where neither is known), never below `max_memory_bytes`, so in a container of less than twice that the encoder still gets `max_memory_bytes` | x264 holds a frame per frame thread and lookahead position, and its references: 8K 8-bit at `medium` on 8 CPUs reaches about 8.1 GB resident (measured with the pinned x264), so 8 GiB failed 8K sources in `malloc`. The caps keep a hostile stream of large frames (the hostile suite declares 16,384 × 8,192) from taking the host's memory: on a 16 GB host the budget stays 8 GiB. The thread count is `available_parallelism`, which follows a container's CPU quota where x264 counts the host's CPUs, so in such a container the budget can be lower than x264 needs; `--threads` sets both. |
+
+**Time.** A long video on a slow machine can take many hours, so an encode has
+no limit on its whole time. It ends once none of its steps has finished
+anything for an hour (`progress::TimeLimit`). The outputs of a command are made
+one after another, and each has its own clock. These things start the hour
+again:
+
+- a frame that comes out of the video decoder, up to eight for each packet it
+  got, which is as many as a VP9 superframe holds; one more ends the encode;
+- a raw RGB frame that was read, or a picture made from a PNG file;
+- a packet that the decoder took and whose frame isn't wanted, as before the
+  start of a cut;
+- a read of the source by an audio encode, whose number the file bounds;
+- for an encoder process, a whole video frame or block of samples that its pipe
+  took, or output that starts a picture or completes a packet; x264 gives many
+  pictures only after its last frame, and no more count than it got frames; AAC
+  and MP3 frames are read only after the encoder has ended, so there each 8 KiB
+  count, which is more than a frame;
+- for an encoder in this process, a finished picture or packet;
+- a write to the output.
+
+Only `coreav` itself measures, and only work that it gave out counts. A process
+that sends frames of no packet, or bytes that complete nothing, gets no more
+time.
+
+Every wait asks the same clock (`coreav_decode::Progress`): encoder processes,
+sandboxed decoders, and FFV1 at each row. The clock adds at most a second for
+each tenth of a second it sleeps. So time in which `coreav` was stopped, its
+container frozen or the machine asleep doesn't count. Time spent waiting for
+whoever writes or reads a pipe doesn't count either: a write of audio to a pipe
+is progress once it has ended, however long it took (`progress::Piped`).
+
+The clock runs until the output is complete, also while the encoded streams are
+put together (`TimeLimit::while_writing`). Each write looks at it before it
+starts. When a write took longer than the hour, the next one fails. If it was the
+last, the output is complete and the command succeeds.
+
+A time limit reached always ends the command with exit status 1. FFmpeg never
+gets the command then, because it would start again after all that time
+(`ffmpeg::handed_over`). The first cause decides (`encoder::Shared::record`):
+what an encoder or its output does after the limit has ended it changes nothing,
+and an error that came before stays that error. An encoder that the system ends
+at its limit on processor time, days later, isn't told apart from one that fails.
+
+An encoder or a sandboxed decoder that hangs is killed after the hour. A decoder
+in this process has a deadline that moves with the clock between its calls
+(`progress::followed`, through `Decoder::hold`) and is a fixed time while it
+works on a packet. So an encode still fails when `coreav` is stopped in the
+middle of a packet for longer than the hour. A machine that sleeps isn't such a
+case on macOS and Linux, where that time isn't in the system clock that the
+deadline uses. A picture can't be interrupted.
+
+A sandboxed decoder reports frames, not packets. So a packet whose frame isn't
+wanted counts when it is queued for the decoder's process, and nothing counts
+while that process works through the queue. When a cut starts so far behind its
+keyframe that decoding up to it takes more than an hour, the command ends with
+an error. That needs more than an hour of decoding without one wanted frame, and
+only a decoder in a process of its own (dav1d, libvpx, FFmpeg) is concerned.
+
+A file made to give a frame every 59 minutes goes on. The number of frames, the
+decoded bytes and the spool file still bound it. A decoder or an encoder in a
+process of its own also has a limit on processor time, which stops it even after
+`coreav` was killed: seven days for each CPU it may use. An encoder that keeps
+all of them busy reaches it after a week. Codecs in this process have no such
+limit.
+
+`coreav transcode --timeout` stays a limit on the whole time, with the processor
+time that it allows on all CPUs.
 
 **Pacing.** The decode boundary's `send_packet` never blocks, and the
 fallback's packets wait in the worker up to `max_pending_bytes` (1 GiB)

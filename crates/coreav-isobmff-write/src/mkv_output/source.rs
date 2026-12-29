@@ -1,7 +1,7 @@
 use super::{
-    Data, Display, Error, Flags, Held, InputTrack, Media, MetadataBudget, OutputOptions, Packet,
-    Rational, Source, Stored, Track, config, copied_cadence, iso, ns, ns_u, origin_ticks, overflow,
-    unsupported,
+    CodecId, Data, Display, Error, Flags, Held, InputTrack, Media, MetadataBudget, OutputOptions,
+    Packet, Rational, Source, SourceCover, Stored, Track, config, copied_cadence, iso, ns, ns_u,
+    origin_ticks, overflow, unsupported,
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
@@ -68,6 +68,15 @@ pub(super) fn isobmff<S: Source>(
     let mut scanned = None;
     let mut budget = coreav_isobmff::Budget::new(limits);
     for &index in selected {
+        let stream = options.metadata.and_then(|m| m.streams.get(index));
+        if let Some((cover, size)) = stream.and_then(|s| s.cover.zip(s.size)) {
+            held.track(mkv_limits)?;
+            held.packets(1, mkv_limits)?;
+            let track = cover_track(index, &cover, size)?;
+            metadata.track(track.header.private.len(), 3, 0, 0)?;
+            tracks.push(track);
+            continue;
+        }
         let t = movie
             .tracks
             .iter()
@@ -342,6 +351,61 @@ pub(super) fn isobmff<S: Source>(
     Ok(tracks)
 }
 
+/// A cover picture as FFmpeg writes it, a track with one packet at 0.
+fn cover_track(
+    index: usize,
+    cover: &SourceCover,
+    (width, height): (u32, u32),
+) -> Result<InputTrack, Error> {
+    let private = match cover.codec {
+        CodecId::Mjpeg => Vec::new(),
+        CodecId::Png => config::png_header(width, height),
+        _ => return Err(unsupported("a cover picture other than JPEG or PNG")),
+    };
+    Ok(InputTrack {
+        index,
+        header: Track {
+            codec: cover.codec,
+            private,
+            media: Media::Video {
+                width,
+                height,
+                display: Display::Encoded,
+                pose: coreav_mkv::write::Pose::default(),
+                colour: cover.colour,
+                interlaced: 0,
+                field_order: 2,
+            },
+            default_duration_ns: Some(COVER_NS),
+            codec_delay_ns: 0,
+            seek_pre_roll_ns: 0,
+            language: "und".into(),
+            name: None,
+            flags: Flags::default(),
+        },
+        packets: vec![Stored {
+            packet: Packet {
+                track: 0,
+                pts_ns: 0,
+                duration_ns: None,
+                size: cover.size,
+                keyframe: true,
+                invisible: false,
+                discard_padding_ns: None,
+            },
+            dts_ns: 0,
+            offset: cover.offset,
+        }],
+        time_base: Rational::from_int(1),
+        offset: Rational::from_int(0),
+        prefix: Vec::new(),
+        data: Data::Source,
+    })
+}
+
+/// The duration that FFmpeg states for a cover picture: a tick of 90 kHz.
+const COVER_NS: u64 = 11_111;
+
 pub(super) fn matroska<S: Source>(
     source: &mut S,
     options: &OutputOptions<'_>,
@@ -465,7 +529,7 @@ pub(super) fn matroska<S: Source>(
             header.clone()
         } else {
             Track {
-                codec: config::codec_id(&t.codec_id)?,
+                codec: config::codec_id(t)?,
                 private: t.codec_private.clone().unwrap_or_default(),
                 media,
                 default_duration_ns: t.default_duration,
@@ -669,7 +733,7 @@ fn copied_matroska_audio<S: Source>(source: &mut S, streams: &[usize]) -> Result
             continue;
         };
         matroska_audio_rate(audio, true)?;
-        let _ = config::codec_id(&track.codec_id)?;
+        let _ = config::codec_id(track)?;
     }
     Ok(())
 }

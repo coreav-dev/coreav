@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use coreav_decode::{
     Backend, BackendKind, Decoder, DecoderInfo, Error, ErrorKind, Isolation, Limits, Packet,
-    SharedDecodeErrors, StreamConfig, StreamTraits, Support, printable,
+    Progress, SharedDecodeErrors, StreamConfig, StreamTraits, Support, printable,
 };
 use coreav_frame::{ColorInfo, Frame, Pixels, SharedMemory, SharedPicture};
 
@@ -115,10 +115,11 @@ pub struct WorkerOptions {
     pub threads: u32,
     /// The `ffmpeg` binary, for the fallback.
     pub ffmpeg: Option<PathBuf>,
-    /// Whether [`Decoder::hold`] moves the deadline. The worker then keeps no
-    /// deadline of its own, which could pass while it waits for the consumer:
-    /// the parent kills it at the deadline, as always.
-    pub pausable: bool,
+    /// Ends the calls that wait for the worker in place of the deadline of
+    /// `Limits::timeout`: the consumer may take longer between them. The worker
+    /// keeps no deadline of its own, and its processor time ends at seven days
+    /// for each CPU.
+    pub clock: Option<Progress>,
 }
 
 impl WorkerOptions {
@@ -136,7 +137,7 @@ impl WorkerOptions {
             open_files: Some(256),
             threads: 0,
             ffmpeg: find_ffmpeg(),
-            pausable: false,
+            clock: None,
         }
     }
 }
@@ -308,7 +309,7 @@ pub struct SandboxedDecoder {
     stderr: Arc<Mutex<Vec<u8>>>,
     limits: Limits,
     deadline: Instant,
-    pausable: bool,
+    clock: Option<Progress>,
     eof: bool,
     finished: bool,
 }
@@ -391,33 +392,24 @@ enum Order {
     Kill(Sender<Option<ExitStatus>>),
     /// The decoder is gone: kill the worker.
     Close,
-    /// The caller waits for something else: the deadline stands still.
-    Pause,
-    /// The caller is back, with this deadline.
-    Resume(Instant),
 }
 
 /// Owns the worker process for its whole life (`docs/design/decode.md`,
 /// "Time"). It kills the worker's process group, the backend's own
-/// children (FFmpeg) with it, at the decoder's deadline or when ordered,
+/// children (FFmpeg) with it, at `deadline` or when ordered,
 /// and only then reaps the worker, so the group's id cannot have been
 /// reused by then. Killing it also ends any write of the parent blocked on
 /// a worker that stopped reading: the write fails.
-fn keep(mut child: Child, deadline: Instant, orders: &Receiver<Order>) {
-    let mut deadline = Some(deadline);
-    let reply = loop {
-        let order = match deadline {
-            Some(at) => orders
-                .recv_timeout(at.saturating_duration_since(Instant::now()))
-                .ok(),
-            None => orders.recv().ok(),
-        };
-        match order {
-            Some(Order::Pause) => deadline = None,
-            Some(Order::Resume(at)) => deadline = Some(at),
-            Some(Order::Kill(reply)) => break Some(reply),
-            Some(Order::Close) | None => break None,
-        }
+fn keep(mut child: Child, deadline: Option<Instant>, orders: &Receiver<Order>) {
+    let order = match deadline {
+        Some(at) => orders
+            .recv_timeout(at.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => orders.recv().ok(),
+    };
+    let reply = match order {
+        Some(Order::Kill(reply)) => Some(reply),
+        Some(Order::Close) | None => None,
     };
     let exited = has_exited(&mut child);
     kill_group(&child);
@@ -437,6 +429,25 @@ fn spawn_thread(name: &str, f: impl FnOnce() + Send + 'static) -> Result<(), Err
         .map_err(|e| Error::new(ErrorKind::Backend, format!("cannot start a thread: {e}")))
 }
 
+/// The CPU time of a worker with a clock, for each CPU it may use: a
+/// week with all of them busy.
+const PAUSABLE_CPU_SECONDS: u64 = 7 * 24 * 60 * 60;
+
+/// The CPU time of a worker on `parallelism` CPUs: what the time limit allows
+/// all of them, or [`PAUSABLE_CPU_SECONDS`] for each.
+fn cpu_seconds(options: &WorkerOptions, limits: &Limits, parallelism: usize) -> u64 {
+    let parallelism = u64::try_from(parallelism).unwrap_or(1);
+    if options.clock.is_some() {
+        return PAUSABLE_CPU_SECONDS.saturating_mul(parallelism);
+    }
+    limits
+        .timeout
+        .as_secs()
+        .saturating_add(1)
+        .saturating_mul(parallelism)
+        .saturating_add(10)
+}
+
 /// What a worker is told before its first packet, its own limits included.
 fn opening(
     options: &WorkerOptions,
@@ -446,12 +457,6 @@ fn opening(
     transfer: Transfer,
 ) -> Open {
     let parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let cpu_seconds = limits
-        .timeout
-        .as_secs()
-        .saturating_add(1)
-        .saturating_mul(u64::try_from(parallelism).unwrap_or(1))
-        .saturating_add(10);
     // The decoder's memory budget, within the worker options' cap: the
     // worker's address-space limit, and what its backend fits itself to.
     let memory_budget = options
@@ -464,7 +469,7 @@ fn opening(
         stream: stream.clone(),
         limits: Limits {
             max_memory_bytes: memory_budget,
-            timeout: if options.pausable {
+            timeout: if options.clock.is_some() {
                 Duration::MAX
             } else {
                 limits.timeout
@@ -474,7 +479,7 @@ fn opening(
         transfer,
         sandbox: SandboxLimits {
             address_space: Some(memory_budget),
-            cpu_seconds: Some(cpu_seconds),
+            cpu_seconds: Some(cpu_seconds(options, limits, parallelism)),
             open_files: options.open_files,
         },
         ffmpeg: options
@@ -561,6 +566,7 @@ impl SandboxedDecoder {
         let keeper_child = Arc::new(Mutex::new(Some(child)));
         {
             let child = Arc::clone(&keeper_child);
+            let deadline = options.clock.is_none().then_some(deadline);
             let started = spawn_thread("coreav-worker-keeper", move || {
                 if let Some(child) = child.lock().ok().and_then(|mut c| c.take()) {
                     keep(child, deadline, &orders);
@@ -642,13 +648,12 @@ impl SandboxedDecoder {
             stderr: kept,
             limits: limits.clone(),
             deadline,
-            pausable: options.pausable,
+            clock: options.clock.clone(),
             eof: false,
             finished: false,
         };
         decoder.send(&ParentMessage::Open(Box::new(open)))?;
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        match decoder.events.recv_timeout(remaining) {
+        match decoder.wait(|time| decoder.events.recv_timeout(time)) {
             Ok(Event::Ready(name)) => {
                 decoder.info.decoder = name;
                 Ok(decoder)
@@ -663,6 +668,27 @@ impl SandboxedDecoder {
                 ErrorKind::Backend,
                 "worker exited before it was ready",
             ))),
+        }
+    }
+
+    /// The time left for the worker.
+    fn left(&self) -> Duration {
+        self.clock.as_ref().map_or_else(
+            || self.deadline.saturating_duration_since(Instant::now()),
+            Progress::left,
+        )
+    }
+
+    /// Waits while time is left for what `receive` waits for a given time for.
+    fn wait<T>(
+        &self,
+        receive: impl Fn(Duration) -> Result<T, RecvTimeoutError>,
+    ) -> Result<T, RecvTimeoutError> {
+        loop {
+            match receive(self.left()) {
+                Err(RecvTimeoutError::Timeout) if !self.left().is_zero() => {}
+                received => return received,
+            }
         }
     }
 
@@ -709,7 +735,7 @@ impl SandboxedDecoder {
     /// The error for a worker whose output ended or that stopped reading:
     /// a timeout when the keeper killed it at the deadline.
     fn ended(&self, what: &str) -> Error {
-        if Instant::now() >= self.deadline {
+        if self.left().is_zero() {
             Error::new(ErrorKind::Timeout, "decoding took too long")
         } else {
             Error::new(ErrorKind::Backend, what)
@@ -731,9 +757,8 @@ impl SandboxedDecoder {
             })
             .is_ok()
         });
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
         let outcome = if queued {
-            written.recv_timeout(remaining)
+            self.wait(|time| written.recv_timeout(time))
         } else {
             Err(RecvTimeoutError::Disconnected)
         };
@@ -745,8 +770,7 @@ impl SandboxedDecoder {
             Ok(Err(_)) | Err(RecvTimeoutError::Disconnected) => {
                 // The worker stopped reading: report why, if it said; its
                 // report follows any frames it sent before.
-                let remaining = self.deadline.saturating_duration_since(Instant::now());
-                let until = Instant::now() + REPORT_PATIENCE.min(remaining);
+                let until = Instant::now() + REPORT_PATIENCE.min(self.left());
                 let error = loop {
                     let wait = until.saturating_duration_since(Instant::now());
                     match self.events.recv_timeout(wait) {
@@ -813,7 +837,7 @@ impl Decoder for SandboxedDecoder {
         if !self.eof {
             return match self.events.try_recv() {
                 Ok(event) => self.take(Ok(event)),
-                Err(TryRecvError::Empty) if Instant::now() > self.deadline => {
+                Err(TryRecvError::Empty) if self.left().is_zero() => {
                     Err(self.fail(Error::new(ErrorKind::Timeout, "decoding took too long")))
                 }
                 Err(TryRecvError::Empty) => Ok(None),
@@ -823,8 +847,7 @@ impl Decoder for SandboxedDecoder {
                 }
             };
         }
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        let event = match self.events.recv_timeout(remaining) {
+        let event = match self.wait(|time| self.events.recv_timeout(time)) {
             Ok(event) => Ok(event),
             Err(RecvTimeoutError::Timeout) => {
                 Err(Error::new(ErrorKind::Timeout, "decoding took too long"))
@@ -839,14 +862,11 @@ impl Decoder for SandboxedDecoder {
     }
 
     fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
-        let keeper = self.keeper.as_ref().filter(|_| self.pausable);
-        if let Some(keeper) = keeper {
-            let _ = keeper.send(Order::Pause);
-        }
-        let waited = work();
-        if let Some(keeper) = keeper {
-            self.deadline = self.deadline.checked_add(waited).unwrap_or(self.deadline);
-            let _ = keeper.send(Order::Resume(self.deadline));
+        match &self.clock {
+            Some(clock) => clock.leave_out(work),
+            None => {
+                work();
+            }
         }
     }
 }
@@ -1239,7 +1259,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pausable_worker_keeps_every_limit_but_its_own_deadline() {
+    fn a_pausable_worker_keeps_every_limit_but_those_of_time() {
         let mut options = WorkerOptions::new(WorkerCommand {
             program: "coreav".into(),
             args: Vec::new(),
@@ -1251,11 +1271,17 @@ mod tests {
             opening(options, backend, &stream, &limits, Transfer::Pipe)
         };
         let usual = open(&options);
-        options.pausable = true;
+        options.clock = Some(Progress::new(limits.timeout).unwrap());
         let mut paused = open(&options);
         assert_eq!(paused.limits.timeout, Duration::MAX);
         paused.limits.timeout = usual.limits.timeout;
+        assert!(paused.sandbox.cpu_seconds > usual.sandbox.cpu_seconds);
+        paused.sandbox.cpu_seconds = usual.sandbox.cpu_seconds;
         assert_eq!(paused, usual);
+        for processors in [1, 2, 18] {
+            let days = cpu_seconds(&options, &limits, processors);
+            assert_eq!(days, 604_800 * processors as u64);
+        }
     }
 
     #[test]

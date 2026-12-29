@@ -122,11 +122,14 @@ pub(super) fn write(
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let this = std::env::current_exe().ok();
-    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, false, strict_safe);
+    let time = super::encode_limit()?;
+    let clock = time.clock().cloned();
+    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, clock, strict_safe);
     let mut options = job_options(stream);
     options.start = (container == coreav_thumbnail::Container::Matroska
         && super::start_known(report))
     .then(|| super::copy_origin(report));
+    options.time = Some(time);
     if let Some(video) = report.streams.get(stream) {
         if !command.encoding.passthrough {
             options.rate = video.r_frame_rate();
@@ -190,10 +193,10 @@ pub(super) fn write(
     });
     let handler = report.streams.get(stream).is_some_and(names_handler);
     let result = result.map_err(|failure| match super::encode::failed(failure, None) {
-        super::Stop::Failed(failure) if handler && !failure.is_strict_safe() => super::handed_over(
-            "an FFV1 encode of a Matroska file made from MP4 that fails",
-            &failure,
-        ),
+        super::Stop::Failed(failure) if handler && !failure.is_strict_safe() => {
+            let reason = "an FFV1 encode of a Matroska file made from MP4 that fails";
+            super::handed_over(reason, reason, failure)
+        }
         stop => stop,
     })?;
     if command.warnings && report.tags_incomplete {

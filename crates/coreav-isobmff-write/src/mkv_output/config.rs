@@ -19,8 +19,8 @@ pub(super) fn iso_codec(codec: coreav_isobmff::Codec) -> Result<CodecId, Error> 
     })
 }
 
-pub(super) fn codec_id(id: &str) -> Result<CodecId, Error> {
-    Ok(match id {
+pub(super) fn codec_id(track: &coreav_mkv::Track) -> Result<CodecId, Error> {
+    Ok(match track.codec_id.as_str() {
         "V_MPEG4/ISO/AVC" => CodecId::H264,
         "V_MPEGH/ISO/HEVC" => CodecId::Hevc,
         "V_AV1" => CodecId::Av1,
@@ -35,8 +35,28 @@ pub(super) fn codec_id(id: &str) -> Result<CodecId, Error> {
         "A_EAC3" => CodecId::Eac3,
         "A_ALAC" => CodecId::Alac,
         "A_PCM/INT/LIT" => CodecId::PcmS16le,
+        "V_MJPEG" => CodecId::Mjpeg,
+        "V_MS/VFW/FOURCC" if track.fourcc == Some(*b"MPNG") => CodecId::Png,
         _ => return Err(unsupported("a Matroska codec without an output mapping")),
     })
+}
+
+/// The `BITMAPINFOHEADER` that names PNG images of this size, with the 24 bits
+/// for a pixel that FFmpeg states for every kind of PNG.
+pub(super) fn png_header(width: u32, height: u32) -> Vec<u8> {
+    let bytes = width.wrapping_mul(height).wrapping_mul(3);
+    let mut header = Vec::with_capacity(40);
+    for field in [40, width, height] {
+        header.extend(u32::to_le_bytes(field));
+    }
+    for field in [1u16, 24] {
+        header.extend(field.to_le_bytes());
+    }
+    header.extend(b"MPNG");
+    for field in [bytes, 0, 0, 0, 0] {
+        header.extend(field.to_le_bytes());
+    }
+    header
 }
 
 /// How a copied picture is shown whose pixels have this shape, unless the
