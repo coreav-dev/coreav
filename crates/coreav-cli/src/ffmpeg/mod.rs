@@ -648,11 +648,11 @@ fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static st
     };
     let input = Path::new(&command.input);
     let listed = match command.demuxer {
-        Some(Demuxer::Isobmff | Demuxer::Matroska) => return None,
+        None => Vec::new(),
         // The fallback would find a list from a pipe already read.
         Some(Demuxer::Concat { .. }) if !input.is_file() => return None,
         Some(Demuxer::Concat { safe }) => crate::concat::read(input, safe).ok()?,
-        _ => Vec::new(),
+        Some(_) => return None,
     };
     // FFmpeg would write over a file that it joins.
     let output = Path::new(&command.output);

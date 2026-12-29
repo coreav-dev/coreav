@@ -1541,6 +1541,7 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         "file:frame%d.png",
         "100%%-%012d.png",
         "%d-100%%.png",
+        "width%2%%d.png",
     ] {
         let input = match name.strip_prefix("file:") {
             Some(name) => format!("file:{}", path(name)),
@@ -1555,7 +1556,7 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
         }
     }
     // Names that FFmpeg finds no numbered images for.
-    for name in ["two%d%d.png", "other%s%d.png", "malformed%2%%d.png"] {
+    for name in ["two%d%d.png", "other%s%d.png", "none%2%d.png"] {
         let input = path(name);
         for args in [
             &["ffprobe", "-show_streams", &input][..],
@@ -1588,6 +1589,8 @@ fn a_format_named_for_an_input_and_a_directory_keep_their_own_errors() {
     let [images, other, output] = ["frame%03d.png", "a.avi", "out.mp4"].map(path);
     std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
     let mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
+    let raw = ["ffmpeg", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i"];
+    let wave = path("out.wav");
     let directory = work.to_str().unwrap();
     for strict in [&[][..], &[("COREAV_STRICT_SAFE", "1")]] {
         for (args, code) in [
@@ -1595,10 +1598,37 @@ fn a_format_named_for_an_input_and_a_directory_keep_their_own_errors() {
             (&["ffprobe", "-f", mp4, "-show_format", &other], 1),
             (&["ffmpeg", "-f", mp4, "-i", &images, &output], 3),
             (&["ffmpeg", "-f", "mp4", "-i", &images, &output], 3),
+            (&[&raw[..], &[&images, &wave]].concat(), 3),
             (&["ffmpeg", "-f", mp4, "-i", &other, &output], 1),
             (&["ffprobe", "-show_format", directory], 3),
         ] {
             let run = coreav(args, &[stand_in()], strict);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+        }
+    }
+}
+
+/// A raw format reads one file, so its name is no pattern.
+#[test]
+fn a_missing_raw_input_ends_the_same_whatever_its_name() {
+    let work = tmp("raw-names");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let sound = ["-ar", "48000", "-ac", "1"];
+    let frames = ["-pix_fmt", "rgb24", "-s", "16x16", "-r", "25"];
+    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"];
+    for (format, options, output, code) in [
+        ("s16le", &sound[..], &["out.wav"][..], 3),
+        // FFmpeg gets every command with such sound, and raw frames that are
+        // in no regular file.
+        ("f32le", &sound, &["out.wav"], 7),
+        ("rawvideo", &frames, &encode, 7),
+    ] {
+        for name in ["frame%03d.raw", "frame.raw"] {
+            let (input, (last, encode)) = (path(name), output.split_last().unwrap());
+            let last = path(last);
+            let args = [&["ffmpeg", "-f", format], options, &["-i", &input]].concat();
+            let args = [&args[..], encode, &[&last]].concat();
+            let run = coreav(&args, &[stand_in()], &[]);
             assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
         }
     }
