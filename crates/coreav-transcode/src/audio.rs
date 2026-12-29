@@ -430,7 +430,7 @@ impl EncodedAudio {
         matches!(self.summary.encoder, LIBOPUS | NATIVE_OPUS)
     }
 
-    /// The `encoder` tag of an Opus stream.
+    /// The `encoder` tag of the stream.
     pub(crate) fn encoder_tag(&self) -> String {
         format!("CoreAV {}", self.summary.encoder)
     }

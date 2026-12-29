@@ -10,8 +10,8 @@ pub(crate) use config::matrix;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Target, Track,
-    duration_tag, source_tags,
+    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target, Track,
+    describes_encoding, describes_sound, duration_tag, source_tags,
 };
 use coreav_mkv::{DocType, Error, samples};
 use std::collections::BTreeSet;
@@ -35,6 +35,9 @@ pub struct OutputOptions<'a> {
     pub streams: Option<Vec<usize>>,
     /// What to write of the source beside its streams, or nothing.
     pub metadata: Option<&'a SourceMetadata>,
+    /// What encoded each replaced stream, by its source position: with
+    /// `metadata`, the stream's `ENCODER` tag instead of the source's.
+    pub encoders: &'a [(usize, String)],
     /// The time in seconds of the source that becomes 0 in the output. It
     /// moves the copied packets, not the replaced streams or the chapters.
     pub origin: Rational,
@@ -602,7 +605,6 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             replaced: t.data != Data::Source,
         })
         .collect();
-    let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, places): (Vec<_>, Vec<_>) = tracks
         .into_iter()
         .map(|t| (t.header, (t.data, t.prefix)))
@@ -633,7 +635,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             let doc_type = options.doc_type;
             describe(
                 source,
-                &sources,
+                &summaries,
+                options.encoders,
                 &mut headers,
                 &packets,
                 doc_type,
@@ -799,21 +802,28 @@ fn aac_frame_ns(header: &Track) -> Option<u64> {
 /// how many tags and chapters did not fit. A stream's title is its track's
 /// name, and each track states its own end. Where that is not known, a
 /// source's `DURATION` stays.
+///
+/// FFmpeg also copies what the source says of the encoding of a stream that is
+/// encoded again; that is left out here, as it is false for the output. So is a
+/// title that makes its element larger than readers with these limits take,
+/// where a stream is encoded.
 fn describe(
     source: &SourceMetadata,
-    sources: &[usize],
+    outputs: &[OutputTrack],
+    encoders: &[(usize, String)],
     headers: &mut [Track],
     packets: &[Packet],
     doc_type: DocType,
     limits: &coreav_mkv::Limits,
 ) -> Result<(Metadata, usize), Error> {
-    set_flags(source, sources, headers);
+    set_flags(source, outputs, headers);
     let (chapters, titles_left_out) =
         fitting_chapters(&source.chapters, doc_type, limits.max_element_bytes);
     let chapters_left_out = source.chapters.len().saturating_sub(chapters.len());
-    let streams = sources
-        .iter()
-        .map(|&index| source.streams.get(index).map_or(&[][..], |s| &s.tags));
+    let streams = outputs.iter().map(|output| {
+        let stream = source.streams.get(output.stream_index);
+        stream.map_or(&[][..], |s| &s.tags)
+    });
     let sections: Vec<_> = std::iter::once(&source.tags[..])
         .chain(streams)
         .map(Section::whole)
@@ -838,22 +848,46 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let (title, mut out) = source_tags(Target::File, kept.next().unwrap_or_default(), &left_out);
+    let encoded = outputs.iter().any(|output| output.replaced);
+    let sounds = (headers.iter().zip(outputs))
+        .filter(|(header, _)| matches!(header.media, Media::Audio { .. }));
+    let mut sounds = sounds.map(|(_, output)| !output.replaced).peekable();
+    let sound_copied = sounds.peek().is_some() && sounds.all(|copied| copied);
+    let mut file = kept.next().unwrap_or_default();
+    file.retain(|(key, _)| {
+        !(encoded && describes_encoding(key)) || describes_sound(key) && sound_copied
+    });
+    let (mut title, mut out) = source_tags(Target::File, file, &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
     for packet in packets {
         let track = packet.track;
-        let delay = headers.get(track).ok_or_else(overflow)?.codec_delay_ns;
+        let header = headers.get(track).ok_or_else(overflow)?;
+        let (delay, default) = (header.codec_delay_ns, header.default_duration_ns);
         let last = lasts.get_mut(track).ok_or_else(overflow)?;
-        *last = (*last).max(Some((packet.pts_ns, packet.duration_ns)));
-        let shown = i128::from(packet.duration_ns.unwrap_or(0))
+        let duration = packet.duration_ns.or(default);
+        *last = (*last).max(Some((packet.pts_ns, duration)));
+        let shown = i128::from(duration.unwrap_or(0))
             - i128::from(packet.discard_padding_ns.unwrap_or(0).max(0));
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    let tracks = sections.iter().skip(1).zip(kept.by_ref());
-    for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
+    let tracks = sections.iter().skip(1).zip(kept.by_ref()).zip(outputs);
+    for (index, (header, ((source, mut kept), output))) in
+        headers.iter_mut().zip(tracks).enumerate()
+    {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
+        if output.replaced {
+            kept.retain(|(key, _)| !describes_encoding(key));
+            let mut encoders = encoders.iter();
+            let encoder = encoders.find(|(stream, _)| *stream == output.stream_index);
+            out.extend(encoder.map(|(_, encoder)| Tag {
+                target: Target::Track(index),
+                name: "ENCODER".to_owned(),
+                language: None,
+                value: encoder.clone(),
+            }));
+        }
         let mut duration = None;
         if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
             let end = u64::try_from((end + 500_000) / 1_000_000).map_err(|_| overflow())?;
@@ -878,6 +912,19 @@ fn describe(
         header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
+    }
+    let mut left_out_count = left_out_count;
+    if encoded {
+        let room = limits.max_element_bytes.saturating_sub(HEADER_BYTES);
+        let names = headers.iter_mut();
+        let names = names.map(|header| (header.private.len(), &mut header.name));
+        for (private, name) in names.chain([(0, &mut title)]) {
+            let bytes = name.as_ref().map_or(0, String::len) as u64;
+            if bytes > 0 && bytes + private as u64 > room {
+                *name = None;
+                left_out_count += 1;
+            }
+        }
     }
     // The container has no number 0, and an MP4 source counts from it.
     let chapters = source.chapters.iter().zip(kept);
@@ -908,11 +955,15 @@ fn describe(
     Ok((metadata, left_out_count))
 }
 
+/// The most that an `Info` or a `TrackEntry` takes besides its title and the
+/// codec's private data.
+const HEADER_BYTES: u64 = 1024;
+
 /// The flags of each track. Of several tracks of a kind, the first is the
 /// default where the source names none, as in the pinned FFmpeg.
-fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) {
-    for (header, &index) in headers.iter_mut().zip(sources) {
-        if let Some(stream) = source.streams.get(index) {
+fn set_flags(source: &SourceMetadata, outputs: &[OutputTrack], headers: &mut [Track]) {
+    for (header, output) in headers.iter_mut().zip(outputs) {
+        if let Some(stream) = source.streams.get(output.stream_index) {
             header.flags = stream.flags;
         }
     }

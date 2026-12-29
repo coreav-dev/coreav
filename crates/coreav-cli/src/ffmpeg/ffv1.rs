@@ -74,10 +74,10 @@ pub(super) fn plan(
             .iter()
             .any(|allowed| key.eq_ignore_ascii_case(allowed))
         })
-        || stream.tags.iter().any(|(key, value)| match key.as_str() {
+        || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
             "language" => value != "und",
             "handler_name" => !["VideoHandler", "Core Media Video"].contains(&value.as_str()),
-            "vendor_id" | "encoder" | "ENCODER" | "DURATION" | "duration" => false,
+            "vendor_id" | "encoder" | "duration" => false,
             _ => true,
         })
         || super::has_disposition(report, stream)
@@ -86,7 +86,17 @@ pub(super) fn plan(
             "FFV1 source metadata or dispositions the output cannot preserve",
         ));
     }
+    if names_handler(stream) && super::input_start(report).num < 0 {
+        return Err(Refusal::not_native(
+            "FFV1 from a Matroska file that starts before time 0",
+        ));
+    }
     Ok(Job::Ffv1 { video: *video })
+}
+
+/// Whether CoreAV or FFmpeg wrote the stream to Matroska from MP4.
+fn names_handler(video: &Stream) -> bool {
+    video.tags.iter().any(|(key, _)| key == "HANDLER_NAME")
 }
 
 #[cfg(feature = "transcode")]
@@ -114,7 +124,16 @@ pub(super) fn write(
     let this = std::env::current_exe().ok();
     let backends = crate::thumbnail::backends(this.as_deref(), 0, false, false, strict_safe);
     let mut options = job_options(stream);
+    options.start = (container == coreav_thumbnail::Container::Matroska
+        && super::start_known(report))
+    .then(|| super::copy_origin(report));
     if let Some(video) = report.streams.get(stream) {
+        if !command.encoding.passthrough {
+            options.rate = video.r_frame_rate();
+            options.whole_frames = names_handler(video);
+        }
+        options.tags = [report.format_tags.clone(), video.tags.clone()];
+        options.default = super::is_default(video);
         let stated = (video.entries.iter())
             .any(|(key, value)| *key == "sample_aspect_ratio" && matches!(value, Value::Str(_)));
         options.shape = match super::shape(video) {
@@ -169,7 +188,19 @@ pub(super) fn write(
                 backends.explain(WriteFailure::Rejected(failure))
             })
     });
-    result.map_err(|failure| super::encode::failed(failure, None))
+    let handler = report.streams.get(stream).is_some_and(names_handler);
+    let result = result.map_err(|failure| match super::encode::failed(failure, None) {
+        super::Stop::Failed(failure) if handler && !failure.is_strict_safe() => super::handed_over(
+            "an FFV1 encode of a Matroska file made from MP4 that fails",
+            &failure,
+        ),
+        stop => stop,
+    })?;
+    if command.warnings && report.tags_incomplete {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+    }
+    Ok(result)
 }
 
 #[cfg(feature = "transcode")]

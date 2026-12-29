@@ -1393,6 +1393,426 @@ fn h264_transcode_writes_matroska_with_copied_audio() {
     );
 }
 
+/// The `ENCODER` and `DURATION` tags of each stream, the latter in
+/// milliseconds.
+#[cfg(feature = "native-h264")]
+fn encoders_and_ends(ffprobe: &Path, path: &Path) -> Vec<(String, i64)> {
+    let entries = "stream=index:stream_tags=ENCODER,DURATION";
+    let read = run(Command::new(ffprobe)
+        .args(["-v", "error", "-show_entries", entries, "-of", "json"])
+        .arg(path));
+    let value: Value = serde_json::from_slice(&read).unwrap();
+    let streams = value["streams"].as_array().unwrap().iter();
+    let texts = streams.map(|stream| {
+        let tag = |name: &str| stream["tags"][name].as_str().unwrap_or_default().to_owned();
+        let seconds = tag("DURATION");
+        let seconds: f64 = seconds.rsplit(':').next().unwrap().parse().unwrap();
+        (tag("ENCODER"), (seconds * 1_000.0).round() as i64)
+    });
+    texts.collect()
+}
+
+#[cfg(all(feature = "native-h264", feature = "aac"))]
+#[test]
+fn an_encode_to_matroska_keeps_tags_and_dispositions_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-tags");
+    let lyrics = "l".repeat(3 << 19);
+    let metadata = dir.join("tags.txt");
+    let file_tags = "title=Name\nartist=A\ncomment-deu=C\ntrack=3/7\nencoder=old\n";
+    std::fs::write(
+        &metadata,
+        format!(";FFMETADATA1\n{file_tags}lyrics={lyrics}\n"),
+    )
+    .unwrap();
+    for source in ["mp4", "mkv", "mov"] {
+        let input = dir.join(format!("in.{source}"));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=d=1", "-i"])
+            .arg(&metadata)
+            .args(["-map", "0", "-map", "1", "-map", "1", "-map_metadata", "2"])
+            .args(["-c:v", "libx264", "-bf", "0", "-c:a", "aac"])
+            .args(["-metadata:s:v", "title=Picture"])
+            .args(["-metadata:s:a:0", "title=First"])
+            .args(["-metadata:s:a:0", "language=kor"])
+            .args(["-metadata", "creation_time=2026-01-02T03:04:05Z"])
+            .args(["-disposition", "0"])
+            .args(["-disposition:a:0", "forced+hearing_impaired+original"])
+            .args(["-disposition:a:1", "dub+comment"])
+            .arg(&input));
+        for (name, args) in [
+            ("copy", &["-map", "0:v", "-map", "0:a", "-c:a", "copy"][..]),
+            ("aac", &["-c:a", "aac"]),
+            ("video", &["-an"]),
+        ] {
+            let args = [&["-c:v", "libx264", "-preset", "ultrafast"], args].concat();
+            let actual = dir.join(format!("{source}-{name}.mkv"));
+            let expected = dir.join(format!("{source}-{name}-expected.mkv"));
+            success(core(&input, &actual, &args, &ffmpeg, false));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&input)
+                .args(&args)
+                .arg(&expected));
+            let kept = tags(&ffprobe, &actual);
+            assert_eq!(kept, tags(&ffprobe, &expected), "{source} {name}");
+            assert_eq!(kept[0]["title"], "Name", "{source} {name}");
+            // FFmpeg writes no lyrics into MOV.
+            let long = kept[0].get("LYRICS").is_some_and(|text| *text == lyrics);
+            assert_eq!(long, source != "mov", "{source} {name}");
+            assert_eq!(
+                chapters_and_flags(&ffprobe, &actual),
+                chapters_and_flags(&ffprobe, &expected),
+                "{source} {name}"
+            );
+            let (streams, wanted) = (
+                encoders_and_ends(&ffprobe, &actual),
+                encoders_and_ends(&ffprobe, &expected),
+            );
+            assert_eq!(streams.len(), wanted.len(), "{source} {name}");
+            assert_eq!(streams[0], ("CoreAV libx264".to_owned(), 1_000));
+            assert_eq!(wanted[0].1, 1_000);
+            match name {
+                "aac" => {
+                    assert_eq!(streams[1].0, "CoreAV aac", "{source}");
+                    assert_eq!(streams[1].1, wanted[1].1, "{source}");
+                }
+                // A copied stream keeps the name of its encoder.
+                "copy" => {
+                    let names = |s: &[(String, i64)]| [s[1].0.clone(), s[2].0.clone()];
+                    assert_eq!(names(&streams), names(&wanted), "{source}");
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Matroska states the names of the tags that every MP4 file has in upper case.
+#[cfg(all(feature = "native-h264", feature = "aac"))]
+#[test]
+fn a_matroska_file_made_from_mp4_encodes_natively_as_the_mp4_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-again");
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "libx264", "aac");
+    let encode = ["-c:v", "libx264", "-c:a", "copy"];
+    let (ours, copy, oracle) = (
+        dir.join("ours.mkv"),
+        dir.join("copy.mkv"),
+        dir.join("oracle.mkv"),
+    );
+    success(core(&input, &ours, &encode, &ffmpeg, false));
+    success(core(&input, &copy, &["-c", "copy"], &ffmpeg, false));
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(encode)
+        .arg(&oracle));
+    for source in [&input, &ours, &copy, &oracle] {
+        let named = tags(&ffprobe, source)[1].contains_key("HANDLER_NAME");
+        assert_eq!(named, source != &input, "{source:?}");
+        let actual = source.with_extension("m4a");
+        let expected = source.with_extension("expected.m4a");
+        let args = ["-vn", "-c:a", "aac"];
+        success(core(source, &actual, &args, &ffmpeg, false));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(source)
+            .args(args)
+            .arg(&expected));
+        assert_eq!(
+            tags(&ffprobe, &actual),
+            tags(&ffprobe, &expected),
+            "{source:?}"
+        );
+    }
+}
+
+/// FFmpeg counts from the start of the file, not from the delay before the
+/// sound, and moves each picture to a frame of the source's rate.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_ffv1_encode_has_the_oracles_tags() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("ffv1-tags");
+    let [mp4, bare, copy, encode, late] =
+        ["in.mp4", "bare.mkv", "copy.mkv", "encode.mkv", "late.mkv"].map(|name| dir.join(name));
+    let ffv1 = ["-an", "-c:v", "ffv1"];
+    fixture(&ffmpeg, &mp4, "libx264", "aac");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i"])
+        .args(["color=s=32x32:r=25:d=0.2", "-c:v", "libx264"])
+        .arg(&bare));
+    success(core(&mp4, &copy, &["-c", "copy"], &ffmpeg, false));
+    let args = ["-c:v", "libx264", "-c:a", "copy"];
+    success(core(&mp4, &encode, &args, &ffmpeg, false));
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine=d=1", "-itsoffset"])
+        .args(["0.51", "-f", "lavfi", "-i", "color=s=32x32:r=30:d=0.2"])
+        .args(["-c:v", "libx264", "-c:a", "aac"])
+        .arg(&late));
+    for source in [&mp4, &bare, &copy, &encode, &late] {
+        let actual = source.with_extension("actual.mkv");
+        let expected = source.with_extension("expected.mkv");
+        success(core(source, &actual, &ffv1, &ffmpeg, false));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(source)
+            .args(ffv1)
+            .arg(&expected));
+        let read = |path: &Path| {
+            let default = run(Command::new(&ffprobe)
+                .args(["-v", "error", "-show_entries", "stream_disposition=default"])
+                .arg(path));
+            let times = run(Command::new(&ffprobe)
+                .args(["-v", "error", "-show_entries", "packet=pts,duration"])
+                .args(["-of", "csv=p=0"])
+                .arg(path));
+            (tags(&ffprobe, path), default, times)
+        };
+        assert_eq!(read(&actual), read(&expected), "{source:?}");
+        let end = encoders_and_ends(&ffprobe, &expected)[0].1;
+        let written = encoders_and_ends(&ffprobe, &actual);
+        assert_eq!(written, [("CoreAV ffv1".to_owned(), end)], "{source:?}");
+    }
+
+    let mut bytes = std::fs::read(&encode).unwrap();
+    let limits = coreav_mkv::Limits::default();
+    let source = coreav_mkv::SliceSource::new(&bytes);
+    let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+    let last = (segment.packets(coreav_mkv::SliceSource::new(&bytes), &limits))
+        .map(Result::unwrap)
+        .filter(|packet| packet.track == 0)
+        .last()
+        .unwrap();
+    let (start, end) = (last.offset as usize, (last.offset + last.size()) as usize);
+    bytes[start + 4..end].fill(0xff);
+    let damaged = dir.join("damaged.mkv");
+    std::fs::write(&damaged, bytes).unwrap();
+    let refused = core(&damaged, &dir.join("no.mkv"), &ffv1, &ffmpeg, false);
+    assert_eq!(refused.status.code(), Some(4), "{refused:?}");
+
+    let metadata = dir.join("tags.txt");
+    let title = "t".repeat(3 << 19);
+    std::fs::write(&metadata, format!(";FFMETADATA1\ntitle={title}\n")).unwrap();
+    let long = dir.join("long.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&mp4)
+        .arg("-i")
+        .arg(&metadata)
+        .args(["-map_metadata", "1", "-c", "copy"])
+        .arg(&long));
+    let result = core(&long, &dir.join("long.mkv"), &ffv1, &ffmpeg, false);
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("some tags"));
+}
+
+/// What a source says of its own encoding is false for a stream that is encoded
+/// again. FFmpeg copies it.
+#[cfg(all(feature = "native-h264", feature = "aac", feature = "libopus"))]
+#[test]
+fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-stale");
+    let input = dir.join("in.mkv");
+    let stale = [
+        "BPS",
+        "BPS-eng",
+        "NUMBER_OF_FRAMES",
+        "NUMBER_OF_BYTES-eng",
+        "_STATISTICS_TAGS",
+        "_STATISTICS_WRITING_APP-eng",
+        "DURATION-eng",
+        "ENCODER-eng",
+    ];
+    let mut command = Command::new(&ffmpeg);
+    command
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
+        .args(["-f", "lavfi", "-i", "sine=d=1", "-c:v", "libx264"])
+        .args(["-bf", "0", "-c:a", "aac", "-metadata", "iTunSMPB= 00000000"])
+        .args(["-metadata", "DURATION-eng=stale"]);
+    for name in stale.iter().chain(&["MOOD", "MOOD-eng"]) {
+        command.args(["-metadata:s", &format!("{name}=stale")]);
+    }
+    run(command.arg(&input));
+    let video = ["-c:v", "libx264", "-preset", "ultrafast"];
+    let left = |path: &Path| {
+        let mut named = Vec::new();
+        for of in tags(&ffprobe, path) {
+            let is_stale = |name: &&String| stale.iter().any(|s| s.eq_ignore_ascii_case(name));
+            let kept = |k: &String| ["MOOD", "MOOD-ENG", "ITUNSMPB", "MAJOR_BRAND"].contains(&&**k);
+            assert!(of.len() < 2 || of.keys().any(kept), "{path:?}: {of:?}");
+            named.push((
+                of.keys().filter(is_stale).count(),
+                of.keys().any(|k| k.eq_ignore_ascii_case("iTunSMPB")),
+            ));
+        }
+        named
+    };
+    for (output, args, wanted) in [
+        (
+            "copy.mkv",
+            &["-c:a", "copy"][..],
+            vec![(0, true), (0, false), (8, false)],
+        ),
+        (
+            "aac.mkv",
+            &["-c:a", "aac"],
+            vec![(0, false), (0, false), (0, false)],
+        ),
+        ("none.mkv", &["-an"], vec![(0, false), (0, false)]),
+    ] {
+        let output = dir.join(output);
+        success(core(
+            &input,
+            &output,
+            &[&video, args].concat(),
+            &ffmpeg,
+            false,
+        ));
+        assert_eq!(left(&output), wanted, "{output:?}");
+    }
+    let mp4 = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-c", "copy", "-movflags", "use_metadata_tags"])
+        .arg(&mp4));
+    for (output, audio, kept) in [
+        ("mp4-copy.mkv", &["-c:a", "copy"][..], true),
+        ("mp4-none.mkv", &["-an"], false),
+    ] {
+        let output = dir.join(output);
+        let args = [&video, audio].concat();
+        success(core(&mp4, &output, &args, &ffmpeg, false));
+        assert_eq!(left(&output)[0], (0, kept), "{output:?}");
+    }
+    let sound = dir.join("sound.mkv");
+    run(Command::new(&ffmpeg)
+        .args([
+            "-v", "error", "-f", "lavfi", "-i", "sine=d=1", "-c:a", "aac",
+        ])
+        .args([
+            "-metadata",
+            "iTunSMPB= 00000000",
+            "-metadata:s",
+            "BPS=stale",
+        ])
+        .args(["-metadata", "NUMBER_OF_BYTES=stale"])
+        .args([
+            "-metadata:s",
+            "NUMBER_OF_FRAMES=stale",
+            "-metadata",
+            "artist=A",
+        ])
+        .arg(&sound));
+    for output in ["alone.mka", "alone.webm", "alone.ogg", "alone.opus"] {
+        let output = dir.join(output);
+        success(core(&sound, &output, &["-c:a", "libopus"], &ffmpeg, false));
+        let read = run(Command::new(&ffprobe)
+            .args(["-v", "error", "-show_entries", "format_tags:stream_tags"])
+            .arg(&output));
+        let read = String::from_utf8(read).unwrap().to_ascii_uppercase();
+        assert!(read.contains("ARTIST=A"), "{output:?}: {read}");
+        for name in ["STALE", "BPS", "NUMBER_OF_FRAMES", "ITUNSMPB"] {
+            assert!(!read.contains(name), "{output:?}: {read}");
+        }
+    }
+}
+
+/// Our reader takes no Matroska title over 1 MiB, so an encode writes none.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_encode_leaves_out_a_title_that_a_second_command_cannot_read() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-long-title");
+    let metadata = dir.join("tags.txt");
+    let input = dir.join("in.mp4");
+    let video = ["-c:v", "libx264", "-preset", "ultrafast"];
+    for (length, kept) in [((1 << 20) - 2048, true), (3 << 19, false)] {
+        let title = "t".repeat(length);
+        std::fs::write(
+            &metadata,
+            format!(";FFMETADATA1\ntitle={title}\nartist=A\n[STREAM]\ntitle={title}\n"),
+        )
+        .unwrap();
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["color=s=32x32:r=25:d=1", "-i"])
+            .arg(&metadata)
+            .args([
+                "-map",
+                "0",
+                "-map_metadata",
+                "1",
+                "-map_metadata:s:v",
+                "1:s:0",
+            ])
+            .args(["-c:v", "libx264"])
+            .arg(&input));
+        let output = dir.join(format!("{length}.mkv"));
+        let result = core(&input, &output, &video, &ffmpeg, false);
+        assert!(result.status.success(), "{length}");
+        let warned = String::from_utf8_lossy(&result.stderr).contains("some tags");
+        assert_eq!(warned, !kept, "{length}");
+        let read = tags(&ffprobe, &output);
+        assert_eq!(read[0]["ARTIST"], "A", "{length}");
+        assert_eq!(read[0].contains_key("title"), kept, "{length}");
+        for again in ["again.mkv", "again.mp4"] {
+            let again = dir.join(again);
+            let _ = std::fs::remove_file(&again);
+            success(core(&output, &again, &video, &ffmpeg, false));
+        }
+    }
+}
+
+/// A source with more tags than an output holds, which FFmpeg copies whole.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_encode_that_leaves_tags_out_says_so_unless_told_not_to() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("encode-left-out");
+    let metadata = dir.join("tags.txt");
+    let lyrics = "l".repeat(17 << 20);
+    std::fs::write(
+        &metadata,
+        format!(";FFMETADATA1\nartist=A\nlyrics={lyrics}\n"),
+    )
+    .unwrap();
+    let input = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
+        .arg("-i")
+        .arg(&metadata)
+        .args(["-map", "0", "-map_metadata", "1", "-c:v", "libx264"])
+        .arg(&input));
+    for (level, lines) in [("warning", 1), ("error", 0)] {
+        let output = dir.join(format!("{level}.mkv"));
+        let args = ["-v", level, "-c:v", "libx264", "-preset", "ultrafast"];
+        let result = core(&input, &output, &args, &ffmpeg, false);
+        assert!(result.status.success(), "{level}");
+        let warned = String::from_utf8_lossy(&result.stderr);
+        let warned = warned.lines().filter(|line| line.contains("some tags"));
+        assert_eq!(warned.count(), lines, "{level}");
+        assert_eq!(tags(&ffprobe, &output)[0]["ARTIST"], "A", "{level}");
+    }
+}
+
 #[test]
 fn unsupported_webm_codecs_and_trimming_leave_no_output() {
     let Some((ffmpeg, _)) = tools() else {

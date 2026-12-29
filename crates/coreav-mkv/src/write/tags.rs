@@ -17,10 +17,7 @@ pub fn source_tags<'a>(
     let mut title = None;
     let mut out = Vec::new();
     for (key, value) in tags {
-        let localized = key
-            .rsplit_once('-')
-            .and_then(|(name, end)| Some((name, Some(language::bibliographic(end)?.to_owned()))));
-        let (key, language) = localized.unwrap_or((key, None));
+        let (key, language) = localized(key);
         let name = text(key).to_ascii_uppercase().replace(' ', "_");
         let name = match name.as_str() {
             _ if language.is_some() => name,
@@ -41,6 +38,32 @@ pub fn source_tags<'a>(
         });
     }
     (title, out)
+}
+
+/// The name in `key`, and the language that its end states.
+fn localized(key: &str) -> (&str, Option<String>) {
+    key.rsplit_once('-')
+        .and_then(|(name, end)| Some((name, Some(language::bibliographic(end)?.to_owned()))))
+        .unwrap_or((key, None))
+}
+
+/// Whether a stream's tag of the name `key`, in any language, says how the
+/// source encodes the stream: false for the stream once it is encoded again.
+/// These are the encoder, the duration and what mkvmerge counts.
+pub fn describes_encoding(key: &str) -> bool {
+    let name = localized(key).0.to_ascii_uppercase().replace(' ', "_");
+    name.starts_with("_STATISTICS_")
+        || matches!(
+            name.as_str(),
+            "ENCODER" | "DURATION" | "BPS" | "NUMBER_OF_FRAMES" | "NUMBER_OF_BYTES"
+        )
+        || describes_sound(key)
+}
+
+/// Whether a tag of the name `key`, of a stream or the file, counts the
+/// samples of the source's encoded sound that a player leaves out (iTunes).
+pub fn describes_sound(key: &str) -> bool {
+    localized(key).0.eq_ignore_ascii_case("iTunSMPB")
 }
 
 /// A track's own `DURATION` tag, of milliseconds.

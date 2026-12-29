@@ -244,6 +244,7 @@ fn matroska(tracks: &[Track], fragments: u64) -> [Measured; 2] {
             doc_type: coreav_mkv::DocType::Matroska,
             streams: None,
             metadata: None,
+            encoders: &[],
             origin: Rational::from_int(0),
             unknown_shape: false,
         };

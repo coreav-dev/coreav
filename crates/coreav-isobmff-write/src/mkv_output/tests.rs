@@ -111,6 +111,7 @@ fn options() -> OutputOptions<'static> {
         doc_type: DocType::Matroska,
         streams: None,
         metadata: None,
+        encoders: &[],
         origin: Rational::from_int(0),
         unknown_shape: false,
     }
