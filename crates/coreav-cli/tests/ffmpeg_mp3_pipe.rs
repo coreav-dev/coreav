@@ -250,6 +250,78 @@ fn a_signal_ends_the_input_and_keeps_what_was_read() {
     }
 }
 
+/// The input has ended, and the rest of the output waits for its reader.
+#[test]
+fn a_signal_after_the_end_of_the_input_has_the_same_exit_status() {
+    let samples = pcm(200_000);
+    let args = line("48000", "1", "pipe:0", &["-b:a", "320k"]);
+    let expected = oracle(&args, &samples).stdout;
+    for signal in ["INT", "TERM"] {
+        let mut child = coreav(&args).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&samples).unwrap();
+        drop(stdin);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(child.try_wait().unwrap().is_none());
+        let sent = Command::new("kill")
+            .args(["-s", signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        std::thread::sleep(Duration::from_millis(200));
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(255), "{signal}");
+        assert!(
+            result.stdout == expected,
+            "{signal}: {}",
+            result.stdout.len()
+        );
+    }
+}
+
+/// Two blocks have been read but not sent to the encoder while the output
+/// waits for its reader. The second signal belongs to the first.
+#[test]
+fn a_signal_keeps_every_block_read_while_the_output_waits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// The most that a pipe holds.
+    const PIPE: usize = 65_536;
+    let args = line("48000", "1", "pipe:0", &["-b:a", "128k"]);
+    let mut child = coreav(&args).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&sent);
+    let writer = std::thread::spawn(move || {
+        while stdin.write_all(&[0; 4096]).is_ok() {
+            count.fetch_add(4096, Ordering::SeqCst);
+        }
+    });
+    let mut before = 0;
+    let written = loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = sent.load(Ordering::SeqCst);
+        if now > 0 && now == before {
+            break now;
+        }
+        before = now;
+    };
+    for _ in 0..2 {
+        let kill = Command::new("kill")
+            .args(["-s", "INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let result = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert_eq!(result.status.code(), Some(255), "{:?}", result.status);
+    let read = written - PIPE;
+    let frames = (result.stdout.len() - 44) / 384;
+    assert!(frames > read.div_ceil(2 * 1152), "{frames} of {read} bytes");
+}
+
 #[test]
 fn a_refused_command_leaves_the_pipe_to_the_fallback() {
     let scratch = Scratch::new("refused");

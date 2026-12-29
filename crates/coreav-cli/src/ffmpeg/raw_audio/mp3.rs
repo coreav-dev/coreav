@@ -122,6 +122,9 @@ pub fn write(
         }
     };
     encoder.finish().map_err(terminal)?;
+    if interrupt::requested() {
+        return Err(Stop::Interrupted);
+    }
     if empty && cut {
         return Err(Stop::Failed(WriteFailure::from(
             coreav_audio::Error::Invalid("raw PCM input ends inside its first sample frame"),
