@@ -981,21 +981,21 @@ Scoring a candidate exactly codes its residual, reconstructs it and counts its b
 
 Both rules act only once another candidate has been admitted, so neither can leave a macroblock without one.
 
-Encode time against main at `7bc0255c8`, mean over the ten timing cells of the ratio of medians, with 30 calls per arm and cell at one thread and 24 at default threads. Mean, lowest and highest of 16 jobs on four kinds of host:
+Encode time against main at `7bc0255c8`, mean over the ten timing cells of the ratio of medians, with 30 calls per arm and cell at one thread and 24 at default threads. Mean, lowest and highest of 16 jobs on five kinds of host:
 
 | C library | One thread | Default threads |
 |---|---:|---:|
-| glibc | 0.984 (0.977 to 0.991) | 0.987 (0.984 to 0.990) |
-| musl with mimalloc | 0.983 (0.973 to 0.993) | 0.985 (0.982 to 0.992) |
+| glibc | 0.987 (0.980 to 0.992) | 0.989 (0.985 to 0.993) |
+| musl with mimalloc | 0.984 (0.978 to 0.987) | 0.986 (0.982 to 0.990) |
 
-In eight of these jobs the first rule alone also ran: 0.990 and 0.992 with glibc, where both rules take 0.984 and 0.988. Instructions at one thread are 0.985 of main's at an interval of 250 and 0.987 at 32.
+In eight other jobs the first rule alone took 0.990 and 0.992 with glibc. Instructions at one thread, with both rules, are 0.986 of main's at an interval of 250 and 0.987 at 32.
 
 BD-rate against main at QP 22, 28, 34 and 40, percent, Y / U / V:
 
 | IDR interval | A | B | C | D | E | Weighted mean |
 |---:|---|---|---|---|---|---:|
-| 250 | +0.04 / +0.10 / 0.00 | 0.00 / 0.00 / 0.00 | +0.05 / −0.05 / −0.01 | +0.24 / +0.27 / +0.27 | −0.11 / +0.47 / −0.04 | +0.05 |
-| 32 | +0.03 / +0.15 / +0.38 | 0.00 / 0.00 / 0.00 | −0.01 / +0.01 / −0.02 | +0.03 / +0.08 / −0.67 | −0.13 / −0.26 / +0.08 | −0.02 |
+| 250 | +0.03 / +0.10 / 0.00 | 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / +0.02 | +0.06 / +0.20 / −0.08 | −0.09 / +0.34 / −0.18 | +0.01 |
+| 32 | +0.03 / +0.15 / +0.38 | 0.00 / 0.00 / 0.00 | +0.02 / +0.03 / +0.06 | +0.08 / +0.20 / −0.33 | −0.13 / −0.28 / +0.04 | 0.00 |
 
 At QP 20, 26, 32 and 38 and at QP 24, 30, 36 and 42 the weighted mean is at most +0.02. One plane loses more than 0.5% there: E's U at the second set and an interval of 32, by 0.81%.
 
