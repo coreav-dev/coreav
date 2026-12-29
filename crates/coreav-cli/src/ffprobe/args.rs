@@ -719,14 +719,14 @@ fn parse_time(text: &str) -> Option<f64> {
 }
 
 /// [`parse_time`] in microseconds, without the digits past the sixth after the
-/// point: `ffprobe` drops them.
+/// point of the seconds: `ffprobe` drops them.
 fn parse_micros(text: &str) -> Option<i64> {
-    let end = text.find('.').map_or(text.len(), |point| point + 7);
-    let kept = text
-        .get(..end)
-        .filter(|_| !text.contains(['e', 'E']))
-        .unwrap_or(text);
-    parse_time(kept).map(super::micros)
+    let fraction = text.split_once('.').map_or("", |(_, digits)| digits);
+    let past = match fraction.bytes().all(|digit| digit.is_ascii_digit()) {
+        true => fraction.len().saturating_sub(6),
+        false => 0,
+    };
+    parse_time(text.get(..text.len() - past)?).map(super::micros)
 }
 
 /// `-read_intervals INTERVAL[,INTERVAL...]`, each
@@ -811,6 +811,32 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn interval_ends_are_read_whole_and_cut_to_microseconds() {
+        for (end, micros) in [
+            ("0.0500009", Some(50_000)),
+            ("0.05", Some(50_000)),
+            ("50", Some(50_000_000)),
+            ("0:01.0500009", Some(1_050_000)),
+            ("1:00:01.0500009", Some(3_601_050_000)),
+            ("0.05000001:01", Some(4_000_001)),
+            ("0.0500009e0", Some(50_001)),
+            ("-0.0500009", Some(-50_000)),
+            ("0.0500009ms", None),
+            ("0.0500009s", None),
+            ("0.0500009junk", None),
+            ("0.0500009 ", None),
+            ("0.050000.", None),
+            ("0.0500000-", None),
+        ] {
+            let read = |text: String| parse_intervals(&text).ok().map(|read| read[0].end);
+            let at = micros.map(|end| Some(IntervalEnd::At(end)));
+            let after = micros.map(|end| Some(IntervalEnd::After(end)));
+            assert_eq!(read(format!("%{end}")), at, "{end}");
+            assert_eq!(read(format!("%+{end}")), after, "{end}");
+        }
     }
 
     #[test]
