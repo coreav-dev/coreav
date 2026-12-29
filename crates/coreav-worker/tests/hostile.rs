@@ -298,6 +298,10 @@ fn hostile_messages_end_in_the_error_that_names_them() {
     let mut text = vec![3];
     text.extend_from_slice(&9u32.to_le_bytes());
     text.extend_from_slice(b"\x1b[31mbad\x07");
+    let path = "/한글\u{202e}/ff2: é";
+    let mut named = vec![3];
+    named.extend_from_slice(&u32::try_from(path.len()).expect("length").to_le_bytes());
+    named.extend_from_slice(path.as_bytes());
     for (bytes, then, wanted) in [
         (
             decode_errors(&[&b"x"[..]; 6], 0),
@@ -305,6 +309,7 @@ fn hostile_messages_end_in_the_error_that_names_them() {
             "too many decode errors",
         ),
         (message(ERROR, &text), "sleep 1", "worker: [31mbad"),
+        (message(ERROR, &named), "sleep 1", "worker: /한글/ff2: é"),
         (
             Vec::new(),
             "printf '\\033[31mred\\nnext' >&2; exit 1",

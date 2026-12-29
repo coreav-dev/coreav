@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 /// The errors a decoder reported while it went on decoding a damaged
 /// stream. Their text may repeat bytes of the stream, so this holds a few
-/// lines of printable ASCII of a bounded length, and the number of the rest.
+/// lines of [`printable`] text of a bounded length, and the number of the rest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DecodeErrors {
     lines: Vec<String>,
@@ -14,10 +14,40 @@ pub struct DecodeErrors {
 /// [`DecodeErrors`] that a decoder adds to while its caller holds them.
 pub type SharedDecodeErrors = Arc<Mutex<DecodeErrors>>;
 
-/// `text` without the characters that are not printable ASCII. A decoder's
-/// words may repeat bytes of an untrusted stream, and they reach a terminal.
+/// `text` without its control, format and bidirectional characters, its line
+/// separators and the replacements of invalid bytes. A decoder's words may
+/// repeat bytes of an untrusted stream, and they reach a terminal.
 pub fn printable(text: &str) -> String {
-    text.chars().filter(|c| matches!(c, ' '..='~')).collect()
+    let shown = |c: &char| !c.is_control() && !is_format(*c) && *c != char::REPLACEMENT_CHARACTER;
+    text.chars().filter(shown).collect()
+}
+
+/// Whether Unicode 17 gives `c` the general category Cf, Zl or Zp.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 impl DecodeErrors {
@@ -26,12 +56,13 @@ impl DecodeErrors {
     /// Bytes of one line kept.
     pub const MAX_LINE: usize = 240;
 
-    /// Adds one error, without the characters of `line` that are not
-    /// printable ASCII.
+    /// Adds one error, as [`printable`] leaves it.
     pub fn add(&mut self, line: &str) {
         if self.lines.len() < Self::MAX_LINES {
             let mut line = printable(line);
-            line.truncate(Self::MAX_LINE);
+            let fits = |end: &usize| line.is_char_boundary(*end);
+            let end = (0..=Self::MAX_LINE).rev().find(fits);
+            line.truncate(end.unwrap_or(0));
             self.lines.push(line);
         } else {
             self.add_more(1);
@@ -93,6 +124,45 @@ impl DecodeErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn letters_of_every_script_stay_and_what_steers_a_terminal_does_not() {
+        for text in ["/한글/ff2: é ü ß 映像 видео ไทย 🎬", "a\u{301} b"] {
+            assert_eq!(printable(text), text);
+        }
+        for steering in [
+            '\0',
+            '\t',
+            '\n',
+            '\r',
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200e}',
+            '\u{200f}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{feff}',
+            '\u{fffd}',
+            '\u{e0041}',
+        ] {
+            assert_eq!(
+                printable(&format!("한{steering}글")),
+                "한글",
+                "{steering:?}"
+            );
+        }
+        let mut errors = DecodeErrors::default();
+        errors.add(&format!("x{}", "글".repeat(100)));
+        assert_eq!(errors.lines(), [format!("x{}", "글".repeat(79))]);
+    }
 
     #[test]
     fn lines_are_few_short_and_printable_and_the_rest_is_counted() {
