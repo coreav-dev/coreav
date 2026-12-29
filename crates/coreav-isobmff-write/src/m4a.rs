@@ -521,10 +521,8 @@ fn described<'m, S: Source>(
     }
     let mut retained = Retained::new(limits);
     let mut covers = Covers::default();
-    let moov = Path::top().with(FourCc(*b"moov"));
     let movie_boxes = tags_without(
         None,
-        moov,
         movie.tag_boxes(),
         Exclude::Extraction { item: smpb, keep },
         source,
@@ -534,7 +532,6 @@ fn described<'m, S: Source>(
     )?;
     let track_boxes = tags_without(
         Some(track.stream_index),
-        moov.with(FourCc(*b"trak")),
         track.tag_boxes(),
         Exclude::Extraction {
             item: None,

@@ -1676,6 +1676,8 @@ struct LeftOutCover {
 impl LeftOutCover {
     fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
         let index = report.covers.iter().position(|(i, _)| *i == stream)?;
+        let (_, place) = report.covers.get(index)?;
+        let why = if place.readable { why } else { UNREADABLE };
         Self::at(std::slice::from_ref(report), (0, index), why)
     }
 
@@ -1693,7 +1695,7 @@ impl LeftOutCover {
                 .readable
                 .then(|| format!("{codec}, {width}x{height}, ")),
             bytes: place.size,
-            why: if place.readable { why } else { UNREADABLE },
+            why,
         })
     }
 }

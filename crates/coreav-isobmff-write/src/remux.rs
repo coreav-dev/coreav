@@ -924,7 +924,6 @@ fn remux<S: Source, R: Source, W: Write>(
         } else {
             let tags = tags_without(
                 stream,
-                trak_path,
                 &k.trak.tags,
                 Exclude::Values {
                     values: &[],
@@ -982,7 +981,6 @@ fn remux<S: Source, R: Source, W: Write>(
     } else {
         let movie_tags = tags_without(
             None,
-            Path::top().with(FourCc(*b"moov")),
             &file.tags,
             Exclude::Values {
                 values: &options.left_out_covers,
@@ -1593,8 +1591,8 @@ impl Exclude<'_> {
     }
 }
 
-/// The `udta` and `meta` boxes `tags`, children of `parent` (of stream
-/// `stream`, or of the movie), as stored, without the item list entries
+/// The `udta` and `meta` boxes `tags` of the track of stream `stream`, or of
+/// the movie, as stored, without the item list entries
 /// `exclude` names ([`without_covers`]); each box left out goes to
 /// `gone`, and a box larger than what `retained` leaves is left out and
 /// listed there. Fails with [`Error::NoSuchTrack`] when an offset of
@@ -1602,7 +1600,6 @@ impl Exclude<'_> {
 /// lies in a box left out for size.
 pub(crate) fn tags_without<S: Source>(
     stream: Option<usize>,
-    parent: Path,
     tags: &[BoxHeader],
     exclude: Exclude<'_>,
     source: &mut S,
@@ -1610,6 +1607,8 @@ pub(crate) fn tags_without<S: Source>(
     covers: &mut Covers,
     gone: &mut dyn FnMut(Gone),
 ) -> Result<Vec<RawBox>, Error> {
+    let movie = Path::top().with(FourCc(*b"moov"));
+    let parent = stream.map_or(movie, |_| movie.with(FourCc(*b"trak")));
     let mut boxes = Vec::new();
     let mut left = Left {
         found: Vec::new(),

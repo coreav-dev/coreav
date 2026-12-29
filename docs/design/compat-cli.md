@@ -1508,8 +1508,8 @@ For MP4 and M4A output `list_mp4_covers` lists them too, and they are selected
 like the others. A command that has no native job with them, such as a cut or
 an audio encode, runs as if they were not there. An MP4 or M4A output holds up
 to 16 MiB of pictures in the file's order; the bytes are not read for it, so a
-picture without a header is kept as well. A selected picture that the output
-lacks is named on standard error with the reason: it is past the limit, a cut or
+picture without a header is kept as well. For a selected picture that the output
+lacks, a warning on standard error gives the reason, for up to five of them: it is past the limit, a cut or
 an audio encode keeps none, `-map_metadata -1` leaves it out of an M4A copy, or
 it is in another input than the first, whose metadata the output has.
 
