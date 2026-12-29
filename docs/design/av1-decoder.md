@@ -383,6 +383,16 @@ The thirteenth round is for threads alone: later frames read the rows of a refer
 | Up to 1080p (64) | 0.996 | 0.954 | 0.949 | 1.63, 1.08, 1.10 | 0.956, 0.946 |
 | Larger (24) | 1.000 | 0.930 | 0.923 | 2.01, 1.58, 1.64 | 0.818, 0.817 |
 
+What threads still wait for, on the same files and hosts, as a share of all thread time, and the time left if a cause cost nothing:
+
+| Cause | Waited, 4 and 8 threads | Time left, 4 and 8 threads | Larger files |
+|---|---|---|---|
+| An earlier frame's parsing | 19.9%, 29.5% | 0.962, 0.970 | 0.944, 0.950 |
+| Rows of a reference | 9.9%, 14.4% | 0.995, 0.999 | 1.001, 1.003 |
+| No frame to decode | 5.3%, 12.0% | 0.985, 0.985 | 0.995, 0.996 |
+
+The time left comes from replaying each file's recorded work and dependencies at the throughput that separate decodes reach on the host, and is optimistic: the replay gives 8 threads 0.940 of the time of 4, where 0.982 was measured. A frame that starts from another's CDF arrays cannot be parsed before it, so what remains is to let a waiting thread take another frame. 8 threads on 4 CPUs already come close to that, so it is left out.
+
 ## SIMD kernels
 
 Milestone 8 replaces kernels in the order of their share of the profile. A family is built when removing all of its time would save at least 2%, and kept when the measured gain is at least 1%. The last ones, each smaller than that over the whole corpus, were built and measured together, and each saves time in some of the files.
