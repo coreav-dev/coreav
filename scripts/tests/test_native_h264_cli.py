@@ -472,7 +472,8 @@ class NativeCli(unittest.TestCase):
         def el(kind, body):
             return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
 
-        def copy(default=0, *, lasts=33, time=33, late=b'late', language=b'und', simple=True, key=False):
+        def copy(default=0, *, lasts=33, time=33, late=b'late', language=b'und', simple=True, key=False,
+                 refers=0, flags=b'\0'):
             info = el('1549a966', el('2ad7b1', b'\x0f\x42\x40'))
             stated = el('23e383', default.to_bytes(4, 'big')) if default else b''
             tracks = el('1654ae6b', el('ae', el('d7', b'\1') + el('83', b'\1') + stated + el('22b59c', language)))
@@ -482,7 +483,7 @@ class NativeCli(unittest.TestCase):
             else:
                 own = b'' if default else el('9b', bytes([lasts]))
                 blocks = el('a0', own + el('a1', first + b'\0key')) + el(
-                    'a0', own + el('fb', bytes(8)) + el('a1', second + b'\0' + late))
+                    'a0', own + el('fb', refers.to_bytes(8, 'big')) + el('a1', second + flags + late))
             return el('1a45dfa3', el('4282', b'matroska')) + el(
                 '18538067', info + tracks + el('1f43b675', el('e7', b'\0') + blocks))
 
@@ -501,6 +502,8 @@ class NativeCli(unittest.TestCase):
             self.assertTrue(paced(copy(stated, simple=False)))
             for changed in (copy(stated + 1), copy(stated, time=34), copy(stated, late=b'lame'),
                             copy(stated, language=b'eng'), copy(stated, key=True), copy()):
+                self.assertFalse(paced(changed))
+            for changed in (copy(stated, simple=False, refers=999), copy(stated, simple=False, flags=b'\x80')):
                 self.assertFalse(paced(changed))
             self.assertFalse(paced(copy(stated), base=copy(lasts=34)))
             self.assertFalse(paced(copy(stated), base=copy(stated + 1)))

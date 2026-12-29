@@ -295,8 +295,10 @@ def without_frame_duration(data):
         referring = any(kind == 0xfb for kind, _ in group)
         key = not referring if name == 0xa0 else bool(body[at + 2] & 0x80)
         lasts = uint(one(group, 0x9b, 'BlockDuration', ticks.to_bytes(8, 'big')))
-        others = [item for item in group if item[0] not in (0xa1, 0x9b, 0xfb)]
-        return 'block', body[:at + 2], body[at + 2] & 0x7f, key, lasts, others, body[at + 3:]
+        others = [(kind, value) for kind, value in group
+                  if kind not in (0xa1, 0x9b) and not (kind == 0xfb and uint(value) == 0)]
+        flags = body[at + 2] & (0xff if name == 0xa0 else 0x7f)
+        return 'block', body[:at + 2], flags, key, lasts, others, body[at + 3:]
 
     return [(kind, [block(*item) for item in elements(value)] if kind == 0x1f43b675 else value)
             for kind, value in found]

@@ -19,8 +19,9 @@ use std::io::Write;
 /// The header for `channels` channels of `format` at `sample_rate` with
 /// the speaker positions `mask` (`dwChannelMask`), for `data_bytes` bytes
 /// of samples, or an unknown length: 44 bytes for plain integers, 58 for
-/// plain floats, and 68 and 80 for the extensible format. Its length depends only on the format and the
-/// channel count and rate, so it can be rewritten in place once the length is known.
+/// plain floats, and 68 and 80 for the extensible format. Its length depends
+/// only on the format and the channel count and rate, so it can be rewritten
+/// in place once the length is known.
 pub fn header(
     format: SampleFormat,
     channels: u16,
@@ -89,7 +90,7 @@ pub fn header(
 
 /// Whether `data_bytes` fits the header's 32-bit sizes.
 pub fn fits(data_bytes: u64) -> bool {
-    data_bytes < u64::from(u32::MAX) - 60
+    data_bytes < u64::from(u32::MAX) - 72
 }
 
 /// A [`Sink`] that writes a WAV file ([`crate::wav`]) to `out`.
@@ -205,6 +206,10 @@ mod tests {
             assert_eq!(field(&unknown, length - 12), 0);
             assert_eq!(&known[length - 8..length - 4], b"data");
             assert_eq!(field(&known, length - 4), bytes);
+            let most = u64::from(u32::MAX) - 73;
+            assert!(fits(most) && !fits(most + 1));
+            let longest = header(SampleFormat::F32, channels, rate, 3, Some(most));
+            assert!(field(&longest, 4) < u32::MAX);
         }
     }
 
