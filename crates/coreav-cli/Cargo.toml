@@ -92,7 +92,7 @@ aac = ["dep:coreav-aac", "coreav-audio/aac", "coreav-transcode?/aac"]
 # (scripts/patent_free_check.py checks it) and encodes Opus with libopus;
 # the full build adds CoreAV's H.264 and AAC decoders. Windows builds take
 # neither: see platform.sh.
-release-default = ["cli", "net", "dav1d", "libvpx", "libopus"]
+release-default = ["cli", "net", "dav1d", "libvpx", "libopus", "dep:coreav-musl-copy"]
 release-full = ["release-default", "native-h264", "aac"]
 
 [dependencies]
@@ -134,6 +134,11 @@ signal-hook = { version = "0.4", default-features = false, features = ["iterator
 # "Allocator"); every other target keeps the system allocator.
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
 mimalloc = { version = "0.1.52", default-features = false }
+
+# Copies of the Linux x86-64 release builds (docs/design/release.md, "Memory
+# copies").
+[target.'cfg(all(target_os = "linux", target_env = "musl", target_arch = "x86_64"))'.dependencies]
+coreav-musl-copy = { path = "../coreav-musl-copy", optional = true }
 
 [dev-dependencies]
 sha2 = "0.10"

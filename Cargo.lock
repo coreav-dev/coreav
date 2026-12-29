@@ -357,6 +357,7 @@ dependencies = [
  "coreav-isobmff-write",
  "coreav-mkv",
  "coreav-mpegts",
+ "coreav-musl-copy",
  "coreav-policy",
  "coreav-range",
  "coreav-text",
@@ -531,6 +532,10 @@ dependencies = [
  "coreav-counting-alloc",
  "coreav-isobmff",
 ]
+
+[[package]]
+name = "coreav-musl-copy"
+version = "0.0.1"
 
 [[package]]
 name = "coreav-opus"

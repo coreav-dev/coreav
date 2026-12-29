@@ -22,6 +22,14 @@
 ))]
 compile_error!("av1-measurement cannot be combined with release feature sets");
 
+#[cfg(all(
+    feature = "release-default",
+    target_os = "linux",
+    target_env = "musl",
+    target_arch = "x86_64"
+))]
+use coreav_musl_copy as _;
+
 pub mod check;
 pub mod clip;
 pub mod compat;
