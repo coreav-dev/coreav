@@ -1758,6 +1758,7 @@ impl Search<'_> {
             for part in merged.parts.iter_mut().take(merged.len) {
                 let block = usize::from(part.at[1] / 4 * 4 + part.at[0] / 4);
                 part.mv = Short::of(*motion.vectors.get(block).ok_or(Error::Internal)?);
+                part.refs[0] = *motion.refs[0].get(block).ok_or(Error::Internal)?;
             }
             let other = merged.motion()?;
             if (other.vectors, other.refs) != (motion.vectors, motion.refs) {
