@@ -19,7 +19,7 @@ use coreav_transcode::encoder::{
 use coreav_transcode::mp3;
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
-use super::args::{AudioEncoder, Codec, Command, Encoding};
+use super::args::{AudioEncoder, Codec, Command, Encoding, whole_micros};
 use super::{NotNative, Refusal, Stop, TranscodeJob};
 use crate::error::Failure;
 use crate::fallback::Reason;
@@ -607,15 +607,6 @@ fn limit(command: &Command) -> Option<Option<coreav_transcode::OutputLimit>> {
         (None, Some(seconds)) => Some(OutputLimit::InputDuration(seconds)),
         (None, None) => None,
     })
-}
-
-/// A time as `ffmpeg` reads it: to whole microseconds, dropping the rest.
-fn whole_micros(seconds: Rational) -> Rational {
-    seconds
-        .num
-        .checked_mul(1_000_000)
-        .and_then(|us| Rational::new(us / i128::from(seconds.den), 1_000_000))
-        .unwrap_or(seconds)
 }
 
 fn literal_crop(text: &str) -> Option<Rect> {

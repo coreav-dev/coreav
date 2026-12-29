@@ -137,7 +137,17 @@ pub(crate) enum Layout {
     Sub([u8; 4]),
 }
 impl Layout {
+    #[cfg(test)]
     pub(crate) fn parts(self, parts: &mut [Part; 16]) -> Result<usize> {
+        self.place(|len, part| {
+            *parts.get_mut(len).ok_or(Error::Internal)? = part;
+            Ok(())
+        })
+    }
+
+    /// Hands each partition and its index to `put`, and gives their number.
+    #[inline]
+    pub(crate) fn place(self, mut put: impl FnMut(usize, Part) -> Result<()>) -> Result<usize> {
         let mut len = 0;
         let (groups, w, h) = match self {
             Self::Whole => (1, 16, 16),
@@ -158,13 +168,16 @@ impl Layout {
                 (w, h)
             };
             for s in 0..(w / sw) * (h / sh) {
-                *parts.get_mut(len).ok_or(Error::Internal)? = Part {
-                    x: g % (16 / w) * w + s % (w / sw) * sw,
-                    y: g / (16 / w) * h + s / (w / sw) * sh,
-                    width: sw,
-                    height: sh,
-                    ..Part::default()
-                };
+                put(
+                    len,
+                    Part {
+                        x: g % (16 / w) * w + s % (w / sw) * sw,
+                        y: g / (16 / w) * h + s / (w / sw) * sh,
+                        width: sw,
+                        height: sh,
+                        ..Part::default()
+                    },
+                )?;
                 len += 1;
             }
         }
