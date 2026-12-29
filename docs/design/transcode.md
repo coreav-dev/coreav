@@ -2358,7 +2358,8 @@ output, before the encoder starts:
   frames as the source asks and writes no rotation, and so does this
   pipeline (`Orientation` in [frame-output.md](frame-output.md)). The turn
   comes before a crop or a scale, `-s` names the size of the turned frames,
-  and a quarter turn also swaps the two terms of the pixel shape. FFmpeg
+  and a quarter turn also swaps the two terms of the pixel shape. 4:2:2 on
+  its side is widened to 4:4:4 before the turn and encoded as that. FFmpeg
   applies any other angle with its `rotate` filter: a track that states one
   is refused, and one stated by the movie header alone is left out, frames
   and matrix. A turned track beside a movie matrix of zeros is refused too.

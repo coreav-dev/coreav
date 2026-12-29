@@ -840,7 +840,10 @@ fn decode(
     }
     let shown = video.orientation.unwrap_or_default();
     let yuv4mpeg = command.muxer == Muxer::Yuv4mpeg;
-    let needed = shown.swaps_sides() || command.encoding.size.is_some() || yuv4mpeg;
+    let needed = shown.swaps_sides()
+        || video.orientation.is_none()
+        || command.encoding.size.is_some()
+        || yuv4mpeg;
     let own_turn = if command.noautorotate || !needed {
         Orientation::UPRIGHT
     } else {
@@ -958,6 +961,7 @@ fn decode(
             video.orientation.unwrap_or_default()
         },
         own_turn,
+        other_angle: video.orientation.is_none(),
         listed: listed.filter(|_| turned),
         choice,
         rate,
@@ -1469,6 +1473,8 @@ struct Run<'a> {
     /// The turn without a mirror that the track itself states, for raw video
     /// that can't be shown in `orientation`. Set where that can happen.
     own_turn: Orientation,
+    /// The file shows the pictures at an angle other than a quarter turn.
+    other_angle: bool,
     /// The stream as `ffprobe` lists it, when the file states a turn. FFmpeg
     /// takes the header of YUV4MPEG2 from it.
     listed: Option<&'a Stream>,
@@ -1715,14 +1721,14 @@ impl Run<'_> {
         };
         // 4:2:2 on its side has no pixel format here, and raw video isn't
         // scaled. FFmpeg converts and scales it.
-        let sideways = self.orientation.swaps_sides()
-            && matches!(
-                format,
-                PixelFormat::Yuv {
-                    chroma: Chroma::Cs422,
-                    ..
-                }
-            );
+        let cs422 = matches!(
+            format,
+            PixelFormat::Yuv {
+                chroma: Chroma::Cs422,
+                ..
+            }
+        );
+        let sideways = self.orientation.swaps_sides() && cs422;
         let asked = |by: Orientation| {
             let (width, height) = (picture.width(), picture.height());
             let size = if by.swaps_sides() {
@@ -1737,6 +1743,13 @@ impl Run<'_> {
         let sized = self.command.encoding.size.is_some();
         if raw_rgb.is_some() && sideways && sized && self.orientation != self.own_turn {
             return Err(unsupported("a size for the colours of 4:2:2 on its side"));
+        }
+        if color.is_none()
+            && self.other_angle
+            && self.own_turn.swaps_sides()
+            && (cs422 || !asked(self.own_turn))
+        {
+            return Err(unsupported("a turned track in a movie at another angle"));
         }
         // YUV4MPEG2 takes only pictures that this leaves as stored.
         let taken = self.command.muxer != Muxer::Yuv4mpeg || self.own_turn.is_upright();
@@ -2619,6 +2632,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
             own_turn: Orientation::UPRIGHT,
+            other_angle: false,
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
@@ -2683,6 +2697,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::clockwise(quarter_turns),
             own_turn: Orientation::clockwise(quarter_turns),
+            other_angle: false,
             listed: None,
             choice: Choice {
                 times: BTreeMap::new(),
@@ -2986,6 +3001,7 @@ mod tests {
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
             own_turn: Orientation::UPRIGHT,
+            other_angle: false,
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),

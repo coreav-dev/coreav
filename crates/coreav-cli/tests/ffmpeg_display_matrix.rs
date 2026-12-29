@@ -381,6 +381,12 @@ fn a_size_asked_for_is_that_of_the_turned_picture() {
             assert_eq!(ours, theirs, "{case}");
         }
     }
+    // FFmpeg scales upright frames of another size, CoreAV leaves them whole.
+    std::fs::write(dir.join("in.mp4"), &source).unwrap();
+    let upright = ["-i", "in.mp4", "-t", "0.4", "-s", "64x32", "upright.mp4"];
+    assert!(encode(dir, &upright).status.success());
+    let size = stated(dir, "upright.mp4");
+    assert!(size.contains("\"height\": 48"), "{size}");
 }
 
 #[test]
@@ -407,6 +413,24 @@ fn encodes_leave_other_angles_of_the_track_to_the_fallback() {
         assert_eq!(encode(dir, &args).status.code(), Some(4), "{args:?}");
         assert!(!dir.join("out.mp4").exists());
     }
+    // The roll of an equirectangular projection turns the viewer.
+    std::fs::write(
+        dir.join("in.mp4"),
+        turned(&source, TRANSPOSE, IDENTITY_MATRIX),
+    )
+    .unwrap();
+    oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
+    let mut sphere = std::fs::read(dir.join("in.mkv")).unwrap();
+    let yaw = [&[0x76, 0x73, 0x88][..], &180_f64.to_be_bytes()].concat();
+    let at = (0..sphere.len() - yaw.len())
+        .find(|at| sphere[*at..].starts_with(&yaw))
+        .unwrap();
+    // ProjectionType 1, then a Void element in the rest of the yaw's place.
+    sphere[at..at + yaw.len()].copy_from_slice(&[0x76, 0x71, 0x81, 1, 0xEC, 0x85, 0, 0, 0, 0, 0]);
+    std::fs::write(dir.join("sphere.mkv"), sphere).unwrap();
+    let done = encode(dir, &["-i", "sphere.mkv", "-c:v", "libx264", "out.mp4"]);
+    assert_eq!(done.status.code(), Some(4), "a sphere");
+    assert!(!dir.join("out.mp4").exists());
 }
 
 #[test]

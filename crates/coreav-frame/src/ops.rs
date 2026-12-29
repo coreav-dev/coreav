@@ -6,7 +6,7 @@ use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
 };
-use crate::{ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
+use crate::{Chroma, ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
 
 /// A rectangle of a picture, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,7 +150,9 @@ impl Picture {
         }
         let chroma_location = match siting {
             ChromaSiting::Location(location) => location,
-            ChromaSiting::FfmpegCompatible => return self.resize_compatible(width, height, filter),
+            ChromaSiting::FfmpegCompatible => {
+                return self.resize_compatible(width, height, self.format(), filter);
+            }
         };
         let format = self.format();
         let mut out = Picture::zeroed(width, height, format)?;
@@ -176,6 +178,14 @@ impl Picture {
         Ok(out)
     }
 
+    /// This planar Y'CbCr picture with `chroma`, resampled as FFmpeg's
+    /// default scaler does ([`ChromaSiting::FfmpegCompatible`]).
+    pub fn with_chroma(&self, chroma: Chroma) -> Result<Picture, FrameError> {
+        let depth = self.format().depth();
+        let format = PixelFormat::Yuv { chroma, depth };
+        self.resize_compatible(self.width(), self.height(), format, Filter::Bicubic)
+    }
+
     /// [`ChromaSiting::FfmpegCompatible`]: every plane from its own size to
     /// its own share of the new size, sample centres aligned on the
     /// plane's own grid, FFmpeg's edges.
@@ -183,10 +193,12 @@ impl Picture {
         &self,
         width: u32,
         height: u32,
+        format: PixelFormat,
         filter: Filter,
     ) -> Result<Picture, FrameError> {
-        let format = self.format();
-        if !matches!(format, PixelFormat::Yuv { .. }) {
+        if !matches!(self.format(), PixelFormat::Yuv { .. })
+            || self.format().plane_count() != format.plane_count()
+        {
             // Measured for Y'CbCr (and grey) only.
             return Err(FrameError::Unsupported(
                 "FFmpeg-compatible resize of a format other than planar Y'CbCr",
@@ -200,7 +212,7 @@ impl Picture {
             max: 2f32.powi(i32::from(format.depth())),
         };
         for plane in 0..format.plane_count() {
-            let (src_w, src_h) = plane_dims(format, plane, self.width(), self.height())?;
+            let (src_w, src_h) = plane_dims(self.format(), plane, self.width(), self.height())?;
             let (dst_w, dst_h) = plane_dims(format, plane, width, height)?;
             let h = ffmpeg_taps(src_w, dst_w, filter)?;
             let v = ffmpeg_taps(src_h, dst_h, filter)?;

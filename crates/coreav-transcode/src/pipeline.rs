@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use coreav_decode::{Backend, BackendKind, Codec, DecoderInfo, ErrorKind, Packet, Policy, Skipped};
 use coreav_frame::{
-    ChromaSiting, ColorInfo, Filter, Frame, Orientation, PixelFormat, Pixels, Rect,
+    Chroma, ChromaSiting, ColorInfo, Filter, Frame, FrameError, Orientation, Picture, PixelFormat,
+    Pixels, Rect,
 };
 use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
 use coreav_isobmff_write::mkv_output::SourceMetadata;
@@ -2493,8 +2494,12 @@ impl Run<'_> {
         let pixels = if self.orientation.is_upright() {
             pixels
         } else {
-            let picture = pixels.into_cpu().map_err(frame_error)?;
-            Pixels::Cpu(picture.oriented(self.orientation).map_err(frame_error)?)
+            Pixels::Cpu(
+                pixels
+                    .into_cpu()
+                    .and_then(|picture| turned(&picture, self.orientation))
+                    .map_err(frame_error)?,
+            )
         };
         let decoded = Frame { pixels, ..frame };
         #[cfg(feature = "h264-native")]
@@ -2774,6 +2779,16 @@ impl Run<'_> {
             }
         }
         Ok(settings)
+    }
+}
+
+/// `picture` as `orientation` shows it. FFmpeg widens 4:2:2 on its side to
+/// 4:4:4 first and encodes that.
+fn turned(picture: &Picture, orientation: Orientation) -> Result<Picture, FrameError> {
+    if orientation.swaps_sides() && picture.format().chroma() == Some(Chroma::Cs422) {
+        picture.with_chroma(Chroma::Cs444)?.oriented(orientation)
+    } else {
+        picture.oriented(orientation)
     }
 }
 

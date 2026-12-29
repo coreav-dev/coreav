@@ -1869,6 +1869,42 @@ mod skip_tests {
     }
 
     #[test]
+    fn a_thumbnail_of_4_2_2_on_its_side_is_turned_after_the_conversion() {
+        let format = PixelFormat::Yuv {
+            chroma: coreav_frame::Chroma::Cs422,
+            depth: 8,
+        };
+        let mut picture = Picture::zeroed(8, 4, format).expect("picture");
+        for plane in 0..3 {
+            for y in 0..4 {
+                for (x, value) in (picture.row_mut(plane, y).expect("row").iter_mut()).enumerate() {
+                    *value = (60 + plane * 31 + x * 11 + y * 17) as u8;
+                }
+            }
+        }
+        let frame = Frame {
+            pts: Some(0),
+            color: ColorInfo::default(),
+            pixels: Pixels::Cpu(picture),
+        };
+        let options = ThumbnailOptions::at(Rational::from_int(0));
+        let shown = |orientation| {
+            let display = DisplayGeometry {
+                orientation,
+                pixel_aspect: None,
+            };
+            render(&frame, display, &options).expect("render")
+        };
+        let upright = shown(Orientation::UPRIGHT);
+        assert_eq!((upright.width(), upright.height()), (8, 4));
+        for turns in [1, 3] {
+            let turned = shown(Orientation::clockwise(turns));
+            let expected = upright.rotate(turns).expect("rotate");
+            assert!(turned.rows(0).eq(expected.rows(0)), "{turns}");
+        }
+    }
+
+    #[test]
     fn preparation_keeps_image_bytes_for_rotation_and_aspect() {
         for turns in 0..4 {
             for aspect in [None, Some((2, 1)), Some((1, 2))] {

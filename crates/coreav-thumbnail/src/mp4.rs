@@ -240,7 +240,12 @@ pub(crate) fn plan<S: Source>(
         warnings,
         stream_index: track.stream_index,
         stream,
-        orientation: Orientation::from_matrix(&track.display_matrix),
+        orientation: if movie.matrix == [0; 9] {
+            // FFmpeg multiplies by it and shows the pictures as stored.
+            Some(Orientation::UPRIGHT)
+        } else {
+            Orientation::from_matrix(&track.display_matrix)
+        },
         pixel_aspect,
         start,
         samples: listing.samples,

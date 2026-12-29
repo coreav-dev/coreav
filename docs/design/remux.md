@@ -419,7 +419,7 @@ AC-3 decoder, so these entries are in the default build.
   matrix of zeros states no transformation and is left out; FFmpeg multiplies
   by it and writes a track matrix of zeros. A replaced video stream has the
   same matrix, or the identity when its pictures are turned already
-  (`Replacement::turned`).
+  (`Rotation::Applied` in `Replacement::rotation`).
 - Rebuilt: `ftyp` (major brand `isom`, minor version 512, compatible
   `isom`, `iso2`, `mp41`, plus `avc1`, `av01` or `Opus` when such a stream is
   kept; `coreav ffmpeg` lists them as FFmpeg does, `isom`, `av01` for AV1,

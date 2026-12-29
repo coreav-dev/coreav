@@ -622,6 +622,7 @@ const UPRIGHT: [i32; 4] = [ONE, 0, 0, ONE];
 const TURN_90: [i32; 4] = [0, ONE, -ONE, 0];
 const MIRROR: [i32; 4] = [-ONE, 0, 0, ONE];
 const TRANSPOSE: [i32; 4] = [0, ONE, ONE, 0];
+const TURN_30: [i32; 4] = [56_756, 32_768, -32_768, 56_756];
 
 #[test]
 fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
@@ -929,6 +930,39 @@ fn turned_yuv4mpeg_files_are_those_of_the_pinned_ffmpeg() {
     }
 }
 
+/// FFmpeg multiplies by a movie matrix of zeros, and shows such pictures as
+/// stored.
+#[test]
+fn a_movie_matrix_of_zeros_shows_the_stored_frames() {
+    let Some(mut f) = fixture("zero-movie") else {
+        return;
+    };
+    let plain = std::fs::read(&f.input).unwrap();
+    let stored = f.decode("input.mp4", "yuv420p");
+    for (name, track) in [("90", TURN_90), ("mirror", MIRROR), ("30", TURN_30)] {
+        f.input = f.dir.join(format!("{name}.mp4"));
+        std::fs::write(&f.input, placed(&plain, matrix(track), [0; 9])).unwrap();
+        assert!(f.decode(&format!("{name}.mp4"), "yuv420p") == stored);
+        assert!(f.success(&["-f", "rawvideo"], "-") == stored, "{name}");
+        let y4m = format!("{name}.y4m");
+        f.success(&[], &y4m);
+        assert!(f.decode(&y4m, "yuv420p") == stored, "{name}: Y4M");
+        check_raw_colours(&f, &[], 10);
+    }
+}
+
+#[test]
+fn a_size_for_a_turned_track_at_another_angle_is_left_to_the_fallback() {
+    let Some(mut f) = fixture("odd-size") else {
+        return;
+    };
+    let odd = std::fs::read(&f.input).unwrap();
+    let odd = placed(&odd, matrix(TURN_90), matrix(TURN_30));
+    f.input = f.dir.join("odd.mp4");
+    std::fs::write(&f.input, odd).unwrap();
+    check_left_to_ffmpeg(&f, &["-s", "64x48", "-f", "rawvideo"]);
+}
+
 /// FFmpeg takes a roll of 89.6 degrees for a quarter turn and scales the turned
 /// pictures. CoreAV doesn't scale raw video: the stored size gives the stored
 /// pictures, as for a file that states no turn.
@@ -991,9 +1025,74 @@ fn raw_video_of_4_2_2_on_its_side_follows_the_track_alone() {
         let colours = ["-s", "48x64", "-f", "rawvideo", "-pix_fmt", "rgb24"];
         check_left_to_ffmpeg(&f, &colours);
     }
+    f.input = f.dir.join("odd.mp4");
+    std::fs::write(&f.input, placed(&plain, matrix(TURN_90), matrix(TURN_30))).unwrap();
+    check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
     f.input = f.dir.join("90.mp4");
     std::fs::write(&f.input, placed(&plain, matrix(TURN_90), matrix(UPRIGHT))).unwrap();
     check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
+    let copy = f.dir.join("90.mkv");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(["-c", "copy"])
+            .arg(&copy),
+    );
+    for input in [copy, f.dir.join("transpose.mp4"), f.dir.join("90.mp4")] {
+        f.input = input;
+        if f.input.extension().unwrap() == "mkv" {
+            check_left_to_ffmpeg(&f, &["-f", "rawvideo"]);
+        }
+        check_raw_colours(&f, &[], 5);
+    }
+}
+
+/// FFmpeg turns 4:2:2 pictures on their side as 4:4:4 and encodes that.
+#[cfg(feature = "libvpx")]
+#[test]
+fn encodes_of_4_2_2_on_its_side_are_those_of_the_pinned_ffmpeg() {
+    let Some(f) = fixture("encode-422") else {
+        return;
+    };
+    let plain = f.dir.join("422.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=5:duration=1")
+            .args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuv422p"])
+            .arg(&plain),
+    );
+    let plain = std::fs::read(plain).unwrap();
+    for (name, track, movie) in [
+        ("90", TURN_90, UPRIGHT),
+        ("movie-90", UPRIGHT, TURN_90),
+        ("movie-transpose", UPRIGHT, TRANSPOSE),
+        ("movie-half", UPRIGHT, [-ONE, 0, 0, -ONE]),
+    ] {
+        let input = f.dir.join(format!("{name}.mp4"));
+        std::fs::write(&input, placed(&plain, matrix(track), matrix(movie))).unwrap();
+        let encode = |program: &mut Command, output: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&input)
+                    .args(["-c:v", "libx264", "-crf", "1"])
+                    .arg(f.dir.join(output))
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_X264", f.dir.join("no-x264-program"))
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            )
+        };
+        encode(
+            Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"),
+            "ours.mp4",
+        );
+        encode(&mut Command::new(f.oracle.ffmpeg()), "theirs.mp4");
+        assert_eq!(f.fields("ours.mp4"), f.fields("theirs.mp4"), "{name}");
+        let [ours, theirs] = ["ours.mp4", "theirs.mp4"].map(|n| f.decode(n, "yuv444p"));
+        assert!(furthest(&ours, &theirs) <= 8, "{name}");
+    }
 }
 
 fn input_is_track_alone(label: &str) -> bool {
