@@ -65,6 +65,10 @@ mod tests {
         fn take_native_hevc_terminal_output(&mut self) -> Option<TerminalOutput> {
             self.terminal.take()
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     fn packed_frame(pts: i64) -> OutputFrame {

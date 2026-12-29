@@ -2801,6 +2801,10 @@ mod tests {
         fn info(&self) -> &coreav_decode::DecoderInfo {
             &self.0
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     fn endless(isolation: Isolation, packets: usize) -> Decoding {
@@ -2936,6 +2940,66 @@ mod tests {
         });
         drop(decoder);
         times.iter().collect()
+    }
+
+    /// The writes of the six images take longer than the time limit.
+    #[cfg(any(
+        feature = "native-h264",
+        feature = "native-vp9",
+        feature = "native-av1",
+        feature = "native-hevc"
+    ))]
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn a_slow_reader_gets_every_image_of_a_native_decoder() {
+        let limit = Duration::from_secs(1);
+        let names: &[&str] = &[
+            #[cfg(feature = "native-h264")]
+            "h264",
+            #[cfg(feature = "native-vp9")]
+            "vp9",
+            #[cfg(feature = "native-av1")]
+            "av1",
+            #[cfg(feature = "native-hevc")]
+            "hevc",
+        ];
+        for name in names {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/data/six-images")
+                .join(format!("{name}.mp4"));
+            let mut source = BufferedSource::new(FileSource::open(&path).unwrap());
+            let mut options = ThumbnailOptions::at(Rational::from_int(0));
+            options.decode_limits.timeout = limit;
+            let video = coreav_thumbnail::video_stream(&mut source, &options).unwrap();
+            let backends = crate::thumbnail::backends(None, 0, false, true, StrictSafe::new(false));
+            let opened = coreav_decode::open(
+                &video.stream,
+                &options.policy,
+                &options.decode_limits,
+                &backends.list(),
+            )
+            .unwrap();
+            assert_eq!(opened.decoder.info().backend, BackendKind::Native, "{name}");
+            let decoder = video.cut(&mut source, opened.decoder, None);
+            let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
+            let args = "-i in.mp4 -c:v bmp -f image2pipe -";
+            piped(args, VideoEncoder::Bmp, |run| {
+                run.held = vec![0; HELD_IMAGES];
+                let shown: BTreeSet<_> = video.packets.iter().map(|p| p.pts).collect();
+                run.choice.times = (0..)
+                    .zip(shown)
+                    .map(|(start, pts)| {
+                        let mut time = run.choice.times[&1].clone();
+                        time.iter_mut().for_each(|time| time.start = start);
+                        (pts, time)
+                    })
+                    .collect();
+                let given = give_frames(&video, &mut source, &mut decoder, &options, run);
+                assert!(given.is_ok(), "{name}");
+                assert_eq!(run.choice.count, 6, "{name}");
+                assert!(run.waited > limit, "{name} {:?}", run.waited);
+            });
+        }
     }
 
     /// Or FFmpeg would write its images after ours.

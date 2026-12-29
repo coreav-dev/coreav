@@ -154,6 +154,7 @@
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_long_image_pipe_is_whole_or_left_to_the_fallback",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
+    "a_non_blocking_pipe_gets_every_frame",
     "a_refusal_behind_a_damaged_packet_starts_no_fallback",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
     "a_seek_in_h265_and_an_h265_cut_writes_no_frame_shown_before_its_keyframe",

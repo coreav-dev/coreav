@@ -476,7 +476,8 @@ a write to a pipe, and moves the deadline by the time the caller measured in
 that wait. The keeper doesn't kill the worker meanwhile. A decoder that hangs
 gets no more time than that: afterwards it has what is left of its own. Only
 the parent can move the deadline, and only with `WorkerOptions::pausable`,
-which `-f image2pipe` sets. Such a worker keeps no deadline of its own,
+which `-f image2pipe` sets. The method has no default, so a decoder that wraps
+another one can't lose the call. Such a worker keeps no deadline of its own,
 because that one could pass while it waits for a free slot. Its processor
 time, memory and open files stay limited as before.
 

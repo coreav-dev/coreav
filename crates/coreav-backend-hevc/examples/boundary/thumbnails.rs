@@ -68,6 +68,14 @@ impl Decoder for Tapped {
     fn info(&self) -> &DecoderInfo {
         self.decoder.info()
     }
+
+    fn settle(&mut self) -> std::result::Result<(), Error> {
+        self.decoder.settle()
+    }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        self.decoder.hold(work);
+    }
 }
 
 struct Reference(Mutex<Option<Frame>>);
@@ -110,6 +118,10 @@ impl Decoder for ReferenceDecoder {
     }
     fn info(&self) -> &DecoderInfo {
         &self.info
+    }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        work();
     }
 }
 

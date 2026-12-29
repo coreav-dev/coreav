@@ -439,6 +439,12 @@ impl Decoder for Dav1dDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        if let Some(later) = self.deadline.checked_add(work()) {
+            self.deadline = later;
+        }
+    }
 }
 
 /// The fixed part of dav1d's memory in [`frame_delay_within`]'s estimate.

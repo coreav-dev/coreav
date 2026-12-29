@@ -26,13 +26,21 @@ impl Read for Stdin {
     }
 }
 
-/// Waits until standard input can be read again; `error` where that cannot
-/// be waited for.
 #[cfg(unix)]
 fn until_readable(error: std::io::Error) -> std::io::Result<()> {
+    until_ready(&std::io::stdin(), rustix::event::PollFlags::IN, error)
+}
+
+/// Waits until the non-blocking `file` is ready for `events`; `error`, which
+/// a call on it returned, where that cannot be waited for.
+#[cfg(unix)]
+pub(crate) fn until_ready(
+    file: &impl std::os::fd::AsFd,
+    events: rustix::event::PollFlags,
+    error: std::io::Error,
+) -> std::io::Result<()> {
     use rustix::event::{PollFd, PollFlags, poll};
-    let stdin = std::io::stdin();
-    let mut ready = [PollFd::new(&stdin, PollFlags::IN)];
+    let mut ready = [PollFd::new(file, events)];
     match poll(&mut ready, None) {
         Ok(_)
             if ready

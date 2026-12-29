@@ -106,6 +106,10 @@ mod tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     /// Keeps the time it was told not to count.

@@ -1168,6 +1168,10 @@ mod tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
     struct SyntheticBackend {
         opened: Arc<AtomicUsize>,

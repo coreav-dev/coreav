@@ -27,7 +27,7 @@ Raw output accepts the decoded pixel format, or `rgb24` and `bgr24` from 8-bit v
 - so does a video whose size or pixel format changes among the frames that count (`check_starts`, below);
 - and so does a video that could reach a decode limit (`ends_in_time`). The frames up to the last one written, at the larger of the declared and the configured size, must fit the limit of decoded bytes at 6 bytes a pixel, and must take less than the hour at 1,048,576 pixels a second: about 1,800 frames of 1080p. The slowest case measured, PNG images of noise from VP9, ran at 2.8 million pixels a second on a busy M5 Pro.
 
-The time an image pipe's reader takes doesn't count toward the hour: the decoder's deadline moves by the time measured in the writes (`Decoder::hold`). Raw video and YUV4MPEG2 pipes still count it.
+The time an image pipe's reader takes doesn't count toward the hour: the decoder's deadline moves by the time measured in the writes (`Decoder::hold`). Raw video and YUV4MPEG2 pipes still count it. The wait for room in a non-blocking pipe (cli-stdout.md) is part of the write.
 
 The packet reader supplies presentation seconds relative to the input start, including leading empty edits. Frame selection never treats a media timestamp as a presentation timestamp. This retains one optional rational per packet that the thumbnail planner already computed. Stream-copy commands add an output-family/default-codec check; their instruction-count guard and tolerance are unchanged.
 

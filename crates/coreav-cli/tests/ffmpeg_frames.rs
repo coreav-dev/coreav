@@ -276,6 +276,40 @@ fn raw_stdout_keeps_the_closed_pipe_exit_status() {
     assert!(output.stderr.is_empty());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_non_blocking_pipe_gets_every_frame() {
+    use std::io::Read;
+    let Some(f) = fixture("non-blocking") else {
+        return;
+    };
+    for args in [
+        &["-c:v", "bmp", "-f", "image2pipe"][..],
+        &["-f", "rawvideo", "-pix_fmt", "rgb24"],
+    ] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        rustix::fs::fcntl_setfl(&writer, rustix::fs::OFlags::NONBLOCK).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        command
+            .args(["--strict-safe", "ffmpeg", "-v", "error", "-i"])
+            .arg(&f.input)
+            .args(args)
+            .arg("-");
+        let child = command
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let expected = checked(command.stdout(Stdio::piped()));
+        assert!(expected.len() > 1 << 16, "{args:?}");
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?} {output:?}");
+        assert!(bytes == expected, "{args:?} {}", bytes.len());
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn raw_stdout_reports_a_final_flush_failure() {

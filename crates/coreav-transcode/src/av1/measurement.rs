@@ -66,6 +66,10 @@ impl coreav_decode::Decoder for Decoder {
     fn info(&self) -> &coreav_decode::DecoderInfo {
         self.inner.info()
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        self.inner.hold(work);
+    }
 }
 
 impl Drop for Decoder {
