@@ -13,6 +13,7 @@ mod test_oracle;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 struct Fixture {
     dir: PathBuf,
@@ -588,6 +589,155 @@ fn y4m_refuses_autorotation_that_would_misstate_chroma_siting() {
         f.decode("unturned.y4m", "yuv420p"),
         f.decode("input.mp4", "yuv420p")
     );
+}
+
+/// The seconds a decoder's packets may take that give no picture. Each run of
+/// 64 of them once cost five seconds.
+const NO_PICTURE: Duration = Duration::from_secs(15);
+
+#[test]
+fn packets_before_the_first_keyframe_cost_no_wait() {
+    let Some(f) = fixture("cut-wait") else { return };
+    let whole = f.dir.join("whole.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x48:rate=30:duration=20")
+            .args(["-c:v", "libx264", "-threads", "1", "-preset", "veryfast"])
+            .args(["-g", "100000", "-keyint_min", "100000"])
+            .args(["-sc_threshold", "0", "-pix_fmt", "yuv420p"])
+            .arg(&whole),
+    );
+    let cut = f.dir.join("input.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "15", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy"])
+            .arg(&cut),
+    );
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&cut)
+            .args(["-f", "rawvideo", "-"]),
+    );
+    let started = Instant::now();
+    let ours = f.success(&["-f", "rawvideo"], "-");
+    let took = started.elapsed();
+    assert!(ours == reference, "{} {}", ours.len(), reference.len());
+    assert!(took < NO_PICTURE, "{took:?}");
+}
+
+/// Past 4 GiB of decoded pictures a file can't use the limits of a long video
+/// by packing several frames into each packet.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn several_frames_in_each_packet_end_at_the_first_limit() {
+    let Some(f) = fixture("packed-frames") else {
+        return;
+    };
+    let ivf = f.dir.join("packed.ivf");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=8192x4096:rate=25")
+            .args(["-frames:v", "1", "-c:v", "libvpx-vp9"])
+            .args(["-deadline", "realtime", "-cpu-used", "8"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&ivf),
+    );
+    // After the keyframe, 99 packets that each show it twice more.
+    let mut file = std::fs::read(&ivf).unwrap();
+    let twice = [0x88, 0x88, 0xc1, 1, 1, 0xc1];
+    file[24..28].copy_from_slice(&100u32.to_le_bytes());
+    for time in 1..100u64 {
+        file.extend(6u32.to_le_bytes());
+        file.extend(time.to_le_bytes());
+        file.extend(twice);
+    }
+    std::fs::write(&ivf, file).unwrap();
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&ivf)
+            .args(["-c", "copy"])
+            .arg(&f.input),
+    );
+    let output = f.coreav(&["-ss", "100", "-f", "rawvideo"], "-");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{message}");
+    assert!(message.contains("exceed the packets"), "{message}");
+}
+
+#[cfg(any(feature = "native-vp9", feature = "libvpx"))]
+#[test]
+fn hidden_frames_cost_no_wait() {
+    let Some(f) = fixture("hidden-wait") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=64x64:rate=30:duration=20")
+            .args(["-c:v", "libvpx-vp9", "-g", "1", "-lag-in-frames", "0"])
+            .args(["-auto-alt-ref", "0", "-deadline", "realtime"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&f.input),
+    );
+    // Clears `show_frame` in the header of every keyframe but the first.
+    let mut file = std::fs::read(&f.input).unwrap();
+    let headers: Vec<usize> = file
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| w[0] & 0xfe == 0x82 && w[1..] == [0x49, 0x83, 0x42])
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(headers.len(), 600);
+    for at in &headers[1..] {
+        file[*at] &= !2;
+    }
+    std::fs::write(&f.input, file).unwrap();
+    let options = ["-frames:v", "2", "-f", "rawvideo"];
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(options)
+            .arg("-"),
+    );
+    let started = Instant::now();
+    let ours = f.success(&options, "-");
+    let took = started.elapsed();
+    assert!(ours == reference, "{} {}", ours.len(), reference.len());
+    assert!(took < NO_PICTURE, "{took:?}");
+}
+
+/// 88 pictures of 8192x4096 are more than 4 GiB, the limit for one thumbnail.
+#[test]
+fn a_video_past_the_limit_of_a_thumbnail_decodes_whole() {
+    let Some(f) = fixture("past-4-gib") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=8192x4096:rate=25")
+            .args(["-frames:v", "88", "-c:v", "libx264"])
+            .args(["-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+            .arg(&f.input),
+    );
+    let options = ["-ss", "3.48", "-f", "rawvideo"];
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(options)
+            .arg("-"),
+    );
+    let ours = f.success(&options, "-");
+    assert_eq!(ours.len(), 8192 * 4096 * 3 / 2);
+    assert!(ours == reference);
 }
 
 /// Clips whose frames are shown for unequal times, by name.

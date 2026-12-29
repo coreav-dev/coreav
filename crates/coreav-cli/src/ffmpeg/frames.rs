@@ -6,7 +6,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use coreav_decode::{BackendKind, ConfigKind, Frame, Packet};
+use coreav_decode::{BackendKind, ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
 };
@@ -821,6 +821,13 @@ pub(super) fn write(
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, strict_safe);
+    let one_thumbnail = options.decode_limits.max_decoded_bytes;
+    #[cfg(feature = "transcode")]
+    raise_limits(
+        &mut options.decode_limits,
+        video.packets.len(),
+        video.stream.width.zip(video.stream.height),
+    );
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
@@ -840,7 +847,8 @@ pub(super) fn write(
             let size = command.encoding.size.as_deref();
             size.is_some_and(|size| size == format!("{w}x{h}") || size == format!("{h}x{w}"))
         });
-    let mut decoder = video.cut(&mut source, opened.decoder, asked);
+    let decoder = video.cut(&mut source, opened.decoder, asked);
+    let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -857,26 +865,25 @@ pub(super) fn write(
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
-    let mut pending = PacketQueue {
-        sizes: VecDeque::new(),
-        bytes: 0,
-        budget: options.decode_limits.max_pending_bytes / 4,
-    };
+    let mut pending = decoder.queue(options.decode_limits.max_pending_bytes / 4);
     let mut progress = Instant::now();
     let mut unread = None;
     for (index, packet) in video.packets.iter().enumerate() {
         if run.complete() {
             break;
         }
-        while pending.full() && !run.complete() {
-            match decoder.receive_frame().map_err(decode_error)? {
+        while let Some(queue) = pending.as_mut().filter(|queue| queue.full()) {
+            if run.complete() {
+                break;
+            }
+            match decoder.receive()? {
                 Some(frame) => {
                     run.take(frame)?;
-                    pending.retire();
+                    queue.retire();
                     progress = Instant::now();
                 }
                 None if progress.elapsed() >= Duration::from_secs(5) => {
-                    pending.clear();
+                    queue.clear();
                     progress = Instant::now();
                 }
                 None => std::thread::sleep(Duration::from_millis(1)),
@@ -894,6 +901,7 @@ pub(super) fn write(
             }
         };
         decoder
+            .inner
             .send_packet(&Packet {
                 data: &data,
                 pts: Some(packet.pts),
@@ -902,9 +910,13 @@ pub(super) fn write(
                 discard: !packet.presented,
             })
             .map_err(decode_error)?;
-        pending.sent(data.len());
-        while let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
-            pending.retire();
+        if let Some(queue) = &mut pending {
+            queue.sent(data.len());
+        }
+        while let Some(frame) = decoder.receive()? {
+            if let Some(queue) = &mut pending {
+                queue.retire();
+            }
             progress = Instant::now();
             run.take(frame)?;
             if run.complete() {
@@ -913,7 +925,7 @@ pub(super) fn write(
         }
     }
     while !run.complete() {
-        let Some(frame) = decoder.settled_frame().map_err(decode_error)? else {
+        let Some(frame) = decoder.settled()? else {
             break;
         };
         run.take(frame)?;
@@ -922,8 +934,8 @@ pub(super) fn write(
         if let Some(stop) = unread {
             return Err(stop);
         }
-        decoder.send_eof().map_err(decode_error)?;
-        while let Some(frame) = decoder.receive_frame().map_err(decode_error)? {
+        decoder.inner.send_eof().map_err(decode_error)?;
+        while let Some(frame) = decoder.receive()? {
             run.take(frame)?;
             if run.complete() {
                 break;
@@ -1741,6 +1753,81 @@ enum Sink {
     Stdout(BufWriter<Box<dyn Write>>),
 }
 
+#[cfg(feature = "transcode")]
+fn raise_limits(limits: &mut coreav_decode::Limits, packets: usize, size: Option<(u32, u32)>) {
+    limits.timeout = super::ENCODE_LIMIT;
+    limits.max_decoded_bytes = coreav_transcode::pipeline::decoded_bytes_cap(
+        limits,
+        packets,
+        size.filter(|&(w, h)| w > 0 && h > 0),
+    );
+}
+
+/// The decoder of a whole stream, which may give more than its first limit
+/// of decoded bytes only as long as it gives at most a frame a packet.
+struct Decoding {
+    inner: Box<dyn Decoder>,
+    /// Whether packets can wait for the decoder: one in this process has
+    /// decoded a packet when `send_packet` returns.
+    queues: bool,
+    packets: usize,
+    frames: usize,
+    bytes: u64,
+    unconditional: u64,
+}
+
+impl Decoding {
+    fn new(inner: Box<dyn Decoder>, packets: usize, unconditional: u64) -> Self {
+        Self {
+            queues: inner.info().isolation == Isolation::Sandboxed,
+            inner,
+            packets,
+            frames: 0,
+            bytes: 0,
+            unconditional,
+        }
+    }
+
+    fn queue(&self, budget: u64) -> Option<PacketQueue> {
+        self.queues.then(|| PacketQueue {
+            sizes: VecDeque::new(),
+            bytes: 0,
+            budget,
+        })
+    }
+
+    /// [`Decoder::settled_frame`], within the limits.
+    fn settled(&mut self) -> Result<Option<Frame>, Stop> {
+        self.inner.settle().map_err(decode_error)?;
+        self.receive()
+    }
+
+    fn receive(&mut self) -> Result<Option<Frame>, Stop> {
+        let Some(frame) = self.inner.receive_frame().map_err(decode_error)? else {
+            return Ok(None);
+        };
+        let (width, height, format) = (frame.width(), frame.height(), frame.format());
+        for plane in 0..format.plane_count() {
+            let rows = format
+                .plane_size(plane, width, height)
+                .map(|(_, rows)| rows);
+            let row = format.row_bytes(plane, width, height);
+            let bytes = rows
+                .zip(row.and_then(|n| u64::try_from(n).ok()))
+                .map_or(u64::MAX, |(rows, row)| u64::from(rows).saturating_mul(row));
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
+        self.frames = self.frames.saturating_add(1);
+        if self.frames > self.packets && self.bytes > self.unconditional {
+            return Err(decode_error(coreav_decode::Error::new(
+                coreav_decode::ErrorKind::Limit,
+                "the frames decoded exceed the packets and the decode limits",
+            )));
+        }
+        Ok(Some(frame))
+    }
+}
+
 struct PacketQueue {
     sizes: VecDeque<usize>,
     bytes: u64,
@@ -1749,7 +1836,7 @@ struct PacketQueue {
 
 impl PacketQueue {
     fn full(&self) -> bool {
-        self.sizes.len() >= 64 || self.bytes >= self.budget
+        self.bytes >= self.budget
     }
 
     fn sent(&mut self, bytes: usize) {
@@ -1842,6 +1929,21 @@ impl Drop for Continuous {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn a_long_video_decodes_under_the_limits_of_an_encode() {
+        let one_thumbnail = coreav_decode::Limits::default();
+        let mut limits = one_thumbnail.clone();
+        raise_limits(&mut limits, 1800, Some((1920, 1080)));
+        assert_eq!(limits.timeout, super::super::ENCODE_LIMIT);
+        assert!(limits.timeout > one_thumbnail.timeout);
+        let minute = 1800 * 1920 * 1080 * 3 / 2;
+        assert!(one_thumbnail.max_decoded_bytes < minute);
+        assert!(limits.max_decoded_bytes >= minute);
+        assert_eq!(limits.max_frame_bytes, one_thumbnail.max_frame_bytes);
+        assert_eq!(limits.max_pending_bytes, one_thumbnail.max_pending_bytes);
+    }
 
     /// How many frames an encode at 25 fps writes for ten source frames, a gap
     /// of `gap` frames after the fifth, and whether one of them is left out.
@@ -2180,6 +2282,59 @@ mod tests {
         );
     }
 
+    struct Endless(coreav_decode::DecoderInfo);
+
+    impl Decoder for Endless {
+        fn send_packet(&mut self, _: &Packet<'_>) -> Result<(), coreav_decode::Error> {
+            Ok(())
+        }
+
+        fn send_eof(&mut self) -> Result<(), coreav_decode::Error> {
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> Result<Option<Frame>, coreav_decode::Error> {
+            Ok(Picture::zeroed(4, 2, PixelFormat::Rgb24)
+                .ok()
+                .map(|picture| Frame {
+                    pts: Some(0),
+                    color: ColorInfo::default(),
+                    pixels: picture.into(),
+                }))
+        }
+
+        fn info(&self) -> &coreav_decode::DecoderInfo {
+            &self.0
+        }
+    }
+
+    fn endless(isolation: Isolation, packets: usize) -> Decoding {
+        let info = coreav_decode::DecoderInfo {
+            backend: coreav_decode::BackendKind::Native,
+            isolation,
+            decoder: "endless".to_owned(),
+        };
+        Decoding::new(Box::new(Endless(info)), packets, 5 * 24)
+    }
+
+    #[test]
+    fn more_frames_than_packets_end_at_the_first_limit() {
+        let frames = |packets| {
+            let mut decoder = endless(Isolation::InProcess, packets);
+            std::iter::from_fn(|| decoder.receive().ok().flatten())
+                .take(100)
+                .count()
+        };
+        assert_eq!(frames(2), 5);
+        assert_eq!(frames(8), 8);
+    }
+
+    #[test]
+    fn only_a_sandboxed_decoder_keeps_a_packet_queue() {
+        assert!(endless(Isolation::InProcess, 1).queue(1).is_none());
+        assert!(endless(Isolation::Sandboxed, 1).queue(1).is_some());
+    }
+
     #[test]
     fn packet_pacing_bounds_bytes_before_the_packet_count() {
         let mut queue = PacketQueue {
@@ -2197,9 +2352,9 @@ mod tests {
         queue.clear();
         assert_eq!(queue.bytes, 0);
         assert!(queue.sizes.is_empty());
-        for _ in 0..64 {
+        for _ in 0..1000 {
             queue.sent(1);
         }
-        assert!(queue.full());
+        assert!(!queue.full());
     }
 }
