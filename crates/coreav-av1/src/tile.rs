@@ -250,8 +250,8 @@ pub(crate) fn decode_tile<S: Symbols>(
     let mut scratch = Scratch::new(seq, hdr);
     scratch.start_frame(refs);
     let mut tile = Tile::new(sd, seq, hdr, (blocks, cdfs, refs), tile_num)?;
-    tile.parsed
-        .reserve(record_counts(seq, hdr, superblock_dims(seq, hdr)))?;
+    let counts = record_counts(seq, hdr, superblock_dims(seq, hdr));
+    tile.parsed.reserve(counts)?;
     tile.superblocks(|tile, at| {
         let ends = (tile.mi_row_end, tile.mi_col_end);
         Reconstruction::new((seq, hdr), tile.blocks, refs, ends, samples, &mut scratch)
@@ -259,6 +259,7 @@ pub(crate) fn decode_tile<S: Symbols>(
         tile.parsed.clear();
         Ok(())
     })?;
+    debug_assert_eq!(tile.parsed.capacities(), counts);
     Ok((tile.sd, tile.cdf))
 }
 
