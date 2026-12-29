@@ -4,6 +4,8 @@
 //! orientation or anything else a video would have to carry is refused, and
 //! so is a damaged one.
 
+use std::sync::Arc;
+
 use coreav_frame::{Picture, PixelFormat, Plane};
 
 use crate::MAX_SIDE;
@@ -12,7 +14,7 @@ use crate::png::{SIGNATURE, paeth};
 /// The samples of a PNG file.
 #[derive(Clone, Debug)]
 pub struct PngImage {
-    /// The samples as `Rgb24`; alpha is left out, not blended.
+    /// The samples as `Rgb24` or `Rgba`.
     pub picture: Picture,
     /// Whether the file states square pixels, rather than nothing.
     pub square: bool,
@@ -67,16 +69,71 @@ fn square(data: &[u8]) -> Result<bool, &'static str> {
     Ok(true)
 }
 
-/// Reads a whole PNG file whose samples take at most `max_bytes`, or says why
-/// it is not taken. Checksums of chunks are not compared.
-pub fn decode(bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
+/// Reads PNG files one after the other. The memory of a picture is used again
+/// once the picture is dropped.
+#[derive(Debug, Default)]
+pub struct PngReader {
+    /// The rows of the last file, each led by its filter type.
+    rows: Arc<Vec<u8>>,
+    compressed: Vec<u8>,
+}
+
+impl PngReader {
+    /// Reads a whole PNG file whose samples take at most `max_bytes`, or says
+    /// why it is not taken. Checksums of chunks are not compared.
+    pub fn read(&mut self, bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
+        self.compressed.clear();
+        let (header, square) = chunks(bytes, max_bytes, &mut self.compressed)?;
+        let picture = self.samples(&header).ok_or("a damaged PNG file")?;
+        Ok(PngImage { picture, square })
+    }
+
+    fn samples(&mut self, header: &Header) -> Option<Picture> {
+        let width = usize::try_from(header.width).ok()?;
+        let height = usize::try_from(header.height).ok()?;
+        let row = width.checked_mul(header.step)?;
+        let line = row.checked_add(1)?;
+        let size = line.checked_mul(height)?;
+        if Arc::get_mut(&mut self.rows).is_none() {
+            self.rows = Arc::default();
+        }
+        let rows = Arc::get_mut(&mut self.rows)?;
+        rows.resize(size, 0);
+        let stream = std::iter::once(self.compressed.as_slice());
+        let read = miniz_oxide::inflate::decompress_slice_iter_to_slice(rows, stream, true, false);
+        if read != Ok(size) {
+            return None;
+        }
+        let first = vec![0; row];
+        let mut previous: &[u8] = &first;
+        for line in rows.chunks_exact_mut(line) {
+            let (filter, line) = line.split_first_mut()?;
+            restore(*filter, line, previous, header.step)?;
+            previous = line;
+        }
+        let format = if header.step == 3 {
+            PixelFormat::Rgb24
+        } else {
+            PixelFormat::Rgba
+        };
+        let planes = vec![Plane::shared(self.rows.clone(), 1..size, line)];
+        Picture::new(header.width, header.height, format, planes).ok()
+    }
+}
+
+/// Reads all chunks, puts the compressed samples into `compressed`, and
+/// returns the header and whether the file states square pixels.
+fn chunks(
+    bytes: &[u8],
+    max_bytes: u64,
+    compressed: &mut Vec<u8>,
+) -> Result<(Header, bool), &'static str> {
     let cut = "a damaged PNG file";
     let mut rest = bytes
         .strip_prefix(&SIGNATURE)
         .ok_or("a file that is not PNG")?;
     let mut found: Option<Header> = None;
     let mut stated = None;
-    let mut compressed = Vec::new();
     let header = loop {
         let length = word(rest, 0)
             .and_then(|length| usize::try_from(length).ok())
@@ -112,37 +169,7 @@ pub fn decode(bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
     if !rest.is_empty() {
         return Err("a PNG file with data after its end");
     }
-    Ok(PngImage {
-        picture: samples(&header, &compressed).ok_or(cut)?,
-        square: stated.unwrap_or(false),
-    })
-}
-
-fn samples(header: &Header, compressed: &[u8]) -> Option<Picture> {
-    let width = usize::try_from(header.width).ok()?;
-    let height = usize::try_from(header.height).ok()?;
-    let row = width.checked_mul(header.step)?;
-    let size = row.checked_add(1)?.checked_mul(height)?;
-    let mut raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, size).ok()?;
-    if raw.len() != size {
-        return None;
-    }
-    let packed = width.checked_mul(3)?;
-    let mut rgb = Vec::with_capacity(packed.checked_mul(height)?);
-    let first = vec![0; row];
-    let mut previous: &[u8] = &first;
-    for line in raw.chunks_exact_mut(row.checked_add(1)?) {
-        let (filter, line) = line.split_first_mut()?;
-        restore(*filter, line, previous, header.step)?;
-        if header.step == 3 {
-            rgb.extend_from_slice(line);
-        } else {
-            rgb.extend(line.chunks_exact(4).filter_map(|p| p.get(..3)).flatten());
-        }
-        previous = line;
-    }
-    let planes = vec![Plane::new(rgb, packed)];
-    Picture::new(header.width, header.height, PixelFormat::Rgb24, planes).ok()
+    Ok((header, stated.unwrap_or(false)))
 }
 
 /// Reverses filter type `filter` (9.2) in place.
@@ -183,6 +210,10 @@ mod tests {
     use crate::png::chunk;
 
     const LIMIT: u64 = 1 << 20;
+
+    fn decode(bytes: &[u8], max_bytes: u64) -> Result<PngImage, &'static str> {
+        PngReader::default().read(bytes, max_bytes)
+    }
 
     /// A PNG file of `rows`, each led by its filter type, with `extra` chunks
     /// before and after the samples.
@@ -247,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn what_the_writer_writes_is_read_back_without_alpha() {
+    fn what_the_writer_writes_is_read_back() {
         let mut state = 1_u32;
         let mut noise = std::iter::repeat_with(|| {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -262,12 +293,28 @@ mod tests {
             assert!(read.square);
             let mut packed = Vec::new();
             read.picture.write_packed(&mut packed).unwrap();
-            let expected: Vec<u8> = samples
-                .chunks(step)
-                .flat_map(|p| &p[..3])
-                .copied()
-                .collect();
-            assert_eq!(packed, expected);
+            assert_eq!(packed, samples);
+        }
+    }
+
+    /// Also after a larger file, and while an earlier picture is still kept.
+    #[test]
+    fn one_reader_reads_files_of_any_size() {
+        let mut reader = PngReader::default();
+        let mut kept = Vec::new();
+        for (size, fill) in [((9, 7), 1), ((2, 1), 2), ((2, 1), 3), ((5, 9), 4)] {
+            let line = [&[0][..], &vec![fill; size.0 as usize * 3]].concat();
+            let rows = line.repeat(size.1 as usize);
+            let bytes = file(size, RGB, &[], &rows, &[]);
+            let picture = reader.read(&bytes, LIMIT).unwrap().picture;
+            assert_eq!((picture.width(), picture.height()), size);
+            if fill != 2 {
+                kept.push((picture, fill));
+            }
+            assert!(reader.read(&bytes[..bytes.len() - 13], LIMIT).is_err());
+        }
+        for (picture, fill) in kept {
+            assert!(picture.rows(0).flatten().all(|sample| *sample == fill));
         }
     }
 

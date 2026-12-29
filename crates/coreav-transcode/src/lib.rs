@@ -58,7 +58,7 @@ pub use pipeline::{
     AudioMode, Error, Numbered, OutputLimit, OutputStart, Place, Remuxed, SourceKind, Summary,
     TranscodeOptions, VideoSummary, transcode,
 };
-pub use pipeline::{RawSummary, RawVideo, encode_raw, read_frame};
+pub use pipeline::{Frames, Idle, RawFrames, RawSummary, RawVideo, encode_raw};
 pub use scale::{Scale, Side, parse_scale};
 
 #[cfg(feature = "svt-av1")]

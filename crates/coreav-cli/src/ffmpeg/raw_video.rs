@@ -7,9 +7,10 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use coreav_thumbnail::PngImage;
+use coreav_frame::Picture;
+use coreav_thumbnail::{PngImage, PngReader};
 use coreav_transcode::encoder::FrameRate;
-use coreav_transcode::{RawSummary, RawVideo, read_frame};
+use coreav_transcode::{Frames, Idle, RawFrames, RawSummary, RawVideo};
 
 use super::args::{self, Codec, Command, Demuxer, Muxer, PngFiles, Spec};
 use super::{Refusal, Stop, TranscodeJob, encode};
@@ -131,9 +132,8 @@ fn write_raw(
     } else {
         File::open(&command.input).map_err(read)?
     });
-    let mut first = vec![0; video.frame_bytes().unwrap_or_default()];
-    let size = read_frame(&mut input, &mut first, &mut || Ok(())).map_err(read)?;
-    if size < first.len() {
+    let mut frames = RawFrames::new(&mut input, video);
+    let Some(first) = frames.next(&mut || Ok(())).map_err(read)? else {
         if interrupt::requested() {
             return Err(Stop::Interrupted);
         }
@@ -144,10 +144,9 @@ fn write_raw(
         if !piped {
             return Err(Refusal::NotNative(refusal).into());
         }
-        first.truncate(size);
-        return Err(Stop::Consumed(refusal, first));
-    }
-    let written = place.encode(request, video, first, &mut input);
+        return Err(Stop::Consumed(refusal, frames.left_over().to_vec()));
+    };
+    let written = place.encode(request, video, first, &mut frames);
     let summary = written.map_err(|failure| {
         if piped {
             Stop::Failed(failure)
@@ -158,10 +157,10 @@ fn write_raw(
     if interrupt::requested() {
         return Err(Stop::Interrupted);
     }
-    if summary.left_over > 0 && command.warnings {
+    let left_over = frames.left_over().len();
+    if left_over > 0 && command.warnings {
         eprintln!(
-            "coreav ffmpeg: warning: the last {} bytes of the input are not a whole frame and are left out",
-            summary.left_over
+            "coreav ffmpeg: warning: the last {left_over} bytes of the input are not a whole frame and are left out"
         );
     }
     Ok(document(video, summary))
@@ -186,10 +185,14 @@ fn encode_files(
     files: PngFiles,
     request: &transcode::Request,
 ) -> Result<serde_json::Value, Stop> {
-    let mut frames = Frames::find(command, files)?;
-    let first = frames
-        .open()?
-        .ok_or_else(|| Refusal::not_native("a PNG file that is gone"))?;
+    let mut frames = Sequence::find(command, files)?;
+    let gone = || Refusal::not_native("a PNG file that is gone");
+    let file = PngFile {
+        path: frames.path().ok_or_else(gone)?,
+        most: MAX_PNG,
+    };
+    let first = file.read(&mut PngReader::default())?.ok_or_else(gone)?;
+    frames.size = (first.picture.width(), first.picture.height());
     if first.picture.height() < LEAST_ROWS {
         return Err(Refusal::not_native("PNG files of less than 12 rows").into());
     }
@@ -201,8 +204,7 @@ fn encode_files(
     };
     transcode::check_raw(request, video)?;
     let place = Place::new(command)?;
-    let samples = packed(first)?;
-    let written = place.encode(request, video, samples, &mut frames);
+    let written = place.encode(request, video, converted(&first)?, &mut frames);
     if let Some(refusal) = frames.refused {
         return Err(refusal.into());
     }
@@ -247,32 +249,32 @@ impl<'a> Place<'a> {
         })
     }
 
-    fn encode(
+    fn encode<F: Frames>(
         self,
         request: &transcode::Request,
         video: RawVideo,
-        first: Vec<u8>,
-        input: &mut dyn Read,
+        first: Picture,
+        rest: &mut F,
     ) -> Result<RawSummary, WriteFailure> {
         output::to_file(self.path, self.placement, |out| {
-            transcode::make_raw(request, &self.this, video, first, input, self.path, out)
+            transcode::make_raw(request, &self.this, video, first, rest, self.path, out)
         })
     }
 }
 
-/// The samples of numbered PNG files, one after the other.
-struct Frames {
+/// Numbered PNG files.
+struct Sequence {
     pattern: Pattern,
     number: u32,
     /// The last number, settled before the first file is read.
     last: u32,
-    size: Option<(u32, u32)>,
-    samples: std::io::Cursor<Vec<u8>>,
+    /// The width and height of the first file.
+    size: (u32, u32),
     /// Why a file ended the reading with an error.
     refused: Option<Refusal>,
 }
 
-impl Frames {
+impl Sequence {
     /// Finds the first and the last file. As in FFmpeg, files that appear
     /// later don't count.
     fn find(command: &Command, files: PngFiles) -> Result<Self, Refusal> {
@@ -283,44 +285,38 @@ impl Frames {
             .flatten()
             .filter(|_| std::fs::symlink_metadata(&command.input).is_err())
             .ok_or_else(|| Refusal::not_native("PNG input without a number in its file name"))?;
-        let mut frames = Self {
+        let exists = |number: &u32| std::fs::metadata(pattern.name(*number as usize)).is_ok();
+        let number = (files.start..).take(FIRST_NUMBERS).find(exists);
+        let number =
+            number.ok_or_else(|| Refusal::not_native("numbered PNG files of which none exists"))?;
+        let last = (number..).take_while(exists).last().unwrap_or(number);
+        Ok(Self {
             pattern,
-            number: files.start,
-            last: files.start,
-            size: None,
-            samples: std::io::Cursor::default(),
+            number,
+            last,
+            size: (0, 0),
             refused: None,
-        };
-        for number in (files.start..).take(FIRST_NUMBERS) {
-            if frames.exists(number) {
-                frames.number = number;
-                frames.last = (number..)
-                    .take_while(|number| frames.exists(*number))
-                    .last()
-                    .unwrap_or(number);
-                return Ok(frames);
-            }
-        }
-        Err(Refusal::not_native(
-            "numbered PNG files of which none exists",
-        ))
+        })
     }
 
-    fn path(&self, number: u32) -> String {
-        self.pattern.name(number as usize)
+    /// The path of the next file, or nothing after the last.
+    fn path(&mut self) -> Option<String> {
+        let number = self.number;
+        self.number = number.saturating_add(1);
+        (number <= self.last).then(|| self.pattern.name(number as usize))
     }
+}
 
-    fn exists(&self, number: u32) -> bool {
-        std::fs::metadata(self.path(number)).is_ok()
-    }
+/// A file and the most bytes its samples may take.
+struct PngFile {
+    path: String,
+    most: u64,
+}
 
-    /// The next file, or nothing after the last one or when it is gone.
-    fn open(&mut self) -> Result<Option<PngImage>, Refusal> {
-        if self.number > self.last {
-            return Ok(None);
-        }
-        let path = self.path(self.number);
-        let found = match std::fs::metadata(&path) {
+impl PngFile {
+    /// Reads the file, or nothing when it is gone.
+    fn read(&self, reader: &mut PngReader) -> Result<Option<PngImage>, Refusal> {
+        let found = match std::fs::metadata(&self.path) {
             Ok(found) => found,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(Refusal::not_native("a PNG file that cannot be read")),
@@ -330,48 +326,56 @@ impl Frames {
                 "a PNG file that is not a regular file of up to 512 MiB",
             ));
         }
-        let bytes = std::fs::read(&path)
+        let bytes = std::fs::read(&self.path)
             .map_err(|_| Refusal::not_native("a PNG file that cannot be read"))?;
-        let image = coreav_thumbnail::decode_png(&bytes, MAX_PNG).map_err(Refusal::not_native)?;
-        let size = (image.picture.width(), image.picture.height());
-        if *self.size.get_or_insert(size) != size {
-            return Err(Refusal::not_native("PNG files of different sizes"));
-        }
-        self.number = self.number.saturating_add(1);
-        Ok(Some(image))
+        let image = reader.read(&bytes, self.most);
+        image.map(Some).map_err(Refusal::not_native)
     }
 }
 
-impl Read for Frames {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.samples.read(buffer)?;
-        if count > 0 || buffer.is_empty() {
-            return Ok(count);
-        }
-        if interrupt::requested() {
-            return Ok(0);
-        }
-        let next = self.open().and_then(|image| image.map(packed).transpose());
-        match next {
-            Ok(Some(samples)) => self.samples = std::io::Cursor::new(samples),
-            Ok(None) => return Ok(0),
-            Err(_) if interrupt::requested() => return Ok(0),
-            Err(refusal) => {
-                self.refused = Some(refusal);
-                return Err(ErrorKind::InvalidData.into());
+impl Frames for Sequence {
+    type Job = PngFile;
+    type Made = Result<Option<Picture>, Refusal>;
+    type Worker = PngReader;
+
+    fn take(&mut self, _: &mut Idle<'_>) -> std::io::Result<Option<(PngFile, u64)>> {
+        let path = self.path().filter(|_| !interrupt::requested());
+        Ok(path.map(|path| {
+            let pixels = u64::from(self.size.0) * u64::from(self.size.1);
+            let file = std::fs::metadata(&path).map_or(0, |found| found.len());
+            let most = 4 * pixels;
+            // The compressed samples are kept beside the file. The converted
+            // picture takes less than 2 bytes a pixel.
+            let bytes = file.saturating_mul(2).saturating_add(most + 2 * pixels);
+            (PngFile { path, most }, bytes)
+        }))
+    }
+
+    fn make(reader: &mut PngReader, file: PngFile) -> Self::Made {
+        let image = file.read(reader)?;
+        image.as_ref().map(converted).transpose()
+    }
+
+    fn give(&mut self, made: Self::Made) -> std::io::Result<Option<Picture>> {
+        let size = self.size;
+        let refusal = match made {
+            Ok(Some(picture)) if (picture.width(), picture.height()) != size => {
+                Refusal::not_native("PNG files of different sizes")
             }
+            Ok(picture) => return Ok(picture),
+            Err(refusal) => refusal,
+        };
+        if interrupt::requested() {
+            return Ok(None);
         }
-        self.samples.read(buffer)
+        self.refused = Some(refusal);
+        Err(ErrorKind::InvalidData.into())
     }
 }
 
-fn packed(image: PngImage) -> Result<Vec<u8>, Refusal> {
-    let mut samples = Vec::with_capacity(image.picture.packed_len());
-    image
-        .picture
-        .write_packed(&mut samples)
-        .map_err(|_| Refusal::not_native("a PNG file whose samples cannot be read"))?;
-    Ok(samples)
+fn converted(image: &PngImage) -> Result<Picture, Refusal> {
+    let picture = image.picture.to_yuv420p();
+    picture.map_err(|_| Refusal::not_native("a PNG file of this size"))
 }
 
 /// How long a read waits before it says that nothing has come yet.
