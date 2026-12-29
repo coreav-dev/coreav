@@ -131,6 +131,29 @@ fn a_smaller_budget_lowers_the_frames_in_flight_and_changes_nothing_else() {
     assert!(depths[2..8].iter().any(|&n| n > 0), "{depths:?}");
 }
 
+#[test]
+fn damaged_streams_within_small_budgets_give_the_first_error_of_one() {
+    let mut rng = Rng(0x7412_ead5_0000_0002);
+    let (mut refused, mut damaged, mut decoded) = (0, 0, 0);
+    for stream in streams(20, 16) {
+        for shift in 3..11 {
+            let mut units = stream.units.clone();
+            for _ in 0..1 + rng.below(3) {
+                damage(&mut rng, &mut units);
+            }
+            match same_at_every_count(&units, (64 << 20) >> shift) {
+                Some(Error::Limit(LimitKind::Memory)) => refused += 1,
+                Some(_) => damaged += 1,
+                None => decoded += 1,
+            }
+        }
+    }
+    assert!(
+        refused > 5 && damaged > 20 && decoded > 5,
+        "{refused} {damaged} {decoded}"
+    );
+}
+
 fn read(parser: &mut Parser, unit: &[u8]) -> Result<(), Error> {
     let mut rest = unit;
     while !rest.is_empty() {
