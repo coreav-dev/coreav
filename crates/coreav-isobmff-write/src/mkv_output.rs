@@ -8,7 +8,7 @@ mod tests;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Target, Track,
+    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target, Track,
     duration_tag, source_tags,
 };
 use coreav_mkv::{DocType, Error, samples};
@@ -33,6 +33,9 @@ pub struct OutputOptions<'a> {
     pub streams: Option<Vec<usize>>,
     /// What to write of the source beside its streams, or nothing.
     pub metadata: Option<&'a SourceMetadata>,
+    /// What encoded each replaced stream, by its source position: with
+    /// `metadata`, the stream's `ENCODER` tag instead of the source's.
+    pub encoders: &'a [(usize, String)],
     /// The time in seconds of the source that becomes 0 in the output. It
     /// moves the copied packets, not the replaced streams or the chapters.
     pub origin: Rational,
@@ -600,7 +603,6 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             replaced: t.data != Data::Source,
         })
         .collect();
-    let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, places): (Vec<_>, Vec<_>) = tracks
         .into_iter()
         .map(|t| (t.header, (t.data, t.prefix)))
@@ -631,7 +633,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             let doc_type = options.doc_type;
             describe(
                 source,
-                &sources,
+                &summaries,
+                options.encoders,
                 &mut headers,
                 &packets,
                 doc_type,
@@ -796,22 +799,24 @@ fn aac_frame_ns(header: &Track) -> Option<u64> {
 /// The source's tags, chapters and flags as the pinned FFmpeg copies them, and
 /// how many tags and chapters did not fit. A stream's title is its track's
 /// name, and each track states its own end. Where that is not known, a
-/// source's `DURATION` stays.
+/// source's `DURATION` stays. A replaced stream has no `ENCODER` of the source.
 fn describe(
     source: &SourceMetadata,
-    sources: &[usize],
+    outputs: &[OutputTrack],
+    encoders: &[(usize, String)],
     headers: &mut [Track],
     packets: &[Packet],
     doc_type: DocType,
     limits: &coreav_mkv::Limits,
 ) -> Result<(Metadata, usize), Error> {
-    set_flags(source, sources, headers);
+    set_flags(source, outputs, headers);
     let (chapters, titles_left_out) =
         fitting_chapters(&source.chapters, doc_type, limits.max_element_bytes);
     let chapters_left_out = source.chapters.len().saturating_sub(chapters.len());
-    let streams = sources
-        .iter()
-        .map(|&index| source.streams.get(index).map_or(&[][..], |s| &s.tags));
+    let streams = outputs.iter().map(|output| {
+        let stream = source.streams.get(output.stream_index);
+        stream.map_or(&[][..], |s| &s.tags)
+    });
     let sections: Vec<_> = std::iter::once(&source.tags[..])
         .chain(streams)
         .map(Section::whole)
@@ -841,17 +846,30 @@ fn describe(
     let mut ends = vec![0; headers.len()];
     for packet in packets {
         let track = packet.track;
-        let delay = headers.get(track).ok_or_else(overflow)?.codec_delay_ns;
+        let header = headers.get(track).ok_or_else(overflow)?;
+        let (delay, default) = (header.codec_delay_ns, header.default_duration_ns);
         let last = lasts.get_mut(track).ok_or_else(overflow)?;
-        *last = (*last).max(Some((packet.pts_ns, packet.duration_ns)));
-        let shown = i128::from(packet.duration_ns.unwrap_or(0))
+        let duration = packet.duration_ns.or(default);
+        *last = (*last).max(Some((packet.pts_ns, duration)));
+        let shown = i128::from(duration.unwrap_or(0))
             - i128::from(packet.discard_padding_ns.unwrap_or(0).max(0));
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    let tracks = sections.iter().skip(1).zip(kept.by_ref());
-    for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
+    let tracks = sections.iter().skip(1).zip(kept.by_ref()).zip(outputs);
+    for (index, (header, ((source, kept), output))) in headers.iter_mut().zip(tracks).enumerate() {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
+        if output.replaced {
+            left_out.push("ENCODER");
+            let mut encoders = encoders.iter();
+            let encoder = encoders.find(|(stream, _)| *stream == output.stream_index);
+            out.extend(encoder.map(|(_, encoder)| Tag {
+                target: Target::Track(index),
+                name: "ENCODER".to_owned(),
+                language: None,
+                value: encoder.clone(),
+            }));
+        }
         let mut duration = None;
         if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
             let end = u64::try_from((end + 500_000) / 1_000_000).map_err(|_| overflow())?;
@@ -908,9 +926,9 @@ fn describe(
 
 /// The flags of each track. Of several tracks of a kind, the first is the
 /// default where the source names none, as in the pinned FFmpeg.
-fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) {
-    for (header, &index) in headers.iter_mut().zip(sources) {
-        if let Some(stream) = source.streams.get(index) {
+fn set_flags(source: &SourceMetadata, outputs: &[OutputTrack], headers: &mut [Track]) {
+    for (header, output) in headers.iter_mut().zip(outputs) {
+        if let Some(stream) = source.streams.get(output.stream_index) {
             header.flags = stream.flags;
         }
     }

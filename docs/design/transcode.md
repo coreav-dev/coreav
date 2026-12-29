@@ -1319,10 +1319,10 @@ MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.
 An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
 with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
-Matroska title made the first read fail. A copy to WebM or Matroska does so for
-a tag, not for a title, which stays refused over 1 MiB. Every other output plans
-without the long tags: it could not keep them, and would refuse the command for
-them.
+Matroska title made the first read fail. A copy to WebM or Matroska and a video
+encode to Matroska do so for a tag, not for a title, which stays refused over
+1 MiB. Every other output plans without the long tags: it could not keep them,
+and would refuse the command for them.
 `coreav ffprobe` reads the sections it prints with this limit: see "Long tags" in
 [compat-cli.md](compat-cli.md).
 
@@ -1344,9 +1344,10 @@ them.
 - The elements in long Matroska tags count towards `max_elements` too. When
   that ends the second read, the first one's report is used, without the long
   tags.
-- Past the limit, Ogg and MP3 output and a Matroska copy leave the tag out, and
-  an encode to WebM or Matroska is refused. For a copy the limit counts what the
-  output holds: see [mkv-write.md](mkv-write.md).
+- Past the limit, Ogg and MP3 output, a Matroska copy and a video encode to
+  Matroska leave the tag out, and an audio encode to WebM or Matroska is
+  refused. For a copy and a video encode the limit counts what the output
+  holds: see [mkv-write.md](mkv-write.md).
 - The Matroska reader cannot leave out a title. A command that cannot read one
   is refused: past the limit for these four outputs, over 1 MiB for the others.
 

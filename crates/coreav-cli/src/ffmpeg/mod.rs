@@ -285,7 +285,7 @@ pub struct TranscodeJob {
     pub pace: Option<std::time::Duration>,
 }
 
-/// Printed when a copy lacks tags or chapters of its source.
+/// Printed when a Matroska output lacks tags or chapters of its source.
 const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
 
 /// Printed when a copy into MP4 or M4A has none of its source's chapters.
@@ -981,7 +981,8 @@ fn plan_and_write(
     let size = coreav_isobmff::Source::len(&mut file).map_err(WriteFailure::from)?;
     let name = probed.display().to_string();
     let mut probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
-    // The tags of a copy. A long tag can hide the one that a map selects by.
+    // The tags of a Matroska output. A long tag can hide the one that a map
+    // selects by.
     let mut long_tags = None;
     if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
         let copy = probed
@@ -998,6 +999,7 @@ fn plan_and_write(
         match large.map(|large| large.report) {
             Ok(large) if copies => long_tags = Some(large),
             Ok(large) if encodes_audio_alone(&command, &large) => probed = Ok(large),
+            Ok(large) if probed.is_ok() => long_tags = Some(large),
             Err(_) if copies => {
                 probed = crate::ffprobe::probe(&mut file, size, &name, force).map(|p| p.report);
             }
@@ -1101,6 +1103,7 @@ fn plan_and_write(
         return encode::write_inner(
             &command,
             report,
+            long_tags.as_ref(),
             transcode,
             encoder,
             strict_safe,
@@ -1234,7 +1237,7 @@ fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool
         Ok(report) => {
             report.tags_incomplete
                 && command.map_metadata == args::MapMetadata::Default
-                && (encodes_audio_alone(command, report) || copies_to_matroska(command, report))
+                && (muxer.matroska().is_some() || encodes_audio_alone(command, report))
         }
         Err(failure) => element_too_large(failure),
     }
@@ -1257,6 +1260,17 @@ fn copies_to_matroska(command: &Command, report: &Report) -> bool {
 /// What a copy that starts at `origin` keeps of the source beside its streams. The chapters move out
 /// of the report, which can hold 16 MiB of tags.
 fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
+    SourceMetadata {
+        chapters: std::mem::take(&mut report.chapters)
+            .into_iter()
+            .filter_map(|chapter| source_chapter(chapter, origin))
+            .collect(),
+        ..source_tags(report)
+    }
+}
+
+/// The tags of the source, and what its streams are for.
+fn source_tags(report: &Report) -> SourceMetadata {
     let streams = report.streams.iter().map(|stream| {
         let set = |name: &str| {
             let mut flags = stream.disposition.iter();
@@ -1283,10 +1297,7 @@ fn source_metadata(report: &mut Report, origin: Rational) -> SourceMetadata {
     SourceMetadata {
         streams: streams.collect(),
         tags: report.format_tags.clone(),
-        chapters: std::mem::take(&mut report.chapters)
-            .into_iter()
-            .filter_map(|chapter| source_chapter(chapter, origin))
-            .collect(),
+        chapters: Vec::new(),
     }
 }
 
@@ -3962,6 +3973,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                         .unwrap_or(coreav_mkv::DocType::Matroska),
                     streams: Some(streams.clone()),
                     metadata: Some(metadata),
+                    encoders: &[],
                     origin: *origin,
                     unknown_shape: false,
                 },
