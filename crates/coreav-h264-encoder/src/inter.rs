@@ -2336,8 +2336,8 @@ impl Search<'_> {
     /// direct prediction, then a 16x16 partition from list 0, list 1 or both
     /// and, when that leaves a large SATD, two 16x8 or 8x16 partitions, ranked
     /// by SATD and header rate, with the best [`FINALISTS`] scored exactly.
-    /// B_Direct_16x16 is scored before them unless its SATD alone is above
-    /// the best of those estimates.
+    /// B_Direct_16x16 is scored before them unless its SATD, without what an
+    /// even change of brightness adds, is above the best of those estimates.
     pub(super) fn b_candidates(
         &self,
         slots: &mut Slots,
@@ -2376,7 +2376,11 @@ impl Search<'_> {
                 if best.inter.as_ref().is_some_and(|i| i.skip) && self.quiet(best)? {
                     return Ok(IntraScope::None);
                 }
-                direct_satd = Some(luma.satd(self.decision.source, 0, 0, 16)?);
+                let source = self.decision.source;
+                // An even change of brightness adds half its sum to the SATD, but
+                // is coded as DC levels alone.
+                let even = u64::from(luma.sum().abs_diff(source.sum()) / 2);
+                direct_satd = Some(luma.satd(source, 0, 0, 16)?.saturating_sub(even));
             }
         }
         let whole = Part {
@@ -3716,6 +3720,28 @@ mod tests {
             *trial = (count, best.direct && !best.skip);
         }
         assert_eq!(trials, [(4, true), (3, false)]);
+    }
+
+    #[test]
+    fn an_even_change_of_brightness_does_not_leave_out_the_direct_prediction() {
+        let noisy = planes(|x, y| (30 + 2 * x + (x * 7 + y * 13 + x * y * 5) % 17) as u8);
+        let lists: Refs<'_> = [&[&noisy], &[&noisy]];
+        let still = Inter::b(Layout::Whole, &[(motion::BI, Mv::default(), Mv::default())]).unwrap();
+        let mut source = Tile::empty();
+        let mut csources = [Tile::empty(), Tile::empty()];
+        predict_inter(
+            lists,
+            &still,
+            Some(&mut source),
+            Some(&mut csources),
+            (1, 1),
+        )
+        .unwrap();
+        for sample in &mut source.0 {
+            *sample += 30;
+        }
+        let (count, best) = scored(lists, &source, &csources);
+        assert_eq!((count, best.direct, best.skip), (4, true, false));
     }
 
     #[test]
