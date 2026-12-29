@@ -2109,7 +2109,8 @@ the pinned FFmpeg it doesn't compare the checksums of chunks.
 **Which files.** The name holds one `%d` or `%0Nd`; a longer number takes as
 many digits as it needs. The first file has the lowest number that exists from
 0 to 4, or from N to N + 4 with `-start_number N`. The first number without a
-file ends the video. `-r` before `-i` wins over `-framerate`, and without
+file ends the video. It is settled before the first file is read, so files
+that appear later are left out. `-r` before `-i` wins over `-framerate`, and without
 either it is 25 frames a second. All of this is as in the pinned FFmpeg.
 A file that itself has the pattern as its name is read as a video if it isn't
 a PNG file, so a video named like that stays native. FFmpeg takes such a name

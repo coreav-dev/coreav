@@ -174,6 +174,18 @@ fn write_files(
 ) -> Result<serde_json::Value, Stop> {
     let armed = interrupt::arm();
     let _armed = armed.map_err(|error| WriteFailure::Rejected(Failure::io(error)))?;
+    let written = encode_files(command, files, request);
+    if matches!(written, Err(Stop::Refused(_))) && interrupt::requested() {
+        return Err(Stop::Interrupted);
+    }
+    written
+}
+
+fn encode_files(
+    command: &Command,
+    files: PngFiles,
+    request: &transcode::Request,
+) -> Result<serde_json::Value, Stop> {
     let mut frames = Frames::find(command, files)?;
     let first = frames
         .open()?
@@ -252,6 +264,8 @@ impl<'a> Place<'a> {
 struct Frames {
     pattern: Pattern,
     number: u32,
+    /// The last number, settled before the first file is read.
+    last: u32,
     size: Option<(u32, u32)>,
     samples: std::io::Cursor<Vec<u8>>,
     /// Why a file ended the reading with an error.
@@ -259,7 +273,8 @@ struct Frames {
 }
 
 impl Frames {
-    /// Finds the first file.
+    /// Finds the first and the last file. As in FFmpeg, files that appear
+    /// later don't count.
     fn find(command: &Command, files: PngFiles) -> Result<Self, Refusal> {
         let named = Path::new(&command.input).file_name();
         let pattern = named
@@ -271,13 +286,18 @@ impl Frames {
         let mut frames = Self {
             pattern,
             number: files.start,
+            last: files.start,
             size: None,
             samples: std::io::Cursor::default(),
             refused: None,
         };
         for number in (files.start..).take(FIRST_NUMBERS) {
-            frames.number = number;
-            if std::fs::metadata(frames.path()).is_ok() {
+            if frames.exists(number) {
+                frames.number = number;
+                frames.last = (number..)
+                    .take_while(|number| frames.exists(*number))
+                    .last()
+                    .unwrap_or(number);
                 return Ok(frames);
             }
         }
@@ -286,13 +306,20 @@ impl Frames {
         ))
     }
 
-    fn path(&self) -> String {
-        self.pattern.name(self.number as usize)
+    fn path(&self, number: u32) -> String {
+        self.pattern.name(number as usize)
     }
 
-    /// The next file, or nothing at the first number without one.
+    fn exists(&self, number: u32) -> bool {
+        std::fs::metadata(self.path(number)).is_ok()
+    }
+
+    /// The next file, or nothing after the last one or when it is gone.
     fn open(&mut self) -> Result<Option<PngImage>, Refusal> {
-        let path = self.path();
+        if self.number > self.last {
+            return Ok(None);
+        }
+        let path = self.path(self.number);
         let found = match std::fs::metadata(&path) {
             Ok(found) => found,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -328,6 +355,7 @@ impl Read for Frames {
         match next {
             Ok(Some(samples)) => self.samples = std::io::Cursor::new(samples),
             Ok(None) => return Ok(0),
+            Err(_) if interrupt::requested() => return Ok(0),
             Err(refusal) => {
                 self.refused = Some(refusal);
                 return Err(ErrorKind::InvalidData.into());

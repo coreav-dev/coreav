@@ -783,19 +783,14 @@ fn png_files_that_are_not_native_give_the_pinned_ffmpegs_file() {
     }
 }
 
-/// The encoder reads nothing for a second, so only the first files are read
-/// before the signal comes.
-#[test]
-fn a_signal_ends_png_files_with_a_whole_file() {
-    let fixture = Fixture::new("png-files-signal");
-    let dir = &fixture.0;
+/// Encodes 100 numbered PNG files of one picture. The encoder reads nothing
+/// for a second, so only the first of them are read when this returns.
+fn slow_encode(dir: &Path) -> Child {
     png_files(dir, &["-pix_fmt", "rgb24"], 1, 1, "a-%d.png");
-    for number in 2..=100 {
-        std::fs::hard_link(dir.join("a-1.png"), dir.join(format!("a-{number}.png"))).unwrap();
-    }
+    link(dir, 2..=100);
     let program = test_oracle::require().ffmpeg().display().to_string();
     let encoder = script(dir, "encoder", &format!("sleep 1; exec '{program}' \"$@\""));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+    let child = Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args(["ffmpeg", "-y", "-i", "a-%d.png"])
         .args(ENCODE)
         .arg("out.mp4")
@@ -810,9 +805,35 @@ fn a_signal_ends_png_files_with_a_whole_file() {
         .unwrap();
     until(|| !temporaries(dir).is_empty());
     std::thread::sleep(Duration::from_millis(300));
+    child
+}
+
+fn link(dir: &Path, numbers: std::ops::RangeInclusive<usize>) {
+    for number in numbers {
+        std::fs::hard_link(dir.join("a-1.png"), dir.join(format!("a-{number}.png"))).unwrap();
+    }
+}
+
+#[test]
+fn a_signal_ends_png_files_with_a_whole_file() {
+    let fixture = Fixture::new("png-files-signal");
+    let dir = &fixture.0;
+    let mut child = slow_encode(dir);
     signal(&child, "-INT");
     assert_eq!(ended(&mut child), Some(255));
     let frames = samples(dir, "out.mp4").len() / (FRAME / 2);
     assert!((1..100).contains(&frames), "{frames}");
     assert_eq!(temporaries(dir), [""; 0]);
+}
+
+/// FFmpeg looks for the last number once, when it opens the input.
+#[test]
+fn png_files_that_appear_later_are_left_out() {
+    let fixture = Fixture::new("png-files-later");
+    let dir = &fixture.0;
+    let mut child = slow_encode(dir);
+    link(dir, 101..=150);
+    std::fs::write(dir.join("a-151.png"), "half a file").unwrap();
+    assert_eq!(ended(&mut child), Some(0));
+    assert_eq!(samples(dir, "out.mp4").len() / (FRAME / 2), 100);
 }
