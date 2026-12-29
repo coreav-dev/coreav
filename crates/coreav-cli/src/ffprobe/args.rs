@@ -79,10 +79,10 @@ pub struct Interval {
 /// The end of an interval.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum IntervalEnd {
-    /// An absolute time in seconds.
-    At(f64),
-    /// A duration after the start.
-    After(f64),
+    /// An absolute time in microseconds.
+    At(i64),
+    /// A duration after the start, in microseconds.
+    After(i64),
     /// A number of packets after the start (`+#N`).
     Packets(u64),
 }
@@ -718,6 +718,17 @@ fn parse_time(text: &str) -> Option<f64> {
         .then_some(if negative { -seconds } else { seconds })
 }
 
+/// [`parse_time`] in microseconds, without the digits past the sixth after the
+/// point: `ffprobe` drops them.
+fn parse_micros(text: &str) -> Option<i64> {
+    let end = text.find('.').map_or(text.len(), |point| point + 7);
+    let kept = text
+        .get(..end)
+        .filter(|_| !text.contains(['e', 'E']))
+        .unwrap_or(text);
+    parse_time(kept).map(super::micros)
+}
+
 /// `-read_intervals INTERVAL[,INTERVAL...]`, each
 /// `[START|+START_OFFSET][%[END|+END_OFFSET|+#PACKETS]]`.
 fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
@@ -746,7 +757,7 @@ fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
             Some(e) => Some(if let Some(n) = e.strip_prefix("+#") {
                 IntervalEnd::Packets(n.parse().map_err(|_| bad())?)
             } else if let Some(d) = e.strip_prefix('+') {
-                IntervalEnd::After(parse_time(d).ok_or_else(bad)?)
+                IntervalEnd::After(parse_micros(d).ok_or_else(bad)?)
             } else if e.starts_with('#') {
                 return Err(unsupported(
                     "-read_intervals",
@@ -756,7 +767,7 @@ fn parse_intervals(value: &str) -> Result<Vec<Interval>, Refusal> {
                     ),
                 ));
             } else {
-                IntervalEnd::At(parse_time(e).ok_or_else(bad)?)
+                IntervalEnd::At(parse_micros(e).ok_or_else(bad)?)
             }),
         };
         // A start needs a seek, which is not emulated: `ffprobe` seeks to

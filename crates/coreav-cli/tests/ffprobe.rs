@@ -739,7 +739,9 @@ fn reading_stops_at_the_first_packet_at_the_end_of_an_interval() {
     let path = movie("ffprobe-interval-end.mp4");
     for (interval, pts) in [
         ("%+0.04", "0"),
+        ("%+0.0400009", "0"),
         ("%+0.040001", "0 512"),
+        ("%00:00.0400009", "0"),
         ("%0.08", "0 512"),
         ("%+0.08", "0 512"),
         ("%+0.1", "0 512 1024"),

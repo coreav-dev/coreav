@@ -283,12 +283,6 @@ pub struct Track {
     /// that has samples, once [`Movie::scan_fragments`] has read the
     /// fragments; `None` before, or when that fragment has no `tfdt`.
     pub fragment_start: Option<i64>,
-    /// The latest time at which the samples of the movie box or of one of the
-    /// fragments end decoding, in media ticks, once [`Movie::scan_fragments`]
-    /// has read the fragments. A fragment starts at its `tfdt`, else where the
-    /// one before ends, so gaps and overlaps between fragments count as they
-    /// are; `None` before, or when a time overflows.
-    pub decode_end: Option<i64>,
     /// Matched byte and duration totals of the track's first fragment with
     /// samples, once [`Movie::scan_fragments`] has read the fragments;
     /// `None` before, without fragments, or when they cannot be counted.
@@ -709,6 +703,9 @@ pub struct Movie {
     /// read while it was in memory.
     pub(crate) inflated_gapless: Option<Option<ItunesGapless>>,
     pub(crate) first_fragment: Option<u64>,
+    /// For each track, once the fragments are scanned: where the last of them
+    /// ends decoding, and the latest end.
+    pub(crate) fragment_ends: Vec<Option<(i64, i64)>>,
     pub(crate) file_len: u64,
     /// Fragment defaults of every track, dropped ones included.
     pub(crate) all_trex: Vec<Trex>,
@@ -729,6 +726,17 @@ impl Movie {
     /// Its header durations then describe only the movie box samples.
     pub fn has_fragments(&self) -> bool {
         self.fragmented && self.first_fragment.is_some()
+    }
+
+    /// For each of [`Movie::tracks`], once [`Movie::scan_fragments`] has read
+    /// the fragments, the latest time at which the samples of the movie box or
+    /// of one of the fragments end decoding, in media ticks. A fragment starts
+    /// at its `tfdt`, else where the one before ends, so gaps and overlaps
+    /// between fragments count as they are. Empty before; `None` when a time
+    /// overflows.
+    pub fn decode_ends(&self) -> impl Iterator<Item = Option<i64>> + '_ {
+        let ends = self.fragment_ends.iter();
+        ends.map(|end| end.map(|(_, latest)| latest))
     }
 
     /// Offset of the first movie fragment's `moof` box, when the movie has
@@ -1284,7 +1292,7 @@ impl Movie {
             stream.fragment_first_offset = first_offset;
             stream.fragment_start = start.1;
         }
-        for ((((((track, (duration, samples)), sum), first_offset), start), first_sum), end) in self
+        for (((((track, (duration, samples)), sum), first_offset), start), first_sum) in self
             .tracks
             .iter_mut()
             .zip(totals)
@@ -1292,12 +1300,10 @@ impl Movie {
             .zip(first_offsets)
             .zip(starts)
             .zip(first_totals)
-            .zip(ends)
         {
             track.fragment_first_offset = first_offset;
             track.first_fragment_totals = first_sum;
             track.fragment_start = start.1;
-            track.decode_end = end.map(|(_, latest)| latest);
             track.sample_bytes = match (track.stsz_bytes, sum) {
                 (Some(stsz), Some(fragments)) => Some(
                     stsz.checked_add(fragments)
@@ -1315,6 +1321,7 @@ impl Movie {
             // the scan, which for a fragmented movie is unknown.
             finish_duration(track, self.timescale, true, !track.external_data, planning)?;
         }
+        self.fragment_ends = ends;
         Ok(())
     }
 }
@@ -1905,6 +1912,7 @@ fn parse_moov<S: Source>(
         compressed: false,
         inflated_gapless: None,
         first_fragment: None,
+        fragment_ends: Vec::new(),
         file_len: 0,
         all_trex: trex,
         tag_boxes,
@@ -2374,7 +2382,6 @@ fn parse_trak<S: Source>(
         sample_count: parts.tables.sample_count(),
         fragment_samples: 0,
         fragment_start: None,
-        decode_end: None,
         first_fragment_totals: None,
         external_data,
         tables_valid: problem.is_none(),

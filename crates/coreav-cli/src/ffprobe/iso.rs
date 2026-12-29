@@ -2486,10 +2486,10 @@ fn hdr_boxes(entry_boxes: &[coreav_isobmff::CodecConfig]) -> Option<Vec<SideData
 /// How long a track of a movie with fragments lasts: to the latest decode time
 /// at which its movie box's samples or one of its fragments end, whatever its
 /// edit list. Gaps between fragments count, as Chromium's recordings have them.
-fn whole_duration(track: &Track) -> Option<i64> {
-    track
-        .decode_end
-        .filter(|end| *end > 0 && track.sample_duration > 0)
+fn whole_duration(movie: &Movie, track: &Track) -> Option<i64> {
+    let mut tracks = movie.tracks.iter().zip(movie.decode_ends());
+    let (_, end) = tracks.find(|(t, _)| t.stream_index == track.stream_index)?;
+    end.filter(|end| *end > 0 && track.sample_duration > 0)
 }
 
 /// A track's own duration in its ticks, as `ffprobe` reads it: without
@@ -2508,7 +2508,7 @@ fn media_duration(movie: &Movie, track: &Track) -> Option<i64> {
         (coreav_isobmff::EditList::None, Some(samples)) if !movie.has_fragments() => {
             Some(header.map_or(samples, |h| h.min(samples)))
         }
-        (coreav_isobmff::EditList::None, Some(_)) => whole_duration(track),
+        (coreav_isobmff::EditList::None, Some(_)) => whole_duration(movie, track),
         (_, Some(samples)) if !movie.has_fragments() && movie.timescale > 0 => {
             let den = edit_timescale(movie);
             let listed = track.edits.iter().try_fold(0u128, |sum, edit| {
@@ -3074,7 +3074,11 @@ fn printed_spans<S: Source>(
     if !movie.has_fragments() || !movie.tracks.iter().all(known) {
         return Ok([spans.to_vec(), spans.to_vec()]);
     }
-    let whole: Vec<_> = movie.tracks.iter().map(whole_duration).collect();
+    let whole: Vec<_> = movie
+        .tracks
+        .iter()
+        .map(|track| whole_duration(movie, track))
+        .collect();
     let mut opened = whole.clone();
     if !movie.segment_indexes.is_empty() {
         let indexed = match indexed_durations(movie, source, limits) {

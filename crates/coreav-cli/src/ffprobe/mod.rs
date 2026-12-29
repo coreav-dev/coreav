@@ -794,8 +794,8 @@ struct Counts {
     frames: Vec<Option<u64>>,
 }
 
-/// Seconds in microseconds, the unit in which `ffprobe` compares an interval's
-/// end: 1.44 s and one second later is 2.44 s there.
+/// Seconds in microseconds, to the nearest: the unit in which `ffprobe`
+/// compares an interval's end.
 fn micros(seconds: f64) -> i64 {
     (seconds * 1e6).round() as i64
 }
@@ -829,9 +829,9 @@ impl IntervalState {
         let past = match interval.end {
             None => true,
             Some(IntervalEnd::Packets(n)) => self.read >= n,
-            Some(IntervalEnd::At(end)) => time.is_some_and(|t| t >= micros(end)),
+            Some(IntervalEnd::At(end)) => time.is_some_and(|t| t >= end),
             Some(IntervalEnd::After(d)) => match (self.start, time) {
-                (Some(first), Some(t)) => t >= first.saturating_add(micros(d)),
+                (Some(first), Some(t)) => t >= first.saturating_add(d),
                 _ => false,
             },
         };
