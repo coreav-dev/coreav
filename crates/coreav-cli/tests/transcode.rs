@@ -2722,7 +2722,10 @@ fn ffmpeg_bit_rates_give_the_pinned_ffmpegs_pictures() {
 /// The source's rate is told only where it brings an encode closer to FFmpeg's.
 /// FFmpeg finds the rate of uneven frames itself, here another one than
 /// `coreav ffprobe` states. And with a first frame before the start, which
-/// FFmpeg leaves out, x264 keeps the times.
+/// FFmpeg leaves out, x264 keeps the times. Above 210 frames a second x264 also
+/// keeps them where a long last frame makes FFmpeg state the average rate, and
+/// FFmpeg as the encoder where a late frame makes it find another rate. The
+/// level is then the same.
 #[cfg(any(feature = "native-h264", feature = "ffmpeg-fallback"))]
 #[test]
 fn uneven_frames_are_told_a_rate_only_where_it_helps() {
@@ -2783,6 +2786,18 @@ fn uneven_frames_are_told_a_rate_only_where_it_helps() {
     let options = ["-crf", "18", "-preset", "superfast"];
     let (found, expected) = encodes(before, "12", &options, &tools.x264);
     assert_ne!(found.0, expected.0);
+    let level = |fields: &[String]| {
+        let mut lines = fields.iter().filter(|line| line.contains("level_idc"));
+        lines.next().unwrap().clone()
+    };
+    let (found, expected) = encodes("N*90000/240", "4", &[], &tools.x264);
+    assert_ne!(found.0, expected.0);
+    assert_eq!(level(&found.0), level(&expected.0));
+    let late = "N*300+100*eq(N,23)";
+    let (found, expected) = encodes(late, "24", &[], &dir.join("no-x264-program"));
+    assert_eq!(level(&found.0), level(&expected.0));
+    let (found, expected) = encodes("round(N*90000/11)", "5", &[], &tools.x264);
+    assert!(found == expected, "{:?} {:?}", found.0, expected.0);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

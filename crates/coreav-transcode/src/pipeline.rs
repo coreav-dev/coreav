@@ -2260,7 +2260,10 @@ impl Run<'_> {
     /// frames keep their times where the rate can get the encode further from
     /// FFmpeg's: in a clip so short that the rate `coreav ffprobe` states can
     /// be another one than FFmpeg finds, and with x264 where the first frame
-    /// lies before the start, a frame that FFmpeg leaves out.
+    /// lies before the start, a frame that FFmpeg leaves out. Above 210 frames
+    /// a second FFmpeg can state another rate than the one its `ffprobe` prints:
+    /// the average, when that is below 70, and a far higher one where a frame is
+    /// off its place.
     fn states(&self, rate: FrameRate) -> bool {
         const SHORT: usize = 8;
         let time_base = self.video.time_base;
@@ -2277,8 +2280,14 @@ impl Run<'_> {
             self.program,
             H264Program::External(EncoderProgram::Ffmpeg(_))
         );
-        (ffmpeg || !early)
-            && (self.presented.times.len() >= SHORT || self.presented.is_even(rate, time_base))
+        let even = self.presented.is_even(rate, time_base);
+        let above = |rate: FrameRate, limit| u64::from(rate.num) > u64::from(rate.den) * limit;
+        let kept = if ffmpeg {
+            above(rate, 210) && !even
+        } else {
+            early || above(rate, 210) && !above(self.frame_rate, 70)
+        };
+        !kept && (even || self.presented.times.len() >= SHORT)
     }
 
     fn finish(self) -> Result<CompletedVideo, Error> {

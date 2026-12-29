@@ -1782,12 +1782,20 @@ sets, changes the commands:
   libx264 never sets it. The reader clears the bit and keeps every other one;
   an SPS that cannot be read is an encoder error.
 - FFmpeg gets the same rate (`-r` before the input), as for HLS.
-- Without `-b:v`, two kinds of source keep their times. One is a clip of fewer
-  than eight frames of which one is more than a tick from its place: FFmpeg can
-  find another rate for it than `coreav ffprobe`. The other, with the x264
-  program, is a source whose first frame lies before the start. FFmpeg leaves
-  that frame out and CoreAV encodes it, and with the rate the size of uneven
-  frames then got further from FFmpeg's.
+- Without `-b:v`, some sources keep their times, because the rate would get
+  the encode further from FFmpeg's:
+  - a clip of fewer than eight frames of which one is more than a tick from its
+    place, for which FFmpeg can find another rate than `coreav ffprobe`;
+  - with the x264 program, a source whose first frame lies before the start.
+    FFmpeg leaves that frame out and CoreAV encodes it, and with the rate the
+    size of uneven frames then got further from FFmpeg's;
+  - with the x264 program, a source above 210 frames a second whose average
+    rate is 70 or less, as with a long last frame. FFmpeg states the average
+    for it. Up to 210, or with a higher average, it states the rate that its
+    `ffprobe` prints as `r_frame_rate` (black box);
+  - with FFmpeg as the encoder, a source above 210 frames a second with a frame
+    more than a tick from its place. FFmpeg can find a far higher rate for it:
+    one late frame among 24 at 500 a second gave level 6.2, not 3.2.
 - With `-b:v`, FFmpeg gets `-flags:v +global_header`, and `-bsf:v
   dump_extra=freq=keyframe` puts the parameter sets back into its raw stream.
 
@@ -1798,12 +1806,14 @@ pictures also are for frames left out of an even grid. An evenly spaced source
 differs only where `coreav ffprobe` states another rate than FFmpeg finds, as
 for some MP4 files that count 7.3 frames a second in milliseconds.
 
-**Known limit:** with the x264 program, a clip of two or three frames at 213 or
-more frames a second can state a level further from FFmpeg's than without the
-rate. FFmpeg takes the average rate for it, which the length of the last frame
-makes much lower. Two frames 2 ms apart got level 3.2 where FFmpeg states 2.1
-and x264 alone 1.3. This was so for 21 of 1,189 random short clips; their
-pictures and sizes don't change.
+**Known limit:** the rate can still get the size of an uneven encode further
+from FFmpeg's. With FFmpeg as the encoder this was so for 54 of 1,477 encodes
+of eight frames or more whose first frame lies before the start, by 116 bytes
+in the median and at most 1.5% of the file. FFmpeg leaves that frame out. The
+header is FFmpeg's more often. With the x264 program it was one of 1,494
+encodes of mostly uneven frames: 16 frames at 30 a second with one late frame, for which FFmpeg states
+120. It has 10,133 bytes where FFmpeg writes 10,025, and 10,029 without the
+rate.
 
 **Known limit:** with FFmpeg as the encoder, frames whose times jitter or have
 random gaps mostly get other pictures than FFmpeg's. Of 70 such encodes from
