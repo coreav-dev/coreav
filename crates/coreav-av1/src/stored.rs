@@ -35,15 +35,21 @@ pub(crate) struct Saved {
 /// `buffers` once nothing reads it.
 #[derive(Debug)]
 pub(crate) struct Final {
+    /// Dropped before `back`, which then holds the only reference.
     samples: SharedFrame,
-    buffers: Option<Arc<Buffers>>,
+    _back: GiveBack,
 }
+
+/// Gives the samples to the buffers when it is dropped.
+#[derive(Debug)]
+struct GiveBack(Option<(SharedFrame, Arc<Buffers>)>);
 
 impl Final {
     pub(crate) fn frame(samples: SharedFrame, buffers: Option<&Arc<Buffers>>) -> Final {
+        let back = buffers.map(|buffers| (samples.clone(), Arc::clone(buffers)));
         Final {
             samples,
-            buffers: buffers.cloned(),
+            _back: GiveBack(back),
         }
     }
 }
@@ -56,10 +62,10 @@ impl Deref for Final {
     }
 }
 
-impl Drop for Final {
+impl Drop for GiveBack {
     fn drop(&mut self) {
-        if let Some(buffers) = &self.buffers {
-            buffers.give_back(self.samples.clone());
+        if let Some((samples, buffers)) = self.0.take() {
+            buffers.give_back(samples);
         }
     }
 }
@@ -216,11 +222,10 @@ impl Stored {
         self.changed.notify_all();
     }
 
-    /// The frame is parsed.
+    /// The frame, which a slot holds, is parsed.
     pub(crate) fn save(&self, saved: Saved) {
-        if self.referenced {
-            self.update(|p| p.saved = Some(Arc::new(saved)));
-        }
+        debug_assert!(self.referenced);
+        self.update(|p| p.saved = Some(Arc::new(saved)));
     }
 
     /// Gives later frames `samples`, whose rows [`Stored::publish`] says are
@@ -389,6 +394,34 @@ mod tests {
             ended(Samples::Eight(frame(other)), &buffers);
             next(&buffers, SIZES);
         }
+    }
+
+    /// Another thread may take a frame at once: nothing of the one that gave
+    /// it holds the samples by then.
+    #[test]
+    fn a_frame_given_back_can_be_written_at_once() {
+        let buffers = Arc::<Buffers>::default();
+        buffers.set_limit(1 << 20);
+        let sizes = [(64, 1), (0, 0), (0, 0)];
+        let (give, given) = std::sync::mpsc::channel::<Final>();
+        std::thread::scope(|scope| {
+            scope.spawn(|| given.into_iter().for_each(drop));
+            let mut samples = Samples::Eight(frame(sizes));
+            for _ in 0..if cfg!(miri) { 20 } else { 20_000 } {
+                let at = address(&samples);
+                give.send(Final::frame(samples.finish(), Some(&buffers)))
+                    .unwrap();
+                let idle = loop {
+                    match buffers.take_frame() {
+                        Some(idle) => break idle,
+                        None => std::hint::spin_loop(),
+                    }
+                };
+                samples = Planes::<u8>::zeroed(Some(idle), sizes).unwrap();
+                assert_eq!(address(&samples), at);
+            }
+            drop(give);
+        });
     }
 
     #[test]
