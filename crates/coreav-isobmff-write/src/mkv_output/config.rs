@@ -145,8 +145,8 @@ fn angle(y: i64, x: i64) -> f64 {
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) fn matrix([yaw, pitch, roll]: [f64; 3]) -> Option<[i32; 9]> {
     let mirrored = yaw.abs() == 180.0;
-    // Not a number and infinity fail the last comparison.
-    if pitch != 0.0 || !(mirrored || yaw == 0.0) || !(roll.abs() < 1e9) {
+    let stated = roll.is_finite() && roll.abs() < 1e9;
+    if pitch != 0.0 || !(mirrored || yaw == 0.0) || !stated {
         return None;
     }
     let (sin, cos) = sin_cos(roll * core::f64::consts::PI / 180.0);
