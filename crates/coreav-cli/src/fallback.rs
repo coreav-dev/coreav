@@ -408,7 +408,8 @@ pub fn numbered_images(input: &str) -> bool {
         rest.trim_start_matches(|c: char| c.is_ascii_digit())
             .starts_with('d')
     });
-    numbered && !Path::new(input).exists()
+    let path = input.strip_prefix("file:").unwrap_or(input);
+    numbered && !Path::new(path).exists()
 }
 
 /// Whether `exec` may replace this process. Just before, `std` gives

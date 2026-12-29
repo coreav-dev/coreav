@@ -1519,8 +1519,22 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
     let second = ["ffmpeg", "-y", "-i", &movie, "-i", &path("a.avi")];
     let second = [&second[..], &["-c", "copy", written]].concat();
     assert_eq!(coreav(&second, &[stand_in()], &[]).code, 7);
-    for name in ["frame%03d.png", "frame%d.png"] {
-        let input = path(name);
+    // Raw audio is the output for which CoreAV reads a pipe itself.
+    let piped = ["ffmpeg", "-i", "-", "-vn", "-f", "s16le", "-"];
+    let list = "#EXTM3U\n#EXTINF:1,\na.ts\n";
+    let run = run(Path::new(bin()), &piped, &[stand_in()], &[], list);
+    assert_eq!(run.code, 7, "{}", run.stderr);
+    assert!(run.stdout.contains(list), "{}", run.stdout);
+    for name in [
+        "frame%03d.png",
+        "frame%d.png",
+        "file:frame%d.png",
+        "100%%-%012d.png",
+    ] {
+        let input = match name.strip_prefix("file:") {
+            Some(name) => format!("file:{}", path(name)),
+            None => path(name),
+        };
         for args in [
             &["ffprobe", "-show_streams", &input][..],
             &["ffmpeg", "-y", "-i", &input, written],
@@ -1533,6 +1547,36 @@ fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
     let run = coreav(&["ffmpeg", "-y", "-i", &input, written], &[stand_in()], &[]);
     assert_eq!(run.code, 3, "{}", run.stderr);
     assert_eq!(std::fs::read(&output).unwrap(), b"kept");
+}
+
+/// FFmpeg would find the list already read.
+#[test]
+fn a_concat_list_from_a_pipe_is_not_handed_on_once_read() {
+    let work = tmp("piped-list");
+    let other = work.join("a.avi");
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let list = format!("file '{}'\n", other.display());
+    let file = work.join("list.txt");
+    std::fs::write(&file, &list).unwrap();
+    let pipe = work.join("list.pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let out = work.join("out.mp4");
+    for (input, code) in [(&file, 7), (&pipe, 1)] {
+        let writer = (code == 1).then(|| {
+            let (pipe, list) = (pipe.clone(), list.clone());
+            std::thread::spawn(move || std::fs::write(pipe, list).unwrap())
+        });
+        let input = input.to_str().unwrap();
+        let args = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", input];
+        let args = [&args[..], &["-c", "copy", out.to_str().unwrap()]].concat();
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{}", run.stderr);
+        assert!(!out.exists());
+        if let Some(writer) = writer {
+            writer.join().unwrap();
+        }
+    }
 }
 
 /// The stand-in never opens the pipe, so a tool that did would wait for a

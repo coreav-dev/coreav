@@ -1027,7 +1027,7 @@ status 4**, a status no other `coreav` command uses, so a script can tell
 "not supported here" from a failure. Rejected: reusing 1 (a rejected file)
 or 2 (a usage error), which would make a refusal look like a bad file or a
 typo. The other statuses keep their meaning in every `coreav` command: 1 the
-input was rejected (unrecognized or invalid; the
+input was rejected (invalid, in a format CoreAV reads; the
 message names the input, as `ffprobe`'s does), 2 a malformed command (a
 missing value, a second input, a value that does not parse; `ffprobe` also
 refuses those), 3 the input could not be read (missing, unreadable, a
@@ -1035,7 +1035,7 @@ failed remote read), 141 standard output closed by its reader. `ffprobe`
 itself exits 1 for all of 1 to 3; a script that tests for success sees the
 same answer.
 
-Recognized standalone MP3, FLAC and WAV inputs are unsupported containers, not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
+Inputs in a format that CoreAV does not read, such as AVI, FLV and standalone MP3, are not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
 
 Audio bitrate and quality expressions outside the native numeric grammar are passed unchanged to FFmpeg, whose exit status is preserved. Strict-safe mode refuses them with status 4 without attempting to validate FFmpeg's expression grammar.
 
@@ -1607,8 +1607,8 @@ runs the command as given ("Fallback to FFmpeg"). Each refusal
 leaves the files as they were, so FFmpeg finds them so: most come before
 any output is written, the ones found once the input is read included (an
 output that exists without `-y` or `-n`), and a join's come at its end,
-with the join written to a temporary file that is then removed. A file CoreAV
-rejects exits 1, a malformed command 2, an unreadable input 3.
+with the join written to a temporary file that is then removed. A damaged
+file that CoreAV rejects exits 1, a malformed command 2, an unreadable input 3.
 
 With `-n`, an output that exists is kept and the command exits 0, as
 FFmpeg's does, also when it is the input itself. FFmpeg looks only for a
