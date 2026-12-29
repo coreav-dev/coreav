@@ -58,7 +58,7 @@ use coreav_isobmff::metadata::{
     Timestamp, TrackMetadata,
 };
 use coreav_isobmff::{Error, FourCc, Limits, Movie, Source};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 /// What `ffprobe` prints of a file's metadata.
@@ -392,8 +392,9 @@ fn stream_group_count(meta: &Metadata) -> Option<usize> {
 #[derive(Default)]
 struct Dict {
     entries: Vec<(String, String)>,
-    /// Each key's position in `entries`.
-    positions: HashMap<String, usize>,
+    /// Each key's position in `entries`. Without a random order, the keys are
+    /// freed alike in every run, and so a command counts the same instructions.
+    positions: BTreeMap<String, usize>,
     incomplete: bool,
 }
 

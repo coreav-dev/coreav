@@ -1381,9 +1381,13 @@ pub(super) fn head<S: Source>(
     let decode_times = read.iter().map(|p| p.dts).collect();
     let packets = read.get(..START_PACKETS).unwrap_or(&read);
     let mut reorder = 0;
+    let mut latest = i64::MIN;
     for (i, p) in packets.iter().enumerate() {
-        let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
-        reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        if p.cts < latest {
+            let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
+            reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        }
+        latest = latest.max(p.cts);
     }
     Ok(Head {
         start: packets

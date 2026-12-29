@@ -3349,7 +3349,9 @@ fn is_chapter_track(stream: &Stream) -> bool {
             *key == name && matches!(value, Value::Str(value) if values.contains(&value.as_str()))
         })
     };
-    entry("codec_name", &["bin_data"]) && entry("codec_tag_string", &["text", "tx3g"])
+    stream.kind == StreamKind::Data
+        && entry("codec_name", &["bin_data"])
+        && entry("codec_tag_string", &["text", "tx3g"])
 }
 
 /// `selected` without the chapter tracks that an MP4 copy selects: the
