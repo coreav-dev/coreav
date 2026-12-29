@@ -1151,6 +1151,20 @@ class NativeCli(unittest.TestCase):
                 self.assertEqual(driver[1:5], [16, 16, '30', 3])
                 self.assertEqual(driver[-2:], ['true', 250])
 
+    def test_two_drivers_keep_their_reconstructions_apart(self):
+        def execute(argv):
+            if argv[0] == 'ffprobe':
+                return mock.Mock(stdout=cli.json.dumps(
+                    {'streams': [{'width': 16, 'height': 16, 'nb_read_packets': '1'}]}))
+            for path in argv[6:8] if argv[0] != 'ffmpeg' else argv[-1:]:
+                pathlib.Path(path).write_bytes(argv[0].encode() * 64)
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(cli, 'run', side_effect=execute):
+            output = pathlib.Path(directory) / 'out.mp4'
+            found = [cli.driver_stream(driver, 'ffmpeg', 'ffprobe', ['-i', 'in.mp4', '-qp', 28, output], output, {})[1]
+                     for driver in ('head', 'base')]
+            self.assertEqual([path.read_bytes() for path in found], [b'head' * 64, b'base' * 64])
+
     def test_rate_argument_and_cavlc_slice_count_follow_the_command_and_stream(self):
         self.assertEqual(cli.rate_argument(['-i', 'in', '-crf', 16, 'out']), 'crf:16')
         self.assertEqual(cli.rate_argument(['-i', 'in', '-qp', '28', 'out']), '28')
@@ -1187,9 +1201,9 @@ class NativeCli(unittest.TestCase):
                 self.assertEqual([(c[1], c[2], c[4], str(c[5])) for c in calls[::2]],
                                  [(18, 34, 4, str(identity / 'source.yuv'))] * 6
                                  + [(48, 32, 6, str(identity / 'noise.yuv'))] * 2
-                                 + [(64, 48, 8, str(identity / 'moving.yuv'))] * 2)
+                                 + [(64, 48, 16, str(identity / 'moving.yuv'))] * 2)
                 self.assertEqual((identity / 'noise.yuv').read_bytes(), cli.noise_pictures(48, 32, 6))
-                self.assertEqual((identity / 'moving.yuv').read_bytes(), cli.moving_pictures(64, 48, 8))
+                self.assertEqual((identity / 'moving.yuv').read_bytes(), cli.moving_pictures(64, 48, 16))
 
     def test_actual_base_comparison_reports_the_case_when_a_binary_fails(self):
         with mock.patch.object(cli, 'run', side_effect=ValueError('no encoder program')):

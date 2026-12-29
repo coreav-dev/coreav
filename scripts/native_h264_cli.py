@@ -598,7 +598,7 @@ def driver_stream(driver, ffmpeg, ffprobe, command, output, cache):
     width, height, frames = stream['width'], stream['height'], int(stream['nb_read_packets'])
     key = (driver, source, rate_argument(command), width, height, frames)
     if key not in cache:
-        prefix = output.with_name(f'{output.name}.driver-{len(cache)}')
+        prefix = output.with_name(f'driver-{hashlib.sha256(repr(key).encode()).hexdigest()[:16]}')
         raw = prefix.with_suffix('.source.yuv')
         run([ffmpeg, '-v', 'error', '-y', '-i', source, '-map', '0:v:0', '-an', '-fps_mode', 'passthrough',
              '-frames:v', frames, '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
@@ -678,7 +678,7 @@ def encoder_output_changed(candidate, baseline, root):
     root.mkdir()
     sequences = (('source', 18, 34, 4, crf.pictures(18, 34, 4), CONTAINER_QUALITIES),
                  ('noise', 48, 32, 6, noise_pictures(48, 32, 6), (('qp', 28), ('crf', 23))),
-                 ('moving', 64, 48, 8, moving_pictures(64, 48, 8), (('qp', 20), ('crf', 23))))
+                 ('moving', 64, 48, 16, moving_pictures(64, 48, 16), (('qp', 20), ('crf', 23))))
     changed = False
     for name, width, height, frames, pictures, qualities in sequences:
         raw = root / f'{name}.yuv'
