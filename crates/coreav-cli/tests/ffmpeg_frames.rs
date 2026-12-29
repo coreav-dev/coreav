@@ -2664,6 +2664,12 @@ fn check_seek(f: &Fixture, input: &str, seek: &str) {
         );
         let first = f.decode(&format!("{kind}/1.{kind}"), "rgb24");
         assert!(colours.starts_with(&first), "{input} {seek} {kind}");
+        let mut files = Vec::new();
+        for number in 1..=count {
+            files.extend(std::fs::read(images.join(format!("{number}.{kind}"))).unwrap());
+        }
+        let piped = coreav(&["-c:v", kind, "-f", "image2pipe", "-"]);
+        assert!(piped == files, "{input} {seek} {kind}");
     }
 }
 
@@ -3113,5 +3119,263 @@ fn raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback() {
         let reference = run(&[&["-i", &shown][..], &rgb, &["-"]].concat());
         assert_eq!(native.len(), reference.len());
         assert!(furthest(&native, &reference) <= COLOUR_ROUNDING, "{shown}");
+    }
+}
+
+#[test]
+fn images_to_a_pipe_are_the_pinned_ffmpegs() {
+    let Some(mut f) = fixture("image2pipe") else {
+        return;
+    };
+    let uneven = uneven_clips(&f).swap_remove(0);
+    for input in [f.input.clone(), uneven] {
+        f.input = input;
+        for encoder in ["png", "bmp"] {
+            for options in [&["-frames:v", "3"][..], &[], &["-ss", "0.5", "-t", "1"]] {
+                let listed = |bytes: &[u8]| {
+                    let path = f.dir.join("images.pipe");
+                    std::fs::write(&path, bytes).unwrap();
+                    let entries = "frame=width,height,pix_fmt,sample_aspect_ratio";
+                    let frames = checked(
+                        Command::new(f.oracle.ffprobe())
+                            .args(["-v", "error", "-f", &format!("{encoder}_pipe")])
+                            .args(["-show_entries", entries, "-of", "csv"])
+                            .arg(&path),
+                    );
+                    String::from_utf8(frames).unwrap()
+                };
+                let reference = checked(
+                    Command::new(f.oracle.ffmpeg())
+                        .args(["-v", "error", "-i"])
+                        .arg(&f.input)
+                        .args(options)
+                        .args(["-c:v", encoder, "-f", "image2pipe", "-"]),
+                );
+                let piped = f.success(
+                    &[options, &["-c:v", encoder, "-f", "image2pipe"]].concat(),
+                    "-",
+                );
+                assert_eq!(listed(&piped), listed(&reference), "{encoder} {options:?}");
+
+                f.success(options, &format!("same%d.{encoder}"));
+                let mut files = Vec::new();
+                for number in 1.. {
+                    let path = f.dir.join(format!("same{number}.{encoder}"));
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        break;
+                    };
+                    files.extend(bytes);
+                    std::fs::remove_file(path).unwrap();
+                }
+                assert!(piped == files, "{encoder} {options:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_image_pipe_is_whole_or_left_to_the_fallback() {
+    let Some(f) = fixture("image2pipe-long") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("color=gray:size=1920x1080:rate=25:duration=75")
+            .args(["-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&f.input),
+    );
+    // More than 4 GiB of decoded pictures.
+    let options = ["-t", "62", "-r", "1", "-c:v", "bmp", "-f", "image2pipe"];
+    let reference = checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(&f.input)
+            .args(options)
+            .arg("-"),
+    );
+    assert_eq!(f.success(&options, "-").len(), reference.len());
+    // Too many pixels for the time limit on a slow machine.
+    let output = f.coreav(&["-c:v", "bmp", "-f", "image2pipe"], "-");
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(4), "{message}");
+    assert!(message.contains("a video this long"), "{message}");
+    assert!(output.stdout.is_empty());
+}
+
+/// FFmpeg writes the whole pipe or nothing: its images must not follow ours.
+#[test]
+fn a_damaged_image_pipe_reaches_the_fallback_only_before_it_is_written() {
+    let Some(f) = fixture("image2pipe-damaged") else {
+        return;
+    };
+    // 7 MB of images, and 83 MB before the damage.
+    for (size, written) in [("320x192", false), ("1280x720", true)] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size={size}:rate=5:duration=8"))
+                .args(["-c:v", "libx264", "-g", "1", "-bf", "0"])
+                .args(["-preset", "ultrafast", "-pix_fmt", "yuv420p"])
+                .arg(&f.input),
+        );
+        let pipe = ["-c:v", "bmp", "-f", "image2pipe", "-"];
+        let run = |program: &mut Command| {
+            program
+                .args(["-v", "error", "-threads", "1", "-i"])
+                .arg(&f.input)
+                .args(pipe)
+                .output()
+                .unwrap()
+        };
+        let native = || {
+            run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .arg("ffmpeg")
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FALLBACK", f.oracle.ffmpeg()))
+        };
+        let whole = native().stdout;
+        let mut file = std::fs::read(&f.input).unwrap();
+        let data = file.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+        let end = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        file[data + (end - data) * 3 / 4..end].fill(0xff);
+        std::fs::write(&f.input, file).unwrap();
+        let output = native();
+        if written {
+            assert_eq!(output.status.code(), Some(1));
+            let (images, image) = (output.stdout, whole.len() / 40);
+            assert!(images.len() > 64 << 20 && images.len() < whole.len());
+            assert!(images.len() % image == 0 && images[..image] == whole[..image]);
+        } else {
+            let reference = run(&mut Command::new(f.oracle.ffmpeg()));
+            assert_eq!(output.status.code(), reference.status.code());
+            assert!(output.stdout == reference.stdout);
+        }
+    }
+}
+
+/// FFmpeg scales every picture to the size of the first one it decodes.
+#[test]
+fn an_image_pipe_with_a_size_change_has_the_pinned_ffmpegs_sizes() {
+    let Some(mut f) = fixture("image2pipe-sizes") else {
+        return;
+    };
+    let mut inputs = vec![("sizes.mp4", "libx264"), ("sizes.mkv", "libx264")];
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        inputs.extend([("sizes.webm", "libvpx-vp9"), ("vp9.mp4", "libvpx-vp9")]);
+    }
+    for (input, encoder) in inputs {
+        let run = |args: &[&str]| {
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y"])
+                    .args(args)
+                    .current_dir(&f.dir),
+            )
+        };
+        let mut list = String::new();
+        for (name, size) in [("a", "64x48"), ("b", "96x64")] {
+            let part = format!("{name}-{input}");
+            let source = format!("testsrc2=size={size}:rate=10:duration=1");
+            let source = ["-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p"];
+            run(&[&source[..], &["-c:v", encoder, "-threads", "1", &part]].concat());
+            list += &format!("file '{part}'\n");
+        }
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        run(&["-f", "concat", "-i", "list", "-c", "copy", input]);
+        f.input = f.dir.join(input);
+        for encoder in ["png", "bmp"] {
+            let pipe = ["-c:v", encoder, "-f", "image2pipe"];
+            check_left_to_ffmpeg(&f, &pipe);
+            let sizes = |program: &mut Command| {
+                let images = checked(
+                    program
+                        .args(["-v", "error", "-ss", "1.4", "-i"])
+                        .arg(&f.input)
+                        .args(pipe)
+                        .arg("-")
+                        .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+                );
+                let path = f.dir.join("images.pipe");
+                std::fs::write(&path, images).unwrap();
+                checked(
+                    Command::new(f.oracle.ffprobe())
+                        .args(["-v", "error", "-f", &format!("{encoder}_pipe")])
+                        .args(["-show_entries", "frame=width,height", "-of", "csv"])
+                        .arg(&path),
+                )
+            };
+            let native = sizes(Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"));
+            assert!(native.starts_with(b"frame,96,64\n"), "{input}");
+            let reference = sizes(&mut Command::new(f.oracle.ffmpeg()));
+            assert!(native == reference, "{input}");
+        }
+    }
+}
+
+/// Everything else FFmpeg can write to such a pipe still comes from it.
+#[test]
+fn image_pipes_outside_the_native_set_reach_the_pinned_ffmpeg() {
+    let Some(f) = fixture("image2pipe-fallback") else {
+        return;
+    };
+    let whole = std::fs::read(&f.input).unwrap();
+    let still = f.dir.join("still.png");
+    let damaged = f.dir.join("damaged.mp4");
+    let unknown = f.dir.join("unknown.gif");
+    for path in [&still, &unknown] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&f.input)
+                .args(["-frames:v", "1"])
+                .arg(path),
+        );
+    }
+    // The first picture is cut to nothing readable; its boxes stay whole.
+    let data = whole.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+    let mut bytes = whole;
+    bytes[data..data + 900].fill(0xff);
+    std::fs::write(&damaged, bytes).unwrap();
+    let audio = f.dir.join("audio.m4a");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-f", "lavfi", "-i"])
+            .args(["anullsrc=r=48000:cl=mono:d=1", "-c:a", "aac"])
+            .arg(&audio),
+    );
+    let png = &["-c:v", "png"][..];
+    for (input, codec) in [
+        (&f.input, &[][..]),
+        (&f.input, &["-c:v", "rawvideo"]),
+        (&f.input, &["-c:v", "png", "-update", "0"]),
+        (&f.input, &["-c:v", "png", "-vn"]),
+        (&f.input, &["-c:v", "png", "-ss", "100"]),
+        (&f.input, &["-c:v", "bmp", "-map", "0:v:1"]),
+        (&audio, &[]),
+        (&audio, &["-c:v", "rawvideo"]),
+        (&audio, &["-c:v", "copy"]),
+        (&audio, png),
+        (&still, png),
+        (&unknown, png),
+        (&damaged, png),
+    ] {
+        let run = |command: &mut Command| {
+            let output = command
+                .args(["-v", "error", "-i"])
+                .arg(input)
+                .args(codec)
+                .args(["-f", "image2pipe", "-"])
+                .output()
+                .unwrap();
+            (output.status.code(), output.stdout)
+        };
+        let reference = run(&mut Command::new(f.oracle.ffmpeg()));
+        let handed = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("ffmpeg")
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FALLBACK", f.oracle.ffmpeg()));
+        assert!(handed == reference, "{} {codec:?}", input.display());
     }
 }

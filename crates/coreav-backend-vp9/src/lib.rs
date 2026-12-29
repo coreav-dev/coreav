@@ -348,6 +348,12 @@ impl Decoder for NativeDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        if let Some(later) = self.deadline.checked_add(work()) {
+            self.deadline = later;
+        }
+    }
 }
 
 fn codec_error(error: coreav_vp9::Error) -> Error {

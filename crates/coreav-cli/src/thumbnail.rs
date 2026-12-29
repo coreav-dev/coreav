@@ -183,7 +183,7 @@ pub fn make<S: Source>(
         options.policy.allowlist = coreav_decode::DecodeAllowlist::new(&codecs);
     }
     options.policy.order = order(request.exact);
-    let decoders = backends(this, request.threads, false, request.strict_safe);
+    let decoders = backends(this, request.threads, false, false, request.strict_safe);
     let made = coreav_thumbnail::thumbnail(source, &options, &decoders.list())
         .map_err(|e| decoders.explain(failure(e)))?;
     let document = document(&made, request.at);
@@ -241,6 +241,7 @@ pub(crate) fn backends(
     this: Option<&std::path::Path>,
     threads: u32,
     lend_frames: bool,
+    pausable: bool,
     strict_safe: crate::strict_safe::StrictSafe,
 ) -> crate::strict_safe::Decoders {
     let mut out = crate::strict_safe::Decoders::default();
@@ -268,6 +269,7 @@ pub(crate) fn backends(
         let options = WorkerOptions {
             threads,
             lend_frames,
+            pausable,
             ..WorkerOptions::new(WorkerCommand {
                 program: program.to_path_buf(),
                 args: strict_safe.entry(WORKER_ARG),
@@ -396,6 +398,7 @@ mod tests {
                 None,
                 threads,
                 false,
+                false,
                 crate::strict_safe::StrictSafe::new(false),
             );
             let native = decoders.list();
@@ -414,6 +417,41 @@ mod tests {
             });
             assert_eq!(sent.is_err(), threads == 1);
             assert!(decoder.receive_frame().is_err());
+        }
+    }
+
+    #[cfg(any(
+        feature = "native-h264",
+        feature = "native-vp9",
+        feature = "native-av1"
+    ))]
+    #[test]
+    fn only_held_time_moves_the_deadline_of_a_native_decoder() {
+        use coreav_decode::{Backend, Codec, ErrorKind, Limits, StreamConfig};
+        use std::time::Duration;
+        let limits = Limits {
+            timeout: Duration::ZERO,
+            ..Limits::default()
+        };
+        let backends: &[(Codec, &dyn Backend)] = &[
+            #[cfg(feature = "native-h264")]
+            (Codec::H264, &coreav_backend_h264::NativeH264::new()),
+            #[cfg(feature = "native-vp9")]
+            (Codec::Vp9, &coreav_backend_vp9::NativeVp9::new()),
+            #[cfg(feature = "native-av1")]
+            (
+                Codec::Av1,
+                &coreav_backend_av1::NativeAv1::with_options(Default::default()),
+            ),
+        ];
+        for (codec, backend) in backends {
+            let ended = |waited| {
+                let mut decoder = backend.open(&StreamConfig::new(*codec), &limits).unwrap();
+                decoder.hold(&mut || waited);
+                (decoder.receive_frame()).is_err_and(|e| e.kind == ErrorKind::Timeout)
+            };
+            assert!(ended(Duration::ZERO), "{codec:?}");
+            assert!(!ended(Duration::from_secs(3600)), "{codec:?}");
         }
     }
 

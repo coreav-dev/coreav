@@ -80,6 +80,14 @@ pub trait Decoder: Send {
     /// Which backend this is.
     fn info(&self) -> &DecoderInfo;
 
+    /// Runs `work`, which returns how long it waited for something other than
+    /// this decoder, such as the reader of a pipe, and moves the deadline of
+    /// [`Limits::timeout`] by that time. The session doesn't end while `work`
+    /// runs. By default the deadline stays.
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        work();
+    }
+
     #[cfg(feature = "native-hevc-private")]
     #[doc(hidden)]
     fn settle_native_hevc_refusal(&mut self, refusal: Error) -> Error {

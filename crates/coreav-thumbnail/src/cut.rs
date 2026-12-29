@@ -1,5 +1,7 @@
 //! Pictures cut to the size that the container states.
 
+use std::time::Duration;
+
 use coreav_decode::{BackendKind, Codec, Decoder, DecoderInfo, Error, ErrorKind, Frame, Packet};
 use coreav_isobmff::Source;
 
@@ -59,11 +61,17 @@ impl Decoder for Cut {
     fn info(&self) -> &DecoderInfo {
         self.decoder.info()
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        self.decoder.hold(work);
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use coreav_decode::Isolation;
     use coreav_frame::{Chroma, ColorInfo, Picture, PixelFormat, Pixels};
 
@@ -98,6 +106,47 @@ mod tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+    }
+
+    /// Keeps the time it was told not to count.
+    struct Paused(DecoderInfo, Arc<Mutex<Duration>>);
+
+    impl Decoder for Paused {
+        fn send_packet(&mut self, _: &Packet<'_>) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn send_eof(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+
+        fn receive_frame(&mut self) -> Result<Option<Frame>, Error> {
+            Ok(None)
+        }
+
+        fn info(&self) -> &DecoderInfo {
+            &self.0
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+            *self.1.lock().unwrap() += work();
+        }
+    }
+
+    #[test]
+    fn a_hold_reaches_the_decoder() {
+        let held = Arc::new(Mutex::new(Duration::ZERO));
+        let info = DecoderInfo {
+            backend: BackendKind::Native,
+            isolation: Isolation::Sandboxed,
+            decoder: "paused".into(),
+        };
+        let mut cut = Cut {
+            decoder: Box::new(Paused(info, Arc::clone(&held))),
+            size: (192, 144),
+        };
+        cut.hold(&mut || Duration::from_secs(3));
+        assert_eq!(*held.lock().unwrap(), Duration::from_secs(3));
     }
 
     #[test]

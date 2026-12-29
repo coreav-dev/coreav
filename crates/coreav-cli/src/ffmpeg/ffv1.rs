@@ -112,7 +112,7 @@ pub(super) fn write(
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let this = std::env::current_exe().ok();
-    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, strict_safe);
+    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, false, strict_safe);
     let mut options = job_options(stream);
     if let Some(video) = report.streams.get(stream) {
         let stated = (video.entries.iter())

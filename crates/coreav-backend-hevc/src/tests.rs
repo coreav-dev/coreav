@@ -1200,6 +1200,37 @@ fn zero_session_deadline_is_typed_timeout() {
 }
 
 #[test]
+fn held_time_moves_the_deadline_of_the_decoder_and_its_output() -> Result<()> {
+    use std::time::Duration;
+    let fixture = pcm::pcm_fixture(8, 8, false)?;
+    let first = access_unit(fixture.sets.iter().chain([&fixture.nal]), false);
+    let next = access_unit([&fixture.nal], false);
+    let timeout = Duration::from_secs(2);
+    let limits = Limits {
+        timeout,
+        ..Limits::default()
+    };
+    for threads in [1, 2] {
+        let native = NativeHevc::with_options(NativeOptions {
+            threads: Some(threads),
+            ..NativeOptions::default()
+        });
+        let mut decoder = native.open(&StreamConfig::new(Codec::Hevc), &limits)?;
+        decoder.send_packet(&packet(&first, Some(0), false))?;
+        decoder.hold(&mut || {
+            std::thread::sleep(timeout);
+            Duration::from_secs(3600)
+        });
+        decoder.send_packet(&packet(&next, Some(1), false))?;
+        decoder.send_eof()?;
+        for pts in 0..2 {
+            assert_eq!(decoder.receive_frame()?.map(|f| f.pts), Some(Some(pts)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn crop_and_colour_apply_once_and_keep_absent_fields() -> Result<()> {
     let fixture = pcm::pcm_fixture(10, 10, false)?;
     let mut decoder = PictureDecoder::new(DecodeLimits::default());

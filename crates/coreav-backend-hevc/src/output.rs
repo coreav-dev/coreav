@@ -14,7 +14,7 @@ use crate::{check_deadline, codec_error, invalid, limit};
 
 pub(super) struct Output {
     pub(super) limits: Limits,
-    deadline: Instant,
+    pub(super) deadline: Instant,
     color: ColorInfo,
     pub(super) ready: VecDeque<OutputFrame>,
     pending: u64,
