@@ -7,7 +7,6 @@
 //! finished waits for none, and every wait ends.
 
 use std::collections::VecDeque;
-use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -140,30 +139,32 @@ pub(crate) struct FrameTask {
     pub(crate) output: Arc<Stored>,
 }
 
-/// The tiles of a frame read so far.
+/// The tiles of a frame read so far, from tile 0 on. Each has memory of its
+/// own: one block for all would be held twice while a tile group made it grow.
 #[derive(Default)]
 pub(crate) struct QueuedTiles {
-    data: Vec<u8>,
-    /// Where each tile's bytes are in `data`, from tile 0 on.
-    tiles: Vec<Range<usize>>,
+    tiles: Vec<Vec<u8>>,
+    bytes: usize,
 }
 
 impl QueuedTiles {
+    /// The bytes of the tiles.
     pub(crate) fn len(&self) -> usize {
-        self.data.len()
+        self.bytes
     }
 
-    /// Makes room for `tiles` tiles of `bytes` in all.
-    pub(crate) fn reserve(&mut self, tiles: usize, bytes: usize) -> Result<()> {
+    /// Keeps the next one of the `count` tiles of the frame.
+    pub(crate) fn push(&mut self, tile: &[u8], count: usize) -> Result<()> {
         let too_large = |_| Error::Limit(LimitKind::Memory);
-        self.tiles.try_reserve_exact(tiles).map_err(too_large)?;
-        self.data.try_reserve_exact(bytes).map_err(too_large)
-    }
-
-    pub(crate) fn push(&mut self, tile: &[u8]) {
-        let start = self.data.len();
-        self.data.extend_from_slice(tile);
-        self.tiles.push(start..self.data.len());
+        self.tiles
+            .try_reserve_exact(count.saturating_sub(self.tiles.len()))
+            .map_err(too_large)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(tile.len()).map_err(too_large)?;
+        data.extend_from_slice(tile);
+        self.bytes += tile.len();
+        self.tiles.push(data);
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -171,10 +172,7 @@ impl QueuedTiles {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        (0u32..).zip(&self.tiles).map(|(i, range)| {
-            let data = self.data.get(range.clone()).unwrap_or_default();
-            (i, data)
-        })
+        (0u32..).zip(self.tiles.iter().map(Vec::as_slice))
     }
 }
 
@@ -437,15 +435,15 @@ impl Threads {
 
     /// The bytes a frame with `tiles` bytes of tiles needs while it is in
     /// flight, beside what it leaves: its arrays, the row the filters keep
-    /// back, its workspace and its tiles. The samples it leaves
-    /// are those it decodes, or with superres those it upscales them to.
+    /// back, its workspace and its tiles. The samples it leaves are those it
+    /// decodes, or with superres those it upscales them to.
     pub(crate) fn bytes(seq: &SequenceHeader, hdr: &FrameHeader, tiles: usize) -> u64 {
-        let ranges = u64::from(hdr.tile_info.num_tiles()) * size_of::<Range<usize>>() as u64;
+        let list = u64::from(hdr.tile_info.num_tiles()) * size_of::<Vec<u8>>() as u64;
         [
             Samples::row_bytes(seq, hdr),
             Workspace::bytes_for(seq, hdr),
             tiles as u64,
-            ranges,
+            list,
         ]
         .iter()
         .fold(frame_bytes(seq, hdr), |sum, &n| sum.saturating_add(n))

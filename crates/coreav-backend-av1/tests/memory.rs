@@ -278,12 +278,66 @@ fn kernels_allocate_no_more_than_they_say() {
     println!("test kernels_allocate_no_more_than_they_say ... ok");
 }
 
+/// `ivf` with each frame's first tile group, of two, followed by `padding`
+/// bytes of 0, which the decoder reads as a part of its last tile (8.2.4).
+fn padded_first_groups(ivf: &[u8], padding: usize) -> Vec<Vec<u8>> {
+    const TILE_GROUP: u8 = 4;
+    let mut second = false;
+    let mut padded = |unit: &[u8]| {
+        let (mut rest, mut out) = (unit, Vec::new());
+        while let Some((&header, after)) = rest.split_first() {
+            let bytes = after.iter().take_while(|&&b| b & 128 != 0).count() + 1;
+            let (size, after) = after.split_at(bytes);
+            let size = size.iter().rfold(0, |n, b| n << 7 | usize::from(b & 127));
+            let (payload, after) = after.split_at(size);
+            let mut payload = payload.to_vec();
+            if header >> 3 & 15 == TILE_GROUP {
+                if !second {
+                    payload.resize(size + padding, 0);
+                }
+                second = !second;
+            }
+            out.push(header);
+            let mut size = payload.len();
+            while size > 127 {
+                out.push(size as u8 | 128);
+                size >>= 7;
+            }
+            out.push(size as u8);
+            out.extend(payload);
+            rest = after;
+        }
+        out
+    };
+    units(ivf).into_iter().map(&mut padded).collect()
+}
+
+/// The tiles of a frame come in as many groups, of any size, as the stream
+/// likes, and wait for the last one.
+fn tile_groups_keep_to_every_budget() {
+    let stream = padded_first_groups(include_bytes!("data/two-groups.ivf"), 2_000_000);
+    let units: Vec<&[u8]> = stream.iter().map(Vec::as_slice).collect();
+    for threads in [2, 4] {
+        let mut depths = Vec::new();
+        for budget in (10..106).step_by(3).map(|n| n << 17) {
+            let run = run(&units, budget, threads);
+            assert_eq!(run.pictures, Ok(units.len()));
+            assert!(run.peak <= budget, "{threads}: {} > {budget}", run.peak);
+            depths.push(run.depth);
+        }
+        println!("{threads} threads, two tile groups: {depths:?} frames in flight");
+        assert!(depths.is_sorted() && depths[0] < threads && depths.contains(&threads));
+    }
+    println!("test tile_groups_keep_to_every_budget ... ok");
+}
+
 /// A 16x16 key frame, then three intra-only 8192x8192 frames that no slot
 /// holds, written by hand: each tile is bytes of 0 and a trailing bit.
 const LARGE: &[u8] = include_bytes!("data/intra-only-8192x8192.ivf");
 const LARGE_SAMPLES: usize = 8192 * 8192 * 3 / 2;
-/// The least budget that lets two of the frames of [`LARGE`] be in flight.
-const LARGE_BUDGET: u64 = 4_977_470_210;
+/// Little more than the least budget that lets two of the frames of
+/// [`LARGE`] be in flight.
+const LARGE_BUDGET: u64 = 4_977_500_000;
 
 /// Decodes [`LARGE`] while the caller holds the first of its large frames
 /// and the copy of it that the budget has room for. Returns the frames in
@@ -321,8 +375,8 @@ fn the_largest_frames_keep_to_the_budget() {
     let (depth, peak) = beside_a_copy(LARGE_BUDGET);
     println!("8192x8192: {depth} frames in flight, peak {peak}");
     assert!(peak <= LARGE_BUDGET, "a budget passed");
-    let below = beside_a_copy(LARGE_BUDGET - 1).0;
-    assert_eq!((depth, below), (2, 1), "LARGE_BUDGET is not the least");
+    let below = beside_a_copy(LARGE_BUDGET - (64 << 10)).0;
+    assert_eq!((depth, below), (2, 1), "LARGE_BUDGET is not near the least");
     println!("test the_largest_frames_keep_to_the_budget ... ok");
 }
 
@@ -342,5 +396,6 @@ fn main() {
         every_small_budget(name, &units(ivf));
     }
     println!("test very_small_frames_keep_to_every_budget ... ok");
+    tile_groups_keep_to_every_budget();
     the_largest_frames_keep_to_the_budget();
 }

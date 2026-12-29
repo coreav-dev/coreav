@@ -824,9 +824,7 @@ impl Parser {
         if let (Tiles::Queued(sources, tiles), Some(threads)) =
             (&mut pending.tiles, &mut self.threads)
         {
-            if threads.admit(sequence, &pending.header, tiles.len() + sz, room)? {
-                tiles.reserve((tg_end - tg_start + 1) as usize, sz)?;
-            } else {
+            if !threads.admit(sequence, &pending.header, tiles.len() + sz, room)? {
                 let mut frame = Frame::new(&pending.header, sequence, sources, None)?;
                 for (tile_num, tile) in tiles.iter() {
                     frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
@@ -861,7 +859,7 @@ impl Parser {
                 Tiles::Decoded(frame) => {
                     frame.decode_tile(&pending.header, sequence, tile_num, tile)?;
                 }
-                Tiles::Queued(_, tiles) => tiles.push(tile),
+                Tiles::Queued(_, tiles) => tiles.push(tile, num_tiles as usize)?,
                 Tiles::Skipped => {}
             }
         }
