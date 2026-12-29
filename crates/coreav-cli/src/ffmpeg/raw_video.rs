@@ -83,6 +83,7 @@ pub(super) fn write(
         left_out_covers: Vec::new(),
         chapters: coreav_isobmff_write::Chapters::default(),
         flv_tags: None,
+        matroska_tags: None,
         pace: None,
     };
     let encoder = encode::encoder(&job, strict_safe)?;

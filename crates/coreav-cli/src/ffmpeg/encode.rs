@@ -534,7 +534,7 @@ pub fn request(
         #[cfg(feature = "native-h264-encoder")]
         deadline: None,
         matroska_output: command.muxer.matroska(),
-        matroska_metadata: None,
+        matroska_metadata: job.matroska_tags.as_ref().map(|tags| tags.metadata.clone()),
         flv_output: job.flv_tags.clone(),
         crf,
         bitrate,
@@ -945,7 +945,6 @@ pub fn write(
     write_inner(
         command,
         report,
-        None,
         job,
         encoder,
         strict_safe,
@@ -958,7 +957,6 @@ pub fn write(
 pub(super) fn write_inner(
     command: &Command,
     report: &Report,
-    long_tags: Option<&Report>,
     job: &TranscodeJob,
     encoder: Encoder,
     strict_safe: StrictSafe,
@@ -1010,11 +1008,7 @@ pub(super) fn write_inner(
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
     let placement = super::check_output(command, &path)?;
-    let tagged = long_tags.unwrap_or(report);
-    let matroska_metadata =
-        (command.muxer.matroska()).map(|_| std::sync::Arc::new(super::source_tags(tagged)));
     let request = Request {
-        matroska_metadata,
         pcm: job
             .pcm
             .as_ref()
@@ -1029,7 +1023,11 @@ pub(super) fn write_inner(
         let summary = transcode::run(&request, Some(&this), source, &path, out)?;
         if let coreav_transcode::Remuxed::OutputMatroska(written) = &summary.remux
             && command.warnings
-            && (tagged.tags_incomplete || written.left_out > 0)
+            && (written.left_out > 0
+                || job
+                    .matroska_tags
+                    .as_ref()
+                    .is_some_and(|tags| tags.incomplete))
         {
             let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
         }
@@ -1364,6 +1362,7 @@ mod tests {
             left_out_covers: Vec::new(),
             chapters: coreav_isobmff_write::Chapters::default(),
             flv_tags: None,
+            matroska_tags: None,
             pace: None,
         }
     }

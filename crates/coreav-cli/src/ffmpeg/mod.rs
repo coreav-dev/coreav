@@ -281,8 +281,19 @@ pub struct TranscodeJob {
     pub chapters: Chapters,
     /// FLV output, with these tags of the source.
     pub flv_tags: Option<Vec<(String, String)>>,
+    /// What Matroska output keeps of the source.
+    pub matroska_tags: Option<MatroskaTags>,
     /// With `-re`, how long `ffmpeg` takes to read the input.
     pub pace: Option<std::time::Duration>,
+}
+
+/// The source's tags, and what its streams are for, for an encode to Matroska.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatroskaTags {
+    /// The tags and uses.
+    pub metadata: std::sync::Arc<SourceMetadata>,
+    /// Whether the source has more tags than were read.
+    pub incomplete: bool,
 }
 
 /// Printed when a Matroska output lacks tags or chapters of its source.
@@ -1054,6 +1065,15 @@ fn plan_and_write(
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
     }
     if let Job::Transcode(job) = &mut job
+        && command.muxer.matroska().is_some()
+    {
+        let tagged = long_tags.as_ref().unwrap_or(report);
+        job.matroska_tags = Some(MatroskaTags {
+            metadata: std::sync::Arc::new(source_tags(tagged)),
+            incomplete: tagged.tags_incomplete,
+        });
+    }
+    if let Job::Transcode(job) = &mut job
         && command.realtime
     {
         let mut packets =
@@ -1103,7 +1123,6 @@ fn plan_and_write(
         return encode::write_inner(
             &command,
             report,
-            long_tags.as_ref(),
             transcode,
             encoder,
             strict_safe,
@@ -2468,6 +2487,7 @@ fn transcode_job(
         left_out_covers: left_out_covers(report, &selected),
         chapters,
         flv_tags,
+        matroska_tags: None,
         pace: None,
     }))
 }
