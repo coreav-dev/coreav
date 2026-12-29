@@ -41,6 +41,7 @@ One thread reads and decodes the video, places its frames and writes every outpu
 
 - **Order.** Images are written in the order of their frames, so the files, a pipe's bytes and their number are those of one thread. Before the command ends with an error, it writes the images of the frames before it.
 - **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone.
+- **Reuse.** The RGB picture of a written image becomes that of a later one. A bitmap whose rows need no padding is made in its RGB picture.
 - **Several times.** An image that is written again because FFmpeg repeats its frame is made once.
 
 A pixel's three values are sums of what each sample adds, so 8-bit pictures at their own size are converted from tables of those addends in units of 2^-40 of a level, except where chroma is interpolated ("RGB values" below). A unit test compares every one of the 2^24 colours with the equations, for each matrix and range. The PNG row filters and their costs are computed in loops without branches, which the compiler turns into SIMD instructions; the filter chosen for each row is the same.
