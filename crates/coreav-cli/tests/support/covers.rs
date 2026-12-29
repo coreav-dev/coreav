@@ -84,3 +84,21 @@ pub fn streams_and_data(ffprobe: &Path, path: &Path) -> (Value, Vec<Value>) {
     packets.sort_by_key(|packet| packet["stream_index"].as_u64());
     (shown["streams"].take(), packets)
 }
+
+/// `file`, whose movie box comes last, with that box compressed (`cmov`).
+pub fn compressed(file: &[u8]) -> Vec<u8> {
+    let boxed = |kind: &[u8; 4], body: &[u8]| {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes(), &kind[..], body].concat()
+    };
+    let at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let movie = &file[at..];
+    let size = u32::try_from(movie.len()).unwrap().to_be_bytes();
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(movie, 0);
+    let body = [
+        boxed(b"dcom", b"zlib"),
+        boxed(b"cmvd", &[&size[..], &packed].concat()),
+    ];
+    let movie = boxed(b"moov", &boxed(b"cmov", &body.concat()));
+    [&file[..at], &movie].concat()
+}

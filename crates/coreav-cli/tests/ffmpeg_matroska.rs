@@ -9,7 +9,7 @@
 #[path = "../../../test-support/oracle.rs"]
 mod test_oracle;
 
-use covers::{covered, png, run, streams_and_data};
+use covers::{compressed, covered, png, run, streams_and_data};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1285,24 +1285,6 @@ fn a_copy_names_a_cover_picture_that_cannot_be_read() {
     let result = core(&input, &output, &["-map", "0", "-c", "copy"], &ffmpeg, true);
     assert_eq!(result.status.code(), Some(4));
     assert!(!output.exists());
-}
-
-/// `file`, whose movie box comes last, with that box compressed (`cmov`).
-fn compressed(file: &[u8]) -> Vec<u8> {
-    let boxed = |kind: &[u8; 4], body: &[u8]| {
-        let size = u32::try_from(body.len() + 8).unwrap();
-        [&size.to_be_bytes(), &kind[..], body].concat()
-    };
-    let at = file.windows(4).position(|w| w == b"moov").unwrap() - 4;
-    let movie = &file[at..];
-    let size = u32::try_from(movie.len()).unwrap().to_be_bytes();
-    let packed = miniz_oxide::deflate::compress_to_vec_zlib(movie, 0);
-    let body = [
-        boxed(b"dcom", b"zlib"),
-        boxed(b"cmvd", &[&size[..], &packed].concat()),
-    ];
-    let movie = boxed(b"moov", &boxed(b"cmov", &body.concat()));
-    [&file[..at], &movie].concat()
 }
 
 #[test]

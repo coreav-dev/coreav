@@ -8,7 +8,7 @@ mod test_oracle;
 #[path = "support/covers.rs"]
 mod covers;
 
-use covers::{covered, png, run, streams_and_data};
+use covers::{compressed, covered, png, run, streams_and_data};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -262,4 +262,11 @@ fn a_command_that_keeps_no_cover_names_it() {
         let expected = named.map(|(stream, why)| warning(stream, 1_100_000, why));
         assert_eq!(printed, expected.unwrap_or_default(), "{args:?}");
     }
+    let file = std::fs::read(&sound).unwrap();
+    std::fs::write(&sound, compressed(&file)).unwrap();
+    assert_eq!(
+        native(ffmpeg, &sound, &["-c", "copy"], &dir.join("out.m4a")),
+        "coreav ffmpeg: warning: the cover picture in stream #0:1 (1100000 bytes) is not \
+         in the output: the source's movie box is compressed\n"
+    );
 }
