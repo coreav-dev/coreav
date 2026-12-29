@@ -144,10 +144,9 @@ fn encodes_keep_the_chapters_as_the_pinned_ffmpeg_does() {
         assert_eq!(list(&mine), list(&theirs), "{case}");
     }
     // The titles lie before the sound, also that of a chapter 68 years later.
-    let far = titled(0, 1_000, "one")
-        + "[CHAPTER]\nTIMEBASE=1/1\nSTART=2147483649\n\
-        END=2147483650\ntitle=two\n";
-    std::fs::write(dir.join("far.txt"), head.to_owned() + &far).unwrap();
+    let far = "[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=2147483649\ntitle=one\n\
+               [CHAPTER]\nTIMEBASE=1/1\nSTART=2147483649\nEND=2147483650\ntitle=two\n";
+    std::fs::write(dir.join("far.txt"), head.to_owned() + far).unwrap();
     make("-i av.mp4 -i far.txt -map_chapters 1 -map 0 -c copy far.mp4");
     let sound = ["far.mp4", "av.mp4"].map(|input| {
         run(
