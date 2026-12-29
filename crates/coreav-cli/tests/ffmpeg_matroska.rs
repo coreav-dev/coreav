@@ -1640,7 +1640,8 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
     command
         .args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"])
         .args(["-f", "lavfi", "-i", "sine=d=1", "-c:v", "libx264"])
-        .args(["-bf", "0", "-c:a", "aac", "-metadata", "iTunSMPB= 00000000"]);
+        .args(["-bf", "0", "-c:a", "aac", "-metadata", "iTunSMPB= 00000000"])
+        .args(["-metadata", "DURATION-eng=stale"]);
     for name in stale.iter().chain(&["MOOD", "MOOD-eng"]) {
         command.args(["-metadata:s", &format!("{name}=stale")]);
     }
@@ -1650,7 +1651,8 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
         let mut named = Vec::new();
         for of in tags(&ffprobe, path) {
             let is_stale = |name: &&String| stale.iter().any(|s| s.eq_ignore_ascii_case(name));
-            assert!(of.len() < 2 || of.keys().any(|k| k.starts_with("MOOD") || k == "ITUNSMPB"));
+            let kept = |k: &String| ["MOOD", "MOOD-ENG", "ITUNSMPB", "MAJOR_BRAND"].contains(&&**k);
+            assert!(of.len() < 2 || of.keys().any(kept), "{path:?}: {of:?}");
             named.push((
                 of.keys().filter(is_stale).count(),
                 of.keys().any(|k| k.eq_ignore_ascii_case("iTunSMPB")),
@@ -1669,7 +1671,7 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
             &["-c:a", "aac"],
             vec![(0, false), (0, false), (0, false)],
         ),
-        ("none.mkv", &["-an"], vec![(0, true), (0, false)]),
+        ("none.mkv", &["-an"], vec![(0, false), (0, false)]),
     ] {
         let output = dir.join(output);
         success(core(
@@ -1680,6 +1682,21 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
             false,
         ));
         assert_eq!(left(&output), wanted, "{output:?}");
+    }
+    let mp4 = dir.join("in.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-c", "copy", "-movflags", "use_metadata_tags"])
+        .arg(&mp4));
+    for (output, audio, kept) in [
+        ("mp4-copy.mkv", &["-c:a", "copy"][..], true),
+        ("mp4-none.mkv", &["-an"], false),
+    ] {
+        let output = dir.join(output);
+        let args = [&video, audio].concat();
+        success(core(&mp4, &output, &args, &ffmpeg, false));
+        assert_eq!(left(&output)[0], (0, kept), "{output:?}");
     }
     let sound = dir.join("sound.mkv");
     run(Command::new(&ffmpeg)
@@ -1692,6 +1709,7 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
             "-metadata:s",
             "BPS=stale",
         ])
+        .args(["-metadata", "NUMBER_OF_BYTES=stale"])
         .args([
             "-metadata:s",
             "NUMBER_OF_FRAMES=stale",
@@ -1707,7 +1725,7 @@ fn an_encode_drops_what_the_source_says_of_its_own_encoding() {
             .arg(&output));
         let read = String::from_utf8(read).unwrap().to_ascii_uppercase();
         assert!(read.contains("ARTIST=A"), "{output:?}: {read}");
-        for name in ["BPS", "NUMBER_OF_FRAMES", "ITUNSMPB"] {
+        for name in ["STALE", "BPS", "NUMBER_OF_FRAMES", "ITUNSMPB"] {
             assert!(!read.contains(name), "{output:?}: {read}");
         }
     }

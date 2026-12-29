@@ -196,7 +196,7 @@ pub(super) fn write(
     use coreav_isobmff::{BufferedSource, FileSource, FourCc};
     use coreav_isobmff_write::ExtractError;
     use coreav_isobmff_write::mux::FileType;
-    use coreav_mkv::write::{describes_encoding, describes_sound};
+    use coreav_mkv::write::describes_encoding;
     use coreav_transcode::audio::{self, AudioPlacement, Encode};
     use coreav_transcode::encoder::{EncoderChoice, find_encoder};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
@@ -273,7 +273,10 @@ pub(super) fn write(
         _ if command.map_metadata == MapMetadata::Strip => Default::default(),
         Some(audio) => (
             without(&audio.tags, describes_encoding),
-            without(&report.format_tags, describes_sound),
+            without(&report.format_tags, |key| {
+                // The writers replace the file's `encoder`, in its place.
+                describes_encoding(key) && !key.eq_ignore_ascii_case("encoder")
+            }),
         ),
         None => Default::default(),
     };

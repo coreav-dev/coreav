@@ -846,12 +846,15 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let audio = |(header, output): (&Track, &OutputTrack)| {
-        output.replaced && matches!(header.media, Media::Audio { .. })
-    };
-    let audio_replaced = headers.iter().zip(outputs).any(audio);
+    let encoded = outputs.iter().any(|output| output.replaced);
+    let sounds = (headers.iter().zip(outputs))
+        .filter(|(header, _)| matches!(header.media, Media::Audio { .. }));
+    let mut sounds = sounds.map(|(_, output)| !output.replaced).peekable();
+    let sound_copied = sounds.peek().is_some() && sounds.all(|copied| copied);
     let mut file = kept.next().unwrap_or_default();
-    file.retain(|(key, _)| !(audio_replaced && describes_sound(key)));
+    file.retain(|(key, _)| {
+        !(encoded && describes_encoding(key)) || describes_sound(key) && sound_copied
+    });
     let (mut title, mut out) = source_tags(Target::File, file, &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
@@ -909,7 +912,7 @@ fn describe(
         out.extend(duration);
     }
     let mut left_out_count = left_out_count;
-    if outputs.iter().any(|output| output.replaced) {
+    if encoded {
         let room = limits.max_element_bytes.saturating_sub(HEADER_BYTES);
         let names = headers.iter_mut();
         let names = names.map(|header| (header.private.len(), &mut header.name));
