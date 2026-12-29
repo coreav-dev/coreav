@@ -133,6 +133,7 @@ jobs:
             crates/coreav-kernels-h264/**
             crates/coreav-tables-h264/**
             crates/coreav-kernels-audio/**
+            crates/coreav-musl-copy/**
             Cargo.toml
             **/Cargo.toml
             Cargo.lock

@@ -1,0 +1,26 @@
+[package]
+name = "coreav-musl-copy"
+description = "memcpy and memmove of CoreAV's static Linux x86-64 release builds, in place of musl's"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+# The workspace lint table with `unsafe_code` denied instead of forbidden: the
+# crate is one copy routine over raw pointers (docs/unsafe-sites.md).
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

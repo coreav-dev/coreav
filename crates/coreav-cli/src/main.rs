@@ -64,6 +64,14 @@
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(all(
+    feature = "release-default",
+    target_os = "linux",
+    target_env = "musl",
+    target_arch = "x86_64"
+))]
+use coreav_musl_copy as _;
+
 const FORCE_HELP: &str = "Overwrite existing writable regular files (symbolic links and multiply-linked Unix files are refused; a replaced file keeps its permissions)";
 
 mod compat_cmd;
