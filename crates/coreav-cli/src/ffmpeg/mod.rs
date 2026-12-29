@@ -46,7 +46,7 @@ pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 pub const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 use crate::error::Failure;
-use crate::fallback::NotNative;
+use crate::fallback::{self, NotNative};
 use crate::ffprobe::args::Kind2;
 use crate::ffprobe::model::{Unit, Value};
 use crate::ffprobe::{Report, Stream, StreamKind, element_too_large, large_tags};
@@ -649,7 +649,7 @@ fn left_to_ffmpeg(
         return Some("images to a pipe from an input that cannot be read");
     }
     if !handed {
-        return None;
+        return unread_input(command, failure);
     }
     Some(if read.is_none() {
         "-re, -g, a profile, a level, or FLV or HLS output with an input that cannot be read"
@@ -658,6 +658,40 @@ fn left_to_ffmpeg(
     } else {
         "-re, -g, a profile, a level, or FLV or HLS output that fails"
     })
+}
+
+/// Why `failure` is a refusal of `command` for an input that CoreAV can't read
+/// but FFmpeg may, if it is one.
+fn unread_input(command: &Command, failure: &WriteFailure) -> Option<&'static str> {
+    let WriteFailure::Rejected(failure) = failure else {
+        return None;
+    };
+    let input = Path::new(&command.input);
+    let listed = match command.demuxer {
+        None => Vec::new(),
+        // The fallback would find a list from a pipe already read.
+        Some(Demuxer::Concat { .. }) if !input.is_file() => return None,
+        Some(Demuxer::Concat { safe }) => crate::concat::read(input, safe).ok()?,
+        Some(_) => return None,
+    };
+    // FFmpeg would write over a file that it joins.
+    let output = Path::new(&command.output);
+    if listed.iter().any(|path| output::same_file(path, output)) {
+        return None;
+    }
+    if failure.is_unrecognized() {
+        return Some(fallback::UNREAD_INPUT);
+    }
+    if !failure.is_not_found() {
+        return None;
+    }
+    std::iter::once(input)
+        .chain(command.more_inputs.iter().map(Path::new))
+        .chain(listed.iter().map(PathBuf::as_path))
+        .map(Path::to_string_lossy)
+        .find(|input| fallback::is_missing(input))
+        .filter(|input| fallback::numbered_images(input))
+        .map(|_| "a sequence of images as an input")
 }
 
 /// Whether `command` encodes the video of one Matroska file to H.264 in MP4 or

@@ -492,13 +492,19 @@ fn aac_filter_is_an_exact_concat_identity_or_preserved_fallback() {
         std::fs::write(&list, format!("file 'first.mp4'\nfile '{file}'\n")).unwrap();
         list
     });
-    for (list, code) in failing_lists.iter().zip([1, 1, 1, 3, 1, 1]) {
+    // A listed file in no format that CoreAV reads is left to FFmpeg.
+    for (list, code) in failing_lists.iter().zip([1, 1, 4, 3, 4, 1]) {
+        let fallback = if code == 4 {
+            Path::new("none")
+        } else {
+            &ffmpeg
+        };
         let unfiltered = Command::new(bin)
             .args(["ffmpeg", "-y", "-f", "concat", "-i"])
             .arg(list)
             .args(["-c", "copy"])
             .arg(dir.join("unfiltered.mp4"))
-            .env("COREAV_FALLBACK", &ffmpeg)
+            .env("COREAV_FALLBACK", fallback)
             .env_remove("COREAV_STRICT_SAFE")
             .env_remove("COREAV_FALLBACK_ACTIVE")
             .output()

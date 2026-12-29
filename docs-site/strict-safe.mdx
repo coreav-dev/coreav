@@ -91,9 +91,21 @@ Only a refusal goes to FFmpeg. These keep their own exit status and never reach 
 
 | Exit status | Meaning |
 |---|---|
-| 1 | CoreAV rejected the file. Handing it on would send FFmpeg exactly the files the checks stopped. |
+| 1 | CoreAV rejected a file in a format that it reads, such as a damaged MP4 file. Handing it on would send FFmpeg exactly the files the checks stopped. |
 | 2 | The command line is malformed. |
 | 3 | An input cannot be read, or an output cannot be written. |
+
+An input in a format that CoreAV doesn't read, such as AVI, FLV or an HLS playlist, is a refusal. So is a sequence of images, such as `frame%03d.png`. FFmpeg then opens these files itself, without CoreAV's checks. If you process files from others, turn on strict-safe mode, which refuses them with exit status 4.
+
+Three cases keep their exit status:
+
+- A file in another format than the one that `-f` before the input names ends with 1, and a missing file with 3, also when its name is a pattern.
+- A file in a `-f concat` list that CoreAV read from a named pipe ends with 1, because FFmpeg could not read the list again.
+- A `-f concat` list that names the output as one of its files ends with 1, or with 3 when a listed file is missing, because FFmpeg would write over its own input.
+
+The first case has an exception: `coreav ffprobe` without a `-show_*` option hands every file that it cannot summarize to FFmpeg.
+
+A damaged file can still reach FFmpeg when a command is refused for another reason. `coreav ffmpeg -i in.mp4 -f null -` always leaves a file with a fault to FFmpeg, for its messages and exit status.
 
 ### Log the commands that were not native
 

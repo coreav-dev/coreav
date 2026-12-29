@@ -534,8 +534,7 @@ fn unsupported_audio_containers_fall_back_without_changing_arguments() {
         &[stand_in()],
         &[],
     );
-    assert_eq!(r.code, 1, "{}", r.stderr);
-    assert!(r.stderr.contains("Invalid data"));
+    assert_eq!(r.code, 7, "{}", r.stderr);
 }
 
 #[test]
@@ -1438,17 +1437,305 @@ fn native_commands_and_rejected_files_are_never_handed_on() {
     assert_eq!(native.code, 0, "{}", native.stderr);
     assert!(native.stdout.contains("[STREAM]"));
     assert!(native.stderr.is_empty());
-    let garbage = work.join("garbage.mp4");
-    std::fs::write(&garbage, b"not a movie at all").unwrap();
-    let rejected = coreav(
-        &["ffprobe", "-show_streams", garbage.to_str().unwrap()],
+    let damaged = work.join("damaged.mp4");
+    std::fs::write(&damaged, b"\0\0\0\x20ftypisom").unwrap();
+    let damaged = damaged.to_str().unwrap();
+    let other = work.join("other.mkv");
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let other = other.to_str().unwrap();
+    let output = work.join("out.mp4");
+    let output = output.to_str().unwrap();
+    for args in [
+        &["ffprobe", "-show_streams", damaged][..],
+        &["ffmpeg", "-i", damaged, "-c", "copy", output],
+        &["ffprobe", "-f", "matroska,webm", "-show_streams", other],
+        &[
+            "ffmpeg", "-f", "matroska", "-i", other, "-c", "copy", output,
+        ],
+    ] {
+        let rejected = coreav(args, &[], &env);
+        assert_eq!(rejected.code, 1, "{args:?}: {}", rejected.stderr);
+    }
+    let missing = work.join("missing.mp4");
+    let missing = coreav(
+        &["ffprobe", "-show_streams", missing.to_str().unwrap()],
         &[],
         &env,
     );
-    assert_eq!(rejected.code, 1, "{}", rejected.stderr);
+    assert_eq!(missing.code, 3, "{}", missing.stderr);
     let malformed = coreav(&["ffprobe", "-show_streams"], &[], &env);
     assert_eq!(malformed.code, 2);
     assert!(!log.exists());
+}
+
+/// The start of a file says whether CoreAV reads it, whatever its name. Data
+/// that holds three transport stream sync bytes in a row by chance is none.
+#[test]
+fn inputs_that_no_reader_recognizes_reach_ffmpeg_before_anything_is_written() {
+    let work = tmp("unread");
+    let mut chance = vec![1u8; 4096];
+    for at in [1000, 1188, 1376] {
+        chance[at] = 0x47;
+    }
+    let mut cut = vec![1u8; 100];
+    for _ in 0..8 {
+        cut.push(0x47);
+        cut.extend([0x1f, 0xff, 0x10]);
+        cut.extend([0xff; 184]);
+    }
+    // One sync byte is enough in a file too short for three packets, and
+    // each of these holds a `G`.
+    let playlist = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n".to_owned();
+    let playlist = playlist + &"#EXTINF:2.000000,\nout0.ts\n".repeat(8);
+    let subtitles = "1\n00:00:01,000 --> 00:00:02,000\nGood\n\n".repeat(8);
+    let packet = [&[0x47, 0x1f, 0xff, 0x10][..], &[0xff; 184]].concat();
+    let output = work.join("out.mp4");
+    std::fs::write(&output, b"kept").unwrap();
+    let written = output.to_str().unwrap();
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    for (name, bytes, code) in [
+        ("a.avi", &b"RIFF\0\0\0\0AVI LIST"[..], 7),
+        ("a.mp4", b"FLV\x01\x05\0\0\0\x09\0\0\0\0", 7),
+        ("a.m3u8", b"#EXTM3U\n#EXTINF:1,\na.ts\n", 7),
+        ("empty.mkv", b"", 7),
+        ("chance.wmv", &chance, 7),
+        ("cut.ts", &cut, 1),
+        ("short.m3u8", playlist.as_bytes(), 7),
+        ("short.srt", subtitles.as_bytes(), 7),
+        ("two.ts", &packet.repeat(2), 7),
+        ("three.ts", &packet.repeat(3), 1),
+    ] {
+        let input = path(name);
+        std::fs::write(&input, bytes).unwrap();
+        for args in [
+            &["ffprobe", "-show_format", &input][..],
+            &["ffmpeg", "-y", "-i", &input, "-c", "copy", written],
+            &[
+                "ffmpeg", "-y", "-i", &input, "-c", "copy", "-f", "matroska", "-",
+            ],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+            if code == 7 {
+                let given = format!("args: -hide_banner {}\n", args[1..].join(" "));
+                assert_eq!(run.stdout, given);
+                let strict = coreav(args, &[stand_in()], &[("COREAV_STRICT_SAFE", "1")]);
+                assert_eq!(strict.code, 4, "{args:?}: {}", strict.stderr);
+            }
+            assert_eq!(std::fs::read(&output).unwrap(), b"kept", "{args:?}");
+        }
+    }
+    let movie = movie(&work);
+    let second = ["ffmpeg", "-y", "-i", &movie, "-i", &path("a.avi")];
+    let second = [&second[..], &["-c", "copy", written]].concat();
+    assert_eq!(coreav(&second, &[stand_in()], &[]).code, 7);
+    // Raw audio is the output for which CoreAV reads a pipe itself.
+    let piped = ["ffmpeg", "-i", "-", "-vn", "-f", "s16le", "-"];
+    let list = "#EXTM3U\n#EXTINF:1,\na.ts\n";
+    let run = run(Path::new(bin()), &piped, &[stand_in()], &[], list);
+    assert_eq!(run.code, 7, "{}", run.stderr);
+    assert!(run.stdout.contains(list), "{}", run.stdout);
+    for name in [
+        "frame%03d.png",
+        "frame%d.png",
+        "file:frame%d.png",
+        "100%%-%012d.png",
+        "%d-100%%.png",
+        "width%2%%d.png",
+    ] {
+        let input = match name.strip_prefix("file:") {
+            Some(name) => format!("file:{}", path(name)),
+            None => path(name),
+        };
+        for args in [
+            &["ffprobe", "-show_streams", &input][..],
+            &["ffmpeg", "-y", "-i", &input, written],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, 7, "{args:?}: {}", run.stderr);
+        }
+    }
+    // Names that FFmpeg finds no numbered images for.
+    for name in ["two%d%d.png", "other%s%d.png", "none%2%d.png"] {
+        let input = path(name);
+        for args in [
+            &["ffprobe", "-show_streams", &input][..],
+            &["ffmpeg", "-y", "-i", &input, written],
+        ] {
+            let run = coreav(args, &[stand_in()], &[]);
+            assert_eq!(run.code, 3, "{args:?}: {}", run.stderr);
+        }
+    }
+    let [plain, escaped, images] = ["100%.png", "100%%d.png", "frame%d.png"].map(path);
+    for (first, second, code) in [
+        (&plain, &images, 3),
+        (&escaped, &images, 3),
+        (&images, &plain, 7),
+        (&movie, &images, 7),
+        (&movie, &escaped, 3),
+    ] {
+        let args = ["ffmpeg", "-y", "-i", first, "-i", second, written];
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+    }
+    assert_eq!(std::fs::read(&output).unwrap(), b"kept");
+}
+
+/// `-f` names the reader, which reads neither images nor a directory.
+#[test]
+fn a_format_named_for_an_input_and_a_directory_keep_their_own_errors() {
+    let work = tmp("named-format");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let [images, other, output] = ["frame%03d.png", "a.avi", "out.mp4"].map(path);
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let mp4 = "mov,mp4,m4a,3gp,3g2,mj2";
+    let raw = ["ffmpeg", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i"];
+    let wave = path("out.wav");
+    let directory = work.to_str().unwrap();
+    for strict in [&[][..], &[("COREAV_STRICT_SAFE", "1")]] {
+        for (args, code) in [
+            (&["ffprobe", "-f", mp4, "-show_format", &images][..], 3),
+            (&["ffprobe", "-f", mp4, "-show_format", &other], 1),
+            (&["ffmpeg", "-f", mp4, "-i", &images, &output], 3),
+            (&["ffmpeg", "-f", "mp4", "-i", &images, &output], 3),
+            (&[&raw[..], &[&images, &wave]].concat(), 3),
+            (&["ffmpeg", "-f", mp4, "-i", &other, &output], 1),
+            (&["ffprobe", "-show_format", directory], 3),
+        ] {
+            let run = coreav(args, &[stand_in()], strict);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+        }
+    }
+}
+
+/// A raw format reads one file, so its name is no pattern.
+#[test]
+fn a_missing_raw_input_ends_the_same_whatever_its_name() {
+    let work = tmp("raw-names");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let sound = ["-ar", "48000", "-ac", "1"];
+    let frames = ["-pix_fmt", "rgb24", "-s", "16x16", "-r", "25"];
+    let encode = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "out.mp4"];
+    for (format, options, output, code) in [
+        ("s16le", &sound[..], &["out.wav"][..], 3),
+        // FFmpeg gets every command with such sound, and raw frames that are
+        // in no regular file.
+        ("f32le", &sound, &["out.wav"], 7),
+        ("rawvideo", &frames, &encode, 7),
+    ] {
+        for name in ["frame%03d.raw", "frame.raw"] {
+            let (input, (last, encode)) = (path(name), output.split_last().unwrap());
+            let last = path(last);
+            let args = [&["ffmpeg", "-f", format], options, &["-i", &input]].concat();
+            let args = [&args[..], encode, &[&last]].concat();
+            let run = coreav(&args, &[stand_in()], &[]);
+            assert_eq!(run.code, code, "{args:?}: {}", run.stderr);
+        }
+    }
+}
+
+/// FFmpeg would write over a file that it joins.
+#[test]
+fn a_concat_list_is_handed_on_unless_the_output_is_one_of_its_files() {
+    let work = tmp("listed");
+    let path = |name: &str| work.join(name).to_str().unwrap().to_owned();
+    let avi = &b"RIFF\0\0\0\0AVI LIST"[..];
+    std::fs::write(path("a.avi"), avi).unwrap();
+    std::fs::write(path("b.avi"), avi).unwrap();
+    std::fs::hard_link(path("b.avi"), path("link.avi")).unwrap();
+    let missing = ["frame%03d.png", "gone.png"].map(|name| format!("file {name}\n"));
+    for (list, output, code) in [
+        ("file a.avi\nfile b.avi\n".to_owned(), "out.mp4", 7),
+        ("file a.avi\nfile b.avi\n".to_owned(), "b.avi", 1),
+        ("file a.avi\nfile b.avi\n".to_owned(), "link.avi", 1),
+        (
+            format!("ffconcat version 1.0\n{}", missing[0]),
+            "out.mp4",
+            7,
+        ),
+        (missing.concat(), "out.mp4", 7),
+        (format!("{}file b.avi\n", missing[0]), "b.avi", 3),
+        (format!("{}{}", missing[1], missing[0]), "out.mp4", 3),
+    ] {
+        std::fs::write(path("list.txt"), &list).unwrap();
+        let args = ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i"];
+        let files = [path("list.txt"), path(output)];
+        let args = [&args[..], &[&files[0], "-c", "copy", &files[1]]].concat();
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{list}{output}: {}", run.stderr);
+        assert!(!Path::new(&path("out.mp4")).exists());
+        assert_eq!(std::fs::read(path("b.avi")).unwrap(), avi, "{list}{output}");
+    }
+}
+
+/// FFmpeg would find the list already read.
+#[test]
+fn a_concat_list_from_a_pipe_is_not_handed_on_once_read() {
+    let work = tmp("piped-list");
+    let other = work.join("a.avi");
+    std::fs::write(&other, b"RIFF\0\0\0\0AVI LIST").unwrap();
+    let list = format!("file '{}'\n", other.display());
+    let file = work.join("list.txt");
+    std::fs::write(&file, &list).unwrap();
+    let pipe = work.join("list.pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let out = work.join("out.mp4");
+    for (input, code) in [(&file, 7), (&pipe, 1)] {
+        let writer = (code == 1).then(|| {
+            let (pipe, list) = (pipe.clone(), list.clone());
+            std::thread::spawn(move || std::fs::write(pipe, list).unwrap())
+        });
+        let input = input.to_str().unwrap();
+        let args = ["ffmpeg", "-f", "concat", "-safe", "0", "-i", input];
+        let args = [&args[..], &["-c", "copy", out.to_str().unwrap()]].concat();
+        let run = coreav(&args, &[stand_in()], &[]);
+        assert_eq!(run.code, code, "{}", run.stderr);
+        assert!(!out.exists());
+        if let Some(writer) = writer {
+            writer.join().unwrap();
+        }
+    }
+}
+
+/// The stand-in never opens the pipe, so a tool that did would wait for a
+/// writer.
+#[test]
+fn a_named_pipe_is_never_opened() {
+    let work = tmp("named-pipe");
+    let pipe = work.join("pipe.mp4");
+    let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+    assert!(made.success());
+    let pipe = pipe.to_str().unwrap();
+    for args in [
+        &["ffprobe", "-show_format", pipe][..],
+        &["ffprobe", pipe],
+        &["ffmpeg", "-i", pipe],
+        &["ffmpeg", "-i", pipe, "-c", "copy", "out.mp4"],
+    ] {
+        let mut child = Command::new(bin())
+            .args(args)
+            .env_clear()
+            .env("PATH", stand_in())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let code = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status.code();
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(code, Some(7), "{args:?}");
+    }
 }
 
 #[test]
@@ -1494,13 +1781,13 @@ fn coreav_ffmpeg_runs_ffmpeg_for_what_it_refuses_once_the_input_is_read() {
     assert!(native.stdout.is_empty());
     assert!(native.stderr.is_empty(), "{}", native.stderr);
     let written = std::fs::read(&output).unwrap();
-    let garbage = work.join("garbage.mp4");
-    std::fs::write(&garbage, b"not a movie at all").unwrap();
+    let damaged = work.join("damaged.mp4");
+    std::fs::write(&damaged, b"\0\0\0\x20ftypisom").unwrap();
     let rejected = coreav(
         &[
             "ffmpeg",
             "-i",
-            garbage.to_str().unwrap(),
+            damaged.to_str().unwrap(),
             "-c",
             "copy",
             "-y",

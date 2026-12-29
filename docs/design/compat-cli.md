@@ -1029,15 +1029,15 @@ status 4**, a status no other `coreav` command uses, so a script can tell
 "not supported here" from a failure. Rejected: reusing 1 (a rejected file)
 or 2 (a usage error), which would make a refusal look like a bad file or a
 typo. The other statuses keep their meaning in every `coreav` command: 1 the
-input was rejected (unrecognized or invalid; the
-message names the input, as `ffprobe`'s does), 2 a malformed command (a
+input was rejected (invalid, or unrecognized by a command without a fallback
+such as `coreav probe`; the message names the input, as `ffprobe`'s does), 2 a malformed command (a
 missing value, a second input, a value that does not parse; `ffprobe` also
 refuses those), 3 the input could not be read (missing, unreadable, a
 failed remote read), 141 standard output closed by its reader. `ffprobe`
 itself exits 1 for all of 1 to 3; a script that tests for success sees the
 same answer.
 
-Recognized standalone MP3, FLAC and WAV inputs are unsupported containers, not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
+Inputs in a format that CoreAV does not read, such as AVI, FLV and standalone MP3, are not invalid files: they use the FFmpeg fallback, or exit 4 when strict-safe mode or an unavailable fallback prevents it. Builds without networking refuse URL inputs with status 2 before opening an input, consistently with `coreav probe`; they are not missing local files and do not produce status 3. The WebAssembly build cannot start another process, so a command needing FFmpeg exits 4 even when the host has FFmpeg installed.
 
 Audio bitrate and quality expressions outside the native numeric grammar are passed unchanged to FFmpeg, whose exit status is preserved. Strict-safe mode refuses them with status 4 without attempting to validate FFmpeg's expression grammar.
 
@@ -1609,8 +1609,8 @@ runs the command as given ("Fallback to FFmpeg"). Each refusal
 leaves the files as they were, so FFmpeg finds them so: most come before
 any output is written, the ones found once the input is read included (an
 output that exists without `-y` or `-n`), and a join's come at its end,
-with the join written to a temporary file that is then removed. A file CoreAV
-rejects exits 1, a malformed command 2, an unreadable input 3.
+with the join written to a temporary file that is then removed. A damaged
+file that CoreAV rejects exits 1, a malformed command 2, an unreadable input 3.
 
 With `-n`, an output that exists is kept and the command exits 0, as
 FFmpeg's does, also when it is the input itself. FFmpeg looks only for a
@@ -2780,10 +2780,10 @@ and that the worker run directly refuses to open the FFmpeg backend.
    there the bytes are compared, which skips a copy of `coreav` too.
 3. None found: the refusal stands, exit 4, as today.
 
-Only a refusal is handed on. A file CoreAV rejects (exit 1), a malformed
-command (2) and an input that cannot be read (3) keep their status: the
-rejection of a file is CoreAV's verdict on that file, and handing it on
-would send FFmpeg exactly the files the checks stopped. No refusal writes
+Only a refusal is handed on. A file in a format CoreAV reads that it rejects
+(exit 1), a malformed command (2) and an input that cannot be read (3) keep
+their status: the rejection of a file is CoreAV's verdict on that file, and
+handing it on would send FFmpeg exactly the files the checks stopped. No refusal writes
 output, so no partial output exists. A refusal while the command line is
 parsed comes before the input is opened, so FFmpeg gets standard input
 unread; one while the job is planned or run comes once the input is read
@@ -2791,6 +2791,38 @@ unread; one while the job is planned or run comes once the input is read
 back on exit 1 too, which a drop-in would like but which defeats the
 checks; and a per-tool pair of variables, where one directory is how FFmpeg
 installs both tools.
+
+An input that no reader of CoreAV recognizes is a refusal, so FFmpeg reads
+AVI, FLV, ASF, MPEG-PS, HLS playlists, AIFF, images, subtitle files and the
+rest, or gives its own error. The first bytes decide, not the name:
+
+- **Damage.** A damaged MP4, MOV, Matroska, WebM, WAVE or FLAC file still
+  starts as one, and keeps exit 1 where CoreAV rejects it. `-f null` is the
+  exception: a fault is a refusal there ([null-output.md](null-output.md)). A
+  file whose start is lost too, or an empty one, is in no format that CoreAV
+  can tell, and FFmpeg gets it.
+- **Transport streams.** They have no signature but a sync byte every 188, 192
+  or 204 bytes, and may start after other bytes. In a mebibyte of compressed
+  data three such bytes stand in a row by chance in one file of six. So a stream
+  that starts after 204 bytes or more, longer than the rest of a cut packet,
+  and that cannot be read is no transport stream. Neither is one too short for
+  three packets: one such byte then makes a stream, and it is the letter `G`,
+  which `#EXT-X-TARGETDURATION` puts into every short playlist. A short stream
+  that can be read stays native.
+- **`-f` before `-i`.** The command names the format, so a file in another one
+  keeps exit 1, and a missing one exit 3, whatever its name. An `ffprobe`
+  command without sections hands every failure on, this one too.
+- **Numbered images.** A name with one `%d` or `%03d` that is no file is a
+  refusal too, because FFmpeg looks for the images it stands for, also as an
+  entry of a concat list. Two percent signs, with or without decimal digits
+  between them (`%%`, `%2%`, `%12%`), stand for one percent sign. FFmpeg finds
+  no images for a name with a second number or with a `%` in any other use. Any
+  other missing file keeps exit 3.
+- **Concat lists.** With an output that is one of the listed files the command
+  keeps exit 1 or 3: FFmpeg would write over its own input.
+- **Pipes.** Neither tool opens a named pipe or a device as an input: FFmpeg
+  gets it unread. Only a concat list is read from one, which
+  is why a listed file in an unknown format then keeps exit 1.
 
 ### Running it
 
