@@ -720,6 +720,8 @@ fn frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does() {
     let sized = |size| f.success(&["-s", size, "-f", "rawvideo"], "-");
     assert!(sized("64x48") == stored);
     assert!(sized("48x64") == f.decode("90.mp4", "yuv420p"));
+    let colours = ["-s", "48x64", "-f", "rawvideo", "-pix_fmt", "rgb24"];
+    check_left_to_ffmpeg(&f, &colours);
 
     // The roll of an equirectangular projection turns the viewer.
     let mirrored = std::fs::read(f.dir.join("transpose-matroska.mkv")).unwrap();

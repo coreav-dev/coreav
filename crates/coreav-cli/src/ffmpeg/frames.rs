@@ -1698,11 +1698,14 @@ impl Run<'_> {
         };
         // 4:2:2 on its side has no pixel format here, and raw video isn't
         // scaled. FFmpeg converts and scales it.
-        let sideways = |by: Orientation| {
-            let chroma = Chroma::Cs422;
-            let yuv422 = matches!(format, PixelFormat::Yuv { chroma: c, .. } if c == chroma);
-            by.swaps_sides() && color.is_none() && yuv422
-        };
+        let sideways = self.orientation.swaps_sides()
+            && matches!(
+                format,
+                PixelFormat::Yuv {
+                    chroma: Chroma::Cs422,
+                    ..
+                }
+            );
         let asked = |by: Orientation| {
             let (width, height) = (picture.width(), picture.height());
             let size = if by.swaps_sides() {
@@ -1712,7 +1715,7 @@ impl Run<'_> {
             };
             (self.command.encoding.size.as_ref()).is_none_or(|asked| *asked == size)
         };
-        if sideways(self.orientation) || !asked(self.orientation) && asked(self.own_turn) {
+        if color.is_none() && (sideways || !asked(self.orientation) && asked(self.own_turn)) {
             self.orientation = self.own_turn;
         }
         #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
