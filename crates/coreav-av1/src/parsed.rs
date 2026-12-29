@@ -3,6 +3,7 @@
 //! index maps. Reconstruction reads this and the frame's block information
 //! and no symbol, so the two need not run together.
 
+use crate::error::{Error, LimitKind, Result};
 use crate::tile::Block;
 
 /// The parsed blocks of a superblock.
@@ -18,7 +19,55 @@ pub(crate) struct ParsedSuperblock {
     pub(crate) levels: Vec<Level>,
 }
 
+/// How many records of each kind there are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecordCounts {
+    pub(crate) blocks: u64,
+    pub(crate) transforms: u64,
+    pub(crate) color_maps: u64,
+    pub(crate) levels: u64,
+}
+
+impl RecordCounts {
+    pub(crate) fn bytes(self) -> u64 {
+        self.blocks * size_of::<ParsedBlock>() as u64
+            + self.transforms * size_of::<ParsedTransform>() as u64
+            + self.color_maps
+            + self.levels * size_of::<Level>() as u64
+    }
+}
+
+/// Empties `records` and gives it room for `len` of them and no more, or
+/// `Error::Limit(LimitKind::Memory)` when they cannot be allocated.
+pub(crate) fn reserve<T>(records: &mut Vec<T>, len: u64) -> Result<()> {
+    let too_large = Error::Limit(LimitKind::Memory);
+    let len = usize::try_from(len).map_err(|_| too_large)?;
+    records.clear();
+    if records.capacity() != len {
+        *records = Vec::new();
+        records.try_reserve_exact(len).map_err(|_| too_large)?;
+    }
+    Ok(())
+}
+
 impl ParsedSuperblock {
+    /// Empties it and gives it room for `counts` records and no more.
+    pub(crate) fn reserve(&mut self, counts: RecordCounts) -> Result<()> {
+        reserve(&mut self.blocks, counts.blocks)?;
+        reserve(&mut self.transforms, counts.transforms)?;
+        reserve(&mut self.color_maps, counts.color_maps)?;
+        reserve(&mut self.levels, counts.levels)
+    }
+
+    pub(crate) fn capacities(&self) -> RecordCounts {
+        RecordCounts {
+            blocks: self.blocks.capacity() as u64,
+            transforms: self.transforms.capacity() as u64,
+            color_maps: self.color_maps.capacity() as u64,
+            levels: self.levels.capacity() as u64,
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.blocks.clear();
         self.transforms.clear();

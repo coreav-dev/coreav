@@ -15,9 +15,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use crate::error::{Error, LimitKind, Result};
-use crate::filter::{RowFilter, add_film_grain};
+use crate::filter::{RowFilter, add_film_grain, grain_bytes};
 use crate::frame::FrameHeader;
-use crate::parser::{Frame, Sources, frame_bytes};
+use crate::parser::{Frame, OWN_BYTES, Sources, frame_bytes};
 use crate::recon::{Samples, Scratch};
 use crate::sequence::SequenceHeader;
 use crate::stored::{Buffers, EVERY_ROW, Final, Stored};
@@ -114,6 +114,11 @@ pub(crate) struct Grain {
 }
 
 impl Grain {
+    /// The most bytes that making the copy takes, the copy included.
+    pub(crate) fn bytes(&self) -> u64 {
+        OWN_BYTES.saturating_add(grain_bytes(&self.sequence, &self.header))
+    }
+
     pub(crate) fn run(&self) -> Result<()> {
         let mut samples = self.source.samples()?.try_copy()?;
         add_film_grain(&self.sequence, &self.header, &mut samples)?;
@@ -173,18 +178,45 @@ impl QueuedTiles {
     }
 }
 
-/// The records of frames that are finished, for the next ones to fill.
-type Records = Mutex<Vec<ParsedFrame>>;
-
-fn lock(records: &Records) -> MutexGuard<'_, Vec<ParsedFrame>> {
-    records.lock().unwrap_or_else(PoisonError::into_inner)
+/// What the decoding of a frame leaves for that of a later one to fill: its
+/// records, and the buffers of its reconstruction.
+struct Workspace {
+    parsed: ParsedFrame,
+    scratch: Scratch,
 }
 
-/// What a thread keeps from one frame to the next.
-struct Worker {
-    records: Arc<Records>,
+impl Workspace {
+    fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Workspace {
+        Workspace {
+            parsed: ParsedFrame::default(),
+            scratch: Scratch::new(seq, hdr),
+        }
+    }
+
+    /// The bytes it takes for a frame of `hdr`.
+    fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        ParsedFrame::bytes_for(seq, hdr) + Scratch::bytes_for(seq, hdr)
+    }
+
+    /// Whether a frame of `hdr` can fill it as it is.
+    fn is_for(&self, seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
+        self.parsed.is_for(seq, hdr) && self.scratch.is_for(seq, hdr)
+    }
+}
+
+/// The workspaces no frame is using.
+type Workspaces = Mutex<Vec<Workspace>>;
+
+fn lock(idle: &Workspaces) -> MutexGuard<'_, Vec<Workspace>> {
+    idle.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the threads take from one frame to the next. A thread that decodes
+/// none holds nothing.
+#[derive(Clone, Default)]
+struct Idle {
+    workspaces: Arc<Workspaces>,
     buffers: Arc<Buffers>,
-    scratch: Scratch,
 }
 
 impl FrameTask {
@@ -203,37 +235,40 @@ impl FrameTask {
             frame.decode_tile(hdr, seq, tile_num, data)?;
         }
         if self.is_whole() {
-            let (saved, samples) = frame.finish(hdr, seq)?;
-            self.output.save(saved);
-            self.output.finish(Final::frame(samples.finish(), None));
+            frame.finish(hdr, seq, &self.output)?;
         }
         Ok(())
     }
 
-    fn run(&self, worker: &mut Worker, order: &Order) -> Result<()> {
+    fn run(&self, idle: &Idle, order: &Order) -> Result<()> {
         if !self.is_whole() {
             return self.run_in_order();
         }
-        self.by_rows(worker, order)
+        self.by_rows(idle, order)
     }
 
     /// Parses the frame, then reconstructs and filters it row by row. The
     /// errors that streams give are those of symbols, so that parsing every
     /// tile first meets the first of them that [`FrameTask::run_in_order`]
     /// does.
-    fn by_rows(&self, worker: &mut Worker, order: &Order) -> Result<()> {
+    fn by_rows(&self, idle: &Idle, order: &Order) -> Result<()> {
         let (seq, hdr) = (&self.sequence, &self.header);
-        let mut frame = Frame::new(hdr, seq, &self.sources, worker.buffers.take_frame())?;
-        let mut parsed = lock(&worker.records).pop().unwrap_or_default();
-        let scratch = &mut worker.scratch;
+        let mut frame = Frame::new(hdr, seq, &self.sources, idle.buffers.take_frame())?;
+        let workspace = lock(&idle.workspaces).pop();
+        let mut workspace = workspace
+            .filter(|w| w.is_for(seq, hdr))
+            .unwrap_or_else(|| Workspace::new(seq, hdr));
+        let Workspace { parsed, scratch } = &mut workspace;
         parsed.start(seq, hdr)?;
         for (tile_num, data) in self.tiles.iter() {
             if order.stopped() {
                 return Err(STOPPED);
             }
-            frame.parse_tile(hdr, seq, tile_num, data, &mut parsed)?;
+            frame.parse_tile(hdr, seq, tile_num, data, parsed)?;
         }
-        self.output.save(frame.saved(hdr, seq)?);
+        if self.output.is_referenced() {
+            self.output.save(frame.saved(hdr, seq)?);
+        }
         parsed.order_by_rows();
         let Frame {
             blocks,
@@ -244,7 +279,7 @@ impl FrameTask {
         scratch.start_frame(&refs);
         let mut filter = RowFilter::new(seq, hdr, &blocks, &samples)?;
         self.output
-            .start(Final::frame(filter.shared(&samples), Some(&worker.buffers)));
+            .start(Final::frame(filter.shared(&samples), Some(&idle.buffers)));
         let mi_rows = hdr.size.mi_rows as usize;
         parsed.reconstruct(
             (seq, hdr),
@@ -266,7 +301,8 @@ impl FrameTask {
         )?;
         filter.finish(samples)?.finish();
         self.output.publish(EVERY_ROW);
-        lock(&worker.records).push(parsed);
+        scratch.end_frame();
+        lock(&idle.workspaces).push(workspace);
         Ok(())
     }
 }
@@ -279,10 +315,10 @@ enum Work {
 }
 
 impl Work {
-    fn run(&self, worker: &mut Worker, order: &Order) -> Result<()> {
+    fn run(&self, idle: &Idle, order: &Order) -> Result<()> {
         match self {
             Work::Frame(task, grain) => {
-                task.run(worker, order)?;
+                task.run(idle, order)?;
                 grain.as_ref().map_or(Ok(()), |g| g.run())
             }
             Work::Grain(grain) => grain.run(),
@@ -314,8 +350,7 @@ pub(crate) struct Threads {
     order: Arc<Order>,
     work: Option<Sender<(u64, Work)>>,
     threads: Vec<JoinHandle<()>>,
-    records: Arc<Records>,
-    buffers: Arc<Buffers>,
+    idle: Idle,
     /// The number of the next frame, the bytes the last one admitted needs
     /// and those the ones before it that may still be in flight do.
     next: u64,
@@ -332,19 +367,14 @@ impl Threads {
         let (sender, receiver) = channel();
         let receiver = Arc::new(Mutex::new(receiver));
         let order = Arc::new(Order::default());
-        let records = Arc::new(Records::default());
-        let buffers = Arc::new(Buffers::default());
+        let idle = Idle::default();
         let threads: Vec<_> = (0..count)
             .map_while(|_| {
                 let (receiver, order) = (Arc::clone(&receiver), Arc::clone(&order));
-                let mut worker = Worker {
-                    records: Arc::clone(&records),
-                    buffers: Arc::clone(&buffers),
-                    scratch: Scratch::default(),
-                };
+                let idle = idle.clone();
                 std::thread::Builder::new()
                     .name("coreav-av1".into())
-                    .spawn(move || work(&receiver, &order, &mut worker))
+                    .spawn(move || work(&receiver, &order, &idle))
                     .ok()
             })
             .collect();
@@ -353,8 +383,7 @@ impl Threads {
             work: Some(sender),
             depth: threads.len(),
             threads,
-            records,
-            buffers,
+            idle,
             next: 0,
             last: 0,
             recent: VecDeque::new(),
@@ -375,9 +404,10 @@ impl Threads {
     #[cfg(test)]
     pub(crate) fn keep_records(&self, seq: &SequenceHeader, hdr: &FrameHeader, count: usize) {
         for _ in 0..count {
-            let mut records = ParsedFrame::default();
-            records.start(seq, hdr).unwrap_or_else(|e| panic!("{e}"));
-            lock(&self.records).push(records);
+            let mut workspace = Workspace::new(seq, hdr);
+            let started = workspace.parsed.start(seq, hdr);
+            started.unwrap_or_else(|e| panic!("{e}"));
+            lock(&self.idle.workspaces).push(workspace);
         }
     }
 
@@ -388,17 +418,17 @@ impl Threads {
 
     #[cfg(test)]
     pub(crate) fn buffers(&self) -> &Buffers {
-        &self.buffers
+        &self.idle.buffers
     }
 
     #[cfg(test)]
     pub(crate) fn shared_buffers(&self) -> Arc<Buffers> {
-        Arc::clone(&self.buffers)
+        Arc::clone(&self.idle.buffers)
     }
 
     #[cfg(test)]
     pub(crate) fn records_kept(&self) -> usize {
-        lock(&self.records).len()
+        lock(&self.idle.workspaces).len()
     }
 
     pub(crate) fn depth(&self) -> usize {
@@ -406,14 +436,14 @@ impl Threads {
     }
 
     /// The bytes a frame with `tiles` bytes of tiles needs while it is in
-    /// flight, beside what it leaves: what one thread needs, the row the
-    /// filters keep back, its records and its tiles. The samples it leaves
+    /// flight, beside what it leaves: its arrays, the row the filters keep
+    /// back, its workspace and its tiles. The samples it leaves
     /// are those it decodes, or with superres those it upscales them to.
     pub(crate) fn bytes(seq: &SequenceHeader, hdr: &FrameHeader, tiles: usize) -> u64 {
         let ranges = u64::from(hdr.tile_info.num_tiles()) * size_of::<Range<usize>>() as u64;
         [
             Samples::row_bytes(seq, hdr),
-            ParsedFrame::bytes_for(seq, hdr),
+            Workspace::bytes_for(seq, hdr),
             tiles as u64,
             ranges,
         ]
@@ -434,7 +464,7 @@ impl Threads {
         room: u64,
     ) -> Result<bool> {
         self.make_room(Threads::bytes(seq, hdr, tiles), room)?;
-        lock(&self.records).retain(|r| r.is_for(seq, hdr));
+        lock(&self.idle.workspaces).retain(|r| r.is_for(seq, hdr));
         Ok(self.depth > 1)
     }
 
@@ -445,14 +475,14 @@ impl Threads {
         self.depth = fit.clamp(1, self.threads.len());
         self.order
             .wait((self.next + 1).saturating_sub(self.depth as u64))?;
-        let records = if self.depth == 1 {
+        let workspaces = if self.depth == 1 {
             0
         } else {
             self.depth
                 .saturating_sub(self.order.unfinished(self.next) as usize)
         };
-        lock(&self.records).truncate(records);
-        self.buffers.set_limit(self.kept_at_most(most, room));
+        lock(&self.idle.workspaces).truncate(workspaces);
+        self.idle.buffers.set_limit(self.kept_at_most(most, room));
         Ok(())
     }
 
@@ -474,7 +504,7 @@ impl Threads {
     /// Makes the copy `grain` describes, with `room` bytes for all the frames
     /// in flight.
     pub(crate) fn grain(&mut self, grain: Grain, room: u64) -> Result<()> {
-        self.make_room(grain.output.bytes(), room)?;
+        self.make_room(grain.bytes(), room)?;
         self.give(Work::Grain(Box::new(grain)));
         Ok(())
     }
@@ -509,12 +539,12 @@ impl Drop for Threads {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        self.buffers.set_limit(0);
+        self.idle.buffers.set_limit(0);
     }
 }
 
 /// Decodes the frames `receiver` gives until the decoder is gone.
-fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order, worker: &mut Worker) {
+fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order, idle: &Idle) {
     loop {
         let next = receiver
             .lock()
@@ -526,15 +556,11 @@ fn work(receiver: &Mutex<Receiver<(u64, Work)>>, order: &Order, worker: &mut Wor
         let done = if order.stopped() {
             Err(STOPPED)
         } else {
-            catch_unwind(AssertUnwindSafe(|| work.run(worker, order))).unwrap_or_else(|_| {
-                worker.scratch = Scratch::default();
-                Err(PANICKED)
-            })
+            catch_unwind(AssertUnwindSafe(|| work.run(idle, order))).unwrap_or(Err(PANICKED))
         };
         if done.is_err() {
             work.fail();
         }
-        worker.scratch.end_frame();
         drop(work);
         order.finish(number, done);
     }

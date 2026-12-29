@@ -1,5 +1,7 @@
 //! What a decoder with threads really allocates stays within its memory
-//! budget, on 1080p and 4K streams, and a budget below that is refused.
+//! budget, on 1080p and 4K streams, and a budget below that is refused. The
+//! same for very small frames, for which the buffers of the decoder itself
+//! are most of what it takes, and what the kernels allocate.
 //!
 //! No test harness: the counts cover the whole process, and libtest's main
 //! thread still allocates after it has started a test.
@@ -14,6 +16,11 @@ use std::collections::VecDeque;
 
 use coreav_av1::{Error, LimitKind, Limits, Obu, Parser, Picture};
 use coreav_counting_alloc::{CountingAllocator, measure_process};
+use coreav_kernels_av1::{
+    BitDepth, FilmGrain, GrainFrame, InterBlock, InterpFilter, Plane, PlaneMut, RestorationBlock,
+    Source, WORKING_BYTES, block_inter_prediction, film_grain, film_grain_bytes,
+    self_guided_filter, wiener_filter,
+};
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -25,6 +32,16 @@ const STREAMS: [(&str, &[u8]); 2] = [
     ("4K", include_bytes!("data/testsrc2-3840x2160.ivf")),
 ];
 const THREADS: usize = 4;
+
+/// Streams of the `coreav-av1` crate's random test encoder, 72x198 samples
+/// and smaller or little larger: inter frames, inter frames of another size,
+/// intra frames with every filter, and intra block copy.
+const SMALL: [(&str, &[u8]); 4] = [
+    ("inter", include_bytes!("data/random-inter-72x198.ivf")),
+    ("small inter", include_bytes!("data/random-inter-small.ivf")),
+    ("filtered", include_bytes!("data/random-filtered.ivf")),
+    ("intrabc", include_bytes!("data/random-intrabc.ivf")),
+];
 
 fn units(ivf: &[u8]) -> Vec<&[u8]> {
     let mut rest = &ivf[32..];
@@ -48,13 +65,13 @@ struct Run {
     peak: u64,
 }
 
-fn run(units: &[&[u8]], budget: u64) -> Run {
+fn run(units: &[&[u8]], budget: u64, threads: usize) -> Run {
     let limits = Limits {
         max_memory_bytes: budget,
         ..Limits::default()
     };
     let ((pictures, depth), counters) = measure_process(|| {
-        let mut parser = Parser::new(limits).with_threads(THREADS);
+        let mut parser = Parser::new(limits).with_threads(threads);
         let mut depth = 0;
         let mut decode = || {
             let mut waiting: VecDeque<Picture> = VecDeque::new();
@@ -97,7 +114,7 @@ fn lower_until_refused(name: &str, units: &[&[u8]]) -> Vec<usize> {
     let mut budget = 8 << 30;
     let mut depths = Vec::new();
     loop {
-        let run = run(units, budget);
+        let run = run(units, budget, THREADS);
         println!(
             "{name}, {} units: budget {budget}, {} frames in flight, peak {}, {:?}",
             units.len(),
@@ -121,7 +138,148 @@ fn lower_until_refused(name: &str, units: &[&[u8]]) -> Vec<usize> {
     }
 }
 
+/// Decodes `units` within every budget of a range from one that refuses them
+/// to one with room for several frames.
+fn every_small_budget(name: &str, units: &[&[u8]]) {
+    for threads in [1, 3, 16] {
+        let (mut accepted, mut refused, mut closest) = (0, 0, u64::MAX);
+        for budget in (1..200).map(|n| n << 15) {
+            let run = run(units, budget, threads);
+            assert!(
+                run.peak <= budget,
+                "{name}, {threads}: {} > {budget}",
+                run.peak
+            );
+            match run.pictures {
+                Ok(_) => {
+                    accepted += 1;
+                    closest = closest.min(budget - run.peak);
+                }
+                Err(error) => {
+                    assert_eq!(error, Error::Limit(LimitKind::Memory));
+                    assert_eq!(accepted, 0, "{name}, {threads}: {budget}");
+                    refused += 1;
+                }
+            }
+        }
+        println!(
+            "{name}, {threads} threads: {accepted} accepted, {refused} refused, {closest} left"
+        );
+        assert!(accepted > 50 && refused > 0);
+    }
+}
+
+/// The most bytes `kernel` allocates.
+fn allocated(kernel: impl FnOnce() -> Option<()>) -> usize {
+    let (done, counters) = measure_process(kernel);
+    assert_eq!(done, Some(()));
+    counters.peak_bytes as usize
+}
+
+/// Each kernel that allocates, on the largest block it is given.
+fn kernels_allocate_no_more_than_they_say() {
+    const SIDE: usize = 320;
+    let samples = vec![100u16; SIDE * SIDE];
+    let plane = Plane::new(&samples, SIDE, SIDE, SIDE).unwrap();
+    let mut pred = vec![0; 128 * 128];
+    for step in [1024, 2048] {
+        for at in [-64 << 10, 8 << 10] {
+            let block = InterBlock {
+                x: at + 512,
+                y: at + 512,
+                x_step: step,
+                y_step: step,
+                w: 128,
+                h: 128,
+                last_x: SIDE - 1,
+                last_y: SIDE - 1,
+                filter: [InterpFilter::EightTap; 2],
+                compound: true,
+            };
+            let bytes =
+                allocated(|| block_inter_prediction(&plane, &block, BitDepth::Ten, &mut pred));
+            assert!(bytes <= WORKING_BYTES, "{bytes}");
+        }
+    }
+    let source = Source {
+        curr: plane,
+        cdef: plane,
+        plane_end_x: SIDE - 1,
+        plane_end_y: SIDE - 1,
+        stripe_start_y: 64,
+        stripe_end_y: 127,
+    };
+    let mut to = vec![0u16; SIDE * SIDE];
+    let mut to = PlaneMut::new(&mut to, SIDE, SIDE, SIDE).unwrap();
+    let block = RestorationBlock {
+        x: 64,
+        y: 64,
+        w: 64,
+        h: 64,
+        to_y: 64,
+    };
+    let (sets, xqd) = ([2, 140, 1, 3236], [-32, 31]);
+    for bytes in [
+        allocated(|| self_guided_filter(&source, &mut to, block, sets, xqd, BitDepth::Ten)),
+        allocated(|| wiener_filter(&source, &mut to, block, [[3, -7, 15]; 2], BitDepth::Ten)),
+    ] {
+        assert!((1..=WORKING_BYTES).contains(&bytes), "{bytes}");
+    }
+    for w in [1, 31, 33, 319, 320] {
+        for sub in [false, true] {
+            let frame = GrainFrame {
+                w,
+                h: 100,
+                sub_x: sub,
+                sub_y: sub,
+                mono_chrome: false,
+                mc_identity: false,
+            };
+            let grain = FilmGrain {
+                apply_grain: true,
+                grain_seed: 1234,
+                update_grain: true,
+                film_grain_params_ref_idx: 0,
+                num_y_points: 1,
+                point_y_value: [128; 14],
+                point_y_scaling: [80; 14],
+                chroma_scaling_from_luma: false,
+                num_cb_points: 1,
+                point_cb_value: [128; 10],
+                point_cb_scaling: [80; 10],
+                num_cr_points: 1,
+                point_cr_value: [128; 10],
+                point_cr_scaling: [80; 10],
+                grain_scaling_minus_8: 2,
+                ar_coeff_lag: 3,
+                ar_coeffs_y_plus_128: [130; 24],
+                ar_coeffs_cb_plus_128: [130; 25],
+                ar_coeffs_cr_plus_128: [130; 25],
+                ar_coeff_shift_minus_6: 1,
+                grain_scale_shift: 0,
+                cb_mult: 128,
+                cb_luma_mult: 192,
+                cb_offset: 256,
+                cr_mult: 128,
+                cr_luma_mult: 192,
+                cr_offset: 256,
+                overlap_flag: true,
+                clip_to_restricted_range: false,
+            };
+            let mut planes = [(); 3].map(|()| vec![100u16; SIDE * SIDE]);
+            let mut planes = planes
+                .each_mut()
+                .map(|p| PlaneMut::new(p, SIDE, SIDE, SIDE).unwrap());
+            let bytes = allocated(|| film_grain(&grain, &mut planes, frame, BitDepth::Ten));
+            let said = film_grain_bytes(frame);
+            assert!(bytes <= said, "{w}: {bytes} > {said}");
+        }
+    }
+    println!("test kernels_allocate_no_more_than_they_say ... ok");
+}
+
 fn main() {
+    kernels_allocate_no_more_than_they_say();
     for (name, ivf) in STREAMS {
         let units = units(ivf);
         assert_eq!(units.len(), 10);
@@ -132,4 +290,8 @@ fn main() {
         assert!(!lower_until_refused(name, &units[..1]).is_empty());
     }
     println!("test a_budget_below_what_a_decode_took_is_kept_to_or_refused ... ok");
+    for (name, ivf) in SMALL {
+        every_small_budget(name, &units(ivf));
+    }
+    println!("test very_small_frames_keep_to_every_budget ... ok");
 }

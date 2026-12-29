@@ -8,8 +8,8 @@ use std::ops::Range;
 
 use coreav_kernels_av1::{
     BitDepth, CdefStrength, FilterSize, GrainFrame, Pass, Pixel, Plane, PlaneMut, RestorationBlock,
-    Source, Strength, Upscale, cdef_direction, cdef_filter, film_grain, loop_filter_edge,
-    self_guided_filter, superres_upscale, wiener_filter,
+    Source, Strength, Upscale, cdef_direction, cdef_filter, film_grain, film_grain_bytes,
+    loop_filter_edge, self_guided_filter, superres_upscale, wiener_filter,
 };
 
 use crate::blocks::{FrameBlocks, LrUnit, TileBlocks};
@@ -36,17 +36,8 @@ pub(crate) fn add_film_grain(
     if !seq.film_grain_params_present || !hdr.film_grain.apply_grain {
         return Ok(());
     }
-    let c = &seq.color;
-    let bit_depth = BitDepth::from_bits(c.bit_depth).ok_or(Error::Invalid("BitDepth"))?;
-    let frame = GrainFrame {
-        w: hdr.size.upscaled_width as usize,
-        h: hdr.size.frame_height as usize,
-        sub_x: c.subsampling_x,
-        sub_y: c.subsampling_y,
-        mono_chrome: c.mono_chrome,
-        // MC_IDENTITY.
-        mc_identity: c.matrix_coefficients == 0,
-    };
+    let bit_depth = BitDepth::from_bits(seq.color.bit_depth).ok_or(Error::Invalid("BitDepth"))?;
+    let frame = grain_frame(seq, hdr);
     let g = &hdr.film_grain;
     match samples {
         Samples::Eight(planes) => film_grain(
@@ -63,6 +54,25 @@ pub(crate) fn add_film_grain(
         ),
     }
     .ok_or(GRAIN_ERROR)
+}
+
+fn grain_frame(seq: &SequenceHeader, hdr: &FrameHeader) -> GrainFrame {
+    let c = &seq.color;
+    GrainFrame {
+        w: hdr.size.upscaled_width as usize,
+        h: hdr.size.frame_height as usize,
+        sub_x: c.subsampling_x,
+        sub_y: c.subsampling_y,
+        mono_chrome: c.mono_chrome,
+        // MC_IDENTITY.
+        mc_identity: c.matrix_coefficients == 0,
+    }
+}
+
+/// The bytes of the copy of a frame with film grain, and of what adding the
+/// grain allocates.
+pub(crate) fn grain_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    Samples::bytes_for(seq, hdr).saturating_add(film_grain_bytes(grain_frame(seq, hdr)) as u64)
 }
 
 /// `Round2( x, n )` of a size.
@@ -774,6 +784,19 @@ impl BufferRows {
     }
 }
 
+/// The loop restoration units of a frame.
+pub(crate) fn lr_units(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    let sub = (
+        usize::from(seq.color.subsampling_x),
+        usize::from(seq.color.subsampling_y),
+    );
+    (0..seq.color.num_planes())
+        .filter(|&plane| at(&hdr.loop_restoration.types, plane) != RestorationType::None)
+        .map(|plane| restoration_units(hdr, plane, if plane == 0 { (0, 0) } else { sub }))
+        .map(|(rows, cols)| rows as u64 * cols as u64)
+        .sum()
+}
+
 /// The bytes the in-loop filters of a frame allocate: the rows they buffer,
 /// the restoration units and the upscaled frame.
 pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
@@ -783,18 +806,9 @@ pub(crate) fn filter_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
     } else {
         0
     };
-    let sub = (
-        usize::from(seq.color.subsampling_x),
-        usize::from(seq.color.subsampling_y),
-    );
-    let units: usize = (0..seq.color.num_planes())
-        .filter(|&plane| at(&hdr.loop_restoration.types, plane) != RestorationType::None)
-        .map(|plane| restoration_units(hdr, plane, if plane == 0 { (0, 0) } else { sub }))
-        .map(|(rows, cols)| rows * cols)
-        .sum();
     Samples::row_bytes(seq, hdr)
         .saturating_mul((rows.band + rows.edges + rows.stripe) as u64)
-        .saturating_add((units * size_of::<LrUnit>()) as u64)
+        .saturating_add(lr_units(seq, hdr) * size_of::<LrUnit>() as u64)
         .saturating_add(upscaled)
 }
 
@@ -1222,7 +1236,9 @@ mod tests {
     use super::*;
     use crate::blocks::ModeInfo;
     use crate::parser::frame_bytes;
+    use crate::recon::Scratch;
     use crate::tile::tests::random_streams::frames;
+    use crate::tile::{allocated_contexts, context_bytes};
 
     fn allocated<P: Pixel>(f: &Frame<'_>, planes: Planes<P>) -> u64 {
         let rows = FilterRows::new(*f, &planes).unwrap();
@@ -1467,6 +1483,9 @@ mod tests {
                 RowFilter::High(f) => 2 * f.kept.iter().map(Vec::capacity).sum::<usize>(),
             };
             assert!(Samples::row_bytes(seq, hdr) >= kept as u64);
+            let buffers = Scratch::new(seq, hdr).bytes() as u64;
+            assert!((buffers..=buffers + 1024).contains(&Scratch::bytes_for(seq, hdr)));
+            assert_eq!(context_bytes(hdr), allocated_contexts(seq, hdr));
             kept_rows += usize::from(kept > 0);
             let charged = frame_bytes(seq, hdr);
             assert!(charged >= own + filters, "{charged} {own} {filters}");

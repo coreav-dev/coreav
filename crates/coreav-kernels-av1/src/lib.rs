@@ -73,7 +73,7 @@ pub use compound::{
     inter_intra_mask, inter_post_round, wedge_mask, write_compound, write_inter_intra,
 };
 pub use deblock::{FilterSize, Pass, Strength, loop_filter_edge};
-pub use grain::{FilmGrain, GrainFrame, film_grain};
+pub use grain::{FilmGrain, GrainFrame, film_grain, film_grain_bytes};
 pub use inter::{InterBlock, InterpFilter, block_inter_prediction, write_prediction};
 pub use intra::{Cfl, Intra, IntraMode, predict_cfl, predict_intra};
 pub use palette::predict_palette;
@@ -134,6 +134,11 @@ impl BitDepth {
         (1 << self.bits()) - 1
     }
 }
+
+/// The most bytes a kernel allocates while it runs, other than
+/// [`film_grain`]: [`block_inter_prediction`] of 128x128 samples from a
+/// reference twice as high, or [`self_guided_filter`] of 64x64.
+pub const WORKING_BYTES: usize = 136 << 10;
 
 mod sealed {
     /// A slice of samples by their type.

@@ -4,18 +4,20 @@
 
 use std::sync::{Arc, Weak};
 
+use coreav_kernels_av1::WORKING_BYTES;
+
 use crate::bits::BitReader;
 use crate::blocks::FrameBlocks;
 use crate::cdf::Cdfs;
 use crate::error::{Error, Result};
-use crate::filter::{filter_bytes, postfilter};
+use crate::filter::{filter_bytes, grain_bytes, lr_units, postfilter};
 use crate::frame::{Context, FrameHeader, FrameType, PRIMARY_REF_NONE};
 use crate::limits::Limits;
 use crate::metadata::Metadata;
 use crate::mfmv::{MotionField, motion_field_estimation, stored_mvs};
 use crate::obu::{ObuHeader, ObuType};
 use crate::picture::Picture;
-use crate::recon::{Samples, SharedFrame};
+use crate::recon::{Samples, Scratch, SharedFrame};
 use crate::refs::{FrameReferences, NUM_REF_FRAMES, RefSlot, RefSlots, Reference};
 use crate::sequence::SequenceHeader;
 #[cfg(test)]
@@ -23,7 +25,7 @@ use crate::stored::Buffers;
 use crate::stored::{Final, Saved, Stored};
 use crate::symbol::SymbolDecoder;
 use crate::threads::{FrameTask, Grain, QueuedTiles, Threads};
-use crate::tile::{ParsedFrame, TileFrame, decode_tile};
+use crate::tile::{ParsedFrame, TileFrame, context_bytes, decode_tile, superblock_bytes};
 use crate::trace::Element;
 
 /// A frame the stream shows: a frame with `show_frame` equal to 1 once its
@@ -318,20 +320,25 @@ impl Frame {
         })
     }
 
-    /// The end of the decoding of a frame whose last tile was decoded:
-    /// [`Frame::saved`], and the samples after the in-loop filters.
+    /// The end of the decoding of a frame whose last tile was decoded: gives
+    /// `output` what [`Frame::saved`] returns, when a slot holds it, and the
+    /// samples after the in-loop filters.
     pub(crate) fn finish(
         mut self,
         header: &FrameHeader,
         sequence: &SequenceHeader,
-    ) -> Result<(Saved, Samples)> {
-        let saved = self.saved(header, sequence)?;
+        output: &Stored,
+    ) -> Result<()> {
+        if output.is_referenced() {
+            output.save(self.saved(header, sequence)?);
+        }
         let samples = postfilter(sequence, header, &self.blocks, self.samples)?;
         #[cfg(test)]
         if !header.frame_type.is_intra() && header.size.use_superres {
             crate::tile::tests::coverage::upscaled_inter_frame();
         }
-        Ok((saved, samples))
+        output.finish(Final::frame(samples.finish(), None));
+        Ok(())
     }
 }
 
@@ -659,7 +666,7 @@ impl Parser {
                 let tiles = if decoded {
                     self.limits.check_memory(
                         self.retained_bytes()
-                            .saturating_add(frame_bytes(&sequence, &frame))
+                            .saturating_add(one_thread_bytes(&sequence, &frame))
                             .saturating_add(Stored::saved_bytes(&frame)),
                     )?;
                     let sources = Sources::new(&frame, &refs, &self.stored)?;
@@ -887,9 +894,7 @@ impl Parser {
         match pending.tiles {
             Tiles::Skipped => return Ok(self.wrapup(&header, sequence, None)),
             Tiles::Decoded(frame) => {
-                let (saved, samples) = frame.finish(&header, sequence)?;
-                stored.save(saved);
-                stored.finish(Final::frame(samples.finish(), None));
+                frame.finish(&header, sequence, &stored)?;
                 if let Some(grain) = grain {
                     grain.run()?;
                 }
@@ -1081,7 +1086,7 @@ impl Parser {
             let shown = if self.grains(sequence, header) {
                 let grain = grain(sequence, header, source);
                 self.limits
-                    .check_memory(self.retained_bytes().saturating_add(grain.output.bytes()))?;
+                    .check_memory(self.retained_bytes().saturating_add(grain.bytes()))?;
                 let output = Arc::clone(&grain.output);
                 let room = self.room(sequence, header);
                 if let Some(threads) = &mut self.threads {
@@ -1145,19 +1150,27 @@ impl Parser {
     }
 }
 
-/// The most bytes a frame of `header` holds while it is decoded: its block
-/// state, CDFs, motion field (7.9) and loaded segment ids, and its samples
-/// with the upscaled frame (7.16) and the rows the in-loop filters buffer,
-/// or with the copy of a shown frame that film grain is added to (7.18.3).
+/// The most bytes a decoder takes beside what is counted for its frames: the
+/// headers and references of those in flight, what it keeps of those that are
+/// held, and up to 16 threads with their queue.
+pub(crate) const OWN_BYTES: u64 = 64 << 10;
+
+/// The most bytes that decoding a frame of `header` superblock by superblock
+/// takes, beside what it leaves for later frames to parse from.
+fn one_thread_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
+    frame_bytes(sequence, header)
+        .saturating_add(superblock_bytes(sequence, header))
+        .saturating_add(Scratch::bytes_for(sequence, header))
+}
+
+/// The most bytes a frame of `header` holds while it is decoded, beside the
+/// records of its blocks, the buffers of its reconstruction and what it
+/// leaves for later frames to parse from. First its samples with its block
+/// state, CDFs, motion field (7.9) and loaded segment ids, what parsing and the kernels allocate, the upscaled frame (7.16) and the rows
+/// the in-loop filters buffer; then its samples with the copy of a shown
+/// frame that film grain is added to (7.18.3).
 pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u64 {
-    let samples = Samples::bytes_for(sequence, header);
-    let grain = if sequence.film_grain_params_present {
-        samples
-    } else {
-        0
-    };
     let (mi_rows, mi_cols) = (header.size.mi_rows, header.size.mi_cols);
-    let blocks = FrameBlocks::bytes_for(mi_rows, mi_cols);
     let motion_field = if !header.frame_type.is_intra() && header.use_ref_frame_mvs {
         MotionField::bytes_for(mi_rows, mi_cols)
     } else {
@@ -1168,12 +1181,31 @@ pub(crate) fn frame_bytes(sequence: &SequenceHeader, header: &FrameHeader) -> u6
     } else {
         0
     };
-    samples
-        .saturating_add(filter_bytes(sequence, header).max(grain))
-        .saturating_add(blocks)
-        .saturating_add(motion_field)
-        .saturating_add(segment_ids)
-        .saturating_add(size_of::<Cdfs>() as u64)
+    // Those the frame starts from, those of the tile being parsed, and those
+    // it saves, which `Stored::saved_bytes` counts when a slot holds it.
+    let cdfs = if header.refresh_frame_flags == 0 {
+        3
+    } else {
+        2
+    };
+    let decoding = [
+        filter_bytes(sequence, header),
+        FrameBlocks::bytes_for(header, lr_units(sequence, header)),
+        motion_field,
+        segment_ids,
+        cdfs * size_of::<Cdfs>() as u64,
+        context_bytes(header),
+        WORKING_BYTES as u64,
+    ];
+    let decoding = decoding.into_iter().fold(0, u64::saturating_add);
+    let grain = if sequence.film_grain_params_present {
+        grain_bytes(sequence, header)
+    } else {
+        0
+    };
+    Samples::bytes_for(sequence, header)
+        .saturating_add(decoding.max(grain))
+        .saturating_add(OWN_BYTES)
 }
 
 /// The copy of the frame `source` with the film grain of `header`, which the

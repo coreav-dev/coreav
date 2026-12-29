@@ -13,7 +13,7 @@ use crate::filter::restoration_units;
 use crate::frame::{FrameHeader, RestorationType, TxMode};
 use crate::mv::{Mv, NONE};
 use crate::palette::{ColorMap, MAP_SIZE, Palette, color_map_size};
-use crate::parsed::{Level, ParsedBlock, ParsedSuperblock, ParsedTransform, Superblock};
+use crate::parsed::{ParsedBlock, ParsedSuperblock, RecordCounts, Superblock, reserve};
 use crate::recon::{Reconstruction, Samples, Scratch};
 use crate::refs::FrameReferences;
 use crate::sequence::SequenceHeader;
@@ -247,9 +247,11 @@ pub(crate) fn decode_tile<S: Symbols>(
         cdfs,
         refs,
     } = frame;
-    let mut scratch = Scratch::default();
+    let mut scratch = Scratch::new(seq, hdr);
     scratch.start_frame(refs);
     let mut tile = Tile::new(sd, seq, hdr, (blocks, cdfs, refs), tile_num)?;
+    tile.parsed
+        .reserve(record_counts(seq, hdr, superblock_dims(seq, hdr)))?;
     tile.superblocks(|tile, at| {
         let ends = (tile.mi_row_end, tile.mi_col_end);
         Reconstruction::new((seq, hdr), tile.blocks, refs, ends, samples, &mut scratch)
@@ -260,6 +262,84 @@ pub(crate) fn decode_tile<S: Symbols>(
     Ok((tile.sd, tile.cdf))
 }
 
+/// The most records an area of `rows` by `cols` 4x4 blocks of a frame of
+/// `hdr` gives: blocks and transform blocks of 4x4 samples, a coefficient for
+/// each sample of the transform blocks and, with palettes, two color index
+/// maps.
+fn record_counts(
+    seq: &SequenceHeader,
+    hdr: &FrameHeader,
+    (rows, cols): (u64, u64),
+) -> RecordCounts {
+    let area = |rows: u64, cols: u64| {
+        let c = &seq.color;
+        let chroma = 2 * u64::from(!c.mono_chrome);
+        let shift = u32::from(c.subsampling_x) + u32::from(c.subsampling_y);
+        rows * cols + ((chroma * rows * cols) >> shift)
+    };
+    let samples = |mi: u64| (mi * MI_SIZE as u64).next_multiple_of(64);
+    RecordCounts {
+        blocks: rows * cols,
+        transforms: area(rows, cols),
+        levels: area(samples(rows), samples(cols)),
+        color_maps: if hdr.allow_screen_content_tools {
+            2 * samples(rows) * samples(cols)
+        } else {
+            0
+        },
+    }
+}
+
+/// The 4x4 rows and columns of the largest superblock of a frame of `hdr`.
+fn superblock_dims(seq: &SequenceHeader, hdr: &FrameHeader) -> (u64, u64) {
+    let side = if seq.use_128x128_superblock { 32 } else { 16 };
+    (
+        u64::from(hdr.size.mi_rows.min(side)),
+        u64::from(hdr.size.mi_cols.min(side)),
+    )
+}
+
+/// The bytes that [`decode_tile`] takes for the records of a superblock.
+pub(crate) fn superblock_bytes(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    record_counts(seq, hdr, superblock_dims(seq, hdr)).bytes()
+}
+
+/// The most bytes that parsing a tile of a frame of `hdr` takes beside the
+/// frame's arrays, the CDF arrays and the records: what [`Tile::new`]
+/// allocates.
+pub(crate) fn context_bytes(hdr: &FrameHeader) -> u64 {
+    let (rows, cols) = (u64::from(hdr.size.mi_rows), u64::from(hdr.size.mi_cols));
+    let palettes = if hdr.allow_screen_content_tools {
+        (rows + cols) * size_of::<[Palette; 2]>() as u64
+    } else {
+        0
+    };
+    7 * (rows + 32 + cols + 32) + (crate::coeffs::QUANT_SIZE * size_of::<u16>()) as u64 + palettes
+}
+
+/// The bytes [`context_bytes`] stands for, as [`Tile::new`] allocates them.
+#[cfg(test)]
+pub(crate) fn allocated_contexts(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+    let mut blocks = TileBlocks::whole(0, 0).unwrap_or_else(|e| panic!("{e}"));
+    let (cdfs, refs) = (Cdfs::new(0), FrameReferences::default());
+    let sd = crate::symbol::SymbolDecoder::init_symbol(&[0; 8], true);
+    let tile = Tile::new(sd, seq, hdr, (&mut blocks, &cdfs, &refs), 0);
+    let tile = tile.unwrap_or_else(|e| panic!("{e}"));
+    let planes = [
+        &tile.above_level,
+        &tile.above_dc,
+        &tile.left_level,
+        &tile.left_dc,
+    ];
+    let segments = [&tile.above_seg_pred, &tile.left_seg_pred];
+    let contexts = planes.into_iter().flatten().chain(segments);
+    let bytes = contexts.map(Vec::len).sum::<usize>()
+        + size_of_val(&tile.quant[..])
+        + size_of_val(&tile.above_palette[..])
+        + size_of_val(&tile.left_palette[..]);
+    bytes as u64
+}
+
 /// The parsed tiles of a frame, whose reconstruction comes after them.
 #[derive(Default)]
 pub(crate) struct ParsedFrame {
@@ -267,7 +347,7 @@ pub(crate) struct ParsedFrame {
     superblocks: Vec<Mark>,
     /// What [`ParsedFrame::start`] allocated, for tests to check that it
     /// was enough.
-    capacities: [usize; 5],
+    capacities: (RecordCounts, u64),
 }
 
 /// A superblock of a [`ParsedFrame`].
@@ -281,68 +361,27 @@ struct Mark {
 }
 
 impl ParsedFrame {
-    /// The most records a frame of `hdr` gives: blocks and transform blocks
-    /// of 4x4 samples, a coefficient for each sample of the transform blocks
-    /// and, with palettes, two color index maps.
-    fn capacities(seq: &SequenceHeader, hdr: &FrameHeader) -> [u64; 5] {
+    /// The most records a frame of `hdr` gives, and its superblocks.
+    fn capacities(seq: &SequenceHeader, hdr: &FrameHeader) -> (RecordCounts, u64) {
         let (rows, cols) = (u64::from(hdr.size.mi_rows), u64::from(hdr.size.mi_cols));
-        let area = |rows: u64, cols: u64| {
-            let c = &seq.color;
-            let chroma = 2 * u64::from(!c.mono_chrome);
-            let shift = u32::from(c.subsampling_x) + u32::from(c.subsampling_y);
-            rows * cols + ((chroma * rows * cols) >> shift)
-        };
-        let samples = |mi: u64| (mi * MI_SIZE as u64).next_multiple_of(64);
-        let maps = if hdr.allow_screen_content_tools {
-            2 * samples(rows) * samples(cols)
-        } else {
-            0
-        };
-        [
-            rows * cols,
-            area(rows, cols),
-            area(samples(rows), samples(cols)),
-            maps,
+        (
+            record_counts(seq, hdr, (rows, cols)),
             rows.div_ceil(16) * cols.div_ceil(16),
-        ]
+        )
     }
 
     /// The bytes [`ParsedFrame::start`] makes room for.
     pub(crate) fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
-        let sizes = [
-            size_of::<ParsedBlock>(),
-            size_of::<ParsedTransform>(),
-            size_of::<Level>(),
-            1,
-            size_of::<Mark>(),
-        ];
-        let capacities = ParsedFrame::capacities(seq, hdr);
-        capacities
-            .iter()
-            .zip(sizes)
-            .map(|(n, size)| n * size as u64)
-            .sum()
+        let (records, superblocks) = ParsedFrame::capacities(seq, hdr);
+        records.bytes() + superblocks * size_of::<Mark>() as u64
     }
 
     /// Makes room for every record of a frame of `hdr`, and no more, so that
     /// parsing allocates nothing.
     pub(crate) fn start(&mut self, seq: &SequenceHeader, hdr: &FrameHeader) -> Result<()> {
-        fn room<T>(records: &mut Vec<T>, len: u64) -> Result<()> {
-            let too_large = Error::Limit(LimitKind::Memory);
-            let len = usize::try_from(len).map_err(|_| too_large)?;
-            records.clear();
-            if records.capacity() != len {
-                *records = Vec::new();
-                records.try_reserve_exact(len).map_err(|_| too_large)?;
-            }
-            Ok(())
-        }
-        let [blocks, transforms, levels, maps, superblocks] = ParsedFrame::capacities(seq, hdr);
-        room(&mut self.records.blocks, blocks)?;
-        room(&mut self.records.transforms, transforms)?;
-        room(&mut self.records.levels, levels)?;
-        room(&mut self.records.color_maps, maps)?;
-        room(&mut self.superblocks, superblocks)?;
+        let (records, superblocks) = ParsedFrame::capacities(seq, hdr);
+        self.records.reserve(records)?;
+        reserve(&mut self.superblocks, superblocks)?;
         self.capacities = self.allocated();
         Ok(())
     }
@@ -350,18 +389,14 @@ impl ParsedFrame {
     /// Whether [`ParsedFrame::start`] keeps every allocation for a frame of
     /// `hdr`.
     pub(crate) fn is_for(&self, seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
-        self.allocated().map(|n| n as u64) == ParsedFrame::capacities(seq, hdr)
+        self.allocated() == ParsedFrame::capacities(seq, hdr)
     }
 
-    fn allocated(&self) -> [usize; 5] {
-        let r = &self.records;
-        [
-            r.blocks.capacity(),
-            r.transforms.capacity(),
-            r.levels.capacity(),
-            r.color_maps.capacity(),
-            self.superblocks.capacity(),
-        ]
+    fn allocated(&self) -> (RecordCounts, u64) {
+        (
+            self.records.capacities(),
+            self.superblocks.capacity() as u64,
+        )
     }
 
     /// Parses the tile `tile_num` like [`decode_tile`], and keeps its records

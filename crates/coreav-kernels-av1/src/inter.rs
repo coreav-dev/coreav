@@ -104,7 +104,7 @@ pub fn block_inter_prediction<P: Pixel>(
     }
     let (round0, round1) = inter_rounds(bit_depth, compound);
     let intermediate_height = ((((h - 1) as i64 * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
-    let mut intermediate = vec![0i64; intermediate_height * w];
+    let mut intermediate = vec![0i32; intermediate_height * w];
     let horizontal = SUBPEL_FILTERS.get(filter[1].kernel(w))?;
     let clamp = |v: i64, last: usize| v.clamp(0, last as i64) as usize;
     for r in 0..intermediate_height {
@@ -119,7 +119,7 @@ pub fn block_inter_prediction<P: Pixel>(
                     i64::from(k) * reference.at(clamp((p >> 10) + t as i64 - 3, last_x), row)
                 })
                 .sum();
-            *intermediate.get_mut(r * w + c)? = round2(s, round0);
+            *intermediate.get_mut(r * w + c)? = round2(s, round0) as i32;
         }
     }
     let bias = if compound { COMPOUND_BIAS } else { 0 };
@@ -133,7 +133,8 @@ pub fn block_inter_prediction<P: Pixel>(
                 .iter()
                 .enumerate()
                 .map(|(t, &k)| {
-                    i64::from(k) * intermediate.get((top + t) * w + c).copied().unwrap_or(0)
+                    i64::from(k)
+                        * i64::from(intermediate.get((top + t) * w + c).copied().unwrap_or(0))
                 })
                 .sum();
             *pred.get_mut(r * w + c)? = (round2(s, round1) - bias) as i16;
