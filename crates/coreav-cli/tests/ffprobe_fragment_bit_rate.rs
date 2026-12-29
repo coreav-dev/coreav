@@ -105,8 +105,6 @@ fn streams(name: &str, bytes: &[u8]) -> serde_json::Value {
     let dir = FixtureDir(dir);
     let path = dir.0.join(name);
     std::fs::write(&path, bytes).unwrap();
-        std::fs::copy(&path, Path::new(&d).join(name)).unwrap();
-    }
     let out = Command::new(env!("CARGO_BIN_EXE_coreav"))
         .args([
             "ffprobe",
