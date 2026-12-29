@@ -160,6 +160,10 @@ class GeneratedRecords(unittest.TestCase):
         self.assertEqual(checker.nero_problems(None, None, 0, True), [])
         self.assertTrue(checker.nero_problems(None, (b'', [(0, b'one')]), 0, True))
         self.assertTrue(checker.nero_problems((b'', [(0, b'one')]), None, 0, True))
+        # The first chapter can start after 0, which a wrong start of 0 would hide.
+        late, wrong = (b'', [(0.5, b'one')]), (b'', [(0, b'one')])
+        self.assertEqual(checker.nero_problems(late, late, 0, True), [])
+        self.assertTrue(checker.nero_problems(wrong, late, 0, True))
 
     def test_chapters_of_equal_size_beside_a_timecode(self):
         with tempfile.TemporaryDirectory() as temporary:

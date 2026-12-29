@@ -2487,7 +2487,10 @@ fn encoder_clock(command: &Command, stream: &Stream, codec: Option<Codec>) -> Op
             });
             base?.1.parse().ok()?
         }
-        (StreamKind::Video, _) => stream.r_frame_rate()?.0,
+        (StreamKind::Video, _) => match command.frames.rate {
+            Some(rate) => u64::try_from(rate.num).ok()?,
+            None => stream.r_frame_rate()?.0,
+        },
         (_, Some(Codec::Audio(args::AudioEncoder::Libopus))) => {
             command.sample_rate.map_or(48_000, u64::from)
         }

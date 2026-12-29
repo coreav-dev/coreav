@@ -207,6 +207,8 @@ pub struct Muxer {
     table_used: u64,
     round_delays: bool,
     readable_timescale: bool,
+    /// Each track added now has all its samples in one chunk.
+    one_chunk: bool,
     /// The head is written: tracks, samples and headers are fixed.
     written: bool,
 }
@@ -227,6 +229,7 @@ impl Muxer {
             table_used: 0,
             round_delays: false,
             readable_timescale: false,
+            one_chunk: false,
             written: false,
         })
     }
@@ -296,6 +299,7 @@ impl Muxer {
         }
         self.tracks.try_reserve(1).map_err(|_| table_limit())?;
         let tables = match self.chunking {
+            _ if self.one_chunk => Tables::contiguous(header.timescale, self.table_limit),
             Chunking::Interleaved => {
                 Tables::with_chunk_bytes(header.timescale, self.table_limit, CHUNK_BYTES)
             }
@@ -330,7 +334,10 @@ impl Muxer {
     /// Returns its samples, the first bytes to write after the head.
     pub fn add_chapters(&mut self, chapters: &Chapters) -> Result<Vec<u8>, Error> {
         let timescale = self.movie.timescale;
-        let track = ChapterTrack::add_that_fits(chapters, self, 1_000, timescale)?;
+        self.one_chunk = true;
+        let track = ChapterTrack::add_that_fits(chapters, self, 1_000, timescale);
+        self.one_chunk = false;
+        let track = track?;
         Ok(track.map_or(Vec::new(), |track| track.data))
     }
 
@@ -490,14 +497,15 @@ impl Muxer {
         self.open()?;
         let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
         let before = t.tables.used();
-        t.tables.push_sample(
+        let pushed = t.tables.push_sample(
             sample.size,
             sample.duration,
             sample.sync,
             sample.composition_offset,
-        )?;
+        );
         let grown = t.tables.used().saturating_sub(before);
         self.table_used = self.table_used.saturating_add(grown);
+        pushed?;
         if self.table_used > self.table_limit {
             return Err(table_limit());
         }
@@ -2097,6 +2105,49 @@ mod tests {
             }
         }
         panic!("the shared limit was never reached");
+    }
+
+    #[test]
+    fn chapters_that_do_not_fit_leave_the_table_count() {
+        let limits = Limits {
+            max_table_bytes: 28,
+            ..Limits::default()
+        };
+        let file_type = FileType {
+            major: FourCc(*b"isom"),
+            minor: 0,
+            compatible: Vec::new(),
+        };
+        let movie = MovieHeader {
+            timescale: 1000,
+            creation_time: 0,
+            boxes: Vec::new(),
+        };
+        let mut muxer = Muxer::new(file_type, movie, &limits).unwrap();
+        let entry = audio_sample_entry(FourCc(*b"sowt"), 2, 16, 48_000, &[]).unwrap();
+        let track = muxer
+            .add_track(header(TrackMedia::Audio { volume: 256 }, entry))
+            .unwrap();
+        muxer.pcm_frames(track, 4, 1).unwrap();
+        let sample = Sample {
+            size: 4,
+            duration: 1,
+            sync: true,
+            composition_offset: 0,
+        };
+        muxer.push_sample(track, sample).unwrap();
+        let used = muxer.table_bytes();
+        assert!(used > 0);
+        let chapter = crate::Chapter {
+            start_ns: 0,
+            end_ns: 1_000_000_000,
+            title: Some("one".to_owned()),
+        };
+        let data = muxer
+            .add_chapters(&[chapter].into_iter().collect())
+            .unwrap();
+        assert!(data.is_empty());
+        assert_eq!((muxer.track_count(), muxer.table_bytes()), (1, used));
     }
 
     #[test]

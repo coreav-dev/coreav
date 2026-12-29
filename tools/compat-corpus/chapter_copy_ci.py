@@ -99,7 +99,7 @@ def nero_problems(ours, theirs, lead, required):
     if fields[0] != fields[1]:
         return [f'Nero list: {ours}, ffmpeg {theirs}']
     return [f'Nero list start {n}: {float(a)}, ffmpeg {float(b)} and {float(lead):.6f} s before the range'
-            for n, (a, b) in enumerate(zip(*starts)) if abs(a - (b + lead if n else 0)) > ROUNDED]
+            for n, (a, b) in enumerate(zip(*starts)) if abs(a - (b + lead if n or b else 0)) > ROUNDED]
 
 
 def samples(path, position):
