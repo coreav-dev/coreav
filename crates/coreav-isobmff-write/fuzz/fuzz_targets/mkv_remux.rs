@@ -141,6 +141,7 @@ fuzz_target!(|data: &[u8]| {
                 .collect()
         },
         ffmpeg_brands: choice & 0x20 != 0,
+        enable_default_tracks: choice & 0x20 != 0,
     };
     let mut out = Vec::new();
     let source = BufferedSource::new(SliceSource::new(&input));

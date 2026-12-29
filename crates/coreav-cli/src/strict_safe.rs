@@ -249,13 +249,9 @@ impl Reported {
     /// report the same, which is printed once, as FFmpeg decodes it once.
     pub(crate) fn warn<'a>(outputs: impl IntoIterator<Item = &'a Self>) {
         use std::io::Write as _;
-        let mut each = Vec::new();
         let mut all = coreav_decode::DecodeErrors::default();
         for errors in outputs.into_iter().map(Self::errors) {
-            if !each.contains(&errors) {
-                all.append(&errors);
-                each.push(errors);
-            }
+            all.merge(&errors);
         }
         let mut stderr = std::io::stderr().lock();
         for line in all.lines() {

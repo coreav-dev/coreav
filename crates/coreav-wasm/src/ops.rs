@@ -599,6 +599,7 @@ fn remux_document<S: Source, W: Write>(
             drop_video: options.drop_unsupported,
             chapters: coreav_isobmff_write::Chapters::default(),
             ffmpeg_brands: false,
+            enable_default_tracks: false,
         };
         let summary = remux_matroska(
             source,

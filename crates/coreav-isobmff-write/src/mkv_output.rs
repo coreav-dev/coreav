@@ -1133,6 +1133,77 @@ fn cadence(t: &mut InputTrack) {
     }
 }
 
+/// Whether `ticks` is `length / steps` ticks, or that rounded up or down where
+/// it is no whole number.
+fn rounded(ticks: i128, length: i128, steps: i128) -> bool {
+    (ticks * steps - length).abs() < steps
+}
+
+/// States the frame duration of a copied video track whose frames are evenly
+/// spaced: exactly where the source's clock can hold their duration, otherwise
+/// up to its rounding, from 10 ticks a frame. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
+/// ticks apart. The presentation times are rounded to milliseconds already, so
+/// the decode times give the step: with the last frame's duration as FFmpeg
+/// averages them, or without it where that frame lasts longer or shorter than
+/// the others. Frames that are even only in milliseconds get the step of
+/// `cadence`, and keep their own durations where those differ.
+fn copied_cadence(t: &mut InputTrack) {
+    cadence(t);
+    const SECOND: i128 = 1_000_000_000;
+    if !matches!(t.header.media, Media::Video { .. }) {
+        return;
+    }
+    let (num, den) = (t.time_base.num, i128::from(t.time_base.den));
+    let ticks = |ns: i64| (i128::from(ns) * den + num * SECOND / 2).div_euclid(num * SECOND);
+    let (Some(first), Some(last)) = (t.packets.first(), t.packets.last()) else {
+        return;
+    };
+    let (first, steps) = (ticks(first.dts_ns), t.packets.len() as i128 - 1);
+    let length = ticks(last.dts_ns) - first;
+    let own = last.packet.duration_ns.and_then(|d| i64::try_from(d).ok());
+    let whole = own.map(|own| (length + ticks(own), steps + 1));
+    let places: Vec<_> = t.packets.iter().map(|s| ticks(s.dts_ns) - first).collect();
+    let even = |&(length, steps): &(i128, i128)| {
+        length > 0
+            && (length >= 10 * steps || length % steps == 0)
+            && places
+                .iter()
+                .zip(0..)
+                .all(|(at, n)| rounded(*at, length * n, steps))
+            && places
+                .windows(2)
+                .all(|pair| matches!(pair, [a, b] if rounded(b - a, length, steps)))
+    };
+    let mut lengths = whole.into_iter().chain([(length, steps)]);
+    let Some((length, steps)) = lengths.find(even).filter(|_| steps > 0) else {
+        return;
+    };
+    let step = length * num * SECOND / (steps * den);
+    let tick = i128::from(length >= 10 * steps) * num * SECOND / den + 1;
+    if step == 0 {
+        return;
+    }
+    let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
+    times.sort_unstable();
+    let start = times.first().map_or(0, |start| i128::from(*start));
+    let slack = (tick + 1_000_000).min(step / 2);
+    let presented = times.iter().zip(0..).all(|(time, n)| {
+        let place = length * n * num * SECOND / (steps * den);
+        (i128::from(*time) - start - place).abs() <= slack
+    });
+    let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
+        return;
+    };
+    t.header.default_duration_ns = Some(step);
+    for stored in &mut t.packets {
+        let own = stored.packet.duration_ns;
+        let own = own.and_then(|own| i64::try_from(own).ok());
+        if own.is_some_and(|own| rounded(ticks(own), length, steps)) {
+            stored.packet.duration_ns = Some(step);
+        }
+    }
+}
+
 fn ns(value: i128, scale: u64) -> Result<i64, Error> {
     if scale == 0 {
         return Err(unsupported("zero media timescale"));

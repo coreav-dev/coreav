@@ -468,6 +468,54 @@ class NativeCli(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/elements without tags differs'):
                     compare(changed, encode)
 
+    def test_a_matroska_copy_may_add_only_the_oracles_frame_duration(self):
+        def el(kind, body):
+            return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
+
+        def copy(default=0, *, lasts=33, time=33, late=b'late', language=b'und', simple=True, key=False,
+                 refers=0, flags=b'\0', lacing=0):
+            info = el('1549a966', el('2ad7b1', b'\x0f\x42\x40'))
+            stated = el('23e383', default.to_bytes(4, 'big')) if default else b''
+            tracks = el('1654ae6b', el('ae', el('d7', b'\1') + el('83', b'\1') + stated + el('22b59c', language)))
+            first, second = b'\x81\0\0', b'\x81' + time.to_bytes(2, 'big')
+            if default and simple:
+                blocks = el('a3', first + b'\x80key') + el(
+                    'a3', second + bytes([(0x80 if key else 0) | lacing]) + late)
+            else:
+                own = b'' if default else el('9b', bytes([lasts]))
+                blocks = el('a0', own + el('a1', first + b'\0key')) + el(
+                    'a0', own + el('fb', refers.to_bytes(8, 'big')) + el('a1', second + flags + late))
+            return el('1a45dfa3', el('4282', b'matroska')) + el(
+                '18538067', info + tracks + el('1f43b675', el('e7', b'\0') + blocks))
+
+        stated = 33_333_333
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            current, previous = root / 'current.mkv', root / 'previous.mkv'
+
+            def paced(candidate, base=copy(), oracle=copy(stated), options=('-i', 'in.mp4', '-c', 'copy')):
+                current.write_bytes(candidate)
+                previous.write_bytes(base)
+                with mock.patch.object(cli, 'run', side_effect=lambda command: command[-1].write_bytes(oracle)):
+                    return cli.paced('ffmpeg', root, current, previous, options)
+
+            self.assertTrue(paced(copy(stated)))
+            self.assertTrue(paced(copy(stated, simple=False)))
+            for changed in (copy(stated + 1), copy(stated, time=34), copy(stated, late=b'lame'),
+                            copy(stated, language=b'eng'), copy(stated, key=True), copy()):
+                self.assertFalse(paced(changed))
+            for changed in (copy(stated, simple=False, refers=999), copy(stated, simple=False, flags=b'\x80')):
+                self.assertFalse(paced(changed))
+            for lacing in (b'\2', b'\4', b'\6'):
+                laced = copy(flags=lacing, late=b'\1\1ab')
+                for simple in (True, False):
+                    self.assertFalse(paced(copy(stated, simple=simple, flags=lacing, lacing=lacing[0], late=b'\1\1ab'),
+                                           base=laced))
+            self.assertFalse(paced(copy(stated), base=copy(lasts=34)))
+            self.assertFalse(paced(copy(stated), base=copy(stated + 1)))
+            self.assertFalse(paced(copy(stated), options=('-i', 'in.mp4', '-c:v', 'libx264')))
+            self.assertFalse(paced(mkv.with_other_frame_duration(copy(stated))))
+
     def test_unchanged_matroska_uses_deterministic_full_fallback_without_changing_native_encoder(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)

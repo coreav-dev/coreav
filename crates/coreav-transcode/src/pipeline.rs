@@ -298,7 +298,8 @@ pub struct TranscodeOptions {
     /// with the movie's metadata.
     pub left_out_covers: Vec<u64>,
     /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
-    /// source.
+    /// source, and `MatroskaRemuxOptions::enable_default_tracks` from a
+    /// Matroska source.
     pub enable_first_tracks: bool,
     /// The chapters of MP4 output, on its timeline.
     pub chapters: coreav_isobmff_write::Chapters,
@@ -1382,6 +1383,7 @@ fn encode_and_mux<S: Source, W: Write>(
                         drop_video: true,
                         chapters: options.chapters.clone(),
                         ffmpeg_brands: options.ffmpeg_brands,
+                        enable_default_tracks: options.enable_first_tracks,
                     },
                     replacements,
                     out,

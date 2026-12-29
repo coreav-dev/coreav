@@ -328,6 +328,157 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
     }
 }
 
+/// A copy states the duration of evenly spaced frames, also where the source's
+/// clock can't hold it, and none for frames that are not evenly spaced.
+#[test]
+fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("rate");
+    // Frames after a gap, one frame half a millisecond late, one frame shown
+    // late, a last frame twice as long, every other frame a tick late,
+    // half of the frames a tick longer, and a first frame decoded a millisecond
+    // early, as in copies of clips from Apple's encoder.
+    let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
+    let late = "setts=ts='TS+if(eq(N,10),45,0)'";
+    let shown = "setts=pts='PTS+if(eq(N,10),900,0)'";
+    let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
+    let uneven = "setts=ts='TS+mod(N,2)'";
+    let slower = "setts=ts='TS+min(N,15)'";
+    let early = "setts=dts='DTS-if(eq(N,0),16,0)'";
+    for (rate, clock, frames, times, reordered, stated) in [
+        ("30", "15360", 30, "null", "0", Some(33_333_333)),
+        ("30", "15360", 30, "null", "2", Some(33_333_333)),
+        ("25", "90000", 30, "null", "2", Some(40_000_000)),
+        ("60000/1001", "60000", 30, "null", "0", Some(16_683_333)),
+        // 3,753 or 3,754 ticks: 150,150 in 40 frames, 153,904 in 41.
+        ("24000/1001", "90000", 40, "null", "0", Some(41_708_333)),
+        ("24000/1001", "90000", 41, "null", "0", Some(41_708_401)),
+        ("30", "1000", 30, "null", "0", Some(33_333_333)),
+        ("60", "1000", 30, "null", "0", Some(16_666_666)),
+        // Fewer than ten ticks a frame.
+        ("120", "1000", 30, "null", "0", None),
+        ("25", "1000", 30, uneven, "0", None),
+        ("25", "1000", 29, uneven, "0", None),
+        ("25", "90000", 30, uneven, "0", Some(40_000_000)),
+        ("25", "90000", 30, slower, "0", Some(40_000_000)),
+        ("25", "16000", 30, early, "2", Some(40_000_000)),
+        ("30", "90000", 30, gap, "0", None),
+        ("30", "90000", 30, late, "0", None),
+        ("30", "90000", 30, shown, "0", None),
+        ("30", "90000", 30, last, "0", Some(33_333_333)),
+        ("30", "15360", 1, "null", "0", None),
+    ] {
+        let name = format!("{rate}, {clock}, {frames}, {times}, {reordered}");
+        let input = dir.join("in.mp4");
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=s=64x48:r={rate}"))
+            .args(["-frames:v", &frames.to_string(), "-bsf:v", times])
+            .args(["-enc_time_base", &format!("1/{clock}"), "-c:v", "libx264"])
+            .args(["-bf", reordered, "-video_track_timescale", clock])
+            .arg(&input));
+        let [mine, theirs] = ["mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
+        let _ = std::fs::remove_file(&mine);
+        success(core(&input, &mine, &["-c", "copy"], &ffmpeg, true));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-c", "copy"])
+            .arg(&theirs));
+        let bytes = std::fs::read(&mine).unwrap();
+        let limits = coreav_mkv::Limits::default();
+        let source = coreav_mkv::SliceSource::new(&bytes);
+        let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+        assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
+        if times == last {
+            let packets = run(Command::new(&ffprobe)
+                .args(["-v", "error", "-of", "csv=p=0"])
+                .args(["-show_entries", "packet=duration"])
+                .arg(&mine));
+            let packets = String::from_utf8(packets).unwrap();
+            assert_eq!(packets.lines().last(), Some("67"), "{name}");
+        }
+        // FFmpeg counts a longer last frame in its average, and writes 40 ms
+        // for some frames of 41, so uneven ones are compared with the source.
+        if stated.is_some() && times == "null" || stated.is_none() && times == uneven {
+            let (wanted, entries) = match stated {
+                Some(_) => (
+                    &theirs,
+                    "stream=avg_frame_rate,r_frame_rate:packet=pts,duration",
+                ),
+                None => (&input, "packet=pts,duration"),
+            };
+            let [mine, theirs] = [&mine, wanted].map(|file| {
+                run(Command::new(&ffprobe)
+                    .args(["-v", "error", "-of", "csv", "-show_entries", entries])
+                    .arg(file))
+            });
+            assert_eq!(
+                String::from_utf8_lossy(&mine),
+                String::from_utf8_lossy(&theirs),
+                "{name}"
+            );
+        }
+    }
+}
+
+/// The tracks of an MP4 file that players start with follow the source's
+/// `FlagDefault`. Where no track of a kind has it, the first is one.
+#[test]
+fn a_copy_from_matroska_starts_with_the_oracles_default_tracks() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("default-tracks");
+    let [input, actual, expected] = ["in.mkv", "a.mp4", "b.mp4"].map(|file| dir.join(file));
+    let copies = &[
+        &["-map", "0", "-c", "copy"][..],
+        &["-map", "0:a:1", "-c", "copy"],
+        &[
+            "-map", "0:a:1", "-map", "0:a:0", "-map", "0:v", "-c", "copy",
+        ],
+    ][..];
+    let encodes = &[&["-map", "0", "-c:v", "libx264", "-c:a", "copy"][..]][..];
+    let decodes = cfg!(any(feature = "native-h264", feature = "ffmpeg-fallback"));
+    let sources = [
+        ("ac3", copies),
+        ("aac", if decodes { encodes } else { &[] }),
+    ];
+    let flags = [[1, 1, 0], [1, 0, 1], [0, 0, 0], [0, 1, 1], [1, 0, 0]];
+    for (flags, (codec, commands)) in flags.iter().flat_map(|f| sources.map(|s| (f, s))) {
+        let flags = flags.map(|flag| if flag == 1 { "default" } else { "0" });
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["color=s=32x32:r=25:d=1", "-f", "lavfi", "-i", "sine=d=1"])
+            .args(["-map", "0", "-map", "1", "-map", "1", "-c:v", "libx264"])
+            .args(["-c:a", codec, "-default_mode", "passthrough"])
+            .args(["-disposition:0", flags[0], "-disposition:1", flags[1]])
+            .args(["-disposition:2", flags[2]])
+            .arg(&input));
+        for args in commands {
+            let _ = std::fs::remove_file(&actual);
+            success(core(&input, &actual, args, &ffmpeg, codec == "ac3"));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&input)
+                .args(*args)
+                .arg(&expected));
+            let kept = chapters_and_flags(&ffprobe, &actual);
+            let wanted = chapters_and_flags(&ffprobe, &expected);
+            assert_eq!(kept, wanted, "{codec} {flags:?} {args:?}");
+        }
+        if codec == "ac3" {
+            run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["remux", "--force"])
+                .args([&input, &actual]));
+            let (_, kept) = chapters_and_flags(&ffprobe, &actual);
+            assert!(kept.iter().all(|track| track["default"] == 1), "{flags:?}");
+        }
+    }
+}
+
 /// The chapters and the flags of each stream.
 fn chapters_and_flags(ffprobe: &Path, path: &Path) -> (Value, Vec<Value>) {
     let value: Value = serde_json::from_slice(&run(Command::new(ffprobe)
