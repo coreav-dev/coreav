@@ -1219,6 +1219,7 @@ fn run_transcode(
         audio_streams: None,
         left_out_covers: Vec::new(),
         enable_first_tracks: false,
+        chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
         opus: (args.audio == "opus").then_some(transcode::OpusRequest {
             stream: None,
@@ -1678,7 +1679,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         metadata,
         left_out_covers: Vec::new(),
         timecodes: Vec::new(),
-        chapters: Vec::new(),
+        chapters: coreav_isobmff_write::Chapters::default(),
     };
     let mut remote = match open_remote(&args.input) {
         Ok(remote) => remote,
@@ -1701,6 +1702,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         streams: options.streams.clone(),
         on_unsupported: options.on_unsupported,
         drop_video: args.drop_unsupported,
+        chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
     };
     write_output(&args.input, &args.output, args.force, |out| {

@@ -60,6 +60,7 @@
     "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
+    "cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "first_input_only_maps_reuse_ordinary_copy_timing",
     "leading_negative_maps_preserve_destinations_and_match_pinned_fallback",
     "mapped_inputs_agree_with_the_pinned_ffmpeg",
@@ -100,6 +101,10 @@
     "ignored_copy_bitrates_match_the_native_default",
     "matroska_copy_bitrate_keeps_complete_native_files",
     "nonidentity_and_copy_audio_options_preserve_destinations"
+  ],
+  "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
+    "chapters_change_neither_the_program_nor_the_media",
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",
@@ -338,6 +343,7 @@
     "a_copy_of_unequal_clocks_keeps_a_movie_timescale_ffmpeg_reads",
     "an_encoder_failure_beside_copied_video_reaches_the_fallback",
     "copied_video_beside_encoded_audio_keeps_a_movie_timescale_ffmpeg_reads",
+    "copied_video_beside_encoded_audio_keeps_the_chapters",
     "copied_video_beside_encoded_audio_matches_the_oracle",
     "copied_video_beside_encoded_audio_refuses_what_would_differ",
     "damaged_audio_beside_copied_video_reaches_the_fallback",
@@ -350,6 +356,7 @@
     "a_copy_too_large_to_order_is_still_written",
     "an_automatic_copy_above_a_limit_goes_to_the_fallback",
     "automatic_copies_take_the_streams_the_oracle_takes",
+    "copies_from_several_inputs_keep_the_chapters_of_the_first_with_any",
     "copies_mapped_from_one_later_input_keep_the_oracle_packet_order",
     "copies_with_negative_composition_offsets_keep_the_oracle_packet_order",
     "encodes_of_the_first_input_match_the_command_with_it_alone",

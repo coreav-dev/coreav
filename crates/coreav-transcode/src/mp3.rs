@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use coreav_audio::mp3::{Header, Version};
 use coreav_isobmff::Source;
+use coreav_isobmff_write::mkv_output::SourceChapter;
 
 use crate::pipeline::Error;
 
@@ -588,7 +589,13 @@ fn crc(mut value: u16, bytes: &[u8]) -> u16 {
     value
 }
 
-pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>, ReadError> {
+/// The ID3v2.4 tag. The chapters are `CHAP` frames, which a `CTOC` frame lists
+/// (ID3v2 Chapter Frame Addendum 1.0) unless it can't count them.
+pub(crate) fn metadata(
+    info: &Info,
+    tags: &[(String, String)],
+    chapters: &[SourceChapter],
+) -> Result<Vec<u8>, ReadError> {
     let size = tags
         .iter()
         .try_fold(info.software.len() + 32, |sum, (key, value)| {
@@ -602,12 +609,67 @@ pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>
                 .ok_or_else(|| refused("ID3 metadata exceeds 128 MiB"))
         })?;
     let mut frames = Vec::with_capacity(size);
-    for (key, value) in tags
+    let tags = tags
         .iter()
         .filter(|(key, _)| !key.eq_ignore_ascii_case("encoder"))
-        .map(|(key, value)| (key.as_str(), value.as_str()))
-        .chain(std::iter::once(("encoder", info.software.as_str())))
-    {
+        .map(|(key, value)| (key.as_str(), value.as_str()));
+    let encoder = std::iter::once(("encoder", info.software.as_str()));
+    text_frames(&mut frames, tags.chain(encoder))?;
+    if let Some(count) = u8::try_from(chapters.len()).ok().filter(|n| *n > 0) {
+        // The only table, whose entries are in order.
+        let mut data = b"toc\0\x03".to_vec();
+        data.push(count);
+        for n in 0..count {
+            data.extend(format!("ch{n}\0").bytes());
+        }
+        frame(&mut frames, b"CTOC", &data)?;
+    }
+    for (n, chapter) in chapters.iter().enumerate() {
+        let mut data = format!("ch{n}\0").into_bytes();
+        for ns in [chapter.start_ns, chapter.end_ns] {
+            let ms = ns.saturating_add(500_000) / 1_000_000;
+            data.extend(u32::try_from(ms).unwrap_or(u32::MAX).to_be_bytes());
+        }
+        // No byte offsets: the times decide.
+        data.extend([0xff; 8]);
+        let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
+        // A text ends at its first NUL.
+        let text = |text: &'_ String| text.split('\0').next().unwrap_or_default().to_owned();
+        let tags: Vec<_> = chapter
+            .tags
+            .iter()
+            .chain(shared)
+            .map(|(key, value)| (text(key), text(value)))
+            .collect();
+        text_frames(
+            &mut data,
+            tags.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        )?;
+        frame(&mut frames, b"CHAP", &data)?;
+        if frames.len() > crate::audio::MAX_TAG_BYTES {
+            return Err(refused("ID3 metadata exceeds 128 MiB"));
+        }
+    }
+    frames.extend_from_slice(&[0; 10]);
+    let mut out = b"ID3\x04\0\0".to_vec();
+    out.extend_from_slice(&syncsafe(frames.len())?);
+    out.extend_from_slice(&frames);
+    Ok(out)
+}
+
+fn frame(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) -> Result<(), ReadError> {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&syncsafe(data.len())?);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(data);
+    Ok(())
+}
+
+fn text_frames<'a>(
+    out: &mut Vec<u8>,
+    tags: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Result<(), ReadError> {
+    for (key, value) in tags {
         let id = match key.to_ascii_lowercase().as_str() {
             "title" => b"TIT2",
             "artist" => b"TPE1",
@@ -629,16 +691,9 @@ pub(crate) fn metadata(info: &Info, tags: &[(String, String)]) -> Result<Vec<u8>
         }
         data.extend_from_slice(value.as_bytes());
         data.push(0);
-        frames.extend_from_slice(id);
-        frames.extend_from_slice(&syncsafe(data.len())?);
-        frames.extend_from_slice(&[0, 0]);
-        frames.extend_from_slice(&data);
+        frame(out, id, &data)?;
     }
-    frames.extend_from_slice(&[0; 10]);
-    let mut out = b"ID3\x04\0\0".to_vec();
-    out.extend_from_slice(&syncsafe(frames.len())?);
-    out.extend_from_slice(&frames);
-    Ok(out)
+    Ok(())
 }
 
 pub(crate) fn info_frame(info: &Info, sizes: &[u32]) -> Result<Vec<u8>, ReadError> {
@@ -742,7 +797,7 @@ pub(crate) mod tests {
             variable: false,
             music_crc: 0,
         };
-        let mut out = metadata(&info, &[]).unwrap();
+        let mut out = metadata(&info, &[], &[]).unwrap();
         for frame in frames {
             out.extend_from_slice(frame);
         }
@@ -984,12 +1039,55 @@ pub(crate) mod tests {
                 ("title".into(), "A tone".into()),
                 ("custom".into(), "value".into()),
             ],
+            &[],
         )
         .unwrap();
         assert_eq!(&id3[..6], b"ID3\x04\0\0");
         assert!(id3.windows(4).any(|s| s == b"TIT2"));
         assert!(id3.windows(4).any(|s| s == b"TXXX"));
-        assert!(metadata(&output.info, &[("title".into(), "bad\0text".into())]).is_err());
+        assert!(metadata(&output.info, &[("title".into(), "bad\0text".into())], &[]).is_err());
         assert!(info_frame(&output.info, &[u32::MAX]).is_err());
+    }
+
+    /// The frames of the ID3v2 Chapter Frame Addendum 1.0.
+    #[test]
+    fn chapters_are_listed_in_a_table_that_can_count_them() {
+        let info = read(&fixture(&[frame(), frame()]), expected())
+            .unwrap()
+            .info;
+        let second = 1_000_000_000;
+        let chapter = |n: u64| SourceChapter {
+            id: n,
+            start_ns: n * second + 500_000,
+            end_ns: (n + 1) * second + 499_999,
+            tags: vec![("title".into(), format!("T{n}\0cut"))],
+            shared_tags: None,
+        };
+        let count = |bytes: &[u8], id: &[u8]| bytes.windows(4).filter(|w| *w == id).count();
+        let plain = metadata(&info, &[], &[]).unwrap();
+        assert_eq!((count(&plain, b"CTOC"), count(&plain, b"CHAP")), (0, 0));
+
+        let two = metadata(&info, &[], &[chapter(0), chapter(1)]).unwrap();
+        let frames = [
+            &b"CTOC\0\0\0\x0e\0\0toc\0\x03\x02ch0\0ch1\0"[..],
+            b"CHAP\0\0\0\x22\0\0ch0\0\0\0\0\x01\0\0\x03\xe8\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"TIT2\0\0\0\x04\0\0\x03T0\0",
+            b"CHAP\0\0\0\x22\0\0ch1\0\0\0\x03\xe9\0\0\x07\xd0\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"TIT2\0\0\0\x04\0\0\x03T1\0",
+            &[0; 10],
+        ]
+        .concat();
+        assert!(two.ends_with(&frames), "{two:02x?}");
+        let size = two[6..10]
+            .iter()
+            .fold(0, |size, b| size << 7 | usize::from(*b));
+        assert_eq!(size + 10, two.len());
+
+        for (chapters, tables) in [(255, 1), (256, 0), (300, 0)] {
+            let listed: Vec<_> = (0..chapters).map(chapter).collect();
+            let many = metadata(&info, &[], &listed).unwrap();
+            assert_eq!(count(&many, b"CTOC"), tables);
+            assert_eq!(count(&many, b"CHAP") as u64, chapters);
+        }
     }
 }

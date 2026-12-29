@@ -1218,8 +1218,9 @@ This path requires copied audio/video streams. Every
 input must be unfragmented, and its movie timescale must divide the first
 input's. An input that
 starts later than presentation time zero is moved to start there, as
-`ffmpeg` does (`copy-video-origin.md`). Input options,
-trimming, chapters, selected cover pictures, other input/output
+`ffmpeg` does (`copy-video-origin.md`). The copy has the chapters of the
+first input with any ([remux.md](remux.md#chapter-tracks)). Input options,
+trimming, selected cover pictures, other input/output
 containers and explicit metadata mapping are refused by name. The output
 is checked against every input, including hard links, before writing. The copy
 has the packet order of `ffmpeg`. When all streams are of one later input and
@@ -1248,7 +1249,8 @@ files, because a pipe read here could not be read again by the fallback.
 A command that encodes to MP4 runs when every selected stream, mapped or
 automatic, is of the first input: the pinned `ffmpeg` 9.0.2 then writes the
 file it writes with that input alone, and so does CoreAV, with the same
-options and refusals. Chapters in any input are refused, because `ffmpeg`
+options and refusals. Chapters are written when the first input has them. When
+only a later one does, the command is refused, because `ffmpeg`
 takes them from any input. Encoding a stream of another input is refused,
 except one video stream, copied or encoded with libx264, beside one AAC stream
 ([copied-video-aac-fallback.md](copied-video-aac-fallback.md)).

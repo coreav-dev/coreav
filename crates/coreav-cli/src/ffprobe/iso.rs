@@ -480,6 +480,7 @@ pub(super) fn probe<S: Source>(
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
     report.chapters_incomplete = meta.chapters_incomplete;
+    report.chapters_converted = meta.chapters_converted;
     // `ffprobe` reads an edit's duration as signed and does not open a file
     // where one is negative. A start past the signed range wraps there.
     let signed_edits = movie.tracks.iter().all(|t| {
@@ -802,7 +803,12 @@ pub(super) fn probe<S: Source>(
             (st.kind, *ts, get("start_pts"), get("duration_ts"))
         })
         .collect();
-    let unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    let mut unread = unread_text(movie, &spans, &shifts, &mut *source, limits);
+    if !movie.fragmented && gapless.is_some() {
+        // `ffprobe` then states a start of 0 for the audio too, which is not
+        // done here.
+        unread.clear();
+    }
     let file_end = output_span(&spans);
     let lasting = without_unread(&mut spans, &unread);
     let [printed, listed] = printed_spans(movie, &spans, &first_starts, &mut *source, limits)
@@ -840,7 +846,12 @@ pub(super) fn probe<S: Source>(
     let copied: Vec<_> = spans
         .iter()
         .zip(copy_starts)
-        .map(|(&(kind, timescale, _, duration), start)| (kind, timescale, start, duration))
+        .zip(&movie.tracks)
+        .map(|((&(kind, timescale, _, duration), start), track)| {
+            // The start of an unread chapter track counts for no command.
+            let start = start.filter(|_| !unread_chapters(movie, track));
+            (kind, timescale, start, duration)
+        })
         .collect();
     if copied != spans {
         report.copy_timing = Some(super::CopyTiming {
@@ -1370,9 +1381,13 @@ pub(super) fn head<S: Source>(
     let decode_times = read.iter().map(|p| p.dts).collect();
     let packets = read.get(..START_PACKETS).unwrap_or(&read);
     let mut reorder = 0;
+    let mut latest = i64::MIN;
     for (i, p) in packets.iter().enumerate() {
-        let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
-        reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        if p.cts < latest {
+            let later = packets.iter().take(i).filter(|q| q.cts > p.cts).count();
+            reorder = reorder.max(u32::try_from(later).unwrap_or(u32::MAX));
+        }
+        latest = latest.max(p.cts);
     }
     Ok(Head {
         start: packets
@@ -2860,6 +2875,14 @@ fn extradata_size(track: &Track) -> Option<usize> {
     }
 }
 
+/// Whether `track` is a chapter track whose start `ffprobe` never learns: it
+/// reads no packets of one, and takes a start from an edit list only in a movie
+/// without an `mvex` box.
+fn unread_chapters(movie: &Movie, track: &Track) -> bool {
+    chapter_data(movie, track)
+        && (movie.fragmented || track.edit_list == coreav_isobmff::EditList::None)
+}
+
 /// The text and data tracks of a movie with an `mvex` box, also one without any
 /// fragment, that start before its audio and video, but whose packets `ffprobe`
 /// has not read when it states the streams: it reads until every audio and
@@ -2869,7 +2892,8 @@ fn extradata_size(track: &Track) -> Option<usize> {
 /// a track takes the times of the format. Its start does not count for them,
 /// and its length does where it is less than one second longer. Found with
 /// files by `ffmpeg` in which the text is stored before and after each of these
-/// bounds. None where the fragments cannot be read.
+/// bounds. None where the fragments cannot be read. In a movie without `mvex`
+/// only a chapter track without an edit list is such a track.
 fn unread_text<S: Source>(
     movie: &Movie,
     spans: &[Span],
@@ -2877,7 +2901,7 @@ fn unread_text<S: Source>(
     source: &mut S,
     limits: &Limits,
 ) -> Vec<usize> {
-    let Some(first) = span(spans).0.filter(|_| movie.fragmented) else {
+    let Some(first) = span(spans).0 else {
         return Vec::new();
     };
     let media = |track: &Track| matches!(track.kind, TrackKind::Video | TrackKind::Audio);
@@ -2887,6 +2911,7 @@ fn unread_text<S: Source>(
         .zip(spans)
         .filter(|(track, (_, timescale, start, _))| {
             !media(track)
+                && (movie.fragmented || unread_chapters(movie, track))
                 && start
                     .and_then(|s| us(s, *timescale))
                     .is_some_and(|s| s < first)

@@ -546,6 +546,7 @@ pub fn request(
         audio_streams: Some(audio.clone()),
         left_out_covers: left_out_covers.clone(),
         enable_first_tracks: true,
+        chapters: job.chapters.clone(),
         ffmpeg_brands: true,
         opus,
         aac,
@@ -1345,6 +1346,7 @@ mod tests {
             asked_size: None,
             reordered: false,
             left_out_covers: Vec::new(),
+            chapters: coreav_isobmff_write::Chapters::default(),
             flv_tags: None,
             pace: None,
         }

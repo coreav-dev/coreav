@@ -11,7 +11,7 @@ use coreav_isobmff::{
     probe,
 };
 use coreav_isobmff_write::{
-    Chapter, OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4,
+    Chapter, Chapters, OnUnsupported, RemuxOptions, StreamTimecode, Timecode, remux_mp4,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -71,14 +71,17 @@ fuzz_target!(|data: &[u8]| {
             })
             .into_iter()
             .collect(),
-        chapters: (choice & 32 != 0)
-            .then(|| Chapter {
-                start_ns: 0,
-                end_ns: 1_500_000_000,
-                title: "chapter".into(),
-            })
-            .into_iter()
-            .collect(),
+        chapters: Chapters {
+            nero_list: data.len() % 2 == 1,
+            ..(choice & 32 != 0)
+                .then(|| Chapter {
+                    start_ns: 0,
+                    end_ns: 1_500_000_000,
+                    title: Some("chapter".into()),
+                })
+                .into_iter()
+                .collect()
+        },
         ..RemuxOptions::default()
     };
     let mut out = Vec::new();

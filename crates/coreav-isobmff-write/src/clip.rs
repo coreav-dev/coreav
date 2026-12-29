@@ -4,18 +4,19 @@
 //! and VP codec ISO media file format bindings, and ISO/IEC 14496-3 (AAC).
 
 use crate::boxes::Node;
+use crate::chapters::{self, ChapterTrack, chapters_within};
 use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::cut::{CutPoints, latest_accepted};
 use crate::m4a::{audio_sample_entry, unsupported};
 use crate::moov::{
-    EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, interleave, language,
-    overflow, rescale, write_head, write_readable_head,
+    CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, interleave,
+    language, overflow, rescale, write_head, write_readable_head,
 };
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
 use crate::tables::Tables;
 use crate::{
-    AudioChoice, AudioClipOptions, AudioClipSummary, ClipOptions, ClipSummary, ClipTrack, LeftOut,
-    LeftOutReason, TrackChoice,
+    AudioChoice, AudioClipOptions, AudioClipSummary, Chapter, ClipOptions, ClipSummary, ClipTrack,
+    LeftOut, LeftOutReason, TrackChoice,
 };
 use crate::{ExtractError, VideoChoice};
 use core::cell::{Cell, RefCell};
@@ -60,7 +61,16 @@ pub fn clip_mp4<S: Source, W: Write>(
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
     let kind = Kind::Video;
-    clip_mp4_inner(source, limits, allowlist, options, out, kind, &mut false)
+    clip_mp4_inner(
+        source,
+        limits,
+        allowlist,
+        options,
+        &[],
+        out,
+        kind,
+        &mut false,
+    )
 }
 
 /// Copies an input-seek interval only when native clipping preserves its
@@ -77,7 +87,16 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
     let kind = Kind::InputSeek;
-    clip_mp4_inner(source, limits, allowlist, options, out, kind, &mut false)
+    clip_mp4_inner(
+        source,
+        limits,
+        allowlist,
+        options,
+        &[],
+        out,
+        kind,
+        &mut false,
+    )
 }
 
 /// [`clip_mp4`] with all of the range, as FFmpeg copies it, where the video
@@ -92,12 +111,19 @@ pub fn clip_mp4_input_seek<S: Source, W: Write>(
 /// `otherwise`, with the limits anew. So it is where the range has no video and
 /// `otherwise` is another one. An error of `source` is returned. The source is
 /// read for at most two clips.
+///
+/// Those of `chapters`, on the source's timeline, that lie at least partly in
+/// the clip become a text track, as [`RemuxOptions::chapters`](crate::RemuxOptions::chapters)
+/// describes, with their times counted from the output's time 0. The last one
+/// ends with the range.
+#[allow(clippy::too_many_arguments)]
 pub fn clip_mp4_range<S: Source, W: Write>(
     source: S,
     limits: &Limits,
     allowlist: &Allowlist,
     options: &ClipOptions,
     otherwise: &ClipOptions,
+    chapters: &[Chapter],
     out: W,
 ) -> Result<ClipSummary, ExtractError> {
     let mut source = Watched {
@@ -111,6 +137,7 @@ pub fn clip_mp4_range<S: Source, W: Write>(
         limits,
         allowlist,
         options,
+        chapters,
         &mut out,
         Kind::Range,
         &mut placed,
@@ -118,7 +145,10 @@ pub fn clip_mp4_range<S: Source, W: Write>(
     let again = placed || otherwise != options;
     match range {
         Err(ExtractError::Source(_)) if again && !out.any && !source.failed => {
-            clip_mp4(source, limits, allowlist, otherwise, out.out)
+            let (out, kind) = (out.out, Kind::Video);
+            clip_mp4_inner(
+                source, limits, allowlist, otherwise, chapters, out, kind, &mut false,
+            )
         }
         range => range,
     }
@@ -194,11 +224,13 @@ enum Kind {
 
 /// Clips as `kind` says. `placed` is set once the video's place in the clip is
 /// known: what fails before that fails for every kind.
+#[allow(clippy::too_many_arguments)]
 fn clip_mp4_inner<S: Source, W: Write>(
     source: S,
     limits: &Limits,
     allowlist: &Allowlist,
     options: &ClipOptions,
+    chapters: &[Chapter],
     mut out: W,
     kind: Kind,
     placed: &mut bool,
@@ -341,7 +373,12 @@ fn clip_mp4_inner<S: Source, W: Write>(
         }),
         _ => None,
     };
-    let cut = Cut {
+    let tables = std::iter::once(&video_tables.0).chain(audio.as_ref().map(|a| &a.tables.0));
+    let (tracks, used) = tables.fold((0, 0u64), |(n, used), t| {
+        (n + 1, used.saturating_add(t.used()))
+    });
+    let origin = scale(plan.origin, 1, video.timescale)?;
+    let mut cut = Cut {
         movie: &movie,
         video,
         video_entry,
@@ -349,8 +386,9 @@ fn clip_mp4_inner<S: Source, W: Write>(
         plan: &plan,
         video_tables,
         audio,
+        chapters: chapters_within(chapters, origin, end),
+        chapter_bytes: chapters::table_room(limits, tracks, used),
     };
-    let mut cut = cut;
     if kind == Kind::Range {
         // The copy lists both runs once more, and a limit it exceeds must
         // show before anything is written.
@@ -364,6 +402,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         }
     }
     let head = write_cut_head(&mut cut, &mut out)?;
+    out.write_all(&head.chapters)?;
 
     // Listing 3: the samples, in the order of the chunks in `mdat`.
     let shared = RefCell::new(source);
@@ -460,7 +499,8 @@ fn clip_mp4_inner<S: Source, W: Write>(
 /// track without one) exactly, through an edit list in the audio's media
 /// timescale, which is also the movie timescale: it keeps the samples
 /// presented in that range and one sample of pre-roll before them, as
-/// [`clip_mp4`] keeps its audio. Its time 0 is `options.start`. The source
+/// [`clip_mp4`] keeps its audio. Its time 0 is `options.start`. `chapters`
+/// become a text track as in [`clip_mp4_range`]. The source
 /// is listed three times, as for [`clip_mp4`], so `out` receives `ftyp`,
 /// `moov` and `mdat` in that order without seeking; give it a buffered
 /// writer.
@@ -474,6 +514,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
     limits: &Limits,
     allowlist: &Allowlist,
     options: &AudioClipOptions,
+    chapters: &[Chapter],
     mut out: W,
 ) -> Result<AudioClipSummary, ExtractError> {
     let mut source = source;
@@ -533,8 +574,13 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
         tables,
         keep_identity: false,
     };
+    let left = chapters::table_room(limits, 1, audio.tables.0.used());
+    let listed = chapters_within(chapters, start, end);
+    let chapters = ChapterTrack::with_tables_that_fit(&listed, chapters::clock([ta]), ta, left)?;
     let (trak, kept) = audio_track(&movie, &mut audio, ta, AUDIO_ALONE_ID)?;
     let presented = trak.duration;
+    let mut tracks = vec![trak];
+    let duration = add_chapters(&mut tracks, chapters.as_ref()).max(presented);
     let (data_start, data_bytes) = write_head(
         &mut out,
         ftyp(b"isom", &[b"isom", b"mp42"]),
@@ -542,12 +588,15 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
             timescale: ta,
             created: movie.creation_time,
             modified: None,
-            duration: presented,
-            extra: Vec::new(),
+            duration,
+            extra: user_data(&listed, chapters.is_some()),
         },
-        vec![trak],
+        tracks,
         Ties::TrackOrder,
     )?;
+    if let Some((chapters, _)) = &chapters {
+        out.write_all(&chapters.data)?;
+    }
 
     // Listing 3: the samples.
     let shared = RefCell::new(source);
@@ -623,6 +672,10 @@ pub(crate) struct Cut<'a> {
     /// times.
     pub(crate) video_tables: (Tables, i64, i64),
     pub(crate) audio: Option<CutAudio<'a>>,
+    /// The chapters, in the output's times.
+    pub(crate) chapters: Vec<Chapter>,
+    /// What the tables of their track can hold.
+    pub(crate) chapter_bytes: u64,
 }
 
 /// The audio of a [`Cut`].
@@ -649,6 +702,43 @@ pub(crate) struct Head {
     /// Offset of the first sample byte and the number of sample bytes.
     pub(crate) data_start: u64,
     pub(crate) data_bytes: u64,
+    /// The first of these bytes, the samples of the chapter track.
+    pub(crate) chapters: Vec<u8>,
+}
+
+/// The boxes that list these chapters at the end of the movie box.
+fn user_data(chapters: &[Chapter], track: bool) -> Vec<CopiedBox<'static>> {
+    let list = chapters::nero_list(chapters, track);
+    list.map(|list| CopiedBox {
+        kind: list.kind.0,
+        payload: list.payload.into(),
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Adds the track of the chapters, which all the others then refer to. Returns
+/// its duration.
+fn add_chapters<'t>(
+    tracks: &mut Vec<TrackBox<'t>>,
+    chapters: Option<&'t (ChapterTrack, Tables)>,
+) -> u64 {
+    let Some((chapters, tables)) = chapters else {
+        return 0;
+    };
+    let id = tracks
+        .iter()
+        .fold(0, |id, t| id.max(t.track_id))
+        .saturating_add(1);
+    for track in tracks.iter_mut() {
+        let reference = [&[0, 0, 0, 12][..], b"chap", &id.to_be_bytes()].concat();
+        track.extra.push(CopiedBox {
+            kind: *b"tref",
+            payload: reference.into(),
+        });
+    }
+    tracks.push(chapters.track_box(id, tables));
+    chapters.duration
 }
 
 /// Writes `ftyp`, `moov` and the `mdat` header of `cut`: the edits,
@@ -803,6 +893,11 @@ pub(crate) fn write_cut_head<W: Write>(
         audio_summary = Some(summary);
         tracks.push(track);
     }
+    let listed = std::mem::take(&mut cut.chapters);
+    let clocks = tracks.iter().map(|track| track.media_timescale);
+    let clock = chapters::clock(clocks);
+    let chapters = ChapterTrack::with_tables_that_fit(&listed, clock, tm, cut.chapter_bytes)?;
+    movie_duration = add_chapters(&mut tracks, chapters.as_ref()).max(movie_duration);
     // The window tables of several edits are not needed past the edits
     // above: released before the head is built and the samples are copied,
     // so that the clip's memory is the output's tables and the copy buffer,
@@ -821,7 +916,7 @@ pub(crate) fn write_cut_head<W: Write>(
             created: movie.creation_time,
             modified: None,
             duration: movie_duration,
-            extra: Vec::new(),
+            extra: user_data(&listed, chapters.is_some()),
         },
         tracks,
         Ties::TrackOrder,
@@ -840,6 +935,7 @@ pub(crate) fn write_cut_head<W: Write>(
         presented,
         data_start,
         data_bytes,
+        chapters: chapters.map_or(Vec::new(), |(chapters, _)| chapters.data),
     })
 }
 

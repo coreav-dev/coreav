@@ -816,6 +816,46 @@ fn an_encoder_failure_beside_copied_video_reaches_the_fallback() {
 }
 
 #[test]
+fn copied_video_beside_encoded_audio_keeps_the_chapters() {
+    let files = Files::new("chapters");
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    let chapters = files.path("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=one\n",
+    )
+    .unwrap();
+    oracle(&[
+        "-i",
+        &files.path("plain.mp4"),
+        "-i",
+        &chapters,
+        "-map",
+        "0",
+        "-map_chapters",
+        "1",
+        "-c",
+        "copy",
+        "-strict",
+        "-2",
+        &files.path("chapters.mp4"),
+    ]);
+
+    for inputs in [&["chapters.mp4"][..], &["plain.mp4", "chapters.mp4"]] {
+        let [native, expected] = files.both(inputs, &SHAPE).map(|mut listing| {
+            assert_eq!(listing.streams.len(), 3, "{inputs:?}");
+            let track = listing.streams[2].as_object_mut().unwrap();
+            // The text style and the language of the chapter track.
+            track.remove("extradata_size");
+            track.remove("extradata_hash");
+            track["tags"].as_object_mut().unwrap().remove("language");
+            listing
+        });
+        assert_eq!(native, expected, "{inputs:?}");
+    }
+}
+
+#[test]
 fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     let files = Files::new("refusals");
     files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
@@ -871,27 +911,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     std::fs::write(files.path("early.mp4"), bytes).unwrap();
     files.break_track("bad-video.mp4", "plain.mp4", 0);
     files.break_track("bad-audio.mp4", "plain.mp4", 1);
-    let chapters = files.path("chapters.txt");
-    std::fs::write(
-        &chapters,
-        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=one\n",
-    )
-    .unwrap();
-    oracle(&[
-        "-i",
-        &files.path("plain.mp4"),
-        "-i",
-        &chapters,
-        "-map",
-        "0",
-        "-map_chapters",
-        "1",
-        "-c",
-        "copy",
-        "-strict",
-        "-2",
-        &files.path("chapters.mp4"),
-    ]);
 
     for (inputs, options, why) in [
         (&["named.mp4"][..], with(&[], &[]), "source metadata"),
@@ -931,8 +950,6 @@ fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
             with(&[], &["-frames:v", "3"]),
             "image and raw-video options",
         ),
-        (&["chapters.mp4"], with(&[], &[]), "chapters"),
-        (&["plain.mp4", "chapters.mp4"], with(&[], &[]), "chapters"),
         (&["plain.mp4"], with(&[], &["-t", "0.2"]), "trimming"),
         (&["plain.mp4"], with(&[], &["-ss", "0.2"]), "trimming"),
         (

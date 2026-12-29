@@ -629,7 +629,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
         let chapter = |(start, end, title): &(u64, u64, &str)| Chapter {
             start_ns: start * 1_000_000,
             end_ns: end.saturating_mul(1_000_000),
-            title: (*title).to_owned(),
+            title: Some((*title).to_owned()),
         };
         let chapters: Vec<_> = chapters.iter().map(chapter).collect();
         let mut out = Vec::new();
@@ -700,6 +700,11 @@ fn chapters_become_a_text_track_beside_the_audio() {
     };
     let least = (0..10_000).find(|bytes| fits(&within(*bytes))).unwrap();
     assert!(copy(&chapters, &within(least)) == plain);
+    let one_track = Limits {
+        max_tracks: 1,
+        ..Limits::default()
+    };
+    assert!(copy(&chapters, &one_track) == plain);
 }
 
 fn packets(movie: &Movie, track: &Track, data: &[u8]) -> Vec<Packet> {

@@ -25,7 +25,7 @@ The temporary file keeps the durations its encode declares. When an edit of the 
 ## What stays on the fallback
 
 - Containers other than MP4 and MOV on either side, and a fragmented first input or video source. Audio from a later fragmented input is encoded.
-- More than one video or audio stream, cover pictures, subtitles and chapters in any input.
+- More than one video or audio stream, cover pictures and subtitles in any input.
 - Seeking and trimming, an output frame limit, and video encoder options while the video is copied.
 - An encoded video that the encode of its input alone refuses, such as one that starts later than its input without `-fps_mode passthrough`, and one whose input has a timecode.
 - Audio with a name, a tag other than its language, or another disposition; audio the AAC encode does not take ([transcode.md](transcode.md)).

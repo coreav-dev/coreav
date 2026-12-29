@@ -99,7 +99,13 @@ The registered packet-copy oracle counts the track as a stream too many and stay
 
 ### Chapter tracks
 
-`RemuxOptions::chapters`, and the `chapters` of `extract_audio_from`, add one QuickTime text track after the copied streams and before the timecode tracks. The default is none, so native `coreav remux` and `coreav extract-audio` still leave out the source's track. `coreav ffmpeg -c copy` passes the chapters that `coreav ffprobe` lists for an MP4 or MOV input, whether a chapter track or only a Nero list (`chpl`) holds them. A Nero list has no end times, and many players read only one of the two forms. The list itself is still copied as stored.
+`RemuxOptions::chapters`, those of `RemuxInputsOptions` and `MatroskaRemuxOptions`, and the `chapters` of `extract_audio_from`, `clip_mp4_range` and `clip_audio_mp4` add one QuickTime text track after the copied streams and before the timecode tracks. The default is none, so native `coreav remux`, `coreav clip` and `coreav extract-audio` still leave out the source's track. `coreav ffmpeg` passes the chapters that `coreav ffprobe` lists for the input, whatever form holds them: a chapter track, only a Nero list (`chpl`), or Matroska chapters. Encodes into MP4 and M4A add the same track (`TranscodeOptions::chapters`, `EncodedAudio::write_mp4`).
+
+A Nero list has no end times, and many players read only one of the two forms. A copy of a whole MP4 or MOV file keeps the source's list as it is stored. In every other output, and in a copy whose first input starts late or is not the one with the chapters, that list would be missing or state other times, so `Chapters::nero_list` writes a new one from the same chapters: at most 255, with their starts in units of 100 ns and at most 255 bytes of each title. It also names chapters without a title, which the track leaves out.
+
+With several inputs, the chapters are those of the first input that has any, also when no stream of it is selected. `-map 0` selects the chapter track itself. The copy or encode then has one new track instead of the old one, provided another stream is selected, the source has one chapter track, and no limit cuts the source's chapters.
+
+A cut keeps the chapters that lie at least partly in it or touch it. Their times count from where the cut starts, and they end at the latest at the requested end. Without one, the last chapter keeps its end, also past the media, as in FFmpeg.
 
 As FFmpeg does, the writer makes a new track from the times and titles instead of copying the source's bytes:
 
@@ -109,15 +115,19 @@ As FFmpeg does, the writer makes a new track from the times and titles instead o
 
 The clock is the one that FFmpeg gives the track: the least common multiple of the copied streams' clocks in the source, and 1,000 ticks per second where that is less or is 2^31 - 1 or more. So times round as in FFmpeg's copy, and a further copy by FFmpeg keeps its own clock. A track with another clock, such as 1,000,000, raises it, and chapters of some minutes then overflow there. Our clock is halved until the longest chapter lasts less than 2^31 ticks, because FFmpeg copies no longer sample.
 
-The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` reads at most 10,000 chapters and 4 MiB of titles from a chapter track. A copy of a longer track has no chapters, unless the source also has a Nero list. Then the track keeps the first 10,000, and chapters past 4 MiB of titles keep the title of the Nero list. A copy that has none of them for this reason prints a warning. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
+The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` reads at most 10,000 chapters and 4 MiB of titles from a chapter track. A copy of a longer track has no chapters, unless the source also has a Nero list. Then the track keeps the first 10,000, and chapters past 4 MiB of titles keep the title of the Nero list. A copy or cut that lacks some of them, or the end of a title, for this reason prints a warning. Where only some would be lost, a copy that selects the chapter track, has several inputs or starts late goes to FFmpeg instead, and so does an encode. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
 
 The differences from FFmpeg:
 
 - FFmpeg does not halve its clock. Beside video at 12,800 and audio at 44,100 ticks per second it is 5,644,800, and a chapter of more than 380 s overflows it. FFmpeg's copy then has the Nero list but no readable track.
 - FFmpeg also counts the clock of a cover picture that is copied, 90,000. Beside audio at 44,100 its clock is then 4,410,000 and ours 44,100.
-- A title over 65,535 bytes is cut at another place. The macOS build of FFmpeg adds a character to the end of a UTF-16 title.
+- A title over 65,535 bytes is cut at another place. FFmpeg adds a character to the end of a UTF-16 title.
 - The language is undetermined. FFmpeg leaves the field at 0, which readers take for English.
-- A cut (`-ss`, `-t`, `-to`), a copy of streams from several inputs and a copy from Matroska have no chapter track. With several inputs, one of them with chapters, the command goes to FFmpeg. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles.
+- FFmpeg writes a Nero list also where the source of a whole copy has none. With `-map_metadata -1` an M4A copy has no chapters at all, where FFmpeg keeps a Nero list without titles. An encode writes that list.
+- With `-map 0` FFmpeg can add a data track named `gpmd` for a chapter track it maps, which repeats titles from that track, often all but the first. Its tag is not that of its content. The copy has what FFmpeg writes with `-map 0 -dn`. A second chapter track, such as one in another language or in another input, would lose its titles that way, so a command that maps one goes to FFmpeg, and so does one that maps the same track twice.
+- With `-map 0`, FFmpeg's encode counts the clock of the source's chapter track too, so its new track can have a finer clock.
+- A cut with `-ss` starts at the keyframe before, and its chapters count from there, so that each stays with its pictures. In FFmpeg's cut they count from the requested time.
+- With `-t` before `-i`, FFmpeg's chapters go on past the end of the streams. Here they end with them.
 - When every chapter starts and ends at 0, an MP4 or M4A copy of a source with only a chapter track has no chapters, as `coreav ffprobe` lists none. With a Nero list beside the track, the last chapter lasts until the end of the file in both. FFmpeg's MP4 and M4A copies keep the first one with a length of 0.
 - When the audio of an M4A copy starts after the last chapter has ended, the Nero list keeps that chapter, because the list does not state its end. FFmpeg writes none.
 - A single chapter that only a Nero list holds and that starts late ends with the file. FFmpeg ends it earlier by its start.

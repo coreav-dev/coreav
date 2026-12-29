@@ -597,6 +597,7 @@ fn remux_document<S: Source, W: Write>(
             streams: options.streams.clone(),
             on_unsupported,
             drop_video: options.drop_unsupported,
+            chapters: coreav_isobmff_write::Chapters::default(),
             ffmpeg_brands: false,
         };
         let summary = remux_matroska(
@@ -623,7 +624,7 @@ fn remux_document<S: Source, W: Write>(
             metadata,
             left_out_covers: Vec::new(),
             timecodes: Vec::new(),
-            chapters: Vec::new(),
+            chapters: coreav_isobmff_write::Chapters::default(),
         };
         let summary = remux_mp4(source, &limits, &allowlist, &remux_options, &mut out)
             .map_err(|error| to_failure(ClipFailure::from(error)))?;

@@ -1712,7 +1712,6 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
         ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 4),
         ("-i IN -an -c:v libx264 OUT", "size_inband_sps.mp4", 4),
         ("-i IN -an -c:v libx264 OUT", "timecode.mov", 4),
-        ("-i IN -an -c:v libx264 OUT", "chapters.mov", 4),
         ("-i IN -c:v libx264 -pix_fmt yuv444p OUT", "basic.mp4", 4),
         ("-i IN -c:v libx264 -vf hflip OUT", "basic.mp4", 4),
         (
@@ -1742,6 +1741,20 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
             std::fs::remove_file(&out).unwrap();
         }
     }
+    let (code, stderr) = run("-i IN -an -c:v libx264 OUT", "chapters.mov", &out);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(
+        probe_json(
+            &tools,
+            &["-show_entries", "stream=codec_type,codec_tag_string"],
+            &out
+        )["streams"],
+        serde_json::json!([
+            {"codec_type": "video", "codec_tag_string": "avc1"},
+            {"codec_type": "data", "codec_tag_string": "text"},
+        ]),
+    );
+    std::fs::remove_file(&out).unwrap();
     let (code, stderr) = run(
         "-noautorotate -i IN -an -c:v libx264 -preset ultrafast OUT",
         "rotate_ccw90.mp4",

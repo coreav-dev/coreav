@@ -145,7 +145,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
     let movie_timescale = options.movie_timescale;
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
-        chapters: Vec::new(),
+        chapters: options.chapters.clone(),
         interleave_packets: options.interleave_packets,
         round_delays: options.round_delays,
         rebuild_durations: options.rebuild_durations,
@@ -295,11 +295,6 @@ fn remux<S: Source, R: Source, W: Write>(
         && (replacements.video.is_some() || replacements.audio.is_some())
     {
         return Err(unsupported("a timecode with replacements").into());
-    }
-    if !options.chapters.is_empty()
-        && (replacements.video.is_some() || replacements.audio.is_some())
-    {
-        return Err(unsupported("chapters with replacements").into());
     }
     if options.origin.is_some_and(|o| o.num <= 0) || origins.iter().any(|o| o.num < 0 || o.den == 0)
     {
@@ -1016,20 +1011,8 @@ fn remux<S: Source, R: Source, W: Write>(
 
     // `ffmpeg` writes the chapters before the timecodes.
     let clock = chapters::clock(kept.iter().map(|k| k.track.timescale));
-    let chapters = match ChapterTrack::new(&options.chapters, clock, movie_timescale) {
-        Ok(Some(chapters)) => match chapters.add(&mut muxer, kept.len()) {
-            Ok(()) => Some(chapters),
-            Err(Error::LimitExceeded { .. } | Error::Overflow { .. }) => {
-                while muxer.track_count() > kept.len() {
-                    muxer.pop_track();
-                }
-                None
-            }
-            Err(error) => return Err(error.into()),
-        },
-        Ok(None) | Err(Error::Overflow { .. }) => None,
-        Err(error) => return Err(error.into()),
-    };
+    let chapters =
+        ChapterTrack::add_that_fits(&options.chapters, &mut muxer, clock, movie_timescale)?;
     let first_timecode = muxer.track_count();
     let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
@@ -1088,6 +1071,7 @@ fn remux<S: Source, R: Source, W: Write>(
             &mut budgets,
             replacement.map(|r| r.data),
             audio.map(|a| a.data),
+            chapters.as_ref(),
             &mut out,
         )?;
     } else {
@@ -1288,6 +1272,7 @@ fn copy_replaced<S: Source, R: Source, W: Write>(
     budgets: &mut [(Limits, Budget)],
     video: Option<R>,
     audio: Option<R>,
+    chapters: Option<&ChapterTrack>,
     out: &mut W,
 ) -> Result<(), ExtractError> {
     let feed = |data| Feed {
@@ -1314,7 +1299,12 @@ fn copy_replaced<S: Source, R: Source, W: Write>(
         });
     }
     let mut window = CopyWindow::new();
+    let mut chapters = chapters.map(ChapterTrack::cursor);
     muxer.for_each_chunk(|track, samples| -> Result<(), ExtractError> {
+        if let Some(chapters) = chapters.as_mut().filter(|_| track == kept.len()) {
+            let next = chapters.next(samples).ok_or_else(overflow)?;
+            return Ok(out.write_all(next)?);
+        }
         let cursor = cursors.get_mut(track).ok_or_else(overflow)?;
         for _ in 0..samples {
             let Some(cursor) = cursor.as_mut() else {

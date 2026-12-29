@@ -27,6 +27,7 @@ use coreav_audio::{Gaps, LimitKind, OutputFormat, SampleFormat, Warning};
 use coreav_decode::ErrorKind;
 use coreav_isobmff::{BufferedSource, FileSource, FourCc, Rational, Source};
 use coreav_isobmff_write::AudioSample;
+use coreav_isobmff_write::mkv_output::SourceChapter;
 use coreav_isobmff_write::mux::{
     RawBox, audio_sample_entry, esds, mpeg_audio_esds, pcm_s16_sample_entry,
 };
@@ -461,6 +462,7 @@ impl EncodedAudio {
     pub fn write_mp3<W: Write + ?Sized>(
         &self,
         tags: &[(String, String)],
+        chapters: &[SourceChapter],
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
@@ -468,7 +470,8 @@ impl EncodedAudio {
             return Err(Error::Unsupported("non-MP3 audio in MP3 output".into()));
         };
         let sizes: Vec<_> = self.samples.iter().map(|sample| sample.size).collect();
-        let metadata = mp3::metadata(info, tags).map_err(|e| encoder_error(e.to_string()))?;
+        let metadata =
+            mp3::metadata(info, tags, chapters).map_err(|e| encoder_error(e.to_string()))?;
         let frame = mp3::info_frame(info, &sizes).map_err(|e| encoder_error(e.to_string()))?;
         out.write_all(&metadata)
             .and_then(|()| out.write_all(&frame))
@@ -520,15 +523,19 @@ impl EncodedAudio {
     /// Writes this checked stream alone as MP4 or M4A, without opening
     /// the source again. `file_type` selects the brands. The edit list
     /// presents exactly the submitted samples after any leading silence.
+    /// `chapters`, on the output's timeline, become a track of their own.
     /// A partial output must be discarded if writing fails.
     pub fn write_mp4<W: Write + ?Sized>(
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
+        chapters: Vec<coreav_isobmff_write::Chapter>,
         limits: &coreav_isobmff::Limits,
         deadline: Instant,
         out: &mut W,
     ) -> Result<(), Error> {
-        self.write_mp4_head(file_type, self.timescale, *b"und", limits, deadline, out)?;
+        let chapters = coreav_isobmff_write::Chapters::beside(chapters, [self.timescale]);
+        let (clock, language) = (self.timescale, *b"und");
+        self.write_mp4_head(file_type, clock, language, &chapters, limits, deadline, out)?;
         self.write_packets(deadline, out)
     }
 
@@ -574,6 +581,7 @@ impl EncodedAudio {
             file_type,
             movie_timescale,
             language,
+            &coreav_isobmff_write::Chapters::default(),
             limits,
             deadline,
             &mut head,
@@ -590,11 +598,13 @@ impl EncodedAudio {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_mp4_head<W: Write + ?Sized>(
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
         movie_timescale: u32,
         language: [u8; 3],
+        chapters: &coreav_isobmff_write::Chapters,
         limits: &coreav_isobmff::Limits,
         deadline: Instant,
         mut out: &mut W,
@@ -676,8 +686,10 @@ impl EncodedAudio {
                 )
                 .map_err(writer)?;
         }
+        let chapters = muxer.add_chapters(chapters).map_err(writer)?;
         muxer.write_head(&mut out).map_err(Error::Remux)?;
-        Ok(())
+        out.write_all(&chapters)
+            .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))
     }
 
     fn write_packets<W: Write + ?Sized>(
