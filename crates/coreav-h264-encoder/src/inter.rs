@@ -3578,6 +3578,146 @@ mod tests {
         }
     }
 
+    fn planes(sample_at: impl Fn(usize, usize) -> u8) -> Reference {
+        let mut planes = [
+            FramePlane::new(64, 48).unwrap(),
+            FramePlane::new(32, 24).unwrap(),
+            FramePlane::new(32, 24).unwrap(),
+        ];
+        for plane in &mut planes {
+            let width = plane.width;
+            for (p, sample) in plane.data.iter_mut().enumerate() {
+                *sample = sample_at(p % width, p / width);
+            }
+        }
+        Reference::of(&planes)
+    }
+
+    fn waves(phase: f64) -> Reference {
+        planes(|x, y| {
+            let (x, y) = (x as f64 * 0.31 + phase, y as f64 * 0.23 - phase);
+            (128.0 + 60.0 * x.sin() + 50.0 * y.cos()) as u8
+        })
+    }
+
+    /// The candidates of the macroblock at (1, 1) that were scored exactly,
+    /// and the best of them.
+    fn scored(lists: Refs<'_>, source: &Tile, csources: &[Tile; 2]) -> (usize, Inter) {
+        let b_slice = !lists[1].is_empty();
+        let decision = Decision {
+            source,
+            csources,
+            context: MbContext {
+                top: None,
+                left: None,
+                p_slice: !b_slice,
+                b_slice,
+                active: [1, b_slice.into()],
+                eight: false,
+            },
+            contexts: &cabac::Contexts::new(28, 1).unwrap(),
+            qp: 28,
+            compact: false,
+            shifted: false,
+            pending_skip: 0,
+        };
+        let search = Search {
+            lists,
+            index: 0,
+            distances: [1; REFERENCES],
+            list: 0,
+            decision: &decision,
+            border: Border::default(),
+            mx: 1,
+            my: 1,
+            previous: 0,
+            colocated: None,
+            hint: None,
+        };
+        let mut slots = Slots::seeded(None).unwrap();
+        let (motions, refusal) = (&mut Motions::new(), &mut Error::Coefficient);
+        EVALUATIONS.with(|count| count.set(0));
+        if b_slice {
+            search.b_candidates(&mut slots, motions, refusal)
+        } else {
+            search.candidates(&mut slots, motions, refusal)
+        }
+        .unwrap();
+        let best = slots.best().unwrap().inter.clone().unwrap();
+        (EVALUATIONS.with(|count| count.get()), best)
+    }
+
+    #[test]
+    fn a_distant_second_finalist_is_scored_only_after_coded_chroma() {
+        let past = waves(0.0);
+        let mut halves = Inter::new(Layout::Vertical).unwrap();
+        halves.parts[0].mv = Short::of(Mv { x: 12, y: 0 });
+        halves.parts[1].mv = Short::of(Mv { x: -8, y: 4 });
+        let mut source = Tile::empty();
+        let mut csources = [Tile::empty(), Tile::empty()];
+        let lists: Refs<'_> = [&[&past], &[]];
+        predict_inter(
+            lists,
+            &halves,
+            Some(&mut source),
+            Some(&mut csources),
+            (1, 1),
+        )
+        .unwrap();
+        let (without, best) = scored(lists, &source, &csources);
+        assert!(best.layout == Layout::Vertical);
+        for tile in &mut csources {
+            for sample in &mut tile.0 {
+                *sample = sample.wrapping_add(40);
+            }
+        }
+        let (with, best) = scored(lists, &source, &csources);
+        assert!(best.layout == Layout::Vertical);
+        assert_eq!((without, with), (3, 4));
+    }
+
+    #[test]
+    fn a_close_second_finalist_is_scored() {
+        let flat = planes(|_, _| 128);
+        let mut source = Tile::empty();
+        for y in 0..16 {
+            for x in 0..16 {
+                source.0[Tile::at(x, y)] = if (x + y) % 2 == 0 { 188 } else { 68 };
+            }
+        }
+        let mut csources = [Tile::empty(), Tile::empty()];
+        for tile in &mut csources {
+            tile.0.fill(128);
+        }
+        assert_eq!(scored([&[&flat], &[]], &source, &csources).0, 4);
+    }
+
+    #[test]
+    fn the_direct_prediction_is_coded_only_while_its_satd_can_win() {
+        let (past, future) = (waves(0.0), waves(2.0));
+        let lists: Refs<'_> = [&[&past], &[&future]];
+        let mut trials = [(0, false); 2];
+        for (trial, mv) in trials.iter_mut().zip([Mv::default(), Mv { x: 24, y: 8 }]) {
+            let moved = Inter::b(Layout::Whole, &[(motion::BI, mv, mv)]).unwrap();
+            let mut source = Tile::empty();
+            let mut csources = [Tile::empty(), Tile::empty()];
+            predict_inter(
+                lists,
+                &moved,
+                Some(&mut source),
+                Some(&mut csources),
+                (1, 1),
+            )
+            .unwrap();
+            for (p, sample) in source.0.iter_mut().enumerate() {
+                *sample = sample.wrapping_add((p * p % 23) as u8);
+            }
+            let (count, best) = scored(lists, &source, &csources);
+            *trial = (count, best.direct && !best.skip);
+        }
+        assert_eq!(trials, [(4, true), (3, false)]);
+    }
+
     #[test]
     fn diagonal_half_and_quarter_sample_motion_is_found_exactly() {
         let (width, height) = (64, 48);
