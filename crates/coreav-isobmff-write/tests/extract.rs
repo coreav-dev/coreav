@@ -10,6 +10,8 @@
 
 #[path = "../../coreav-isobmff/tests/common/mod.rs"]
 mod common;
+#[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
+mod text_movie;
 
 use coreav_isobmff::{
     Allowlist, Budget, Codec, EditList, Error, Limits, Movie, Packet, Rational, SliceSource,
@@ -1020,6 +1022,62 @@ fn a_matching_gapless_item_becomes_an_edit_list() {
         }
     );
     assert_round_trip(&source, 0, &output, &summary);
+}
+
+/// The gapless item counts samples, so it says nothing about packets that
+/// don't last as long as their frames, and nothing where two tracks or
+/// fragments could be meant.
+#[test]
+fn a_gapless_item_describes_whole_frames_of_one_track() {
+    let aac = bx(
+        b"mp4a",
+        &cat(&[common::audio_entry(b"mp4a").split_off(8), esds()]),
+    );
+    let alac = common::lossless_entry(b"alac", common::alac_cookie(48_000, 16));
+    let sound = |id, entry: &[u8], timescale, durations: &[u32]| text_movie::TrackSpec {
+        handler: *b"soun",
+        entry: entry.to_vec(),
+        samples: durations.iter().map(|d| (vec![0; 10], *d)).collect(),
+        timescale,
+        ..text_movie::TrackSpec::tx3g(id, Vec::new())
+    };
+    let tagged = |tracks: &[text_movie::TrackSpec]| {
+        let ticks: u32 = tracks[0].samples.iter().map(|(_, d)| d).sum();
+        let text = format!(" 00000000 00000100 00000080 {:016X}", ticks - 0x180);
+        with_moov_children(&text_movie::movie(tracks), &smpb_udta(&text))
+    };
+    let read = |source: &[u8]| {
+        let limits = Limits::default();
+        let movie = probe(SliceSource::new(source), &limits, &Allowlist::default()).unwrap();
+        let item = movie.gapless_edit(&movie.tracks[0], SliceSource::new(source));
+        item.unwrap().is_some()
+    };
+    for (entry, timescale, durations, applies) in [
+        (&aac, 48_000, [1024, 1024, 1024, 1024], true),
+        (&aac, 48_000, [1024, 1024, 1024, 100], true),
+        (&aac, 48_000, [1023, 1025, 1024, 1024], false),
+        (&aac, 48_000, [1024, 1024, 1024, 1025], false),
+        (&aac, 48_000, [2048, 2048, 2048, 2048], false),
+        (&aac, 1_000, [1024, 1024, 1024, 1024], false),
+        (&alac, 48_000, [4096, 4096, 4096, 1000], true),
+        (&alac, 48_000, [4095, 4095, 4095, 1000], false),
+    ] {
+        let source = tagged(&[sound(1, entry, timescale, &durations)]);
+        assert_eq!(read(&source), applies, "{timescale}: {durations:?}");
+    }
+    let one = sound(1, &aac, 48_000, &[1024; 4]);
+    // AAC alone is allowed here, and the other track still counts.
+    let source = tagged(&[one.clone(), sound(2, &alac, 48_000, &[4096])]);
+    assert!(!read(&source));
+    assert_eq!(extracted(&source).edit_list, EditList::None);
+    assert_ne!(
+        extracted(&tagged(std::slice::from_ref(&one))).edit_list,
+        EditList::None
+    );
+    let defaults = full(b"trex", 0, 0, &u32s(&[1, 1, 1024, 10, 0]));
+    let header = with_moov_children(&tagged(&[one]), &bx(b"mvex", &defaults));
+    let sequence = full(b"mfhd", 0, 0, &u32s(&[1]));
+    assert!(!read(&cat(&[header, bx(b"moof", &sequence)])));
 }
 
 /// A raw AAC frame of `size` bytes that ends with SBR data: a fill element

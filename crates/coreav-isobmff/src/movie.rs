@@ -358,28 +358,22 @@ impl Track {
             }
             _ => return None,
         };
-        let mut runs = self.tables.stts.as_ref()?.entries.chunks_exact(8).rev();
-        let mut next = || {
-            let run = u64::from_be_bytes(runs.next()?.try_into().ok()?);
+        let entries = &self.tables.stts.as_ref()?.entries;
+        let mut runs = entries.chunks_exact(8).rev().filter_map(|run| {
+            let run = u64::from_be_bytes(run.try_into().ok()?);
             Some((run >> 32, run & u64::from(u32::MAX)))
-        };
-        // The last run first: one packet, or as long as those before it.
-        let (count, last) = next()?;
-        let before = next();
-        let ticks = before.filter(|_| count == 1).map_or(last, |(_, d)| d);
-        while let Some((_, duration)) = next() {
-            if duration != ticks {
-                return None;
-            }
-        }
-        let same = before.is_none_or(|(_, duration)| duration == ticks);
+        });
+        let (count, last) = runs.next()?;
+        let before = runs.clone().next().filter(|_| count == 1);
+        let ticks = before.map_or(last, |(_, duration)| duration);
         let lasts = u128::from(ticks) * u128::from(rate);
         let samples = |frame: u32| u128::from(frame) * u128::from(self.timescale);
         let whole = match frame {
             Some(frame) => lasts == samples(frame),
             None => lasts <= samples(2048),
         };
-        (same && whole && (1..=ticks).contains(&last)).then_some(rate)
+        let even = runs.all(|(_, duration)| duration == ticks) && (1..=ticks).contains(&last);
+        (whole && even).then_some(rate)
     }
 
     /// The track box's `udta` and `meta` boxes (ISO/IEC 14496-12 8.10.1

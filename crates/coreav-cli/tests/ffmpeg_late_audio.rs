@@ -1568,6 +1568,18 @@ fn encoded_audio_leaves_the_sources_gapless_item_out() {
         let bytes = std::fs::read(dir.join(file)).unwrap();
         bytes.windows(8).any(|name| name == b"iTunSMPB")
     };
+    let transcode = |audio: &str| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["transcode", "--force", "--encoder", "ffmpeg"])
+                .args(["--audio", audio, "--ffmpeg"])
+                .arg(test_oracle::require().ffmpeg())
+                .args(["in.mp4", "encoded.mp4"])
+                .current_dir(dir)
+                .output()
+                .unwrap(),
+        )
+    };
     for (rate, delay, padding) in [(48_000, 2048, 384), (44_100, 2112, 756)] {
         let packets = 40;
         let content = packets * 1024 - delay - padding;
@@ -1598,21 +1610,27 @@ fn encoded_audio_leaves_the_sources_gapless_item_out() {
             let count = samples(dir, "mine.mp4").len() as u32 / 2;
             assert!(count >= heard, "{rate}, {edits}: {count} of {heard}");
             for audio in ["aac", "copy"] {
-                let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
-                    .args(["transcode", "--force", "--encoder", "ffmpeg"])
-                    .args(["--audio", audio, "--ffmpeg"])
-                    .arg(test_oracle::require().ffmpeg())
-                    .args(["in.mp4", "encoded.mp4"])
-                    .current_dir(dir)
-                    .output()
-                    .unwrap();
-                assert!(result.status.success(), "{rate}, {edits}: {result:?}");
+                transcode(audio);
                 assert_eq!(held("encoded.mp4"), audio == "copy", "{rate}, {edits}");
                 if audio == "aac" {
                     let count = samples(dir, "encoded.mp4").len() as u32 / 2;
                     assert!(count >= heard, "{rate}, {edits}: {count} of {heard}");
                 }
             }
+        }
+        // The item can also stand in the sound's own track.
+        let order = ["-map", "1:v", "-map", "0:a", "-c:v", "libx264"];
+        ffmpeg(dir, &[&tone[..], &video, &order, &codecs].concat());
+        tagged(dir, "both.mp4", [delay, content, 0], false, "in.mp4");
+        let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+        let place = |kind: &[u8]| bytes.windows(4).rposition(|four| four == kind).unwrap() - 4;
+        let (trak, end) = (place(b"trak"), bytes.len());
+        let size = u32::try_from(end - trak).unwrap().to_be_bytes();
+        bytes[trak..trak + 4].copy_from_slice(&size);
+        std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+        for audio in ["aac", "copy"] {
+            transcode(audio);
+            assert_eq!(held("encoded.mp4"), audio == "copy", "{rate}");
         }
         // A copy of all the audio keeps the item.
         let result = native(dir, &["-i", "in.mp4", "-c", "copy", "mine.mp4"]);
