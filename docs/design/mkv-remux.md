@@ -67,12 +67,13 @@ sources. No sample is decoded or re-encoded.
   to (RFC 9559 5.1.4.1.28.12 and 13). Where `StereoMode` puts both eyes into
   one picture, they are one eye's, which has half of the columns or rows (RFC
   9559 18.10). The default holds also where the stream's header states
-  another shape: a track without a display size has square pixels, and a
-  writer that knows of no shape states the unit as unknown, as our own does
-  for an MP4 file that leaves the shape to the stream. A ratio whose terms
-  pass 31 bits becomes the closest one that fits, as in FFmpeg. Where the
-  display unit is unknown, a size is 0, the cropping leaves nothing or the
-  closest ratio is 0, the box is left out and the stream's header decides.
+  another shape: with the unit in pixels and no display size, a mono track has
+  square pixels, and one with both eyes in a picture has 2:1 or 1:2. A writer
+  that knows of no shape states the unit as unknown, as our own does for an
+  MP4 file that leaves the shape to the stream. A ratio whose terms pass 31
+  bits becomes the closest one that fits, as in FFmpeg. Where the display unit
+  is unknown, a size is 0, the cropping leaves nothing or the closest ratio is
+  0, the box is left out and the stream's header decides.
 - **Dropped and reported**, with a precise reason, by default; `--fail-on-
   unsupported` fails instead, as for MP4 sources:
   - every other codec, for example VP8 ("VP8 in MP4 does not play in
