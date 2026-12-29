@@ -1706,7 +1706,11 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
     decodes_cleanly(&tools, &out);
     std::fs::remove_file(&out).unwrap();
     for (words, source, expected) in [
-        ("-i IN -c:v libx264 OUT", "rotate_ccw90.mp4", 4),
+        (
+            "-i IN -c:v libx264 OUT",
+            "rotate_ccw90.mp4",
+            if cfg!(feature = "aac") { 0 } else { 4 },
+        ),
         ("-i IN -c:v libx264 OUT", "vfr.mp4", 4),
         ("-i IN -c:v libx264 OUT", "browser.webm", 0),
         ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 4),
