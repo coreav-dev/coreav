@@ -30,7 +30,25 @@ permissions:
   actions: read
 
 jobs:
+  rows:
+    if: inputs.candidate == 'rows'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: |
+          lscpu | grep -E 'Model name|L2|L3'
+          gcc -O2 -fno-builtin -fno-tree-loop-distribute-patterns bench/lab/row.c -o /tmp/row
+          taskset -c 1 /tmp/row 0.06
+
   build:
+    if: inputs.candidate != 'rows'
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
