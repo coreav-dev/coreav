@@ -10,6 +10,8 @@ use crate::clip::parse_time;
 use crate::fallback::NotNative;
 use crate::ffprobe::args::Kind2;
 use crate::split::Pattern;
+#[cfg(feature = "thumbnail")]
+use crate::strict_safe::Reported;
 use coreav_isobmff::{Error, FileSource, Rational, Source};
 use std::io::Read;
 use std::path::Path;
@@ -390,6 +392,11 @@ pub struct Command {
     pub stored: Option<Stored>,
     /// Whether `-loglevel` shows warnings.
     pub warnings: bool,
+    /// Whether `-loglevel` shows errors.
+    pub errors: bool,
+    /// What the decoder reported while this ran.
+    #[cfg(feature = "thumbnail")]
+    pub reported: Reported,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -999,9 +1006,11 @@ fn grouped_with<'a>(args: &'a [String], native: &[&str]) -> Result<Grouped<'a>, 
             ("-y", _) => yes = true,
             ("-n", _) => no = true,
             ("-v" | "-loglevel", Some(value)) => {
-                crate::ffprobe::args::loglevel(value)
+                let given = crate::ffprobe::args::loglevel(value)
                     .map_err(|_| usage(format!("Invalid loglevel \"{value}\".")))?;
-                level = value;
+                if given.is_some() {
+                    level = value;
+                }
             }
             ("-hide_banner" | "-nostdin" | "-ignore_unknown", _) => {}
             _ => group.push((arg, value)),
@@ -1116,8 +1125,10 @@ fn null(args: &[String]) -> Option<Command> {
             "-y" => yes = true,
             "-n" => no = true,
             "-v" | "-loglevel" => {
-                level = rest.next()?;
-                crate::ffprobe::args::loglevel(level).ok()?;
+                let value = rest.next()?;
+                if crate::ffprobe::args::loglevel(value).ok()?.is_some() {
+                    level = value;
+                }
             }
             "-threads" => {
                 let count = rest.next()?;
@@ -1297,6 +1308,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         input: file_path(input),
         stored: None,
         warnings: level.is_none_or(|level| level >= 24),
+        errors: level.is_none_or(|level| level >= 16),
+        #[cfg(feature = "thumbnail")]
+        reported: Reported::default(),
         more_inputs,
         demuxer: None,
         input_seek: None,

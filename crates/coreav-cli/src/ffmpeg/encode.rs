@@ -4,6 +4,7 @@
 //! options read as `ffmpeg` reads them, and the refusals where `ffmpeg`'s
 //! defaults would give another output than the pipeline's.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -533,6 +534,7 @@ pub fn request(
         #[cfg(feature = "native-h264-encoder")]
         deadline: None,
         matroska_output: command.muxer.matroska(),
+        matroska_metadata: job.matroska_tags.as_ref().map(|tags| tags.metadata.clone()),
         flv_output: job.flv_tags.clone(),
         crf,
         bitrate,
@@ -587,6 +589,7 @@ pub fn request(
         threads,
         timeout: super::ENCODE_LIMIT.as_secs(),
         strict_safe,
+        reported: Some(command.reported.clone()),
     })
 }
 
@@ -1022,7 +1025,19 @@ pub(super) fn write_inner(
     };
     let write = |out: &mut dyn std::io::Write| {
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
-        transcode::make(&request, Some(&this), BufferedSource::new(file), &path, out)
+        let source = BufferedSource::new(file);
+        let summary = transcode::run(&request, Some(&this), source, &path, out)?;
+        if let coreav_transcode::Remuxed::OutputMatroska(written) = &summary.remux
+            && command.warnings
+            && (written.left_out > 0
+                || job
+                    .matroska_tags
+                    .as_ref()
+                    .is_some_and(|tags| tags.incomplete))
+        {
+            let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+        }
+        Ok(transcode::document(&summary))
     };
     match job.pace {
         None => output::to_file(&path, placement, write),
@@ -1353,6 +1368,7 @@ mod tests {
             left_out_covers: Vec::new(),
             chapters: coreav_isobmff_write::Chapters::default(),
             flv_tags: None,
+            matroska_tags: None,
             pace: None,
         }
     }

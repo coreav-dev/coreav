@@ -9,7 +9,8 @@ use coreav_decode::{Backend, Frame, Packet};
 use coreav_frame::{ColorInfo, Orientation, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
 use coreav_mkv::write::{
-    CodecId, Display, Media, Options as WriteOptions, PACKET_CHARGE, Packet as OutputPacket, Track,
+    CodecId, Display, Flags, Media, Metadata, Options as WriteOptions, PACKET_CHARGE,
+    Packet as OutputPacket, Track,
 };
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
@@ -28,6 +29,18 @@ pub struct Options {
     /// [`PixelShape::File`] takes the one of the source's container and says
     /// nothing without one; `Stream(None)` states it as unknown.
     pub shape: PixelShape,
+    /// The time in a Matroska source that is 0 in the output. Without one, that
+    /// is the file's earliest packet.
+    pub start: Option<Rational>,
+    /// The rate, a fraction, to whose nearest frames the pictures move. They
+    /// keep their times without one, and where two would share a frame.
+    pub rate: Option<(u64, u64)>,
+    /// Refuses a source whose pictures keep their times.
+    pub whole_frames: bool,
+    /// The tags of the source's file, then those of its stream.
+    pub tags: [Vec<(String, String)>; 2],
+    /// Whether the source selects its stream by default.
+    pub default: bool,
     /// Limits for sample coding and its returned packet.
     pub encoder: coreav_ffv1::Limits,
     /// Maximum size of the temporary encoded-packet file.
@@ -41,6 +54,11 @@ impl Default for Options {
             progressive: false,
             pixel_format: None,
             shape: PixelShape::File,
+            start: None,
+            rate: None,
+            whole_frames: false,
+            tags: Default::default(),
+            default: true,
             encoder: coreav_ffv1::Limits::default(),
             max_spool_bytes: crate::pipeline::MAX_SPOOL_BYTES,
         }
@@ -235,6 +253,61 @@ fn expected(
     Ok(values)
 }
 
+/// Counts the times of `pictures` from `start`, unless one is before it.
+fn count_from(pictures: &mut [Expected], time_base: Rational, start: Rational) {
+    let time = |picture: &Expected| {
+        let ticks = time_base.num.checked_mul(i128::from(picture.pts))?;
+        let before = Rational::new(start.num.checked_neg()?, start.den)?;
+        let time = Rational::new(ticks, time_base.den)?.checked_add(before)?;
+        ns(time).ok().filter(|time| *time >= 0)
+    };
+    if pictures.iter().all(|picture| time(picture).is_some()) {
+        for picture in pictures {
+            picture.time_ns = time(picture).unwrap_or(picture.time_ns);
+        }
+    }
+}
+
+/// Moves `pictures` to the nearest frames of the rate `num / den`, and says
+/// whether each has its own; they stay as they are otherwise.
+fn place(pictures: &mut [Expected], (num, den): (u64, u64)) -> bool {
+    let frames = |ns: i64| {
+        let ticks = i128::from(ns).checked_mul(i128::from(num))?;
+        Some(Rational::new(ticks, den.checked_mul(1_000_000_000)?)?.round())
+    };
+    let start = |frames: i128| {
+        let ticks = frames.checked_mul(i128::from(den))?;
+        ns(Rational::new(ticks, num)?).ok()
+    };
+    let moved = |picture: &Expected| {
+        let first = frames(picture.time_ns)?;
+        let duration = match picture.duration_ns {
+            Some(length) => {
+                let frames = frames(i64::try_from(length).ok()?)?.max(1);
+                Some(u64::try_from(start(frames)?).ok()?)
+            }
+            None => None,
+        };
+        let picture = Expected {
+            time_ns: start(first)?,
+            duration_ns: duration,
+            ..*picture
+        };
+        Some((first, picture))
+    };
+    let mut last = None;
+    for picture in pictures.iter() {
+        match moved(picture) {
+            Some((frame, _)) if last.is_none_or(|last| last < frame) => last = Some(frame),
+            _ => return false,
+        }
+    }
+    for picture in pictures {
+        *picture = moved(picture).map_or(*picture, |(_, picture)| picture);
+    }
+    true
+}
+
 fn colour(stream: ColorInfo, frame: ColorInfo) -> Result<ColorInfo, &'static str> {
     if [
         (stream.primaries, frame.primaries),
@@ -395,7 +468,7 @@ impl Run<'_> {
                 seek_pre_roll_ns: 0,
                 language: "und".to_owned(),
                 name: None,
-                flags: coreav_mkv::write::Flags::default(),
+                flags: Flags::default(),
             });
             self.encoder = Some(encoder);
             self.shape = Some(shape);
@@ -479,7 +552,16 @@ pub fn transcode<S: Source, W: Write>(
             .max_index_bytes
             .checked_sub(source_bytes as u64),
     )?;
-    let expected = expected(&video.packets, video.time_base, index_budget)?;
+    let mut expected = expected(&video.packets, video.time_base, index_budget)?;
+    if let Some(start) = options.start {
+        count_from(&mut expected, video.time_base, start);
+    }
+    let placed = options.rate.is_some_and(|rate| place(&mut expected, rate));
+    if options.whole_frames && !placed {
+        return Err(Error::Unsupported(
+            "source pictures that are not on the frames of its rate",
+        ));
+    }
     if let Some(window) = video.presentation {
         let first = expected.first().ok_or(Error::Limit)?;
         let last = expected.last().ok_or(Error::Limit)?;
@@ -619,11 +701,36 @@ pub fn transcode<S: Source, W: Write>(
         .track
         .take()
         .ok_or(Error::Unsupported("decoder returned no frames"))?;
-    let tracks = [track];
-    let plan = coreav_mkv::write::plan(
+    let last = run.packets.iter().max_by_key(|packet| packet.pts_ns);
+    let shown_until = last.and_then(|packet| {
+        let start = u64::try_from(packet.pts_ns).ok()?;
+        start.checked_add(packet.duration_ns?)?.checked_add(500_000)
+    });
+    let [file_tags, stream_tags] = &options.tags;
+    let (title, name, tags) = crate::matroska::tags_of_one(
+        file_tags,
+        stream_tags,
+        "CoreAV ffv1".to_owned(),
+        shown_until.map(|ns| ns / 1_000_000),
+    );
+    let flags = Flags {
+        default: options.default,
+        ..track.flags
+    };
+    let tracks = [Track {
+        name,
+        flags,
+        ..track
+    }];
+    let plan = coreav_mkv::write::plan_with_metadata(
         &tracks,
         &run.packets,
         WriteOptions::default(),
+        &Metadata {
+            title,
+            tags,
+            ..Metadata::default()
+        },
         &writer_limits,
     )
     .map_err(Error::Matroska)?;
@@ -703,6 +810,42 @@ mod tests {
         let mut collapsed = [packet(0, None), packet(1, None)];
         collapsed[1].time = Rational::new(1, 10_000);
         assert!(expected(&collapsed, Rational::new(1, 1000).unwrap(), budget).is_err());
+    }
+
+    #[test]
+    fn pictures_move_to_the_frames_of_a_rate_only_if_each_has_its_own() {
+        let picture = |ms: i64, duration: Option<u64>| Expected {
+            pts: ms,
+            time_ns: ms * 1_000_000,
+            duration_ns: duration.map(|ms| ms * 1_000_000),
+        };
+        let read = |pictures: &[Expected]| {
+            let ms = pictures.iter().map(|p| {
+                let duration = p.duration_ns.map(|ns| ns / 1_000_000);
+                (p.time_ns / 1_000_000, duration)
+            });
+            ms.collect::<Vec<_>>()
+        };
+        let milliseconds = Rational::new(1, 1000).unwrap();
+        let source = [
+            picture(521, Some(33)),
+            picture(565, Some(5)),
+            picture(610, None),
+        ];
+        let mut moved = source;
+        count_from(&mut moved, milliseconds, Rational::new(21, 1000).unwrap());
+        assert_eq!(read(&moved), [(500, Some(33)), (544, Some(5)), (589, None)]);
+        assert!(place(&mut moved, (25, 1)));
+        assert_eq!(
+            read(&moved),
+            [(520, Some(40)), (560, Some(40)), (600, None)]
+        );
+        let mut early = source;
+        count_from(&mut early, milliseconds, Rational::from_int(1));
+        assert_eq!(read(&early), read(&source));
+        let mut shared = [picture(0, None), picture(15, None)];
+        assert!(!place(&mut shared, (25, 1)));
+        assert_eq!(read(&shared), [(0, None), (15, None)]);
     }
 
     #[test]

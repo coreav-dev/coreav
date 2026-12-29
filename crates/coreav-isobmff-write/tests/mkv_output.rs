@@ -28,6 +28,7 @@ fn options() -> OutputOptions<'static> {
         doc_type: DocType::Matroska,
         streams: None,
         metadata: None,
+        encoders: &[],
         origin: Rational::from_int(0),
         unknown_shape: false,
     }
@@ -459,6 +460,125 @@ fn wholly_padded_replacement_packets_are_not_written() {
     assert_eq!(packets[1].discard_padding, Some(10_666_667));
 }
 
+/// Sound copied from MP4 with its one track replaced: the output, and how many
+/// tags did not fit.
+fn replaced_audio(metadata: &SourceMetadata, encoders: &[(usize, String)]) -> (Vec<u8>, usize) {
+    let input = movies::movie(&[movies::aac_audio(4, Vec::new())]);
+    let entry = coreav_isobmff_write::mux::audio_sample_entry(
+        coreav_isobmff::FourCc(*b"mp4a"),
+        1,
+        16,
+        48_000,
+        &[coreav_isobmff_write::mux::RawBox {
+            kind: coreav_isobmff::FourCc(*b"esds"),
+            payload: coreav_isobmff_write::mux::esds(&[0x11, 0x90]),
+        }],
+    )
+    .unwrap();
+    let samples = [AudioSample {
+        size: 1,
+        duration: 1024,
+    }; 3];
+    let mut output = Vec::new();
+    let summary = write_output(
+        SliceSource::new(&input),
+        &OutputOptions {
+            metadata: Some(metadata),
+            encoders,
+            ..options()
+        },
+        &Limits::default(),
+        &coreav_mkv::Limits::default(),
+        Replacements {
+            video: None,
+            audio: Some(AudioReplacement {
+                stream_index: 0,
+                sample_entry: &entry,
+                timescale: 48_000,
+                samples: &samples,
+                sample_ticks: 1024,
+                start: 0,
+                priming: 0,
+                roll: 0,
+                presented: 3072,
+                aac_mp4_tail: true,
+                data: SliceSource::new(&[1, 2, 3]),
+            }),
+        },
+        &mut output,
+    )
+    .unwrap();
+    (output, summary.left_out)
+}
+
+/// A second command reads no `Info` or `TrackEntry` over the limit.
+#[test]
+fn an_encode_leaves_out_names_that_its_reader_does_not_take() {
+    let limit = coreav_mkv::Limits::default().max_element_bytes as usize;
+    for (length, left_out) in [(limit - 2048, 0), (limit, 2)] {
+        let title = [("title".to_owned(), "t".repeat(length))];
+        let metadata = SourceMetadata {
+            tags: title.to_vec(),
+            streams: vec![SourceStream {
+                tags: title.to_vec(),
+                ..SourceStream::default()
+            }],
+            chapters: Vec::new(),
+        };
+        let (output, count) = replaced_audio(&metadata, &[]);
+        assert_eq!(count, left_out, "{length}");
+        let limits = coreav_mkv::Limits::default();
+        let segment =
+            coreav_mkv::probe(SliceSource::new(&output), &limits, &Allowlist::any()).unwrap();
+        assert_eq!(segment.title.is_some(), left_out == 0, "{length}");
+        assert_eq!(segment.tracks[0].name.is_some(), left_out == 0, "{length}");
+    }
+}
+
+#[test]
+fn a_replaced_track_keeps_its_tags_and_names_its_own_encoder() {
+    let metadata = SourceMetadata {
+        tags: owned(&[("title", "T"), ("iTunSMPB", "0")]),
+        streams: vec![SourceStream {
+            tags: owned(&[
+                ("language", "kor"),
+                ("title", "Track"),
+                ("encoder", "old"),
+                ("DURATION", "00:00:09.000000000"),
+                ("comment", "C"),
+                ("encoder-eng", "old"),
+                ("BPS", "9"),
+                ("NUMBER_OF_FRAMES-eng", "9"),
+                ("_STATISTICS_TAGS", "BPS"),
+                ("iTunSMPB", "0"),
+            ]),
+            flags: Flags {
+                forced: true,
+                ..Flags::default()
+            },
+            ..SourceStream::default()
+        }],
+        chapters: Vec::new(),
+    };
+    let encoder = [(0, "new".to_owned())];
+    let own = [
+        ("ENCODER", "new"),
+        ("COMMENT", "C"),
+        ("DURATION", "00:00:00.064000000"),
+    ];
+    for (encoders, tags) in [(&encoder[..], &own[..]), (&[], &own[1..])] {
+        let (output, _) = replaced_audio(&metadata, encoders);
+        let limits = coreav_mkv::Limits::default();
+        let source = SliceSource::new(&output);
+        let segment = coreav_mkv::probe_with_metadata(source, &limits, &Allowlist::any()).unwrap();
+        assert_eq!(segment.title.as_deref(), Some("T"));
+        assert_eq!(segment.tracks[0].name.as_deref(), Some("Track"));
+        assert_eq!(segment.tracks[0].language, "kor");
+        assert!(segment.tracks[0].forced);
+        assert_eq!(tag_texts(&segment), tags);
+    }
+}
+
 /// A block states what it plays, not the time to the next one.
 #[test]
 fn a_gap_between_replacement_packets_is_not_part_of_a_block() {
@@ -724,6 +844,7 @@ fn a_copy_that_fits_without_tags_fits_with_them() {
             &OutputOptions {
                 streams: Some(vec![0; 8]),
                 metadata,
+                encoders: &[],
                 ..options()
             },
             &Limits::default(),

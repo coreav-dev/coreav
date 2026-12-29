@@ -134,16 +134,18 @@ fn has_tag_languages(report: &Report, stream: &Stream) -> bool {
         })
 }
 
+/// Whether the source has other tags than those that every MP4 file and
+/// encoder states. In Matroska their names are in upper case.
 pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool {
     report.format_tags.iter().any(|(key, _)| {
         !matches!(
-            key.as_str(),
-            "major_brand" | "minor_version" | "compatible_brands" | "encoder" | "ENCODER"
+            key.to_ascii_lowercase().as_str(),
+            "major_brand" | "minor_version" | "compatible_brands" | "encoder"
         )
-    }) || stream.tags.iter().any(|(key, value)| match key.as_str() {
+    }) || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
         "language" => value != "und",
         "handler_name" => value != "SoundHandler",
-        "vendor_id" | "encoder" | "ENCODER" | "DURATION" => false,
+        "vendor_id" | "encoder" | "duration" => false,
         _ => true,
     })
 }
@@ -194,6 +196,7 @@ pub(super) fn write(
     use coreav_isobmff::{BufferedSource, FileSource, FourCc};
     use coreav_isobmff_write::ExtractError;
     use coreav_isobmff_write::mux::FileType;
+    use coreav_mkv::write::describes_encoding;
     use coreav_transcode::audio::{self, AudioPlacement, Encode};
     use coreav_transcode::encoder::{EncoderChoice, find_encoder};
     use coreav_worker::{EXEC_ARG, ExecLauncher, WorkerCommand};
@@ -261,6 +264,22 @@ pub(super) fn write(
         .streams
         .get(stream)
         .and_then(|audio| super::delay(report, audio));
+    // What the source says of its own encoding is false for the output.
+    let without = |tags: &[(String, String)], stale: fn(&str) -> bool| {
+        let kept = tags.iter().filter(|(key, _)| !stale(key));
+        kept.cloned().collect::<Vec<_>>()
+    };
+    let (stream_tags, file_tags) = match report.streams.get(stream) {
+        _ if command.map_metadata == MapMetadata::Strip => Default::default(),
+        Some(audio) => (
+            without(&audio.tags, describes_encoding),
+            without(&report.format_tags, |key| {
+                // The writers replace the file's `encoder`, in its place.
+                describes_encoding(key) && !key.eq_ignore_ascii_case("encoder")
+            }),
+        ),
+        None => Default::default(),
+    };
     let deadline = Instant::now() + super::ENCODE_LIMIT;
     let run = |out: &mut dyn std::io::Write| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
@@ -289,35 +308,24 @@ pub(super) fn write(
         )
         .map_err(crate::transcode::failure)?;
         if command.muxer == Muxer::Mp3 {
-            let tags = if command.map_metadata == MapMetadata::Strip {
-                &[][..]
-            } else {
-                report.format_tags.as_slice()
-            };
             encoded
-                .write_mp3(tags, chapters, deadline, out)
+                .write_mp3(&file_tags, chapters, deadline, out)
                 .map_err(crate::transcode::failure)?;
             return Ok(serde_json::Value::Null);
         }
         let matroska = command.muxer.matroska();
         if matroska.is_some() || command.muxer.ogg() {
             let source = report.streams.get(stream);
-            let (stream_tags, file_tags) = match source {
-                Some(audio) if command.map_metadata == MapMetadata::Default => {
-                    (audio.tags.as_slice(), report.format_tags.as_slice())
-                }
-                _ => (&[][..], &[][..]),
-            };
             match matroska {
                 Some(doc_type) => encoded.write_matroska(
                     doc_type,
                     source.is_some_and(super::is_default),
-                    stream_tags,
-                    file_tags,
+                    &stream_tags,
+                    &file_tags,
                     deadline,
                     out,
                 ),
-                None => encoded.write_ogg(stream_tags, file_tags, deadline, out),
+                None => encoded.write_ogg(&stream_tags, &file_tags, deadline, out),
             }
             .map_err(|error| match error {
                 coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {

@@ -34,6 +34,15 @@ def same(actual, expected, label):
         raise ValueError(f'{label} differs')
 
 
+def without_new_tags(actual, expected, container):
+    """Two outputs and the name of what of them is compared: whole bytes, or,
+    of a Matroska file whose bytes changed, all but its tags, title and track
+    names, which `ffmpeg_matroska.rs` compares with FFmpeg's."""
+    if container != 'mkv' or actual == expected:
+        return actual, expected, 'whole bytes'
+    return matroska.without_tags(actual), matroska.without_tags(expected), 'elements without tags'
+
+
 def rebrand(path):
     """Gives a base binary's MP4 the compatible brands that FFmpeg lists for
     H.264, `avc1` before `mp41` and no `Opus`. A copy from Matroska listed no
@@ -506,6 +515,21 @@ def retimed(ffmpeg, ffprobe, root, current, previous, options):
             and rateless_sets(ffmpeg, current) == rateless_sets(ffmpeg, previous))
 
 
+def paced(ffmpeg, root, current, previous, options):
+    """Whether a copy to Matroska states a frame duration for its video where
+    the base states none. It is the pinned FFmpeg's, to the nanosecond, every
+    block lasts as long as the base's, and all else but the tags is the
+    base's too, as for `without_tags`."""
+    if current.suffix != '.mkv' or list(options[-2:]) != ['-c', 'copy']:
+        return False
+    oracle = root / 'paced.mkv'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])
+    data, base, wanted = (path.read_bytes() for path in (current, previous, oracle))
+    stated = matroska.frame_duration(data)
+    return (stated != 0 and stated == matroska.frame_duration(wanted) and matroska.frame_duration(base) == 0
+            and matroska.without_frame_duration(data) == matroska.without_frame_duration(base))
+
+
 def rate_argument(command):
     """The driver's rate argument for a native command: its -qp, its -crf,
     or the native default CRF 23."""
@@ -731,11 +755,10 @@ def oracle_rates(stream, rate, common):
 
 
 def unchanged_outputs(args, root, source_path, environment, fallback_environment, *, commands=None,
-                      skip=(), reshaped=None):
-    """Compares outputs with those of the base binaries: whole bytes, or, of
-    a Matroska copy whose bytes changed, all but its tags, title and track
-    names, which `ffmpeg_matroska.rs` compares with FFmpeg's. `reshaped` says
-    whether only the pixel shape was corrected."""
+                      skip=(), reshaped=None, paced=None):
+    """Compares outputs with those of the base binaries, as `without_new_tags`
+    has them. `reshaped` says whether only the pixel shape was corrected,
+    `paced` whether only the video's frame duration was added."""
     if commands is None:
         commands = [('default-copy', ['-c', 'copy']),
                     ('external', ['-an', '-c:v', 'libx264', '-crf', '23'])]
@@ -754,11 +777,10 @@ def unchanged_outputs(args, root, source_path, environment, fallback_environment
                 for binary, output in ((baseline, previous), (candidate, current)):
                     run([binary, 'ffmpeg', '-i', source_path, *command, output], env=selected_environment)
                 rebrand(previous)
-                actual, expected, compared = current.read_bytes(), previous.read_bytes(), 'whole bytes'
-                if actual != expected and (container, label) == ('mkv', 'default-copy'):
-                    actual, expected = map(matroska.without_tags, (actual, expected))
-                    compared = 'elements without tags'
-                if actual == expected or not reshaped or not reshaped(current, previous, ['-i', source_path, *command]):
+                actual, expected, compared = without_new_tags(current.read_bytes(), previous.read_bytes(), container)
+                options = ['-i', source_path, *command]
+                if actual == expected or not any(
+                        change and change(current, previous, options) for change in (reshaped, paced)):
                     same(actual, expected, f'actual-base/{container}/{label}/{mode}/{compared}')
                 groups.setdefault(f'{container}-{mode}', []).append(label)
     return groups
@@ -1165,6 +1187,17 @@ def verify(args):
             reshapes.append(current.name)
         return found
 
+    paces = []
+
+    def pace(current, previous, options):
+        found = paced(tools.ffmpeg, root, current, previous, options)
+        if found:
+            paces.append(current.name)
+            flagged = root / f'flagged-{current.name}'
+            flagged.write_bytes(matroska.with_other_frame_duration(current.read_bytes()))
+            same(paced(tools.ffmpeg, root, flagged, previous, options), False, 'another frame duration')
+        return found
+
     respends = []
 
     def respend(current, previous, options):
@@ -1229,7 +1262,7 @@ def verify(args):
     fallback_environment = {**environment, 'COREAV_FALLBACK': str(deterministic_fallback(
         tools.ffmpeg, root / 'deterministic-fallback'))}
     unchanged_groups = unchanged_outputs(args, root, source_path, environment, fallback_environment,
-                                         reshaped=reshape)
+                                         reshaped=reshape, paced=pace)
     raw = root / 'decoded-source.yuv'
     run([tools.ffmpeg, '-v', 'error', '-i', source_path, '-an', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', raw])
     rows = []
@@ -1494,15 +1527,16 @@ def verify(args):
                          env=comparison_environment, success=False)
             same(result.returncode, statuses[0], f'actual-base/fallback/{label}/{name}/status')
             rebrand(output)
-            if output.read_bytes() != outputs[0] and newly_native(binary, selected, source_path, extra, container):
+            actual, expected, compared = without_new_tags(outputs[0], output.read_bytes(), container)
+            if actual != expected and newly_native(binary, selected, source_path, extra, container):
                 same(pictures(root / f'fallback-{label}-{selected}.{container}'), pictures(output),
                      f'actual-base/fallback/{label}/{name}/pictures')
                 newly.append(f'{label}/{name}')
-            elif output.read_bytes() == outputs[0] or not any(
+            elif actual == expected or not any(
                     corrected(root / f'fallback-{label}-{selected}.{container}', output,
                               ['-i', source_path, '-an', '-c:v', 'libx264', *extra])
                     for corrected in (reshape, respend, retime)):
-                same(output.read_bytes(), outputs[0], f'actual-base/fallback/{label}/{name}/whole bytes')
+                same(actual, expected, f'actual-base/fallback/{label}/{name}/{compared}')
             if required_success:
                 require_fallback_success(result.returncode, output.read_bytes(), f'{label}/{name}')
             receipt[name] = result.returncode
@@ -1646,7 +1680,8 @@ def verify(args):
                    actual_base_default_unselected_external_whole_bytes=byte_groups(unchanged_groups),
                    actual_base_fallback_whole_bytes=dict(count=len(fallback_cases) * 2 - len(newly), cases=fallback_cases),
                    actual_base_fallback_newly_native=newly,
-                   actual_base_reshaped=reshapes, actual_base_respent=respends, actual_base_retimed=retimes,
+                   actual_base_reshaped=reshapes, actual_base_paced=paces,
+                   actual_base_respent=respends, actual_base_retimed=retimes,
                    matroska_fallback_oracle_output_flags=['-fflags', '+bitexact'],
                    matroska_fallback_oracle_contexts=['excluded-controls', 'default-unselected-external-byte-comparisons'],
                    source_opus_pcm=dict(cases=sum('source_opus_pcm' in row for row in matroska_rows),

@@ -856,6 +856,7 @@ fn run_remux(
         drop_video: args.drop_unsupported,
         chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
+        enable_default_tracks: false,
     };
     let (allow, strict, force, private_network) =
         (args.allow, args.strict, args.force, args.private_network);

@@ -172,7 +172,8 @@ fn probe(dir: &Path, file: &str) -> String {
         .join("\n")
 }
 
-/// Runs one command both ways and compares the complete files' structure.
+/// Runs one command both ways and compares the complete files' structure,
+/// without the source's `DURATION` tag, which only FFmpeg keeps.
 /// The bit rates keep a second of audio within one page: at higher ones the
 /// packet sizes, which differ between builds of libopus, decide its end.
 fn compare(dir: &Path, args: &[&str], output: &str) -> Ogg {
@@ -181,12 +182,13 @@ fn compare(dir: &Path, args: &[&str], output: &str) -> Ogg {
     oracle(dir, &[args, &[&theirs]].concat());
     let case = format!("{args:?} {output}");
     let ogg = read(&std::fs::read(dir.join(&mine)).unwrap());
-    assert_eq!(
-        ogg,
-        read(&std::fs::read(dir.join(&theirs)).unwrap()),
-        "{case}"
-    );
-    assert_eq!(probe(dir, &mine), probe(dir, &theirs), "{case}");
+    let mut expected = read(&std::fs::read(dir.join(&theirs)).unwrap());
+    expected.tags.retain(|tag| !tag.starts_with("DURATION="));
+    assert_eq!(ogg, expected, "{case}");
+    let expected = probe(dir, &theirs);
+    let expected = expected.lines().filter(|l| !l.starts_with("TAG:DURATION="));
+    let expected = expected.collect::<Vec<_>>().join("\n");
+    assert_eq!(probe(dir, &mine), expected, "{case}");
     let decode = Command::new(test_oracle::require().ffmpeg())
         .args(["-v", "warning", "-i", &mine, "-f", "null", "-"])
         .current_dir(dir)

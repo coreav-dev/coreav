@@ -342,8 +342,18 @@ pub(super) fn write_raw(
         .output_frames()
         .checked_mul(u64::from(plan.output().channels) * 2)
         .ok_or_else(|| Refusal::not_native("raw PCM output size overflows"))?;
-    if command.muxer == Muxer::Wav && !coreav_audio::wav::fits(output_bytes) {
-        return Err(Refusal::not_native("PCM output larger than the WAV size fields").into());
+    if command.muxer == Muxer::Wav {
+        let format = plan.output();
+        let header = coreav_audio::wav::header(
+            format.format,
+            format.channels,
+            format.sample_rate,
+            format.channel_mask,
+            None,
+        );
+        if !coreav_audio::wav::fits(&header, output_bytes) {
+            return Err(Refusal::not_native("PCM output larger than the WAV size fields").into());
+        }
     }
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;

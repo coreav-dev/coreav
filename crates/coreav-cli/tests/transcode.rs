@@ -2666,6 +2666,166 @@ fn raw_rgb_encodes_state_the_pinned_ffmpegs_header_fields() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// FFmpeg's decoder conceals damage and goes on, so the encode succeeds: what
+/// the decoder reported is printed at the levels where FFmpeg prints it, a few
+/// lines at most, and changes nothing else. With as much damage as in the
+/// second file, FFmpeg's own pictures vary from run to run. FFmpeg's threads can
+/// write into each other's lines, so a line can be missing in some runs.
+#[cfg(all(feature = "ffmpeg-fallback", not(feature = "native-h264")))]
+#[test]
+fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
+    let Some((ffmpeg, ffprobe)) = ffmpeg() else {
+        return;
+    };
+    let dir = dir("decode-errors");
+    let run = |command: &mut Command| {
+        let out = bounded::output(command, None, std::time::Duration::from_secs(90)).unwrap();
+        assert!(out.status.success(), "{command:?}: {out:?}");
+        (out.stdout, String::from_utf8(out.stderr).unwrap())
+    };
+    let whole = dir.join("whole.mp4");
+    let mut command = Command::new(&ffmpeg);
+    command.args(["-v", "error", "-y", "-f", "lavfi", "-i"]);
+    command.args([
+        "testsrc2=size=160x120:rate=10:duration=3",
+        "-c:v",
+        "libx264",
+    ]);
+    run(command.args(["-bf", "0", "-g", "5"]).arg(&whole));
+    let mut command = Command::new(&ffprobe);
+    command.args(["-v", "error", "-show_entries", "packet=pos,size"]);
+    let (packets, _) = run(command.args(["-of", "csv=p=0"]).arg(&whole));
+    let packets: Vec<(usize, usize)> = String::from_utf8(packets)
+        .unwrap()
+        .lines()
+        .map(|line| line.trim_end_matches(',').split_once(',').unwrap())
+        .map(|(size, at)| (size.parse().unwrap(), at.parse().unwrap()))
+        .collect();
+    let broken = |name: &str, places: &[usize]| {
+        let mut bytes = std::fs::read(&whole).unwrap();
+        for (size, at) in places.iter().map(|place| packets[*place]) {
+            bytes[at + 5..at + size].fill(0xff);
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let one = broken("one.mp4", &[12]);
+    let many = broken("many.mp4", &[1, 5, 6, 10, 12, 15, 17, 20, 23, 25]);
+    let output = dir.join("out.mp4");
+    let encode = |input: &Path, level: &[&str]| {
+        let mut command = Command::new(bin());
+        command.arg("ffmpeg").args(level).args(["-y", "-i"]);
+        command.arg(input).args(["-c:v", "libx264"]).arg(&output);
+        command
+            .env("COREAV_FFMPEG", &ffmpeg)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let (_, messages) = run(&mut command);
+        (std::fs::read(&output).unwrap(), messages)
+    };
+    let reported = "coreav ffmpeg: warning: the video decoder reported";
+    assert_eq!(encode(&whole, &[]).1, "");
+    for (input, more) in [(&one, false), (&many, true)] {
+        let (bytes, messages) = encode(input, &[]);
+        let lines: Vec<&str> = messages.lines().collect();
+        let text = format!("{reported}: [h264] ");
+        let texts = lines.iter().take_while(|line| line.starts_with(&text));
+        let texts = texts.count();
+        assert!((1..=5).contains(&texts), "{messages}");
+        assert_eq!(lines.len() - texts, usize::from(more), "{messages}");
+        if more {
+            let rest = lines[texts].strip_prefix(reported).unwrap();
+            let count = rest.trim_start().split_once(" more error").unwrap().0;
+            assert!(count.parse::<u64>().unwrap() > 0, "{messages}");
+        }
+        for (level, printed) in [
+            ("quiet", false),
+            ("fatal", false),
+            ("15", false),
+            ("16", true),
+            ("error", true),
+            ("warning", true),
+        ] {
+            let (same, messages) = encode(input, &["-v", level]);
+            assert!(more || same == bytes, "{level}");
+            assert_eq!(messages.contains(reported), printed, "{level}: {messages}");
+            assert!(printed || messages.is_empty(), "{level}: {messages}");
+        }
+    }
+    // A value of flags alone keeps the level before it.
+    for (levels, printed) in [
+        (["-v", "quiet", "-v", "+repeat"], false),
+        (["-loglevel", "fatal", "-loglevel", "+level"], false),
+        (["-v", "quiet", "-v", "repeat+error"], true),
+    ] {
+        let (_, messages) = encode(&one, &levels);
+        assert_eq!(messages.contains(reported), printed, "{levels:?}");
+        assert!(printed || messages.is_empty(), "{levels:?}: {messages}");
+    }
+    for (level, printed) in [("error", true), ("fatal", false)] {
+        let mut command = Command::new(bin());
+        command.args(["ffmpeg", "-v", level, "-y", "-i"]).arg(&one);
+        command
+            .args(["-update", "1"])
+            .arg(dir.join("last.png"))
+            .env("COREAV_FFMPEG", &ffmpeg)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let (_, messages) = run(&mut command);
+        assert_eq!(messages.contains(reported), printed, "{level}: {messages}");
+    }
+    let mut command = Command::new(bin());
+    command
+        .args(["transcode", "--force"])
+        .arg(&one)
+        .arg(&output);
+    assert_eq!(run(command.env("COREAV_FFMPEG", &ffmpeg)).1, "");
+    let mut command = Command::new(bin());
+    command
+        .args(["ffmpeg", "-v", "error", "-y", "-i"])
+        .arg(&one);
+    command.args(["-c:v", "libx264", "-f", "hls"]);
+    command
+        .arg(dir.join("out.m3u8"))
+        .env("COREAV_FFMPEG", &ffmpeg)
+        .env("COREAV_FALLBACK", NO_FALLBACK);
+    let each_once = |messages: &str| {
+        let lines: Vec<&str> = messages.lines().collect();
+        assert!(!lines.is_empty());
+        for (at, line) in lines.iter().enumerate() {
+            assert!(line.starts_with(reported), "{messages}");
+            assert!(!lines[..at].contains(line), "{messages}");
+        }
+    };
+    each_once(&encode(&one, &["-v", "error"]).1);
+    each_once(&run(&mut command).1);
+    // The limit is the command's, and what every output reports counts once.
+    for (input, limit) in [(&one, 5), (&many, 6)] {
+        let mut command = Command::new(bin());
+        command.args(["ffmpeg", "-v", "error", "-y", "-i"]);
+        command.arg(input);
+        for name in ["1.mp4", "2.mp4", "3.mp4", "4.mp4"] {
+            command.args(["-c:v", "libx264"]).arg(dir.join(name));
+        }
+        command
+            .env("COREAV_FFMPEG", &ffmpeg)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let (_, messages) = run(&mut command);
+        assert!(
+            (1..=limit).contains(&messages.lines().count()),
+            "{messages}"
+        );
+        assert_eq!(
+            messages.matches(" more error").count(),
+            limit - 5,
+            "{messages}"
+        );
+        if limit == 5 {
+            each_once(&messages);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Either encoder program is told the source's rate and spends `-b:v` as
 /// FFmpeg does, so the pictures and the header fields are the same. The presets
 /// are those without MB-tree, with which the x264 program and libx264 can code a

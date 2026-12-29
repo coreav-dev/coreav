@@ -213,6 +213,64 @@ impl Encoder {
     }
 }
 
+/// The errors that the decoders of one `coreav ffmpeg` output reported in a
+/// stream they went on decoding. They are no part of what a command asks for,
+/// so any two are equal.
+#[cfg(feature = "thumbnail")]
+#[derive(Clone, Debug, Default)]
+pub struct Reported(coreav_decode::SharedDecodeErrors);
+
+#[cfg(feature = "thumbnail")]
+impl PartialEq for Reported {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+#[cfg(feature = "thumbnail")]
+impl Eq for Reported {}
+
+#[cfg(feature = "thumbnail")]
+impl Reported {
+    /// Adds what the decoders of a finished run reported.
+    pub(crate) fn add(&self, decoders: &Decoders) {
+        let errors = Self(Arc::clone(&decoders.errors)).errors();
+        if let Ok(mut all) = self.0.lock() {
+            all.append(&errors);
+        }
+    }
+
+    fn errors(&self) -> coreav_decode::DecodeErrors {
+        self.0.lock().map(|e| e.clone()).unwrap_or_default()
+    }
+
+    /// Prints, as warnings, what the outputs of a command that succeeded
+    /// reported, within the limit of one. Outputs that decode one stream
+    /// report the same, which is printed once, as FFmpeg decodes it once.
+    pub(crate) fn warn<'a>(outputs: impl IntoIterator<Item = &'a Self>) {
+        use std::io::Write as _;
+        let mut all = coreav_decode::DecodeErrors::default();
+        for errors in outputs.into_iter().map(Self::errors) {
+            all.merge(&errors);
+        }
+        let mut stderr = std::io::stderr().lock();
+        for line in all.lines() {
+            let _ = writeln!(
+                stderr,
+                "coreav ffmpeg: warning: the video decoder reported: {line}"
+            );
+        }
+        let more = all.more();
+        if more > 0 {
+            let _ = writeln!(
+                stderr,
+                "coreav ffmpeg: warning: the video decoder reported {more} more error{}",
+                if more == 1 { "" } else { "s" }
+            );
+        }
+    }
+}
+
 /// The decoder backends of a run (`crate::thumbnail::backends`), and why
 /// strict-safe mode refused the first backend it replaced with a stand-in,
 /// once the policy's order reached it.
@@ -221,6 +279,7 @@ impl Encoder {
 pub struct Decoders {
     owned: Vec<Box<dyn Backend>>,
     refused: Arc<OnceLock<String>>,
+    errors: coreav_decode::SharedDecodeErrors,
 }
 
 #[cfg(feature = "thumbnail")]
@@ -271,6 +330,7 @@ impl Decoders {
                 refused: Arc::clone(&self.refused),
             }));
         } else {
+            self.errors = Arc::clone(&backend.errors);
             self.owned.push(Box::new(backend));
         }
     }

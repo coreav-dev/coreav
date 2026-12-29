@@ -10,8 +10,8 @@ pub(crate) use config::matrix;
 use crate::{Replacements, replace};
 use coreav_isobmff::{Limits, Rational, Source};
 use coreav_mkv::write::{
-    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Target, Track,
-    duration_tag, source_tags,
+    Chapter, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target, Track,
+    describes_encoding, describes_sound, duration_tag, source_tags,
 };
 use coreav_mkv::{DocType, Error, samples};
 use std::collections::BTreeSet;
@@ -35,6 +35,9 @@ pub struct OutputOptions<'a> {
     pub streams: Option<Vec<usize>>,
     /// What to write of the source beside its streams, or nothing.
     pub metadata: Option<&'a SourceMetadata>,
+    /// What encoded each replaced stream, by its source position: with
+    /// `metadata`, the stream's `ENCODER` tag instead of the source's.
+    pub encoders: &'a [(usize, String)],
     /// The time in seconds of the source that becomes 0 in the output. It
     /// moves the copied packets, not the replaced streams or the chapters.
     pub origin: Rational,
@@ -607,7 +610,6 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             replaced: t.data != Data::Source,
         })
         .collect();
-    let sources: Vec<_> = tracks.iter().map(|t| t.index).collect();
     let (mut headers, places): (Vec<_>, Vec<_>) = tracks
         .into_iter()
         .map(|t| (t.header, (t.data, t.prefix)))
@@ -638,7 +640,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             let doc_type = options.doc_type;
             describe(
                 source,
-                &sources,
+                &summaries,
+                options.encoders,
                 &mut headers,
                 &packets,
                 doc_type,
@@ -804,21 +807,28 @@ fn aac_frame_ns(header: &Track) -> Option<u64> {
 /// how many tags and chapters did not fit. A stream's title is its track's
 /// name, and each track states its own end. Where that is not known, a
 /// source's `DURATION` stays.
+///
+/// FFmpeg also copies what the source says of the encoding of a stream that is
+/// encoded again; that is left out here, as it is false for the output. So is a
+/// title that makes its element larger than readers with these limits take,
+/// where a stream is encoded.
 fn describe(
     source: &SourceMetadata,
-    sources: &[usize],
+    outputs: &[OutputTrack],
+    encoders: &[(usize, String)],
     headers: &mut [Track],
     packets: &[Packet],
     doc_type: DocType,
     limits: &coreav_mkv::Limits,
 ) -> Result<(Metadata, usize), Error> {
-    set_flags(source, sources, headers);
+    set_flags(source, outputs, headers);
     let (chapters, titles_left_out) =
         fitting_chapters(&source.chapters, doc_type, limits.max_element_bytes);
     let chapters_left_out = source.chapters.len().saturating_sub(chapters.len());
-    let streams = sources
-        .iter()
-        .map(|&index| source.streams.get(index).map_or(&[][..], |s| &s.tags));
+    let streams = outputs.iter().map(|output| {
+        let stream = source.streams.get(output.stream_index);
+        stream.map_or(&[][..], |s| &s.tags)
+    });
     let sections: Vec<_> = std::iter::once(&source.tags[..])
         .chain(streams)
         .map(Section::whole)
@@ -843,22 +853,46 @@ fn describe(
         "ENCODING_TOOL",
         "STEREO_MODE",
     ];
-    let (title, mut out) = source_tags(Target::File, kept.next().unwrap_or_default(), &left_out);
+    let encoded = outputs.iter().any(|output| output.replaced);
+    let sounds = (headers.iter().zip(outputs))
+        .filter(|(header, _)| matches!(header.media, Media::Audio { .. }));
+    let mut sounds = sounds.map(|(_, output)| !output.replaced).peekable();
+    let sound_copied = sounds.peek().is_some() && sounds.all(|copied| copied);
+    let mut file = kept.next().unwrap_or_default();
+    file.retain(|(key, _)| {
+        !(encoded && describes_encoding(key)) || describes_sound(key) && sound_copied
+    });
+    let (mut title, mut out) = source_tags(Target::File, file, &left_out);
     let mut lasts = vec![None; headers.len()];
     let mut ends = vec![0; headers.len()];
     for packet in packets {
         let track = packet.track;
-        let delay = headers.get(track).ok_or_else(overflow)?.codec_delay_ns;
+        let header = headers.get(track).ok_or_else(overflow)?;
+        let (delay, default) = (header.codec_delay_ns, header.default_duration_ns);
         let last = lasts.get_mut(track).ok_or_else(overflow)?;
-        *last = (*last).max(Some((packet.pts_ns, packet.duration_ns)));
-        let shown = i128::from(packet.duration_ns.unwrap_or(0))
+        let duration = packet.duration_ns.or(default);
+        *last = (*last).max(Some((packet.pts_ns, duration)));
+        let shown = i128::from(duration.unwrap_or(0))
             - i128::from(packet.discard_padding_ns.unwrap_or(0).max(0));
         let end = ends.get_mut(track).ok_or_else(overflow)?;
         *end = (i128::from(packet.pts_ns) + i128::from(delay) + shown).max(*end);
     }
-    let tracks = sections.iter().skip(1).zip(kept.by_ref());
-    for (index, (header, (source, kept))) in headers.iter_mut().zip(tracks).enumerate() {
+    let tracks = sections.iter().skip(1).zip(kept.by_ref()).zip(outputs);
+    for (index, (header, ((source, mut kept), output))) in
+        headers.iter_mut().zip(tracks).enumerate()
+    {
         let mut left_out = vec!["CREATION_TIME", "STEREO_MODE"];
+        if output.replaced {
+            kept.retain(|(key, _)| !describes_encoding(key));
+            let mut encoders = encoders.iter();
+            let encoder = encoders.find(|(stream, _)| *stream == output.stream_index);
+            out.extend(encoder.map(|(_, encoder)| Tag {
+                target: Target::Track(index),
+                name: "ENCODER".to_owned(),
+                language: None,
+                value: encoder.clone(),
+            }));
+        }
         let mut duration = None;
         if let (Some(Some((_, Some(_)))), Some(end)) = (lasts.get(index), ends.get(index)) {
             let end = u64::try_from((end + 500_000) / 1_000_000).map_err(|_| overflow())?;
@@ -883,6 +917,19 @@ fn describe(
         header.name = name.or(header.name.take());
         out.extend(tags);
         out.extend(duration);
+    }
+    let mut left_out_count = left_out_count;
+    if encoded {
+        let room = limits.max_element_bytes.saturating_sub(HEADER_BYTES);
+        let names = headers.iter_mut();
+        let names = names.map(|header| (header.private.len(), &mut header.name));
+        for (private, name) in names.chain([(0, &mut title)]) {
+            let bytes = name.as_ref().map_or(0, String::len) as u64;
+            if bytes > 0 && bytes + private as u64 > room {
+                *name = None;
+                left_out_count += 1;
+            }
+        }
     }
     // The container has no number 0, and an MP4 source counts from it.
     let chapters = source.chapters.iter().zip(kept);
@@ -913,11 +960,15 @@ fn describe(
     Ok((metadata, left_out_count))
 }
 
+/// The most that an `Info` or a `TrackEntry` takes besides its title and the
+/// codec's private data.
+const HEADER_BYTES: u64 = 1024;
+
 /// The flags of each track. Of several tracks of a kind, the first is the
 /// default where the source names none, as in the pinned FFmpeg.
-fn set_flags(source: &SourceMetadata, sources: &[usize], headers: &mut [Track]) {
-    for (header, &index) in headers.iter_mut().zip(sources) {
-        if let Some(stream) = source.streams.get(index) {
+fn set_flags(source: &SourceMetadata, outputs: &[OutputTrack], headers: &mut [Track]) {
+    for (header, output) in headers.iter_mut().zip(outputs) {
+        if let Some(stream) = source.streams.get(output.stream_index) {
             header.flags = stream.flags;
         }
     }
@@ -1084,6 +1135,77 @@ fn cadence(t: &mut InputTrack) {
             .all(|w| matches!(w,[a,b] if b.checked_sub(*a)==Some(step)))
     {
         t.header.default_duration_ns = Some(step as u64);
+    }
+}
+
+/// Whether `ticks` is `length / steps` ticks, or that rounded up or down where
+/// it is no whole number.
+fn rounded(ticks: i128, length: i128, steps: i128) -> bool {
+    (ticks * steps - length).abs() < steps
+}
+
+/// States the frame duration of a copied video track whose frames are evenly
+/// spaced: exactly where the source's clock can hold their duration, otherwise
+/// up to its rounding, from 10 ticks a frame. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
+/// ticks apart. The presentation times are rounded to milliseconds already, so
+/// the decode times give the step: with the last frame's duration as FFmpeg
+/// averages them, or without it where that frame lasts longer or shorter than
+/// the others. Frames that are even only in milliseconds get the step of
+/// `cadence`, and keep their own durations where those differ.
+fn copied_cadence(t: &mut InputTrack) {
+    cadence(t);
+    const SECOND: i128 = 1_000_000_000;
+    if !matches!(t.header.media, Media::Video { .. }) {
+        return;
+    }
+    let (num, den) = (t.time_base.num, i128::from(t.time_base.den));
+    let ticks = |ns: i64| (i128::from(ns) * den + num * SECOND / 2).div_euclid(num * SECOND);
+    let (Some(first), Some(last)) = (t.packets.first(), t.packets.last()) else {
+        return;
+    };
+    let (first, steps) = (ticks(first.dts_ns), t.packets.len() as i128 - 1);
+    let length = ticks(last.dts_ns) - first;
+    let own = last.packet.duration_ns.and_then(|d| i64::try_from(d).ok());
+    let whole = own.map(|own| (length + ticks(own), steps + 1));
+    let places: Vec<_> = t.packets.iter().map(|s| ticks(s.dts_ns) - first).collect();
+    let even = |&(length, steps): &(i128, i128)| {
+        length > 0
+            && (length >= 10 * steps || length % steps == 0)
+            && places
+                .iter()
+                .zip(0..)
+                .all(|(at, n)| rounded(*at, length * n, steps))
+            && places
+                .windows(2)
+                .all(|pair| matches!(pair, [a, b] if rounded(b - a, length, steps)))
+    };
+    let mut lengths = whole.into_iter().chain([(length, steps)]);
+    let Some((length, steps)) = lengths.find(even).filter(|_| steps > 0) else {
+        return;
+    };
+    let step = length * num * SECOND / (steps * den);
+    let tick = i128::from(length >= 10 * steps) * num * SECOND / den + 1;
+    if step == 0 {
+        return;
+    }
+    let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
+    times.sort_unstable();
+    let start = times.first().map_or(0, |start| i128::from(*start));
+    let slack = (tick + 1_000_000).min(step / 2);
+    let presented = times.iter().zip(0..).all(|(time, n)| {
+        let place = length * n * num * SECOND / (steps * den);
+        (i128::from(*time) - start - place).abs() <= slack
+    });
+    let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
+        return;
+    };
+    t.header.default_duration_ns = Some(step);
+    for stored in &mut t.packets {
+        let own = stored.packet.duration_ns;
+        let own = own.and_then(|own| i64::try_from(own).ok());
+        if own.is_some_and(|own| rounded(ticks(own), length, steps)) {
+            stored.packet.duration_ns = Some(step);
+        }
     }
 }
 

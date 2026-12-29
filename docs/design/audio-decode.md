@@ -121,8 +121,13 @@ on standard error, a temporary file renamed into place, `--force`.
   integers by their full scale. Rejected: dithering when narrowing, which
   makes output differ from run to run and from `ffmpeg`'s default.
 - **WAV**: `WAVE_FORMAT_EXTENSIBLE` with the channel mask for more than two
-  channels or more than 16 bits, else the plain PCM or IEEE float format
-  (Microsoft's WAVE notes), a 44- or 68-byte header with no other chunks.
+  channels, integers of more than 16 bits, a rate above 48 kHz, or floats for
+  one or two other speakers than front centre or front left and right, else
+  the plain PCM or IEEE float format (Microsoft's WAVE notes). Floats also
+  state their number of samples in a `fact` chunk, which those notes require
+  of every format but PCM. Integers have no other chunk. Where the length is
+  unknown the count is 0: `ffmpeg` reads the length of the file from any
+  other value, and leaves the chunk out in a pipe.
   The channel order is the codec's (FLAC's default order is WAV's). To a
   file the sizes are written once the length is known; to standard output
   they are `0xFFFFFFFF`, as `ffmpeg` writes to a pipe. An output past the

@@ -261,6 +261,59 @@ def without_coded_video(data):
             for kind, value in found]
 
 
+def frame_duration(data):
+    """The video's DefaultDuration, 0 where none is stated (RFC 9559
+    5.1.4.1.13)."""
+    segment = list(elements(one(list(elements(data)), 0x18538067, 'Segment')))
+    tracks = [list(elements(body)) for kind, body in elements(one(segment, 0x1654ae6b, 'Tracks')) if kind == 0xae]
+    video, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
+    return uint(one(video, 0x23e383, 'DefaultDuration', b'\0'))
+
+
+def without_frame_duration(data):
+    """The elements `without_tags`, without the video's DefaultDuration, and
+    with each of its blocks as its track and time, flags, whether it is a
+    keyframe, duration in ticks, other elements and coded bytes. A block
+    without a BlockDuration lasts the default (RFC 9559 5.1.3.5.3). A block of
+    several laced frames equals no other: the default is the duration of each."""
+    found, default = without_tags(data), frame_duration(data)
+    info, = [value for kind, value in found if kind == 0x1549a966]
+    ticks = round_half_up(Fraction(default, uint(one(info, 0x2ad7b1, 'TimestampScale'))))
+    tracks = [track for kind, value in found if kind == 0x1654ae6b for name, track in value if name == 0xae]
+    video, = [track for track in tracks if uint(one(track, 0x83, 'TrackType')) == 1]
+    number = uint(one(video, 0xd7, 'TrackNumber'))
+    video[:] = [item for item in video if item[0] != 0x23e383]
+
+    def block(name, field):
+        if name not in (0xa0, 0xa3):
+            return name, field
+        group = list(elements(field)) if name == 0xa0 else [(0xa1, field)]
+        body = one(group, 0xa1, 'Block')
+        track, at = vint(body, 0)
+        require(at + 3 <= len(body), 'Block: truncated header')
+        if track != number:
+            return name, field
+        referring = any(kind == 0xfb for kind, _ in group)
+        key = not referring if name == 0xa0 else bool(body[at + 2] & 0x80)
+        laced = body[at + 2] & 0x06
+        lasts = object() if laced else uint(one(group, 0x9b, 'BlockDuration', ticks.to_bytes(8, 'big')))
+        others = [(kind, value) for kind, value in group
+                  if kind not in (0xa1, 0x9b) and not (kind == 0xfb and uint(value) == 0)]
+        flags = body[at + 2] & (0xff if name == 0xa0 else 0x7f)
+        return 'block', body[:at + 2], flags, key, lasts, others, body[at + 3:]
+
+    return [(kind, [block(*item) for item in elements(value)] if kind == 0x1f43b675 else value)
+            for kind, value in found]
+
+
+def with_other_frame_duration(data):
+    """The file with a DefaultDuration that differs in its lowest bit."""
+    kind = bytes.fromhex('23e383')
+    size, at = vint(data, data.index(kind) + len(kind))
+    last = at + size - 1
+    return data[:last] + bytes([data[last] ^ 1]) + data[last + 1:]
+
+
 def with_broken_index(data):
     """The file with the first CueClusterPosition pointing behind its end."""
     found = data

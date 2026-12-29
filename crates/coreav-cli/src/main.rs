@@ -1206,6 +1206,7 @@ fn run_transcode(
         #[cfg(feature = "native-h264-encoder")]
         deadline: None,
         matroska_output: None,
+        matroska_metadata: None,
         flv_output: None,
         crf: args.crf,
         bitrate: args.bitrate,
@@ -1249,6 +1250,7 @@ fn run_transcode(
         threads: args.threads,
         timeout: args.timeout,
         strict_safe,
+        reported: None,
     };
     if args.output.as_os_str() == "-" {
         return usage("the output must be a file: the MP4 is written with its movie box first");
@@ -1705,6 +1707,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         drop_video: args.drop_unsupported,
         chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
+        enable_default_tracks: false,
     };
     write_output(&args.input, &args.output, args.force, |out| {
         match (remote.as_mut(), detected) {

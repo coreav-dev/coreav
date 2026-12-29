@@ -8,9 +8,11 @@
 //! feature turns on: a build without a decoder cannot transcode.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coreav_isobmff::Source;
+use coreav_isobmff_write::mkv_output::SourceMetadata;
 use coreav_transcode::encoder::{FrameRate, RateControl};
 use coreav_transcode::mp3::Mp3Audio;
 use coreav_transcode::{
@@ -85,6 +87,8 @@ pub struct Request {
     pub deadline: Option<Instant>,
     /// Matroska output profile, or the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
+    /// What Matroska output keeps of the source; only `coreav ffmpeg` asks.
+    pub matroska_metadata: Option<Arc<SourceMetadata>>,
     /// FLV output with these tags of the source; only `coreav ffmpeg` asks.
     pub flv_output: Option<Vec<(String, String)>>,
     /// `--crf`.
@@ -162,6 +166,9 @@ pub struct Request {
     pub timeout: u64,
     /// `--strict-safe`: no FFmpeg decoder.
     pub strict_safe: StrictSafe,
+    /// Where the errors that the decoder reported go; only `coreav ffmpeg`
+    /// asks.
+    pub reported: Option<crate::strict_safe::Reported>,
 }
 
 /// The audio stream encoded to Opus, and how.
@@ -200,10 +207,21 @@ pub fn scale(text: &str) -> Result<Scale, String> {
 pub fn make<S: Source>(
     request: &Request,
     this: Option<&Path>,
-    mut source: S,
+    source: S,
     output: &Path,
     out: &mut dyn std::io::Write,
 ) -> Result<Value, WriteFailure> {
+    run(request, this, source, output, out).map(|summary| document(&summary))
+}
+
+/// [`make`], with the summary of what it wrote.
+pub fn run<S: Source>(
+    request: &Request,
+    this: Option<&Path>,
+    mut source: S,
+    output: &Path,
+    out: &mut dyn std::io::Write,
+) -> Result<Summary, WriteFailure> {
     let host = diagnostic_host(
         std::env::var_os("COREAV_DIAG_TRANSCODE_IN_PROCESS"),
         request.strict_safe,
@@ -229,6 +247,7 @@ pub fn make<S: Source>(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: request.native_h264,
         matroska_output: request.matroska_output,
+        matroska_metadata: request.matroska_metadata.clone(),
         flv_output: request.flv_output.clone(),
         rate: match (request.bitrate, request.crf) {
             (Some(kbps), _) => RateControl::Bitrate(kbps),
@@ -320,7 +339,10 @@ pub fn make<S: Source>(
         };
         eprintln!("coreav-diagnostic-decoder-host: {isolation}");
     }
-    Ok(document(&summary))
+    if let Some(reported) = &request.reported {
+        reported.add(&decoders);
+    }
+    Ok(summary)
 }
 
 fn raw_options(request: &Request) -> TranscodeOptions {

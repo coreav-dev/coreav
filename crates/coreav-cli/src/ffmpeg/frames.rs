@@ -1005,6 +1005,7 @@ fn decode(
         };
         output.finish()?;
     }
+    command.reported.add(&backends);
     let summary = serde_json::json!({"frames": run.choice.count});
     #[cfg(feature = "input-capture")]
     if let Some(capture) = run.capture.take() {

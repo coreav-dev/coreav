@@ -216,6 +216,10 @@ pub struct MatroskaRemuxOptions {
     /// List the compatible brands that `ffmpeg` lists for the tracks, in its
     /// order. The default keeps the native list.
     pub ffmpeg_brands: bool,
+    /// Enable only the tracks that `FlagDefault` marks, and the first of a
+    /// kind when it marks none of them, as `ffmpeg` does. The default enables
+    /// every track that `FlagEnabled` does.
+    pub enable_default_tracks: bool,
 }
 
 /// Most dropped `BlockAdditions` elements listed in a summary.
@@ -858,9 +862,31 @@ fn remux<S: Source, R: Source, W: Write>(
             })
             .collect(),
     };
+    let mut enabled: Vec<(Media, bool)> = order
+        .iter()
+        .filter_map(|k| kept.get(*k))
+        .map(|plan| {
+            let track = segment.tracks.get(plan.track);
+            let enabled = track.is_some_and(|t| match options.enable_default_tracks {
+                true => t.default,
+                false => t.enabled,
+            });
+            (plan.media, enabled)
+        })
+        .collect();
+    if options.enable_default_tracks {
+        for kind in [Media::Video, Media::Audio] {
+            let mut tracks = enabled.iter_mut().filter(|(media, _)| *media == kind);
+            if let Some((_, first)) = tracks.next()
+                && tracks.all(|(_, enabled)| !*enabled)
+            {
+                *first = true;
+            }
+        }
+    }
     let mut tracks = Vec::new();
     let mut written = Vec::new();
-    for k in order {
+    for (k, (_, enabled)) in order.into_iter().zip(enabled) {
         let Some(plan) = kept.get(k) else {
             continue;
         };
@@ -894,7 +920,7 @@ fn remux<S: Source, R: Source, W: Write>(
             language: track_language(&track.language, track.language_iso639.as_deref()),
             creation_time: creation_time(&segment),
             media_creation_time: creation_time(&segment),
-            flags: if track.enabled { 3 } else { 2 },
+            flags: if enabled { 3 } else { 2 },
             layer: 0,
             alternate_group: 0,
             edits: Vec::new(),

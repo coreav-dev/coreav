@@ -35,6 +35,7 @@ use coreav_frame::{
     ChromaSiting, ColorInfo, Filter, Frame, Orientation, PixelFormat, Pixels, Rect,
 };
 use coreav_isobmff::{BufferedSource, FileSource, Rational, Source};
+use coreav_isobmff_write::mkv_output::SourceMetadata;
 use coreav_isobmff_write::mux::{Nclx, avc1_sample_entry};
 use coreav_isobmff_write::{
     AudioReplacement, ExtractError, FrameClock, MatroskaRemuxError, MatroskaRemuxOptions,
@@ -247,6 +248,9 @@ pub struct TranscodeOptions {
     pub native_h264: Option<crate::native_h264::NativeH264>,
     /// Matroska/WebM output instead of the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
+    /// What Matroska/WebM output keeps of the source beside its streams, or
+    /// nothing.
+    pub matroska_metadata: Option<Arc<SourceMetadata>>,
     /// FLV output with these tags of the source, instead of the default MP4
     /// output. Only from an MP4 source without a start or limit, with H.264
     /// video from an encoder program and no audio or AAC audio.
@@ -302,7 +306,8 @@ pub struct TranscodeOptions {
     /// with the movie's metadata.
     pub left_out_covers: Vec<u64>,
     /// As `RemuxOptions::enable_first_tracks`, for MP4 output from an MP4
-    /// source.
+    /// source, and `MatroskaRemuxOptions::enable_default_tracks` from a
+    /// Matroska source.
     pub enable_first_tracks: bool,
     /// The chapters of MP4 output, on its timeline.
     pub chapters: coreav_isobmff_write::Chapters,
@@ -372,6 +377,7 @@ impl Default for TranscodeOptions {
             #[cfg(feature = "h264-native")]
             native_h264: None,
             matroska_output: None,
+            matroska_metadata: None,
             flv_output: None,
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
@@ -1026,6 +1032,7 @@ fn execute<S: Source, W: Write>(
             doc_type,
             streams: Some(copied),
             metadata: None,
+            encoders: &[],
             origin: Rational::from_int(0),
             unknown_shape: false,
         };
@@ -1291,11 +1298,17 @@ fn execute<S: Source, W: Write>(
         })?;
         Remuxed::Flv(summary)
     } else if let Some(doc_type) = options.matroska_output {
+        let video_encoder = std::iter::once((video.stream_index, completed.encoder_tag()));
+        let audio_encoder = audio
+            .iter()
+            .map(|a| (a.summary.stream_index, a.encoder_tag()));
+        let encoders: Vec<_> = video_encoder.chain(audio_encoder).collect();
         let output_options = coreav_isobmff_write::mkv_output::OutputOptions {
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
             streams,
-            metadata: None,
+            metadata: options.matroska_metadata.as_deref(),
+            encoders: &encoders,
             origin: Rational::new(i128::from(clock.map_or(0, |c| c.origin_ns)), 1_000_000_000)
                 .unwrap_or(Rational::from_int(0)),
             unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
@@ -1366,6 +1379,7 @@ fn execute<S: Source, W: Write>(
                         drop_video: true,
                         chapters: options.chapters.clone(),
                         ffmpeg_brands: options.ffmpeg_brands,
+                        enable_default_tracks: options.enable_first_tracks,
                     },
                     replacements,
                     out,
@@ -2152,6 +2166,22 @@ struct CompletedVideo {
     width: u32,
     height: u32,
     sample_aspect: Option<(u32, u32)>,
+}
+
+impl CompletedVideo {
+    /// The `ENCODER` tag of the stream. Both encoder programs run libx264.
+    fn encoder_tag(&self) -> String {
+        let encoder = match self.encoding {
+            Encoding::H264 {
+                encoder: "x264" | "ffmpeg",
+                ..
+            } => "libx264",
+            Encoding::H264 { encoder, .. } => encoder,
+            #[cfg(feature = "svt-av1")]
+            Encoding::Av1(_) => "libsvtav1",
+        };
+        format!("CoreAV {encoder}")
+    }
 }
 
 enum Encoding {
