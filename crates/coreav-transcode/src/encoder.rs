@@ -885,7 +885,7 @@ pub fn ffmpeg_args(settings: &EncoderSettings) -> Result<Vec<String>, Error> {
 /// returns that error.
 pub trait Sink: Send + 'static {
     /// Takes the next bytes of the stream. Returns whether they completed a
-    /// packet or a picture, which is progress; other bytes are not.
+    /// packet or started a picture, which is progress; other bytes are not.
     fn write(&mut self, bytes: &[u8]) -> Result<bool, Error>;
 }
 

@@ -3125,14 +3125,14 @@ fn sink_error(kind: ErrorKind, message: &str) -> coreav_decode::Error {
 
 impl Sink for SpoolSink {
     fn write(&mut self, bytes: &[u8]) -> Result<bool, coreav_decode::Error> {
-        let before = self.pictures.len();
+        let before = self.reader.pictures();
         self.reader
             .set_max_pictures(self.sent.load(Ordering::SeqCst));
         self.reader.push(bytes).map_err(|e| {
             coreav_decode::Error::new(ErrorKind::Backend, format!("the encoder's output: {e}"))
         })?;
         self.drain()?;
-        Ok(self.pictures.len() > before)
+        Ok(self.reader.pictures() > before)
     }
 }
 
@@ -3444,6 +3444,53 @@ mod tests {
                 "{stuck:?}: {ended:?}"
             );
         }
+    }
+
+    /// x264 gives most pictures after its last frame, and the reader holds
+    /// them until the period ends.
+    #[cfg(unix)]
+    #[test]
+    fn pictures_that_start_after_the_last_frame_are_progress() {
+        use crate::encoder::Process;
+        const PICTURES: u64 = 12;
+        let dir = std::env::temp_dir().join(format!("coreav-flush-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (at, part) in annexb::tests::one_period(PICTURES).iter().enumerate() {
+            std::fs::write(dir.join(format!("{at:02}")), part).unwrap();
+        }
+        let encode = |script: &str, frames: u64| {
+            let spool = Spool::create(&dir.join(format!("{frames}.mp4")), "spool").unwrap();
+            let sent = Arc::new(AtomicU64::new(frames));
+            let sink = SpoolSink::new(&spool, sent, &TranscodeOptions::default()).unwrap();
+            let script = format!("cd '{}'; cat >/dev/null; {script}", dir.display());
+            let program = Path::new("/bin/sh");
+            let started = Instant::now();
+            let mut process = Process::spawn(
+                "a stand-in",
+                "frames",
+                coreav_worker::exec::direct_command(program, &["-c".into(), script.into()]),
+                program,
+                TimeLimit::progress(Duration::from_secs(1)).unwrap(),
+                sink,
+            )
+            .unwrap();
+            process.enqueue(vec![0; 1 << 10]).unwrap();
+            let ended = process.finish();
+            let pictures = ended.map(|sink| sink.close(frames).unwrap().pictures.len());
+            (started.elapsed(), pictures)
+        };
+        let flush = "for f in ??; do cat $f; sleep 0.3; done";
+        let (time, pictures) = encode(flush, PICTURES);
+        assert_eq!(pictures.unwrap(), 12);
+        assert!(time > Duration::from_secs(3), "{time:?}");
+        // No more pictures count than there were frames.
+        let error = encode(flush, 4).1.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Backend, "{error}");
+        // The bytes of a picture that has started are no progress.
+        let zeros = "cat 00; for i in $(seq 60); do printf '\\000'; sleep 0.2; done";
+        let error = encode(zeros, PICTURES).1.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Timeout, "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Takes `waits` as long as the clock lasts, each in one write.

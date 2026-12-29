@@ -2545,9 +2545,10 @@ again:
   start of a cut;
 - a read of the source by an audio encode, whose number the file bounds;
 - for an encoder process, a whole video frame or block of samples that its pipe
-  took, or output that completes a picture or a packet; AAC and MP3 frames are
-  read only after the encoder has ended, so there each 8 KiB count, which is
-  more than a frame;
+  took, or output that starts a picture or completes a packet; x264 gives many
+  pictures only after its last frame, and no more count than it got frames; AAC
+  and MP3 frames are read only after the encoder has ended, so there each 8 KiB
+  count, which is more than a frame;
 - for an encoder in this process, a finished picture or packet;
 - a write to the output.
 
@@ -2578,6 +2579,13 @@ works on a packet. So an encode still fails when `coreav` is stopped in the
 middle of a packet for longer than the hour. A machine that sleeps isn't such a
 case on macOS and Linux, where that time isn't in the system clock that the
 deadline uses. A picture can't be interrupted.
+
+A sandboxed decoder reports frames, not packets. So a packet whose frame isn't
+wanted counts when it is queued for the decoder's process, and nothing counts
+while that process works through the queue. When a cut starts so far behind its
+keyframe that decoding up to it takes more than an hour, the command ends with
+an error. That needs more than an hour of decoding without one wanted frame, and
+only a decoder in a process of its own (dav1d, libvpx, FFmpeg) is concerned.
 
 A file made to give a frame every 59 minutes goes on. The number of frames, the
 decoded bytes and the spool file still bound it. A decoder or an encoder in a
