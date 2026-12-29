@@ -787,6 +787,11 @@ impl Decoder for NativeDecoder {
     fn info(&self) -> &DecoderInfo {
         &self.info
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        let waited = work();
+        self.deadline = self.deadline.map(|at| at.checked_add(waited).unwrap_or(at));
+    }
 }
 
 /// A decoder's error as the boundary's.

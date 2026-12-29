@@ -1968,6 +1968,10 @@ mod skip_tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     /// One length-prefixed (4 bytes) HEVC unit of `kind` at TemporalId
@@ -2144,6 +2148,10 @@ mod skip_tests {
         fn info(&self) -> &DecoderInfo {
             &self.info
         }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
+        }
     }
 
     #[test]
@@ -2288,6 +2296,10 @@ mod skip_tests {
         }
         fn info(&self) -> &DecoderInfo {
             &self.info
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
         }
     }
 

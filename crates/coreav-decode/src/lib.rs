@@ -80,6 +80,13 @@ pub trait Decoder: Send {
     /// Which backend this is.
     fn info(&self) -> &DecoderInfo;
 
+    /// Runs `work`, which returns how long it waited for something other than
+    /// this decoder, such as the reader of a pipe, and moves the deadline of
+    /// [`Limits::timeout`] by that time. The session doesn't end while `work`
+    /// runs. `work` runs once, also after a failure. A decoder around another
+    /// one passes the call on, and one without a deadline only runs `work`.
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration);
+
     #[cfg(feature = "native-hevc-private")]
     #[doc(hidden)]
     fn settle_native_hevc_refusal(&mut self, refusal: Error) -> Error {
@@ -565,6 +572,15 @@ impl Decoder for Checked {
             .as_ref()
             .map_or(&self.info, |decoder| decoder.info())
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        match &mut self.decoder {
+            Some(decoder) => decoder.hold(work),
+            None => {
+                work();
+            }
+        }
+    }
 }
 
 /// The bytes of `frame` with every plane packed, as
@@ -607,6 +623,10 @@ mod tests {
         }
         fn info(&self) -> &DecoderInfo {
             &self.0
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
         }
     }
 

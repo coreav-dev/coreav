@@ -73,7 +73,7 @@ Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs
 AVI audio encodes with -c:a pcm_s16le or pcm_u8. MP3 (-c:a libmp3lame)
 needs the opt-in transcode feature and an external encoder; strict-safe
 mode refuses it.
-Prints no status text on success; raw audio and rawvideo pipes write binary stdout.
+Prints no status text on success; raw audio, rawvideo and image2pipe pipes write binary stdout.
 
 For untrusted input, set COREAV_STRICT_SAFE=1: anything else is then
 refused (exit status 4). Without it, anything else runs the ffmpeg

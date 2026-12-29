@@ -191,6 +191,10 @@ impl Decoder for Null {
     fn info(&self) -> &coreav_decode::DecoderInfo {
         &self.0
     }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        work();
+    }
 }
 
 struct Recording(Mutex<Vec<Limits>>);
@@ -274,6 +278,10 @@ impl Decoder for CarelessDecoder {
     }
     fn info(&self) -> &coreav_decode::DecoderInfo {
         &self.info
+    }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+        work();
     }
 }
 
@@ -461,6 +469,10 @@ fn backend_limits_from_every_operation_drop_the_session_and_prevent_more_calls()
         }
         fn info(&self) -> &coreav_decode::DecoderInfo {
             &self.info
+        }
+
+        fn hold(&mut self, work: &mut dyn FnMut() -> std::time::Duration) {
+            work();
         }
     }
     struct FailingBackend {

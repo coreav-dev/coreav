@@ -42,7 +42,11 @@ Nothing else writes to standard output while the media are written.
 Errors are unchanged. A duplicate refers to the same open pipe, so a
 closed reader fails the write with `EPIPE` (Windows: `ERROR_NO_DATA`, which
 std reports as `BrokenPipe`), and `Watched` still turns that into exit 141.
-A full device is still exit 3. A standard output closed before the command
+A full device is still exit 3. On Unix the standard output can be
+non-blocking, because its other end or another process that shares it set it
+so. A write that would block then waits with `poll` until there is room, as
+FFmpeg's does, and doesn't end the command. Text output, which goes through
+`Stdout`, doesn't wait. A standard output closed before the command
 starts (`>&-`) is `/dev/null`, opened by the Rust runtime, and its duplicate
 discards the bytes the same way.
 

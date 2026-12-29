@@ -471,6 +471,16 @@ then, so a caller replaces the process with `exec` only after
 before, and the write would end the process. The worker's CPU limit bounds a
 decoder that spins without doing I/O, even if the parent has gone.
 
+`Decoder::hold` runs work of the caller that waits for something else, such as
+a write to a pipe, and moves the deadline by the time the caller measured in
+that wait. The keeper doesn't kill the worker meanwhile. A decoder that hangs
+gets no more time than that: afterwards it has what is left of its own. Only
+the parent can move the deadline, and only with `WorkerOptions::pausable`,
+which `-f image2pipe` sets. The method has no default, so a decoder that wraps
+another one can't lose the call. Such a worker keeps no deadline of its own,
+because that one could pass while it waits for a free slot. Its processor
+time, memory and open files stay limited as before.
+
 **Memory.** Each process of a sandboxed decoder has a memory budget,
 `Limits::max_memory_bytes` (default 8 GiB).
 - The worker sets it, within the worker options' cap and any lower limit

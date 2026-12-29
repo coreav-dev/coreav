@@ -374,7 +374,7 @@ Builds with a decoder backend also write .png, .bmp, .yuv and .y4m video outputs
 AVI audio encodes with -c:a pcm_s16le or pcm_u8. MP3 (-c:a libmp3lame)
 needs the opt-in transcode feature and an external encoder; strict-safe
 mode refuses it.
-Prints no status text on success; raw audio and rawvideo pipes write binary stdout.
+Prints no status text on success; raw audio, rawvideo and image2pipe pipes write binary stdout.
 
 For untrusted input, set COREAV_STRICT_SAFE=1: anything else is then
 refused (exit status 4). Without it, anything else runs the ffmpeg
@@ -583,6 +583,15 @@ fn run_command(
         attempt,
     ) {
         Err(Stop::Failed(failure)) => failure,
+        // Nothing is written yet, and FFmpeg ends such a command its own way.
+        Err(Stop::Refused(Refusal::Usage(why))) if command.muxer == Muxer::Image2Pipe => {
+            let reason = "images to a pipe with streams that cannot be selected";
+            return Err(Refusal::NotNative(NotNative::property(
+                reason,
+                format!("not supported by coreav ffmpeg: {reason}: {why}"),
+            ))
+            .into());
+        }
         result => return result,
     };
     let Some(reason) = left_to_ffmpeg(&command, read.as_deref(), &failure) else {
@@ -592,16 +601,21 @@ fn run_command(
     if command.overwrite != Overwrite::No {
         also_an_input(&command, Path::new(&command.output), &[])?;
     }
+    Err(handed_over(reason, &failure))
+}
+
+/// `failure` as a refusal for `reason`, so that FFmpeg runs the command.
+fn handed_over(reason: &'static str, failure: &WriteFailure) -> Stop {
     let json = failure.to_json();
     let message = json.get("message").and_then(serde_json::Value::as_str);
-    Err(Refusal::NotNative(NotNative::property(
+    Refusal::NotNative(NotNative::property(
         reason,
         format!(
             "not supported by coreav ffmpeg: {reason}: {}",
             message.unwrap_or_default()
         ),
     ))
-    .into())
+    .into()
 }
 
 /// Why `failure` is a refusal of `command` ([`run_command`]), if it is one.
@@ -631,6 +645,9 @@ fn left_to_ffmpeg(
         || command.encoding.constrains()
         || command.muxer == Muxer::Flv
         || command.hls.is_some();
+    if command.muxer == Muxer::Image2Pipe && read.is_none() {
+        return Some("images to a pipe from an input that cannot be read");
+    }
     if !handed {
         return None;
     }
@@ -1398,6 +1415,11 @@ pub fn plan(
                 if command.muxer == Muxer::Yuv4mpeg && *encoder != args::VideoEncoder::Rawvideo {
                     return Err(Refusal::not_native(
                         "YUV4MPEG output with a compressed codec",
+                    ));
+                }
+                if command.muxer == Muxer::Image2Pipe && *encoder == args::VideoEncoder::Rawvideo {
+                    return Err(Refusal::not_native(
+                        "image2pipe output with a codec other than png or bmp",
                     ));
                 }
                 Ok(Job::Frames {

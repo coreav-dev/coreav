@@ -310,6 +310,43 @@ fn a_worker_that_never_reads_cannot_hang_the_parent() {
     );
 }
 
+/// Holds a worker that never answers for a second longer than its limit, of
+/// which `counted` was spent waiting for something else, then waits for a
+/// frame. Returns the error and the whole time.
+fn held(pausable: bool, counted: Duration) -> (ErrorKind, Duration) {
+    let started = Instant::now();
+    let command = shell(&ready(), "exec sleep 30");
+    let options = WorkerOptions {
+        pausable,
+        ..options(command)
+    };
+    let mut decoder = SandboxedDecoder::open(&options, WorkerBackend::Ffmpeg, &stream(), &limits())
+        .expect("open");
+    decoder.hold(&mut || {
+        std::thread::sleep(limits().timeout + Duration::from_secs(1));
+        counted
+    });
+    let error = decoder
+        .send_eof()
+        .and_then(|()| decoder.receive_frame())
+        .expect_err("no frame");
+    (error.kind, started.elapsed())
+}
+
+#[test]
+fn a_hanging_worker_gets_only_the_time_the_caller_waited() {
+    let limit = limits().timeout;
+    let (kind, took) = held(true, limit + Duration::from_secs(1));
+    assert_eq!(kind, ErrorKind::Timeout);
+    assert!(took >= limit * 2 + Duration::from_secs(1), "{took:?}");
+    assert!(took < limit * 2 + Duration::from_secs(4), "{took:?}");
+    for (pausable, counted) in [(true, Duration::ZERO), (false, limit * 2)] {
+        let (kind, took) = held(pausable, counted);
+        assert_eq!(kind, ErrorKind::Timeout, "{pausable}");
+        assert!(took < limit + Duration::from_secs(3), "{pausable} {took:?}");
+    }
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn the_backends_children_end_with_the_worker() {

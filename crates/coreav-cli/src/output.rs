@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 /// output handle) the media go through `Stdout` as before. Rust's own
 /// buffer is flushed first, so that nothing written through `Stdout`
 /// earlier comes after the media; the JSON documents, messages and `--help`
-/// keep using `Stdout`.
+/// keep using `Stdout`. On Unix a write to a non-blocking descriptor waits
+/// until the reader has made room.
 ///
 /// The buffer is std's default 8 KiB, as for a file output: a larger one
 /// would copy the sample runs that now go to the kernel straight from the
@@ -31,7 +32,10 @@ pub fn media_stdout() -> BufWriter<Box<dyn Write + Send>> {
     #[cfg(unix)]
     let duplicate = {
         use std::os::fd::AsFd;
-        stdout.as_fd().try_clone_to_owned().map(std::fs::File::from)
+        stdout
+            .as_fd()
+            .try_clone_to_owned()
+            .map(|fd| Waiting(std::fs::File::from(fd)))
     };
     #[cfg(windows)]
     let duplicate = {
@@ -52,6 +56,29 @@ pub fn media_stdout() -> BufWriter<Box<dyn Write + Send>> {
         Err(_) => Box::new(stdout),
     };
     BufWriter::new(inner)
+}
+
+/// A file that takes every byte, also where another process has made its
+/// descriptor non-blocking.
+#[cfg(unix)]
+struct Waiting(std::fs::File);
+
+#[cfg(unix)]
+impl Write for Waiting {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        loop {
+            match self.0.write(bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    crate::stdin::until_ready(&self.0, rustix::event::PollFlags::OUT, error)?;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// Why a write failed, with the exit code it maps to.

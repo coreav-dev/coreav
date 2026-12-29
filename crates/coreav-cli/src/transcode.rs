@@ -292,7 +292,7 @@ pub fn make<S: Source>(
     // dav1d and libvpx before the fallback), as `coreav thumbnail` without
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, request.strict_safe);
+    let decoders = crate::thumbnail::backends(Some(this), 0, true, false, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));

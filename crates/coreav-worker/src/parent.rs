@@ -115,6 +115,10 @@ pub struct WorkerOptions {
     pub threads: u32,
     /// The `ffmpeg` binary, for the fallback.
     pub ffmpeg: Option<PathBuf>,
+    /// Whether [`Decoder::hold`] moves the deadline. The worker then keeps no
+    /// deadline of its own, which could pass while it waits for the consumer:
+    /// the parent kills it at the deadline, as always.
+    pub pausable: bool,
 }
 
 impl WorkerOptions {
@@ -132,6 +136,7 @@ impl WorkerOptions {
             open_files: Some(256),
             threads: 0,
             ffmpeg: find_ffmpeg(),
+            pausable: false,
         }
     }
 }
@@ -288,6 +293,7 @@ pub struct SandboxedDecoder {
     stderr: Arc<Mutex<Vec<u8>>>,
     limits: Limits,
     deadline: Instant,
+    pausable: bool,
     eof: bool,
     finished: bool,
 }
@@ -364,6 +370,10 @@ enum Order {
     Kill(Sender<Option<ExitStatus>>),
     /// The decoder is gone: kill the worker.
     Close,
+    /// The caller waits for something else: the deadline stands still.
+    Pause,
+    /// The caller is back, with this deadline.
+    Resume(Instant),
 }
 
 /// Owns the worker process for its whole life (`docs/design/decode.md`,
@@ -373,10 +383,20 @@ enum Order {
 /// reused by then. Killing it also ends any write of the parent blocked on
 /// a worker that stopped reading: the write fails.
 fn keep(mut child: Child, deadline: Instant, orders: &Receiver<Order>) {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let reply = match orders.recv_timeout(remaining) {
-        Ok(Order::Kill(reply)) => Some(reply),
-        Ok(Order::Close) | Err(_) => None,
+    let mut deadline = Some(deadline);
+    let reply = loop {
+        let order = match deadline {
+            Some(at) => orders
+                .recv_timeout(at.saturating_duration_since(Instant::now()))
+                .ok(),
+            None => orders.recv().ok(),
+        };
+        match order {
+            Some(Order::Pause) => deadline = None,
+            Some(Order::Resume(at)) => deadline = Some(at),
+            Some(Order::Kill(reply)) => break Some(reply),
+            Some(Order::Close) | None => break None,
+        }
     };
     let exited = has_exited(&mut child);
     kill_group(&child);
@@ -423,6 +443,11 @@ fn opening(
         stream: stream.clone(),
         limits: Limits {
             max_memory_bytes: memory_budget,
+            timeout: if options.pausable {
+                Duration::MAX
+            } else {
+                limits.timeout
+            },
             ..limits.clone()
         },
         transfer,
@@ -580,6 +605,7 @@ impl SandboxedDecoder {
             stderr: kept,
             limits: limits.clone(),
             deadline,
+            pausable: options.pausable,
             eof: false,
             finished: false,
         };
@@ -769,6 +795,18 @@ impl Decoder for SandboxedDecoder {
 
     fn info(&self) -> &DecoderInfo {
         &self.info
+    }
+
+    fn hold(&mut self, work: &mut dyn FnMut() -> Duration) {
+        let keeper = self.keeper.as_ref().filter(|_| self.pausable);
+        if let Some(keeper) = keeper {
+            let _ = keeper.send(Order::Pause);
+        }
+        let waited = work();
+        if let Some(keeper) = keeper {
+            self.deadline = self.deadline.checked_add(waited).unwrap_or(self.deadline);
+            let _ = keeper.send(Order::Resume(self.deadline));
+        }
     }
 }
 
@@ -1149,6 +1187,26 @@ fn read_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pausable_worker_keeps_every_limit_but_its_own_deadline() {
+        let mut options = WorkerOptions::new(WorkerCommand {
+            program: "coreav".into(),
+            args: Vec::new(),
+        });
+        let stream = StreamConfig::new(coreav_decode::Codec::Vp9);
+        let limits = Limits::default();
+        let open = |options: &WorkerOptions| {
+            let backend = WorkerBackend::Libvpx;
+            opening(options, backend, &stream, &limits, Transfer::Pipe)
+        };
+        let usual = open(&options);
+        options.pausable = true;
+        let mut paused = open(&options);
+        assert_eq!(paused.limits.timeout, Duration::MAX);
+        paused.limits.timeout = usual.limits.timeout;
+        assert_eq!(paused, usual);
+    }
 
     #[test]
     fn a_longer_deadline_raises_only_the_processor_limit() {
