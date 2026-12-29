@@ -900,15 +900,13 @@ fn remux<S: Source, R: Source, W: Write>(
             )?;
             muxer.set_boxes(index, rewrite(&rewritten)?.into_iter().collect())?;
         } else {
-            // A copied track's own item describes its packets.
-            let copied = k.track.kind == TrackKind::Audio && k.replaced.is_none();
             let tags = tags_without(
                 stream,
                 trak_path,
                 &k.trak.tags,
                 Exclude::Values {
                     values: &[],
-                    gapless: gapless || copied,
+                    gapless: !matches!(k.replaced, Some(Replaced::Audio)),
                 },
                 &mut *source,
                 &mut retained,

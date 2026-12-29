@@ -1066,8 +1066,9 @@ fn a_gapless_item_describes_whole_frames_of_one_track() {
         assert_eq!(read(&source), applies, "{timescale}: {durations:?}");
     }
     let one = sound(1, &aac, 48_000, &[1024; 4]);
-    // AAC alone is allowed here, and the other track still counts.
-    let source = tagged(&[one.clone(), sound(2, &alac, 48_000, &[4096])]);
+    // A track in an unknown codec isn't read, but counts.
+    let unread = common::audio_entry(b"none");
+    let source = tagged(&[one.clone(), sound(2, &unread, 48_000, &[4096])]);
     assert!(!read(&source));
     assert_eq!(extracted(&source).edit_list, EditList::None);
     assert_ne!(
