@@ -40,7 +40,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sample_aspect_ratio: Default::default(),
         width: w,
         height: h,
-        rate_mode: RateMode::FixedQp(qp.parse()?),
+        rate_mode: match qp.strip_prefix("crf:") {
+            Some(crf) => RateMode::Crf(crf.parse()?),
+            None => RateMode::FixedQp(qp.parse()?),
+        },
         deblocking: Deblocking::Enabled,
         gop: Gop::Fixed {
             idr_interval: interval.parse()?,
