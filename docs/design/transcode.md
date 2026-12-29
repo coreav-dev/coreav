@@ -2021,12 +2021,13 @@ input or a file (`encode_raw` in `coreav-transcode`). No container holds
 them, so there is no probe and no decoder: each frame is read, converted and
 sent to the encoder, whose queue holds up to two more. One thread per CPU, and
 at most 16, convert the frames, which reach the encoder in their order
-(`pipeline/in_order.rs`). The frames being converted or waiting take at most
-512 MiB together. With one CPU no thread is started, nor for standard input: a
+(`pipeline/in_order.rs`). The files and frames being read, converted or
+waiting take at most 512 MiB together, or one frame's needs if those are more.
+A thread keeps nothing between frames, and no more threads are started than
+frames fit. With one CPU no thread is started, nor for standard input: a
 program can still be writing it, and frames taken ahead would hold back
-finished ones. The encoder program,
-its options, its sandbox and the spool are those of every other H.264
-encode; the MP4 file is written by `coreav_isobmff_write::mux`.
+finished ones. The encoder program, its options, its sandbox and the spool
+are those of every other H.264 encode; the MP4 file is written by `coreav_isobmff_write::mux`.
 
 **Conversion.** `Picture::to_yuv420p` computes limited-range BT.601, which
 FFmpeg takes for R'G'B' input too, in whole numbers. Luma is
