@@ -1472,22 +1472,43 @@ fn apples_priming_and_padding_are_left_out() {
     // samples, or could belong to either of two tracks, says nothing.
     let twice = ["-i", "alone.m4a", "-map", "0", "-map", "0", "-c", "copy"];
     ffmpeg(dir, &[&twice[..], &["twice.m4a"]].concat());
-    for (source, output) in [("alone.m4a", "plain.m4a"), ("twice.m4a", "plain2.m4a")] {
+    // CoreAV reads no ALAC, but its track counts.
+    let mixed = ["-i", "alone.m4a", "-map", "0", "-map", "0", "-c", "copy"];
+    let alac = ["-c:a:0", "alac", "mixed.m4a"];
+    ffmpeg(dir, &[&mixed[..], &alac].concat());
+    for (source, output) in [
+        ("alone.m4a", "plain.m4a"),
+        ("twice.m4a", "plain2.m4a"),
+        ("mixed.m4a", "plain3.m4a"),
+    ] {
         let mut plain = std::fs::read(dir.join(source)).unwrap();
         while let Some(list) = plain.windows(4).rposition(|kind| kind == b"edts") {
             plain[list..list + 4].copy_from_slice(b"free");
         }
         std::fs::write(dir.join(output), plain).unwrap();
     }
-    for (source, item, edits, plain) in [
-        ("alone.m4a", [900, content, 0], true, "alone.m4a"),
-        ("alone.m4a", [1024, content, 5], false, "plain.m4a"),
-        ("twice.m4a", [1024, content, 0], false, "plain2.m4a"),
+    for (source, item, edits, plain, map) in [
+        ("alone.m4a", [900, content, 0], true, "alone.m4a", "0:a:0"),
+        ("alone.m4a", [1024, content, 5], false, "plain.m4a", "0:a:0"),
+        (
+            "twice.m4a",
+            [1024, content, 0],
+            false,
+            "plain2.m4a",
+            "0:a:0",
+        ),
+        (
+            "mixed.m4a",
+            [1024, content, 0],
+            false,
+            "plain3.m4a",
+            "0:a:1",
+        ),
     ] {
         tagged(dir, source, item, edits, "in.mp4");
         for (options, output) in [(copy, "mka"), (mp3, "mp3")] {
             let written = [plain, "in.mp4"].map(|input| {
-                let args = [&["-i", input], options, &[output]].concat();
+                let args = [&["-i", input, "-map", map], options, &[output]].concat();
                 let name = format!("mine.{output}");
                 let args = [&args[..args.len() - 1], &[&name]].concat();
                 let result = native(dir, &args);

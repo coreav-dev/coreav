@@ -779,7 +779,7 @@ impl Movie {
 
     /// The `iTunSMPB` item of an audio `track` without an edit list, when it
     /// stands for one: the track is the only audio track of a movie without
-    /// fragments, and the item's delay, padding and content length add up
+    /// fragments, dropped streams included, and the item's delay, padding and content length add up
     /// exactly to its decode durations. The presentation is then
     /// `original_samples` media ticks from `encoder_delay` on.
     ///
@@ -797,7 +797,9 @@ impl Movie {
             || self
                 .tracks
                 .iter()
-                .filter(|t| t.kind == TrackKind::Audio)
+                .map(|t| t.kind)
+                .chain(self.dropped.iter().map(|t| t.kind))
+                .filter(|kind| *kind == TrackKind::Audio)
                 .count()
                 != 1
         {

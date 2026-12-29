@@ -282,8 +282,9 @@ video presentation times those commands give.
   padding in the `iTunSMPB` metadata item alone, without an edit list. The
   item stands for one under the rule that the writers use
   (`Movie::gapless_edit`): the track is the only audio track of a movie
-  without fragments, and the item's delay, padding and length add up to the
-  track's decode durations. The output then holds the item's samples only.
+  without fragments, counting audio tracks in codecs that CoreAV doesn't
+  read, and the item's delay, padding and length add up to the track's
+  decode durations. The output then holds the item's samples only.
   Beside a video track the priming stays, because the item says nothing
   about the video, and without the priming the sound would come early; a
   caller that places the stream itself (`skip_leading_silence`) gets the
