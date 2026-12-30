@@ -380,6 +380,9 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
         bytes[*at] = 200;
     }
     std::fs::write(dir.join("only.mp4"), bytes).unwrap();
+    // In Matroska, FFmpeg starts at the keyframe before the picture asked for,
+    // which follows a later keyframe in the file here.
+    oracle(dir, &["-i", "only.mp4", "-c", "copy", "only.mkv"]);
     let late = &["-ss", "0.48"][..];
     for (input, before, after) in [
         ("first.mp4", &["-ss", "0.24"][..], &[][..]),
@@ -389,6 +392,7 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
         ("later.mkv", &["-ss", "0.12"], &["-t", "0.12"]),
         ("every.mp4", late, &[]),
         ("only.mp4", late, &[]),
+        ("only.mkv", &["-ss", "0.08"], &[]),
         ("only.mp4", &[], late),
     ] {
         let args = |out| [before, &["-i", input], after, &x264, &[out]].concat();
