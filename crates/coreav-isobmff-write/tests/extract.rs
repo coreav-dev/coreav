@@ -1626,7 +1626,7 @@ fn metadata_that_cannot_be_copied_is_refused_or_named() {
 }
 
 /// The gapless item is found, and left out, behind pictures whose boxes have
-/// 64-bit sizes.
+/// 64-bit sizes, also in the second box.
 #[test]
 fn a_gapless_item_behind_large_box_headers_is_left_out() {
     let wide = |kind: &[u8; 4], body: &[u8]| {
@@ -1637,7 +1637,9 @@ fn a_gapless_item_behind_large_box_headers_is_left_out() {
     let value = cat(&[u32s(&[13, 0]), vec![7; 1_100_000]]);
     let cover = wide(b"covr", &wide(b"data", &value));
     let plain = aac_movie(100, 10, None, false);
-    let source = with_moov_children(&plain, &items_udta(&[cover.clone(), gapless]));
+    let first = items_udta(&[list_item(b"covr", 13, &vec![8; 1_100_000])]);
+    let boxes = cat(&[first, items_udta(&[cover.clone(), gapless])]);
+    let source = with_moov_children(&plain, &boxes);
     let at = source.windows(64).position(|w| w == [7; 64]).unwrap() as u64;
     let (_, output) = extract_with(&source, &[at], true).unwrap();
     assert!(!has(&output, b"iTunSMPB"));
