@@ -258,6 +258,46 @@ fn audio_for_impaired_people_is_marked_as_in_the_pinned_ffmpeg() {
     }
 }
 
+/// Marks of an audio that is not copied change nothing.
+#[test]
+fn only_the_copied_audio_is_marked() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("two-sounds");
+    let dir = &owner.0;
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "30", "2", true, 60);
+    let source = dir.join("two.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "1:a"])
+        .args(["-c:v", "copy", "-c:a", "aac"])
+        .args(["-disposition:a:1", "hearing_impaired"])
+        .arg(&source));
+    for (audio, mark) in [("0:a:0", 0), ("0:a:1", 1)] {
+        let maps = ["-map", "0:v", "-map", audio, "-c", "copy"];
+        let args = [&["-y", "-i", source.to_str().unwrap()], &maps[..]].concat();
+        let [output, reference] = ["out.ts", "reference.ts"].map(|name| dir.join(name));
+        success(core(
+            &[&args[..], &[output.to_str().unwrap()]].concat(),
+            None,
+        ));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error"])
+            .args(&args)
+            .arg(&reference));
+        let ours = fields(&ffprobe, &output);
+        assert_eq!(ours, fields(&ffprobe, &reference), "{audio}");
+        assert_eq!(
+            ours["streams"][1]["disposition"]["hearing_impaired"], mark,
+            "{audio}"
+        );
+    }
+}
+
 /// The packets of the service description table that a stream starts with.
 fn service(path: &Path) -> Vec<u8> {
     let bytes = std::fs::read(path).unwrap();
@@ -392,6 +432,13 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
             &format!("service_name={long}"),
         ],
     );
+    // Latin-1, whose bytes FFmpeg writes as they are.
+    let latin = derived("latin.mp4", &[], &["-metadata", "title=Caf~"]);
+    let mut bytes = std::fs::read(&latin).unwrap();
+    let title = bytes.windows(4).position(|text| text == b"Caf~").unwrap();
+    bytes[title + 3] = 0xe9;
+    std::fs::write(&latin, bytes).unwrap();
+    let control = derived("control.mp4", &[], &["-metadata", "title=\tTitle"]);
     // An edit list that ends early, and one that starts after a keyframe.
     let edited = dir.join("edited.mp4");
     fixture(&ffmpeg, &edited, "30", "2", true, 60);
@@ -429,6 +476,8 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         (&between, vec![], vec![], "out.ts"),
         (&titled, vec![], vec![], "out.ts"),
         (&named, vec![], vec![], "out.ts"),
+        (&latin, vec![], vec![], "out.ts"),
+        (&control, vec![], vec![], "out.ts"),
         (&ends, vec![], vec![], "out.ts"),
         (&skips, vec![], vec![], "out.ts"),
         (&fragmented, vec![], vec![], "out.ts"),
