@@ -5,7 +5,7 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 pub use coreav_decode::Progress;
-use coreav_decode::{Decoder, DecoderInfo, Error, ErrorKind, Frame, Isolation, Limits, Packet};
+use coreav_decode::{Decoder, DecoderInfo, Error, ErrorKind, Frame, Isolation, Packet};
 
 /// When the work on one output ends. Clones share the clock.
 #[derive(Clone, Debug)]
@@ -198,18 +198,9 @@ pub fn followed(decoder: Box<dyn Decoder>, limit: &TimeLimit) -> Box<dyn Decoder
     Box::new(Followed {
         decoder,
         progress: progress.clone(),
-        end: end(progress),
+        end: progress.deadline().unwrap_or_else(Instant::now),
         due: 0,
     })
-}
-
-/// When `progress` ends the work if nothing finishes from now on.
-fn end(progress: &Progress) -> Instant {
-    Limits {
-        timeout: progress.left(),
-        ..Limits::default()
-    }
-    .deadline()
 }
 
 struct Followed {
@@ -222,10 +213,11 @@ struct Followed {
 }
 
 impl Followed {
-    /// The decoder, with the time that is left now.
+    /// The decoder, with the time that is left now. A deadline that has come
+    /// stays where it is.
     fn ready(&mut self) -> &mut dyn Decoder {
-        if self.decoder.info().isolation == Isolation::InProcess {
-            let end = end(&self.progress);
+        let in_process = self.decoder.info().isolation == Isolation::InProcess;
+        if let Some(end) = self.progress.deadline().filter(|_| in_process) {
             let later = end.saturating_duration_since(self.end);
             self.decoder.hold(&mut || later);
             self.end += later;
@@ -308,8 +300,8 @@ mod tests {
 
     #[test]
     fn time_without_progress_counts_by_itself_and_a_deadline_stays() {
-        let limit = TimeLimit::Progress(Progress::new(Duration::from_millis(300)).unwrap());
         let started = Instant::now();
+        let limit = TimeLimit::Progress(Progress::new(Duration::from_millis(300)).unwrap());
         while !limit.reached() {
             assert!(started.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(10));

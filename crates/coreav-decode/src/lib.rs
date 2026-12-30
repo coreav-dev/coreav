@@ -275,14 +275,19 @@ impl Default for Limits {
     }
 }
 
+/// The instant `time` after `now`, or about a century after it when that is too
+/// long to represent.
+fn after(now: Instant, time: Duration) -> Instant {
+    now.checked_add(time)
+        .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 86_400)))
+        .unwrap_or(now)
+}
+
 impl Limits {
     /// The instant [`Limits::timeout`] from now. A timeout too long to
     /// represent counts as about a century.
     pub fn deadline(&self) -> Instant {
-        let now = Instant::now();
-        now.checked_add(self.timeout)
-            .or_else(|| now.checked_add(Duration::from_secs(100 * 365 * 86_400)))
-            .unwrap_or(now)
+        after(Instant::now(), self.timeout)
     }
 
     /// Checks a frame's size against the limits.
