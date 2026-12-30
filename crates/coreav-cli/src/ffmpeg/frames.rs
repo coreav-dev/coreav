@@ -947,17 +947,27 @@ fn decode(
     if let Some(placed) = placed {
         fits_decoded_bytes(&video, &placed, &options.decode_limits)?;
     }
+    let failed =
+        |e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e))));
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
         &options.decode_limits,
         &backends.list(),
     )
-    .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
+    .map_err(failed)?;
     let decoder = opened.decoder;
     #[cfg(feature = "transcode")]
     let decoder = coreav_transcode::progress::followed(decoder, &time);
-    let decoder = video.cut(&mut source, decoder, None);
+    #[cfg(all(test, feature = "native-h264"))]
+    let time = tests::limit_of_the_look(time);
+    #[cfg(feature = "transcode")]
+    let go_on = |read| time.go_on(read);
+    #[cfg(not(feature = "transcode"))]
+    let go_on = |_| Ok(());
+    let decoder = video
+        .cut(&mut source, decoder, None, go_on)
+        .map_err(failed)?;
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
@@ -3108,7 +3118,8 @@ mod tests {
                 coreav_decode::BackendKind::Native,
                 "{name}"
             );
-            let decoder = video.cut(&mut source, opened.decoder, None);
+            let decoder = video.cut(&mut source, opened.decoder, None, |_| Ok(()));
+            let decoder = decoder.unwrap();
             let time = coreav_transcode::TimeLimit::Progress(
                 coreav_transcode::progress::Progress::new(limit).unwrap(),
             );
@@ -3136,6 +3147,64 @@ mod tests {
                 assert!(run.waited > limit * 6, "{name} {:?}", run.waited);
             });
         }
+    }
+
+    #[cfg(feature = "native-h264")]
+    thread_local! {
+        static LATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The time limit while the keyframes are read to tell whether the pictures
+    /// change size: a test can let it have passed.
+    #[cfg(feature = "native-h264")]
+    pub(super) fn limit_of_the_look(
+        time: coreav_transcode::TimeLimit,
+    ) -> coreav_transcode::TimeLimit {
+        if LATE.get() {
+            Instant::now().into()
+        } else {
+            time
+        }
+    }
+
+    #[cfg(feature = "native-h264")]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    #[test]
+    fn a_look_for_several_sizes_past_the_limit_writes_nothing_and_runs_no_fallback() {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/six-images/h264.mp4");
+        let input = input.to_str().unwrap();
+        let mut file = FileSource::open(Path::new(input)).unwrap();
+        let len = file.len().unwrap();
+        let report = crate::ffprobe::probe(&mut file, len, input, None);
+        let report = report.map_err(|error| error.to_json()).unwrap().report;
+        let dir = std::env::temp_dir().join(format!("coreav-late-look-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        for (encoder, options, name) in [
+            (VideoEncoder::Png, "-frames:v 1", "out-%02d.png"),
+            (VideoEncoder::Rawvideo, "-f rawvideo", "out.yuv"),
+            (VideoEncoder::Bmp, "-c:v bmp -f image2pipe", "-"),
+        ] {
+            let path = dir.join(name);
+            let output = if name == "-" {
+                name
+            } else {
+                path.to_str().unwrap()
+            };
+            let mut args = vec!["-i", input];
+            args.extend(options.split(' ').chain([output]));
+            let args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            let command = super::super::args::parse(&args).unwrap();
+            LATE.set(true);
+            let done = write(&command, 0, encoder, &report, StrictSafe::new(false), None);
+            LATE.set(false);
+            match done {
+                Err(Stop::Failed(failure)) => assert!(failure.is_timeout(), "{name}"),
+                Err(Stop::Refused(_)) => panic!("{name} went to the fallback"),
+                _ => panic!("{name} was written"),
+            }
+            assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "{name}");
+        }
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     /// Or FFmpeg would write its images after ours.
