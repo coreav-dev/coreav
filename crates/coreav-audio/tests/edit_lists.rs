@@ -12,8 +12,8 @@
 
 use core::ops::Range;
 use coreav_audio::{
-    Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, Summary,
-    decode,
+    Error, Gaps, LimitKind, Limits, Options, OutputFormat, SampleFormat, SilenceSpan, Sink,
+    Summary, decode,
 };
 use coreav_isobmff::SliceSource;
 
@@ -310,13 +310,32 @@ fn opus_edits_own_presentation_and_missing_edits_keep_legacy_preskip() {
     assert_eq!(length(Some(&[(180, 100)])), 8640);
 }
 
-/// The pre-skip left out without an edit list is counted, or written as
-/// silence, in the output's samples.
+/// The samples written, and the jump before the first of them.
+#[derive(Default)]
+struct Late(usize, i64);
+
+impl Sink for Late {
+    fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
+        Ok(())
+    }
+    fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
+        self.0 += samples.len() / 2;
+        Ok(())
+    }
+    fn jump(&mut self, samples: i64) -> Result<(), Error> {
+        assert_eq!(self.0, 0);
+        self.1 += samples;
+        Ok(())
+    }
+}
+
+/// The pre-skip left out without an edit list to apply moves the time of the
+/// first sample, whatever happens in gaps, and in the output's samples.
 #[test]
-fn opus_without_an_edit_list_tells_its_preskip() {
+fn opus_without_an_edit_list_starts_after_its_preskip() {
     let edit: &[(u64, i64)] = &[(180, 312)];
     let ignored: &[(u64, i64)] = &[(180, 312), (180, 312)];
-    for (edits, pre_skip, left_out) in [
+    for (edits, pre_skip, late) in [
         (None, 3840, 3840),
         (None, 0, 0),
         (Some(edit), 3840, 0),
@@ -324,22 +343,22 @@ fn opus_without_an_edit_list_tells_its_preskip() {
     ] {
         let file = opus_mp4(10, edits, pre_skip);
         for (sample_rate, scale) in [(None, 1), (Some(24_000), 2)] {
-            let run = |silent_pre_skip| {
+            for gaps in [Gaps::Join, Gaps::Report, Gaps::Fill] {
                 let options = Options {
                     sample_rate,
-                    silent_pre_skip,
+                    gaps,
                     ..Options::default()
                 };
+                let mut sink = Late::default();
                 let limits = Limits::default();
-                let mut sink = Keep::default();
-                decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap()
-            };
-            let (dropped, silent) = (run(false), run(true));
-            assert_eq!(dropped.timeline.pre_skip, left_out / scale);
-            assert_eq!(dropped.timeline.start, 0);
-            assert_eq!(silent.timeline.pre_skip, left_out / scale);
-            assert_eq!(silent.timeline.start, left_out / scale);
-            assert_eq!(silent.samples, dropped.samples + left_out / scale);
+                decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+                let kept = if edits == Some(edit) {
+                    8640
+                } else {
+                    9600 - late
+                };
+                assert_eq!((sink.0 as i64, sink.1), (kept / scale, late / scale));
+            }
         }
     }
 }

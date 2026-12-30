@@ -146,10 +146,6 @@ pub struct Options {
     /// the output begins with the first presented media sample, for a
     /// caller that places the stream itself. Default `false`.
     pub skip_leading_silence: bool,
-    /// Writes silence for the samples [`Timeline::pre_skip`] counts, so that
-    /// the output begins at the start of the media. Default `false`: the
-    /// output begins with the first sample after them.
-    pub silent_pre_skip: bool,
     /// Ends an MP4 stream's last packet after the samples its duration
     /// declares (ISO/IEC 14496-12 8.6.1.2), when it decodes to more. A last
     /// packet of several MP3 frames is ended only when it starts where its
@@ -192,7 +188,6 @@ impl Default for Options {
             channels: None,
             unscaled_mix: false,
             skip_leading_silence: false,
-            silent_pre_skip: false,
             trim_last_packet: false,
             strict: false,
             gaps: Gaps::Join,
@@ -237,6 +232,10 @@ pub trait Sink {
     /// With [`Gaps::Report`]: the samples written next start `samples` per
     /// channel after the end of those before, or that many before it. A gap
     /// that begins in what the sink takes is reported whole.
+    ///
+    /// With every [`Gaps`], a jump before the first samples tells how much of
+    /// Opus's pre-skip was left out of an MP4 stream without an edit list to
+    /// apply: the media after it keeps its time.
     fn jump(&mut self, samples: i64) -> Result<(), Error> {
         let _ = samples;
         Ok(())
@@ -287,11 +286,6 @@ pub struct Timeline {
     pub start: u64,
     /// Every span of silence an empty edit wrote, in output order.
     pub silence: Vec<SilenceSpan>,
-    /// Samples per channel of Opus's pre-skip that an MP4 stream without an
-    /// edit list to apply presents nothing for. The media keeps its times
-    /// (ISO/IEC 14496-12 8.6.5), so the first sample after them is this much
-    /// later than the stream's start. 0 for every other stream.
-    pub pre_skip: u64,
 }
 
 /// A span of silence an empty edit wrote.
@@ -554,13 +548,10 @@ fn decode_mp4<'scope, 'env, S: Source>(
             stream.out.warnings.push(Warning::EditListIgnored);
             pre_skip = stream.pre_skip;
             stream.out.plan = VecDeque::from([Piece::Media {
-                from: stream.pre_skip,
+                from: pre_skip,
                 to: u64::MAX,
             }]);
         }
-    }
-    if options.silent_pre_skip && pre_skip > 0 {
-        stream.out.plan.push_front(Piece::Silence(pre_skip));
     }
     let presented = stream
         .out
@@ -573,6 +564,12 @@ fn decode_mp4<'scope, 'env, S: Source>(
         .min()
         .unwrap_or(0);
     stream.sink_started(sink)?;
+    // The media keeps its times without an edit list (ISO/IEC 14496-12
+    // 8.6.5).
+    if pre_skip > 0 {
+        let samples = i64::try_from(pre_skip).unwrap_or(i64::MAX);
+        stream.out.jump(samples, sink)?;
+    }
     let mut next = first;
     let end = stream.end;
     // The packet's start in samples from the first packet, compared exactly:
@@ -647,8 +644,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
             }
         };
     }
-    let mut summary = stream.finish(track.stream_index, sink)?;
-    summary.timeline.pre_skip = pre_skip;
+    let summary = stream.finish(track.stream_index, sink)?;
     match converter {
         Some(converter) => converter.finish(summary),
         None => Ok(summary),

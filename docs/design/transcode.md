@@ -736,8 +736,7 @@ the encode does not take is refused before the video encoder starts:
    (`docs/design/audio-decode.md`, "Resampling and downmixing"). Sample 0
    is presentation time 0 of an MP4 stream, except that Opus without an edit
    list, as Chrome records it, starts after the pre-skip the decoder drops
-   (80 ms in its files): the output starts that much later, as with
-   `ffmpeg`, or with that much silence after a seek or under a limit. A
+   (80 ms in its files), and so does the output, as with `ffmpeg`. A
    Matroska stream's sample 0 is its first frame's presentation time on the
    segment's timeline (`coreav_mkv::Packet::pts_ns`) plus the `CodecDelay` the decoder drops
    (the first block's timestamp, for a block that is not laced), which the edit

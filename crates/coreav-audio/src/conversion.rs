@@ -214,7 +214,6 @@ impl<'a> Converter<'a> {
         let resampler = self.resampler.as_ref();
         let at = |samples: u64| resampler.map_or(samples, |r| r.output_position(samples));
         summary.timeline.start = at(summary.timeline.start);
-        summary.timeline.pre_skip = at(summary.timeline.pre_skip);
         for span in &mut summary.timeline.silence {
             let start = at(span.at);
             let end = at(span.at.saturating_add(span.samples));

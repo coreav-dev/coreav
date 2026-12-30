@@ -203,8 +203,7 @@ pub struct AudioRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioPlacement {
     /// All of them, where the source has them. An MP4 source's leading empty
-    /// edits are encoded as silence. Opus in an MP4 source without an edit
-    /// list starts after its pre-skip, here and with [`Self::At`].
+    /// edits are encoded as silence.
     Source,
     /// All of them, from this time on, wherever the source has them. An MP4
     /// source's leading empty edits are not encoded as silence. Where they
@@ -318,8 +317,8 @@ pub struct EncodedAudio {
     /// Media ticks before the first presented sample: where the caller of
     /// [`encode`] placed it, or where a Matroska source's stream starts
     /// ([`matroska_start`]); otherwise 0 for an MP4 source, whose leading
-    /// empty edit the decoder writes as silence. The pre-skip of Opus without
-    /// an edit list comes on top.
+    /// empty edit the decoder writes as silence. A jump before the first
+    /// sample comes on top.
     pub(crate) start: u64,
     /// Samples of silence the decoder wrote for leading empty edits.
     leading_silence: u64,
@@ -948,7 +947,6 @@ fn encode_after<S: Source>(
                 },
                 unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
                 skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
-                silent_pre_skip: range.is_some(),
                 trim_last_packet: true,
                 strict: false,
                 gaps,
@@ -971,8 +969,7 @@ fn encode_after<S: Source>(
                         }
                         _ => matroska_start(&mut source, Some(summary.stream_index), limits)?,
                     };
-                    let late = nanoseconds(summary.timeline.pre_skip, summary.output.sample_rate);
-                    return Ok((summary, start.saturating_add(late)));
+                    return Ok((summary, start));
                 }
                 // Audio that presents nothing after its delay has only the
                 // delay's silence to encode.
@@ -1150,8 +1147,8 @@ fn encode_with(
     }
     if part.is_some_and(|part| {
         start_ns != part.origin_ns
-            || summary.timeline.pre_skip == 0
-                && (summary.timeline.start != 0 || !summary.timeline.silence.is_empty())
+            || summary.timeline.start != 0
+            || !summary.timeline.silence.is_empty()
     }) {
         return Err(Error::Unsupported(
             "a seek or an output limit beside audio with empty edits or a later start".into(),
@@ -1386,10 +1383,7 @@ fn encode_with(
             .map(|(size, duration)| AudioSample { size, duration })
             .collect(),
         packet_samples: duration,
-        leading_silence: match summary.timeline.pre_skip {
-            0 => summary.timeline.start,
-            _ => 0,
-        },
+        leading_silence: summary.timeline.start,
         uneven_times: summary.uneven_times,
         spool: Arc::new(spool),
     })
@@ -1625,13 +1619,6 @@ fn matroska_start<S: Source>(
 fn ticks(ns: u64, rate: u32) -> u64 {
     let ticks = (u128::from(ns) * u128::from(rate) + 500_000_000) / 1_000_000_000;
     u64::try_from(ticks).unwrap_or(u64::MAX)
-}
-
-/// `samples` at `rate` per second in nanoseconds, to the nearest one.
-fn nanoseconds(samples: u64, rate: u32) -> u64 {
-    let rate = u128::from(rate.max(1));
-    let ns = (u128::from(samples) * 1_000_000_000 + rate / 2) / rate;
-    u64::try_from(ns).unwrap_or(u64::MAX)
 }
 
 /// The `Opus` sample entry with its `dOps` box (opus-codec.org
