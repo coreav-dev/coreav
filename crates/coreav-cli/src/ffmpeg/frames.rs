@@ -1016,7 +1016,7 @@ fn decode(
         times: VecDeque::new(),
         output: writer(
             output,
-            capture.is_none() && writes_apart(command, threads, pixels, cpus),
+            writes_apart(command, capture.is_some(), threads, pixels, cpus),
             threads > 0,
         ),
         shape: None,
@@ -2080,9 +2080,16 @@ fn image_threads(command: &Command, encoder: VideoEncoder, captured: bool) -> us
 const LARGE_IMAGE: u64 = 1_500_000;
 
 /// Whether a thread of its own writes the images, of `pixels` each: not when
-/// there is one image or one thread for all the work, nor when it gains nothing.
-fn writes_apart(command: &Command, image_threads: usize, pixels: u64, cpus: usize) -> bool {
-    let several = command.frames.limit != Some(1) && !one_thread(command);
+/// there is one image, a capture or one thread for all the work, nor when it
+/// gains nothing.
+fn writes_apart(
+    command: &Command,
+    captured: bool,
+    image_threads: usize,
+    pixels: u64,
+    cpus: usize,
+) -> bool {
+    let several = !captured && command.frames.limit != Some(1) && !one_thread(command);
     // Samples written as decoded, at 8 bits in 4:2:0, take the decoder's thread
     // little time.
     let (bytes, busy) = if image_threads == 0 {
@@ -3034,8 +3041,9 @@ mod tests {
         ] {
             let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
             let command = crate::ffmpeg::args::parse(&words).unwrap();
-            let got = writes_apart(&command, threads, pixels, cpus);
+            let got = writes_apart(&command, false, threads, pixels, cpus);
             assert_eq!(got, apart, "{args} {pixels} {cpus}");
+            assert!(!writes_apart(&command, true, threads, pixels, cpus));
         }
         let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
         assert_eq!(threads(one, VideoEncoder::Png), 0);
