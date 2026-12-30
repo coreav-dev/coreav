@@ -57,10 +57,13 @@ The YUV4MPEG2 header of a file whose pictures are shown turned or mirrored, or w
 
 ## Threads
 
-One thread reads and decodes the video, places its frames and writes every output byte. The images themselves (the turn, the conversion to RGB and the PNG or BMP) are made on other threads, for image files, image pipes and raw `rgb24` and `bgr24`. `ffmpeg/in_order.rs` starts a thread for each of the first images, up to the number of CPUs or the `-threads` after `-i`, and at most 16. Raw video in the decoded format, a single image (`-frames:v 1`) and `-threads 1` start none. `-threads` doesn't limit the H.264 and VP9 decoders.
+One thread reads the video, feeds the decoder and places the frames. Another writes the output, so that a slow write doesn't hold up the decoder. The images themselves (the turn, the conversion to RGB and the PNG or BMP) are made on other threads, for image files, image pipes and raw `rgb24` and `bgr24`. `ffmpeg/in_order.rs` starts a thread for each of the first images, up to the number of CPUs or the `-threads` after `-i`, and at most 16. Raw video in the decoded format, a single image (`-frames:v 1`) and `-threads 1` start none. `-threads` doesn't limit the H.264 and VP9 decoders.
 
-- **Order.** Images are written in the order of their frames, so the files, a pipe's bytes and their number are those of one thread. Before the command ends with an error, it writes the images of the frames before it.
-- **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone. The filtered rows and the compressor's buffers are not in that count, so detailed large images take more: 4K noise as PNG on 18 CPUs peaks at 1,061 MiB.
+`ffmpeg/writer.rs` starts the output thread with the first image. With one CPU, `-threads 1`, `-frames:v 1` or a capture of the images there is none, and the thread that decodes writes them.
+
+- **Order.** Images are written in the order of their frames, so the files, a pipe's bytes and their number are those of one thread. Before the command ends with an error, it writes the images of the frames before it. The first image that can't be written ends the output: no later one is written, and its error is the command's, also when decoding has failed further on by then.
+- **Memory.** One image for each thread and one more may wait, and their pictures, counted at 8 bytes per pixel, may take 512 MiB. A larger picture waits alone. Beyond that, one finished image waits while the output thread writes another, so the thread adds at most two pictures. The filtered rows and the compressor's buffers are not in that count, so detailed large images take more: 4K noise as PNG on 18 CPUs peaks at 1,061 MiB.
+- **Time limit.** A decoder's time limit leaves out the time in which the reader of the output holds up the decoder. That is the time in which the decoding thread waits for the output thread while a write to the file or pipe runs, not the whole time of the writes.
 - **Reuse.** The RGB picture of a written image becomes that of a later one. A bitmap whose rows need no padding is made in its RGB picture, and 8-bit pictures at their own size are converted straight into the order of its bytes. So is `bgr24`.
 - **Several times.** An image that is written again because FFmpeg repeats its frame is made once.
 

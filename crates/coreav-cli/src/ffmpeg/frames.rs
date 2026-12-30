@@ -2900,19 +2900,24 @@ mod tests {
             let given = run.write_last(1);
             run.after_images(given)
         };
-        running(args, VideoEncoder::Rawvideo, 0, |run| {
+        let refused = |run: &mut Run<'_>, apart| {
             assert!(matches!(give(run, Some(3)), Err(Stop::Refused(_))));
             let slow = |image| {
                 std::thread::sleep(Duration::from_millis(200));
                 Image::encoded(image)
             };
             run.images = InOrder::new(slow, 1, u64::MAX);
-            run.output.output().unwrap().continuous = Some(to_reader(std::io::sink()));
+            let mut output = Output::new(run.command, &Arc::default());
+            output.continuous = Some(to_reader(std::io::sink()));
+            run.output = writer(output, apart);
             assert!(give(run, Some(1)).is_ok());
             assert_eq!(run.output.output().unwrap().count, 0);
             assert!(matches!(give(run, Some(3)), Err(Stop::Failed(_))));
             assert_eq!(run.output.output().unwrap().count, 1);
-        });
+        };
+        for apart in [false, true] {
+            running(args, VideoEncoder::Rawvideo, 0, |run| refused(run, apart));
+        }
     }
 
     #[test]
@@ -2927,6 +2932,18 @@ mod tests {
             assert_eq!(threads(&images, VideoEncoder::Png), started);
             let colours = format!("-i in.mp4 -threads {asked} -f rawvideo -pix_fmt bgr24 -");
             assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
+        }
+        let several = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+        for (args, captured, apart) in [
+            ("-i in.mp4 -f rawvideo -", false, several),
+            ("-i in.mp4 -threads 2 %d.bmp", false, several),
+            ("-i in.mp4 -threads 1 -f rawvideo -", false, false),
+            ("-i in.mp4 -frames:v 1 %d.bmp", false, false),
+            ("-i in.mp4 %d.bmp", true, false),
+        ] {
+            let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
+            let command = crate::ffmpeg::args::parse(&words).unwrap();
+            assert_eq!(writes_apart(&command, captured), apart, "{args}");
         }
         let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
         assert_eq!(threads(one, VideoEncoder::Png), 0);
@@ -3294,7 +3311,7 @@ mod tests {
             #[cfg(feature = "native-hevc")]
             "hevc",
         ];
-        for name in names {
+        for (name, apart) in names.iter().flat_map(|name| [(name, false), (name, true)]) {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/data/six-images")
                 .join(format!("{name}.mp4"));
@@ -3324,11 +3341,10 @@ mod tests {
             let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
             let args = "-i in.mp4 -c:v bmp -f image2pipe -";
             piped(args, VideoEncoder::Bmp, |run| {
-                run.output.output().unwrap().held = vec![0; HELD_IMAGES];
-                if let Some(output) = &mut run.output.output().unwrap().continuous {
-                    let reader = SlowReader(Duration::from_millis(300));
-                    output.writer = Some(Sink::Stdout(BufWriter::new(Box::new(reader))));
-                }
+                let mut output = Output::new(run.command, &Arc::default());
+                output.held = vec![0; HELD_IMAGES];
+                output.continuous = Some(to_reader(SlowReader(Duration::from_millis(300))));
+                run.output = writer(output, apart);
                 let shown: BTreeSet<_> = video.packets.iter().map(|p| p.pts).collect();
                 run.choice.times = (0..)
                     .zip(shown)
@@ -3341,6 +3357,8 @@ mod tests {
                 let given = give_frames(&video, &mut source, &mut decoder, &options, run);
                 assert!(given.is_ok(), "{name}");
                 assert_eq!(run.choice.count, 6, "{name}");
+                assert!(run.finish().is_ok(), "{name}");
+                assert_eq!(run.output.output().unwrap().count, 6, "{name}");
                 assert!(
                     run.output.waited() > limit * 6,
                     "{name} {:?}",
@@ -3474,6 +3492,47 @@ mod tests {
         );
         let raw = held("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo);
         assert!(raw.iter().any(|time| *time >= SLOW), "{raw:?}");
+    }
+
+    /// The decoder works on while the output thread writes, so only the time
+    /// in which it can't get rid of a frame is left out of its limit.
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn a_write_moves_the_decoders_deadline_only_while_it_holds_up_the_decoder() {
+        let (sender, times) = std::sync::mpsc::channel();
+        let mut decoder = endless(Isolation::InProcess, 4);
+        let info = decoder.inner.info().clone();
+        decoder.inner = Box::new(Held(Endless(info), sender));
+        piped("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo, |run| {
+            let mut output = Output::new(run.command, &Arc::default());
+            output.continuous = Some(to_reader(SlowReader(SLOW)));
+            run.output = writer(output, true);
+            let time = run.choice.times[&1].clone();
+            run.choice.times = (0..)
+                .zip(0..3)
+                .map(|(start, pts)| {
+                    let mut time = time.clone();
+                    time.iter_mut().for_each(|time| time.start = start);
+                    (pts, time)
+                })
+                .collect();
+            let began = Instant::now();
+            for pts in 0..3 {
+                let given = decoder.give(run, picture(pts, PixelFormat::Rgb24));
+                assert!(given.is_ok());
+            }
+            let gave = began.elapsed();
+            assert!(run.finish().is_ok());
+            assert_eq!(run.output.output().unwrap().count, 3);
+            assert!(began.elapsed() >= SLOW * 3);
+            drop(decoder);
+            let times: Vec<_> = times.iter().collect();
+            assert!(
+                matches!(times[..], [first, second, third]
+                    if first.is_zero() && second < third && third <= gave),
+                "{times:?} of {gave:?}"
+            );
+        });
     }
 
     #[test]
