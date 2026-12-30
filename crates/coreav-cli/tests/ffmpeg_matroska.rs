@@ -481,6 +481,16 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         ),
         // The rate found is 800/27, and the frames are 20 or 21 ticks apart.
         (kept, "in.mov", "59/2", "600", 4, "null", Some(34_188_034)),
+        // The frames don't keep to the rate found, 240000/10009, but are even.
+        (
+            kept,
+            "in.mp4",
+            "2398/100",
+            "1000",
+            240,
+            "null",
+            Some(41_702_928),
+        ),
         // Readers of a clock in milliseconds would take 833,333 ns for nothing.
         (kept, "in.mp4", "1200", "90000", 2, "null", Some(1_000_000)),
         (kept, "in.mkv", "24", "1000", 30, last, Some(41_666_666)),
@@ -554,8 +564,9 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         let source = coreav_mkv::SliceSource::new(&bytes);
         let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
         assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
-        // FFmpeg moves the late frame to its place.
-        if times == late {
+        // FFmpeg moves the late frame to its place, and takes 23.98 frames a
+        // second for 24000/1001.
+        if times == late || stated == Some(41_702_928) {
             continue;
         }
         // For uneven frames FFmpeg states a duration that they don't have.
