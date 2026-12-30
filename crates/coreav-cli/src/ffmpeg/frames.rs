@@ -11,6 +11,7 @@ use coreav_decode::picture_pool::Pool;
 use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Orientation, Picture, PixelFormat,
+    RgbLayout,
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
@@ -1814,7 +1815,7 @@ impl Run<'_> {
                 .pts
                 .and_then(|pts| Some((pts, self.choice.times.get(&pts)?.front()?.shown)))
                 .ok_or_else(|| unsupported("a video without known presentation times"))?;
-            image.convert()?;
+            image.convert(RgbLayout::Rgb)?;
             capture.picture(
                 &image.picture,
                 pts,
@@ -2113,8 +2114,9 @@ impl Image {
         pixels.saturating_mul(8)
     }
 
-    /// Turns the picture and converts it to RGB where it must be.
-    fn convert(&mut self) -> Result<(), Stop> {
+    /// Turns the picture and converts it to RGB where it must be, laid out as
+    /// `wanted` where that takes no second pass. Returns how RGB samples lie.
+    fn convert(&mut self, wanted: RgbLayout) -> Result<RgbLayout, Stop> {
         let orientation = std::mem::take(&mut self.orientation);
         let color = self.color.take();
         // A quarter turn of 4:2:2 would need chroma between samples.
@@ -2130,12 +2132,18 @@ impl Image {
         if !orientation.is_upright() && !turned_last {
             self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
+        let mut layout = RgbLayout::Rgb;
         if let Some(color) = color {
             let (width, height) = (self.picture.width(), self.picture.height());
+            // A bitmap's rows of other widths need padding.
+            if !turned_last && (wanted != RgbLayout::Bitmap || width % 4 == 0) {
+                layout = wanted;
+            }
             let mut rgb = (self.pictures)
                 .take(width, height, PixelFormat::Rgb24)
                 .map_err(decode_error)?;
-            if !self.picture.unscaled_to_rgb(&color, &mut rgb) {
+            if !self.picture.unscaled_to_rgb(&color, layout, &mut rgb) {
+                layout = RgbLayout::Rgb;
                 rgb = self
                     .picture
                     .resize_to_rgb_with_parallelism(
@@ -2153,18 +2161,26 @@ impl Image {
         if turned_last {
             self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
-        Ok(())
+        Ok(layout)
     }
 
     fn encoded(mut self) -> Result<Encoded, Stop> {
-        self.convert()?;
+        let layout = self.convert(match self.content {
+            Content::Bmp => RgbLayout::Bitmap,
+            Content::BlueFirst => RgbLayout::Bgr,
+            Content::Png(_) | Content::Samples => RgbLayout::Rgb,
+        })?;
         let mut picture = self.picture;
         Ok(match self.content {
             Content::Png(aspect) => Encoded::Bytes(
                 coreav_thumbnail::encode_png_with_aspect(&picture, aspect).map_err(image_error)?,
             ),
             Content::Bmp => {
-                let headers = coreav_thumbnail::encode_bmp_in_place(&mut picture);
+                let headers = if layout == RgbLayout::Bitmap {
+                    coreav_thumbnail::bmp_headers(&picture)
+                } else {
+                    coreav_thumbnail::encode_bmp_in_place(&mut picture)
+                };
                 match headers.map_err(image_error)? {
                     Some(headers) => Encoded::Bmp(headers, picture),
                     None => {
@@ -2172,8 +2188,7 @@ impl Image {
                     }
                 }
             }
-            Content::Samples => Encoded::Raw(picture),
-            Content::BlueFirst => {
+            Content::BlueFirst if layout == RgbLayout::Rgb => {
                 let mut y = 0;
                 while let Some(row) = picture.row_mut(0, y) {
                     row.chunks_exact_mut(3).for_each(<[u8]>::reverse);
@@ -2181,6 +2196,7 @@ impl Image {
                 }
                 Encoded::Raw(picture)
             }
+            Content::Samples | Content::BlueFirst => Encoded::Raw(picture),
         })
     }
 }
@@ -2731,6 +2747,18 @@ mod tests {
     /// What `args` writes for one decoded picture of limited range.
     #[allow(clippy::unwrap_used)]
     fn written(args: &str, encoder: VideoEncoder, quarter_turns: u8, pixels: &Picture) -> Encoded {
+        written_after(args, encoder, quarter_turns, pixels, |_| ())
+    }
+
+    /// [`written`], with what `look` does with the image first.
+    #[allow(clippy::unwrap_used)]
+    fn written_after(
+        args: &str,
+        encoder: VideoEncoder,
+        quarter_turns: u8,
+        pixels: &Picture,
+        look: impl FnOnce(&mut Image),
+    ) -> Encoded {
         let frame = Frame {
             pts: Some(0),
             color: ColorInfo {
@@ -2740,7 +2768,9 @@ mod tests {
             pixels: pixels.clone().into(),
         };
         running(args, encoder, quarter_turns, |run| {
-            run.prepare(frame).and_then(Image::encoded).ok().unwrap()
+            let mut image = run.prepare(frame).ok().unwrap();
+            look(&mut image);
+            image.encoded().ok().unwrap()
         })
     }
 
@@ -2896,6 +2926,86 @@ mod tests {
             bytes("-i input.mp4 out%d.png", VideoEncoder::Png)
                 == coreav_thumbnail::encode_png(&grey).unwrap()
         );
+    }
+
+    /// Whether the samples are laid out while they are converted or after it.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn bitmaps_and_blue_first_samples_hold_the_pixels_of_rgb_samples() {
+        let sizes = [
+            (1, 2),
+            (2, 2),
+            (3, 4),
+            (4, 4),
+            (6, 3),
+            (8, 5),
+            (130, 4),
+            (132, 2),
+        ];
+        for chroma in [Chroma::Mono, Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
+            let format = PixelFormat::Yuv { chroma, depth: 8 };
+            for ((width, height), turns) in
+                sizes.into_iter().flat_map(|size| [(size, 0), (size, 1)])
+            {
+                let mut picture = Picture::zeroed(width, height, format).unwrap();
+                let mut sample = 0u8;
+                for plane in 0..format.plane_count() {
+                    for y in 0..height as usize {
+                        for to in picture.row_mut(plane, y).into_iter().flatten() {
+                            sample = sample.wrapping_mul(5).wrapping_add(99);
+                            *to = sample;
+                        }
+                    }
+                }
+                let after = |args: &str, encoder, look: &dyn Fn(&mut Image)| {
+                    let image = written_after(args, encoder, turns, &picture, look);
+                    let mut bytes = Vec::new();
+                    let shape = match &image {
+                        Encoded::Raw(picture) => (picture.width(), picture.height()),
+                        _ => (0, 0),
+                    };
+                    let write = |part: &[u8]| {
+                        bytes.extend_from_slice(part);
+                        Ok::<_, ()>(())
+                    };
+                    image.write(write).unwrap();
+                    (bytes, shape)
+                };
+                let bytes = |args: &str, encoder| after(args, encoder, &|_| ());
+                let raw = |format| {
+                    let args = format!("-i input.mp4 -f rawvideo -pix_fmt {format} -");
+                    bytes(&args, VideoEncoder::Rawvideo)
+                };
+                let (mut samples, (width, height)) = raw("rgb24");
+                let stride = width as usize * 3;
+                let rgb = Picture::new(
+                    width,
+                    height,
+                    PixelFormat::Rgb24,
+                    vec![coreav_frame::Plane::new(samples.clone(), stride)],
+                );
+                let bitmap = coreav_thumbnail::encode_bmp(&rgb.unwrap()).unwrap();
+                let what = format!("{format:?} {width}x{height}, {turns} turns");
+                assert!(
+                    bytes("-i input.mp4 out%d.bmp", VideoEncoder::Bmp).0 == bitmap,
+                    "{what}"
+                );
+                // A capture takes the RGB picture before the image is made.
+                let captured = |image: &mut Image| {
+                    let layout = image.convert(RgbLayout::Rgb).ok().unwrap();
+                    let mut packed = Vec::new();
+                    image.picture.write_packed(&mut packed).unwrap();
+                    assert!(layout == RgbLayout::Rgb && packed == samples, "{what}");
+                };
+                let args = "-i input.mp4 out%d.bmp";
+                assert!(
+                    after(args, VideoEncoder::Bmp, &captured).0 == bitmap,
+                    "{what}"
+                );
+                samples.chunks_exact_mut(3).for_each(<[u8]>::reverse);
+                assert!(raw("bgr24").0 == samples, "{what}");
+            }
+        }
     }
 
     struct Endless(coreav_decode::DecoderInfo);

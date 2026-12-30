@@ -39,6 +39,13 @@ fn header(picture: &Picture) -> Result<([u8; HEADER], usize, usize), Error> {
     Ok((header, whole(row)?, whole(stride)?))
 }
 
+/// The headers of the bitmap whose samples `picture` holds as they lie in the
+/// file. `None` where the file's rows need padding.
+pub fn headers(picture: &Picture) -> Result<Option<[u8; HEADER]>, Error> {
+    let (header, row, stride) = header(picture)?;
+    Ok((row == stride).then_some(header))
+}
+
 /// Encodes RGB samples as a bottom-up, DWORD-aligned Windows bitmap.
 pub fn encode(picture: &Picture) -> Result<Vec<u8>, Error> {
     let (header, row, stride) = header(picture)?;

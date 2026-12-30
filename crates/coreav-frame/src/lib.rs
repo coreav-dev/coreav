@@ -37,6 +37,8 @@ mod picture;
 mod resample;
 mod rgb;
 
+#[doc(hidden)]
+pub use color::RgbLayout;
 pub use color::{ChromaLocation, ColorInfo};
 pub use error::FrameError;
 pub use format::{Chroma, PixelFormat};
