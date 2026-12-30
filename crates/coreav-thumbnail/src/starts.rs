@@ -9,7 +9,7 @@ use coreav_isobmff::{
     DisplayOrientation, SampleStart, Size, Source, configured_start, sample_start,
 };
 
-use crate::color::{keyframe_color, record_kind};
+use crate::color::{following, keyframe_color, record_kind};
 use crate::{Error, VideoStream};
 
 /// Enough for the header of a picture without parameter sets before it.
@@ -25,7 +25,8 @@ pub struct Start {
     pub size: Option<Size>,
     /// How they are stored. Planes of green, blue and red count as 4:4:4.
     pub format: Option<PixelFormat>,
-    /// The colour that decoding applies to them.
+    /// Their colour as the coded data states it; [`VideoStream::color_after`]
+    /// gives the one that decoding applies.
     pub color: Option<ColorInfo>,
     /// How a message asks to show them.
     pub orientation: Option<DisplayOrientation>,
@@ -37,12 +38,32 @@ pub struct Start {
 }
 
 impl VideoStream {
+    /// The colour that decoding applies before a sync sample states one.
+    pub fn initial_color(&self) -> ColorInfo {
+        let stream = self.stream.color;
+        ColorInfo {
+            matrix: match self.stream.codec {
+                Codec::Av1 => stream.matrix.or(self.container_matrix),
+                _ => stream.matrix,
+            },
+            ..stream
+        }
+    }
+
+    /// The colour that decoding applies from `start` on, after `before`.
+    pub fn color_after(&self, start: &Start, before: ColorInfo) -> ColorInfo {
+        let stream = &self.stream;
+        (start.color).map_or(before, |own| {
+            following(stream.codec, own, stream.color, before)
+        })
+    }
+
     /// What the decoder's configuration states.
     pub fn configured_start(&self) -> Start {
         let config = self.stream.config.as_ref();
         let start = config.and_then(|c| Some(configured_start(record_kind(c)?, &c.data)));
         Start {
-            color: Some(self.stream.color),
+            color: Some(self.initial_color()),
             ..self.start(start.unwrap_or_default(), &[])
         }
     }
@@ -170,7 +191,7 @@ impl VideoStream {
         Start {
             size: start.size,
             format,
-            color: keyframe_color(self.stream.codec, start.color, head, self.stream.color),
+            color: keyframe_color(self.stream.codec, start.color, head),
             orientation: start.orientation,
             gradual: start.gradual,
             disagrees: start.disagrees,
@@ -306,6 +327,7 @@ mod tests {
             });
         }
         let video = VideoStream {
+            container_matrix: None,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(codec),
@@ -345,6 +367,7 @@ mod tests {
         let mut stream = StreamConfig::new(Codec::Vp8);
         (stream.width, stream.height) = (Some(64), Some(48));
         let mut video = VideoStream {
+            container_matrix: None,
             container: crate::Container::Matroska,
             stream_index: 0,
             stream,
@@ -449,6 +472,7 @@ mod tests {
             presented: true,
         });
         let video = VideoStream {
+            container_matrix: None,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(Codec::H264),

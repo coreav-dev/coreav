@@ -1000,7 +1000,7 @@ fn decode(
     };
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     if to_rgb {
-        decoder.follow_colors(video.stream.codec);
+        decoder.follow_colors(&video, from.first);
     }
     #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
     let mut output = Output::new(command, started);
@@ -1405,7 +1405,7 @@ fn check_starts<S: Source>(
             }
             now.size = start.size.or(now.size);
             now.format = start.format.or(now.format);
-            now.color = start.color.or(now.color);
+            now.color = now.color.map(|before| video.color_after(&start, before));
             let converted = (now.format.zip(now.color))
                 .is_none_or(|(format, color)| converted_by_ffmpeg(format, &color));
             if colours && !converted {
@@ -2591,11 +2591,14 @@ struct Decoding {
     bytes: u64,
     unconditional: u64,
     format: Option<PixelFormat>,
-    /// The colours that the coded data states for the pictures shown at these
-    /// times, for a decoder that gives every frame those of the stream.
+    /// The colours that FFmpeg applies to the pictures shown at these times.
     colors: Option<BTreeMap<i64, ColorInfo>>,
-    /// The colours stated last.
-    color: Option<ColorInfo>,
+    /// The colours until a sync sample states others.
+    color: ColorInfo,
+    /// The packet that FFmpeg starts to decode at, where no other has stated any.
+    first: usize,
+    /// The decoder states what the parameter sets of each picture do.
+    states: bool,
 }
 
 impl Decoding {
@@ -2609,15 +2612,19 @@ impl Decoding {
             unconditional,
             format: None,
             colors: None,
-            color: None,
+            color: ColorInfo::default(),
+            first: 0,
+            states: false,
         }
     }
 
-    /// Gives every frame the matrix and range that its own coded data states.
-    /// The native H.264 and HEVC decoders do so themselves.
-    fn follow_colors(&mut self, codec: Codec) {
-        let follows = matches!(codec, Codec::H264 | Codec::Hevc) && !self.inner.info().fell_back();
-        self.colors = (!follows).then(BTreeMap::new);
+    /// Gives every frame the matrix and range that FFmpeg applies to it, which
+    /// decodes from packet `first` on.
+    fn follow_colors(&mut self, video: &VideoStream, first: usize) {
+        self.colors = Some(BTreeMap::new());
+        self.color = video.initial_color();
+        self.first = first;
+        self.states = video.stream.codec == Codec::H264 && !self.inner.info().fell_back();
     }
 
     /// Notes the colours of the picture of packet `index`, which is about to be
@@ -2626,13 +2633,16 @@ impl Decoding {
         let Some((colors, packet)) = self.colors.as_mut().zip(video.packets.get(index)) else {
             return;
         };
+        if index == self.first {
+            self.color = video.initial_color();
+        }
         if packet.keyframe {
             // Decoding reports a sample that can't be read.
             let start = video.read_start(source, index).unwrap_or_default();
-            self.color = start.color.or(self.color);
+            self.color = video.color_after(&start, self.color);
         }
-        if let Some(color) = self.color.filter(|_| packet.presented) {
-            colors.insert(packet.pts, color);
+        if packet.presented {
+            colors.insert(packet.pts, self.color);
         }
     }
 
@@ -2670,8 +2680,12 @@ impl Decoding {
         };
         let stated = (self.colors.as_ref().zip(frame.pts)).and_then(|(all, pts)| all.get(&pts));
         if let Some(color) = stated {
-            frame.color.matrix = color.matrix;
-            frame.color.full_range = color.full_range.or(frame.color.full_range);
+            if !self.states || frame.color.matrix.is_none() {
+                frame.color.matrix = color.matrix;
+            }
+            if !self.states || frame.color.full_range.is_none() {
+                frame.color.full_range = color.full_range.or(frame.color.full_range);
+            }
         }
         let (width, height, format) = (frame.width(), frame.height(), frame.format());
         // FFmpeg as the decoder names the new format but keeps writing the first.
