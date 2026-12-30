@@ -939,7 +939,7 @@ impl Output {
     }
 
     /// Moves the time of the next sample.
-    fn jump(&mut self, samples: i64, sink: &mut dyn Sink) -> Result<(), Error> {
+    pub(crate) fn jump(&mut self, samples: i64, sink: &mut dyn Sink) -> Result<(), Error> {
         let wanted = jump_in(self.at, samples, &self.wanted);
         self.at = self.at.saturating_add_signed(samples);
         if wanted != 0 {

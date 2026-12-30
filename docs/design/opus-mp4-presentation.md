@@ -32,8 +32,9 @@ change. No held-out measurement or performance run is part of this work.
 
 The supported edit planner is now the sole owner of the playback window.
 The additional `max(media_start, PreSkip)` clamp is removed. Absent edits
-still use the previous PreSkip behavior; unsupported edits still emit
-their existing warning. This change does not broaden the planner's edit
+still use the previous PreSkip behavior, and encodes place what follows at
+its own media time ([Opus audio](transcode.md#opus-audio)); unsupported edits
+still emit their existing warning. This change does not broaden the planner's edit
 support or alter any packet's decoder state.
 
 The former `opus_priming_samples_are_never_presented` test encoded that

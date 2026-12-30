@@ -12,8 +12,8 @@
 
 use core::ops::Range;
 use coreav_audio::{
-    Error, LimitKind, Limits, Options, OutputFormat, SampleFormat, SilenceSpan, Sink, Summary,
-    decode,
+    Error, Gaps, LimitKind, Limits, Options, OutputFormat, SampleFormat, SilenceSpan, Sink,
+    Summary, decode,
 };
 use coreav_isobmff::SliceSource;
 
@@ -308,6 +308,68 @@ fn opus_edits_own_presentation_and_missing_edits_keep_legacy_preskip() {
     assert_eq!(length(Some(&[(190, 0)])), 9120);
     assert_eq!(length(Some(&[(180, 312)])), 8640);
     assert_eq!(length(Some(&[(180, 100)])), 8640);
+}
+
+/// The samples written, the jump before the first of them, and the time from
+/// which samples are wanted.
+struct Late(usize, i64, u64);
+
+impl Sink for Late {
+    fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
+        Ok(())
+    }
+    fn write(&mut self, samples: &[u8]) -> Result<(), Error> {
+        self.0 += samples.len() / 2;
+        Ok(())
+    }
+    fn jump(&mut self, samples: i64) -> Result<(), Error> {
+        assert_eq!(self.0, 0);
+        self.1 += samples;
+        Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.2..u64::MAX
+    }
+}
+
+/// The pre-skip left out without an edit list to apply moves the time of the
+/// first sample, whatever happens in gaps, and in the output's samples.
+#[test]
+fn opus_without_an_edit_list_starts_after_its_preskip() {
+    let edit: &[(u64, i64)] = &[(180, 312)];
+    let ignored: &[(u64, i64)] = &[(180, 312), (180, 312)];
+    for (edits, pre_skip, late) in [
+        (None, 3840, 3840),
+        (None, 0, 0),
+        (Some(edit), 3840, 0),
+        (Some(ignored), 3840, 3840),
+    ] {
+        let file = opus_mp4(10, edits, pre_skip);
+        let kept = if edits == Some(edit) {
+            8640
+        } else {
+            9600 - late
+        };
+        for (sample_rate, scale) in [(None, 1), (Some(24_000), 2)] {
+            for gaps in [Gaps::Join, Gaps::Report, Gaps::Fill] {
+                // A cut can start before the first sample or after it.
+                for from in [0, 1000, 4800] {
+                    let options = Options {
+                        sample_rate,
+                        gaps,
+                        ..Options::default()
+                    };
+                    let mut sink = Late(0, 0, from as u64);
+                    let limits = Limits::default();
+                    decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+                    let (kept, late) = (kept / scale, late / scale);
+                    let left_out = (from - late).max(0);
+                    assert_eq!(sink.0 as i64, (kept - left_out).max(0));
+                    assert_eq!(sink.1, (late - from).max(0));
+                }
+            }
+        }
+    }
 }
 
 #[test]
