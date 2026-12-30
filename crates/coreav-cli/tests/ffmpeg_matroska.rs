@@ -318,6 +318,74 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
     }
 }
 
+/// A cut that copies packets in decode order ends without some of its last B
+/// pictures, so the frames it shows have a gap that its decode times lack.
+#[test]
+fn a_copy_of_a_cut_to_matroska_states_the_rate_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("cut-rate");
+    let [cut, mine, theirs] = ["cut.mp4", "mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
+    let read = |entries: &str, file: &Path| {
+        let mut probe = Command::new(&ffprobe);
+        probe.args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries]);
+        String::from_utf8(run(probe.arg(file))).unwrap()
+    };
+    // The last frame half a frame late, which no gap explains.
+    let off = "setts=pts='PTS+if(eq(N,17),1500,0)'";
+    for (rate, clock, frames, times, stated) in [
+        ("30", "15360", 18, "null", Some(33_333_333)),
+        ("24000/1001", "90000", 18, "null", Some(41_708_641)),
+        ("60", "1000", 18, "null", Some(16_666_666)),
+        ("240", "90000", 18, "null", Some(4_166_666)),
+        ("30", "90000", 18, off, None),
+        // In milliseconds, no frame is off the grid of a step this short.
+        ("500", "90000", 18, "null", None),
+    ] {
+        let name = format!("{rate}, {clock}, {times}");
+        let source = dir.join("in.mp4");
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=s=64x48:r={rate}"))
+            .args(["-frames:v", "40", "-enc_time_base", &format!("1/{clock}")])
+            .args(["-c:v", "libx264", "-x264-params"])
+            .args(["bframes=3:b-adapt=0:b-pyramid=none", "-bsf:v", times])
+            .args(["-video_track_timescale", clock])
+            .arg(&source));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&source)
+            .args(["-c", "copy", "-frames:v", &frames.to_string()])
+            .args(["-video_track_timescale", clock])
+            .arg(&cut));
+        let mut shown: Vec<i64> = read("packet=pts", &cut)
+            .lines()
+            .map(|pts| pts.trim_end_matches(',').parse().unwrap())
+            .collect();
+        shown.sort_unstable();
+        let steps: Vec<_> = shown.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let (least, most) = (steps.iter().min().unwrap(), steps.iter().max().unwrap());
+        assert!(2 * most > 3 * least, "{name}: {steps:?}");
+        success(core(&cut, &mine, &["-y", "-c", "copy"], &ffmpeg, true));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&cut)
+            .args(["-c", "copy"])
+            .arg(&theirs));
+        let bytes = std::fs::read(&mine).unwrap();
+        let limits = coreav_mkv::Limits::default();
+        let source = coreav_mkv::SliceSource::new(&bytes);
+        let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+        assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
+        let entries = match stated {
+            Some(_) => "stream=avg_frame_rate:packet=pts,duration",
+            None => "packet=pts",
+        };
+        assert_eq!(read(entries, &mine), read(entries, &theirs), "{name}");
+    }
+}
+
 /// A copy states the duration of evenly spaced frames, also where the source's
 /// clock can't hold it, and none for frames that are not evenly spaced.
 #[test]
@@ -327,12 +395,13 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     };
     let dir = scratch("rate");
     // Frames after a gap, one frame half a millisecond late, one frame shown
-    // late, a last frame twice as long, every other frame a tick late,
-    // half of the frames a tick longer, and a first frame decoded a millisecond
-    // early, as in copies of clips from Apple's encoder.
+    // late, two frames shown at once, a last frame twice as long, every other
+    // frame a tick late, half of the frames a tick longer, and a first frame
+    // decoded a millisecond early, as in copies of clips from Apple's encoder.
     let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
     let late = "setts=ts='TS+if(eq(N,10),45,0)'";
     let shown = "setts=pts='PTS+if(eq(N,10),900,0)'";
+    let twice = "setts=pts='PTS+if(eq(N,10),3000,0)'";
     let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
     let uneven = "setts=ts='TS+mod(N,2)'";
     let slower = "setts=ts='TS+min(N,15)'";
@@ -357,6 +426,7 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         ("30", "90000", 30, gap, "0", None),
         ("30", "90000", 30, late, "0", None),
         ("30", "90000", 30, shown, "0", None),
+        ("30", "90000", 30, twice, "0", None),
         ("30", "90000", 30, last, "0", Some(33_333_333)),
         ("30", "15360", 1, "null", "0", None),
     ] {

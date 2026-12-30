@@ -1179,7 +1179,9 @@ fn equal_step(times: &[i64]) -> Option<u64> {
 /// comes first, in a clock of any resolution, if every frame is in its place
 /// up to the clock's rounding; frames that don't keep to it and are even in
 /// milliseconds get that step. So do frames that are even only in
-/// milliseconds, and they keep their own durations where those differ. With a
+/// milliseconds, and they keep their own durations where those differ.
+/// Without a known rate, frames may be missing between the presentation times:
+/// a cut that copies packets ends without some of its last B pictures. With a
 /// known rate, no step below a millisecond is stated, which readers of a
 /// clock in milliseconds would round to nothing, and the last frame shown
 /// keeps its own duration, which ends the file. Without `average` only the
@@ -1243,10 +1245,17 @@ pub fn state_frame_duration<'a>(
     }
     let start = times.first().map_or(0, |start| i128::from(*start));
     let slack = (tick + 1_000_000).min(step / 2);
-    let presented = times.iter().zip(0..).all(|(time, n)| {
-        let place = length.checked_mul(n * num * SECOND);
-        place
-            .is_some_and(|place| (i128::from(*time) - start - place / (steps * den)).abs() <= slack)
+    let gaps = rate.is_none() && slack * 2 < step;
+    let mut next = 0;
+    let presented = times.iter().all(|time| {
+        let time = i128::from(*time) - start;
+        if gaps {
+            let steps = (time + slack).checked_mul(steps * den);
+            next = next.max(steps.map_or(0, |steps| steps / (length * num * SECOND)));
+        }
+        let place = length.checked_mul(next * num * SECOND);
+        next += 1;
+        place.is_some_and(|place| (time - place / (steps * den)).abs() <= slack)
     });
     let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
         return;
