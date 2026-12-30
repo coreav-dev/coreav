@@ -2579,6 +2579,12 @@ fn limits_of_larger_pictures<S: Source>(
     Ok((raised.max_decoded_bytes > limits.max_decoded_bytes).then_some(raised))
 }
 
+/// Whether a decoder states with each picture what its parameter sets do. FFmpeg
+/// names the colours of the first picture for all of them.
+fn states_colors(codec: Codec, decoder: &coreav_decode::DecoderInfo) -> bool {
+    codec == Codec::H264 && !decoder.fell_back()
+}
+
 /// The decoder of a whole stream, which may give more than its first limit
 /// of decoded bytes only as long as it gives at most a frame a packet.
 struct Decoding {
@@ -2597,7 +2603,7 @@ struct Decoding {
     color: ColorInfo,
     /// The packet that FFmpeg starts to decode at, where no other has stated any.
     first: usize,
-    /// Every H.264 decoder states what the parameter sets of a picture do.
+    /// As [`states_colors`] says.
     states: bool,
 }
 
@@ -2624,7 +2630,7 @@ impl Decoding {
         self.colors = Some(BTreeMap::new());
         self.color = video.initial_color();
         self.first = first;
-        self.states = video.stream.codec == Codec::H264;
+        self.states = states_colors(video.stream.codec, self.inner.info());
     }
 
     /// Notes the colours of the picture of packet `index`, which is about to be
@@ -3670,16 +3676,26 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn colours_that_a_decoder_states_come_before_those_read_from_the_file() {
+        use coreav_decode::BackendKind;
         let of = |matrix, range| ColorInfo {
             matrix: Some(matrix),
             full_range: Some(range),
             ..ColorInfo::default()
         };
-        for (states, expected) in [(true, of(1, true)), (false, of(6, true))] {
+        for (backend, codec, matrix) in [
+            (BackendKind::Native, Codec::H264, 1),
+            (BackendKind::Native, Codec::Hevc, 6),
+            (BackendKind::Fallback, Codec::H264, 6),
+        ] {
             let mut decoder = endless(Isolation::InProcess, 1);
+            let info = coreav_decode::DecoderInfo {
+                backend,
+                ..decoder.inner.info().clone()
+            };
             decoder.colors = Some(BTreeMap::from([(0, of(6, true))]));
-            decoder.states = states;
-            assert_eq!(decoder.receive().unwrap().unwrap().color, expected);
+            decoder.states = states_colors(codec, &info);
+            let frame = decoder.receive().ok().unwrap().unwrap();
+            assert_eq!(frame.color, of(matrix, true));
         }
     }
 
