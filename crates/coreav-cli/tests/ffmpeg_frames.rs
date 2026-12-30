@@ -1426,6 +1426,7 @@ fn a_message_turns_pictures_once_whichever_decoder_runs() {
                     .arg(&f.input)
                     .args(arguments)
                     .arg(f.dir.join(output))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg())
                     .env("COREAV_X264", f.dir.join("no-x264-program"))
                     .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
@@ -1464,6 +1465,7 @@ fn a_message_turns_pictures_once_whichever_decoder_runs() {
                     .arg(&f.input)
                     .arg("-o")
                     .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
             );
         }
@@ -1522,6 +1524,7 @@ fn a_hidden_h265_message_turns_the_thumbnail_whichever_decoder_runs() {
             .arg(&cut)
             .arg("-o")
             .arg(f.dir.join("thumbnail.png"))
+            .env_remove("COREAV_STRICT_SAFE")
             .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
     );
     let ours = f.fields("thumbnail.png");
@@ -1564,6 +1567,7 @@ fn a_matrix_turns_an_encode_once_whichever_decoder_runs() {
                     .arg(&input)
                     .args(["-c:v", "libx264", "-crf", "1"])
                     .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg())
                     .env("COREAV_X264", f.dir.join("no-x264-program"))
                     .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
@@ -1612,6 +1616,7 @@ fn a_message_swaps_the_pixel_shape_whichever_decoder_runs() {
                     .arg(&f.input)
                     .args(["-c:v", "libx264"])
                     .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg())
                     .env("COREAV_X264", f.dir.join("no-x264-program"))
                     .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
@@ -1632,6 +1637,7 @@ fn a_message_swaps_the_pixel_shape_whichever_decoder_runs() {
                 .arg(&f.input)
                 .arg("-o")
                 .arg(&image)
+                .env_remove("COREAV_STRICT_SAFE")
                 .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
         );
         let stream = f.fields("thumbnail.png")["streams"][0].clone();
