@@ -286,7 +286,7 @@ fn state_rate(
     time_base: Rational,
     (frames, seconds): (u64, u64),
 ) {
-    let (Ok(frames @ 1..), Ok(seconds)) = (u32::try_from(frames), u32::try_from(seconds)) else {
+    let (Ok(frames), Ok(seconds)) = (u32::try_from(frames), u32::try_from(seconds)) else {
         return;
     };
     let timed = packets.iter_mut().map(|packet| {
@@ -294,9 +294,7 @@ fn state_rate(
         (packet, time)
     });
     let rate = Some((frames, seconds));
-    coreav_isobmff_write::mkv_output::state_frame_duration(track, time_base, rate, timed);
-    let frame = u64::from(seconds) * 1_000_000_000 / u64::from(frames);
-    track.default_duration_ns = track.default_duration_ns.filter(|step| *step == frame);
+    coreav_isobmff_write::mkv_output::state_frame_duration(track, time_base, rate, false, timed);
 }
 
 /// Moves `pictures` to the nearest frames of the rate `num / den`, and says
@@ -1083,14 +1081,17 @@ mod tests {
             state_rate(&mut track, &mut packets, time_base, rate);
             (
                 track.default_duration_ns,
-                packets.last().unwrap().duration_ns,
+                packets.map(|packet| packet.duration_ns.unwrap()),
             )
         };
         let even = [0, 42, 83, 125];
         // The last picture keeps its own duration, where the file ends.
         assert_eq!(
             stated((24_000, 1001), even),
-            (Some(41_708_333), Some(42_000_000))
+            (
+                Some(41_708_333),
+                [41_708_333, 41_708_333, 41_708_333, 42_000_000]
+            )
         );
         for (rate, times) in [
             ((25, 1), even),
@@ -1098,7 +1099,7 @@ mod tests {
             ((u64::MAX, 1), even),
             ((24, 1), [0, 500, 1000, 1500]),
         ] {
-            assert_eq!(stated(rate, times), (None, Some(42_000_000)));
+            assert_eq!(stated(rate, times), (None, [42_000_000; 4]));
         }
     }
 

@@ -469,6 +469,20 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
             Some(41_708_333),
         ),
         (kept, "in.mkv", "30", "1000", 8, "null", Some(33_333_333)),
+        (kept, "in.mp4", "120", "1000", 30, "null", Some(8_333_333)),
+        (
+            kept,
+            "in.mov",
+            "24000/1001",
+            "600",
+            60,
+            "null",
+            Some(41_708_333),
+        ),
+        // The rate found is 800/27, and the frames are 20 or 21 ticks apart.
+        (kept, "in.mov", "59/2", "600", 4, "null", Some(34_188_034)),
+        // Readers of a clock in milliseconds would take 833,333 ns for nothing.
+        (kept, "in.mp4", "1200", "90000", 2, "null", Some(1_000_000)),
         (kept, "in.mkv", "24", "1000", 30, last, Some(41_666_666)),
         // The rate found is 200, and the steps are equal in milliseconds.
         (kept, "in.mp4", "100", "15360", 4, "null", Some(10_000_000)),
@@ -496,6 +510,16 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
             Some(41_708_333),
         ),
         (ffv1_kept, "in.mp4", "30", "90000", 30, gap, None),
+        // The rate found is 240000/10009, which the frames don't keep to.
+        (
+            ffv1_kept,
+            "fragments.mp4",
+            "2398/100",
+            "1000",
+            240,
+            "null",
+            None,
+        ),
         // The frames are 13 frames of the rate found apart.
         (ffv1, "in.mov", "59/2", "1000", 3, slides, None),
     ] {
@@ -512,6 +536,10 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
             .args(["-frames:v", &frames.to_string(), "-bsf:v", times])
             .args(["-enc_time_base", &ticks, "-c:v", "libx264", "-bf", "0"])
             .args(["-video_track_timescale", clock])
+            .args(match file {
+                "fragments.mp4" => &["-movflags", "+frag_keyframe+empty_moov+delay_moov"][..],
+                _ => &[],
+            })
             .arg(&input));
         let [mine, theirs] = ["mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
         let _ = std::fs::remove_file(&mine);
@@ -536,7 +564,13 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
             Some(_) if clock == "1000" && file == "in.mp4" => {
                 "format=duration:stream=avg_frame_rate,r_frame_rate:packet=pts"
             }
+            Some(_) if rate == "1200" => "packet=pts",
+            // FFmpeg moves these frames by up to a tick, 1.7 ms.
+            Some(_) if clock == "600" => "stream=avg_frame_rate,r_frame_rate",
             Some(_) => "stream=avg_frame_rate,r_frame_rate:packet=pts",
+            // The packets' own durations give FFmpeg's rate, whose times are up
+            // to a millisecond off the source's.
+            None if file == "fragments.mp4" => "stream=avg_frame_rate,r_frame_rate",
             None => "packet=pts",
         };
         let [mine, theirs] = [&mine, &theirs].map(|file| {

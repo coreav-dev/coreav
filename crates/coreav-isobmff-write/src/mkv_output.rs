@@ -1177,11 +1177,14 @@ fn equal_step(times: &[i64]) -> Option<u64> {
 /// milliseconds, and they keep their own durations where those differ. With a
 /// known rate, no step below a millisecond is stated, which readers of a
 /// clock in milliseconds would round to nothing, and the last frame shown
-/// keeps its own duration, which ends the file.
+/// keeps its own duration, which ends the file. Without `average` only the
+/// known rate is stated. A track that states no duration leaves its packets'
+/// as they are.
 pub fn state_frame_duration<'a>(
     track: &mut Track,
     time_base: Rational,
     rate: Option<(u32, u32)>,
+    average: bool,
     packets: impl IntoIterator<Item = (&'a mut Packet, i64)>,
 ) {
     const SECOND: i128 = 1_000_000_000;
@@ -1191,7 +1194,10 @@ pub fn state_frame_duration<'a>(
     let mut packets: Vec<_> = packets.into_iter().collect();
     let mut times: Vec<_> = packets.iter().map(|(packet, _)| packet.pts_ns).collect();
     times.sort_unstable();
-    let equal = equal_step(&times);
+    let frame = rate
+        .filter(|(frames, _)| *frames > 0)
+        .map(|(frames, seconds)| u64::from(seconds) * 1_000_000_000 / u64::from(frames));
+    let equal = equal_step(&times).filter(|step| average || Some(*step) == frame);
     track.default_duration_ns = equal;
     let (num, den) = (time_base.num, i128::from(time_base.den));
     let ticks = |ns: i64| (i128::from(ns) * den + num * SECOND / 2).div_euclid(num * SECOND);
@@ -1220,7 +1226,7 @@ pub fn state_frame_duration<'a>(
     let mut averaged = averaged
         .filter(|(length, steps)| *steps > 0 && (*length >= 10 * steps || length % steps == 0));
     let known = known.filter(even);
-    let average = times.len() > 1 && (rate.is_none() || equal.is_none());
+    let average = average && times.len() > 1 && (rate.is_none() || equal.is_none());
     let averaged = || averaged.find(even).filter(|_| average);
     let Some((length, steps)) = known.or_else(averaged) else {
         return;
@@ -1293,7 +1299,7 @@ fn output_pts(value: i64, delay: u64) -> Result<i64, Error> {
 impl InputTrack {
     fn state_frame_duration(&mut self, rate: Option<(u32, u32)>) {
         let packets = self.packets.iter_mut().map(|s| (&mut s.packet, s.dts_ns));
-        state_frame_duration(&mut self.header, self.time_base, rate, packets);
+        state_frame_duration(&mut self.header, self.time_base, rate, true, packets);
     }
 
     fn presentation_ns(&self, value: i64) -> Result<i64, Error> {
