@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use coreav_decode::picture_pool::Pool;
@@ -19,6 +20,7 @@ use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
 use super::args::{Command, Muxer, VideoEncoder};
 use super::in_order::InOrder;
 use super::pacing::{Pacer, Window, Writes};
+use super::writer::{Clock, Writer};
 use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
 use crate::ffprobe::{
@@ -713,7 +715,7 @@ pub(super) fn write(
     strict_safe: StrictSafe,
     capture: Option<&Path>,
 ) -> Result<serde_json::Value, Stop> {
-    let mut started = false;
+    let started = Arc::new(AtomicBool::new(false));
     let result = decode(
         command,
         stream,
@@ -721,10 +723,10 @@ pub(super) fn write(
         report,
         strict_safe,
         capture,
-        &mut started,
+        &started,
     );
     if command.muxer == Muxer::Image2Pipe {
-        return pipe_result(started, result);
+        return pipe_result(started.load(Ordering::Relaxed), result);
     }
     result
 }
@@ -789,7 +791,7 @@ fn decode(
     report: &Report,
     strict_safe: StrictSafe,
     capture: Option<&Path>,
-    started: &mut bool,
+    started: &Arc<AtomicBool>,
 ) -> Result<serde_json::Value, Stop> {
     #[cfg(not(feature = "input-capture"))]
     if capture.is_some() {
@@ -981,6 +983,12 @@ fn decode(
         .cut(&mut source, decoder, None, go_on)
         .map_err(failed)?;
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
+    #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
+    let mut output = Output::new(command, started);
+    #[cfg(feature = "input-capture")]
+    {
+        output.capture = capture.map(super::image_capture::Recorder::new);
+    }
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -1006,17 +1014,9 @@ fn decode(
         ),
         pictures: Arc::default(),
         times: VecDeque::new(),
-        written: None,
-        count: 0,
-        header: None,
+        output: writer(output, writes_apart(command, capture.is_some())),
         shape: None,
         input_shape: None,
-        continuous: None,
-        started,
-        held: Vec::new(),
-        waited: Duration::ZERO,
-        #[cfg(feature = "input-capture")]
-        capture: capture.map(super::image_capture::Recorder::new),
     };
     if let Err(stop) = give_frames(&video, &mut source, &mut decoder, &options, &mut run) {
         let written = run.write_images(true);
@@ -1025,8 +1025,10 @@ fn decode(
     }
     drop(decoder);
     run.finish()?;
+    let written = checked(run.output.output())?;
     if command.muxer != Muxer::Image2 {
-        let empty = run.continuous.is_none() || (from.unsure.is_some() && run.choice.count == 0);
+        let empty =
+            written.continuous.is_none() || (from.unsure.is_some() && run.choice.count == 0);
         if command.muxer == Muxer::Yuv4mpeg && empty {
             return Err(unsupported("YUV4MPEG output without a selected frame"));
         }
@@ -1034,9 +1036,9 @@ fn decode(
             return Err(unsupported("image2pipe output without an image"));
         }
         if command.muxer == Muxer::Image2Pipe {
-            run.start()?;
+            written.start()?;
         }
-        let output = match run.continuous.take() {
+        let output = match written.continuous.take() {
             Some(output) => output,
             None => Continuous::open(command)?,
         };
@@ -1045,7 +1047,7 @@ fn decode(
     command.reported.add(&backends);
     let summary = serde_json::json!({"frames": run.choice.count});
     #[cfg(feature = "input-capture")]
-    if let Some(capture) = run.capture.take() {
+    if let Some(capture) = written.capture.take() {
         capture.finish()?;
         return Ok(serde_json::json!({"frames": run.choice.count, "image_capture_stream": stream}));
     }
@@ -1546,20 +1548,30 @@ struct Run<'a> {
     pictures: Arc<Pool>,
     /// How often to write each of `images`.
     times: VecDeque<u64>,
-    /// The image written last, which may be written again.
-    written: Option<Encoded>,
-    /// How many images are written. `choice` also counts those that wait.
-    count: u64,
-    header: Option<String>,
+    output: Writer<Output, Repeated, Stop>,
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
+}
+
+/// An image to write, or none for the one written last, and how often.
+type Repeated = (Option<Encoded>, u64);
+
+/// Where the images go.
+struct Output {
+    command: Command,
+    /// The image written last, which may be written again.
+    written: Option<Encoded>,
+    /// How many images are written.
+    count: u64,
+    header: Option<String>,
     continuous: Option<Continuous>,
-    started: &'a mut bool,
+    /// Whether an image pipe got its first byte.
+    started: Arc<AtomicBool>,
     /// The first images of a pipe, up to [`HELD_IMAGES`], as long as FFmpeg can
     /// still take over.
     held: Vec<u8>,
-    /// How long writing the output took.
-    waited: Duration,
+    /// How long writes to one file or pipe took.
+    clock: Arc<Clock>,
     #[cfg(feature = "input-capture")]
     capture: Option<super::image_capture::Recorder>,
 }
@@ -1586,19 +1598,27 @@ impl Run<'_> {
 
     /// `result`, but no refusal once output is written: FFmpeg must not
     /// start the command again.
-    fn kept_from_ffmpeg(&self, result: Result<(), Stop>) -> Result<(), Stop> {
-        let written = if self.command.muxer == Muxer::Image2Pipe {
-            *self.started
-        } else {
-            self.count > 0
+    fn kept_from_ffmpeg(&mut self, result: Result<(), Stop>) -> Result<(), Stop> {
+        let written = |output: &mut Output| {
+            if output.command.muxer == Muxer::Image2Pipe {
+                output.started.load(Ordering::Relaxed)
+            } else {
+                output.count > 0
+            }
         };
         match result {
-            Err(Stop::Refused(Refusal::NotNative(reason))) if written => Err(refused_late(reason)),
+            Err(Stop::Refused(Refusal::NotNative(reason)))
+                if self.output.output().is_none_or(written) =>
+            {
+                Err(refused_late(reason))
+            }
             result => result,
         }
     }
 
     fn take_frame(&mut self, frame: Frame) -> Result<(), Stop> {
+        let written = self.output.check();
+        self.unless_failed(written)?;
         if self.complete() {
             return Ok(());
         }
@@ -1632,8 +1652,9 @@ impl Run<'_> {
             if let Some(Last::Decoded(frame)) = self.last.take() {
                 self.prepare(frame)?;
                 let mut output = Continuous::open(self.command)?;
-                output.write(self.header.take().unwrap_or_default().as_bytes())?;
-                self.continuous = Some(output);
+                let written = checked(self.output.output())?;
+                output.write(written.header.take().unwrap_or_default().as_bytes())?;
+                written.continuous = Some(output);
             }
         }
         let written = self.write_images(true);
@@ -1672,7 +1693,10 @@ impl Run<'_> {
             }
             Some(Last::Given) => match self.times.back_mut() {
                 Some(more) => *more = more.saturating_add(times),
-                None => self.write_again(times)?,
+                None => {
+                    let written = self.output.give((None, times));
+                    self.unless_failed(written)?;
+                }
             },
             None => return Ok(()),
         }
@@ -1681,14 +1705,21 @@ impl Run<'_> {
         self.write_images(false)
     }
 
-    /// Writes the images that are ready, or `all` that wait.
+    /// Gives the images that are ready to the output, or writes `all` that
+    /// wait.
     fn write_images(&mut self, all: bool) -> Result<(), Stop> {
-        while self.write_first(all)? {}
+        // An image made on this thread waits in no other place.
+        let here = self.images.runs_here();
+        while (all || here || self.output.has_room()) && self.write_first(all)? {}
+        if all {
+            let written = self.output.settle();
+            return self.unless_failed(written);
+        }
         Ok(())
     }
 
-    /// Writes the first image that waits, if any, or without `wait` if it is
-    /// ready. After an error none waits.
+    /// Gives the first image that waits to the output, if any, or without
+    /// `wait` if it is ready. After an error none waits.
     fn write_first(&mut self, wait: bool) -> Result<bool, Stop> {
         let Some(image) = self.images.take(wait) else {
             return Ok(false);
@@ -1697,29 +1728,17 @@ impl Run<'_> {
         let failed = || Failure::Invalid("an image thread failed");
         let written = image
             .unwrap_or_else(|| Err(Stop::Failed(WriteFailure::Rejected(failed()))))
-            .and_then(|image| {
-                self.written = Some(image);
-                self.write_again(times)
-            });
-        if let Err(stop) = written {
-            self.images.clear();
-            self.times.clear();
-            return Err(stop);
-        }
-        Ok(true)
+            .and_then(|image| self.output.give((Some(image), times)));
+        self.unless_failed(written).map(|()| true)
     }
 
-    /// Writes the image written last `times` times.
-    fn write_again(&mut self, times: u64) -> Result<(), Stop> {
-        let Some(image) = self.written.take() else {
-            return Ok(());
-        };
-        for _ in 0..times {
-            self.write_image(&image)?;
-            self.count += 1;
+    /// `written`, and after an error no image waits.
+    fn unless_failed(&mut self, written: Result<(), Stop>) -> Result<(), Stop> {
+        if written.is_err() {
+            self.images.clear();
+            self.times.clear();
         }
-        self.written = Some(image);
-        Ok(())
+        written
     }
 
     /// Checks `frame` and says what its image holds, before any of the work
@@ -1862,11 +1881,13 @@ impl Run<'_> {
             ))));
         }
         if self.shape.is_none() && self.command.muxer == Muxer::Yuv4mpeg {
-            self.header = Some(self.y4m(shape, &frame.color)?);
+            let header = self.y4m(shape, &frame.color)?;
+            // It still is here: no image was given to it.
+            checked(self.output.output())?.header = Some(header);
         }
         self.shape = Some(shape);
         #[cfg(feature = "input-capture")]
-        if let Some(capture) = &mut self.capture {
+        if let Some(capture) = self.output.output().and_then(|o| o.capture.as_mut()) {
             let (pts, time) = frame
                 .pts
                 .and_then(|pts| Some((pts, self.choice.times.get(&pts)?.front()?.shown)))
@@ -1881,80 +1902,6 @@ impl Run<'_> {
             )?;
         }
         Ok(image)
-    }
-
-    fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
-        if self.command.muxer == Muxer::Image2 {
-            let path = if self.command.frames.update {
-                PathBuf::from(&self.command.output)
-            } else if let Some(pattern) = Pattern::parse(&self.command.output) {
-                PathBuf::from(
-                    pattern.name(
-                        usize::try_from(self.count + 1)
-                            .map_err(|_| unsupported("too many image files"))?,
-                    ),
-                )
-            } else if self.count == 0 {
-                PathBuf::from(&self.command.output)
-            } else {
-                return Err(Refusal::Usage(
-                    "An image sequence needs a %d pattern, -update 1 or -frames:v 1.".into(),
-                )
-                .into());
-            };
-            let force = if self.command.frames.update && self.count != 0 {
-                if let Some(why) = output::refuse(Path::new(&self.command.input), &path, true) {
-                    return Err(Refusal::Usage(why).into());
-                }
-                true
-            } else {
-                check_placed_output(self.command, &path)?
-            };
-            output::to_file(&path, force, |out| {
-                image.write(|chunk| out.write_all(chunk).map_err(|e| WriteFailure::output(&e)))
-            })?;
-            #[cfg(feature = "input-capture")]
-            if let Some(capture) = &mut self.capture {
-                capture.output(&path)?;
-            }
-        } else {
-            if self.command.muxer == Muxer::Image2Pipe && !*self.started {
-                let room = HELD_IMAGES.saturating_sub(self.held.len());
-                if image.len() <= room {
-                    return image.write(|chunk| {
-                        self.held.extend_from_slice(chunk);
-                        Ok(())
-                    });
-                }
-            }
-            let writing = Instant::now();
-            self.start()?;
-            if let Some(output) = &mut self.continuous {
-                if let Some(header) = self.header.take() {
-                    output.write(header.as_bytes())?;
-                }
-                if self.command.muxer == Muxer::Yuv4mpeg {
-                    output.write(b"FRAME\n")?;
-                }
-                image.write(|chunk| output.write(chunk))?;
-            }
-            self.waited = self.waited.saturating_add(writing.elapsed());
-        }
-        Ok(())
-    }
-
-    /// Opens the output and writes the images held back from it. From here on
-    /// FFmpeg can't take over.
-    fn start(&mut self) -> Result<(), Stop> {
-        if self.continuous.is_none() {
-            self.continuous = Some(Continuous::open(self.command)?);
-        }
-        *self.started = true;
-        let held = std::mem::take(&mut self.held);
-        match &mut self.continuous {
-            Some(output) if !held.is_empty() => output.write(&held),
-            _ => Ok(()),
-        }
     }
 
     fn y4m(
@@ -2120,6 +2067,13 @@ fn image_threads(command: &Command, encoder: VideoEncoder, captured: bool) -> us
         .or_else(|| std::thread::available_parallelism().ok().map(usize::from))
         .unwrap_or(1);
     if threads == 1 { 0 } else { threads.min(16) }
+}
+
+/// Whether a thread of its own writes the images: not when there is one image or
+/// one thread for all the work.
+fn writes_apart(command: &Command, captured: bool) -> bool {
+    let one = captured || command.frames.limit == Some(1) || one_thread(command);
+    !one && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
 }
 
 fn one_thread(command: &Command) -> bool {
@@ -2313,6 +2267,119 @@ fn write_samples<E>(
     Ok(())
 }
 
+impl Output {
+    fn new(command: &Command, started: &Arc<AtomicBool>) -> Self {
+        Self {
+            command: command.clone(),
+            written: None,
+            count: 0,
+            header: None,
+            continuous: None,
+            started: Arc::clone(started),
+            held: Vec::new(),
+            clock: Arc::default(),
+            #[cfg(feature = "input-capture")]
+            capture: None,
+        }
+    }
+
+    fn write(&mut self, (image, times): Repeated) -> Result<(), Stop> {
+        let last = self.written.take();
+        let Some(image) = image.or(last) else {
+            return Ok(());
+        };
+        for _ in 0..times {
+            self.write_image(&image)?;
+            self.count += 1;
+        }
+        self.written = Some(image);
+        Ok(())
+    }
+
+    fn write_image(&mut self, image: &Encoded) -> Result<(), Stop> {
+        if self.command.muxer == Muxer::Image2 {
+            let path = if self.command.frames.update {
+                PathBuf::from(&self.command.output)
+            } else if let Some(pattern) = Pattern::parse(&self.command.output) {
+                PathBuf::from(
+                    pattern.name(
+                        usize::try_from(self.count + 1)
+                            .map_err(|_| unsupported("too many image files"))?,
+                    ),
+                )
+            } else if self.count == 0 {
+                PathBuf::from(&self.command.output)
+            } else {
+                return Err(Refusal::Usage(
+                    "An image sequence needs a %d pattern, -update 1 or -frames:v 1.".into(),
+                )
+                .into());
+            };
+            let force = if self.command.frames.update && self.count != 0 {
+                if let Some(why) = output::refuse(Path::new(&self.command.input), &path, true) {
+                    return Err(Refusal::Usage(why).into());
+                }
+                true
+            } else {
+                check_placed_output(&self.command, &path)?
+            };
+            output::to_file(&path, force, |out| {
+                image.write(|chunk| out.write_all(chunk).map_err(|e| WriteFailure::output(&e)))
+            })?;
+            #[cfg(feature = "input-capture")]
+            if let Some(capture) = &mut self.capture {
+                capture.output(&path)?;
+            }
+        } else {
+            if self.command.muxer == Muxer::Image2Pipe && !self.started.load(Ordering::Relaxed) {
+                let room = HELD_IMAGES.saturating_sub(self.held.len());
+                if image.len() <= room {
+                    return image.write(|chunk| {
+                        self.held.extend_from_slice(chunk);
+                        Ok(())
+                    });
+                }
+            }
+            let clock = Arc::clone(&self.clock);
+            clock.during(|| self.write_on(image))?;
+        }
+        Ok(())
+    }
+
+    fn write_on(&mut self, image: &Encoded) -> Result<(), Stop> {
+        self.start()?;
+        if let Some(output) = &mut self.continuous {
+            if let Some(header) = self.header.take() {
+                output.write(header.as_bytes())?;
+            }
+            if self.command.muxer == Muxer::Yuv4mpeg {
+                output.write(b"FRAME\n")?;
+            }
+            image.write(|chunk| output.write(chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Opens the output and writes the images held back from it. From here on
+    /// FFmpeg can't take over.
+    fn start(&mut self) -> Result<(), Stop> {
+        if self.continuous.is_none() {
+            self.continuous = Some(Continuous::open(&self.command)?);
+        }
+        self.started.store(true, Ordering::Relaxed);
+        let held = std::mem::take(&mut self.held);
+        match &mut self.continuous {
+            Some(output) if !held.is_empty() => output.write(&held),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn writer(output: Output, apart: bool) -> Writer<Output, Repeated, Stop> {
+    let clock = Arc::clone(&output.clock);
+    Writer::new(output, Output::write, apart, clock)
+}
+
 struct Continuous {
     writer: Option<Sink>,
     temporary: PathBuf,
@@ -2373,11 +2440,11 @@ impl Decoding {
     fn give(&mut self, run: &mut Run<'_>, frame: Frame) -> Result<(), Stop> {
         let (mut frame, mut taken) = (Some(frame), Ok(()));
         self.inner.hold(&mut || {
-            let before = run.waited;
+            let before = run.output.waited();
             if let Some(frame) = frame.take() {
                 taken = run.take(frame);
             }
-            run.waited.saturating_sub(before)
+            run.output.waited().saturating_sub(before)
         });
         taken
     }
@@ -2696,7 +2763,6 @@ mod tests {
             #[cfg(feature = "input-capture")]
             shown: Rational::from_int(0),
         };
-        let mut started = false;
         let mut run = Run {
             command: &command,
             stream: &stream,
@@ -2720,17 +2786,9 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            written: None,
-            count: 0,
-            header: None,
+            output: writer(Output::new(&command, &Arc::default()), false),
             shape: Some(original_shape),
             input_shape: Some(original_shape),
-            continuous: None,
-            started: &mut started,
-            held: Vec::new(),
-            waited: Duration::ZERO,
-            #[cfg(feature = "input-capture")]
-            capture: None,
         };
         let mut frame = Frame {
             pts: Some(0),
@@ -2740,7 +2798,7 @@ mod tests {
         assert!(run.take(frame.clone()).is_ok());
         assert_eq!(run.choice.count, 3);
         assert_eq!(run.input_shape, Some(original_shape));
-        assert!(run.continuous.is_none());
+        assert!(run.output.output().unwrap().continuous.is_none());
         frame.pts = Some(1);
         assert!(
             matches!(run.take(frame), Err(Stop::Failed(WriteFailure::Rejected(Failure::VideoDecode(error)))) if error.kind == coreav_decode::ErrorKind::InvalidData)
@@ -2761,7 +2819,6 @@ mod tests {
         let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
         let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
         let rate = Rational::from_int(5);
-        let mut started = false;
         let mut run = Run {
             command: &command,
             stream: &stream,
@@ -2785,17 +2842,9 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            written: None,
-            count: 0,
-            header: None,
+            output: writer(Output::new(&command, &Arc::default()), false),
             shape: None,
             input_shape: None,
-            continuous: None,
-            started: &mut started,
-            held: Vec::new(),
-            waited: Duration::ZERO,
-            #[cfg(feature = "input-capture")]
-            capture: None,
         };
         work(&mut run)
     }
@@ -2858,16 +2907,11 @@ mod tests {
                 Image::encoded(image)
             };
             run.images = InOrder::new(slow, 1, u64::MAX);
-            run.continuous = Some(Continuous {
-                writer: Some(Sink::Stdout(BufWriter::new(Box::new(std::io::sink())))),
-                temporary: PathBuf::new(),
-                path: PathBuf::new(),
-                force: false,
-            });
+            run.output.output().unwrap().continuous = Some(to_reader(std::io::sink()));
             assert!(give(run, Some(1)).is_ok());
-            assert_eq!(run.count, 0);
+            assert_eq!(run.output.output().unwrap().count, 0);
             assert!(matches!(give(run, Some(3)), Err(Stop::Failed(_))));
-            assert_eq!(run.count, 1);
+            assert_eq!(run.output.output().unwrap().count, 1);
         });
     }
 
@@ -3144,6 +3188,15 @@ mod tests {
         }
     }
 
+    fn to_reader(reader: impl Write + Send + 'static) -> Continuous {
+        Continuous {
+            writer: Some(Sink::Stdout(BufWriter::new(Box::new(reader)))),
+            temporary: PathBuf::new(),
+            path: PathBuf::new(),
+            force: false,
+        }
+    }
+
     /// Runs `work` on a run of `args` that writes the frame of timestamp 1 to
     /// a slow reader.
     #[allow(clippy::unwrap_used)]
@@ -3159,7 +3212,8 @@ mod tests {
             #[cfg(feature = "input-capture")]
             shown: Rational::from_int(0),
         };
-        let mut started = false;
+        let mut output = Output::new(&command, &Arc::default());
+        output.continuous = Some(to_reader(SlowReader(SLOW)));
         let mut run = Run {
             command: &command,
             stream: &stream,
@@ -3183,22 +3237,9 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            written: None,
-            count: 0,
-            header: None,
+            output: writer(output, false),
             shape: None,
             input_shape: None,
-            continuous: Some(Continuous {
-                writer: Some(Sink::Stdout(BufWriter::new(Box::new(SlowReader(SLOW))))),
-                temporary: PathBuf::new(),
-                path: PathBuf::new(),
-                force: false,
-            }),
-            started: &mut started,
-            held: Vec::new(),
-            waited: Duration::ZERO,
-            #[cfg(feature = "input-capture")]
-            capture: None,
         };
         work(&mut run)
     }
@@ -3221,7 +3262,7 @@ mod tests {
         decoder.inner = Box::new(Held(Endless(info), sender));
         piped(args, encoder, |run| {
             // The next image writes them.
-            run.held = vec![0; HELD_IMAGES];
+            run.output.output().unwrap().held = vec![0; HELD_IMAGES];
             for pts in 0..2 {
                 let frame = picture(pts, PixelFormat::Rgb24);
                 assert!(decoder.give(run, frame).is_ok());
@@ -3283,8 +3324,8 @@ mod tests {
             let mut decoder = Decoding::new(decoder, video.packets.len(), u64::MAX);
             let args = "-i in.mp4 -c:v bmp -f image2pipe -";
             piped(args, VideoEncoder::Bmp, |run| {
-                run.held = vec![0; HELD_IMAGES];
-                if let Some(output) = &mut run.continuous {
+                run.output.output().unwrap().held = vec![0; HELD_IMAGES];
+                if let Some(output) = &mut run.output.output().unwrap().continuous {
                     let reader = SlowReader(Duration::from_millis(300));
                     output.writer = Some(Sink::Stdout(BufWriter::new(Box::new(reader))));
                 }
@@ -3300,7 +3341,11 @@ mod tests {
                 let given = give_frames(&video, &mut source, &mut decoder, &options, run);
                 assert!(given.is_ok(), "{name}");
                 assert_eq!(run.choice.count, 6, "{name}");
-                assert!(run.waited > limit * 6, "{name} {:?}", run.waited);
+                assert!(
+                    run.output.waited() > limit * 6,
+                    "{name} {:?}",
+                    run.output.waited()
+                );
             });
         }
     }
@@ -3374,7 +3419,8 @@ mod tests {
         let taken = |written| {
             piped(args, VideoEncoder::Bmp, |run| {
                 run.choice.count = 1;
-                *run.started = written;
+                let output = run.output.output().unwrap();
+                output.started.store(written, Ordering::Relaxed);
                 run.take(picture(1, deep))
             })
         };
@@ -3403,9 +3449,14 @@ mod tests {
         let args = "-i in.mp4 -c:v bmp -f image2pipe -";
         let after = |held| {
             piped(args, VideoEncoder::Bmp, |run| {
-                run.held = vec![0; held];
+                run.output.output().unwrap().held = vec![0; held];
                 assert!(run.take(picture(1, PixelFormat::Rgb24)).is_ok());
-                (*run.started, run.held.len() - held.min(run.held.len()))
+                let output = run.output.output().unwrap();
+                let left = output.held.len();
+                (
+                    output.started.load(Ordering::Relaxed),
+                    left - held.min(left),
+                )
             })
         };
         let image = 54 + 64 * 64 * 3;
