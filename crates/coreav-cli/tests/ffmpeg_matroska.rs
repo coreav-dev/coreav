@@ -597,6 +597,73 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     }
 }
 
+/// The last frame of AC-3, E-AC-3 and MP3 sound can hold samples after the end
+/// that the MP4 file states. A copy trims them, except where the oracle plays
+/// the whole frame.
+#[test]
+fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("sound-end");
+    let fragments = &["-movflags", "empty_moov", "-frag_duration", "200000"][..];
+    let no_edit = &["-use_editlist", "0"][..];
+    // The edit list then ends 1,000 samples before the last sample does.
+    let shorter = &["-use_editlist", "1"][..];
+    for (codec, seconds, args, samples) in [
+        ("ac3", "2", &[][..], 96_000),
+        ("ac3", "2", shorter, 95_000),
+        ("eac3", "2", &[], 96_000),
+        ("libmp3lame", "2", &[], 96_000),
+        ("ac3", "0.3", no_edit, 14_656),
+        ("libmp3lame", "0.3", no_edit, 15_505),
+        // The last of 32 frames is whole, the one before it short.
+        ("libmp3lame", "0.72098", no_edit, 36_864),
+        ("ac3", "0.01", no_edit, 736),
+        ("eac3", "0.01", no_edit, 1_536),
+        ("libmp3lame", "1", fragments, 49_536),
+        ("ac3", "0.3", &["-bsf:a", "setts=ts='TS+20000'"], 15_360),
+        // FFmpeg takes the delay of 744 samples off the end too.
+        ("ac3", "0.3", &["-bsf:a", "setts=ts='TS+1000'"], 14_656),
+    ] {
+        let name = format!("{codec}, {seconds}, {args:?}");
+        let [input, mine, theirs] = ["in.mp4", "mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("sine=r=48000:d={seconds}"))
+            .args(["-c:a", codec])
+            .args(args)
+            .arg(&input));
+        if args == shorter {
+            let mut bytes = std::fs::read(&input).unwrap();
+            let edit = bytes.windows(4).position(|kind| kind == b"elst").unwrap() + 12;
+            bytes[edit..edit + 4].copy_from_slice(&95_000u32.to_be_bytes());
+            std::fs::write(&input, bytes).unwrap();
+        }
+        let _ = std::fs::remove_file(&mine);
+        success(core(&input, &mine, &["-c", "copy"], &ffmpeg, true));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-c", "copy"])
+            .arg(&theirs));
+        let [mine, theirs] = [&mine, &theirs].map(|file| {
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(file)
+                .args(["-f", "s16le", "-"]))
+        });
+        assert_eq!(mine.len() / 2, samples, "{name}");
+        let trimmed = if samples == 14_656 && args != no_edit {
+            744
+        } else {
+            0
+        };
+        assert_eq!(theirs.len() / 2, samples - trimmed, "{name}");
+        assert!(mine.starts_with(&theirs), "{name}");
+    }
+}
+
 /// The tracks of an MP4 file that players start with follow the source's
 /// `FlagDefault`. Where no track of a kind has it, the first is one.
 #[test]

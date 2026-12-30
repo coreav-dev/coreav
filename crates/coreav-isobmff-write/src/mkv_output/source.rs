@@ -3,7 +3,8 @@ use super::{
     Packet, Rational, Source, SourceCover, Stored, Track, config, iso, ns, ns_u, origin_ticks,
     overflow, unsupported,
 };
-use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
+use crate::audio;
+use coreav_isobmff::{Allowlist, Codec, EditList, Limits, TrackKind};
 
 /// What stands in the place of a source stream.
 pub(super) struct Replaced {
@@ -174,7 +175,7 @@ pub(super) fn isobmff<S: Source>(
         let mut trim =
             u64::try_from(media).map_err(|_| unsupported("a negative media edit time"))?;
         if replacement.is_none()
-            && d.codec == coreav_isobmff::Codec::Opus
+            && d.codec == Codec::Opus
             && !preserve_opus_edit
             && t.edit_list == EditList::None
         {
@@ -200,8 +201,7 @@ pub(super) fn isobmff<S: Source>(
         });
         if replacement.is_none() && t.kind == TrackKind::Audio {
             let scale = u64::from(t.timescale);
-            if d.codec == coreav_isobmff::Codec::Opus && t.edit_list != EditList::None && scale != 0
-            {
+            if d.codec == Codec::Opus && t.edit_list != EditList::None && scale != 0 {
                 let samples = trim
                     .checked_mul(96_000)
                     .and_then(|v| v.checked_add(scale))
@@ -271,13 +271,12 @@ pub(super) fn isobmff<S: Source>(
             let dts = track.presentation_ns(p.dts)?;
             let sample_duration = ns_u(u64::from(p.duration), u64::from(t.timescale))?;
             let encoded_duration = match (d.aac_frame_length, d.configured_sample_rate) {
-                (Some(samples), Some(rate)) if d.codec == coreav_isobmff::Codec::Aac => {
+                (Some(samples), Some(rate)) if d.codec == Codec::Aac => {
                     ns_u(u64::from(samples), u64::from(rate))?
                 }
                 _ => sample_duration,
             };
-            let mut duration = if d.codec == coreav_isobmff::Codec::Aac && packets.peek().is_some()
-            {
+            let mut duration = if d.codec == Codec::Aac && packets.peek().is_some() {
                 encoded_duration
             } else {
                 sample_duration
@@ -313,7 +312,7 @@ pub(super) fn isobmff<S: Source>(
                 offset: p.offset,
             });
         }
-        if d.codec == coreav_isobmff::Codec::Opus {
+        if d.codec == Codec::Opus {
             for stored in &mut track.packets {
                 let mut bytes = [0u8; 2];
                 let size = usize::try_from(stored.packet.size.min(2)).map_err(|_| overflow())?;
@@ -336,6 +335,27 @@ pub(super) fn isobmff<S: Source>(
                 stored.packet.discard_padding_ns = (padding != 0).then_some(padding);
             }
         }
+        // A last sample duration below the frame's says where the sound ends.
+        // FFmpeg plays the whole frame of a file in fragments, of a single
+        // E-AC-3 frame, and of sound that starts later than the frame lasts.
+        let whole = movie.has_fragments() || d.codec == Codec::Eac3 && track.packets.len() == 1;
+        if let Some(stored) = track.packets.last_mut().filter(|_| !whole)
+            && let Some((samples, rate)) = last_frame(d.codec, stored, source)?
+        {
+            let scale = u64::from(t.timescale);
+            let packet = &mut stored.packet;
+            let padding = u64::try_from(packet.discard_padding_ns.unwrap_or(0)).unwrap_or(0);
+            let shown = packet.duration_ns.unwrap_or(0).saturating_sub(padding);
+            let late = t.rounded_presentation_offset(movie.timescale).unwrap_or(0);
+            if shown < ns_u(samples * scale / rate, scale)?
+                && u64::try_from(ns(late, scale)?).is_ok_and(|late| late < shown)
+            {
+                let coded = ns_u(samples, rate)?;
+                let padding = i64::try_from(coded.saturating_sub(shown));
+                packet.duration_ns = Some(coded);
+                packet.discard_padding_ns = Some(padding.map_err(|_| overflow())?);
+            }
+        }
         while track.packets.last().is_some_and(|s| {
             if t.kind == TrackKind::Video {
                 s.packet.invisible
@@ -349,6 +369,32 @@ pub(super) fn isobmff<S: Source>(
         tracks.push(track);
     }
     Ok(tracks)
+}
+
+/// The samples and the sample rate of the last frame of an AC-3, E-AC-3 or
+/// MP3 track, whose frames all decode to the same length.
+fn last_frame<S: Source>(
+    codec: Codec,
+    stored: &Stored,
+    source: &mut S,
+) -> Result<Option<(u64, u64)>, Error> {
+    if !matches!(codec, Codec::Ac3 | Codec::Eac3 | Codec::Mp3) || stored.packet.size > 1 << 16 {
+        return Ok(None);
+    }
+    let mut frame = vec![0; usize::try_from(stored.packet.size).map_err(|_| overflow())?];
+    source
+        .read_exact_at(stored.offset, &mut frame)
+        .map_err(iso)?;
+    Ok(match codec {
+        Codec::Ac3 => audio::dac3(&frame).map(|(_, rate, _)| (audio::AC3_FRAME.into(), rate)),
+        Codec::Eac3 => (audio::dec3(&frame).ok()).map(|(_, rate)| (audio::AC3_FRAME.into(), rate)),
+        _ => coreav_audio::mp3::Header::parse(&frame)
+            .ok()
+            .filter(|header| header.frame_bytes() == Some(frame.len()))
+            .map(|header| (header.samples() as u64, header.sample_rate)),
+    }
+    .map(|(samples, rate)| (samples, u64::from(rate)))
+    .filter(|(_, rate)| *rate > 0))
 }
 
 /// A cover picture as FFmpeg writes it, a track with one packet at 0.
