@@ -1041,6 +1041,7 @@ fn encode_and_mux<S: Source, W: Write>(
             encoders: &[],
             origin: Rational::from_int(0),
             unknown_shape: false,
+            frame_rate: None,
         };
         let encoded: Vec<_> = std::iter::once(presented.times.len())
             .chain(audio.as_ref().map(|audio| audio.samples.len()))
@@ -1316,6 +1317,7 @@ fn encode_and_mux<S: Source, W: Write>(
             origin: Rational::new(i128::from(clock.map_or(0, |c| c.origin_ns)), 1_000_000_000)
                 .unwrap_or(Rational::from_int(0)),
             unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
+            frame_rate: (options.rate_of(video.stream_index)).map(|rate| (rate.num, rate.den)),
         };
         let summary = match cadence {
             Some(cadence) => coreav_isobmff_write::mkv_output::write_output_with_video_cadence(

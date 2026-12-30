@@ -4197,6 +4197,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                     encoders: &[],
                     origin: *origin,
                     unknown_shape: false,
+                    frame_rate: None,
                 },
                 &Limits::default(),
                 &coreav_mkv::Limits::default(),

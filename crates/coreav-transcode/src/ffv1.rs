@@ -36,6 +36,9 @@ pub struct Options {
     /// The rate, a fraction, to whose nearest frames the pictures move. They
     /// keep their times without one, and where two would share a frame.
     pub rate: Option<(u64, u64)>,
+    /// The source's frame rate, a fraction, that gives the track's frame
+    /// duration where the pictures keep to it.
+    pub frame_rate: Option<(u64, u64)>,
     /// Refuses a source whose pictures keep their times.
     pub whole_frames: bool,
     /// The tags of the source's file, then those of its stream.
@@ -59,6 +62,7 @@ impl Default for Options {
             shape: PixelShape::File,
             start: None,
             rate: None,
+            frame_rate: None,
             whole_frames: false,
             tags: Default::default(),
             default: true,
@@ -708,10 +712,26 @@ pub fn transcode<S: Source, W: Write>(
         return Err(run.refused("decoder omitted presented frames"));
     }
     run.spool.flush().map_err(io)?;
-    let track = run
+    let mut track = run
         .track
         .take()
         .ok_or(Error::Unsupported("decoder returned no frames"))?;
+    let rate = (options.frame_rate)
+        .and_then(|(num, den)| Some((u32::try_from(num).ok()?, u32::try_from(den).ok()?)));
+    let timed = run.packets.iter_mut().map(|packet| {
+        let time = packet.pts_ns;
+        (packet, time)
+    });
+    coreav_isobmff_write::mkv_output::state_frame_duration(
+        &mut track,
+        video.time_base,
+        rate,
+        timed,
+    );
+    if let Some((frames, seconds)) = rate.filter(|(frames, _)| *frames > 0) {
+        let frame = u64::from(seconds) * 1_000_000_000 / u64::from(frames);
+        track.default_duration_ns = track.default_duration_ns.filter(|step| *step == frame);
+    }
     let last = run.packets.iter().max_by_key(|packet| packet.pts_ns);
     let shown_until = last.and_then(|packet| {
         let start = u64::try_from(packet.pts_ns).ok()?;
