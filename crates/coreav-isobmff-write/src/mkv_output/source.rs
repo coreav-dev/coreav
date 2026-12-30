@@ -66,6 +66,7 @@ pub(super) fn isobmff<S: Source>(
         return Err(unsupported("too many Matroska output tracks"));
     }
     let mut tracks = Vec::new();
+    // The walk is made once, and a walk that fails isn't repeated either.
     let mut scanned = None;
     let mut budget = coreav_isobmff::Budget::new(limits);
     for &index in selected {
@@ -96,12 +97,13 @@ pub(super) fn isobmff<S: Source>(
             ));
         }
         if t.kind == TrackKind::Video && t.matrix != coreav_isobmff::IDENTITY_MATRIX {
-            if scanned.is_none() {
-                scanned = Some(crate::scan::scan(source, limits).map_err(iso)?);
-            }
-            if scanned
+            let file = scanned
+                .get_or_insert_with(|| crate::scan::scan(source, limits))
                 .as_ref()
-                .and_then(|file| file.traks.get(t.stream_index))
+                .map_err(|error| iso(error.clone()))?;
+            if file
+                .traks
+                .get(t.stream_index)
                 .is_none_or(crate::scan::TrakScan::may_state_a_layout)
             {
                 return Err(unsupported(
@@ -164,13 +166,12 @@ pub(super) fn isobmff<S: Source>(
                 *colour = d.color;
                 *pose = config::pose(&t.display_matrix);
                 if d.other_boxes.contains(&FourCc(*b"fiel")) {
-                    if scanned.is_none() {
-                        scanned = match crate::scan::scan(source, limits) {
-                            Err(error @ coreav_isobmff::Error::Io(_)) => return Err(iso(error)),
-                            file => file.ok(),
-                        };
+                    let file = scanned.get_or_insert_with(|| crate::scan::scan(source, limits));
+                    if let Err(error @ coreav_isobmff::Error::Io(_)) = file {
+                        return Err(iso(error.clone()));
                     }
-                    let track = scanned.as_ref().and_then(|f| f.traks.get(t.stream_index));
+                    let track = file.as_ref().ok();
+                    let track = track.and_then(|file| file.traks.get(t.stream_index));
                     let fiel = match track {
                         Some(track) => track.fiel(source).map_err(iso)?,
                         None => None,
