@@ -1,17 +1,16 @@
 //! The time in which work finished nothing (`docs/design/transcode.md`,
 //! "Limits").
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::{Error, ErrorKind};
 
-/// How often the time that counts is added up.
+/// How often the time that counts is added up at least.
 const TICK: Duration = Duration::from_millis(100);
 
-/// The most that counts from one tick to the next. More has passed when this
-/// process did not run (stopped, or its container frozen).
+/// The most that is added at once. More has passed when this process did not
+/// run (stopped, or its container frozen).
 const LONGEST_TICK: Duration = Duration::from_secs(1);
 
 /// The time since a step of the output last finished something.
@@ -21,10 +20,17 @@ pub struct Progress(Arc<Clock>);
 #[derive(Debug)]
 struct Clock {
     patience: Duration,
-    /// Milliseconds that count since the last progress.
-    idle: AtomicU64,
-    /// Milliseconds that counted in all.
-    counted: AtomicU64,
+    time: Mutex<Time>,
+}
+
+#[derive(Debug)]
+struct Time {
+    /// What counts since the last progress.
+    idle: Duration,
+    /// What counted in all.
+    counted: Duration,
+    /// Until when the time is added up.
+    until: Instant,
 }
 
 impl Progress {
@@ -32,8 +38,11 @@ impl Progress {
     pub fn new(patience: Duration) -> std::io::Result<Self> {
         let clock = Arc::new(Clock {
             patience,
-            idle: AtomicU64::new(0),
-            counted: AtomicU64::new(0),
+            time: Mutex::new(Time {
+                idle: Duration::ZERO,
+                counted: Duration::ZERO,
+                until: Instant::now(),
+            }),
         });
         let counted = Arc::downgrade(&clock);
         std::thread::Builder::new()
@@ -44,25 +53,17 @@ impl Progress {
 
     /// Records that a step finished something.
     pub fn moved(&self) {
-        self.0.idle.store(0, Ordering::Relaxed);
+        self.0.time().idle = Duration::ZERO;
     }
 
     /// Leaves out the part of the time that `work` takes which it returns: that
     /// went to something else. Time that didn't count stays that way.
     pub fn leave_out(&self, work: impl FnOnce() -> Duration) {
-        let before = self.0.counted.load(Ordering::Relaxed);
-        let waited = u64::try_from(work().as_millis()).unwrap_or(u64::MAX);
-        let counted = self.0.counted.load(Ordering::Relaxed);
-        let waited = waited.min(counted.saturating_sub(before));
-        let mut idle = self.0.idle.load(Ordering::Relaxed);
-        while let Err(now) = self.0.idle.compare_exchange_weak(
-            idle,
-            idle.saturating_sub(waited),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            idle = now;
-        }
+        let before = self.0.time().counted;
+        let waited = work();
+        let mut time = self.0.time();
+        let waited = waited.min(time.counted.saturating_sub(before));
+        time.idle = time.idle.saturating_sub(waited);
     }
 
     /// How long nothing may finish.
@@ -80,8 +81,7 @@ impl Progress {
 
     /// How long nothing may finish from now on.
     pub fn left(&self) -> Duration {
-        let idle = Duration::from_millis(self.0.idle.load(Ordering::Relaxed));
-        self.0.patience.saturating_sub(idle)
+        self.0.patience.saturating_sub(self.0.time().idle)
     }
 }
 
@@ -96,24 +96,32 @@ impl Eq for Progress {}
 
 /// Adds up the time that counts until the clock's last owner is gone.
 fn count(clock: &Weak<Clock>) {
-    let mut before = Instant::now();
     loop {
         std::thread::sleep(TICK);
         let Some(clock) = clock.upgrade() else {
             return;
         };
-        let now = Instant::now();
-        clock.add(now.saturating_duration_since(before));
-        before = now;
+        drop(clock.time());
     }
 }
 
 impl Clock {
-    fn add(&self, passed: Duration) {
-        let counted = passed.min(LONGEST_TICK).as_millis();
-        let counted = u64::try_from(counted).unwrap_or(u64::MAX);
-        self.counted.fetch_add(counted, Ordering::Relaxed);
-        self.idle.fetch_add(counted, Ordering::Relaxed);
+    /// The time, added up until now.
+    fn time(&self) -> MutexGuard<'_, Time> {
+        let mut time = self.time.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let passed = now.saturating_duration_since(time.until);
+        time.until = now;
+        time.add(passed);
+        time
+    }
+}
+
+impl Time {
+    fn add(&mut self, passed: Duration) {
+        let counted = passed.min(LONGEST_TICK);
+        self.counted = self.counted.saturating_add(counted);
+        self.idle = self.idle.saturating_add(counted);
     }
 }
 
@@ -127,7 +135,7 @@ mod tests {
         let progress = Progress::new(Duration::from_secs(5)).unwrap();
         let seconds = |count| {
             for _ in 0..count {
-                progress.0.add(Duration::from_secs(1));
+                progress.0.time().add(Duration::from_secs(1));
             }
         };
         seconds(1);
@@ -141,7 +149,7 @@ mod tests {
         // Of two hours in which the process was stopped, a second counted.
         progress.leave_out(|| {
             let stopped = Duration::from_secs(7200);
-            progress.0.add(stopped);
+            progress.0.time().add(stopped);
             stopped
         });
         let left = progress.left();
@@ -151,9 +159,28 @@ mod tests {
     }
 
     #[test]
+    fn short_waits_are_left_out_whole() {
+        let started = Instant::now();
+        let progress = Progress::new(Duration::from_secs(60)).unwrap();
+        let mut waited = Duration::ZERO;
+        for _ in 0..20 {
+            progress.leave_out(|| {
+                let began = Instant::now();
+                std::thread::sleep(Duration::from_millis(30));
+                let took = began.elapsed();
+                waited += took;
+                took
+            });
+        }
+        let idle = progress.patience() - progress.left();
+        let worked = started.elapsed() - waited;
+        assert!(idle <= worked, "{idle:?} of {worked:?}");
+    }
+
+    #[test]
     fn time_in_which_the_process_does_not_run_counts_for_one_tick_at_most() {
         let progress = Progress::new(Duration::from_secs(5)).unwrap();
-        progress.0.add(Duration::from_secs(7200));
+        progress.0.time().add(Duration::from_secs(7200));
         assert!(progress.left() > Duration::from_secs(3));
     }
 }

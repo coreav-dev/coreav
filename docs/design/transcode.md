@@ -2575,11 +2575,12 @@ that sends frames of no packet, or bytes that complete nothing, gets no more
 time.
 
 Every wait asks the same clock (`coreav_decode::Progress`): encoder processes,
-sandboxed decoders, and FFV1 at each row. The clock adds at most a second for
-each tenth of a second it sleeps. So time in which `coreav` was stopped, its
-container frozen or the machine asleep doesn't count. Time spent waiting for
-whoever writes or reads a pipe doesn't count either: a write of audio to a pipe
-is progress once it has ended, however long it took (`progress::Piped`).
+sandboxed decoders, and FFV1 at each row. The clock adds up the
+time every tenth of a second and whenever something asks it, at most a second at
+once. So time in which `coreav` was stopped, its container frozen or the machine
+asleep doesn't count. Time spent waiting for whoever writes or reads a pipe
+doesn't count either, however short the wait: a write of audio to a pipe is
+progress once it has ended, however long it took (`progress::Piped`).
 
 The clock runs until the output is complete, also while the encoded streams are
 put together (`TimeLimit::while_writing`). Each write looks at it before it

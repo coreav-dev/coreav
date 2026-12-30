@@ -222,9 +222,11 @@ struct Followed {
 }
 
 impl Followed {
-    /// The decoder, with the time that is left now.
+    /// The decoder, with the time that is left now. A deadline that has come
+    /// stays where it is.
     fn ready(&mut self) -> &mut dyn Decoder {
-        if self.decoder.info().isolation == Isolation::InProcess {
+        let in_process = self.decoder.info().isolation == Isolation::InProcess;
+        if in_process && !self.progress.left().is_zero() {
             let end = end(&self.progress);
             let later = end.saturating_duration_since(self.end);
             self.decoder.hold(&mut || later);
