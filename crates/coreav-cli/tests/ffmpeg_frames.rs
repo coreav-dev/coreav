@@ -4466,22 +4466,32 @@ fn images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does() {
 }
 
 /// FFmpeg as the decoder keeps writing the first pixel format, whatever it
-/// says about a frame, so what follows can't be read.
+/// says about a frame, so what follows can't be read. Before the first image,
+/// samples of a high bit depth go to FFmpeg.
 #[test]
 #[cfg(all(
     feature = "ffmpeg-fallback",
-    not(any(feature = "native-vp9", feature = "libvpx"))
+    not(any(feature = "native-vp9", feature = "libvpx")),
+    not(any(feature = "native-av1", feature = "dav1d"))
 ))]
 fn a_new_pixel_format_ends_images_whichever_decoder_runs() {
     let Some(f) = fixture("image-formats") else {
         return;
     };
     let parts = [("64x48", "yuv444p"), ("96x64", "yuv420p")];
-    let input = joined(&f, "formats.webm", "libvpx-vp9", &parts);
-    for seek in ["0", "1.4"] {
+    let chroma = joined(&f, "formats.webm", "libvpx-vp9", &parts);
+    let parts = [("64x48", "yuv420p"), ("96x64", "yuv420p10le")];
+    let depth = joined(&f, "depths.mp4", "libsvtav1", &parts);
+    let cases = [
+        (&chroma, "0", 1),
+        (&chroma, "1.4", 1),
+        (&depth, "0", 1),
+        (&depth, "1.4", 4),
+    ];
+    for (input, seek, expected) in cases {
         let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
             .args(["ffmpeg", "-v", "error", "-y", "-i"])
-            .arg(&input)
+            .arg(input)
             .args(["-ss", seek])
             .arg(f.dir.join("%03d.bmp"))
             .env_remove("COREAV_STRICT_SAFE")
@@ -4496,11 +4506,11 @@ fn a_new_pixel_format_ends_images_whichever_decoder_runs() {
             }
             if started.elapsed() > Duration::from_secs(60) {
                 child.kill().unwrap();
-                panic!("{seek}: waits for a frame that doesn't come");
+                panic!("{input:?} {seek}: waits for a frame that doesn't come");
             }
             std::thread::sleep(Duration::from_millis(20));
         };
-        assert_eq!(status.code(), Some(1), "{seek}");
+        assert_eq!(status.code(), Some(expected), "{input:?} {seek}");
     }
 }
 

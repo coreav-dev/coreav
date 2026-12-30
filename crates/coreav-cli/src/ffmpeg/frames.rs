@@ -1026,11 +1026,8 @@ fn decode(
         #[cfg(feature = "input-capture")]
         capture: capture.map(super::image_capture::Recorder::new),
     };
-    if let Err(stop) = give_frames(&video, &mut source, &mut decoder, &options, &mut run) {
-        let written = run.write_images(true);
-        run.kept_from_ffmpeg(written)?;
-        return Err(stop);
-    }
+    let given = give_frames(&video, &mut source, &mut decoder, &options, &mut run);
+    run.after_images(given)?;
     drop(decoder);
     run.finish()?;
     if command.muxer != Muxer::Image2 {
@@ -2497,6 +2494,9 @@ impl Decoding {
         // FFmpeg as the decoder names the new format but keeps writing the first.
         let changed = self.format.replace(format).is_some_and(|old| old != format);
         if changed && self.inner.info().fell_back() {
+            if format.depth() > 8 {
+                return Err(unsupported("high-bit-depth colour image conversion"));
+            }
             return Err(decode_error(coreav_decode::Error::new(
                 coreav_decode::ErrorKind::InvalidData,
                 "video dimensions or pixel format changed",
