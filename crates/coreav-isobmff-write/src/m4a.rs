@@ -15,8 +15,8 @@ use crate::tables::Tables;
 use crate::{Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice};
 use core::ops::Range;
 use coreav_isobmff::{
-    Allowlist, Budget, Codec, EditList, Error, ItunesGapless, Limits, Movie, Parsed, Profile,
-    Rational, Source, Track, TrackKind, parse_box_header, probe,
+    Allowlist, Budget, Codec, EditList, Error, ItunesGapless, Limits, MAX_TAG_ROOTS, Movie, Parsed,
+    Profile, Rational, Source, Track, TrackKind, parse_box_header, probe,
 };
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -545,7 +545,7 @@ fn described<'m, S: Source>(
     let mut covers = Covers::default();
     let keep: BTreeSet<u64> = kept.offsets.iter().copied().collect();
     let mut gone: Vec<_> = movie.more_tag_boxes().into_iter().collect();
-    let mut whole = gone.is_empty();
+    let mut whole = gone.is_empty() && track.tag_boxes().len() < MAX_TAG_ROOTS;
     let movie_boxes = tags_without(
         None,
         movie.tag_boxes(),
@@ -574,7 +574,7 @@ fn described<'m, S: Source>(
         source,
         &mut retained,
         &mut Covers::default(),
-        &mut |_| {},
+        &mut |left_out| whole &= !left_out.is_metadata_box(),
     )?;
     if kept.all_metadata && !(whole && retained.copied_all()) {
         return uncopied();

@@ -1628,6 +1628,14 @@ fn metadata_that_cannot_be_copied_is_refused_or_named() {
             Err(error) => panic!("{error}"),
         }
     }
+    // Boxes of the track that are not copied.
+    let short = keyed_meta(&[b"com.apple.quicktime.title"], 2, &[(1, 1, b"Keyed")]);
+    for (boxes, copied) in [(title, true), (short, false), (empty(65).concat(), false)] {
+        let source = inserted(&plain, &[b"moov", b"trak"], plain.len(), &boxes);
+        let source = with_moov_children(&source, &cover);
+        let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+        assert_eq!(extract_with(&source, &[at], true).is_ok(), copied);
+    }
     let boxes = [empty(66), vec![cover]].concat();
     let source = with_moov_children(&plain, &cat(&boxes));
     let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
@@ -2603,6 +2611,16 @@ fn a_failed_read_of_the_gapless_item_is_an_error() {
     )
     .unwrap();
     assert_eq!(movie.itunes_gapless(SliceSource::new(&malformed)), Ok(None));
+    // An item past the fourth box is not looked for.
+    for (boxes, found) in [(3, true), (4, false)] {
+        let item = smpb_udta(" 00000000 00000840 00000120 00000000000186A0 00000000");
+        let children = [bx(b"udta", &[]).repeat(boxes), item].concat();
+        let source = with_moov_children(&aac_movie(100, 10, None, false), &children);
+        let (limits, allowlist) = (Limits::default(), Allowlist::default());
+        let movie = probe(SliceSource::new(&source), &limits, &allowlist).unwrap();
+        let item = movie.itunes_gapless(SliceSource::new(&source)).unwrap();
+        assert_eq!(item.is_some(), found);
+    }
 }
 
 /// A source that records the advice it gets.

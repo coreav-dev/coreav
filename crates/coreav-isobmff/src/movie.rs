@@ -806,8 +806,8 @@ impl Movie {
     }
 
     /// The iTunes gapless item `iTunSMPB` of the movie, if it has a
-    /// well-formed one. Reads only the
-    /// movie's `udta` and `meta` boxes from `source` (the probed file),
+    /// well-formed one. Reads only the movie's
+    /// first four `udta` and `meta` boxes from `source` (the probed file),
     /// bounded by [`MAX_TAG_BOXES`](crate::MAX_TAG_BOXES) box headers and small payloads; anything
     /// malformed gives `Ok(None)`, never an error. A source that fails to
     /// read ([`Error::Io`]) is an error, so that a transient read error

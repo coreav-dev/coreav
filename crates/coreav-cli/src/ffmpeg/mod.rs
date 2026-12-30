@@ -1541,10 +1541,15 @@ fn list_mp4_covers(
     }
     // A map can name only a picture that the reader leaves out.
     let (streams, ranges) = input_streams(reports);
-    let unmatched = matches!(
-        mapped_streams(command, &streams, &ranges, usize::MAX),
-        Err(Refusal::Usage(_))
-    );
+    let selected = mapped_streams(command, &streams, &ranges, usize::MAX);
+    let pictures = |i: &usize| streams.get(*i).is_some_and(|s| s.attached_pic);
+    if matches!(&selected, Ok(selected) if !selected.iter().any(pictures)) {
+        // Without the pictures left out, the command selects none.
+        for (_, place) in listed.iter_mut().flat_map(|report| &mut report.covers) {
+            place.listed = false;
+        }
+    }
+    let unmatched = matches!(selected, Err(Refusal::Usage(_)));
     if !joined && (unmatched || runs_natively(command, &listed)) {
         *reports = listed;
         return Ok(None);

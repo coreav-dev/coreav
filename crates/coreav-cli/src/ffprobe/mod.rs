@@ -490,7 +490,8 @@ pub struct CoverPlace {
     pub size: u64,
     /// Whether the file holds it as it is, not in a compressed movie box.
     pub in_file: bool,
-    /// Whether the reader lists it by itself, not only [`list_all_covers`].
+    /// Whether the reader lists it by itself, not only [`list_all_covers`],
+    /// and the command selects a cover among those.
     pub listed: bool,
     /// Whether its JPEG or PNG header could be read.
     pub readable: bool,

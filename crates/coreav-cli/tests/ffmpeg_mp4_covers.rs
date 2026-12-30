@@ -267,8 +267,10 @@ fn an_m4a_copy_with_a_small_cover_keeps_every_tag_or_is_left_to_ffmpeg() {
     bare[at(b"covr") + 24..][..4].fill(1);
     for unlisted in [&bmp, &bare] {
         std::fs::write(&input, with(unlisted, &empty(100))).unwrap();
-        let named = native(ffmpeg, &input, &copy, &output);
-        assert_eq!(named.lines().count(), 1, "{named}");
+        for args in [&copy[..], &["-map", "0:a", "-map", "0:v:0", "-c", "copy"]] {
+            let named = native(ffmpeg, &input, args, &output);
+            assert_eq!(named.lines().count(), 1, "{named}");
+        }
         let sound = ["-map", "0:a", "-c", "copy"];
         assert_eq!(native(ffmpeg, &input, &sound, &dir.join("sound.mp4")), "");
     }
@@ -277,6 +279,15 @@ fn an_m4a_copy_with_a_small_cover_keeps_every_tag_or_is_left_to_ffmpeg() {
     let artist = long.windows(4).position(|w| w == b"\xa9ART").unwrap();
     long[artist - 1] += 1;
     let bmp_first = [&bmp[udta..], &empty(100)].concat();
+    // Of the covers that `ffprobe` lists, neither command selects one.
+    let second = ["-map", "0", "-map", "-0:v:0", "-c", "copy"];
+    for (more, args) in [
+        (&bmp_first, &second[..]),
+        (&empty(100), &["-map", "0:a", "-c", "copy"]),
+    ] {
+        std::fs::write(&input, with(&file, more)).unwrap();
+        native(ffmpeg, &input, args, &output);
+    }
     for file in [
         with(&file, &empty(100)),
         with(&file, &long),

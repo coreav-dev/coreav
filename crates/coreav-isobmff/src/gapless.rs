@@ -22,6 +22,9 @@ use crate::{Error, FourCc, Source};
 
 /// Box headers read at most while looking for the item.
 pub const MAX_TAG_BOXES: u32 = 1024;
+
+/// The most movie-level `udta` and `meta` boxes looked in for the item.
+const MAX_ROOTS: usize = 4;
 /// Largest `mean`, `name` or `data` payload read.
 const MAX_ITEM_PAYLOAD: u64 = 256;
 const MEAN: &[u8] = b"com.apple.iTunes";
@@ -53,7 +56,7 @@ pub(crate) fn read_with_planning<S: Source>(
     planning: Option<&crate::PlanningBudget>,
 ) -> Result<Option<(ItunesGapless, u64)>, Error> {
     let mut budget = MAX_TAG_BOXES;
-    for root in roots {
+    for root in roots.iter().take(MAX_ROOTS) {
         let found = match &root.kind.0 {
             b"udta" => {
                 let mut found = None;
