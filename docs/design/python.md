@@ -443,11 +443,11 @@ the guarantee without need.
     fixture without the binary.
   - Structured errors, file outputs (`force`, never the input, 255-byte
     names, no temporary file left), and probing from several threads.
-  - `conftest.py` ends a run in which a test hangs: after two minutes it
-    prints the test's name and every thread's stack to standard error and
-    exits. A hang before the first or after the last test ends the same way,
-    without a name. The step ends after 10 minutes, well before its job, so
-    that the log is kept when the installation hangs.
+  - `conftest.py` ends a run that hangs for two minutes in a test, before the
+    first or after the last: it prints every thread's stack to standard error
+    and exits. `pytest -v` prints each test's name before it starts, so the
+    last name in the log is that of the test. The step ends after 10 minutes,
+    well before its job, so that the log is kept when the installation hangs.
 - What runs when, to keep Actions minutes down:
   - pushes to `main` that change the crates, the Rust build inputs or the
     workflow, and ready pull requests that change those, the fixture

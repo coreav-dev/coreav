@@ -1,9 +1,8 @@
-"""A test that hangs ends the run with its name and every thread's stack,
-instead of the job's time limit ending it without a word."""
+"""A test that hangs ends the run with every thread's stack, instead of the
+job's time limit ending it without a word. `pytest -v` has printed its name."""
 
 import faulthandler
 import os
-import threading
 
 import pytest
 
@@ -14,7 +13,7 @@ STDERR = pytest.StashKey()
 def watch(config):
     # Works while the wheel holds the interpreter lock, unlike a thread. It is
     # never cancelled, so it also ends a run that hangs before or after a test.
-    faulthandler.dump_traceback_later(LIMIT + 5, exit=True, file=config.stash[STDERR])
+    faulthandler.dump_traceback_later(LIMIT, exit=True, file=config.stash[STDERR])
 
 
 def pytest_configure(config):
@@ -23,12 +22,6 @@ def pytest_configure(config):
     watch(config)
 
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_runtest_protocol(item):
-    message = f"\n{item.nodeid} took over {LIMIT} s"
-    name = threading.Timer(LIMIT, print, [message], {"file": item.config.stash[STDERR], "flush": True})
-    name.daemon = True
-    name.start()
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
     watch(item.config)
-    yield
-    name.cancel()
