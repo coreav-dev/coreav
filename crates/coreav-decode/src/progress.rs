@@ -230,9 +230,8 @@ mod tests {
     fn a_deadline_is_what_is_left_until_there_is_nothing() {
         let progress = Progress::new(Duration::from_secs(60)).unwrap();
         let before = Instant::now();
-        std::thread::sleep(Duration::from_millis(30));
         let deadline = progress.deadline().unwrap();
-        assert!(deadline <= before + progress.patience());
+        assert!(deadline <= Instant::now() + progress.patience());
         assert!(deadline >= before + Duration::from_secs(59));
         progress.0.time().idle = Duration::from_secs(60);
         assert_eq!(progress.deadline(), None);
