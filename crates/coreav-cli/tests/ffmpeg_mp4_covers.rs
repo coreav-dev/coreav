@@ -240,30 +240,54 @@ fn an_m4a_copy_with_a_small_cover_keeps_every_tag_or_is_left_to_ffmpeg() {
     let input = dir.join("in.m4a");
     tagged(ffmpeg, &input, &[&small]);
     let file = std::fs::read(&input).unwrap();
-    let boxes = |count: u32| {
-        let at = |kind: &[u8]| file.windows(4).rposition(|w| w == kind).unwrap() - 4;
-        let (moov, udta) = (at(b"moov"), at(b"udta"));
-        let mut file = file.clone();
-        let size = u32::from_be_bytes(file[moov..moov + 4].try_into().unwrap()) + 8 * count;
+    let at = |kind: &[u8]| file.windows(4).rposition(|w| w == kind).unwrap() - 4;
+    let (moov, udta) = (at(b"moov"), at(b"udta"));
+    // The file with more boxes before its metadata box.
+    let with = |file: &[u8], more: &[u8]| {
+        let mut file = file.to_vec();
+        let size = u32::from_be_bytes(file[moov..moov + 4].try_into().unwrap());
+        let size = size + u32::try_from(more.len()).unwrap();
         file[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
-        let empty = b"\0\0\0\x08udta".repeat(usize::try_from(count).unwrap());
-        file.splice(udta..udta, empty);
+        file.splice(udta..udta, more.iter().copied());
         file
     };
+    let empty = |count: usize| b"\0\0\0\x08udta".repeat(count);
     let output = dir.join("out.m4a");
     let copy = ["-map", "0", "-c", "copy"];
     for count in [0, 4, 8] {
-        std::fs::write(&input, boxes(count)).unwrap();
+        std::fs::write(&input, with(&file, &empty(count))).unwrap();
         assert_eq!(native(ffmpeg, &input, &copy, &output), "");
         assert_eq!(tags(ffprobe, &output), tags(ffprobe, &input));
         assert_eq!(attached(ffprobe, &output), attached(ffprobe, &input));
     }
-    for file in [boxes(100), compressed(&file)] {
+    // `ffprobe` does not list a cover typed BMP, or one without a header.
+    let mut bmp = file.clone();
+    bmp[at(b"covr") + 8 + 11] = 27;
+    let mut bare = file.clone();
+    bare[at(b"covr") + 24..][..4].fill(1);
+    for unlisted in [&bmp, &bare] {
+        std::fs::write(&input, with(unlisted, &empty(100))).unwrap();
+        let named = native(ffmpeg, &input, &copy, &output);
+        assert_eq!(named.lines().count(), 1, "{named}");
+        let sound = ["-map", "0:a", "-c", "copy"];
+        assert_eq!(native(ffmpeg, &input, &sound, &dir.join("sound.mp4")), "");
+    }
+    // An item one byte longer than it is.
+    let mut long = file[udta..].to_vec();
+    let artist = long.windows(4).position(|w| w == b"\xa9ART").unwrap();
+    long[artist - 1] += 1;
+    let bmp_first = [&bmp[udta..], &empty(100)].concat();
+    for file in [
+        with(&file, &empty(100)),
+        with(&file, &long),
+        with(&file, &bmp_first),
+        compressed(&file),
+    ] {
         std::fs::write(&input, file).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
             .args(["ffmpeg", "-y", "-i"])
             .arg(&input)
-            .args(copy)
+            .args(["-c", "copy"])
             .arg(&output)
             .env("COREAV_FFMPEG", ffmpeg)
             .env("COREAV_FALLBACK", "off")

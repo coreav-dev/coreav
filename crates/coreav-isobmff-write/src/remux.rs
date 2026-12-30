@@ -981,12 +981,10 @@ fn remux<S: Source, R: Source, W: Write>(
         )?;
         muxer.set_movie_boxes(rewrite(&rewritten)?.into_iter().collect())?;
     } else {
-        // `ffprobe` lists no picture over [`LARGE_BOX`], so a command is not
-        // refused for one in a box that is not copied anyway.
+        // Boxes past the last copied one are left out with their pictures.
         let more = file.more_tags.clone().unwrap_or_default();
-        let large = more.end.saturating_sub(more.start) > LARGE_BOX;
         let left_out = options.left_out_covers.iter().copied();
-        let left_out = left_out.filter(|at| !(large && more.contains(at)));
+        let left_out = left_out.filter(|at| !more.contains(at));
         let movie_tags = tags_without(
             None,
             &file.tags,
@@ -1524,6 +1522,8 @@ pub(crate) struct Retained {
     report: bool,
     left: u64,
     too_large: Vec<(Option<usize>, Skipped)>,
+    /// Whether an extraction cut a box where its children stop parsing.
+    cut: bool,
 }
 
 impl Retained {
@@ -1535,9 +1535,9 @@ impl Retained {
             .collect()
     }
 
-    /// Whether no box was left out for size.
+    /// Whether no box was left out for size or cut.
     pub(crate) fn copied_all(&self) -> bool {
-        self.too_large.is_empty()
+        self.too_large.is_empty() && !self.cut
     }
 
     pub(crate) fn new(limits: &Limits) -> Self {
@@ -1545,6 +1545,7 @@ impl Retained {
             report: true,
             left: limits.max_retained_bytes,
             too_large: Vec::new(),
+            cut: false,
         }
     }
 
@@ -1653,6 +1654,7 @@ pub(crate) fn tags_without<S: Source>(
     let mut left = Left {
         found: BTreeSet::new(),
         cut: 0,
+        tails: false,
         gone,
     };
     for header in tags {
@@ -1723,6 +1725,7 @@ pub(crate) fn tags_without<S: Source>(
             });
         }
     }
+    retained.cut |= left.tails;
     if let Exclude::Values { values, .. } = exclude {
         // A cover inside a box too large to copy is left out with it.
         let too_large = |offset: u64| {
@@ -1819,6 +1822,8 @@ struct Left<'g> {
     found: BTreeSet<u64>,
     /// How much shorter the markers so far are than their `data` boxes.
     cut: u64,
+    /// Whether bytes that do not parse were left out.
+    tails: bool,
     gone: &'g mut dyn FnMut(Gone),
 }
 
@@ -1971,6 +1976,7 @@ fn without_covers(
     // Bytes that could hold a box but do not parse may hide an item an
     // extraction leaves out.
     let cut = extraction && level != Level::Item && tail.len() >= 8;
+    left.tails |= cut;
     if !changed && !cut {
         return Ok(Edited::Same);
     }

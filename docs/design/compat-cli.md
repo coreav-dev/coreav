@@ -1498,8 +1498,8 @@ refused (`encoding a cover picture`): `ffmpeg` fails on it, exit status
 source too (`Job::ExtractAudio::covers`), and goes to `ffmpeg` when a metadata
 box of the movie or the track cannot be copied beside a picture that
 `ffprobe` lists (`KeptCovers::all_metadata`): the movie box is compressed, it has
-more than 64 `udta` and `meta` boxes, or they hold over 16 MiB besides their
-pictures. The clip and segment jobs carry
+more than 64 `udta` and `meta` boxes, they hold over 16 MiB besides their
+pictures, or a box in them states a size that its parent has no room for. The clip and segment jobs carry
 none: their selection rules refuse one by name (`one video and one audio
 stream`). Of several
 cover pictures without a video track, the default selection takes the first,

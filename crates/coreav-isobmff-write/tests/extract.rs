@@ -1594,7 +1594,17 @@ fn metadata_that_cannot_be_copied_is_refused_or_named() {
     let whole = keyed_meta(&[b"com.apple.quicktime.title"], 1, &[(1, 1, b"Keyed")]);
     let short = keyed_meta(&[b"com.apple.quicktime.title"], 2, &[(1, 1, b"Keyed")]);
     let large = bx(b"udta", &bx(b"free", &vec![0; 17 << 20]));
+    // The box of a type states one byte more than its parent has room for.
+    let over = |kind: &[u8; 4]| {
+        let mut boxes = title.clone();
+        let at = boxes.windows(4).position(|w| w == kind).unwrap();
+        boxes[at - 1] += 1;
+        boxes
+    };
     for (boxes, copied) in [
+        (vec![cover.clone(), over(b"\xa9nam")], false),
+        (vec![cover.clone(), over(b"ilst")], false),
+        (vec![cover.clone(), over(b"meta")], false),
         (vec![cover.clone(), title.clone()], true),
         (
             [vec![cover.clone()], empty(62), vec![title.clone()]].concat(),
@@ -1618,7 +1628,7 @@ fn metadata_that_cannot_be_copied_is_refused_or_named() {
             Err(error) => panic!("{error}"),
         }
     }
-    let boxes = [empty(64), vec![cover]].concat();
+    let boxes = [empty(66), vec![cover]].concat();
     let source = with_moov_children(&plain, &cat(&boxes));
     let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
     let (summary, _) = extract_with(&source, &[at], false).unwrap();

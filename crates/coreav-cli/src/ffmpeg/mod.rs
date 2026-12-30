@@ -2495,9 +2495,7 @@ pub fn plan(
                 .filter(|(i, _)| pictures.binary_search(i).is_ok())
                 .map(|(_, cover)| cover.offset)
                 .collect(),
-            all_metadata: pictures
-                .iter()
-                .any(|index| report.cover(*index).is_some_and(|cover| cover.listed)),
+            all_metadata: !pictures.is_empty() && report.covers.iter().any(|(_, c)| c.listed),
             // Without metadata `ffmpeg` drops their titles.
             chapters: match command.map_metadata {
                 MapMetadata::Strip => Vec::new(),

@@ -4281,9 +4281,13 @@ fn an_empty_metadata_box_beside_a_large_cover_is_copied() {
 /// reason to refuse the copy.
 #[test]
 fn covers_past_the_last_copied_box_are_named() {
-    let value = cat(&[u32s(&[13, 0]), vec![6; 1_100_000]]);
-    let list = listed(&[bx(b"covr", &bx(b"data", &value))]);
-    for (boxes, copied) in [(63, true), (64, false)] {
+    for (size, boxes, copied) in [
+        (1_100_000, 63, true),
+        (1_100_000, 64, false),
+        (64, 66, false),
+    ] {
+        let value = cat(&[u32s(&[13, 0]), vec![6; size]]);
+        let list = listed(&[bx(b"covr", &bx(b"data", &value))]);
         let mut children = vec![bx(b"udta", &[]); boxes];
         children.push(list.clone());
         let source = with_movie_boxes(children);

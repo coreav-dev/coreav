@@ -966,7 +966,10 @@ fn cover_streams(
         };
         match picture(&cover.data) {
             Some(picture) => out.push(cover_stream(report, &picture, place, times)),
-            None => report.unlisted_covers.push(place),
+            None => report.unlisted_covers.push(super::CoverPlace {
+                listed: false,
+                ..place
+            }),
         }
     }
     out
