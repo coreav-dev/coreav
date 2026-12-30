@@ -749,7 +749,18 @@ fn av1_samples_leave_the_temporal_delimiter_out() {
     let mut hvcc = vec![0; 23];
     hvcc[0] = 1;
     let av1c = vec![0x81, 0x04, 0x0C, 0x00];
-    for (codec, record, kept) in [("V_AV1", av1c, &kept), ("V_MPEGH/ISO/HEVC", hvcc, &frames)] {
+    // Header stripping: the bytes 0x32 0x01 come before each stored frame.
+    let prefix = [0x32, 1];
+    let settings = cat(&[uint(0x4254, 3), el(0x4255, &prefix)]);
+    let encoding = cat(&[uint(0x5032, 1), el(0x5034, &settings)]);
+    let stripped = el(0x6D80, &el(0x6240, &encoding));
+    let whole = frames.iter().map(|f| [&prefix[..], f].concat()).collect();
+    for (codec, record, extra, kept) in [
+        ("V_AV1", &av1c, Vec::new(), &kept),
+        ("V_AV1", &av1c, stripped, &whole),
+        ("V_MPEGH/ISO/HEVC", &hvcc, Vec::new(), &frames),
+    ] {
+        let extra = [el(CODEC_PRIVATE, record), extra].concat();
         let blocks: Vec<Vec<u8>> = frames
             .iter()
             .enumerate()
@@ -760,7 +771,7 @@ fn av1_samples_leave_the_temporal_delimiter_out() {
             "matroska",
             &[
                 info(None),
-                tracks(&[entry(1, 1, codec, &video, &el(CODEC_PRIVATE, &record))]),
+                tracks(&[entry(1, 1, codec, &video, &extra)]),
                 cluster(0, &blocks),
             ],
         );
