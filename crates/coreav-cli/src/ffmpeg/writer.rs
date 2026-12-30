@@ -52,12 +52,20 @@ struct Shared<O, T, E> {
     changed: Condvar,
 }
 
+/// What the thread writes or keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Held {
+    pub(super) items: usize,
+    pub(super) bytes: u64,
+}
+
 struct State<O, T, E> {
     /// Here for the thread when it starts, and for the caller when it ends.
     output: Option<O>,
-    next: Option<T>,
-    /// The thread writes an item.
-    busy: bool,
+    /// With its bytes.
+    next: Option<(T, u64)>,
+    /// The bytes of the item that the thread writes.
+    busy: Option<u64>,
     /// No item comes after `next`.
     ended: bool,
     /// The thread takes no more items.
@@ -74,6 +82,20 @@ impl<O, T, E> Shared<O, T, E> {
         (self.changed.wait(state)).unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The state once it is `ready` or the thread has stopped, and whether
+    /// that took a wait.
+    fn once(
+        &self,
+        ready: impl Fn(&State<O, T, E>) -> bool,
+    ) -> (MutexGuard<'_, State<O, T, E>>, bool) {
+        let (mut state, mut waited) = (self.lock(), false);
+        while !state.stopped && !ready(&state) {
+            state = self.wait(state);
+            waited = true;
+        }
+        (state, waited)
+    }
+
     fn run(&self, work: fn(&mut O, T) -> Result<(), E>) {
         // Also when `work` panics, or the caller would wait for ever.
         let _stopped = Stopped(self);
@@ -86,7 +108,7 @@ impl<O, T, E> Shared<O, T, E> {
                 break;
             };
             error = work(&mut output, item).err();
-            self.lock().busy = false;
+            self.lock().busy = None;
             self.changed.notify_all();
         }
         let mut state = self.lock();
@@ -98,8 +120,8 @@ impl<O, T, E> Shared<O, T, E> {
     fn next(&self) -> Option<T> {
         let mut state = self.lock();
         loop {
-            if let Some(item) = state.next.take() {
-                state.busy = true;
+            if let Some((item, bytes)) = state.next.take() {
+                state.busy = Some(bytes);
                 self.changed.notify_all();
                 return Some(item);
             }
@@ -113,7 +135,16 @@ impl<O, T, E> Shared<O, T, E> {
 
 impl<O, T, E> State<O, T, E> {
     fn has_room(&self, ahead: bool) -> bool {
-        self.stopped || self.next.is_none() && (ahead || !self.busy)
+        self.stopped || self.next.is_none() && (ahead || self.busy.is_none())
+    }
+
+    fn held(&self) -> Held {
+        let next = self.next.as_ref().map(|(_, bytes)| *bytes);
+        let bytes = [self.busy, next];
+        Held {
+            items: bytes.iter().flatten().count(),
+            bytes: (bytes.into_iter().flatten()).fold(0, u64::saturating_add),
+        }
     }
 }
 
@@ -134,10 +165,22 @@ impl<O, T, E> Writer<O, T, E> {
         self.thread.is_none() || self.shared.lock().has_room(self.ahead)
     }
 
-    /// How many items the thread writes or keeps.
-    pub(super) fn held(&self) -> usize {
-        let state = self.shared.lock();
-        usize::from(state.busy) + usize::from(state.next.is_some())
+    /// What the thread writes or keeps.
+    pub(super) fn held(&self) -> Held {
+        self.shared.lock().held()
+    }
+
+    /// Waits until the thread has written an item, if it has any. The error is
+    /// that of an item given before.
+    pub(super) fn wait(&mut self) -> Result<(), E> {
+        let before = self.clock.spent();
+        let items = self.held().items;
+        let written = |state: &State<_, _, _>| items == 0 || state.held().items < items;
+        let waited = self.shared.once(written).1;
+        if waited {
+            self.count_from(before);
+        }
+        self.check()
     }
 
     /// The output, unless the thread has it: before the first item and after
@@ -199,7 +242,7 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
         let state = State {
             output: None,
             next: None,
-            busy: false,
+            busy: None,
             ended: false,
             stopped: false,
             error: None,
@@ -219,11 +262,11 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
         }
     }
 
-    /// Writes `item`, or leaves it to the thread once there is room. The error
-    /// may be that of an earlier item.
-    pub(super) fn give(&mut self, item: T) -> Result<(), E> {
+    /// Writes `item`, which takes `bytes`, or leaves it to the thread once there
+    /// is room. The error may be that of an earlier item.
+    pub(super) fn give(&mut self, item: T, bytes: u64) -> Result<(), E> {
         if self.apart {
-            self.start();
+            self.start(|run| (std::thread::Builder::new().name("coreav-output".into())).spawn(run));
         }
         let before = self.clock.spent();
         if let Some(output) = &mut self.output {
@@ -232,31 +275,27 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
             return result;
         }
         let shared = Arc::clone(&self.shared);
-        let mut state = shared.lock();
-        if !state.has_room(self.ahead) {
-            while !state.has_room(self.ahead) {
-                state = shared.wait(state);
-            }
+        let ahead = self.ahead;
+        let (mut state, waited) = shared.once(|state| state.has_room(ahead));
+        if waited {
             self.count_from(before);
         }
         if state.stopped {
             drop(state);
             return self.settle();
         }
-        state.next = Some(item);
+        state.next = Some((item, bytes));
         shared.changed.notify_all();
         Ok(())
     }
 
-    /// Starts the thread, which takes the output, or leaves all as it is.
-    fn start(&mut self) {
+    /// Starts the thread, which takes the output, or leaves all as it is when
+    /// `spawn` can't start one.
+    fn start(&mut self, spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>) {
         self.apart = false;
         self.shared.lock().output = self.output.take();
         let (work, shared) = (self.work, Arc::clone(&self.shared));
-        let started = std::thread::Builder::new()
-            .name("coreav-output".into())
-            .spawn(move || shared.run(work));
-        match started {
+        match spawn(Box::new(move || shared.run(work))) {
             Ok(thread) => self.thread = Some(thread),
             Err(_) => self.output = self.shared.lock().output.take(),
         }
@@ -330,11 +369,11 @@ mod tests {
             let (mut writer, _began, go) = slow(apart);
             (0..20).for_each(|_| go.send(()).unwrap());
             for n in 0..10 {
-                assert_eq!(writer.give(n), Ok(()));
+                assert_eq!(writer.give(n, 10), Ok(()));
             }
             assert_eq!(writer.output().is_none(), apart);
             assert_eq!(writer.settle(), Ok(()));
-            assert_eq!(writer.give(10), Ok(()));
+            assert_eq!(writer.give(10, 10), Ok(()));
             assert!(numbers(&mut writer).into_iter().eq(0..=10));
             let here = thread::current().id();
             let written = &writer.output().unwrap().written;
@@ -346,12 +385,13 @@ mod tests {
     #[test]
     fn one_item_waits_while_another_is_written() {
         let (mut writer, began, go) = slow(true);
-        assert_eq!(writer.give(1), Ok(()));
+        assert_eq!(writer.give(1, 10), Ok(()));
         assert_eq!(began.recv(), Ok(1));
         assert!(writer.has_room());
-        assert_eq!(writer.give(2), Ok(()));
+        assert_eq!(writer.give(2, 10), Ok(()));
         assert!(!writer.has_room());
-        assert_eq!(writer.held(), 2);
+        let held = |items, bytes| Held { items, bytes };
+        assert_eq!(writer.held(), held(2, 20));
         assert!(writer.waited().is_zero());
         let held = Duration::from_millis(100);
         // The caller had other work while the first part of the write ran.
@@ -361,12 +401,12 @@ mod tests {
             (0..3).for_each(|_| go.send(()).unwrap());
         });
         let gave = Instant::now();
-        assert_eq!(writer.give(3), Ok(()));
+        assert_eq!(writer.give(3, 10), Ok(()));
         let (waited, gave) = (writer.waited(), gave.elapsed());
         assert!(waited > held / 2 && waited <= gave, "{waited:?} {gave:?}");
         assert_eq!(writer.settle(), Ok(()));
         reader.join().unwrap();
-        assert_eq!(writer.held(), 0);
+        assert_eq!(writer.held(), Held::default());
         assert_eq!(numbers(&mut writer), [1, 2, 3]);
     }
 
@@ -375,11 +415,11 @@ mod tests {
         let (mut writer, began, go) = slow(true);
         writer.ahead = false;
         assert!(writer.has_room());
-        assert_eq!(writer.give(1), Ok(()));
+        assert_eq!(writer.give(1, 10), Ok(()));
         assert_eq!(began.recv(), Ok(1));
         assert!(!writer.has_room());
         go.send(()).unwrap();
-        assert_eq!(writer.give(2), Ok(()));
+        assert_eq!(writer.give(2, 10), Ok(()));
         assert_eq!(began.recv(), Ok(2));
         go.send(()).unwrap();
         assert_eq!(writer.settle(), Ok(()));
@@ -391,14 +431,14 @@ mod tests {
         for apart in [false, true] {
             let (mut writer, _began, go) = slow(apart);
             (0..20).for_each(|_| go.send(()).unwrap());
-            assert_eq!(writer.give(1), Ok(()));
-            let given = writer.give(13).and_then(|()| {
+            assert_eq!(writer.give(1, 10), Ok(()));
+            let given = writer.give(13, 10).and_then(|()| {
                 assert!(apart);
                 while !writer.shared.lock().stopped {
                     thread::yield_now();
                 }
                 assert!(writer.has_room());
-                writer.give(2)
+                writer.give(2, 10)
             });
             assert_eq!(given, Err(13));
             assert_eq!(writer.check(), Ok(()), "it is reported once");
@@ -407,7 +447,7 @@ mod tests {
         for look in [Writer::check, Writer::settle] {
             let (mut writer, _began, go) = slow(true);
             (0..2).for_each(|_| go.send(()).unwrap());
-            assert_eq!(writer.give(13), Ok(()));
+            assert_eq!(writer.give(13, 10), Ok(()));
             while !writer.shared.lock().stopped {
                 thread::yield_now();
             }
@@ -419,9 +459,9 @@ mod tests {
     #[test]
     fn a_dropped_writer_ends_its_thread() {
         let (mut writer, began, go) = slow(true);
-        assert_eq!(writer.give(1), Ok(()));
+        assert_eq!(writer.give(1, 10), Ok(()));
         assert_eq!(began.recv(), Ok(1));
-        assert_eq!(writer.give(2), Ok(()));
+        assert_eq!(writer.give(2, 10), Ok(()));
         go.send(()).unwrap();
         drop(go);
         drop(writer);
@@ -436,8 +476,65 @@ mod tests {
         let broken = |_: &mut (), _: u32| -> Result<(), u32> { panic!("the output broke") };
         let mut writer = Writer::new((), broken, true, true, clock);
         for _ in 0..3 {
-            let _ = writer.give(1);
+            let _ = writer.give(1, 10);
         }
         let _ = writer.settle();
+    }
+
+    #[test]
+    fn waiting_ends_with_the_next_written_item() {
+        let (mut writer, began, go) = slow(true);
+        assert_eq!(writer.wait(), Ok(()));
+        for n in [1, 13] {
+            assert_eq!(writer.give(n, 10), Ok(()));
+        }
+        assert_eq!(began.recv(), Ok(1));
+        let wait = Duration::from_millis(100);
+        let reader = thread::spawn(move || {
+            for _ in 0..2 {
+                thread::sleep(wait);
+                go.send(()).unwrap();
+            }
+        });
+        assert_eq!(writer.wait(), Ok(()));
+        assert_eq!(writer.held().items, 1);
+        assert!(writer.waited() > wait / 2);
+        assert_eq!(writer.wait(), Err(13));
+        assert_eq!(writer.held(), Held::default());
+        assert_eq!(numbers(&mut writer), [1]);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn without_a_thread_the_caller_writes() {
+        let (mut writer, _began, go) = slow(true);
+        (0..2).for_each(|_| go.send(()).unwrap());
+        writer.start(|_| Err(std::io::ErrorKind::WouldBlock.into()));
+        for n in [1, 2] {
+            assert_eq!(writer.give(n, 10), Ok(()));
+        }
+        assert_eq!(numbers(&mut writer), [1, 2]);
+    }
+
+    #[test]
+    fn a_panic_in_the_thread_ends_the_callers_wait() {
+        let (go, gone) = sync_channel(1);
+        let (done, ended) = sync_channel::<()>(1);
+        let caller = thread::spawn(move || {
+            let _done = done;
+            let broken = |go: &mut Receiver<()>, _: u32| -> Result<(), u32> {
+                let _ = go.recv();
+                panic!("the output broke")
+            };
+            let mut writer = Writer::new(gone, broken, true, true, Arc::default());
+            for n in 0..3 {
+                let _ = writer.give(n, 10);
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        go.send(()).unwrap();
+        let ended = ended.recv_timeout(Duration::from_secs(20));
+        assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+        assert!(caller.join().is_err());
     }
 }

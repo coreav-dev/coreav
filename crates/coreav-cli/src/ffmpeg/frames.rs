@@ -1550,8 +1550,8 @@ struct Run<'a> {
     images: InOrder<Image, Result<Encoded, Stop>>,
     /// Keeps the RGB pictures of written images for the next ones.
     pictures: Arc<Pool>,
-    /// How often to write each of `images`.
-    times: VecDeque<u64>,
+    /// How often to write each of `images`, and its bytes.
+    times: VecDeque<(u64, u64)>,
     output: Writer<Output, Repeated, Stop>,
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
@@ -1690,15 +1690,18 @@ impl Run<'_> {
                     self.pictures.pending(0);
                 }
                 while self.images.full(bytes, self.output.held()) {
-                    self.write_first(true)?;
+                    if !self.write_first(true)? {
+                        let written = self.output.wait();
+                        self.unless_failed(written)?;
+                    }
                 }
                 self.images.give(image, bytes);
-                self.times.push_back(times);
+                self.times.push_back((times, bytes));
             }
             Some(Last::Given) => match self.times.back_mut() {
-                Some(more) => *more = more.saturating_add(times),
+                Some((more, _)) => *more = more.saturating_add(times),
                 None => {
-                    let written = self.output.give((None, times));
+                    let written = self.output.give((None, times), 0);
                     self.unless_failed(written)?;
                 }
             },
@@ -1728,11 +1731,14 @@ impl Run<'_> {
         let Some(image) = self.images.take(wait) else {
             return Ok(false);
         };
-        let times = self.times.pop_front().unwrap_or(0);
+        let (times, bytes) = self.times.pop_front().unwrap_or_default();
         let failed = || Failure::Invalid("an image thread failed");
-        let written = image
-            .unwrap_or_else(|| Err(Stop::Failed(WriteFailure::Rejected(failed()))))
-            .and_then(|image| self.output.give((Some(image), times)));
+        let image = image.unwrap_or_else(|| Err(Stop::Failed(WriteFailure::Rejected(failed()))));
+        let written = match image {
+            Ok(image) => self.output.give((Some(image), times), bytes),
+            // An image before it may still wait or fail.
+            Err(stop) => self.output.settle().and(Err(stop)),
+        };
         self.unless_failed(written).map(|()| true)
     }
 
@@ -2607,6 +2613,7 @@ impl Drop for Continuous {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[cfg(feature = "transcode")]
     #[test]
@@ -2997,13 +3004,128 @@ mod tests {
                 run.last = Some(Last::Decoded(picture(pts, PixelFormat::Rgb24)));
                 assert!(run.write_last(1).is_ok());
                 // The one just given may be one more than there are threads.
-                let others = run.output.held().checked_sub(1);
-                let full = others.is_some_and(|others| run.images.full(1, others));
+                let mut others = run.output.held();
+                let full = others.items > 0 && {
+                    others.items -= 1;
+                    run.images.full(1, others)
+                };
                 assert!(!full, "{pts}");
             }
             assert!(run.write_images(true).is_ok());
             assert_eq!(run.output.output().unwrap().count, 8);
         });
+    }
+
+    /// Writes images whose samples are all the number of the image, slowly, and
+    /// fails at one.
+    struct Numbers {
+        written: Arc<Mutex<Vec<u8>>>,
+        fails_at: u8,
+    }
+
+    impl Write for Numbers {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(30));
+            if bytes[0] == self.fails_at {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.written.lock().unwrap().push(bytes[0]);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Gives images 0 to 3, made by `work`, to an output that fails at one. What
+    /// was written, the error, and how many images waited or were written at
+    /// most.
+    #[allow(clippy::unwrap_used)]
+    fn numbered_images(
+        work: fn(Image) -> Result<Encoded, Stop>,
+        budget: u64,
+        fails_at: u8,
+        apart: bool,
+    ) -> (Vec<u8>, String, usize) {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        let (result, most) = running(args, VideoEncoder::Rawvideo, 0, |run| {
+            run.images = InOrder::new(work, 8, budget);
+            let mut output = Output::new(run.command, &Arc::default());
+            output.continuous = Some(to_reader(Numbers {
+                written: Arc::clone(&written),
+                fails_at,
+            }));
+            run.output = writer(output, apart, true);
+            let mut most = 0;
+            let given = (0..4).try_for_each(|n| {
+                let mut pixels = Picture::zeroed(64, 64, PixelFormat::Rgb24).unwrap();
+                (0..64).for_each(|y| pixels.row_mut(0, y).unwrap().fill(n));
+                run.last = Some(Last::Decoded(Frame {
+                    pts: Some(n.into()),
+                    color: ColorInfo::default(),
+                    pixels: pixels.into(),
+                }));
+                let given = run.write_last(1);
+                most = most.max(usize::from(n) + 1 - written.lock().unwrap().len());
+                run.after_images(given)
+            });
+            (given.and_then(|()| run.write_images(true)), most)
+        });
+        let error = match result {
+            Ok(()) => String::new(),
+            Err(Stop::Failed(failure)) => failure.to_json().to_string(),
+            Err(_) => "refused".into(),
+        };
+        let written = written.lock().unwrap().clone();
+        (written, error, most)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn third_fails(image: Image) -> Result<Encoded, Stop> {
+        if image.picture.row(0, 0).unwrap()[0] == 3 {
+            return Err(frame_error(coreav_frame::FrameError::OutOfMemory));
+        }
+        Image::encoded(image)
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn third_panics(image: Image) -> Result<Encoded, Stop> {
+        let n = image.picture.row(0, 0).unwrap()[0];
+        assert!(n != 3, "the image thread broke");
+        Image::encoded(image)
+    }
+
+    #[test]
+    fn the_images_before_one_that_cannot_be_made_are_written() {
+        for apart in [false, true] {
+            let (written, error, _) = numbered_images(third_fails, u64::MAX, 9, apart);
+            assert_eq!(written, [0, 1, 2]);
+            assert!(error.contains("memory"), "{error}");
+            let (written, error, _) = numbered_images(third_panics, u64::MAX, 9, apart);
+            assert_eq!(written, [0, 1, 2]);
+            assert!(error.contains("an image thread failed"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_failed_write_comes_before_a_later_image_that_cannot_be_made() {
+        for apart in [false, true] {
+            for work in [third_fails, third_panics] {
+                let (written, error, _) = numbered_images(work, u64::MAX, 2, apart);
+                assert_eq!(written, [0, 1]);
+                assert!(error.contains("storage"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_over_the_budget_waits_alone() {
+        for apart in [false, true] {
+            let (written, error, most) = numbered_images(Image::encoded, 64 * 64 * 8 - 1, 9, apart);
+            assert_eq!((written, error.as_str(), most), (vec![0, 1, 2, 3], "", 1));
+        }
     }
 
     #[test]
@@ -3616,6 +3738,7 @@ mod tests {
             piped("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo, |run| {
                 let mut output = Output::new(run.command, &Arc::default());
                 output.continuous = Some(to_reader(SlowReader(SLOW)));
+                run.images = InOrder::new(Image::encoded, 0, WAITING_IMAGES);
                 run.output = writer(output, true, ahead);
                 let time = run.choice.times[&1].clone();
                 run.choice.times = (0..)

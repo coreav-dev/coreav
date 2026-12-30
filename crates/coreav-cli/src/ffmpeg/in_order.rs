@@ -5,6 +5,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
+use super::writer::Held;
+
 /// Runs `work` on at most `most` threads, which start as jobs come, or on the
 /// caller's own thread when `most` is 0 or no thread can start.
 pub(super) struct InOrder<J, R> {
@@ -51,11 +53,12 @@ impl<J: Send + 'static, R: Send + 'static> InOrder<J, R> {
 
     /// Whether a result must be taken before a job of `bytes` is given: one
     /// job for each thread and one more may wait, or a single larger one. The
-    /// `taken` results that are still in use count as jobs.
-    pub(super) fn full(&self, bytes: u64, taken: usize) -> bool {
-        !self.waiting.is_empty()
-            && (self.waiting.len().saturating_add(taken) > self.most
-                || self.bytes.saturating_add(bytes) > self.budget)
+    /// `taken` results that are still in use count as jobs. If they alone take
+    /// the bytes, one of them must be done with first.
+    pub(super) fn full(&self, bytes: u64, taken: Held) -> bool {
+        let used = self.bytes.saturating_add(taken.bytes);
+        !self.waiting.is_empty() && self.waiting.len().saturating_add(taken.items) > self.most
+            || used > 0 && used.saturating_add(bytes) > self.budget
     }
 
     /// Whether jobs run on the caller's own thread.
@@ -162,7 +165,7 @@ mod tests {
             let mut work = InOrder::new(slower_first, most, u64::MAX);
             let mut taken = Vec::new();
             for n in 0..20 {
-                while work.full(1, 0) {
+                while work.full(1, Held::default()) {
                     taken.extend(work.take(true).flatten());
                 }
                 assert!(work.waiting.len() <= most, "{most} threads");
@@ -182,26 +185,29 @@ mod tests {
     #[test]
     fn the_bytes_that_wait_are_limited() {
         let mut work = InOrder::new(slower_first, 8, 100);
-        assert!(!work.full(1000, 0), "one job may always wait");
+        assert!(!work.full(1000, Held::default()), "one job may always wait");
         work.give(1, 60);
-        assert!(!work.full(40, 0));
-        assert!(work.full(41, 0));
+        assert!(!work.full(40, Held::default()));
+        assert!(work.full(41, Held::default()));
         work.give(2, 40);
-        assert!(work.full(1, 0));
+        assert!(work.full(1, Held::default()));
         assert!(work.take(true).is_some());
-        assert!(!work.full(60, 0));
+        assert!(!work.full(60, Held::default()));
         work.clear();
-        assert!(work.waiting.is_empty() && !work.full(1000, 0));
+        assert!(work.waiting.is_empty() && !work.full(1000, Held::default()));
     }
 
     #[test]
     fn results_in_use_take_the_place_of_jobs() {
-        let mut work = InOrder::new(slower_first, 2, u64::MAX);
-        assert!(!work.full(1, 2), "one job may always wait");
+        let held = |items| Held { items, bytes: 30 };
+        let mut work = InOrder::new(slower_first, 2, 100);
+        assert!(!work.full(1, held(2)), "one job may always wait");
+        assert!(!work.full(70, held(1)) && work.full(71, held(1)));
         work.give(1, 1);
-        assert!(!work.full(1, 1) && work.full(1, 2));
+        assert!(!work.full(1, held(1)) && work.full(1, held(2)));
+        assert!(!work.full(69, held(1)) && work.full(70, held(1)));
         work.give(2, 1);
-        assert!(!work.full(1, 0) && work.full(1, 1));
+        assert!(!work.full(1, Held::default()) && work.full(1, held(1)));
     }
 
     #[test]
