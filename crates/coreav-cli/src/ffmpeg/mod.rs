@@ -38,6 +38,8 @@ pub(crate) mod raw_audio;
 mod raw_video;
 mod several;
 mod ts;
+#[cfg(feature = "thumbnail")]
+mod writer;
 
 pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 

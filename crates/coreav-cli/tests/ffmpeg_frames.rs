@@ -3034,9 +3034,21 @@ fn written(
     input: &Path,
     args: &[&str],
 ) -> (Output, Vec<(String, Vec<u8>)>) {
+    written_beside(f, threads, input, args, |_| ())
+}
+
+/// [`written`] in a directory that `prepare` was given.
+fn written_beside(
+    f: &Fixture,
+    threads: Option<&str>,
+    input: &Path,
+    args: &[&str],
+    prepare: impl Fn(&Path),
+) -> (Output, Vec<(String, Vec<u8>)>) {
     let dir = f.dir.join("written");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
+    prepare(&dir);
     let output = (f.native("ffmpeg").arg("-i").arg(input))
         .args(threads.iter().flat_map(|n| ["-threads", n]))
         .args(args)
@@ -3075,6 +3087,7 @@ fn images_are_the_same_at_every_thread_count() {
             &["-frames:v", "5", "%d.png"],
             &[colours[0], colours[1], colours[2], "rgb24", "-"],
             &[colours[0], colours[1], colours[2], "bgr24", "-"],
+            &["-f", "rawvideo", "-"],
         ] {
             let case = format!("{} {args:?}", input.display());
             let one = written(&f, Some("1"), input, args);
@@ -3095,6 +3108,79 @@ fn images_are_the_same_at_every_thread_count() {
                 let several = written(&f, threads, input, args);
                 assert!(several == one, "{case}, -threads {threads:?}");
             }
+        }
+    }
+}
+
+/// An image that can't be written and a reader that goes away end the command
+/// after the same images at every thread count, and leave no later one.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_ends_the_output_as_on_one_thread() {
+    use std::io::Read as _;
+    let Some(f) = fixture("failed-write") else {
+        return;
+    };
+    let held = uneven_clips(&f).swap_remove(0);
+    for kind in ["bmp", "png"] {
+        let link = |dir: &Path| {
+            std::fs::write(dir.join("kept"), b"kept").unwrap();
+            std::os::unix::fs::symlink("kept", dir.join(format!("5.{kind}"))).unwrap();
+        };
+        let name = format!("%d.{kind}");
+        let write = |threads| written_beside(&f, threads, &held, &["-y", &name], link);
+        let one = write(Some("1"));
+        assert_eq!(one.0.status.code(), Some(1), "{kind}: {:?}", one.0);
+        let names: Vec<_> = one.1.iter().map(|(name, _)| name.as_str()).collect();
+        let image = |n: u32| format!("{n}.{kind}");
+        let expected = [1, 2, 3, 4, 5].map(image);
+        assert_eq!(names[..5], expected, "{kind}");
+        assert_eq!(names[5..], ["kept"], "{kind}");
+        for threads in [None, Some("2"), Some("40")] {
+            assert!(write(threads) == one, "{kind}, -threads {threads:?}");
+        }
+    }
+    // Small pictures have no output thread.
+    let large = f.dir.join("large.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1920x1080:r=25",
+            ])
+            .args(["-frames:v", "6", "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&large),
+    );
+    for format in ["yuv420p", "rgb24"] {
+        let write = |threads: &[&str]| {
+            let output = (f.native("ffmpeg").arg("-i").arg(&large))
+                .args(threads)
+                .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{format}: {output:?}");
+            output.stdout
+        };
+        assert!(write(&[]) == write(&["-threads", "1"]), "{format}");
+        for threads in [&[][..], &["-threads", "1"], &["-threads", "4"]] {
+            let mut child = (f.native("ffmpeg").arg("-i").arg(&large))
+                .args(threads)
+                .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut reader = child.stdout.take().unwrap();
+            reader.read_exact(&mut [0]).unwrap();
+            drop(reader);
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(141), "{format} {threads:?}");
+            assert!(output.stderr.is_empty(), "{format} {threads:?}");
         }
     }
 }
