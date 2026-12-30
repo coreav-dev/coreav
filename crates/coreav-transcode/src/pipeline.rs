@@ -1096,7 +1096,7 @@ fn encode_and_mux<S: Source, W: Write>(
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
     let decoder = followed(opened.decoder, &time);
     let decoder = video
-        .cut(&mut source, decoder, asked, || time.go_on())
+        .cut(&mut source, decoder, asked, |read| time.go_on(read))
         .map_err(Error::Decode)?;
     #[cfg(not(feature = "av1-measurement"))]
     let mut decoder = decoder;

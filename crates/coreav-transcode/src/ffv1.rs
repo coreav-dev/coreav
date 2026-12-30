@@ -644,7 +644,7 @@ pub fn transcode<S: Source, W: Write>(
         .map_err(Error::Decode)?;
     let decoder = followed(opened.decoder, &time);
     let mut decoder = video
-        .cut(&mut source, decoder, None, || time.go_on())
+        .cut(&mut source, decoder, None, |read| time.go_on(read))
         .map_err(|_| Error::Timeout)?;
     let mut run = Run {
         options,

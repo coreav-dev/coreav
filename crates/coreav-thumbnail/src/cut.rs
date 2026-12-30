@@ -12,14 +12,15 @@ impl VideoStream {
     /// for an H.264 stream ([`Frame::trim`]): where that is the size `asked`
     /// for, or where the native decoder decodes a stream whose headers state
     /// several sizes. That decoder cuts a picture as FFmpeg does, one at a
-    /// time, and the frames could then change size. The headers are looked at
-    /// as long as `go_on` allows, and its error ends that.
+    /// time, and the frames could then change size. `go_on` is asked before the
+    /// headers are read and after each, with whether one was read, and its
+    /// error ends that.
     pub fn cut<S: Source>(
         &self,
         source: &mut S,
         decoder: Box<dyn Decoder>,
         asked: Option<(u32, u32)>,
-        go_on: impl Fn() -> Result<(), Error>,
+        go_on: impl Fn(bool) -> Result<(), Error>,
     ) -> Result<Box<dyn Decoder>, Error> {
         let native = decoder.info().backend == BackendKind::Native;
         let size = self.stream.width.zip(self.stream.height);

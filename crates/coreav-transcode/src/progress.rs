@@ -60,9 +60,16 @@ impl TimeLimit {
         goes_on
     }
 
-    /// Ends a step as [`Self::step`] does, with the error of work that has to end.
-    pub fn go_on(&self) -> Result<(), Error> {
-        self.step().then_some(()).ok_or_else(|| self.error())
+    /// The error of work that has to end, if it does. Otherwise its time starts
+    /// again where it `finished` something.
+    pub fn go_on(&self, finished: bool) -> Result<(), Error> {
+        if self.reached() {
+            return Err(self.error());
+        }
+        if finished {
+            self.moved();
+        }
+        Ok(())
     }
 
     /// Records that a step finished something. A fixed time stays.
@@ -284,6 +291,19 @@ mod tests {
         assert!(progress.left() < Duration::from_secs(4));
         limit.clone().moved();
         assert!(progress.left() > Duration::from_secs(4));
+    }
+
+    #[test]
+    fn only_finished_work_starts_the_time_again() {
+        let progress = Progress::new(Duration::from_secs(5)).unwrap();
+        let limit = TimeLimit::Progress(progress.clone());
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(limit.go_on(false).is_ok());
+        assert!(progress.left() < Duration::from_secs(4));
+        assert!(limit.go_on(true).is_ok());
+        assert!(progress.left() > Duration::from_secs(4));
+        let late = TimeLimit::from(Instant::now()).go_on(true).unwrap_err();
+        assert_eq!(late.kind, ErrorKind::Timeout);
     }
 
     #[test]
