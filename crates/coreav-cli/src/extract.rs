@@ -6,7 +6,7 @@ use crate::native::time;
 use crate::output::WriteFailure;
 use coreav_isobmff::{Allowlist, BufferedSource, FileSource, Limits, Rational, SliceSource};
 use coreav_isobmff_write::{
-    Chapter, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
+    Chapter, HeaderMetadata, KeptCovers, Summary, TrackChoice, extract_audio, extract_audio_from,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -28,7 +28,7 @@ pub fn run<W: Write>(
         metadata,
         Rational::from_int(0),
         &[],
-        &[],
+        KeptCovers::default(),
         out,
     )
 }
@@ -43,7 +43,7 @@ pub fn run_from<W: Write>(
     metadata: HeaderMetadata,
     origin: Rational,
     chapters: &[Chapter],
-    covers: &[u64],
+    covers: KeptCovers<'_>,
     out: W,
 ) -> Result<Summary, WriteFailure> {
     let source = BufferedSource::new(FileSource::open(path)?);

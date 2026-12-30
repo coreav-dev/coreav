@@ -66,12 +66,12 @@ use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::mkv_output::{SourceChapter, SourceCover, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, Chapter, Chapters, ClipOptions, HeaderMetadata, InputStream,
-    JoinAudio, JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions,
-    RemuxOptions, SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
-    chapters_within,
+    JoinAudio, JoinOptions, KeptCovers, MatroskaRemuxOptions, OnUnsupported, Placement,
+    RemuxInputsOptions, RemuxOptions, SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice,
+    VideoChoice, chapters_within,
 };
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -220,6 +220,9 @@ pub enum Job {
         /// The selected cover pictures, as `RemuxOptions::left_out_covers`
         /// names others.
         covers: Vec<u64>,
+        /// Whether `ffmpeg` runs the command when the output would lack some of
+        /// the source's metadata.
+        all_metadata: bool,
     },
     /// A keyframe-aligned clip, and the range to take where its own holds
     /// nothing, with the source's chapters.
@@ -1789,11 +1792,20 @@ const UNCOPIED: &str = "uncopied_metadata";
 /// writer says.
 fn warn_of_covers(covers: &[LeftOutCover], written: &serde_json::Value) {
     let boxes = written.get(UNCOPIED).and_then(serde_json::Value::as_array);
+    let boxes = boxes.into_iter().flatten().filter_map(|place| {
+        let end = |index| place.get(index).and_then(serde_json::Value::as_u64);
+        Some((end(0)?, end(1)?))
+    });
+    // By their starts, each to the end of the last box around it.
+    let mut boxes: BTreeMap<u64, u64> = boxes.collect();
+    let mut last = 0;
+    for end in boxes.values_mut() {
+        last = last.max(*end);
+        *end = last;
+    }
     let uncopied = |at: u64| {
-        boxes.into_iter().flatten().any(|place| {
-            let end = |index| place.get(index).and_then(serde_json::Value::as_u64);
-            matches!((end(0), end(1)), (Some(start), Some(end)) if (start..end).contains(&at))
-        })
+        let before = boxes.range(..=at).next_back();
+        before.is_some_and(|(_, end)| at < *end)
     };
     let covers: Vec<_> = covers
         .iter()
@@ -2483,6 +2495,9 @@ pub fn plan(
                 .filter(|(i, _)| pictures.binary_search(i).is_ok())
                 .map(|(_, cover)| cover.offset)
                 .collect(),
+            all_metadata: pictures
+                .iter()
+                .any(|index| report.cover(*index).is_some_and(|cover| cover.listed)),
             // Without metadata `ffmpeg` drops their titles.
             chapters: match command.map_metadata {
                 MapMetadata::Strip => Vec::new(),
@@ -4613,6 +4628,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             origin,
             chapters,
             covers,
+            all_metadata,
         } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
@@ -4620,7 +4636,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             *metadata,
             *origin,
             chapters,
-            covers,
+            KeptCovers {
+                offsets: covers,
+                all_metadata: *all_metadata,
+            },
             out,
         )
         .map(|summary| {

@@ -230,6 +230,49 @@ fn a_large_cover_that_only_a_map_names_is_left_to_ffmpeg() {
     assert_eq!(result.status.code(), Some(4), "{printed}");
 }
 
+/// An M4A copy that would lose tags is FFmpeg's, as when it had no covers.
+#[test]
+fn an_m4a_copy_with_a_small_cover_keeps_every_tag_or_is_left_to_ffmpeg() {
+    let oracle = test_oracle::require();
+    let (ffmpeg, ffprobe) = (oracle.ffmpeg(), oracle.ffprobe());
+    let dir = scratch("tags");
+    let (small, _) = pictures(ffmpeg, &dir, &[]);
+    let input = dir.join("in.m4a");
+    tagged(ffmpeg, &input, &[&small]);
+    let file = std::fs::read(&input).unwrap();
+    let boxes = |count: u32| {
+        let at = |kind: &[u8]| file.windows(4).rposition(|w| w == kind).unwrap() - 4;
+        let (moov, udta) = (at(b"moov"), at(b"udta"));
+        let mut file = file.clone();
+        let size = u32::from_be_bytes(file[moov..moov + 4].try_into().unwrap()) + 8 * count;
+        file[moov..moov + 4].copy_from_slice(&size.to_be_bytes());
+        let empty = b"\0\0\0\x08udta".repeat(usize::try_from(count).unwrap());
+        file.splice(udta..udta, empty);
+        file
+    };
+    let output = dir.join("out.m4a");
+    let copy = ["-map", "0", "-c", "copy"];
+    for count in [0, 4, 8] {
+        std::fs::write(&input, boxes(count)).unwrap();
+        assert_eq!(native(ffmpeg, &input, &copy, &output), "");
+        assert_eq!(tags(ffprobe, &output), tags(ffprobe, &input));
+        assert_eq!(attached(ffprobe, &output), attached(ffprobe, &input));
+    }
+    for file in [boxes(100), compressed(&file)] {
+        std::fs::write(&input, file).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-y", "-i"])
+            .arg(&input)
+            .args(copy)
+            .arg(&output)
+            .env("COREAV_FFMPEG", ffmpeg)
+            .env("COREAV_FALLBACK", "off")
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(4), "{result:?}");
+    }
+}
+
 /// Of the covers that FFmpeg writes, each kind of job writes or names every one,
 /// and no other, with one input and with two.
 #[test]
@@ -252,6 +295,7 @@ fn every_selected_cover_is_kept_or_named() {
         "-map", "0", "-c:v:0", "libx264", "-c:v:1", "copy", "-c:a", "copy",
     ];
     let both = ["-map", "0", "-map", "1", "-c", "copy"];
+    let others = ["-map", "0:a", "-map", "1", "-c", "copy"];
     let audio = ["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"];
     let cut = ["-map", "0", "-c", "copy", "-t", "0.5"];
     for (inputs, args, kept, named) in [
@@ -267,6 +311,7 @@ fn every_selected_cover_is_kept_or_named() {
         (&[&video, &one], &both, 1, 1),
         (&[&video], &copy, 1, 0),
         (&[&video, &one], &copy, 1, 0),
+        (&[&two, &one], &others, 0, 1),
         (&[&two], &sound, 0, 2),
         (&[&two, &bare], &sound, 0, 2),
         (&[&two, &one], &sound, 0, 2),

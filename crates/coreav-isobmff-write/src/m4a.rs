@@ -86,9 +86,21 @@ pub fn extract_audio<S: Source, W: Write>(
         metadata,
         |_, _| Ok(()),
         &[],
-        &[],
+        KeptCovers::default(),
         out,
     )
+}
+
+/// The cover pictures that [`extract_audio_from`] keeps.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeptCovers<'a> {
+    /// Where their values start, as
+    /// [`RemuxOptions::left_out_covers`](crate::RemuxOptions::left_out_covers)
+    /// names them.
+    pub offsets: &'a [u64],
+    /// Fails before anything is written when a metadata box of the movie or the
+    /// track cannot be copied, instead of leaving it out.
+    pub all_metadata: bool,
 }
 
 /// [`extract_audio`] with the time `origin` of the source, in seconds, at 0 in
@@ -97,9 +109,8 @@ pub fn extract_audio<S: Source, W: Write>(
 /// starts at 0. A Nero chapter list moves by the same time. An origin before 0
 /// is refused. `chapters`, whose times count from `origin`, become a text track
 /// beside the audio, as [`RemuxOptions::chapters`](crate::RemuxOptions::chapters)
-/// describes. The cover pictures whose values start at the offsets `covers`, as
-/// [`RemuxOptions::left_out_covers`](crate::RemuxOptions::left_out_covers) names
-/// them, stay in the copied metadata, up to 16 MiB of them.
+/// describes. The cover pictures `covers` stay in the copied metadata, up to
+/// 16 MiB of them.
 #[allow(clippy::too_many_arguments)]
 pub fn extract_audio_from<S: Source, W: Write>(
     source: S,
@@ -109,7 +120,7 @@ pub fn extract_audio_from<S: Source, W: Write>(
     metadata: HeaderMetadata,
     origin: Rational,
     chapters: &[Chapter],
-    covers: &[u64],
+    covers: KeptCovers<'_>,
     out: W,
 ) -> Result<Summary, ExtractError> {
     let start = |header: &mut Header, described: &mut Described<'_>| {
@@ -137,7 +148,7 @@ fn extract<S: Source, W: Write>(
     metadata: HeaderMetadata,
     adjust: impl FnOnce(&mut Header, &mut Described<'_>) -> Result<(), Error>,
     chapters: &[Chapter],
-    covers: &[u64],
+    covers: KeptCovers<'_>,
     mut out: W,
 ) -> Result<Summary, ExtractError> {
     let mut source = source;
@@ -495,7 +506,7 @@ struct Described<'m> {
 
 /// The source's `udta` and `meta` boxes of the movie and of `track`, as
 /// stored, without their cover pictures but those whose values start at the
-/// offsets `keep`: an entry of an item list that
+/// offsets of `kept`: an entry of an item list that
 /// [`coreav_isobmff::metadata::ListKey::is_cover`] names (`covr`, or keyed
 /// artwork) goes whole when it has none of them. A cover picture is a stream
 /// of its own (`docs/design/compat-cli.md`, "Cover pictures"). With `smpb`, the offset of the movie's `iTunSMPB` item box
@@ -511,11 +522,19 @@ fn described<'m, S: Source>(
     movie: &Movie,
     track: &'m Track,
     smpb: Option<u64>,
-    keep: &[u64],
+    kept: KeptCovers<'_>,
     source: &mut S,
     limits: &Limits,
 ) -> Result<Described<'m>, Error> {
     let handler_name = track.handler_name.as_deref();
+    let uncopied = || {
+        Err(Error::Unsupported {
+            reason: "metadata that cannot be copied beside the cover pictures",
+        })
+    };
+    if movie.compressed && kept.all_metadata {
+        return uncopied();
+    }
     if movie.compressed {
         return Ok(Described {
             handler_name,
@@ -524,8 +543,9 @@ fn described<'m, S: Source>(
     }
     let mut retained = Retained::new(limits);
     let mut covers = Covers::default();
-    let keep: BTreeSet<u64> = keep.iter().copied().collect();
-    let mut gone = Vec::new();
+    let keep: BTreeSet<u64> = kept.offsets.iter().copied().collect();
+    let mut gone: Vec<_> = movie.more_tag_boxes().into_iter().collect();
+    let mut whole = gone.is_empty();
     let movie_boxes = tags_without(
         None,
         movie.tag_boxes(),
@@ -538,6 +558,7 @@ fn described<'m, S: Source>(
         &mut covers,
         &mut |left_out| {
             let place = left_out.place();
+            whole &= !left_out.is_metadata_box();
             if keep.range(place.clone()).next().is_some() {
                 gone.push(place);
             }
@@ -555,6 +576,9 @@ fn described<'m, S: Source>(
         &mut Covers::default(),
         &mut |_| {},
     )?;
+    if kept.all_metadata && !(whole && retained.copied_all()) {
+        return uncopied();
+    }
     gone.extend(retained.uncopied());
     Ok(Described {
         movie: movie_boxes,

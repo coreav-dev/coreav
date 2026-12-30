@@ -981,11 +981,17 @@ fn remux<S: Source, R: Source, W: Write>(
         )?;
         muxer.set_movie_boxes(rewrite(&rewritten)?.into_iter().collect())?;
     } else {
+        // `ffprobe` lists no picture over [`LARGE_BOX`], so a command is not
+        // refused for one in a box that is not copied anyway.
+        let more = file.more_tags.clone().unwrap_or_default();
+        let large = more.end.saturating_sub(more.start) > LARGE_BOX;
+        let left_out = options.left_out_covers.iter().copied();
+        let left_out = left_out.filter(|at| !(large && more.contains(at)));
         let movie_tags = tags_without(
             None,
             &file.tags,
             Exclude::Values {
-                values: &options.left_out_covers.iter().copied().collect(),
+                values: &left_out.collect(),
                 gapless,
             },
             &mut source,
@@ -1052,7 +1058,8 @@ fn remux<S: Source, R: Source, W: Write>(
         .fold(not_listed.saturating_add(movie_more), |n, k| {
             n.saturating_add(k.gone_more)
         });
-    let uncopied_metadata = retained.uncopied();
+    let mut uncopied_metadata = retained.uncopied();
+    uncopied_metadata.extend(file.more_tags.clone());
     drop(retained);
 
     // `ffmpeg` writes the chapters before the timecodes.
@@ -1439,6 +1446,11 @@ impl Gone {
         self.skipped.header.offset..self.skipped.header.end()
     }
 
+    /// Whether it is a whole `udta` or `meta` box.
+    pub(crate) fn is_metadata_box(&self) -> bool {
+        matches!(&self.skipped.header.kind.0, b"udta" | b"meta")
+    }
+
     fn not_carried(parent: Path, header: BoxHeader) -> Self {
         Self {
             skipped: Skipped { parent, header },
@@ -1521,6 +1533,11 @@ impl Retained {
         movie
             .map(|(_, skipped)| skipped.header.offset..skipped.header.end())
             .collect()
+    }
+
+    /// Whether no box was left out for size.
+    pub(crate) fn copied_all(&self) -> bool {
+        self.too_large.is_empty()
     }
 
     pub(crate) fn new(limits: &Limits) -> Self {
@@ -1668,7 +1685,7 @@ pub(crate) fn tags_without<S: Source>(
             let inside = |offset: &u64| at < *offset && *offset < header.end();
             let edited = match exclude {
                 Exclude::Values { values, gapless }
-                    if gapless && !marked && !values.iter().any(inside) =>
+                    if gapless && !marked && values.range(at..header.end()).next().is_none() =>
                 {
                     Edited::Same
                 }
@@ -1832,7 +1849,7 @@ fn without_covers(
     left: &mut Left<'_>,
 ) -> Result<Edited, Error> {
     let start = match level {
-        Level::Meta if payload.get(4..8) != Some(b"hdlr".as_slice()) => 4,
+        Level::Meta if payload.get(4..8) != Some(b"hdlr".as_slice()) => 4.min(payload.len()),
         Level::UserData | Level::Meta | Level::List | Level::Item => 0,
         Level::Other => return Ok(Edited::Same),
     };
@@ -1850,6 +1867,8 @@ fn without_covers(
             .ok()
             .and_then(|size| pos.checked_add(size))
             .ok_or_else(overflow)?;
+        #[cfg(test)]
+        covers::tests::step(1);
         children.push((child, payload.get(pos..end).ok_or_else(overflow)?));
         pos = end;
     }
@@ -1860,7 +1879,7 @@ fn without_covers(
                 .get(usize::from(child.header_len)..)
                 .ok_or_else(overflow)?;
             // Without every key, a keyed cover could not be told apart.
-            let Some(keys) = metadata::keys(body) else {
+            let Some(keys) = covers::listed_keys(body) else {
                 return Ok(Edited::Removed(BoxDropReason::NotCarried));
             };
             keys

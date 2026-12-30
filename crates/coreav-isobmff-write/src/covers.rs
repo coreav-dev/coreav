@@ -95,6 +95,15 @@ impl Covers {
     }
 }
 
+/// The keys of a `keys` box ([`metadata::keys`]). Every reader of item lists
+/// reads them here, once for each `meta` box.
+pub(crate) fn listed_keys(payload: &[u8]) -> Option<Vec<(FourCc, &[u8])>> {
+    let keys = metadata::keys(payload)?;
+    #[cfg(test)]
+    tests::step(keys.len());
+    Some(keys)
+}
+
 struct Reader<'a, S> {
     source: &'a mut S,
     covers: &'a mut Covers,
@@ -110,7 +119,7 @@ impl<S: Source> Reader<'_, S> {
         &mut self,
         level: Level,
         (start, end): Range,
-        keys: &[u8],
+        keys: &[(FourCc, &[u8])],
     ) -> Result<Option<()>, Error> {
         let mut at = start;
         if level == Level::Meta && end.saturating_sub(start) >= 8 {
@@ -130,10 +139,7 @@ impl<S: Source> Reader<'_, S> {
             },
             _ => Vec::new(),
         };
-        let listed = match level {
-            Level::List => metadata::keys(keys).unwrap_or_default(),
-            _ => Vec::new(),
-        };
+        let own_keys = listed_keys(&own_keys).unwrap_or_default();
         while let Some(child) = self.child(at, end)? {
             let next = child.end();
             let inner = level.child(child.kind);
@@ -146,7 +152,7 @@ impl<S: Source> Reader<'_, S> {
             let read = if item && child.kind.0 == *b"data" && value < next {
                 self.mark(&child, value)?
             } else if inner == Level::Other
-                || inner == Level::Item && !metadata::is_cover_entry(child.kind, &listed)
+                || inner == Level::Item && !metadata::is_cover_entry(child.kind, keys)
             {
                 let from = self.out.len();
                 let copied = self.copy(at, next)?;
@@ -204,7 +210,7 @@ impl<S: Source> Reader<'_, S> {
         level: Level,
         start: u64,
         body: Range,
-        keys: &[u8],
+        keys: &[(FourCc, &[u8])],
     ) -> Result<Option<()>, Error> {
         let from = self.out.len();
         if self.copy(start, body.0)?.is_none() || self.read(level, body, keys)?.is_none() {
@@ -260,6 +266,8 @@ impl<S: Source> Reader<'_, S> {
     }
 
     fn child(&mut self, at: u64, end: u64) -> Result<Option<BoxHeader>, Error> {
+        #[cfg(test)]
+        tests::step(1);
         let room = end.saturating_sub(at);
         let mut head = [0; 32];
         let len = usize::try_from(room).map_or(head.len(), |room| room.min(head.len()));
@@ -385,4 +393,90 @@ pub(crate) fn fill<S: Source, W: Write>(
         len = len.saturating_sub(step as u64);
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::remux::{Exclude, Retained, tags_without};
+    use coreav_isobmff::{Limits, SliceSource};
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts keys and boxes as they are read.
+    pub(crate) fn step(count: usize) {
+        STEPS.set(STEPS.get() + count);
+    }
+
+    fn bx(kind: &[u8], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes(), kind, body].concat()
+    }
+
+    /// However a box repeats keys, lists, items and boxes, its reading takes no
+    /// more steps than it has bytes beside the pictures.
+    #[test]
+    fn the_steps_are_bounded_by_the_size_of_the_box() {
+        let count = 3_000u32;
+        let picture = bx(b"data", &vec![1; 1_100_008]);
+        let covers = bx(b"ilst", &bx(b"covr", &picture));
+        let key = bx(b"mdta", b"");
+        let key = [&key[..], &bx(b"mdta", b"com.apple.quicktime.artwork")].concat();
+        let entries = [vec![0; 4], (2 * count).to_be_bytes().to_vec()].concat();
+        let keys = bx(b"keys", &[entries, key.repeat(count as usize)].concat());
+        let item = bx(&2u32.to_be_bytes(), &bx(b"data", &[0; 9]));
+        let small = bx(b"covr", &bx(b"data", &[0; 9]));
+        for repeated in [
+            bx(b"ilst", b""),
+            bx(b"ilst", &item),
+            bx(b"ilst", &small),
+            bx(b"keys", &[0; 8]),
+            bx(b"meta", &keys[..16]),
+        ] {
+            let lists = repeated.repeat(count as usize);
+            let one = bx(b"ilst", &[item.clone(), small.clone()].concat().repeat(500));
+            let meta = [&[0; 4], &keys[..], &covers, &lists, &one].concat();
+            let file = bx(
+                b"udta",
+                &[bx(b"meta", &meta), repeated.repeat(100)].concat(),
+            );
+            let len = file.len() as u64;
+            let Ok(Parsed::Done(header)) = parse_box_header(&file, 0, len) else {
+                panic!("no box");
+            };
+            let place = file.windows(16).position(|w| w == [1; 16]).unwrap() as u64 + 8;
+            let offsets = BTreeSet::from([place]);
+            for exclude in [
+                Exclude::Extraction {
+                    item: None,
+                    keep: &offsets,
+                },
+                Exclude::Values {
+                    values: &offsets,
+                    gapless: false,
+                },
+            ] {
+                STEPS.set(0);
+                let boxes = tags_without(
+                    None,
+                    &[header],
+                    exclude,
+                    &mut SliceSource::new(&file),
+                    &mut Retained::new(&Limits::default()),
+                    &mut Covers::default(),
+                    &mut |_| {},
+                );
+                assert_eq!(boxes.unwrap().len(), 1);
+                let steps = STEPS.get();
+                assert!(steps > count as usize);
+                assert!(steps <= file.len() - picture.len(), "{steps}");
+            }
+        }
+    }
 }

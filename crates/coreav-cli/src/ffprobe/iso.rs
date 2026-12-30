@@ -960,6 +960,7 @@ fn cover_streams(
             offset: cover.offset,
             size: u64::try_from(cover.data.len()).unwrap_or(u64::MAX),
             in_file,
+            listed: true,
             readable: true,
             srgb: false,
         };

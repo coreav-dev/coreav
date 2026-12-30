@@ -18,7 +18,8 @@ use coreav_isobmff::{
     Source, Track, probe,
 };
 use coreav_isobmff_write::{
-    Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
+    Chapter, ExtractError, HeaderMetadata, KeptCovers, Summary, TrackChoice, extract_audio,
+    extract_audio_from,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -497,7 +498,7 @@ fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, Extrac
         HeaderMetadata::Copy,
         origin,
         &[],
-        &[],
+        KeptCovers::default(),
         &mut out,
     )?;
     let movie = probe(
@@ -581,7 +582,7 @@ fn an_origin_moves_the_nero_chapters() {
             HeaderMetadata::Copy,
             origin,
             &[],
-            &[],
+            KeptCovers::default(),
             &mut out,
         )
         .unwrap();
@@ -645,7 +646,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
             HeaderMetadata::Copy,
             Rational::from_int(0),
             &chapters,
-            &[],
+            KeptCovers::default(),
             &mut out,
         )
         .unwrap();
@@ -1447,7 +1448,10 @@ fn named_cover_pictures_stay() {
             HeaderMetadata::Copy,
             Rational::from_int(0),
             &[],
-            &kept,
+            KeptCovers {
+                offsets: &kept,
+                all_metadata: false,
+            },
             &mut out,
         )
         .unwrap();
@@ -1538,7 +1542,10 @@ fn large_keyed_artwork_stays_when_its_keys_are_whole() {
             HeaderMetadata::Copy,
             Rational::from_int(0),
             &[],
-            &[place],
+            KeptCovers {
+                offsets: &[place],
+                all_metadata: false,
+            },
             &mut out,
         )
         .unwrap();
@@ -1550,6 +1557,93 @@ fn large_keyed_artwork_stays_when_its_keys_are_whole() {
             usize::from(!kept)
         );
     }
+}
+
+/// Extracts with the cover pictures at `offsets`.
+fn extract_with(
+    source: &[u8],
+    offsets: &[u64],
+    all_metadata: bool,
+) -> Result<(Summary, Vec<u8>), ExtractError> {
+    let mut out = Vec::new();
+    let summary = extract_audio_from(
+        SliceSource::new(source),
+        &Limits::default(),
+        &Allowlist::default(),
+        TrackChoice::FirstAudio,
+        HeaderMetadata::Copy,
+        Rational::from_int(0),
+        &[],
+        KeptCovers {
+            offsets,
+            all_metadata,
+        },
+        &mut out,
+    )?;
+    Ok((summary, out))
+}
+
+/// A caller that needs all of the metadata gets an error where a box of it
+/// cannot be copied, and another caller learns which.
+#[test]
+fn metadata_that_cannot_be_copied_is_refused_or_named() {
+    let plain = aac_movie(100, 10, None, false);
+    let title = items_udta(&[list_item(b"\xa9nam", 1, b"A title")]);
+    let cover = items_udta(&[list_item(b"covr", 13, &[7; 100])]);
+    let empty = |count: usize| vec![bx(b"udta", &[]); count];
+    let whole = keyed_meta(&[b"com.apple.quicktime.title"], 1, &[(1, 1, b"Keyed")]);
+    let short = keyed_meta(&[b"com.apple.quicktime.title"], 2, &[(1, 1, b"Keyed")]);
+    let large = bx(b"udta", &bx(b"free", &vec![0; 17 << 20]));
+    for (boxes, copied) in [
+        (vec![cover.clone(), title.clone()], true),
+        (
+            [vec![cover.clone()], empty(62), vec![title.clone()]].concat(),
+            true,
+        ),
+        (
+            [vec![cover.clone()], empty(63), vec![title.clone()]].concat(),
+            false,
+        ),
+        (vec![cover.clone(), whole], true),
+        (vec![cover.clone(), short], false),
+        (vec![cover.clone(), large], false),
+    ] {
+        let source = with_moov_children(&plain, &cat(&boxes));
+        let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+        let (_, output) = extract_with(&source, &[at], false).unwrap();
+        assert!(has(&output, &cover));
+        match extract_with(&source, &[at], true) {
+            Ok((_, output)) => assert!(copied && has(&output, boxes.last().unwrap())),
+            Err(ExtractError::Source(Error::Unsupported { .. })) => assert!(!copied),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let boxes = [empty(64), vec![cover]].concat();
+    let source = with_moov_children(&plain, &cat(&boxes));
+    let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+    let (summary, _) = extract_with(&source, &[at], false).unwrap();
+    assert!(summary.uncopied_metadata.iter().any(|b| b.contains(&at)));
+}
+
+/// The gapless item is found, and left out, behind pictures whose boxes have
+/// 64-bit sizes.
+#[test]
+fn a_gapless_item_behind_large_box_headers_is_left_out() {
+    let wide = |kind: &[u8; 4], body: &[u8]| {
+        let size = (body.len() as u64 + 16).to_be_bytes();
+        cat(&[u32s(&[1]), kind.to_vec(), size.to_vec(), body.to_vec()])
+    };
+    let gapless = smpb_item(" 00000000 00000840 00000120 00000000000186A0 00000000");
+    let value = cat(&[u32s(&[13, 0]), vec![7; 1_100_000]]);
+    let cover = wide(b"covr", &wide(b"data", &value));
+    let plain = aac_movie(100, 10, None, false);
+    let source = with_moov_children(&plain, &items_udta(&[cover.clone(), gapless]));
+    let at = source.windows(64).position(|w| w == [7; 64]).unwrap() as u64;
+    let (_, output) = extract_with(&source, &[at], true).unwrap();
+    assert!(!has(&output, b"iTunSMPB"));
+    let whole = wide(b"covr", &bx(b"data", &value));
+    assert!(has(&output, &whole) || has(&output, &cover));
+    assert!(extract(&output, TrackChoice::FirstAudio).is_ok());
 }
 
 #[test]
