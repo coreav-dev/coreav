@@ -18,8 +18,8 @@ use coreav_isobmff::{
     Source, Track, probe,
 };
 use coreav_isobmff_write::{
-    Chapter, ExtractError, HeaderMetadata, KeptCovers, Summary, TrackChoice, extract_audio,
-    extract_audio_from,
+    AudioClipOptions, Chapter, ExtractError, HeaderMetadata, KeptCovers, Summary, TrackChoice,
+    clip_audio_mp4, extract_audio, extract_audio_from,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -1444,6 +1444,73 @@ fn extract_within(data: &[u8], limits: &Limits) -> Vec<u8> {
 
 fn has(data: &[u8], what: &[u8]) -> bool {
     data.windows(what.len()).any(|w| w == what)
+}
+
+/// A cut keeps the boxes that describe the movie and its track, without what
+/// is only true of the whole source: its gapless item, whether or not it adds
+/// up, and its chapter list. The cover pictures are left out too.
+#[test]
+fn a_cut_keeps_the_tags_of_its_source() {
+    let cover = list_item(b"covr", 13, b"\xff\xd8\xff\xe0 a picture");
+    let titles = [&b"A title"[..], b"Track title"].map(|t| list_item(b"\xa9nam", 1, t));
+    let list = |start: u8| {
+        let head = [1, 0, 0, 0, 0, 0, 0, 0, 1];
+        let chapter = [0, 0, 0, 0, 0, 0, 0, start, 1, b'a'];
+        bx(b"chpl", &[&head[..], &chapter].concat())
+    };
+    let plain = aac_movie(100, 10, None, false);
+    let track = items_udta(&[titles[1].clone(), cover.clone()]);
+    let tracked = inserted(&plain, &[b"moov", b"trak"], plain.len(), &track);
+    let large = list_item(b"covr", 13, &vec![9; 1_100_000]);
+    // Its `data` box is longer than the item.
+    let cut_off = bx(b"covr", b"\0\0\x01\0data a picture");
+    for (gapless, cover) in [
+        (
+            " 00000000 00000840 00000120 00000000000186A0 00000000",
+            &cover,
+        ),
+        (
+            " 00000000 00000840 00000000 0000000000000001 00000000",
+            &large,
+        ),
+        (
+            " 00000000 00000840 00000120 00000000000186A0 00000000",
+            &cut_off,
+        ),
+    ] {
+        let items = items_udta(&[titles[0].clone(), cover.clone(), smpb_item(gapless)]);
+        let children = cat(&[list(5), items[8..].to_vec(), bx(b"meta", &[])]);
+        let source = with_moov_children(&tracked, &bx(b"udta", &children));
+        let chapter = Chapter {
+            start_ns: 0,
+            end_ns: 300_000_000,
+            title: Some("b".to_owned()),
+        };
+        for chapters in [&[][..], &[chapter]] {
+            let mut out = Vec::new();
+            clip_audio_mp4(
+                SliceSource::new(&source),
+                &Limits::default(),
+                &Allowlist::default(),
+                &AudioClipOptions {
+                    audio: TrackChoice::FirstAudio,
+                    start: Rational::from_int(0),
+                    end: Rational::new(1, 2),
+                },
+                chapters,
+                &mut out,
+            )
+            .unwrap();
+            assert!(has(&out, &items_udta(&titles[1..])));
+            assert!(has(&out, &items_udta(&titles[..1])[8..]));
+            assert!(has(&out, &bx(b"meta", &[])));
+            assert!(!has(&out, b"covr") && !has(&out, b"iTunSMPB"));
+            assert!(!has(&out, &list(5)));
+            assert_eq!(has(&out, b"chpl"), !chapters.is_empty());
+            let boxes = out.windows(4).filter(|w| w == b"udta").count();
+            assert_eq!(boxes, 2);
+        }
+    }
 }
 
 #[test]

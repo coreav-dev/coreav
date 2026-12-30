@@ -372,6 +372,7 @@ fn try_split_from(source: &[u8], step: Rational) -> Result<(Rational, Vec<Vec<u8
             video: VideoChoice::First,
             audio: AudioChoice::First,
             at: SplitAt::Every(step),
+            keep_tags: false,
         },
         move |index| {
             opened.borrow_mut().push(Vec::new());

@@ -1548,6 +1548,14 @@ copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
 the fixtures). The clip oracle is the bar, at its own rules.
 
+A clip, and each segment of `-f segment`, has the source's `udta` and `meta`
+boxes of the movie and of its tracks, and the tracks' names, as an uncut copy
+does, so its title, artist and other tags are those of the source (black box:
+with `-ss`, `-t` and `-to` after `-i`, and with `-t` and `-to` before it). It
+leaves out the cover pictures, and the gapless item (`iTunSMPB`), which
+describes the source's packets. With `-ss` before `-i`, a source that has such
+boxes goes to `ffmpeg`.
+
 `coreav clip` starts and ends the audio with the video. `coreav ffmpeg` keeps
 all of the range (`clip_mp4_range`), as `ffmpeg` does: where no keyframe is
 presented at or before the start, the clip's time 0 is the start and the

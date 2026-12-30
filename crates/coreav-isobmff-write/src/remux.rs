@@ -937,6 +937,9 @@ fn remux<S: Source, R: Source, W: Write>(
                 &mut |g| note(&mut k.gone, &mut k.gone_more, g),
             )?;
             muxer.set_boxes(index, tags)?;
+            if let Some(name) = &k.track.handler_name {
+                muxer.set_handler_name(index, name.clone())?;
+            }
         }
         // Per-sample information stays valid when every sample is copied in
         // order; a fragmented source has more of it in its fragments, which
@@ -1620,6 +1623,9 @@ pub(crate) enum Exclude<'a> {
         item: Option<u64>,
         keep: &'a BTreeSet<u64>,
     },
+    /// As [`Exclude::Extraction`] with no cover to keep, and every `iTunSMPB`
+    /// item: it counts the samples of the whole source.
+    Cut,
 }
 
 impl Exclude<'_> {
@@ -1628,6 +1634,7 @@ impl Exclude<'_> {
         match self {
             Self::Values { values, .. } => !values.contains(&value),
             Self::Extraction { keep, .. } => keep.contains(&value),
+            Self::Cut => false,
         }
     }
 }
@@ -1877,7 +1884,7 @@ fn without_covers(
         children.push((child, payload.get(pos..end).ok_or_else(overflow)?));
         pos = end;
     }
-    let extraction = matches!(exclude, Exclude::Extraction { .. });
+    let extraction = !matches!(exclude, Exclude::Values { .. });
     let meta_keys = match children.iter().find(|(c, _)| c.kind.0 == *b"keys") {
         Some((child, bytes)) if extraction && level == Level::Meta => {
             let body = bytes
@@ -1907,7 +1914,7 @@ fn without_covers(
         }
         let cover_item = || level == Level::List && metadata::is_cover_entry(child.kind, keys);
         let edited = match exclude {
-            Exclude::Values { gapless: false, .. }
+            Exclude::Values { gapless: false, .. } | Exclude::Cut
                 if level == Level::List && is_gapless_item(&child, bytes) =>
             {
                 Edited::Removed(BoxDropReason::NotCarried)
@@ -1921,6 +1928,9 @@ fn without_covers(
             Exclude::Extraction { keep, .. }
                 if keep.is_empty() && covers.is_none() && cover_item() =>
             {
+                Edited::Removed(BoxDropReason::NotCarried)
+            }
+            Exclude::Cut if covers.is_none() && cover_item() => {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
             _ if level == Level::Item && stored.kind.0 == *b"data" => {
@@ -1942,7 +1952,9 @@ fn without_covers(
                 }
             }
             // Only the items of cover pictures lose `data` boxes.
-            Exclude::Extraction { .. } if level == Level::List && !cover_item() => Edited::Same,
+            Exclude::Extraction { .. } | Exclude::Cut if level == Level::List && !cover_item() => {
+                Edited::Same
+            }
             _ => {
                 let body = bytes
                     .get(usize::from(child.header_len)..)
