@@ -417,6 +417,70 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
 /// An encode states the duration of frames that keep to the source's rate, in
 /// clocks that hold it and in clocks that round it, and none for frames that
 /// don't keep to any.
+/// Copies between MP4 and Matroska state the scan type their source states,
+/// as FFmpeg's do. H.264 without a `fiel` box states it in its pictures only.
+#[test]
+fn a_copy_states_the_scan_type_its_source_states() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("scan-type");
+    let order = |path: &Path| {
+        let entries = ["-show_entries", "stream=field_order", "-of", "csv=p=0"];
+        let mut probe = Command::new(&ffprobe);
+        String::from_utf8(run(probe.args(["-v", "error"]).args(entries).arg(path))).unwrap()
+    };
+    let ours = |from: &Path, to: &Path| {
+        success(core(from, to, &["-y", "-c", "copy"], &ffmpeg, true));
+        order(to)
+    };
+    let theirs = |from: &Path, to: &Path, options: &[&str]| {
+        let mut copy = Command::new(&ffmpeg);
+        copy.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(from);
+        run(copy.args(["-c", "copy"]).args(options).arg(to));
+        order(to)
+    };
+    let names = ["progressive", "tt", "bb", "tb", "bt"];
+    for (codec, video) in [
+        ("hevc", "libx265"),
+        ("vp9", "libvpx-vp9"),
+        ("h264", "libx264"),
+    ] {
+        let coded = dir.join(format!("{codec}.mkv"));
+        fixture(&ffmpeg, &coded, video, "aac");
+        for name in names {
+            for (from, to) in [("mp4", "mkv"), ("mkv", "mp4")] {
+                let case = format!("{codec} {name} {from}");
+                let source = dir.join(format!("{codec}-{name}.{from}"));
+                let stated = theirs(&coded, &source, &["-field_order", name, "-an"]);
+                // FFmpeg writes no `fiel` box for H.264 in MP4.
+                assert!(stated.trim() == name || codec == "h264", "{case}: {stated}");
+                let expected = theirs(&source, &dir.join(format!("theirs.{to}")), &[]);
+                assert_eq!(
+                    ours(&source, &dir.join(format!("ours.{to}"))),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
+    }
+    // x265's settings in the media also hold the word `field`.
+    let undetermined: [(&str, &[u8], usize, &str); 2] = [
+        ("hevc-tt.mp4", b"\0\0\0\x0afiel\x02", 8, "unknown.mkv"),
+        ("hevc-progressive.mkv", b"\x9a\x81\x02", 2, "unknown.mp4"),
+    ];
+    for (name, stated, value, output) in undetermined {
+        let source = dir.join(name);
+        let mut bytes = std::fs::read(&source).unwrap();
+        let at = bytes.windows(stated.len()).position(|b| b == stated);
+        bytes[at.unwrap() + value] = 0;
+        std::fs::write(&source, bytes).unwrap();
+        let expected = theirs(&source, &dir.join(format!("theirs-{output}")), &[]);
+        assert_eq!(expected.trim(), "unknown", "{name}");
+        assert_eq!(ours(&source, &dir.join(output)), expected, "{name}");
+    }
+}
+
 #[test]
 fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     let Some((ffmpeg, ffprobe)) = tools() else {

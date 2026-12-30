@@ -4,7 +4,7 @@ use super::{
     overflow, unsupported,
 };
 use crate::audio;
-use coreav_isobmff::{Allowlist, Codec, EditList, Limits, TrackKind};
+use coreav_isobmff::{Allowlist, Codec, EditList, FourCc, Limits, TrackKind};
 
 /// What stands in the place of a source stream.
 pub(super) struct Replaced {
@@ -153,9 +153,35 @@ pub(super) fn isobmff<S: Source>(
                 0,
             )?;
             let mut header = iso_mapping(d)?;
-            if let Media::Video { colour, pose, .. } = &mut header.media {
+            if let Media::Video {
+                colour,
+                pose,
+                interlaced,
+                field_order,
+                ..
+            } = &mut header.media
+            {
                 *colour = d.color;
                 *pose = config::pose(&t.display_matrix);
+                if d.other_boxes.contains(&FourCc(*b"fiel")) {
+                    if scanned.is_none() {
+                        scanned = match crate::scan::scan(source, limits) {
+                            Err(error @ coreav_isobmff::Error::Io(_)) => return Err(iso(error)),
+                            file => file.ok(),
+                        };
+                    }
+                    let track = scanned.as_ref().and_then(|f| f.traks.get(t.stream_index));
+                    let fiel = match track {
+                        Some(track) => track.fiel(source).map_err(iso)?,
+                        None => None,
+                    };
+                    // RFC 9559 5.1.4.1.28.2 numbers the orders as `fiel` does.
+                    (*interlaced, *field_order) = match fiel {
+                        Some([1, _]) => (2, 2),
+                        Some([2, order @ (1 | 6 | 9 | 14)]) => (1, order),
+                        _ => (0, 2),
+                    };
+                }
             }
             header
         };

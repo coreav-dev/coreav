@@ -310,13 +310,9 @@ pub fn join_mp4<S: Source, W: Write>(
     if matches!(
         first.video.description.codec,
         Codec::Av1 | Codec::Vp9 | Codec::Hevc
-    ) && let Some(header) = track_metadata.and_then(|track| track.fiel)
+    ) && let Some(track) = track_metadata
     {
-        let mut bytes = [0; 2];
-        Shared(source)
-            .read_exact_at(header.payload_offset(), &mut bytes)
-            .map_err(|e| at(0, e))?;
-        labels.fiel = Some(bytes);
+        labels.fiel = track.fiel(&mut Shared(source)).map_err(|e| at(0, e))?;
     }
     let video_entry = visual_sample_entry(first.video, &labels).map_err(JoinError::Output)?;
     Shared(source).release();
