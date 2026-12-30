@@ -60,6 +60,17 @@ fn tagged(ffmpeg: &Path, path: &Path, covers: &[&Path]) {
         .arg(path));
 }
 
+/// The hashes of the cover pictures of a file.
+fn attached(ffprobe: &Path, path: &Path) -> Vec<Value> {
+    let (streams, packets) = streams_and_data(ffprobe, path);
+    let attached = |packet: &&Value| {
+        let index = usize::try_from(packet["stream_index"].as_u64().unwrap()).unwrap();
+        streams[index]["disposition"]["attached_pic"] == 1
+    };
+    let covers = packets.iter().filter(attached);
+    covers.map(|packet| packet["data_hash"].clone()).collect()
+}
+
 /// Runs the command natively. Returns what it prints.
 fn native(ffmpeg: &Path, input: &Path, args: &[&str], output: &Path) -> String {
     let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
@@ -139,16 +150,11 @@ fn copies_and_encodes_keep_the_covers_that_they_select() {
                 .arg(&input)
                 .args(args)
                 .arg(&expected));
-            let pictures = |path: &Path| -> Vec<Value> {
-                let (streams, packets) = streams_and_data(ffprobe, path);
-                let attached = |packet: &&Value| {
-                    let index = usize::try_from(packet["stream_index"].as_u64().unwrap()).unwrap();
-                    streams[index]["disposition"]["attached_pic"] == 1
-                };
-                let covers = packets.iter().filter(attached);
-                covers.map(|packet| packet["data_hash"].clone()).collect()
-            };
-            assert_eq!(pictures(&actual), pictures(&expected), "{name} {args:?}");
+            assert_eq!(
+                attached(ffprobe, &actual),
+                attached(ffprobe, &expected),
+                "{name} {args:?}"
+            );
             assert_eq!(
                 tags(ffprobe, &actual),
                 tags(ffprobe, &expected),
@@ -197,6 +203,105 @@ fn covers_past_the_limit_are_named_and_the_tags_stay() {
             let quiet = ["-v", "error", "-map", "0", "-c", "copy"];
             assert_eq!(native(ffmpeg, &input, &quiet, &output), "");
         }
+    }
+}
+
+/// A map of a large cover alone is one that the source has.
+#[test]
+fn a_large_cover_that_only_a_map_names_is_left_to_ffmpeg() {
+    let oracle = test_oracle::require();
+    let ffmpeg = oracle.ffmpeg();
+    let dir = scratch("mapped");
+    let (_, large) = pictures(ffmpeg, &dir, &[1_100_000]);
+    let input = dir.join("in.m4a");
+    covered(ffmpeg, &input, &[&large[0]]);
+    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-y", "-i"])
+        .arg(&input)
+        .arg("-i")
+        .arg(&input)
+        .args(["-map", "0", "-map", "1:v", "-c", "copy"])
+        .arg(dir.join("out.mp4"))
+        .env("COREAV_FFMPEG", ffmpeg)
+        .env("COREAV_FALLBACK", "off")
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(result.stderr).unwrap();
+    assert_eq!(result.status.code(), Some(4), "{printed}");
+}
+
+/// Of the covers that FFmpeg writes, each kind of job writes or names every one,
+/// and no other, with one input and with two.
+#[test]
+fn every_selected_cover_is_kept_or_named() {
+    let oracle = test_oracle::require();
+    let (ffmpeg, ffprobe) = (oracle.ffmpeg(), oracle.ffprobe());
+    let dir = scratch("selected");
+    let (_, large) = pictures(ffmpeg, &dir, &[1_100_000, 2_000_000]);
+    let [one, two, video, bare, plain] =
+        ["one.m4a", "two.m4a", "video.mp4", "bare.m4a", "plain.mp4"].map(|name| dir.join(name));
+    covered(ffmpeg, &one, &[&large[0]]);
+    covered(ffmpeg, &two, &[&large[0], &large[1]]);
+    tagged(ffmpeg, &video, &[&large[0]]);
+    covered(ffmpeg, &bare, &[]);
+    covered(ffmpeg, &plain, &[]);
+    let copy = ["-map", "0", "-c", "copy"];
+    let automatic = ["-c", "copy"];
+    let sound = ["-map", "0", "-c:v", "copy", "-c:a", "aac"];
+    let picture = [
+        "-map", "0", "-c:v:0", "libx264", "-c:v:1", "copy", "-c:a", "copy",
+    ];
+    let both = ["-map", "0", "-map", "1", "-c", "copy"];
+    let audio = ["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac"];
+    let cut = ["-map", "0", "-c", "copy", "-t", "0.5"];
+    for (inputs, args, kept, named) in [
+        (&[&two][..], &copy[..], 2, 0),
+        (&[&two, &bare], &copy, 2, 0),
+        (&[&two], &automatic, 1, 0),
+        (&[&two, &one], &automatic, 1, 0),
+        (&[&two, &bare], &automatic, 1, 0),
+        (&[&bare, &two], &automatic, 0, 1),
+        (&[&two, &plain], &automatic, 0, 0),
+        (&[&plain, &two], &automatic, 0, 0),
+        (&[&two, &one], &both, 2, 1),
+        (&[&video, &one], &both, 1, 1),
+        (&[&video], &copy, 1, 0),
+        (&[&video, &one], &copy, 1, 0),
+        (&[&two], &sound, 0, 2),
+        (&[&two, &bare], &sound, 0, 2),
+        (&[&two, &one], &sound, 0, 2),
+        (&[&video], &sound, 1, 0),
+        (&[&video, &one], &sound, 1, 0),
+        (&[&video], &picture, 1, 0),
+        (&[&video, &one], &picture, 1, 0),
+        (&[&video, &one], &audio, 1, 0),
+        (&[&two], &cut, 0, 2),
+    ] {
+        let (actual, expected) = (dir.join("out.mp4"), dir.join("expected.mp4"));
+        let second: Vec<&str> = inputs[1..]
+            .iter()
+            .flat_map(|input| ["-i", input.to_str().unwrap()])
+            .chain(args.iter().copied())
+            .collect();
+        let printed = native(ffmpeg, inputs[0], &second, &actual);
+        run(Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(inputs[0])
+            .args(&second)
+            .arg(&expected));
+        let (actual, expected) = (attached(ffprobe, &actual), attached(ffprobe, &expected));
+        assert_eq!(actual, expected[..kept], "{inputs:?} {args:?}");
+        assert_eq!(expected.len(), kept + named, "{inputs:?} {args:?}");
+        assert_eq!(
+            printed.lines().count(),
+            named,
+            "{inputs:?} {args:?}: {printed}"
+        );
+        assert_eq!(
+            printed.matches("warning: the cover picture").count(),
+            named,
+            "{inputs:?} {args:?}: {printed}"
+        );
     }
 }
 
