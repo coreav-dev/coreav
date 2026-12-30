@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use coreav_decode::picture_pool::Pool;
 use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
-    Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Orientation, Picture, PixelFormat,
-    RgbLayout,
+    Chroma, ChromaLocation, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Orientation,
+    Picture, PixelFormat, RgbLayout,
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
@@ -977,9 +977,14 @@ fn decode(
     let go_on = |read| time.go_on(read);
     #[cfg(not(feature = "transcode"))]
     let go_on = |_| Ok(());
-    let decoder = video
-        .cut(&mut source, decoder, None, go_on)
-        .map_err(failed)?;
+    // Image files are scaled to one size instead.
+    let decoder = if command.muxer == Muxer::Image2 {
+        decoder
+    } else {
+        video
+            .cut(&mut source, decoder, None, go_on)
+            .map_err(failed)?
+    };
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
@@ -1011,6 +1016,9 @@ fn decode(
         header: None,
         shape: None,
         input_shape: None,
+        decoded: None,
+        size: None,
+        stretch: (1, 1),
         continuous: None,
         started,
         held: Vec::new(),
@@ -1450,6 +1458,11 @@ impl Choice {
         self.limit.is_some_and(|limit| self.count >= limit) || self.pacer.done()
     }
 
+    /// Whether FFmpeg decodes the frame of `pts` too, also to leave it out.
+    fn decodes(&self, pts: i64) -> bool {
+        self.times.contains_key(&pts)
+    }
+
     /// How often to write the frame placed before the one of `pts` again,
     /// and then that one. `None` leaves it out.
     fn place(&mut self, pts: i64) -> Result<Option<Writes>, Stop> {
@@ -1553,6 +1566,13 @@ struct Run<'a> {
     header: Option<String>,
     shape: Option<(u32, u32, PixelFormat)>,
     input_shape: Option<(u32, u32, PixelFormat)>,
+    /// The shape of the frame decoded last, also of one left out.
+    decoded: Option<(u32, u32, PixelFormat)>,
+    /// The size of the first decoded frame, turned. FFmpeg scales every image
+    /// to it, also when `-ss` leaves that frame out.
+    size: Option<(u32, u32)>,
+    /// How much wider the pixels of the first image became by scaling it.
+    stretch: (u64, u64),
     continuous: Option<Continuous>,
     started: &'a mut bool,
     /// The first images of a pipe, up to [`HELD_IMAGES`], as long as FFmpeg can
@@ -1608,6 +1628,18 @@ impl Run<'_> {
                 "a decoded frame without a presentation timestamp",
             ))
         })?;
+        if self.choice.decodes(pts) {
+            let (width, height) = (frame.width(), frame.height());
+            let shape = (width, height, frame.format());
+            if self.decoded.replace(shape).is_some_and(|old| old != shape) {
+                self.choice.pacer.restart_input();
+            }
+            self.size.get_or_insert(if self.orientation.swaps_sides() {
+                (height, width)
+            } else {
+                (width, height)
+            });
+        }
         let Some(writes) = self.choice.place(pts)? else {
             return Ok(());
         };
@@ -1726,7 +1758,8 @@ impl Run<'_> {
     /// on its samples.
     fn prepare(&mut self, mut frame: Frame) -> Result<Image, Stop> {
         let input_shape = (frame.width(), frame.height(), frame.format());
-        if self.input_shape.is_some_and(|old| old != input_shape) {
+        let raw = self.encoder == VideoEncoder::Rawvideo;
+        if raw && self.input_shape.is_some_and(|old| old != input_shape) {
             return Err(decode_error(coreav_decode::Error::new(
                 coreav_decode::ErrorKind::InvalidData,
                 "video dimensions or pixel format changed",
@@ -1738,7 +1771,7 @@ impl Run<'_> {
         let picture = frame.pixels.into_cpu().map_err(frame_error)?;
         let raw_rgb = raw_rgb(self.command);
         let content = match self.encoder {
-            VideoEncoder::Png => Content::Png(self.aspect()),
+            VideoEncoder::Png => Content::Png(None),
             VideoEncoder::Bmp => Content::Bmp,
             VideoEncoder::Rawvideo if raw_rgb == Some(Rgb::Bgr24) => Content::BlueFirst,
             VideoEncoder::Rawvideo => Content::Samples,
@@ -1818,15 +1851,31 @@ impl Run<'_> {
             self.orientation = self.own_turn;
             self.listed = None;
         }
-        #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
         let mut image = Image {
             picture,
             orientation: self.orientation,
             color,
+            size: None,
             content,
             threads: self.images.runs_here() && !one_thread(self.command),
             pictures: Arc::clone(&self.pictures),
         };
+        if !raw {
+            let (own_width, own_height) = image.turned();
+            let (width, height) = self.size.unwrap_or((own_width, own_height));
+            image.size = self.size;
+            // Scaling the first image changes the shape of its pixels, which
+            // FFmpeg then states in every image.
+            if self.shape.is_none() {
+                self.stretch = (
+                    u64::from(own_width) * u64::from(height),
+                    u64::from(own_height) * u64::from(width),
+                );
+            }
+            if let Content::Png(aspect) = &mut image.content {
+                *aspect = self.aspect();
+            }
+        }
         let shape = image.shape();
         if let Some(size) = &self.command.encoding.size {
             if *size != format!("{}x{}", shape.0, shape.1) {
@@ -2027,13 +2076,24 @@ impl Run<'_> {
     }
 
     fn aspect(&self) -> Option<(u64, u64)> {
-        self.pixel_aspect.map(|(a, b)| {
-            if self.orientation.swaps_sides() {
-                (b, a)
-            } else {
-                (a, b)
-            }
-        })
+        let (a, b) = self.pixel_aspect?;
+        let (a, b) = if self.orientation.swaps_sides() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let (wide, high) = self.stretch;
+        if wide == high {
+            return Some((a, b));
+        }
+        let across = i128::from(a).checked_mul(i128::from(wide))?;
+        let ratio = Rational::new(across, b.checked_mul(high)?)?;
+        let most = i32::MAX.unsigned_abs();
+        let side = |side: u32| (side <= most).then_some(u64::from(side));
+        Some((
+            side(u32::try_from(ratio.num).ok()?)?,
+            side(u32::try_from(ratio.den).ok()?)?,
+        ))
     }
 }
 
@@ -2133,6 +2193,8 @@ struct Image {
     orientation: Orientation,
     /// What the samples mean, where they become RGB.
     color: Option<ColorInfo>,
+    /// The size to scale the turned picture to, if not its own.
+    size: Option<(u32, u32)>,
     content: Content,
     /// Whether the conversion of a large picture may start threads.
     threads: bool,
@@ -2152,22 +2214,35 @@ enum Content {
 impl Image {
     /// The size and format of the picture turned and converted.
     fn shape(&self) -> (u32, u32, PixelFormat) {
-        let (width, height) = (self.picture.width(), self.picture.height());
         let format = match self.color {
             Some(_) => PixelFormat::Rgb24,
             None => self.picture.format(),
         };
+        let (width, height) = self.size.unwrap_or(self.turned());
+        (width, height, format)
+    }
+
+    /// The size of the picture turned.
+    fn turned(&self) -> (u32, u32) {
+        let (width, height) = (self.picture.width(), self.picture.height());
         if self.orientation.swaps_sides() {
-            (height, width, format)
+            (height, width)
         } else {
-            (width, height, format)
+            (width, height)
         }
     }
 
-    /// About what the picture, its RGB samples and the image take.
+    /// About what the picture, its RGB samples and the image take, or more
+    /// where the picture is scaled.
     fn bytes(&self) -> u64 {
-        let pixels = u64::from(self.picture.width()) * u64::from(self.picture.height());
-        pixels.saturating_mul(8)
+        let own = self.turned();
+        let size = self.size.unwrap_or(own);
+        let pixels = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+        if size == own {
+            pixels(own).saturating_mul(8)
+        } else {
+            pixels(own).max(pixels(size)).saturating_mul(24)
+        }
     }
 
     /// Turns the picture and converts it to RGB where it must be, laid out as
@@ -2189,8 +2264,22 @@ impl Image {
             self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
         let mut layout = RgbLayout::Rgb;
-        if let Some(color) = color {
-            let (width, height) = (self.picture.width(), self.picture.height());
+        let own = (self.picture.width(), self.picture.height());
+        let size = self.size.filter(|size| !turned_last && *size != own);
+        if let Some(((width, height), color)) = size.zip(color) {
+            self.picture = self
+                .picture
+                .resize_to_rgb_with_parallelism(
+                    width,
+                    height,
+                    Filter::Bicubic,
+                    &color,
+                    ChromaUpsampling::FfmpegCompatible,
+                    self.threads,
+                )
+                .map_err(frame_error)?;
+        } else if let Some(color) = color {
+            let (width, height) = own;
             // A bitmap's rows of other widths need padding.
             if !turned_last && (wanted != RgbLayout::Bitmap || width % 4 == 0) {
                 layout = wanted;
@@ -2216,6 +2305,16 @@ impl Image {
         }
         if turned_last {
             self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
+        }
+        let own = (self.picture.width(), self.picture.height());
+        if let Some((width, height)) = self.size.filter(|size| *size != own) {
+            let siting = match self.picture.format() {
+                PixelFormat::Yuv { .. } => ChromaSiting::FfmpegCompatible,
+                _ => ChromaSiting::Location(None),
+            };
+            self.picture = (self.picture)
+                .resize_with(width, height, Filter::Bicubic, siting)
+                .map_err(frame_error)?;
         }
         Ok(layout)
     }
@@ -2346,6 +2445,7 @@ struct Decoding {
     frames: usize,
     bytes: u64,
     unconditional: u64,
+    format: Option<PixelFormat>,
 }
 
 impl Decoding {
@@ -2357,6 +2457,7 @@ impl Decoding {
             frames: 0,
             bytes: 0,
             unconditional,
+            format: None,
         }
     }
 
@@ -2393,6 +2494,14 @@ impl Decoding {
             return Ok(None);
         };
         let (width, height, format) = (frame.width(), frame.height(), frame.format());
+        // FFmpeg as the decoder names the new format but keeps writing the first.
+        let changed = self.format.replace(format).is_some_and(|old| old != format);
+        if changed && self.inner.info().fell_back() {
+            return Err(decode_error(coreav_decode::Error::new(
+                coreav_decode::ErrorKind::InvalidData,
+                "video dimensions or pixel format changed",
+            )));
+        }
         for plane in 0..format.plane_count() {
             let rows = format
                 .plane_size(plane, width, height)
@@ -2725,6 +2834,9 @@ mod tests {
             header: None,
             shape: Some(original_shape),
             input_shape: Some(original_shape),
+            decoded: None,
+            size: None,
+            stretch: (1, 1),
             continuous: None,
             started: &mut started,
             held: Vec::new(),
@@ -2790,6 +2902,9 @@ mod tests {
             header: None,
             shape: None,
             input_shape: None,
+            decoded: None,
+            size: None,
+            stretch: (1, 1),
             continuous: None,
             started: &mut started,
             held: Vec::new(),
@@ -3188,6 +3303,9 @@ mod tests {
             header: None,
             shape: None,
             input_shape: None,
+            decoded: None,
+            size: None,
+            stretch: (1, 1),
             continuous: Some(Continuous {
                 writer: Some(Sink::Stdout(BufWriter::new(Box::new(SlowReader(SLOW))))),
                 temporary: PathBuf::new(),
@@ -3336,7 +3454,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("coreav-late-look-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         for (encoder, options, name) in [
-            (VideoEncoder::Png, "-frames:v 1", "out-%02d.png"),
+            (VideoEncoder::Png, "-c:v png -f image2pipe", "-"),
             (VideoEncoder::Rawvideo, "-f rawvideo", "out.yuv"),
             (VideoEncoder::Bmp, "-c:v bmp -f image2pipe", "-"),
         ] {

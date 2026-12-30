@@ -4322,6 +4322,188 @@ fn an_image_pipe_with_a_size_change_has_the_pinned_ffmpegs_sizes() {
     }
 }
 
+/// Joins parts of a second each, of a size and pixel format, without encoding
+/// them again.
+fn joined(f: &Fixture, name: &str, encoder: &str, parts: &[(&str, &str)]) -> PathBuf {
+    let mut list = String::new();
+    for (index, (size, format)) in parts.iter().enumerate() {
+        let part = format!("{index}-{name}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=size={size}:rate=10:duration=1"))
+                .args(["-pix_fmt", format, "-c:v", encoder, "-threads", "1"])
+                .arg(f.dir.join(&part)),
+        );
+        list += &format!("file '{part}'\n");
+    }
+    std::fs::write(f.dir.join("list"), list).unwrap();
+    let path = f.dir.join(name);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "concat", "-i"])
+            .arg(f.dir.join("list"))
+            .args(["-c", "copy"])
+            .arg(&path),
+    );
+    path
+}
+
+/// FFmpeg scales every image to the size of the first picture it decodes.
+#[test]
+fn images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does() {
+    let Some(f) = fixture("image-sizes") else {
+        return;
+    };
+    let yuv = "yuv420p";
+    let grows = [("64x48", yuv), ("96x64", yuv)];
+    let mut inputs = vec![
+        joined(&f, "grows.mp4", "libx264", &grows),
+        joined(&f, "grows.mkv", "libx264", &grows),
+        joined(&f, "back.mp4", "libx264", &[grows[1], grows[0], grows[1]]),
+        // Rows that the container's size could cut off.
+        joined(&f, "near.mp4", "libx264", &[("96x48", yuv), ("96x54", yuv)]),
+        joined(
+            &f,
+            "grey.mp4",
+            "libx264",
+            &[("96x64", "gray"), ("64x48", "gray")],
+        ),
+    ];
+    let turned = f.dir.join("turned.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+            .arg(&inputs[0])
+            .args(["-c", "copy"])
+            .arg(&turned),
+    );
+    inputs.push(turned);
+    if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
+        let odd = [("65x49", yuv), ("97x63", yuv)];
+        inputs.push(joined(&f, "odd.webm", "libvpx-vp9", &odd));
+    }
+    for input in &inputs {
+        for (before, after) in [
+            (&[][..], &[][..]),
+            (&[], &["-r", "2"]),
+            (&[], &["-frames:v", "12"]),
+            // The size comes from a picture that is left out.
+            (&[], &["-ss", "1.4"]),
+            // The keyframe that the seek starts at has the other size.
+            (&["-ss", "1.4"], &[]),
+            (&["-ss", "0.3"], &["-t", "1"]),
+            // FFmpeg counts this limit anew after the change.
+            (&["-t", "1.1"], &[]),
+            (&["-ss", "0.3", "-t", "0.8"], &[]),
+            (&["-t", "0.8"], &[]),
+        ] {
+            for extension in ["png", "bmp"] {
+                let label = format!("{} {before:?} {after:?}", input.display());
+                let images = |program: &mut Command, name: &str| {
+                    let dir = f.dir.join(name);
+                    let _ = std::fs::remove_dir_all(&dir);
+                    std::fs::create_dir(&dir).unwrap();
+                    let files = dir.join(format!("%03d.{extension}"));
+                    checked(
+                        program
+                            .args(["-v", "error"])
+                            .args(before)
+                            .arg("-i")
+                            .arg(input)
+                            .args(after)
+                            .arg(&files)
+                            .env_remove("COREAV_STRICT_SAFE")
+                            .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+                    );
+                    let shapes = checked(
+                        Command::new(f.oracle.ffprobe())
+                            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+                            .arg("frame=width,height,pix_fmt,sample_aspect_ratio")
+                            .arg(&files),
+                    );
+                    let shapes: Vec<(String, String)> = (String::from_utf8(shapes).unwrap())
+                        .lines()
+                        .map(|line| line.rsplit_once(',').unwrap())
+                        .map(|(shape, aspect)| (shape.to_owned(), aspect.to_owned()))
+                        .collect();
+                    (
+                        shapes,
+                        f.decode(&format!("{name}/%03d.{extension}"), "rgb24"),
+                    )
+                };
+                let ours = images(
+                    Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"),
+                    "ours",
+                );
+                let theirs = images(&mut Command::new(f.oracle.ffmpeg()), "theirs");
+                assert_eq!(ours.0.len(), theirs.0.len(), "{label}");
+                assert!(!ours.0.is_empty(), "{label}");
+                for (ours, theirs) in ours.0.iter().zip(&theirs.0) {
+                    assert_eq!(ours.0, theirs.0, "{label}");
+                    // FFmpeg writes and reads the pixels per unit of a PNG file
+                    // the other way round (ISO/IEC 15948, 11.3.5.3). CoreAV
+                    // states none for a Matroska file with square ones.
+                    if input.extension().is_some_and(|name| name == "mp4") {
+                        let swapped = match theirs.1.split_once(':') {
+                            Some((x, y)) => format!("{y}:{x}"),
+                            None => theirs.1.clone(),
+                        };
+                        assert_eq!(ours.1, swapped, "{label}");
+                    }
+                }
+                assert_eq!(ours.1.len(), theirs.1.len(), "{label}");
+                let image = ours.1.len() / ours.0.len();
+                for (ours, theirs) in ours.1.chunks(image).zip(theirs.1.chunks(image)) {
+                    let sum: u64 = (ours.iter().zip(theirs))
+                        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                        .sum();
+                    assert!(sum < 2 * image as u64, "{label}: {sum} in {image}");
+                }
+            }
+        }
+    }
+}
+
+/// FFmpeg as the decoder keeps writing the first pixel format, whatever it
+/// says about a frame, so what follows can't be read.
+#[test]
+#[cfg(all(
+    feature = "ffmpeg-fallback",
+    not(any(feature = "native-vp9", feature = "libvpx"))
+))]
+fn a_new_pixel_format_ends_images_whichever_decoder_runs() {
+    let Some(f) = fixture("image-formats") else {
+        return;
+    };
+    let parts = [("64x48", "yuv444p"), ("96x64", "yuv420p")];
+    let input = joined(&f, "formats.webm", "libvpx-vp9", &parts);
+    for seek in ["0", "1.4"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-ss", seek])
+            .arg(f.dir.join("%03d.bmp"))
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+            .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                child.kill().unwrap();
+                panic!("{seek}: waits for a frame that doesn't come");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(1), "{seek}");
+    }
+}
+
 /// Everything else FFmpeg can write to such a pipe still comes from it.
 #[test]
 fn image_pipes_outside_the_native_set_reach_the_pinned_ffmpeg() {
