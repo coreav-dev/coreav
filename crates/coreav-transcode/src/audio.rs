@@ -216,11 +216,14 @@ pub enum AudioPlacement {
     Range(AudioRange),
 }
 
-/// Where an encode's audio ends, in seconds from its first sample.
+/// Where an encode's audio ends, in seconds from the range's start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioEnd {
     /// At the sample nearest this time, halves rounded up.
     At(Rational),
+    /// As [`Self::At`], but counted from the first sample when that comes
+    /// after the range's start.
+    After(Rational),
     /// At the stream's own end when it ends by this time; otherwise with
     /// the last whole AAC encoder frame that ends by it.
     FramesBy(Rational),
@@ -1359,7 +1362,9 @@ fn encode_with(
     let count = sizes.len();
     let scale = u64::from(rate / input_rate.max(1));
     let mut times = times(count, duration, pre_skip, samples, &jumps, scale);
-    if let (Some(AudioEnd::At(_)), Some((end, _))) = (part.and_then(|part| part.end), bounds) {
+    if let (Some(AudioEnd::At(_) | AudioEnd::After(_)), Some((end, _))) =
+        (part.and_then(|part| part.end), bounds)
+    {
         let end = end.saturating_sub(leading).saturating_mul(scale);
         times.end_by(end, duration, pre_skip, samples, &jumps, scale);
     }
@@ -2262,11 +2267,16 @@ impl coreav_audio::Sink for Feed<'_> {
             let held = self.held.len() / (4 * usize::from(started.channels));
             started.sent.load(Ordering::SeqCst) + held as u64
         });
+        let end = self.range.and_then(|range| range.end);
+        if let (0, Some(AudioEnd::After(_)), Some((send, hold))) = (at, end, &mut self.bounds) {
+            for sample in [send, hold, &mut self.wanted.end] {
+                *sample = sample.saturating_add_signed(samples);
+            }
+        }
         if let Some((send, hold)) = &mut self.bounds {
             let next = self.received.saturating_add_signed(samples);
             // The encoder's frames count the samples it gets, so behind a gap
             // they start at other times, and one begun before it goes on.
-            let end = self.range.and_then(|range| range.end);
             let framed = matches!(end, Some(AudioEnd::FramesBy(_))) && self.held.is_empty();
             let frame = u64::from(aac::FRAME_SAMPLES);
             let rest = at.next_multiple_of(frame) - at;
@@ -2321,10 +2331,10 @@ fn rounded(samples: Rational) -> Result<u64, Error> {
 /// hold back and send only when the stream ends by them.
 fn end_samples(end: AudioEnd, rate: u32, encode: &Encode<'_>) -> Result<(u64, u64), Error> {
     let count = |n: i128| u64::try_from(n).map_err(|_| range_overflow());
-    let (AudioEnd::At(seconds) | AudioEnd::FramesBy(seconds)) = end;
+    let (AudioEnd::At(seconds) | AudioEnd::After(seconds) | AudioEnd::FramesBy(seconds)) = end;
     let samples = samples_in(seconds, rate)?;
     match end {
-        AudioEnd::At(_) => {
+        AudioEnd::At(_) | AudioEnd::After(_) => {
             let at = rounded(samples)?;
             Ok((at, at))
         }

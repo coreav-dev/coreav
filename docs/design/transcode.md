@@ -2280,9 +2280,11 @@ early, where the pinned FFmpeg ends it:
   for the video.
 - `-t D` before `-i` limits what is read, so the video counts from the start
   of its first kept frame instead: it keeps the frames that start before D
-  after that, D rounded to the nearest tick. The audio is the same. At 10
-  frames a second, `-ss 0.24 -t 0.3` keeps three frames before `-i` and two
-  after it.
+  after that, D rounded to the nearest tick. At 10 frames a second,
+  `-ss 0.24 -t 0.3` keeps three frames before `-i` and two after it. The
+  audio counts from its first sample too, but only without a seek: with Opus
+  that starts after a pre-skip of 80 ms, `-t 1` before `-i` ends the audio at
+  1.08 s. With one, `-ss 0` included, it counts from S, as after `-i`.
 
 The video track's edit ends with its last kept frame or, without a seek,
 where the source's edit list ends the video, when that is sooner: a source
@@ -2290,7 +2292,10 @@ whose edit ends inside its last frame keeps that end, as an encode of the
 whole source does. FFmpeg presents the whole frame. The source must be
 MP4 whose first presented video frame starts where its presentation
 starts, and whose audio, when selected, is encoded as AAC or MP3 from a
-presentation that starts at zero with no empty edits. More than one limit,
+presentation that starts at zero with no empty edits, or from Opus without an
+edit list, which starts after its pre-skip. The edit list ends a cut's audio
+where the limit does, also where the source's packets overlap or leave a gap
+inside the encoder's last frame. More than one limit,
 `-ss` in both places, an input `-t` with an output `-ss`, `-frames:v` with
 MP3, `-to`, copied audio or another audio encoder, `-fps_mode passthrough`,
 and a seek or limit that leaves no video frame still refuse (exit status 4)

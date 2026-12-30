@@ -667,12 +667,9 @@ fn onset(dir: &Path, file: &str) -> usize {
     decoded.chunks_exact(2).position(loud).unwrap()
 }
 
-/// Without an edit list the media keeps its times (ISO/IEC 14496-12 8.6.5):
-/// leaving out Opus's pre-skip does not bring the rest forward.
-#[test]
-fn opus_without_an_edit_list_keeps_its_time() {
-    let fixture = fixture("pre-skip");
-    let dir = &fixture.0;
+/// Writes `312.mp4` and `3840.mp4`: Opus with that pre-skip and no edit list,
+/// silent for 1.5 s, beside 25 frames a second.
+fn opus_without_edits(dir: &Path) {
     let video = "testsrc2=size=64x48:rate=25:duration=3";
     let audio = "aevalsrc='gte(t,1.5)*0.9*sin(6000*t)':s=48000:d=3";
     ffmpeg(
@@ -706,6 +703,15 @@ fn opus_without_an_edit_list_keeps_its_time() {
     assert_eq!(bytes[dops + 6..dops + 8], 312u16.to_be_bytes());
     bytes[dops + 6..dops + 8].copy_from_slice(&3840u16.to_be_bytes());
     std::fs::write(dir.join("3840.mp4"), bytes).unwrap();
+}
+
+/// Without an edit list the media keeps its times (ISO/IEC 14496-12 8.6.5):
+/// leaving out Opus's pre-skip does not bring the rest forward.
+#[test]
+fn opus_without_an_edit_list_keeps_its_time() {
+    let fixture = fixture("pre-skip");
+    let dir = &fixture.0;
+    opus_without_edits(dir);
     let encodes: &[(&[&str], f64, &str)] = &[
         (&["-c:v", "copy", "-c:a", "aac"], 0.0, "mp4"),
         (&["-c:v", "libx264", "-c:a", "aac"], 0.0, "mp4"),
@@ -770,14 +776,19 @@ fn edits_end(dir: &Path, file: &str) -> u64 {
 }
 
 /// Chrome's recorder lets packets overlap, or leaves short gaps between them,
-/// at any place in the frames of the encode, the last one included.
+/// at any place in the frames of the encode, the last one included. Overlaps
+/// longer than such a frame leave its packets no time to start in.
 #[test]
 fn a_cut_ends_its_sound_where_it_asks() {
     let fixture = fixture("cut-end");
     let dir = &fixture.0;
-    for moved in ["-125", "+125"] {
+    for moved in [
+        "-125*mod(floor(N/3)\\,2)",
+        "+125*mod(floor(N/3)\\,2)",
+        "-900*min(max(N-12\\,0)\\,4)",
+    ] {
         // No cut below ends in a gap, where the sound would end before it.
-        let times = format!("setts=ts=TS+812{moved}*mod(floor(N/3)\\,2)");
+        let times = format!("setts=ts=TS+812{moved}");
         let args = [
             "-i",
             "both.mp4",
@@ -809,6 +820,43 @@ fn a_cut_ends_its_sound_where_it_asks() {
                     let end = edits_end(dir, "o.mp4");
                     assert_eq!(end, frames as u64 * 1920, "{moved} {codec} {cut:?}");
                 }
+            }
+        }
+    }
+}
+
+/// Before the input, a limit without a seek counts from the first sample, as it
+/// does from the first picture. After a seek it counts from there.
+#[test]
+fn a_limit_before_the_input_counts_from_the_first_sample() {
+    let fixture = fixture("input-limit");
+    let dir = &fixture.0;
+    opus_without_edits(dir);
+    let pictures = |file| {
+        let mut program = Command::new(test_oracle::require().ffprobe());
+        let entries = ["-select_streams", "v", "-show_entries", "stream=nb_frames"];
+        probe(&mut program, dir, &entries, file)
+    };
+    let limits: [&[&str]; 6] = [
+        &["-t", "0.05"],
+        &["-t", "0.3"],
+        &["-t", "1"],
+        &["-ss", "0", "-t", "0.3"],
+        &["-ss", "0.04", "-t", "0.3"],
+        &["-ss", "1", "-t", "0.3"],
+    ];
+    for source in ["312.mp4", "3840.mp4"] {
+        for limit in limits {
+            for codec in ["aac", "libmp3lame"] {
+                let case = format!("{limit:?} {source} {codec}");
+                let input = [limit, &["-i", source, "-c:v", "libx264", "-c:a", codec]].concat();
+                let result = native(dir, &[&input[..], &["mine.mp4"]].concat());
+                assert!(result.status.success(), "{case}: {result:?}");
+                ffmpeg(dir, &[&input[..], &["theirs.mp4"]].concat());
+                assert_eq!(pictures("mine.mp4"), pictures("theirs.mp4"), "{case}");
+                let (mine, theirs) = (edits_end(dir, "mine.mp4"), edits_end(dir, "theirs.mp4"));
+                // FFmpeg's edit list counts milliseconds.
+                assert!(mine.abs_diff(theirs) <= 48, "{case}: {mine}, {theirs}");
             }
         }
     }

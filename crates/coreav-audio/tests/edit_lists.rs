@@ -310,9 +310,9 @@ fn opus_edits_own_presentation_and_missing_edits_keep_legacy_preskip() {
     assert_eq!(length(Some(&[(180, 100)])), 8640);
 }
 
-/// The samples written, and the jump before the first of them.
-#[derive(Default)]
-struct Late(usize, i64);
+/// The samples written, the jump before the first of them, and the time from
+/// which samples are wanted.
+struct Late(usize, i64, u64);
 
 impl Sink for Late {
     fn start(&mut self, _: &OutputFormat) -> Result<(), Error> {
@@ -326,6 +326,9 @@ impl Sink for Late {
         assert_eq!(self.0, 0);
         self.1 += samples;
         Ok(())
+    }
+    fn wanted(&self) -> Range<u64> {
+        self.2..u64::MAX
     }
 }
 
@@ -342,22 +345,28 @@ fn opus_without_an_edit_list_starts_after_its_preskip() {
         (Some(ignored), 3840, 3840),
     ] {
         let file = opus_mp4(10, edits, pre_skip);
+        let kept = if edits == Some(edit) {
+            8640
+        } else {
+            9600 - late
+        };
         for (sample_rate, scale) in [(None, 1), (Some(24_000), 2)] {
             for gaps in [Gaps::Join, Gaps::Report, Gaps::Fill] {
-                let options = Options {
-                    sample_rate,
-                    gaps,
-                    ..Options::default()
-                };
-                let mut sink = Late::default();
-                let limits = Limits::default();
-                decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
-                let kept = if edits == Some(edit) {
-                    8640
-                } else {
-                    9600 - late
-                };
-                assert_eq!((sink.0 as i64, sink.1), (kept / scale, late / scale));
+                // A cut can start before the first sample or after it.
+                for from in [0, 1000, 4800] {
+                    let options = Options {
+                        sample_rate,
+                        gaps,
+                        ..Options::default()
+                    };
+                    let mut sink = Late(0, 0, from as u64);
+                    let limits = Limits::default();
+                    decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap();
+                    let (kept, late) = (kept / scale, late / scale);
+                    let left_out = (from - late).max(0);
+                    assert_eq!(sink.0 as i64, (kept - left_out).max(0));
+                    assert_eq!(sink.1, (late - from).max(0));
+                }
             }
         }
     }

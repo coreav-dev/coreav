@@ -1007,6 +1007,9 @@ fn encode_and_mux<S: Source, W: Write>(
                 .map_err(|_| unsupported("a seek or an output limit in a source before time 0"))?,
             start: start.seconds(),
             end: match options.limit {
+                Some(OutputLimit::InputDuration(seconds)) if options.start.is_none() => {
+                    Some(AudioEnd::After(seconds))
+                }
                 Some(OutputLimit::Duration(seconds) | OutputLimit::InputDuration(seconds)) => {
                     Some(AudioEnd::At(seconds))
                 }
