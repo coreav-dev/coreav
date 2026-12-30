@@ -1125,6 +1125,7 @@ fn encode_with(
         past,
         leading,
         jumps,
+        bounds,
         ..
     } = feed;
     let (summary, start_ns) = match (decoded, error) {
@@ -1357,7 +1358,11 @@ fn encode_with(
         .transpose()?;
     let count = sizes.len();
     let scale = u64::from(rate / input_rate.max(1));
-    let times = times(count, duration, pre_skip, samples, &jumps, scale);
+    let mut times = times(count, duration, pre_skip, samples, &jumps, scale);
+    if let (Some(AudioEnd::At(_)), Some((end, _))) = (part.and_then(|part| part.end), bounds) {
+        let end = end.saturating_sub(leading).saturating_mul(scale);
+        times.end_by(end, duration, pre_skip, samples, &jumps, scale);
+    }
     Ok(EncodedAudio {
         summary: AudioSummary {
             stream_index: summary.stream_index,
@@ -1395,6 +1400,37 @@ struct Times {
     durations: Vec<u32>,
     /// From the first presented sample to the end of the last.
     presented: u64,
+}
+
+impl Times {
+    /// Ends the presentation where the last sample's time does, but no later
+    /// than `end`. A jump inside the last packet moves no packet, only this.
+    fn end_by(
+        &mut self,
+        end: u64,
+        frame: u32,
+        pre_skip: u16,
+        samples: u64,
+        jumps: &[(u64, i64)],
+        scale: u64,
+    ) {
+        let (step, skip) = (u64::from(frame), u64::from(pre_skip));
+        let sent = skip.saturating_add(samples);
+        let last = sent.saturating_sub(1) / step.max(1) * step;
+        let moved = jumps
+            .iter()
+            .map(|(at, jump)| (at.saturating_mul(scale).saturating_add(skip), jump))
+            .filter(|(at, _)| *at > last && *at < sent)
+            .fold(0i64, |sum, (_, jump)| {
+                sum.saturating_add(jump.saturating_mul(scale as i64))
+            });
+        self.presented = self.presented.saturating_add_signed(moved).min(end).max(1);
+        let media: u64 = self.durations.iter().copied().map(u64::from).sum();
+        let missing = skip.saturating_add(self.presented).saturating_sub(media);
+        if let (Some(last), Ok(missing)) = (self.durations.last_mut(), u32::try_from(missing)) {
+            *last = last.saturating_add(missing);
+        }
+    }
 }
 
 /// The times of `count` packets of `frame` samples that hold `pre_skip`
@@ -2633,6 +2669,25 @@ mod tests {
         // A gap too long for a sample's duration is closed.
         let closed = (vec![960; 4], 3000);
         assert_eq!(times(4, 3000, &[(1700, 1 << 33)]), closed);
+    }
+
+    /// The last of four packets plays the samples from 2568 on.
+    #[test]
+    fn a_cut_ends_with_its_last_sample() {
+        let ends = |end, samples, jumps: &[(u64, i64)]| {
+            let mut times = super::times(4, 960, 312, samples, jumps, 1);
+            times.end_by(end, 960, 312, samples, jumps, 1);
+            (times.durations[3], times.presented)
+        };
+        assert_eq!(ends(4000, 3000, &[]), (960, 3000));
+        assert_eq!(ends(2900, 3000, &[]), (960, 2900));
+        assert_eq!(ends(2900, 3000, &[(2700, -100)]), (960, 2900));
+        assert_eq!(ends(3100, 3000, &[(2700, 100)]), (960, 3100));
+        assert_eq!(ends(3600, 3500, &[(2700, 100)]), (1032, 3600));
+        // One before the packet has moved it, one after the end plays nothing.
+        assert_eq!(ends(4000, 3000, &[(1700, 100)]), (960, 3100));
+        assert_eq!(ends(4000, 3000, &[(3000, 100)]), (960, 3000));
+        assert_eq!(ends(0, 3000, &[]), (960, 1));
     }
 
     #[test]

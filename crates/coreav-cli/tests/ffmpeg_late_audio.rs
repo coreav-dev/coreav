@@ -751,6 +751,69 @@ fn opus_without_an_edit_list_keeps_its_time() {
     }
 }
 
+/// Where the edit list of `file`'s second track ends, in samples at 48 kHz.
+fn edits_end(dir: &Path, file: &str) -> u64 {
+    let bytes = std::fs::read(dir.join(file)).unwrap();
+    let word = |at: usize| u64::from(u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()));
+    let mut moov = 0;
+    while &bytes[moov + 4..moov + 8] != b"moov" {
+        moov += word(moov) as usize;
+    }
+    let scale = word(child(&bytes, moov, b"mvhd", 0) + 20);
+    let edts = child(&bytes, child(&bytes, moov, b"trak", 1), b"edts", 0);
+    let elst = child(&bytes, edts, b"elst", 0);
+    assert_eq!(bytes[elst + 8], 0);
+    let ticks: u64 = (0..word(elst + 12) as usize)
+        .map(|n| word(elst + 16 + 12 * n))
+        .sum();
+    (ticks * 48_000 + scale / 2) / scale
+}
+
+/// Chrome's recorder lets packets overlap, or leaves short gaps between them,
+/// at any place in the frames of the encode, the last one included.
+#[test]
+fn a_cut_ends_its_sound_where_it_asks() {
+    let fixture = fixture("cut-end");
+    let dir = &fixture.0;
+    for moved in ["-125", "+125"] {
+        // No cut below ends in a gap, where the sound would end before it.
+        let times = format!("setts=ts=TS+812{moved}*mod(floor(N/3)\\,2)");
+        let args = [
+            "-i",
+            "both.mp4",
+            "-map",
+            "0:v",
+            "-map",
+            "0:a",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "libopus",
+            "-ar",
+            "48000",
+            "-bsf:a",
+            &times,
+            "-use_editlist",
+            "0",
+            "moved.mp4",
+        ];
+        ffmpeg(dir, &args);
+        for codec in ["aac", "libmp3lame"] {
+            for frames in 2..14 {
+                for seek in ["0", "0.2"] {
+                    let length = format!("{:.2}", f64::from(frames) * 0.04);
+                    let cut = ["-ss", seek, "-t", &length, "-c:v", "libx264"];
+                    let command = [&["-i", "moved.mp4"], &cut[..], &["-c:a", codec, "o.mp4"]];
+                    let result = native(dir, &command.concat());
+                    assert!(result.status.success(), "{moved} {cut:?}: {result:?}");
+                    let end = edits_end(dir, "o.mp4");
+                    assert_eq!(end, frames as u64 * 1920, "{moved} {codec} {cut:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn encoded_outputs_place_late_audio_after_the_files_start() {
     let fixture = fixture("encoded");
