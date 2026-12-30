@@ -1426,6 +1426,7 @@ fn a_message_turns_pictures_once_whichever_decoder_runs() {
                     .arg(&f.input)
                     .args(arguments)
                     .arg(f.dir.join(output))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg())
                     .env("COREAV_X264", f.dir.join("no-x264-program"))
                     .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
@@ -1464,6 +1465,7 @@ fn a_message_turns_pictures_once_whichever_decoder_runs() {
                     .arg(&f.input)
                     .arg("-o")
                     .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
             );
         }
@@ -1482,6 +1484,105 @@ fn a_message_turns_pictures_once_whichever_decoder_runs() {
             assert_eq!(size(name), (Some(48), Some(64)), "{label}: {name}");
             assert!(near(&f.decode(name, "rgb24"), &first), "{label}: {name}");
         }
+    }
+}
+
+/// The HEVC decoder follows the message of a keyframe that an edit list hides.
+#[test]
+#[cfg(any(feature = "native-hevc", feature = "ffmpeg-fallback"))]
+fn a_hidden_h265_message_turns_the_thumbnail_whichever_decoder_runs() {
+    let Some(f) = fixture("turned-hidden") else {
+        return;
+    };
+    let whole = h265_with_message(&f, "yuv420p");
+    let cut = f.dir.join("cut.mp4");
+    let reference = f.dir.join("reference.png");
+    for (seek, input, options, output) in [
+        (&["-ss", "0.4"][..], &whole, ["-c", "copy"], &cut),
+        (&[], &cut, ["-frames:v", "1"], &reference),
+    ] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y"])
+                .args(seek)
+                .arg("-i")
+                .arg(input)
+                .args(options)
+                .arg(output),
+        );
+    }
+    let hidden = checked(
+        Command::new(f.oracle.ffprobe())
+            .args(["-v", "error", "-show_entries", "packet=flags"])
+            .args(["-of", "csv=p=0", "-read_intervals", "%+#1"])
+            .arg(&cut),
+    );
+    assert!(hidden.starts_with(b"KD"), "the cut hides the keyframe");
+    checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["thumbnail", "--force"])
+            .arg(&cut)
+            .arg("-o")
+            .arg(f.dir.join("thumbnail.png"))
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
+    );
+    let ours = f.fields("thumbnail.png");
+    assert_eq!(ours["streams"][0]["width"], 48);
+    assert_eq!(ours["streams"][0]["height"], 64);
+    let [ours, theirs] = ["thumbnail.png", "reference.png"].map(|name| f.decode(name, "rgb24"));
+    assert!(near(&ours, &theirs));
+}
+
+/// No decoder follows the container, so its turn is CoreAV's to make.
+#[test]
+fn a_matrix_turns_an_encode_once_whichever_decoder_runs() {
+    let Some(f) = fixture("turned-matrix") else {
+        return;
+    };
+    let mut formats = vec!["yuv420p"];
+    if cfg!(feature = "ffmpeg-fallback") {
+        formats.push("yuv444p");
+    }
+    for format in formats {
+        let [plain, input] = ["plain", "turned"].map(|n| f.dir.join(format!("{n}-{format}.mp4")));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&f.input)
+                .args(["-c:v", "libx264", "-pix_fmt", format])
+                .arg(&plain),
+        );
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+                .arg(&plain)
+                .args(["-c", "copy"])
+                .arg(&input),
+        );
+        let encode = |program: &mut Command, name: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&input)
+                    .args(["-c:v", "libx264", "-crf", "1"])
+                    .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_X264", f.dir.join("no-x264-program"))
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            )
+        };
+        encode(
+            Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"),
+            "ours.mp4",
+        );
+        encode(&mut Command::new(f.oracle.ffmpeg()), "theirs.mp4");
+        let ours = f.fields("ours.mp4");
+        assert_eq!(ours, f.fields("theirs.mp4"), "{format}");
+        assert_eq!(ours["streams"][0]["width"], 48, "{format}");
+        let [ours, theirs] = ["ours.mp4", "theirs.mp4"].map(|name| f.decode(name, format));
+        assert!(near(&ours, &theirs), "{format}");
     }
 }
 
@@ -1515,6 +1616,7 @@ fn a_message_swaps_the_pixel_shape_whichever_decoder_runs() {
                     .arg(&f.input)
                     .args(["-c:v", "libx264"])
                     .arg(f.dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
                     .env("COREAV_FFMPEG", f.oracle.ffmpeg())
                     .env("COREAV_X264", f.dir.join("no-x264-program"))
                     .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
@@ -1535,6 +1637,7 @@ fn a_message_swaps_the_pixel_shape_whichever_decoder_runs() {
                 .arg(&f.input)
                 .arg("-o")
                 .arg(&image)
+                .env_remove("COREAV_STRICT_SAFE")
                 .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
         );
         let stream = f.fields("thumbnail.png")["streams"][0].clone();
