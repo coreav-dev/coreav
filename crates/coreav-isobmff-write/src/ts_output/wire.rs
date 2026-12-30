@@ -19,14 +19,51 @@ const PROGRAM_TICKS: u64 = 9_000;
 const WRITE: usize = 256 << 10;
 const SERVICE_TICKS: u64 = 45_000;
 
+/// What a transport stream calls its program: the section of a service
+/// description table (ETSI EN 300 468 5.2.3) without its CRC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Service(Vec<u8>);
+
+impl Service {
+    /// The names of the provider and of the service, by default those that
+    /// FFmpeg gives. There is no service where they do not fit one descriptor
+    /// (6.2.33) or start with a control character, which would name a
+    /// character table (Annex A).
+    #[must_use]
+    pub fn new(provider: Option<&str>, name: Option<&str>) -> Option<Self> {
+        let mut names = Vec::new();
+        for text in [provider.unwrap_or("FFmpeg"), name.unwrap_or("Service01")] {
+            if text.starts_with(|c| c < ' ') {
+                return None;
+            }
+            // UTF-8 (Annex A, table A.3).
+            let table: &[u8] = if text.is_ascii() { &[] } else { &[0x15] };
+            let size = text.len().checked_add(table.len())?;
+            names.push(u8::try_from(size).ok()?);
+            names.extend_from_slice(table);
+            names.extend_from_slice(text.as_bytes());
+        }
+        let described = u8::try_from(names.len().checked_add(1)?).ok()?;
+        let [loop_high, loop_low] = (u16::from(described) + 2).to_be_bytes();
+        let [high, low] = (u16::from(described) + 19).to_be_bytes();
+        let mut section = vec![0x42, 0xf0 | high, low, 0, 1, 0xc1, 0, 0, 0xff, 1, 0xff];
+        section.extend_from_slice(&[0, 1, 0xfc, 0x80 | loop_high, loop_low]);
+        section.extend_from_slice(&[0x48, described, 1]);
+        section.extend_from_slice(&names);
+        Some(Self(section))
+    }
+}
+
 pub(super) struct Writer<W> {
     out: W,
     /// Packets not yet written to `out`.
     packets: Vec<u8>,
-    /// The language of the audio, where there is an audio and it has one.
-    audio: Option<Option<[u8; 3]>>,
+    /// The language and the type of the audio, where there is an audio and it
+    /// has them.
+    audio: Option<Option<([u8; 3], u8)>>,
     /// The descriptors of the video.
     video: Vec<u8>,
+    named: Service,
     /// Whether the tables also stand where no segment and no keyframe starts.
     repeats: bool,
     clock: Option<u64>,
@@ -50,7 +87,8 @@ impl<W: Write> Writer<W> {
     pub(super) fn new(
         out: W,
         video: Vec<u8>,
-        audio: Option<Option<[u8; 3]>>,
+        audio: Option<Option<([u8; 3], u8)>>,
+        named: Service,
         repeats: bool,
     ) -> Self {
         Self {
@@ -58,6 +96,7 @@ impl<W: Write> Writer<W> {
             packets: Vec::with_capacity(WRITE),
             audio,
             video,
+            named,
             repeats,
             clock: None,
             programs: None,
@@ -169,20 +208,16 @@ impl<W: Write> Writer<W> {
             last.is_none_or(|last| repeats && clock.saturating_sub(last) >= ticks)
         };
         if due(self.service, SERVICE_TICKS) {
-            let table = [
-                &[0x42, 0xf0, 37, 0, 1, 0xc1, 0, 0, 0xff, 1, 0xff, 0, 1, 0xfc][..],
-                &[0x80, 20, 0x48, 18, 1, 6],
-                b"FFmpeg",
-                &[9],
-                b"Service01",
-            ];
-            self.table(SDT, 2, &table.concat())?;
+            let Service(section) = self.named.clone();
+            self.table(SDT, 2, &section)?;
             self.service = Some(clock);
         }
         if force || due(self.programs, PROGRAM_TICKS) {
             self.table(0, 0, &[0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xf0, 0])?;
             let audio = match self.audio {
-                Some(Some([a, b, c])) => &[0x0f, 0xe1, 1, 0xf0, 6, 0x0a, 4, a, b, c, 0][..],
+                Some(Some(([a, b, c], kind))) => {
+                    &[0x0f, 0xe1, 1, 0xf0, 6, 0x0a, 4, a, b, c, kind][..]
+                }
                 Some(None) => &[0x0f, 0xe1, 1, 0xf0, 0],
                 None => &[],
             };
@@ -202,16 +237,16 @@ impl<W: Write> Writer<W> {
     }
 
     fn table(&mut self, pid: u16, counter: usize, section: &[u8]) -> Result<(), ExtractError> {
-        let mut packet = [0xff; PACKET];
-        head(&mut packet, pid, true, 1, self.count(counter));
         let crc = coreav_mpegts::crc32(section).to_be_bytes();
-        let bytes = core::iter::once(0)
-            .chain(section.iter().copied())
-            .chain(crc);
-        for (place, byte) in packet.iter_mut().skip(4).zip(bytes) {
-            *place = byte;
+        let bytes = [&[0], section, &crc].concat();
+        for (index, part) in bytes.chunks(PACKET - 4).enumerate() {
+            let mut packet = [0xff; PACKET];
+            head(&mut packet, pid, index == 0, 1, self.count(counter));
+            for (place, byte) in packet.iter_mut().skip(4).zip(part) {
+                *place = *byte;
+            }
+            self.put(&packet)?;
         }
-        self.put(&packet)?;
         Ok(())
     }
 

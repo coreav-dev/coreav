@@ -14,7 +14,7 @@ use crate::ffprobe::model::Value;
 use crate::ffprobe::{Report, Stream, StreamKind};
 use crate::output::{self, Held, PlaceError, WriteFailure};
 use coreav_isobmff::{FileSource, Limits, Source};
-use coreav_isobmff_write::ts_output::{self, Cutting, Streams};
+use coreav_isobmff_write::ts_output::{self, AudioType, Cutting, Service, Streams};
 use std::fmt::Write as _;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,8 @@ pub(super) fn run(
         return Err(Refusal::not_native("HLS output of several inputs").into());
     };
     let mut temporary = None;
-    let (source, streams, encoded) = match source(command, report)? {
+    let (origin, service) = source(command, report)?;
+    let (source, streams, encoded) = match origin {
         Origin::Input(streams) => (input, streams, false),
         Origin::Encode { audio } => {
             let path = output::tagged_temporary_path(&playlist, "-mp4");
@@ -66,6 +67,7 @@ pub(super) fn run(
                 video: 0,
                 audio: audio.then_some(1),
                 repeats_sets: false,
+                audio_type: AudioType::Undefined,
             };
             // The encode replaces no file, so this one is its own only now.
             (temporary.insert(Temporary(path)).0.as_path(), streams, true)
@@ -91,9 +93,14 @@ pub(super) fn run(
         held.push(Held::new(path.to_owned(), number, true));
         Ok(BufWriter::new(file))
     };
-    let lengths = ts_output::segments(source, streams, cutting, &Limits::default(), |index| {
-        open(&names.segment(hls.start_number, index))
-    });
+    let lengths = ts_output::segments(
+        source,
+        streams,
+        &service,
+        cutting,
+        &Limits::default(),
+        |index| open(&names.segment(hls.start_number, index)),
+    );
     let lengths = match lengths {
         Ok(lengths) => lengths,
         Err(error) => return Err(refused.map_or_else(|| ts::stopped(error), Stop::from)),
@@ -121,7 +128,7 @@ enum Origin {
     Encode { audio: bool },
 }
 
-fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
+fn source(command: &Command, report: &Report) -> Result<(Origin, Service), Refusal> {
     // `ffmpeg` writes no chapters into HLS. Their track is a data stream, which it
     // selects only when it is mapped.
     let plain = |stream: &Stream| match stream.kind {
@@ -138,7 +145,7 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
         .iter()
         .filter_map(|index| report.streams.get(*index).map(|stream| (*index, stream)))
         .collect();
-    ts::describes_nothing(report, &output)?;
+    let service = ts::service(report)?;
     let decided = codecs(command, &output);
     if decided.iter().all(|codec| *codec == Some(Codec::Copy)) {
         if command.encoding != Encoding::default() {
@@ -151,7 +158,11 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
             ..command.clone()
         };
         return match plan(&command, report, None)? {
-            Job::Mpegts(streams) => Ok(Origin::Input(streams)),
+            Job::Mpegts(mut streams, _) => {
+                // FFmpeg's segments do not state it.
+                streams.audio_type = AudioType::Undefined;
+                Ok((Origin::Input(streams), service))
+            }
             _ => Err(Refusal::not_native("this copy into HLS")),
         };
     }
@@ -179,7 +190,7 @@ fn source(command: &Command, report: &Report) -> Result<Origin, Refusal> {
             ));
         }
     };
-    Ok(Origin::Encode { audio })
+    Ok((Origin::Encode { audio }, service))
 }
 
 fn is_codec(stream: &Stream, codec: &str) -> bool {

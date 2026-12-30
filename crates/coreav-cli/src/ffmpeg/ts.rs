@@ -6,7 +6,7 @@ use crate::ffprobe::{Report, Stream, StreamKind};
 use crate::output::{self, WriteFailure};
 use coreav_isobmff::{FileSource, Limits};
 use coreav_isobmff_write::ExtractError;
-use coreav_isobmff_write::ts_output::{self, Streams};
+use coreav_isobmff_write::ts_output::{self, AudioType, Service, Streams};
 use std::path::Path;
 
 pub(super) fn plan(
@@ -45,36 +45,39 @@ pub(super) fn plan(
             "MPEG-TS other than a whole copy of one MP4 file",
         ));
     }
-    describes_nothing(report, output)?;
-    Ok(Job::Mpegts(Streams {
+    let service = service(report)?;
+    let marked = |role: &str| {
+        let sounds = output.iter().filter(|(index, _)| Some(*index) == audio);
+        let mut marks = sounds.flat_map(|(_, stream)| &stream.disposition);
+        marks.any(|(name, set)| *name == role && *set != Value::Int(0))
+    };
+    let audio_type = if marked("hearing_impaired") {
+        AudioType::HearingImpaired
+    } else if marked("visual_impaired") {
+        AudioType::VisualImpaired
+    } else {
+        AudioType::Undefined
+    };
+    let streams = Streams {
         video,
         audio,
         repeats_sets: command.annexb_filter,
-    }))
+        audio_type,
+    };
+    Ok(Job::Mpegts(streams, service))
 }
 
-/// Checks that nothing in `report` changes what a transport stream says of
-/// itself or its streams, but for the language of the audio.
-pub(super) fn describes_nothing(
-    report: &Report,
-    output: &[(usize, &Stream)],
-) -> Result<(), Refusal> {
-    let marked = |stream: &Stream| {
-        let mut marks = stream.disposition.iter();
-        marks.any(|(name, set)| *set != Value::Int(0) && *name != "default")
+/// What a transport stream says of itself, from the tags in `report`.
+pub(super) fn service(report: &Report) -> Result<Service, Refusal> {
+    let tag = |wanted: &str| {
+        let mut tags = report.format_tags.iter();
+        let found = tags.find(|(name, _)| name.eq_ignore_ascii_case(wanted));
+        found.map(|(_, value)| value.as_str())
     };
-    if output.iter().any(|(_, stream)| marked(stream)) {
-        return Err(Refusal::not_native("MPEG-TS with a disposition"));
-    }
-    let named = ["title", "service_name", "service_provider"];
-    if report
-        .format_tags
-        .iter()
-        .any(|(name, _)| named.contains(&name.to_ascii_lowercase().as_str()))
-    {
-        return Err(Refusal::not_native("MPEG-TS with a title"));
-    }
-    Ok(())
+    let name = tag("service_name").or_else(|| tag("title"));
+    Service::new(tag("service_provider"), name).ok_or_else(|| {
+        Refusal::not_native("MPEG-TS with a title or provider that a service cannot have")
+    })
 }
 
 /// The failure of a copy, as a refusal unless reading or writing failed.
@@ -91,13 +94,17 @@ pub(super) fn stopped(error: ExtractError) -> Stop {
     )))
 }
 
-pub(super) fn write(command: &Command, streams: Streams) -> Result<serde_json::Value, Stop> {
+pub(super) fn write(
+    command: &Command,
+    streams: Streams,
+    service: &Service,
+) -> Result<serde_json::Value, Stop> {
     let path = Path::new(&command.output);
     let placement = super::check_output(command, path)?;
     let source = FileSource::open(Path::new(&command.input)).map_err(WriteFailure::from)?;
     let mut stop = None;
     let written = output::to_file(path, placement, |out| {
-        ts_output::copy(source, streams, &Limits::default(), out).map_err(|error| {
+        ts_output::copy(source, streams, service, &Limits::default(), out).map_err(|error| {
             stop = Some(stopped(error.clone()));
             WriteFailure::from(error)
         })

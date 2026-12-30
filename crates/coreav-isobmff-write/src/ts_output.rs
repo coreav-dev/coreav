@@ -8,6 +8,8 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use wire::Service;
+
 use crate::ExtractError;
 use crate::copy::{Shared, Window};
 use crate::matroska::AAC_RATES;
@@ -50,11 +52,25 @@ pub struct Streams {
     /// picture gets the parameter sets again, as FFmpeg writes them with
     /// `-bsf:v h264_mp4toannexb` and not without.
     pub repeats_sets: bool,
+    /// Whom the audio is for.
+    pub audio_type: AudioType,
+}
+
+/// What an ISO 639 language descriptor says of an audio (H.222.0 2.6.19).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioType {
+    /// Nothing.
+    #[default]
+    Undefined = 0,
+    /// It is for people who are hard of hearing.
+    HearingImpaired = 2,
+    /// It has a commentary for people who see little or nothing.
+    VisualImpaired = 3,
 }
 
 /// Copies `streams` of the ISO base media file `source` into an MPEG
-/// transport stream. The decoder buffer model of H.222.0 2.4.2 is not
-/// checked.
+/// transport stream with this `service`. The decoder buffer model of H.222.0
+/// 2.4.2 is not checked.
 ///
 /// # Errors
 /// Fails if the source cannot be read or written as a transport stream, also
@@ -62,11 +78,12 @@ pub struct Streams {
 pub fn copy<S: Source, W: Write>(
     source: S,
     streams: Streams,
+    service: &Service,
     limits: &Limits,
     out: W,
 ) -> Result<(), ExtractError> {
     let whole: Option<Cuts<'_, W>> = None;
-    write(source, streams, false, limits, out, whole).map(|_| ())
+    write(source, streams, service, false, limits, out, whole).map(|_| ())
 }
 
 /// How [`segments`] cuts a file.
@@ -94,6 +111,7 @@ pub struct Cutting {
 pub fn segments<S: Source, W: Write>(
     source: S,
     streams: Streams,
+    service: &Service,
     cutting: Cutting,
     limits: &Limits,
     mut open: impl FnMut(usize) -> std::io::Result<W>,
@@ -107,7 +125,8 @@ pub fn segments<S: Source, W: Write>(
         first: 0.0,
         lengths: Vec::new(),
     };
-    write(source, streams, cutting.encoded, limits, first, Some(cuts))
+    let encoded = cutting.encoded;
+    write(source, streams, service, encoded, limits, first, Some(cuts))
 }
 
 /// The cuts of an output so far.
@@ -158,6 +177,7 @@ impl<W> Cuts<'_, W> {
 fn write<S: Source, W: Write>(
     mut source: S,
     streams: Streams,
+    service: &Service,
     encoded: bool,
     limits: &Limits,
     out: W,
@@ -207,8 +227,13 @@ fn write<S: Source, W: Write>(
         let first = first.ok_or_else(|| unsupported("a stream without frames into MPEG-TS"))?;
         earliest = earliest.min(first.dts);
     }
-    let sound = audio.as_ref().map(|(_, _, language)| *language);
-    let mut writer = wire::Writer::new(out, described, sound, cuts.is_none());
+    let sound = audio
+        .as_ref()
+        .map(|(_, _, language)| match (*language, streams.audio_type) {
+            (None, AudioType::Undefined) => None,
+            (language, kind) => Some((language.unwrap_or(*b"und"), kind as u8)),
+        });
+    let mut writer = wire::Writer::new(out, described, sound, service.clone(), cuts.is_none());
     let mut audio = audio.map(|(listing, header, _)| (listing, header));
     let shift = START.checked_sub(earliest).ok_or_else(range)?;
     let mut window = Window::new(READ);

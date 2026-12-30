@@ -12,7 +12,7 @@ mod movies;
 
 use coreav_isobmff::{Limits, SliceSource};
 use coreav_isobmff_write::ExtractError;
-use coreav_isobmff_write::ts_output::{Cutting, Streams, copy, segments};
+use coreav_isobmff_write::ts_output::{AudioType, Cutting, Service, Streams, copy, segments};
 use movies::{S, TrackSpec, aac_audio, h264_slices, movie};
 
 /// A Baseline SPS of 320x240 whose video usability information is `vui`.
@@ -87,16 +87,22 @@ fn source(tracks: &[TrackSpec], sps: &[u8]) -> Vec<u8> {
     file
 }
 
+fn unnamed() -> Service {
+    Service::new(None, None).unwrap()
+}
+
 fn try_copied(source: &[u8], audio: Option<usize>) -> Result<Vec<u8>, ExtractError> {
     let mut out = Vec::new();
     let streams = Streams {
         video: 0,
         audio,
         repeats_sets: false,
+        audio_type: AudioType::Undefined,
     };
     copy(
         SliceSource::new(source),
         streams,
+        &unnamed(),
         &Limits::default(),
         &mut out,
     )?;
@@ -333,8 +339,16 @@ fn the_work_limit_covers_the_scan_and_the_copy() {
                 video: 0,
                 audio: None,
                 repeats_sets: false,
+                audio_type: AudioType::Undefined,
             };
-            copy(SliceSource::new(&file), streams, &limits, Vec::new()).is_err()
+            copy(
+                SliceSource::new(&file),
+                streams,
+                &unnamed(),
+                &limits,
+                Vec::new(),
+            )
+            .is_err()
         };
         (1..10_000).find(|work| !fails(work)).unwrap()
     };
@@ -371,6 +385,7 @@ fn segments_start_with_tables_and_a_keyframe_and_run_on() {
         video: 0,
         audio: Some(1),
         repeats_sets: false,
+        audio_type: AudioType::Undefined,
     };
     let cutting = Cutting {
         every: 1_000_000,
@@ -387,7 +402,15 @@ fn segments_start_with_tables_and_a_keyframe_and_run_on() {
         Ok(outputs[number].clone())
     };
     let input = SliceSource::new(&file);
-    let lengths = segments(input, streams, cutting, &Limits::default(), open).unwrap();
+    let lengths = segments(
+        input,
+        streams,
+        &unnamed(),
+        cutting,
+        &Limits::default(),
+        open,
+    )
+    .unwrap();
     // Keyframes are 0.6 s apart, so the second cut would be at 2.4 s.
     assert_eq!(lengths.len(), 2);
     assert!(lengths.iter().all(|length| (length - 1.2).abs() < 1e-9));
