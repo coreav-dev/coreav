@@ -1546,7 +1546,9 @@ The clip starts at the keyframe at or before the start, as `coreav clip` does, w
 edit list that presents from the start. `ffmpeg`'s output seeking with `-c
 copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
-the fixtures). The clip oracle is the bar, at its own rules.
+the fixtures). It compares decode times, so where B pictures give the
+first keyframe one below zero, `-ss 0` also leaves out the first GOP.
+The clip oracle is the bar, at its own rules.
 
 A clip, and each segment of `-f segment`, has the title, artist and other tags
 of the source's movie and tracks, and the tracks' names, as an uncut copy does

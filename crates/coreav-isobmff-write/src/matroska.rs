@@ -2463,6 +2463,18 @@ fn sample_entry(track: &Track, plan: &Plan) -> Result<Vec<u8>, MatroskaRemuxErro
             .into());
         }
     };
+    // The scan type as Matroska states it. H.264 pictures state their own.
+    let fiel = match (video.interlaced, video.field_order) {
+        (2, _) => Some([1, 0]),
+        (1, 1) => Some([2, 1]),
+        (1, 6) => Some([2, 6]),
+        (1, 9) => Some([2, 9]),
+        (1, 14) => Some([2, 14]),
+        _ => None,
+    };
+    if let Some(fiel) = fiel.filter(|_| track.codec != Codec::H264) {
+        children.push(raw(b"fiel", fiel.to_vec()));
+    }
     // Colour as Matroska states it, a range alone included, for the codecs
     // whose configuration record may not (VP9's vpcC carries it).
     let color = track.color;

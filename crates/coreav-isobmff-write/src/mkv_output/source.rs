@@ -4,7 +4,7 @@ use super::{
     overflow, unsupported,
 };
 use crate::audio;
-use coreav_isobmff::{Allowlist, Codec, EditList, Limits, TrackKind};
+use coreav_isobmff::{Allowlist, Codec, EditList, FourCc, Limits, TrackKind};
 
 /// What stands in the place of a source stream.
 pub(super) struct Replaced {
@@ -66,6 +66,7 @@ pub(super) fn isobmff<S: Source>(
         return Err(unsupported("too many Matroska output tracks"));
     }
     let mut tracks = Vec::new();
+    // The walk is made once, and a walk that fails isn't repeated either.
     let mut scanned = None;
     let mut budget = coreav_isobmff::Budget::new(limits);
     for &index in selected {
@@ -96,12 +97,13 @@ pub(super) fn isobmff<S: Source>(
             ));
         }
         if t.kind == TrackKind::Video && t.matrix != coreav_isobmff::IDENTITY_MATRIX {
-            if scanned.is_none() {
-                scanned = Some(crate::scan::scan(source, limits).map_err(iso)?);
-            }
-            if scanned
+            let file = scanned
+                .get_or_insert_with(|| crate::scan::scan(source, limits))
                 .as_ref()
-                .and_then(|file| file.traks.get(t.stream_index))
+                .map_err(|error| iso(error.clone()))?;
+            if file
+                .traks
+                .get(t.stream_index)
                 .is_none_or(crate::scan::TrakScan::may_state_a_layout)
             {
                 return Err(unsupported(
@@ -153,9 +155,34 @@ pub(super) fn isobmff<S: Source>(
                 0,
             )?;
             let mut header = iso_mapping(d)?;
-            if let Media::Video { colour, pose, .. } = &mut header.media {
+            if let Media::Video {
+                colour,
+                pose,
+                interlaced,
+                field_order,
+                ..
+            } = &mut header.media
+            {
                 *colour = d.color;
                 *pose = config::pose(&t.display_matrix);
+                if d.other_boxes.contains(&FourCc(*b"fiel")) {
+                    let file = scanned.get_or_insert_with(|| crate::scan::scan(source, limits));
+                    if let Err(error @ coreav_isobmff::Error::Io(_)) = file {
+                        return Err(iso(error.clone()));
+                    }
+                    let track = file.as_ref().ok();
+                    let track = track.and_then(|file| file.traks.get(t.stream_index));
+                    let fiel = match track {
+                        Some(track) => track.fiel(source).map_err(iso)?,
+                        None => None,
+                    };
+                    // RFC 9559 5.1.4.1.28.2 numbers the orders as `fiel` does.
+                    (*interlaced, *field_order) = match fiel {
+                        Some([1, _]) => (2, 2),
+                        Some([2, order @ (1 | 6 | 9 | 14)]) => (1, order),
+                        _ => (0, 2),
+                    };
+                }
             }
             header
         };
