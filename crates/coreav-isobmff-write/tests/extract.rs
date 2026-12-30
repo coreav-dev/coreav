@@ -753,11 +753,14 @@ fn assert_round_trip(source: &[u8], stream_index: usize, output: &[u8], summary:
     assert_eq!(out.descriptions, 1);
     assert_eq!(out.timescale, src.timescale);
     assert_eq!(out.media_creation_time, src.media_creation_time);
-    let language = src
-        .language
-        .filter(|l| l.iter().all(u8::is_ascii_lowercase))
-        .unwrap_or(*b"und");
-    assert_eq!(out.language, Some(language));
+    // `a_macintosh_language_code_names_its_language` checks the codes below.
+    if src.language_code >= 0x400 {
+        let language = src
+            .language
+            .filter(|l| l.iter().all(u8::is_ascii_lowercase))
+            .unwrap_or(*b"und");
+        assert_eq!(out.language, Some(language));
+    }
     let handler_name = src
         .handler_name
         .as_deref()
