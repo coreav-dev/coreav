@@ -711,6 +711,9 @@ pub struct SplitOptions {
     pub audio: AudioChoice,
     /// Where to cut.
     pub at: SplitAt,
+    /// Every segment has what describes the source, as
+    /// [`clip_mp4_range`] keeps it.
+    pub keep_tags: bool,
 }
 
 /// One segment written by [`split_mp4`]. Times are exact, in seconds on the

@@ -147,6 +147,7 @@ fn split(fragments: u64, size: u32) -> Measured {
         video: VideoChoice::First,
         audio: AudioChoice::First,
         at: SplitAt::Every(Rational::from_int(SEGMENT_SECONDS)),
+        keep_tags: false,
     };
     let (summary, counters) = measure(|| {
         split_mp4(

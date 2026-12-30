@@ -964,7 +964,7 @@ fn created(head: &[u8]) -> Option<Timestamp> {
 
 /// The key an item list entry of box type `kind` names in `keys`: its
 /// type read as a 1-based index into them.
-fn keyed<T>(kind: FourCc, keys: &[T]) -> Option<&T> {
+pub fn keyed<T>(kind: FourCc, keys: &[T]) -> Option<&T> {
     usize::try_from(u32::from_be_bytes(kind.0))
         .ok()
         .and_then(|i| i.checked_sub(1))

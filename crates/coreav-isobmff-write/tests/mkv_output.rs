@@ -550,6 +550,8 @@ fn a_replaced_track_keeps_its_tags_and_names_its_own_encoder() {
                 ("encoder-eng", "old"),
                 ("BPS", "9"),
                 ("NUMBER_OF_FRAMES-eng", "9"),
+                ("DURATION-en-US", "9"),
+                ("encoder-zh-Hant-TW", "old"),
                 ("_STATISTICS_TAGS", "BPS"),
                 ("iTunSMPB", "0"),
             ]),

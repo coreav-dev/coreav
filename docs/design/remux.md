@@ -422,7 +422,8 @@ AC-3 decoder, so these entries are in the default build.
   layer, alternate group, volume and presentation size;
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes
   mapped through the QuickTime File Format table (code 0, English, becomes
-  `eng`), which every writer of MP4 and M4A copies uses; creation times.
+  `eng`), which every writer of MP4 and M4A copies uses; the handler name, or
+  the generic one of the kind where the source has none; creation times.
 - The matrix (rotation) of a copied video track is the track header's
   multiplied by the movie header's (ISO/IEC 14496-12 8.3.2 and 8.2.2), and
   the output's movie header has the identity, as FFmpeg writes them. A movie
@@ -435,7 +436,7 @@ AC-3 decoder, so these entries are in the default build.
   kept; `coreav ffmpeg` lists them as FFmpeg does, `isom`, `av01` for AV1,
   `dby1` for AC-3 and E-AC-3, `iso2`, `avc1` for H.264 and `mp41`, without
   `Opus`, which the Opus mapping does not define as a brand), `mvhd`, `tkhd`,
-  `mdhd`, `hdlr` (generic handler names), media headers, `dinf` and the sample
+  `mdhd`, `hdlr`, media headers, `dinf` and the sample
   tables. Three kinds of copies by `coreav ffmpeg` do not list FFmpeg's brands:
   - Copies of a `-f concat` list keep the list of the joining writer: `isom`,
     `mp42` and `av01` for AV1, `isom` and `mp42` for HEVC and VP9, and for

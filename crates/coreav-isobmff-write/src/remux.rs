@@ -36,6 +36,7 @@ use coreav_isobmff::{
     Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, multiplied,
     parse_box_header, probe,
 };
+use coreav_mkv::write::describes_extent;
 use std::collections::BTreeSet;
 use std::io::Write;
 
@@ -937,6 +938,9 @@ fn remux<S: Source, R: Source, W: Write>(
                 &mut |g| note(&mut k.gone, &mut k.gone_more, g),
             )?;
             muxer.set_boxes(index, tags)?;
+            if let Some(name) = &k.track.handler_name {
+                muxer.set_handler_name(index, name.clone())?;
+            }
         }
         // Per-sample information stays valid when every sample is copied in
         // order; a fragmented source has more of it in its fragments, which
@@ -1620,6 +1624,11 @@ pub(crate) enum Exclude<'a> {
         item: Option<u64>,
         keep: &'a BTreeSet<u64>,
     },
+    /// As [`Exclude::Extraction`] with no cover to keep, and everything that
+    /// is not known to be true for a part of the source: boxes other than those
+    /// of [`Level::holds_for_a_part`], and items that measure the whole
+    /// ([`describes_extent`]). Nothing is left of a box without tags.
+    Cut,
 }
 
 impl Exclude<'_> {
@@ -1628,6 +1637,7 @@ impl Exclude<'_> {
         match self {
             Self::Values { values, .. } => !values.contains(&value),
             Self::Extraction { keep, .. } => keep.contains(&value),
+            Self::Cut => false,
         }
     }
 }
@@ -1807,7 +1817,41 @@ impl Level {
             _ => Self::Other,
         }
     }
+
+    /// Whether a box of `kind` at this level is known to say nothing that a
+    /// part of the source makes false, such as a time or an offset.
+    fn holds_for_a_part(self, kind: FourCc) -> bool {
+        match self {
+            Self::UserData => matches!(&kind.0, b"meta" | b"ilst") || PART_ATOMS.contains(&kind.0),
+            Self::Meta => matches!(&kind.0, b"hdlr" | b"keys" | b"ilst"),
+            Self::List | Self::Item | Self::Other => true,
+        }
+    }
 }
+
+/// The user data boxes that a cut keeps: the text of QuickTime and 3GPP TS
+/// 26.244, the item list types that `ffprobe` also reads here, a track's name,
+/// the location, and a track's kind (ISO/IEC 14496-12 8.10.4).
+#[rustfmt::skip]
+const PART_ATOMS: [[u8; 4]; 103] = [
+    *b"\xa9ART", *b"\xa9PRD", *b"\xa9alb", *b"\xa9arg", *b"\xa9ark", *b"\xa9aut",
+    *b"\xa9chp", *b"\xa9cmt", *b"\xa9cok", *b"\xa9com", *b"\xa9cpy", *b"\xa9day",
+    *b"\xa9dir", *b"\xa9dis", *b"\xa9ed1", *b"\xa9ed2", *b"\xa9ed3", *b"\xa9ed4",
+    *b"\xa9ed5", *b"\xa9ed6", *b"\xa9ed7", *b"\xa9ed8", *b"\xa9ed9", *b"\xa9enc",
+    *b"\xa9fmt", *b"\xa9gen", *b"\xa9grp", *b"\xa9hst", *b"\xa9inf", *b"\xa9isr",
+    *b"\xa9lab", *b"\xa9lal", *b"\xa9lyr", *b"\xa9mak", *b"\xa9mal", *b"\xa9mod",
+    *b"\xa9nak", *b"\xa9nam", *b"\xa9ope", *b"\xa9pdk", *b"\xa9phg", *b"\xa9prd",
+    *b"\xa9prf", *b"\xa9prk", *b"\xa9prl", *b"\xa9req", *b"\xa9snk", *b"\xa9snm",
+    *b"\xa9src", *b"\xa9st3", *b"\xa9swf", *b"\xa9swk", *b"\xa9swr", *b"\xa9too",
+    *b"\xa9trk", *b"\xa9url", *b"\xa9wrn", *b"\xa9wrt", *b"\xa9xyz",
+    *b"aART", *b"akID", *b"apID", *b"catg", *b"cpil", *b"desc", *b"disk", *b"egid",
+    *b"FIRM", *b"hdvd", *b"keyw", *b"ldes", *b"manu", *b"modl", *b"pcst", *b"pgap",
+    *b"purd", *b"soaa", *b"soal", *b"soar", *b"soco", *b"sonm", *b"sosn", *b"stik",
+    *b"trkn", *b"tven", *b"tves", *b"tvnn", *b"tvsh", *b"tvsn",
+    *b"albm", *b"auth", *b"clsf", *b"cprt", *b"dscp", *b"gnre", *b"kywd", *b"perf",
+    *b"rtng", *b"titl", *b"yrrc",
+    *b"kind", *b"loci", *b"name",
+];
 
 /// What [`without_covers`] did to a box.
 enum Edited {
@@ -1877,7 +1921,7 @@ fn without_covers(
         children.push((child, payload.get(pos..end).ok_or_else(overflow)?));
         pos = end;
     }
-    let extraction = matches!(exclude, Exclude::Extraction { .. });
+    let extraction = !matches!(exclude, Exclude::Values { .. });
     let meta_keys = match children.iter().find(|(c, _)| c.kind.0 == *b"keys") {
         Some((child, bytes)) if extraction && level == Level::Meta => {
             let body = bytes
@@ -1893,7 +1937,7 @@ fn without_covers(
     };
     let mut out = payload.get(..start).ok_or_else(overflow)?.to_vec();
     let mut removed = Vec::new();
-    let (mut changed, mut data_kept) = (false, false);
+    let (mut changed, mut data_kept, mut tags) = (false, false, false);
     for (child, bytes) in children {
         let before = left.cut;
         // The box as the source holds it, from its marker or not.
@@ -1907,9 +1951,15 @@ fn without_covers(
         }
         let cover_item = || level == Level::List && metadata::is_cover_entry(child.kind, keys);
         let edited = match exclude {
+            Exclude::Cut if !level.holds_for_a_part(child.kind) => {
+                Edited::Removed(BoxDropReason::NotCarried)
+            }
             Exclude::Values { gapless: false, .. }
                 if level == Level::List && is_gapless_item(&child, bytes) =>
             {
+                Edited::Removed(BoxDropReason::NotCarried)
+            }
+            Exclude::Cut if cover_item() || measures_source(level, &child, bytes, keys) => {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
             Exclude::Extraction { item, .. }
@@ -1942,7 +1992,9 @@ fn without_covers(
                 }
             }
             // Only the items of cover pictures lose `data` boxes.
-            Exclude::Extraction { .. } if level == Level::List && !cover_item() => Edited::Same,
+            Exclude::Extraction { .. } | Exclude::Cut if level == Level::List && !cover_item() => {
+                Edited::Same
+            }
             _ => {
                 let body = bytes
                     .get(usize::from(child.header_len)..)
@@ -1961,6 +2013,8 @@ fn without_covers(
         };
         stored.size = child.size.saturating_add(left.cut.saturating_sub(before));
         changed |= !matches!(edited, Edited::Same);
+        tags |=
+            !matches!(edited, Edited::Removed(_)) && !matches!(&child.kind.0, b"hdlr" | b"keys");
         match edited {
             Edited::Same => out.extend_from_slice(bytes),
             Edited::Removed(reason) => removed.push((stored, reason)),
@@ -1977,6 +2031,9 @@ fn without_covers(
     // extraction leaves out.
     let cut = extraction && level != Level::Item && tail.len() >= 8;
     left.tails |= cut;
+    if matches!(exclude, Exclude::Cut) && !tags {
+        return Ok(Edited::Removed(BoxDropReason::NotCarried));
+    }
     if !changed && !cut {
         return Ok(Edited::Same);
     }
@@ -1997,8 +2054,26 @@ fn without_covers(
 }
 
 /// Whether the item list entry `item`, stored in `bytes`, is a free-form
-/// item (`----`) with the name `iTunSMPB`, whatever its value.
+/// item with the name `iTunSMPB`, whatever its value.
 fn is_gapless_item(item: &BoxHeader, bytes: &[u8]) -> bool {
+    is_free_form(item, bytes, |name| name == b"iTunSMPB")
+}
+
+/// Whether the item list entry `item`, stored in `bytes`, has a name, its own
+/// or its key's in `keys`, that [`describes_extent`] knows.
+fn measures_source(level: Level, item: &BoxHeader, bytes: &[u8], keys: &[(FourCc, &[u8])]) -> bool {
+    if level != Level::List {
+        return false;
+    }
+    match metadata::keyed(item.kind, keys) {
+        Some((_, name)) => describes_extent(name),
+        None => is_free_form(item, bytes, describes_extent),
+    }
+}
+
+/// Whether the item list entry `item`, stored in `bytes`, is a free-form
+/// item (`----`) with a name that `wanted` takes.
+fn is_free_form(item: &BoxHeader, bytes: &[u8], wanted: impl Fn(&[u8]) -> bool) -> bool {
     let mut rest = bytes
         .get(usize::from(item.header_len)..)
         .filter(|_| item.kind.0 == *b"----")
@@ -2011,7 +2086,7 @@ fn is_gapless_item(item: &BoxHeader, bytes: &[u8]) -> bool {
             return false;
         };
         let value = usize::from(part.header_len) + 4;
-        if part.kind.0 == *b"name" && part_bytes.get(value..) == Some(b"iTunSMPB") {
+        if part.kind.0 == *b"name" && part_bytes.get(value..).is_some_and(&wanted) {
             return true;
         }
         rest = after;

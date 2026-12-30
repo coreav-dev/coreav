@@ -2472,6 +2472,7 @@ fn run_split(args: &SplitArgs) -> ExitCode {
         video: args.video.map_or(VideoChoice::First, VideoChoice::Stream),
         audio,
         at,
+        keep_tags: false,
     };
     // Each segment is written to a temporary file and every one is renamed
     // to its name only once the whole split succeeds, so a failed split
