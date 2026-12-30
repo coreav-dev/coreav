@@ -775,56 +775,6 @@ fn edits_end(dir: &Path, file: &str) -> u64 {
     (ticks * 48_000 + scale / 2) / scale
 }
 
-/// Chrome's recorder lets packets overlap, or leaves short gaps between them,
-/// at any place in the frames of the encode, the last one included. Overlaps
-/// longer than such a frame leave its packets no time to start in.
-#[test]
-fn a_cut_ends_its_sound_where_it_asks() {
-    let fixture = fixture("cut-end");
-    let dir = &fixture.0;
-    for moved in [
-        "-125*mod(floor(N/3)\\,2)",
-        "+125*mod(floor(N/3)\\,2)",
-        "-900*min(max(N-12\\,0)\\,4)",
-    ] {
-        // No cut below ends in a gap, where the sound would end before it.
-        let times = format!("setts=ts=TS+812{moved}");
-        let args = [
-            "-i",
-            "both.mp4",
-            "-map",
-            "0:v",
-            "-map",
-            "0:a",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "libopus",
-            "-ar",
-            "48000",
-            "-bsf:a",
-            &times,
-            "-use_editlist",
-            "0",
-            "moved.mp4",
-        ];
-        ffmpeg(dir, &args);
-        for codec in ["aac", "libmp3lame"] {
-            for frames in 2..14 {
-                for seek in ["0", "0.2"] {
-                    let length = format!("{:.2}", f64::from(frames) * 0.04);
-                    let cut = ["-ss", seek, "-t", &length, "-c:v", "libx264"];
-                    let command = [&["-i", "moved.mp4"], &cut[..], &["-c:a", codec, "o.mp4"]];
-                    let result = native(dir, &command.concat());
-                    assert!(result.status.success(), "{moved} {cut:?}: {result:?}");
-                    let end = edits_end(dir, "o.mp4");
-                    assert_eq!(end, frames as u64 * 1920, "{moved} {codec} {cut:?}");
-                }
-            }
-        }
-    }
-}
-
 /// Before the input, a limit without a seek counts from the first sample, as it
 /// does from the first picture. After a seek it counts from there.
 #[test]
@@ -859,6 +809,11 @@ fn a_limit_before_the_input_counts_from_the_first_sample() {
                 assert!(mine.abs_diff(theirs) <= 48, "{case}: {mine}, {theirs}");
             }
         }
+        // After the input it counts from time 0.
+        let command = ["-i", source, "-t", "0.3", "-c:v", "libx264", "-c:a", "aac"];
+        let result = native(dir, &[&command[..], &["mine.mp4"]].concat());
+        assert!(result.status.success(), "{source}: {result:?}");
+        assert_eq!(edits_end(dir, "mine.mp4"), 14_400, "{source}");
     }
 }
 

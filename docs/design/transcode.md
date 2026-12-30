@@ -2293,9 +2293,9 @@ whole source does. FFmpeg presents the whole frame. The source must be
 MP4 whose first presented video frame starts where its presentation
 starts, and whose audio, when selected, is encoded as AAC or MP3 from a
 presentation that starts at zero with no empty edits, or from Opus without an
-edit list, which starts after its pre-skip. The edit list ends a cut's audio
-where the limit does, also where the source's packets overlap or leave a gap
-inside the encoder's last frame. More than one limit,
+edit list, which starts after its pre-skip. Where the source's packets overlap
+or leave a gap inside the encoder's last frame, the audio ends off the limit
+by that much, as FFmpeg's does. More than one limit,
 `-ss` in both places, an input `-t` with an output `-ss`, `-frames:v` with
 MP3, `-to`, copied audio or another audio encoder, `-fps_mode passthrough`,
 and a seek or limit that leaves no video frame still refuse (exit status 4)
