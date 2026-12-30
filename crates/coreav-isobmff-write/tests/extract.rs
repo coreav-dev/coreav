@@ -1670,7 +1670,12 @@ fn tagged_twice(tags: &[Vec<u8>]) -> Vec<u8> {
 /// cut.
 #[test]
 fn a_cut_leaves_out_what_measures_its_source() {
-    let stale: [&[u8]; 8] = [
+    let long = [&b"_STATISTICS_"[..], &[b'X'; 300]].concat();
+    let stale: [&[u8]; 12] = [
+        &long,
+        b"DURATION-en-US",
+        b"bps-zh-Hant-TW",
+        b"iTunSMPB-kor",
         b"DURATION",
         b"duration-eng",
         b"BPS",
@@ -1680,7 +1685,14 @@ fn a_cut_leaves_out_what_measures_its_source() {
         b"_statistics_writing_app-eng",
         b"iTunSMPB",
     ];
-    let own: [&[u8]; 4] = [b"title", b"ENCODER", b"DURATION_NOTE", b"BPS-x"];
+    let own: [&[u8]; 6] = [
+        b"title",
+        b"ENCODER",
+        b"DURATION_NOTE",
+        b"BPS-x",
+        b"DURATION-note",
+        b"DURATION-en-",
+    ];
     let names = [&stale[..], &own].concat();
     let values: Vec<_> = names
         .iter()
@@ -1719,6 +1731,7 @@ fn a_cut_keeps_only_boxes_known_to_hold_for_a_part() {
     let handler = full(b"hdlr", 0, 0, &handler);
     let kept = [
         bx(b"\xa9day", b"\0\x042024"),
+        bx(b"\xa9prf", b"\0\x04\0\0Band"),
         full(b"titl", 0, 0, b"\x55\xc4A title\0"),
         full(b"loci", 0, 0, &cat(&[vec![0; 16], b"earth\0\0".to_vec()])),
         bx(b"name", b"A name"),
@@ -1748,7 +1761,7 @@ fn a_cut_keeps_only_boxes_known_to_hold_for_a_part() {
     ];
     let mixed = cat(&[
         left_out[..3].concat(),
-        kept[..5].concat(),
+        kept[..6].concat(),
         full(b"meta", 0, 0, &cat(&located)),
         left_out[3..].concat(),
     ]);

@@ -1833,13 +1833,17 @@ impl Level {
 /// 26.244, the item list types that `ffprobe` also reads here, a track's name,
 /// the location, and a track's kind (ISO/IEC 14496-12 8.10.4).
 #[rustfmt::skip]
-const PART_ATOMS: [[u8; 4]; 78] = [
-    *b"\xa9ART", *b"\xa9PRD", *b"\xa9alb", *b"\xa9aut", *b"\xa9chp", *b"\xa9cmt",
-    *b"\xa9com", *b"\xa9cpy", *b"\xa9day", *b"\xa9dir", *b"\xa9dis", *b"\xa9ed1",
-    *b"\xa9enc", *b"\xa9fmt", *b"\xa9gen", *b"\xa9grp", *b"\xa9hst", *b"\xa9inf",
-    *b"\xa9lyr", *b"\xa9mak", *b"\xa9mod", *b"\xa9nam", *b"\xa9ope", *b"\xa9prd",
-    *b"\xa9req", *b"\xa9src", *b"\xa9st3", *b"\xa9swr", *b"\xa9too", *b"\xa9trk",
-    *b"\xa9url", *b"\xa9wrn", *b"\xa9wrt", *b"\xa9xyz",
+const PART_ATOMS: [[u8; 4]; 103] = [
+    *b"\xa9ART", *b"\xa9PRD", *b"\xa9alb", *b"\xa9arg", *b"\xa9ark", *b"\xa9aut",
+    *b"\xa9chp", *b"\xa9cmt", *b"\xa9cok", *b"\xa9com", *b"\xa9cpy", *b"\xa9day",
+    *b"\xa9dir", *b"\xa9dis", *b"\xa9ed1", *b"\xa9ed2", *b"\xa9ed3", *b"\xa9ed4",
+    *b"\xa9ed5", *b"\xa9ed6", *b"\xa9ed7", *b"\xa9ed8", *b"\xa9ed9", *b"\xa9enc",
+    *b"\xa9fmt", *b"\xa9gen", *b"\xa9grp", *b"\xa9hst", *b"\xa9inf", *b"\xa9isr",
+    *b"\xa9lab", *b"\xa9lal", *b"\xa9lyr", *b"\xa9mak", *b"\xa9mal", *b"\xa9mod",
+    *b"\xa9nak", *b"\xa9nam", *b"\xa9ope", *b"\xa9pdk", *b"\xa9phg", *b"\xa9prd",
+    *b"\xa9prf", *b"\xa9prk", *b"\xa9prl", *b"\xa9req", *b"\xa9snk", *b"\xa9snm",
+    *b"\xa9src", *b"\xa9st3", *b"\xa9swf", *b"\xa9swk", *b"\xa9swr", *b"\xa9too",
+    *b"\xa9trk", *b"\xa9url", *b"\xa9wrn", *b"\xa9wrt", *b"\xa9xyz",
     *b"aART", *b"akID", *b"apID", *b"catg", *b"cpil", *b"desc", *b"disk", *b"egid",
     *b"FIRM", *b"hdvd", *b"keyw", *b"ldes", *b"manu", *b"modl", *b"pcst", *b"pgap",
     *b"purd", *b"soaa", *b"soal", *b"soar", *b"soco", *b"sonm", *b"sosn", *b"stik",
@@ -2061,12 +2065,9 @@ fn measures_source(level: Level, item: &BoxHeader, bytes: &[u8], keys: &[(FourCc
     if level != Level::List {
         return false;
     }
-    // Many entries can have one long key; none of these names is long.
-    let measures =
-        |name: &[u8]| name.len() < 64 && core::str::from_utf8(name).is_ok_and(describes_extent);
     match metadata::keyed(item.kind, keys) {
-        Some((_, name)) => measures(name),
-        None => is_free_form(item, bytes, measures),
+        Some((_, name)) => describes_extent(name),
+        None => is_free_form(item, bytes, describes_extent),
     }
 }
 
