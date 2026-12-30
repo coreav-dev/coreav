@@ -1,7 +1,7 @@
 //! Frame operations on CPU pictures: crop, resize, conversion to
 //! RGB and the thumbnail path that resizes and converts in one pass.
 
-use crate::color::{Levels, Lookup, Matrix, row_to_rgb8};
+use crate::color::{Levels, Lookup, Matrix, RgbLayout, SPAN, row_to_rgb8};
 use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
@@ -306,7 +306,9 @@ impl Picture {
         }
         let mut out = Picture::zeroed(width, height, PixelFormat::Rgb24)?;
         let unscaled = width == self.width() && height == self.height();
-        if chroma == ChromaUpsampling::FfmpegCompatible && self.unscaled_to_rgb(color, &mut out) {
+        if chroma == ChromaUpsampling::FfmpegCompatible
+            && self.unscaled_to_rgb(color, RgbLayout::Rgb, &mut out)
+        {
             return Ok(out);
         }
         let compatible = chroma == ChromaUpsampling::FfmpegCompatible
@@ -414,12 +416,12 @@ impl Picture {
         Ok(out)
     }
 
-    /// Fills `out`, an RGB picture of the same size, with what
-    /// [`Self::resize_to_rgb`] gives in [`ChromaUpsampling::FfmpegCompatible`]
-    /// where each chroma sample is repeated over the pixels it covers and
+    /// Fills `out`, an RGB picture of the same size, with the samples that
+    /// [`Self::resize_to_rgb`] gives in [`ChromaUpsampling::FfmpegCompatible`],
+    /// laid out as `layout` says, where each chroma sample is repeated over the pixels it covers and
     /// every sample has 8 bits. `false` elsewhere, with `out` as it was.
     #[doc(hidden)]
-    pub fn unscaled_to_rgb(&self, color: &ColorInfo, out: &mut Picture) -> bool {
+    pub fn unscaled_to_rgb(&self, color: &ColorInfo, layout: RgbLayout, out: &mut Picture) -> bool {
         let format = self.format();
         let size = (self.width(), self.height());
         if !matches!(format, PixelFormat::Yuv { depth: 8, .. })
@@ -429,7 +431,8 @@ impl Picture {
             return false;
         }
         let levels = Levels::new(8, color.full_range.unwrap_or(false));
-        let Some(lookup) = Lookup::new(Matrix::from_code(color.matrix), levels) else {
+        let matrix = Matrix::from_code(color.matrix);
+        let Some(mut lookup) = Lookup::new(matrix, levels) else {
             return false;
         };
         // Shared rows are copied before the first write, which can lack memory.
@@ -437,19 +440,28 @@ impl Picture {
             return false;
         }
         let (sx, sy) = subsampling(format);
-        // Monochrome has no chroma planes: neutral chroma.
-        let neutral = vec![
-            128;
-            if format.plane_count() == 1 {
-                self.row(0, 0).map_or(0, <[u8]>::len)
-            } else {
-                0
-            }
-        ];
-        for (y, luma) in self.rows(0).enumerate() {
-            let chroma = |plane| self.row(plane, y >> sy).unwrap_or(&neutral);
-            if let Some(row) = out.row_mut(0, y) {
-                lookup.row((luma, chroma(1), chroma(2)), 1 << sx, row);
+        fn span(row: Option<&[u8]>, start: usize) -> Option<&[u8]> {
+            let row = row?.get(start..)?;
+            Some(row.get(..SPAN).unwrap_or(row))
+        }
+        let (width, rows) = (self.row(0, 0).map_or(0, <[u8]>::len), self.rows(0).count());
+        // Monochrome has no chroma planes: neutral chroma for every span.
+        lookup.chroma(&[128; SPAN], &[128; SPAN], 1);
+        for top in (0..rows).step_by(1 << sy) {
+            for start in (0..width).step_by(SPAN) {
+                let chroma = |plane| span(self.row(plane, top >> sy), start >> sx);
+                if let (Some(cb), Some(cr)) = (chroma(1), chroma(2)) {
+                    lookup.chroma(cb, cr, 1 << sx);
+                }
+                for y in top..rows.min(top + (1 << sy)) {
+                    let to = match layout {
+                        RgbLayout::Rgb | RgbLayout::Bgr => y,
+                        RgbLayout::Bitmap => rows - 1 - y,
+                    };
+                    let luma = span(self.row(0, y), start).unwrap_or_default();
+                    let out = (out.row_mut(0, to)).and_then(|row| row.get_mut(3 * start..));
+                    lookup.row(luma, layout != RgbLayout::Rgb, out.unwrap_or_default());
+                }
             }
         }
         true

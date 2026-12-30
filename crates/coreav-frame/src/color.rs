@@ -219,45 +219,51 @@ pub(crate) fn row_to_rgb8(
     }
 }
 
-/// [`row_to_rgb8`] for 8-bit samples of a [`Matrix::Kr`] in whole numbers:
-/// what each sample adds to red, green and blue is looked up, in units of
-/// 2^-[`UNIT`] of a level. The result is the exact value rounded, halves up,
-/// as [`byte`] rounds it.
-pub(crate) struct Lookup {
-    luma: [i64; 256],
-    red: [i64; 256],
-    green: [[i64; 256]; 2],
-    blue: [i64; 256],
+/// How the samples of an RGB picture lie.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RgbLayout {
+    /// Red first, the top row first.
+    Rgb,
+    /// Blue first, the top row first.
+    Bgr,
+    /// Blue first, the bottom row first, as in a bitmap file.
+    Bitmap,
 }
 
-/// Every sum of three rounded addends is within 2 units of the exact value,
-/// and no value that isn't a half is within [`NEAR`] units of one. 32 bits
-/// hold too few units for that.
-const UNIT: u32 = 40;
-const NEAR: f64 = 4096.0;
+/// [`row_to_rgb8`] for 8-bit samples of a [`Matrix::Kr`] in 16-bit numbers,
+/// which the compiler turns into vector instructions. The result is the exact
+/// value rounded, halves up, as [`byte`] rounds it
+/// (`docs/design/frame-output.md`, "Threads").
+pub(crate) struct Lookup {
+    luma: u16,
+    red: [u16; 256],
+    green: [[i64; 256]; 2],
+    blue: [u16; 256],
+    /// What a span's chroma samples add to red, green and blue.
+    samples: [[u16; SPAN / 2]; 3],
+    /// The same, a value per pixel.
+    pixels: [[u16; SPAN]; 3],
+}
 
-/// The levels from -[`BELOW`] to 639, clamped to 0 to 255. An 8-bit pixel of
-/// any matrix is within them.
-static CLAMPED: [u8; 1024] = {
-    let mut clamped = [0; 1024];
-    let mut rest: &mut [u8] = &mut clamped;
-    let mut level = 0usize;
-    while let Some((first, more)) = rest.split_first_mut() {
-        #[allow(clippy::cast_possible_truncation)]
-        let value = if level < BELOW {
-            0
-        } else if level > BELOW + 255 {
-            255
-        } else {
-            (level - BELOW) as u8
-        };
-        *first = value;
-        rest = more;
-        level += 1;
-    }
-    clamped
-};
-const BELOW: usize = 384;
+/// Limited-range luma steps by 255/219 = 85/73 of a level and full-range luma
+/// by one, so luma is whole in units of 1/73 of a level. What chroma adds,
+/// with the half for rounding, can then be rounded down to such a unit: that
+/// changes no result.
+const PARTS: u16 = 73;
+/// Levels added before the division, so that nothing is negative.
+const ABOVE: i16 = 293;
+/// `n * RECIPROCAL >> 16 >> 6` is `n / PARTS` for every 16-bit `n`.
+const RECIPROCAL: u32 = 57_457;
+/// The addends of green are in 2^-[`UNIT`] of a part until they are summed.
+/// Their sum is within 2 units of the exact value, and no value that isn't
+/// whole is within 2 * [`NEAR`] units of a whole part.
+const UNIT: u32 = 32;
+const NEAR: f64 = 1024.0;
+/// Pixels converted at a time.
+const BLOCK: usize = 128;
+/// The most pixels of a row that [`Lookup`] takes at once, so that what it
+/// holds doesn't grow with the picture.
+pub(crate) const SPAN: usize = 8 * BLOCK;
 
 impl Lookup {
     pub(crate) fn new(matrix: Matrix, levels: Levels) -> Option<Self> {
@@ -270,52 +276,133 @@ impl Lookup {
         else {
             return None;
         };
-        #[allow(clippy::cast_precision_loss)]
-        let one = (1i64 << UNIT) as f64;
+        let parts = 255.0 * f64::from(PARTS);
+        let one = f64::from(1u32 << 16) * f64::from(1u32 << (UNIT - 16));
+        let luma = (levels.luma_scale * parts).round();
+        let first = f64::from(ABOVE) * f64::from(PARTS) + 0.5 * f64::from(PARTS)
+            - luma * levels.luma_offset;
         // Below 2^50 in size: exact in both types.
         #[allow(clippy::cast_possible_truncation)]
-        let table = |offset: f64, scale: f64, first: f64| {
+        let table = |factor: f64, first: f64| {
             let mut sample = 0.0;
             [(); 256].map(|()| {
-                let addend = ((sample - offset) * scale * 255.0 * one + first).round() as i64;
+                let chroma = (sample - levels.chroma_offset) * levels.chroma_scale * factor;
                 sample += 1.0;
-                addend
+                ((chroma * parts + first) * one).round() as i64
             })
         };
-        #[allow(clippy::cast_precision_loss)]
-        let half = (0.5 + BELOW as f64) * one + NEAR;
-        let chroma = |factor| table(levels.chroma_offset, levels.chroma_scale * factor, 0.0);
+        let first = first + NEAR / one;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Some(Self {
-            luma: table(levels.luma_offset, levels.luma_scale, half),
-            red: chroma(cr_r),
-            green: [chroma(-cb_g), chroma(-cr_g)],
-            blue: chroma(cb_b),
+            luma: luma as u16,
+            red: table(cr_r, first).map(whole_parts),
+            green: [table(-cb_g, first), table(-cr_g, 0.0)],
+            blue: table(cb_b, first).map(whole_parts),
+            samples: [[0; SPAN / 2]; 3],
+            pixels: [[0; SPAN]; 3],
         })
     }
 
-    /// Converts one row: `luma` has a sample per pixel, `cb` and `cr` one per
-    /// `step` pixels (1 or 2).
-    pub(crate) fn row(&self, (luma, cb, cr): (&[u8], &[u8], &[u8]), step: usize, out: &mut [u8]) {
-        let of = |table: &[i64; 256], sample: u8| -> i64 {
-            table.get(usize::from(sample)).copied().unwrap_or(0)
+    /// Takes the chroma of the spans that follow, a sample per `step` pixels
+    /// (1 or 2).
+    pub(crate) fn chroma(&mut self, cb: &[u8], cr: &[u8], step: usize) {
+        fn of<T: Copy + Default>(table: &[T; 256], sample: u8) -> T {
+            table.get(usize::from(sample)).copied().unwrap_or_default()
+        }
+        let [red, green, blue] = if step == 2 {
+            self.samples.each_mut().map(<[u16; SPAN / 2]>::as_mut_slice)
+        } else {
+            self.pixels.each_mut().map(<[u16; SPAN]>::as_mut_slice)
         };
-        for ((px, luma), (cb, cr)) in (out.chunks_mut(3 * step))
-            .zip(luma.chunks(step))
-            .zip(cb.iter().zip(cr))
-        {
-            let [green_cb, green_cr] = &self.green;
-            let red = of(&self.red, *cr);
-            let green = of(green_cb, *cb) + of(green_cr, *cr);
-            let blue = of(&self.blue, *cb);
-            for (px, luma) in px.chunks_exact_mut(3).zip(luma) {
-                let luma = of(&self.luma, *luma);
-                px.copy_from_slice(&[red, green, blue].map(|chroma| {
-                    // Not negative, and masked to the table's size.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                    let level = ((luma + chroma) >> UNIT) as usize & (CLAMPED.len() - 1);
-                    CLAMPED.get(level).copied().unwrap_or(0)
-                }));
+        let [green_cb, green_cr] = &self.green;
+        let samples = (red.iter_mut().zip(green).zip(blue)).zip(cb.iter().zip(cr));
+        for (((red, green), blue), (cb, cr)) in samples {
+            *red = of(&self.red, *cr);
+            *green = whole_parts(of(green_cb, *cb) + of(green_cr, *cr));
+            *blue = of(&self.blue, *cb);
+        }
+        if step == 2 {
+            for (pixels, samples) in self.pixels.iter_mut().zip(&self.samples) {
+                let samples = samples.iter().take(cb.len());
+                for (pair, sample) in pixels.chunks_exact_mut(2).zip(samples) {
+                    pair.fill(*sample);
+                }
             }
+        }
+    }
+
+    /// Converts a span of luma, with the chroma taken last.
+    pub(crate) fn row(&self, luma: &[u8], blue_first: bool, out: &mut [u8]) {
+        let [red, green, blue] = &self.pixels;
+        let [first, last] = if blue_first { [blue, red] } else { [red, blue] };
+        let mut planes = [[0; BLOCK]; 3];
+        let chroma = (first.chunks(BLOCK).zip(green.chunks(BLOCK))).zip(last.chunks(BLOCK));
+        let rows = out.chunks_mut(3 * BLOCK).zip(luma.chunks(BLOCK));
+        for ((out, luma), ((first, green), last)) in rows.zip(chroma) {
+            let mut short = [0; BLOCK];
+            let luma = block(luma, &mut short);
+            for (plane, chroma) in planes.iter_mut().zip([first, green, last]) {
+                let mut short = [0; BLOCK];
+                levels_of(self.luma, luma, block(chroma, &mut short), plane);
+            }
+            interleave(&planes, out);
+        }
+    }
+}
+
+/// Never negative, and below 2^16 for the 8-bit samples of any matrix.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn whole_parts(units: i64) -> u16 {
+    (units >> UNIT) as u16
+}
+
+/// `samples`, or a copy filled up in `short` where they are less than a block.
+#[inline(always)]
+fn block<'a, T: Copy>(samples: &'a [T], short: &'a mut [T; BLOCK]) -> &'a [T; BLOCK] {
+    if let Some(block) = samples.first_chunk() {
+        return block;
+    }
+    for (to, from) in short.iter_mut().zip(samples) {
+        *to = *from;
+    }
+    short
+}
+
+/// Not inlined: inside another loop the compiler doesn't vectorize it.
+#[inline(never)]
+fn levels_of(step: u16, luma: &[u8; BLOCK], chroma: &[u16; BLOCK], out: &mut [u8; BLOCK]) {
+    for ((out, luma), chroma) in out.iter_mut().zip(luma).zip(chroma) {
+        let parts = (u16::from(*luma) * step).wrapping_add(*chroma);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let level = ((u32::from(parts) * RECIPROCAL) >> 16 >> 6) as i16;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let level = (level - ABOVE).clamp(0, 255) as u8;
+        *out = level;
+    }
+}
+
+/// Three planes as pixels of three bytes. Not inlined, as [`levels_of`].
+#[inline(never)]
+fn interleave([first, second, third]: &[[u8; BLOCK]; 3], out: &mut [u8]) {
+    // x86-64 without extensions has no instruction that shuffles bytes: four
+    // pixels at a time in words are faster there than single bytes.
+    #[cfg(target_arch = "x86_64")]
+    if out.len() == 3 * BLOCK {
+        let mut pixels = [0u32; BLOCK];
+        for (((to, a), b), c) in pixels.iter_mut().zip(first).zip(second).zip(third) {
+            *to = u32::from(*a) | u32::from(*b) << 8 | u32::from(*c) << 16;
+        }
+        for (out, pixels) in out.chunks_exact_mut(12).zip(pixels.chunks_exact(4)) {
+            if let ([a, b, c, d], Some((head, tail))) = (pixels, out.split_first_chunk_mut::<8>()) {
+                *head = (u64::from(*a) | u64::from(*b) << 24 | u64::from(*c) << 48).to_le_bytes();
+                tail.copy_from_slice(&(*c >> 16 | *d << 8).to_le_bytes());
+            }
+        }
+        return;
+    }
+    for (((out, a), b), c) in (out.chunks_exact_mut(3).zip(first).zip(second)).zip(third) {
+        if let [x, y, z] = out {
+            (*x, *y, *z) = (*a, *b, *c);
         }
     }
 }
@@ -425,17 +512,67 @@ mod tests {
         let luma: Vec<f32> = samples.iter().copied().map(f32::from).collect();
         for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
             let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
-            let lookup = Lookup::new(matrix, levels).unwrap();
+            let mut lookup = Lookup::new(matrix, levels).unwrap();
             for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
                 let mut row = [0u8; 768];
                 let chroma = (&[f64::from(cb); 256], &[f64::from(cr); 256]);
                 row_to_rgb8(matrix, levels, (&luma, chroma.0, chroma.1), 1, &mut row);
                 let mut looked_up = [0u8; 768];
-                lookup.row((&samples, &[cb; 256], &[cr; 256]), 1, &mut looked_up);
+                lookup.chroma(&[cb; 256], &[cr; 256], 1);
+                lookup.row(&samples, false, &mut looked_up);
                 assert!(looked_up == row, "matrix {code}, full {full}: {cb} {cr}");
                 for (y, got) in (0..=255u8).zip(row.chunks_exact(3)) {
                     let want = exact((kr, kb), full, [y, cb, cr]);
                     assert_eq!(got, want, "matrix {code}, full {full}: {y} {cb} {cr}");
+                }
+            }
+        }
+    }
+
+    /// Whole blocks and shorter rests of them, in every layout.
+    #[test]
+    fn rows_of_every_width_are_the_equations_result() {
+        use crate::{Chroma, Picture, PixelFormat, Plane};
+        let info = ColorInfo::default();
+        let (matrix, levels) = (Matrix::from_code(None), Levels::new(8, false));
+        for chroma in [Chroma::Mono, Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
+            let format = PixelFormat::Yuv { chroma, depth: 8 };
+            let spans = SPAN as u32 - 1..=SPAN as u32 + 2;
+            for width in (1..=2 * BLOCK as u32 + 3).chain(spans) {
+                let planes = (0..format.plane_count()).map(|plane| {
+                    let (w, h) = format.plane_size(plane, width, 4).unwrap();
+                    let samples =
+                        (0..w * h).map(|n| (n * [37, 91, 53][plane] + n / 256 * 29 + width) as u8);
+                    Plane::new(samples.collect(), w as usize)
+                });
+                let picture = Picture::new(width, 4, format, planes.collect()).unwrap();
+                let shift = |on| usize::from(on);
+                let across = shift(matches!(chroma, Chroma::Cs420 | Chroma::Cs422));
+                let down = shift(chroma == Chroma::Cs420);
+                for layout in [RgbLayout::Rgb, RgbLayout::Bgr, RgbLayout::Bitmap] {
+                    let mut out = Picture::zeroed(width, 4, PixelFormat::Rgb24).unwrap();
+                    assert!(picture.unscaled_to_rgb(&info, layout, &mut out));
+                    for y in 0..4 {
+                        let to = if layout == RgbLayout::Bitmap {
+                            3 - y
+                        } else {
+                            y
+                        };
+                        let row = out.row(0, to).unwrap();
+                        assert_eq!(row.len(), 3 * width as usize);
+                        for (x, got) in row.chunks_exact(3).enumerate() {
+                            let chroma = |plane| {
+                                let row = picture.row(plane, y >> down);
+                                f64::from(row.map_or(128, |row| row[x >> across]))
+                            };
+                            let luma = f64::from(picture.row(0, y).unwrap()[x]);
+                            let mut want = to_rgb8(matrix, levels, luma, chroma(1), chroma(2));
+                            if layout != RgbLayout::Rgb {
+                                want.reverse();
+                            }
+                            assert_eq!(got, want, "{format:?} {layout:?} {width}: {x} {y}");
+                        }
+                    }
                 }
             }
         }

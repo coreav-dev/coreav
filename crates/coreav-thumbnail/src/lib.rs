@@ -64,6 +64,8 @@ use coreav_isobmff::{PlanningBudget, Rational, Source};
 pub use bmp::encode as encode_bmp;
 #[doc(hidden)]
 pub use bmp::encode_in_place as encode_bmp_in_place;
+#[doc(hidden)]
+pub use bmp::headers as bmp_headers;
 #[cfg(feature = "native-h264")]
 pub use bounded::{thumbnail_bounded, thumbnail_bounded_with_budgets};
 pub use color::frame_color;
