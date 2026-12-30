@@ -8,10 +8,15 @@ allow-indexing-slicing-in-tests = true
 msrv = "1.85"
 
 # The decoder is sans-IO: what it decodes depends on its input and its
-# `Limits` alone, never on the environment.
+# `Limits` alone, never on the environment. A stable sort takes a buffer that
+# grows with the slice.
 disallowed-methods = [
     { path = "std::env::var", reason = "the decoder reads no environment" },
     { path = "std::env::var_os", reason = "the decoder reads no environment" },
     { path = "std::env::vars", reason = "the decoder reads no environment" },
     { path = "std::env::vars_os", reason = "the decoder reads no environment" },
+    { path = "slice::sort", reason = "it allocates outside the memory budget; use `sort_unstable`" },
+    { path = "slice::sort_by", reason = "it allocates outside the memory budget; use `sort_unstable_by`" },
+    { path = "slice::sort_by_key", reason = "it allocates outside the memory budget; use `sort_unstable_by_key`" },
+    { path = "slice::sort_by_cached_key", reason = "it allocates outside the memory budget; use `sort_unstable_by_key`" },
 ]

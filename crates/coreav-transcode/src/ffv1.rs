@@ -36,6 +36,9 @@ pub struct Options {
     /// The rate, a fraction, to whose nearest frames the pictures move. They
     /// keep their times without one, and where two would share a frame.
     pub rate: Option<(u64, u64)>,
+    /// The source's frame rate, a fraction, that gives the track's frame
+    /// duration where the pictures keep to it.
+    pub frame_rate: Option<(u64, u64)>,
     /// Refuses a source whose pictures keep their times.
     pub whole_frames: bool,
     /// The tags of the source's file, then those of its stream.
@@ -59,6 +62,7 @@ impl Default for Options {
             shape: PixelShape::File,
             start: None,
             rate: None,
+            frame_rate: None,
             whole_frames: false,
             tags: Default::default(),
             default: true,
@@ -272,6 +276,25 @@ fn count_from(pictures: &mut [Expected], time_base: Rational, start: Rational) {
             picture.time_ns = time(picture).unwrap_or(picture.time_ns);
         }
     }
+}
+
+/// States the frame duration of `rate`, a fraction, if the pictures keep to it
+/// in a clock of `time_base`.
+fn state_rate(
+    track: &mut Track,
+    packets: &mut [OutputPacket],
+    time_base: Rational,
+    (frames, seconds): (u64, u64),
+) {
+    let (Ok(frames), Ok(seconds)) = (u32::try_from(frames), u32::try_from(seconds)) else {
+        return;
+    };
+    let timed = packets.iter_mut().map(|packet| {
+        let time = packet.pts_ns;
+        (packet, time)
+    });
+    let rate = Some((frames, seconds));
+    coreav_isobmff_write::mkv_output::state_frame_duration(track, time_base, rate, false, timed);
 }
 
 /// Moves `pictures` to the nearest frames of the rate `num / den`, and says
@@ -642,7 +665,10 @@ pub fn transcode<S: Source, W: Write>(
     });
     let opened = coreav_decode::open(&video.stream, &policy, &decode_limits, backends)
         .map_err(Error::Decode)?;
-    let mut decoder = video.cut(&mut source, followed(opened.decoder, &time), None);
+    let decoder = followed(opened.decoder, &time);
+    let mut decoder = video
+        .cut(&mut source, decoder, None, |read| time.go_on(read))
+        .map_err(|_| Error::Timeout)?;
     let mut run = Run {
         options,
         expected: &expected,
@@ -708,10 +734,13 @@ pub fn transcode<S: Source, W: Write>(
         return Err(run.refused("decoder omitted presented frames"));
     }
     run.spool.flush().map_err(io)?;
-    let track = run
+    let mut track = run
         .track
         .take()
         .ok_or(Error::Unsupported("decoder returned no frames"))?;
+    if let Some(rate) = options.frame_rate {
+        state_rate(&mut track, &mut run.packets, video.time_base, rate);
+    }
     let last = run.packets.iter().max_by_key(|packet| packet.pts_ns);
     let shown_until = last.and_then(|packet| {
         let start = u64::try_from(packet.pts_ns).ok()?;
@@ -1017,6 +1046,64 @@ mod tests {
         assert!(matches!(run.take(frame(0, 4)), Err(Error::Limit)));
         assert_eq!(run.packets.len(), 0);
         assert_eq!(run.bytes, 0);
+    }
+
+    #[test]
+    fn the_track_states_only_a_rate_that_the_pictures_keep_to() {
+        let time_base = Rational::new(1, 1000).unwrap();
+        let stated = |rate, times: [i64; 4]| {
+            let packet = |pts: i64| OutputPacket {
+                track: 0,
+                pts_ns: pts * 1_000_000,
+                duration_ns: Some(42_000_000),
+                size: 1,
+                keyframe: true,
+                invisible: false,
+                discard_padding_ns: None,
+            };
+            let mut packets = times.map(packet);
+            let mut track = Track {
+                codec: CodecId::Ffv1,
+                private: Vec::new(),
+                media: Media::Video {
+                    width: 4,
+                    height: 4,
+                    display: Display::Unknown,
+                    pose: coreav_mkv::write::Pose::default(),
+                    colour: Color::default(),
+                    interlaced: 2,
+                    field_order: 0,
+                },
+                default_duration_ns: None,
+                codec_delay_ns: 0,
+                seek_pre_roll_ns: 0,
+                language: "und".to_owned(),
+                name: None,
+                flags: Flags::default(),
+            };
+            state_rate(&mut track, &mut packets, time_base, rate);
+            (
+                track.default_duration_ns,
+                packets.map(|packet| packet.duration_ns.unwrap()),
+            )
+        };
+        let even = [0, 42, 83, 125];
+        // The last picture keeps its own duration, where the file ends.
+        assert_eq!(
+            stated((24_000, 1001), even),
+            (
+                Some(41_708_333),
+                [41_708_333, 41_708_333, 41_708_333, 42_000_000]
+            )
+        );
+        for (rate, times) in [
+            ((25, 1), even),
+            ((0, 1), even),
+            ((u64::MAX, 1), even),
+            ((24, 1), [0, 500, 1000, 1500]),
+        ] {
+            assert_eq!(stated(rate, times), (None, [42_000_000; 4]));
+        }
     }
 
     #[test]

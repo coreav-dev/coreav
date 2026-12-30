@@ -50,6 +50,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg.rs": [
     "a_copy_of_a_copy_keeps_chapters_of_hours",
+    "a_copy_names_every_macintosh_language_as_the_pinned_ffmpeg_does",
     "a_copy_without_the_chapters_of_a_track_over_the_limits_says_so",
     "av1_video_concat_compares_every_exposed_sample_entry_field_and_packet_byte",
     "contributing_inputs_preserve_complete_packet_order_and_decoded_output",
@@ -58,6 +59,7 @@
     "copied_video_refuses_a_later_sample_before_its_first_composition",
     "copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
     "copies_keep_the_timecode_as_the_pinned_ffmpeg_does",
+    "copies_name_the_language_of_a_macintosh_code_as_the_pinned_ffmpeg_does",
     "copies_of_late_files_match_the_pinned_ffmpeg",
     "cover_selections_agree_with_the_pinned_ffmpeg",
     "cuts_and_matroska_copies_keep_the_chapters_as_the_pinned_ffmpeg_does",
@@ -306,6 +308,7 @@
     "an_encode_leaves_out_a_title_that_a_second_command_cannot_read",
     "an_encode_that_leaves_tags_out_says_so_unless_told_not_to",
     "an_encode_to_matroska_keeps_tags_and_dispositions_as_the_oracle_does",
+    "an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does",
     "an_ffv1_encode_has_the_oracles_tags",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",

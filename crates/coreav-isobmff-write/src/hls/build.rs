@@ -957,7 +957,7 @@ pub(super) fn header_of(track: &Track, rendition: Rendition) -> Result<IndexTrac
         track_id: track.track_id,
         codecs: codec_string(track)?,
         timescale: track.timescale,
-        language: language(track.language),
+        language: language(track),
         created: track.creation_time,
         media_created: track.media_creation_time,
         matrix: track.display_matrix,

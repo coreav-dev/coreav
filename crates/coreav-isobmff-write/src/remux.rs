@@ -2195,7 +2195,7 @@ fn plan<'m, S: Source>(
         TrackMedia::Video { matrix, .. } => matrix,
         TrackMedia::Audio { .. } | TrackMedia::Timecode | TrackMedia::Chapters => track.matrix,
     };
-    let mut language = track_language(track, trak);
+    let mut language = language(track);
     let (mut created, mut media_created) = (track.creation_time, track.media_creation_time);
     if let Some(keep) = keep {
         if !keep.rotation && matrix != UNITY {
@@ -3137,44 +3137,6 @@ fn report(
         }
     }
     (listed, more.saturating_add(trak_more))
-}
-
-/// The track's language as an ISO 639-2/T code: the media header's code,
-/// or for a QuickTime Macintosh language code (below `0x400`) the code of
-/// that language, else `und`.
-fn track_language(track: &Track, trak: &TrakScan) -> [u8; 3] {
-    if track.language.is_some() {
-        return language(track.language);
-    }
-    trak.language
-        .and_then(macintosh_language)
-        .unwrap_or(*b"und")
-}
-
-/// ISO 639-2/T codes of the QuickTime Macintosh language codes (QuickTime
-/// File Format, "Language code values").
-fn macintosh_language(code: u16) -> Option<[u8; 3]> {
-    const CODES: [&[u8; 3]; 95] = [
-        b"eng", b"fra", b"deu", b"ita", b"nld", b"swe", b"spa", b"dan", b"por", b"nor", // 0
-        b"heb", b"jpn", b"ara", b"fin", b"ell", b"isl", b"mlt", b"tur", b"hrv", b"zho", // 10
-        b"urd", b"hin", b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"sme", // 20
-        b"fao", b"fas", b"rus", b"zho", b"nld", b"gle", b"sqi", b"ron", b"ces", b"slk", // 30
-        b"slv", b"yid", b"srp", b"mkd", b"bul", b"ukr", b"bel", b"uzb", b"kaz", b"aze", // 40
-        b"aze", b"hye", b"kat", b"ron", b"kir", b"tgk", b"tuk", b"mon", b"mon", b"pus", // 50
-        b"kur", b"kas", b"snd", b"bod", b"nep", b"san", b"mar", b"ben", b"asm", b"guj", // 60
-        b"pan", b"ori", b"mal", b"kan", b"tam", b"tel", b"sin", b"mya", b"khm", b"lao", // 70
-        b"vie", b"ind", b"tgl", b"msa", b"msa", b"amh", b"tir", b"orm", b"som", b"swa", // 80
-        b"kin", b"run", b"nya", b"mlg", b"epo", // 90
-    ];
-    const HIGH: [&[u8; 3]; 11] = [
-        b"cym", b"eus", b"cat", b"lat", b"que", b"grn", b"aym", b"tat", b"uig", b"dzo", b"jav",
-    ];
-    let index = usize::from(code);
-    match index {
-        0..=94 => CODES.get(index).map(|c| **c),
-        128..=138 => HIGH.get(index.saturating_sub(128)).map(|c| **c),
-        _ => None,
-    }
 }
 
 fn unsupported(reason: &'static str) -> Error {

@@ -2557,6 +2557,9 @@ again:
 - a packet that the decoder took and whose frame isn't wanted, as before the
   start of a cut;
 - a read of the source by an audio encode, whose number the file bounds;
+- a keyframe whose header was read to tell whether the pictures change size
+  (`VideoStream::cut`), whose number the file bounds too; a failed read doesn't
+  count;
 - a packet looked at for a display orientation message before the encode,
   whose number the file bounds too;
 - for an encoder process, a whole video frame or block of samples that its pipe

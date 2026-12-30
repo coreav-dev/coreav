@@ -238,6 +238,22 @@ fn av() -> Vec<u8> {
 }
 
 #[test]
+fn a_macintosh_language_code_names_the_language_of_each_rendition() {
+    let mut source = av();
+    // Code 11, Japanese, in both media headers.
+    let headers: Vec<_> = (source.windows(4).enumerate())
+        .filter_map(|(at, name)| (name == b"mdhd").then_some(at))
+        .collect();
+    assert_eq!(headers.len(), 2);
+    for at in headers {
+        source[at + 24..at + 26].copy_from_slice(&11u16.to_be_bytes());
+    }
+    let index = assert_round_trip(&source, &options(q(3, 2)));
+    let master = index.master_playlist();
+    assert!(master.contains("NAME=\"jpn\""), "{master}");
+}
+
+#[test]
 fn video_segments_start_at_the_first_sync_sample_past_each_target() {
     let source = av();
     // Targets every 1.5 s: GOPs start every second, so cuts at 2 s and 3 s.

@@ -424,6 +424,179 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     }
 }
 
+/// An encode states the duration of frames that keep to the source's rate, in
+/// clocks that hold it and in clocks that round it, and none for frames that
+/// don't keep to any.
+#[test]
+fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    if !cfg!(any(feature = "native-h264", feature = "ffmpeg-fallback")) {
+        return;
+    }
+    let dir = scratch("encoded-rate");
+    let x264 = &["-c:v", "libx264"][..];
+    let kept = &["-c:v", "libx264", "-fps_mode", "passthrough"][..];
+    let ffv1 = &["-c:v", "ffv1"][..];
+    let ffv1_kept = &["-c:v", "ffv1", "-fps_mode", "passthrough"][..];
+    let last = "setts=duration='DURATION*if(eq(N,29),2,1)'";
+    let gap = "setts=ts='TS+if(gt(N,20),1800,0)'";
+    let late = "setts=ts='TS+if(eq(N,10),45,0)'";
+    let slides = "setts=ts='TS+N*45'";
+    for (args, file, rate, clock, frames, times, stated) in [
+        (x264, "in.mp4", "30", "15360", 30, "null", Some(33_333_333)),
+        (x264, "in.mp4", "25", "12800", 30, "null", Some(40_000_000)),
+        (
+            kept,
+            "in.mp4",
+            "24000/1001",
+            "90000",
+            41,
+            "null",
+            Some(41_708_333),
+        ),
+        (kept, "in.mp4", "60", "1000", 30, "null", Some(16_666_666)),
+        (x264, "in.mp4", "30", "15360", 1, "null", Some(33_333_333)),
+        (kept, "in.mp4", "30", "1000", 13, "null", Some(33_333_333)),
+        (
+            kept,
+            "in.mp4",
+            "24000/1001",
+            "1000",
+            20,
+            "null",
+            Some(41_708_333),
+        ),
+        (kept, "in.mkv", "30", "1000", 8, "null", Some(33_333_333)),
+        (kept, "in.mp4", "120", "1000", 30, "null", Some(8_333_333)),
+        (
+            kept,
+            "in.mov",
+            "24000/1001",
+            "600",
+            60,
+            "null",
+            Some(41_708_333),
+        ),
+        // The rate found is 800/27, and the frames are 20 or 21 ticks apart.
+        (kept, "in.mov", "59/2", "600", 4, "null", Some(34_188_034)),
+        // The frames don't keep to the rate found, 240000/10009, but are even.
+        (
+            kept,
+            "in.mp4",
+            "2398/100",
+            "1000",
+            240,
+            "null",
+            Some(41_702_928),
+        ),
+        // Readers of a clock in milliseconds would take 833,333 ns for nothing.
+        (kept, "in.mp4", "1200", "90000", 2, "null", Some(1_000_000)),
+        (kept, "in.mkv", "24", "1000", 30, last, Some(41_666_666)),
+        // The rate found is 200, and the steps are equal in milliseconds.
+        (kept, "in.mp4", "100", "15360", 4, "null", Some(10_000_000)),
+        (kept, "in.mp4", "30", "90000", 30, gap, None),
+        // Half a millisecond late, more than the clock's rounding.
+        (kept, "in.mp4", "30", "90000", 30, late, None),
+        (ffv1, "in.mp4", "30", "15360", 30, "null", Some(33_333_333)),
+        (ffv1, "in.mkv", "24", "1000", 30, "null", Some(41_666_666)),
+        (
+            ffv1_kept,
+            "in.mp4",
+            "30",
+            "1000",
+            13,
+            "null",
+            Some(33_333_333),
+        ),
+        (
+            ffv1_kept,
+            "in.mp4",
+            "24000/1001",
+            "1000",
+            20,
+            "null",
+            Some(41_708_333),
+        ),
+        (ffv1_kept, "in.mp4", "30", "90000", 30, gap, None),
+        // The rate found is 240000/10009, which the frames don't keep to.
+        (
+            ffv1_kept,
+            "fragments.mp4",
+            "2398/100",
+            "1000",
+            240,
+            "null",
+            None,
+        ),
+        // The frames are 13 frames of the rate found apart.
+        (ffv1, "in.mov", "59/2", "1000", 3, slides, None),
+    ] {
+        let name = format!("{args:?}, {file}, {rate}, {clock}, {frames}, {times}");
+        // A gap and a late frame count in the clock's ticks, slides in frames.
+        let ticks = match times {
+            _ if times == gap || times == late => format!("1/{clock}"),
+            _ => "0".to_owned(),
+        };
+        let input = dir.join(file);
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=s=64x48:r={rate}"))
+            .args(["-frames:v", &frames.to_string(), "-bsf:v", times])
+            .args(["-enc_time_base", &ticks, "-c:v", "libx264", "-bf", "0"])
+            .args(["-video_track_timescale", clock])
+            .args(match file {
+                "fragments.mp4" => &["-movflags", "+frag_keyframe+empty_moov+delay_moov"][..],
+                _ => &[],
+            })
+            .arg(&input));
+        let [mine, theirs] = ["mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
+        let _ = std::fs::remove_file(&mine);
+        success(core(&input, &mine, args, &ffmpeg, false));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(args)
+            .arg(&theirs));
+        let bytes = std::fs::read(&mine).unwrap();
+        let limits = coreav_mkv::Limits::default();
+        let source = coreav_mkv::SliceSource::new(&bytes);
+        let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+        assert_eq!(segment.tracks[0].default_duration, stated, "{name}");
+        // FFmpeg moves the late frame to its place, and takes 23.98 frames a
+        // second for 24000/1001.
+        if times == late || stated == Some(41_702_928) {
+            continue;
+        }
+        // For uneven frames FFmpeg states a duration that they don't have.
+        let entries = match stated {
+            // The file ends where the last frame of the source does.
+            Some(_) if clock == "1000" && file == "in.mp4" => {
+                "format=duration:stream=avg_frame_rate,r_frame_rate:packet=pts"
+            }
+            Some(_) if rate == "1200" => "packet=pts",
+            // FFmpeg moves these frames by up to a tick, 1.7 ms.
+            Some(_) if clock == "600" => "stream=avg_frame_rate,r_frame_rate",
+            Some(_) => "stream=avg_frame_rate,r_frame_rate:packet=pts",
+            // The packets' own durations give FFmpeg's rate, whose times are up
+            // to a millisecond off the source's.
+            None if file == "fragments.mp4" => "stream=avg_frame_rate,r_frame_rate",
+            None => "packet=pts",
+        };
+        let [mine, theirs] = [&mine, &theirs].map(|file| {
+            run(Command::new(&ffprobe)
+                .args(["-v", "error", "-of", "csv", "-show_entries", entries])
+                .arg(file))
+        });
+        assert_eq!(
+            String::from_utf8_lossy(&mine),
+            String::from_utf8_lossy(&theirs),
+            "{name}"
+        );
+    }
+}
+
 /// The tracks of an MP4 file that players start with follow the source's
 /// `FlagDefault`. Where no track of a kind has it, the first is one.
 #[test]

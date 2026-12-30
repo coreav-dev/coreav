@@ -23,7 +23,8 @@ pub struct Limits {
     pub max_frame_bytes: u64,
     /// Bytes of the frames the parser holds at once: those its reference
     /// slots keep, each counted once, and the frame it decodes with the
-    /// copies the in-loop filters and film grain make of it. A frame that
+    /// copies the in-loop filters and film grain make of it and the buffers
+    /// of the decoder, up to 16 threads included. A frame that
     /// would pass it is refused when its header is read.
     pub max_memory_bytes: u64,
 }

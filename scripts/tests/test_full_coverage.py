@@ -17,6 +17,8 @@ from test_main_ci_plan import evaluate
 TREE = 'd' * 40
 DISPATCH_ONLY = {('vp9-conformance', 'build-round'), ('vp9-conformance', 'pixel-ceiling'),
                  ('hevc-conformance', 'kernel-differential')}
+# The workflows a push to main runs too, whose result may stand for a daily run.
+PUSHED = {name: spec for name, spec in ci.FULL_WORKFLOWS.items() if spec['file'] in reuse.FULL_WORKFLOW_FILES}
 
 
 def document(name):
@@ -221,8 +223,10 @@ class Wiring(unittest.TestCase):
                             self.assertEqual(bool(evaluate(job['if'], context)), selected)
 
     def test_gates_are_schedule_only_fail_open_and_share_the_registry(self):
-        self.assertEqual(set(reuse.FULL_WORKFLOW_FILES), {spec['file'] for spec in ci.FULL_WORKFLOWS.values()})
-        for name, spec in ci.FULL_WORKFLOWS.items():
+        self.assertEqual(set(reuse.FULL_WORKFLOW_FILES), {spec['file'] for spec in PUSHED.values()})
+        for name in ci.FULL_WORKFLOWS.keys() - PUSHED.keys():
+            self.assertEqual(set(document(name)['on']), {'schedule', 'workflow_dispatch'}, name)
+        for name, spec in PUSHED.items():
             with self.subTest(workflow=name):
                 workflow = document(name)
                 self.assertEqual(workflow['name'], name)
@@ -243,7 +247,7 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(gate['steps'][2]['run'], 'true')
 
     def test_weekly_schedule_cannot_take_the_covered_skip(self):
-        for name, spec in ci.FULL_WORKFLOWS.items():
+        for name, spec in PUSHED.items():
             workflow = document(name)
             daily, weekly = workflow['on']['schedule']
             for cron, covered in ((daily['cron'], True), (weekly['cron'], False), ('unknown', False)):
@@ -273,7 +277,7 @@ class Wiring(unittest.TestCase):
                         self.assertTrue(full_jobs <= selected)
 
     def test_all_scheduled_work_is_gated_and_descendants_require_success(self):
-        for name in ci.FULL_WORKFLOWS:
+        for name in PUSHED:
             jobs = document(name)['jobs']
             for job_id, job in jobs.items():
                 if job_id == 'full-coverage':
@@ -306,7 +310,7 @@ class Wiring(unittest.TestCase):
                             self.assertIn(f"needs.{parent}.result == 'success'", condition)
 
     def test_skipped_gate_outputs_do_not_skip_normal_event_roots(self):
-        for name in ci.FULL_WORKFLOWS:
+        for name in PUSHED:
             workflow = document(name)
             for job_id, job in workflow['jobs'].items():
                 if job.get('needs') != 'full-coverage':

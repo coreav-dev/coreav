@@ -21,6 +21,8 @@ AREAS = {
     'transcode': ('Transcode compatibility', 'area:transcode'),
     'vp9': ('VP9 decoding', 'area:ci'),
     'hevc': ('HEVC decoding', 'area:ci'),
+    'av1': ('AV1 decoding', 'area:ci'),
+    'copy': ('Memory copies of the static Linux builds', 'area:ci'),
 }
 FULL_WORKFLOWS = {
     'ci-full': {
@@ -48,6 +50,11 @@ FULL_WORKFLOWS = {
         'final_head': 'area',
         'areas': {'hevc': ('hevc-vectors', 'profile-census (0)', 'profile-census (1)',
                            'profile-census (2)', 'profile-census (3)')},
+    },
+    'unsafe-memory': {
+        'file': 'unsafe-memory.yml',
+        'final_head': 'area',
+        'areas': {'av1': ('rows-miri', 'rows-thread-sanitizer'), 'copy': ('copy-miri',)},
     },
 }
 PROOF_STEPS = {
@@ -78,6 +85,10 @@ PROOF_STEPS = {
         'Check complete conformance output and random access through the decode boundary'),
     ('hevc-conformance', 'profile-census'): (
         'Inspect all fixed files with isolated metadata subprocesses',),
+    ('unsafe-memory', 'rows-miri'): ('Interpret the shared rows under 64 thread schedules',
+                                     'Interpret the references that hand the rows out'),
+    ('unsafe-memory', 'rows-thread-sanitizer'): ('Decode with threads under ThreadSanitizer',),
+    ('unsafe-memory', 'copy-miri'): ('Interpret the memory copies',),
 }
 
 

@@ -415,6 +415,20 @@ Main stopped fuzzing on push because the run had outgrown its job. Every target 
 
 **Nothing a fuzzer prints reaches the log.** Each target's output goes to a file. A target that ends in a finding leaves that output and its libFuzzer artifacts aside, and the log names the target only (libFuzzer prints a failing input as bytes and as base64, and `cargo fuzz` prints its `Debug` form). The daily run uploads them to the private bucket and logs the object key; a pull request's run keeps nothing, and the author finds the input again locally with the same command (docs/design/fuzz-campaign.md, "Findings").
 
+## Miri and ThreadSanitizer
+
+`unsafe-memory.yml` checks two pieces of unsafe code once a day and by hand, with the nightly toolchain that `scripts/fuzz_run.sh` pins. It is not a required check and never runs on a pull request.
+
+| Job | What it runs |
+|---|---|
+| `rows-miri` | Miri on the tests of the rows that threads read while another writes later ones (`crates/coreav-kernels-av1/src/rows.rs`), under 64 thread schedules, and on those of the references that hand the rows out |
+| `rows-thread-sanitizer` | ThreadSanitizer on the same tests and on the AV1 decoder's thread tests |
+| `copy-miri` | Miri on the tests of `crates/coreav-musl-copy`, without its string instructions, which Miri cannot run |
+
+The native tests of the shared rows also pass with a relaxed load or store in place of the right one. Miri reports either. Miri does not run the decoder's thread tests, which take it hours.
+
+A failure on main reports as the full suites do: `ci-full-failure.yml` opens or updates the issue of the area, AV1 decoding or the memory copies. The workflow runs on no push, so no earlier run can stand for a daily one.
+
 ## Concurrency
 
 `ci.yml`, `python.yml` and `npm.yml` cancel superseded PR work job by job, never as a whole workflow. Every main job has an independent run-id group. A docs push cannot discard unfinished main source maintenance. GitHub orders concurrency-group arrivals, not commits; selecting the same job does not prove that the replacing run is newer.

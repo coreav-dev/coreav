@@ -241,6 +241,10 @@ pub struct Track {
     pub handler_name: Option<String>,
     /// ISO 639-2/T language code, `None` for QuickTime Macintosh codes.
     pub language: Option<[u8; 3]>,
+    /// The media header's language field as stored: a packed ISO 639-2/T
+    /// code (ISO/IEC 14496-12 8.4.2), or a QuickTime Macintosh language
+    /// code: below `0x400`, or `0x7fff` for an unspecified language.
+    pub language_code: u16,
     /// Media timescale (ticks per second).
     pub timescale: u32,
     /// Media header duration in media ticks (0 when unknown).
@@ -2371,6 +2375,7 @@ fn parse_trak<S: Source>(
         timescale,
         duration: mdhd_duration,
         language,
+        language_code,
         created: media_creation_time,
         modified: media_modification_time,
     } = parts.mdhd.ok_or(invalid(trak, "missing media header"))?;
@@ -2454,6 +2459,7 @@ fn parse_trak<S: Source>(
         handler_name: None,
         tag_boxes: parts.tag_boxes,
         language,
+        language_code,
         timescale,
         mdhd_duration,
         sample_duration,
@@ -2576,6 +2582,7 @@ fn parse_mdia<S: Source>(
                     timescale,
                     duration,
                     language,
+                    language_code: packed,
                     created,
                     modified,
                 });
@@ -2769,6 +2776,7 @@ struct MediaHeader {
     timescale: u32,
     duration: u64,
     language: Option<[u8; 3]>,
+    language_code: u16,
     created: u64,
     modified: u64,
 }

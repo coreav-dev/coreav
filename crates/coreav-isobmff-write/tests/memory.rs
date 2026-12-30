@@ -247,6 +247,7 @@ fn matroska(tracks: &[Track], fragments: u64) -> [Measured; 2] {
             encoders: &[],
             origin: Rational::from_int(0),
             unknown_shape: false,
+            frame_rate: None,
         };
         let replacements = Replacements::<SliceSource<'_>> {
             video: None,

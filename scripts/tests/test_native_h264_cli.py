@@ -468,7 +468,7 @@ class NativeCli(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'mkv/external/unselected/elements without tags differs'):
                     compare(changed, encode)
 
-    def test_a_matroska_copy_may_add_only_the_oracles_frame_duration(self):
+    def test_a_matroska_copy_or_encode_may_add_only_the_oracles_frame_duration(self):
         def el(kind, body):
             return bytes.fromhex(kind) + (len(body) | 1 << 56).to_bytes(8, 'big') + body
 
@@ -513,7 +513,11 @@ class NativeCli(unittest.TestCase):
                                            base=laced))
             self.assertFalse(paced(copy(stated), base=copy(lasts=34)))
             self.assertFalse(paced(copy(stated), base=copy(stated + 1)))
-            self.assertFalse(paced(copy(stated), options=('-i', 'in.mp4', '-c:v', 'libx264')))
+            encode = ('-i', 'in.mp4', '-an', '-c:v', 'libx264', '-crf', '23')
+            self.assertTrue(paced(copy(stated), options=encode))
+            for changed in (copy(stated + 1), copy(stated, time=34), copy(stated, late=b'lame'), copy()):
+                self.assertFalse(paced(changed, options=encode))
+            self.assertFalse(paced(copy(stated), options=('-i', 'in.mp4', '-c:v', 'ffv1')))
             self.assertFalse(paced(mkv.with_other_frame_duration(copy(stated))))
 
     def test_unchanged_matroska_uses_deterministic_full_fallback_without_changing_native_encoder(self):

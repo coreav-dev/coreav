@@ -8,8 +8,9 @@ use super::inter_streams::{Stream, damage, streams};
 use super::random_streams::rows;
 use super::{Rng, coverage};
 use crate::error::{Error, LimitKind};
+use crate::filter::grain_bytes;
 use crate::limits::Limits;
-use crate::parser::{Obu, Parser};
+use crate::parser::{OWN_BYTES, Obu, Parser};
 use crate::picture::Picture;
 use crate::recon::Samples;
 use crate::stored::{EXACT_ROWS, Stored};
@@ -251,7 +252,7 @@ fn the_samples_kept_leave_room_for_what_the_frames_in_flight_need() {
                 output: Arc::new(Stored::new(source.bytes())),
                 source,
             };
-            let bytes = grain.output.bytes();
+            let bytes = grain.bytes();
             threads.grain(grain, 3 * bytes + 5).unwrap();
             assert_eq!((threads.depth(), threads.buffers().limit()), (3, 5));
             threads.wait().unwrap();
@@ -275,7 +276,10 @@ fn grain_copies_of_frames_shown_again_count_in_the_budget() {
                 let copied = one.held_bytes() > one.retained_bytes();
                 let shown = matches!(obu, Obu::FrameHeader { shown: Some(_) });
                 if shown && copied {
-                    parser.set_max_memory_bytes(one.held_bytes());
+                    // The least that one thread makes the copy with.
+                    let (hdr, _) = one.last_frame().unwrap();
+                    let copy = grain_bytes(one.sequence_header().unwrap(), &hdr);
+                    parser.set_max_memory_bytes(one.retained_bytes() + copy + OWN_BYTES);
                 }
                 parser.read_obu(rest).unwrap();
                 if shown && copied {

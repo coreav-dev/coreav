@@ -131,8 +131,9 @@ pub(super) fn write(
     .then(|| super::copy_origin(report));
     options.time = Some(time);
     if let Some(video) = report.streams.get(stream) {
+        options.frame_rate = video.r_frame_rate();
         if !command.encoding.passthrough {
-            options.rate = video.r_frame_rate();
+            options.rate = options.frame_rate;
             options.whole_frames = names_handler(video);
         }
         options.tags = [report.format_tags.clone(), video.tags.clone()];

@@ -1,0 +1,93 @@
+name: unsafe-memory
+
+# The memory model of unsafe code that native tests cannot judge, once a day
+# (docs/design/ci-checks.md, "Miri and ThreadSanitizer"): the rows of a frame
+# that threads read while another writes later ones
+# (crates/coreav-kernels-av1/src/rows.rs), and the memory copies of the static
+# Linux builds (crates/coreav-musl-copy). An x86-64 or ARM processor gives the
+# right samples for most wrong orderings, and right bytes for a pointer that
+# may not reach them.
+#
+# A failure on main opens or updates an issue (ci-full-failure.yml).
+#
+# workflow-check: not required
+
+on:
+  schedule:
+    # 04:11 in Seoul.
+    - cron: '11 19 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Each test filter below has to select tests that pass.
+  PASSED: '[1-9][0-9]* passed; 0 failed'
+
+jobs:
+  rows-miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$(scripts/fuzz_run.sh toolchain)" --profile minimal --component miri,rust-src
+      - name: Interpret the shared rows under 64 thread schedules
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance -Zmiri-many-seeds=0..64
+        run: |
+          set -euo pipefail
+          cargo "+$(scripts/fuzz_run.sh toolchain)" miri test --locked -p coreav-kernels-av1 --features scalar --lib rows:: 2>&1 | tee "$RUNNER_TEMP/rows.log"
+          grep -Eq "$PASSED" "$RUNNER_TEMP/rows.log"
+      - name: Interpret the references that hand the rows out
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -euo pipefail
+          cargo "+$(scripts/fuzz_run.sh toolchain)" miri test --locked -p coreav-av1 --features coreav-kernels-av1/scalar --lib stored:: 2>&1 | tee "$RUNNER_TEMP/stored.log"
+          grep -Eq "$PASSED" "$RUNNER_TEMP/stored.log"
+
+  rows-thread-sanitizer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$(scripts/fuzz_run.sh toolchain)" --profile minimal --component rust-src
+      - name: Decode with threads under ThreadSanitizer
+        env:
+          RUSTFLAGS: -Zsanitizer=thread
+        run: |
+          set -euo pipefail
+          # ThreadSanitizer cannot map its shadow memory with more random bits.
+          sudo sysctl vm.mmap_rnd_bits=28
+          sanitized() {
+            cargo "+$(scripts/fuzz_run.sh toolchain)" test --locked --release -Zbuild-std --target x86_64-unknown-linux-gnu --lib "$@" 2>&1 | tee "$RUNNER_TEMP/threads.log"
+            grep -Eq "$PASSED" "$RUNNER_TEMP/threads.log"
+          }
+          sanitized -p coreav-kernels-av1 rows::
+          sanitized -p coreav-av1 stored::
+          sanitized -p coreav-av1 tile::tests::threads
+
+  copy-miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$(scripts/fuzz_run.sh toolchain)" --profile minimal --component miri,rust-src
+      - name: Interpret the memory copies
+        env:
+          MIRIFLAGS: -Zmiri-strict-provenance
+        run: |
+          set -euo pipefail
+          cargo "+$(scripts/fuzz_run.sh toolchain)" miri test --locked -p coreav-musl-copy --lib 2>&1 | tee "$RUNNER_TEMP/copy.log"
+          grep -Eq "$PASSED" "$RUNNER_TEMP/copy.log"

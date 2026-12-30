@@ -5927,6 +5927,168 @@ fn covers_agree(name: &str, pictures: &[(&str, &str)], selections: &[&[&str]]) {
     assert!(!ours.exists());
 }
 
+/// Copies of a file whose media headers name the language with a Macintosh
+/// code, as Apple's tools write English, give the language that the pinned
+/// `ffmpeg` gives: a whole copy, a cut, a join and an M4A.
+#[test]
+fn copies_name_the_language_of_a_macintosh_code_as_the_pinned_ffmpeg_does() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-macintosh-language");
+    let input = dir.join("in.mp4");
+    let status = Command::new(&ffmpeg_bin)
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=64x48:rate=10:duration=1", "-f", "lavfi"])
+        .args(["-i", "sine=duration=1", "-c:v", "libx264", "-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let list = dir.join("list.txt");
+    std::fs::write(&list, "file 'in.mp4'\nfile 'in.mp4'\n").unwrap();
+    let made = std::fs::read(&input).unwrap();
+    for (code, language) in [(0u16, "eng"), (11, "jpn"), (138, "jav"), (0x7fff, "und")] {
+        let mut file = made.clone();
+        for at in 0..made.len() - 30 {
+            if &made[at..at + 4] == b"mdhd" {
+                file[at + 24..at + 26].copy_from_slice(&code.to_be_bytes());
+            }
+        }
+        std::fs::write(&input, file).unwrap();
+        for (source, options, output, streams) in [
+            (&input, &["-c", "copy"][..], "mp4", 2),
+            (&input, &["-t", "0.5", "-c", "copy"], "mp4", 2),
+            (&input, &["-vn", "-c:a", "copy"], "m4a", 1),
+            (&list, &["-c", "copy"], "mp4", 2),
+        ] {
+            let mut args = vec!["-v", "error", "-y"];
+            if source == &list {
+                args.extend(["-f", "concat"]);
+            }
+            args.extend(["-i", source.to_str().unwrap()]);
+            args.extend(options);
+            let theirs = dir.join(format!("ffmpeg.{output}"));
+            let ours = dir.join(format!("coreav.{output}"));
+            let status = Command::new(&ffmpeg_bin)
+                .arg("-nostdin")
+                .args(&args)
+                .arg(&theirs)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            args.push(ours.to_str().unwrap());
+            let r = ffmpeg(&args);
+            assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+            let languages = |path: &Path| -> Vec<Value> {
+                let out = Command::new(&ffprobe_bin)
+                    .args(["-v", "error", "-show_entries", "stream_tags=language"])
+                    .args(["-of", "json"])
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let streams = listed["streams"].as_array().unwrap().iter();
+                streams.map(|s| s["tags"]["language"].clone()).collect()
+            };
+            assert_eq!(languages(&ours), languages(&theirs), "{args:?}");
+            assert_eq!(languages(&ours), vec![json!(language); streams], "{args:?}");
+        }
+    }
+}
+
+/// A copy names the language of every Macintosh code as the pinned `ffmpeg`
+/// does, apart from the listed codes: ISO 639-2/T has another spelling of the
+/// same language, `ffmpeg` writes no language that ISO 639-2 has, or it gives
+/// none for Flemish and for Mongolian in Cyrillic script, which Apple lists.
+#[test]
+fn a_copy_names_every_macintosh_language_as_the_pinned_ffmpeg_does() {
+    const OTHERS: [(u16, &str, &str); 26] = [
+        (2, "ger", "deu"),
+        (4, "dut", "nld"),
+        (5, "sve", "swe"),
+        (14, "gre", "ell"),
+        (15, "ice", "isl"),
+        (18, "", "hrv"),
+        (19, "chi", "zho"),
+        (30, "", "fao"),
+        (31, "per", "fas"),
+        (33, "chi", "zho"),
+        (34, "und", "nld"),
+        (35, "iri", "gle"),
+        (36, "alb", "sqi"),
+        (42, "", "srp"),
+        (43, "mac", "mkd"),
+        (51, "arm", "hye"),
+        (52, "geo", "kat"),
+        (53, "mol", "ron"),
+        (58, "und", "mon"),
+        (63, "tib", "bod"),
+        (70, "", "pan"),
+        (77, "bur", "mya"),
+        (83, "may", "msa"),
+        (84, "may", "msa"),
+        (128, "wel", "cym"),
+        (129, "baq", "eus"),
+    ];
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-macintosh-languages");
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+    let (one, input) = (path("one.m4a"), path("in.mp4"));
+    let codes: Vec<u16> = (0..=151).chain([0x3ff, 0x7fff]).collect();
+    let run = |args: &[&str]| {
+        let mut command = Command::new(&ffmpeg_bin);
+        command.args(["-nostdin", "-v", "error", "-y"]).args(args);
+        assert!(command.status().unwrap().success(), "{args:?}");
+    };
+    run(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=duration=0.1",
+        "-c:a",
+        "aac",
+        &one,
+    ]);
+    let mut many = vec!["-i", &one];
+    many.extend(codes.iter().flat_map(|_| ["-map", "0:a"]));
+    many.extend(["-c", "copy", &input]);
+    run(&many);
+    let mut file = std::fs::read(&input).unwrap();
+    let mut at = 0;
+    for code in &codes {
+        at += file[at..].windows(4).position(|w| w == b"mdhd").unwrap() + 4;
+        file[at + 20..at + 22].copy_from_slice(&code.to_be_bytes());
+    }
+    std::fs::write(&input, file).unwrap();
+    let languages = |path: &str| -> Vec<String> {
+        let out = Command::new(&ffprobe_bin)
+            .args(["-v", "error", "-show_entries", "stream_tags=language"])
+            .args(["-of", "json", path])
+            .output()
+            .unwrap();
+        let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let streams = listed["streams"].as_array().unwrap().iter();
+        streams
+            .map(|s| s["tags"]["language"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let copy = ["-v", "error", "-y", "-i", &input, "-map", "0", "-c", "copy"];
+    let (theirs, ours) = (path("ffmpeg.mp4"), path("coreav.mp4"));
+    run(&[&copy[3..], &[&theirs]].concat());
+    let r = ffmpeg(&[&copy[..], &[&ours]].concat());
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let (theirs, ours) = (languages(&theirs), languages(&ours));
+    assert_eq!((theirs.len(), ours.len()), (codes.len(), codes.len()));
+    for (at, code) in codes.iter().enumerate() {
+        let listed = OTHERS.iter().find(|row| row.0 == *code);
+        let (their, our) = listed.map_or((&*theirs[at], &*theirs[at]), |row| (row.1, row.2));
+        assert_eq!((&*theirs[at], &*ours[at]), (their, our), "{code}");
+    }
+}
+
 /// `-map_metadata -1` on an M4A extraction against the pinned `ffmpeg`, on
 /// a file it makes with a language, a handler name, a title and a creation
 /// time: both outputs carry none of them (the language `und`, the creation
