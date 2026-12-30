@@ -459,6 +459,15 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         (kept, "in.mp4", "60", "1000", 30, "null", Some(16_666_666)),
         (x264, "in.mp4", "30", "15360", 1, "null", Some(33_333_333)),
         (kept, "in.mp4", "30", "1000", 13, "null", Some(33_333_333)),
+        (
+            kept,
+            "in.mp4",
+            "24000/1001",
+            "1000",
+            20,
+            "null",
+            Some(41_708_333),
+        ),
         (kept, "in.mkv", "30", "1000", 8, "null", Some(33_333_333)),
         (kept, "in.mkv", "24", "1000", 30, last, Some(41_666_666)),
         // The rate found is 200, and the steps are equal in milliseconds.
@@ -476,6 +485,15 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
             13,
             "null",
             Some(33_333_333),
+        ),
+        (
+            ffv1_kept,
+            "in.mp4",
+            "24000/1001",
+            "1000",
+            20,
+            "null",
+            Some(41_708_333),
         ),
         (ffv1_kept, "in.mp4", "30", "90000", 30, gap, None),
         // The frames are 13 frames of the rate found apart.
@@ -514,6 +532,10 @@ fn an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
         }
         // For uneven frames FFmpeg states a duration that they don't have.
         let entries = match stated {
+            // The file ends where the last frame of the source does.
+            Some(_) if clock == "1000" && file == "in.mp4" => {
+                "format=duration:stream=avg_frame_rate,r_frame_rate:packet=pts"
+            }
             Some(_) => "stream=avg_frame_rate,r_frame_rate:packet=pts",
             None => "packet=pts",
         };

@@ -1176,7 +1176,8 @@ fn equal_step(times: &[i64]) -> Option<u64> {
 /// milliseconds get that step. So do frames that are even only in
 /// milliseconds, and they keep their own durations where those differ. With a
 /// known rate, no step below a millisecond is stated, which readers of a
-/// clock in milliseconds would round to nothing.
+/// clock in milliseconds would round to nothing, and the last frame shown
+/// keeps its own duration, which ends the file.
 pub fn state_frame_duration<'a>(
     track: &mut Track,
     time_base: Rational,
@@ -1240,9 +1241,11 @@ pub fn state_frame_duration<'a>(
         return;
     };
     track.default_duration_ns = Some(step);
+    let last = times.last().filter(|_| rate.is_some());
     for (packet, _) in &mut packets {
         let own = packet.duration_ns.and_then(|own| i64::try_from(own).ok());
-        if own.is_some_and(|own| rounded(ticks(own), length, steps)) {
+        if Some(&packet.pts_ns) != last && own.is_some_and(|own| rounded(ticks(own), length, steps))
+        {
             packet.duration_ns = Some(step);
         }
     }

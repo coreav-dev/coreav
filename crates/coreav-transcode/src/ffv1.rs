@@ -278,6 +278,27 @@ fn count_from(pictures: &mut [Expected], time_base: Rational, start: Rational) {
     }
 }
 
+/// States the frame duration of `rate`, a fraction, if the pictures keep to it
+/// in a clock of `time_base`.
+fn state_rate(
+    track: &mut Track,
+    packets: &mut [OutputPacket],
+    time_base: Rational,
+    (frames, seconds): (u64, u64),
+) {
+    let (Ok(frames @ 1..), Ok(seconds)) = (u32::try_from(frames), u32::try_from(seconds)) else {
+        return;
+    };
+    let timed = packets.iter_mut().map(|packet| {
+        let time = packet.pts_ns;
+        (packet, time)
+    });
+    let rate = Some((frames, seconds));
+    coreav_isobmff_write::mkv_output::state_frame_duration(track, time_base, rate, timed);
+    let frame = u64::from(seconds) * 1_000_000_000 / u64::from(frames);
+    track.default_duration_ns = track.default_duration_ns.filter(|step| *step == frame);
+}
+
 /// Moves `pictures` to the nearest frames of the rate `num / den`, and says
 /// whether each has its own; they stay as they are otherwise.
 fn place(pictures: &mut [Expected], (num, den): (u64, u64)) -> bool {
@@ -716,21 +737,8 @@ pub fn transcode<S: Source, W: Write>(
         .track
         .take()
         .ok_or(Error::Unsupported("decoder returned no frames"))?;
-    let rate = (options.frame_rate)
-        .and_then(|(num, den)| Some((u32::try_from(num).ok()?, u32::try_from(den).ok()?)));
-    let timed = run.packets.iter_mut().map(|packet| {
-        let time = packet.pts_ns;
-        (packet, time)
-    });
-    coreav_isobmff_write::mkv_output::state_frame_duration(
-        &mut track,
-        video.time_base,
-        rate,
-        timed,
-    );
-    if let Some((frames, seconds)) = rate.filter(|(frames, _)| *frames > 0) {
-        let frame = u64::from(seconds) * 1_000_000_000 / u64::from(frames);
-        track.default_duration_ns = track.default_duration_ns.filter(|step| *step == frame);
+    if let Some(rate) = options.frame_rate {
+        state_rate(&mut track, &mut run.packets, video.time_base, rate);
     }
     let last = run.packets.iter().max_by_key(|packet| packet.pts_ns);
     let shown_until = last.and_then(|packet| {
@@ -1037,6 +1045,61 @@ mod tests {
         assert!(matches!(run.take(frame(0, 4)), Err(Error::Limit)));
         assert_eq!(run.packets.len(), 0);
         assert_eq!(run.bytes, 0);
+    }
+
+    #[test]
+    fn the_track_states_only_a_rate_that_the_pictures_keep_to() {
+        let time_base = Rational::new(1, 1000).unwrap();
+        let stated = |rate, times: [i64; 4]| {
+            let packet = |pts: i64| OutputPacket {
+                track: 0,
+                pts_ns: pts * 1_000_000,
+                duration_ns: Some(42_000_000),
+                size: 1,
+                keyframe: true,
+                invisible: false,
+                discard_padding_ns: None,
+            };
+            let mut packets = times.map(packet);
+            let mut track = Track {
+                codec: CodecId::Ffv1,
+                private: Vec::new(),
+                media: Media::Video {
+                    width: 4,
+                    height: 4,
+                    display: Display::Unknown,
+                    pose: coreav_mkv::write::Pose::default(),
+                    colour: Color::default(),
+                    interlaced: 2,
+                    field_order: 0,
+                },
+                default_duration_ns: None,
+                codec_delay_ns: 0,
+                seek_pre_roll_ns: 0,
+                language: "und".to_owned(),
+                name: None,
+                flags: Flags::default(),
+            };
+            state_rate(&mut track, &mut packets, time_base, rate);
+            (
+                track.default_duration_ns,
+                packets.last().unwrap().duration_ns,
+            )
+        };
+        let even = [0, 42, 83, 125];
+        // The last picture keeps its own duration, where the file ends.
+        assert_eq!(
+            stated((24_000, 1001), even),
+            (Some(41_708_333), Some(42_000_000))
+        );
+        for (rate, times) in [
+            ((25, 1), even),
+            ((0, 1), even),
+            ((u64::MAX, 1), even),
+            ((24, 1), [0, 500, 1000, 1500]),
+        ] {
+            assert_eq!(stated(rate, times), (None, Some(42_000_000)));
+        }
     }
 
     #[test]
