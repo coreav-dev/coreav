@@ -727,9 +727,11 @@ fn hevc_and_av1_keep_their_records() {
 #[test]
 fn av1_samples_leave_the_temporal_delimiter_out() {
     let frame: &[u8] = &[0x32, 3, 0x10, 0, 0];
-    let cases: [(&[u8], &[u8]); 6] = [
+    let cases: [(&[u8], &[u8]); 8] = [
         (&[0x12, 0], &[]),
         (&[0x16, 0x08, 0], &[]),
+        (&[0x16, 0x20, 0], &[]),
+        (&[0x13, 0], &[0x13, 0]),
         (&[], &[]),
         (&[0x12, 1, 0], &[0x12, 1, 0]),
         (&[0x0A, 1, 0], &[0x0A, 1, 0]),
@@ -743,6 +745,9 @@ fn av1_samples_leave_the_temporal_delimiter_out() {
         .iter()
         .map(|(_, head)| [*head, frame].concat())
         .collect();
+    // One byte after the delimiter.
+    frames.push(vec![0x12, 0, 0x78]);
+    kept.push(vec![0x78]);
     // Nothing else in the frame: a sample cannot be empty.
     frames.push(vec![0x12, 0]);
     kept.push(vec![0x12, 0]);

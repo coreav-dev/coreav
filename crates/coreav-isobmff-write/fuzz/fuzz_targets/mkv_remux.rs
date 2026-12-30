@@ -4,14 +4,15 @@
 //! streams hold every frame of the kept source streams in order, with the
 //! same bytes (Annex B H.264 as 4-byte NAL unit lengths that cover each
 //! sample exactly, each unit the bytes after a start code of the source
-//! sample) and keyframes, and decode times in order.
+//! sample; AV1 without the empty temporal delimiter a frame starts with) and
+//! keyframes, and decode times in order.
 #![no_main]
 
 use coreav_isobmff::{Budget, Packet, SliceSource, Source, probe};
 use coreav_isobmff_write::{
     Chapter, Chapters, MatroskaRemuxOptions, OnUnsupported, remux_matroska,
 };
-use coreav_mkv::{Allowlist, BufferedSource, Encoding, TrackKind};
+use coreav_mkv::{Allowlist, BufferedSource, Codec, Encoding, TrackKind};
 use libfuzzer_sys::fuzz_target;
 
 /// An element with a 1- or 2-octet size.
@@ -99,6 +100,26 @@ fn read(data: &[u8], offset: u64, size: u64) -> Vec<u8> {
         .read_exact_at(offset, &mut buf)
         .expect("bytes");
     buf
+}
+
+/// An AV1 frame without the temporal delimiter it starts with: an OBU of type
+/// 2 with a size field that says 0, and no reserved or forbidden bit set (AV1
+/// specification 5.3.2). A frame of nothing else stays whole.
+fn without_delimiter(frame: &[u8]) -> &[u8] {
+    let Some(&header) = frame.first() else {
+        return frame;
+    };
+    let kind = (header >> 3) & 15;
+    let extended = header & 4 != 0;
+    let sized = header & 2 != 0;
+    let size_at = 1 + usize::from(extended);
+    if kind != 2 || !sized || header & 0x81 != 0 || frame.get(size_at) != Some(&0) {
+        return frame;
+    }
+    match &frame[size_at + 1..] {
+        [] => frame,
+        rest => rest,
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -215,8 +236,12 @@ fuzz_target!(|data: &[u8]| {
                 }
                 assert_eq!(at, bytes.len());
             } else {
-                let mut expected = prefix.clone();
-                expected.extend(read(&input, a.offset, a.stored_size));
+                let stored = read(&input, a.offset, a.stored_size);
+                let expected = if track.codec == Codec::Av1 && prefix.is_empty() {
+                    without_delimiter(&stored).to_vec()
+                } else {
+                    [prefix.as_slice(), &stored].concat()
+                };
                 assert_eq!(bytes, expected);
             }
         }

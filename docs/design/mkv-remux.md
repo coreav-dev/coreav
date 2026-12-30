@@ -284,8 +284,9 @@ NAL unit list and the window, never the size of the media.
   `mkv_remux`: arbitrary input, alone or after a fixed header with VP9,
   Opus, H.264 and AAC tracks, fails or gives an output that
   `coreav-isobmff` probes, with every frame of each kept stream (the same
-  bytes, or NAL units that cover each Annex B sample exactly), the same
-  keyframes and increasing decode times.
+  bytes, NAL units that cover each Annex B sample exactly, or an AV1 frame
+  without the temporal delimiter it starts with), the same keyframes and
+  increasing decode times.
 - `scripts/mkv_remux_check.py` checks an output against its source with the
   black-box oracles:
   - layout: top-level boxes `ftyp`, `moov`, `mdat`, in that order; `ffprobe`
@@ -302,7 +303,9 @@ NAL unit list and the window, never the size of the media.
     form, the pictures must not, nor their count); each packet's
     presentation time equals the source's within 1 ms for video, and
     within 1 ms plus half the frame's duration (as ffmpeg reads it from
-    the source packet) for audio;
+    the source packet) for audio. AV1 packets are compared whole too, so
+    the check fails on a correct copy of a source whose frames start with a
+    temporal delimiter, such as a Chrome AV1 recording;
   - presentation: every packet is inside the output stream's presented
     range (start time and duration from the edit list, in `ffprobe`), audio
     priming aside;
