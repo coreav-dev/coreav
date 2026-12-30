@@ -8,6 +8,8 @@
 
 use crate::audio;
 use crate::chapters::{self, ChapterTrack};
+use crate::item_list;
+use crate::mkv_output::SourceMetadata;
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, esds, visual_sample_entry,
@@ -21,6 +23,7 @@ use core::fmt;
 use coreav_isobmff::{FourCc, Profile};
 use coreav_mkv::{Allowlist, Codec, Encoding, Segment, SliceSource, Source, Track, TrackKind};
 use std::io::Write;
+use std::sync::Arc;
 
 mod aac_copy;
 use aac_copy::AacCopyClock;
@@ -220,6 +223,10 @@ pub struct MatroskaRemuxOptions {
     /// kind when it marks none of them, as `ffmpeg` does. The default enables
     /// every track that `FlagEnabled` does.
     pub enable_default_tracks: bool,
+    /// The tags to write where MP4 has a place for them, each stream's by its
+    /// position in the source. A replaced stream does not keep the encoder of
+    /// the source's. The source's own tags are not read.
+    pub metadata: Option<Arc<SourceMetadata>>,
 }
 
 /// Most dropped `BlockAdditions` elements listed in a summary.
@@ -241,6 +248,12 @@ pub struct MatroskaRemuxSummary {
     /// The source ends inside an element at this offset (a recording cut
     /// off): every complete frame before it is copied.
     pub truncated_at: Option<u64>,
+    /// How many of the tags of `MatroskaRemuxOptions::metadata` are left out
+    /// because they do not fit `max_retained_bytes` of the output's limits.
+    pub left_out_tags: usize,
+    /// Texts written with the character U+FFFD, which stands for bytes of the
+    /// source that are not UTF-8.
+    pub replaced_texts: usize,
     /// Bytes written to the output.
     pub bytes_written: u64,
 }
@@ -884,9 +897,20 @@ fn remux<S: Source, R: Source, W: Write>(
             }
         }
     }
+    let streams: Vec<usize> = order
+        .iter()
+        .filter_map(|k| Some(segment.tracks.get(kept.get(*k)?.track)?.stream_index))
+        .collect();
+    let tags = options.metadata.as_deref();
+    let tags = tags.map(|tags| item_list::kept(tags, &streams, mux));
+    let tags = tags.unwrap_or_default();
+    muxer.set_movie_boxes(tags.movie)?;
+    let mut names = tags.tracks.into_iter();
+    let mut replaced_texts = tags.replaced;
     let mut tracks = Vec::new();
     let mut written = Vec::new();
     for (k, (_, enabled)) in order.into_iter().zip(enabled) {
+        let names = names.next().unwrap_or_default();
         let Some(plan) = kept.get(k) else {
             continue;
         };
@@ -905,6 +929,12 @@ fn remux<S: Source, R: Source, W: Write>(
         let audio = audio
             .as_ref()
             .filter(|_| plan.replaced == Some(Replaced::Audio));
+        let mut sample_entry = plan.entry.clone();
+        let encoder = names.encoder.filter(|_| plan.replaced.is_none());
+        if let Some(encoder) = encoder.filter(|_| plan.media == Media::Video) {
+            let name = item_list::set_compressor(&mut sample_entry, encoder);
+            replaced_texts += usize::from(item_list::is_replaced(name));
+        }
         let header = TrackHeader {
             media: match (plan.media, replaced) {
                 (Media::Video, Some(r)) if r.rotation == Rotation::Applied => TrackMedia::Video {
@@ -926,11 +956,14 @@ fn remux<S: Source, R: Source, W: Write>(
             edits: Vec::new(),
             duration: None,
             media_duration: None,
-            sample_entry: plan.entry.clone(),
+            sample_entry,
             sample_table_boxes: Vec::new(),
-            boxes: Vec::new(),
+            boxes: names.title.map(item_list::name).into_iter().collect(),
         };
         let id = muxer.add_track(header)?;
+        if let Some(name) = names.handler {
+            muxer.set_handler_name(id, name.to_owned())?;
+        }
         written.push(k);
         if let Some(r) = replaced {
             for (sample, (duration, offset)) in r.samples.iter().zip(&timing.samples) {
@@ -1000,6 +1033,7 @@ fn remux<S: Source, R: Source, W: Write>(
     let chapters =
         ChapterTrack::add_that_fits(&options.chapters, &mut muxer, clock, movie_timescale)?;
     let mut chapter_samples = chapters.as_ref().map(ChapterTrack::cursor);
+    replaced_texts += chapters.as_ref().map_or(0, |track| track.replaced_titles);
 
     let head = muxer.write_head(&mut out)?;
     let mut window = CopyWindow::new();
@@ -1090,6 +1124,8 @@ fn remux<S: Source, R: Source, W: Write>(
         dropped_additions: additions,
         dropped_additions_not_listed: additions_not_listed,
         truncated_at,
+        left_out_tags: tags.left_out,
+        replaced_texts,
         bytes_written: head.total(),
     })
 }

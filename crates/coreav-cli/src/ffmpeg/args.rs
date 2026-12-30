@@ -15,6 +15,7 @@ use crate::strict_safe::Reported;
 use coreav_isobmff::{Error, FileSource, Rational, Source};
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The container family `-f` names before the input.
@@ -383,6 +384,31 @@ pub enum Stage {
     Held(usize),
 }
 
+/// How many texts an output has with the character U+FFFD. This is no part of
+/// what a command asks for, so any two are equal.
+#[derive(Clone, Debug, Default)]
+pub struct ReplacedTexts(Arc<AtomicUsize>);
+
+impl PartialEq for ReplacedTexts {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ReplacedTexts {}
+
+impl ReplacedTexts {
+    /// Keeps the count of the latest attempt.
+    pub fn set(&self, count: usize) {
+        self.0.store(count, Ordering::Relaxed);
+    }
+
+    /// The count of the latest attempt, or 0.
+    pub fn get(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -397,6 +423,8 @@ pub struct Command {
     /// What the decoder reported while this ran.
     #[cfg(feature = "thumbnail")]
     pub reported: Reported,
+    /// What the writer replaced while this ran.
+    pub replaced_texts: ReplacedTexts,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -416,6 +444,9 @@ pub struct Command {
     /// The output is an HLS playlist, whose segments come from what
     /// [`Self::muxer`] (then MP4) would write.
     pub hls: Option<Hls>,
+    /// Not an option: whether the output is a file that HLS segments are cut
+    /// from, which keep none of a Matroska source's tags.
+    pub without_tags: bool,
     /// `-ss` after `-i`: output seeking.
     pub seek: Option<Rational>,
     /// `-t` after `-i`.
@@ -1311,6 +1342,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         errors: level.is_none_or(|level| level >= 16),
         #[cfg(feature = "thumbnail")]
         reported: Reported::default(),
+        replaced_texts: ReplacedTexts::default(),
         more_inputs,
         demuxer: None,
         input_seek: None,
@@ -1320,6 +1352,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         output: file_path(output),
         muxer: Muxer::Mp4,
         hls: playlist.then(Hls::default),
+        without_tags: false,
         sample_rate: None,
         channels: None,
         seek: None,

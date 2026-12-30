@@ -165,6 +165,9 @@ pub struct OutputSummary {
     pub tracks: Vec<OutputTrack>,
     /// Tags and chapters of the source left out for a limit.
     pub left_out: usize,
+    /// Texts written with the character U+FFFD, which stands for bytes of the
+    /// source that are not UTF-8.
+    pub replaced_texts: usize,
 }
 
 /// Where the payloads of a track lie.
@@ -742,6 +745,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         bytes_written,
         tracks: summaries,
         left_out,
+        replaced_texts: metadata.replaced_texts(&headers),
     })
 }
 

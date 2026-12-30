@@ -43,6 +43,7 @@ mod covers;
 mod cut;
 pub mod flv_output;
 pub mod hls;
+mod item_list;
 mod join;
 mod m4a;
 mod matroska;

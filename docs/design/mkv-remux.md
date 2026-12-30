@@ -202,6 +202,72 @@ sources. No sample is decoded or re-encoded.
 - The movie timescale is the video timescale (Segment Ticks per second, or
   90,000), so empty edits keep the source's precision.
 
+## Tags
+
+`MatroskaRemuxOptions::metadata` gives the tags of the file and its streams,
+which `coreav ffmpeg` takes from its own probe. The writer keeps those that
+the pinned FFmpeg keeps, in the same boxes and order (black box, one tag at a
+time and all together):
+
+- **The file's** go into an iTunes item list in the movie's `udta`. Names match
+  in any case, and the first of two with one name counts. Text items: `title`,
+  `artist`, `album_artist`, `composer`, `album`, `date`, `comment`, `genre`,
+  `copyright`, `grouping`, `lyrics`, `description`, `synopsis`, `show`,
+  `episode_id`, `network` and `keywords`. Integers: `episode_sort`,
+  `season_number`, `media_type`, `hd_video`, `gapless_playback` and
+  `compilation`, of which FFmpeg stores the low byte, and `tmpo` of two bytes.
+  `track` and `disc` are a number and a total, and are left out when the number
+  is 0. The number is the one that the text starts with, and the total the one
+  after the first slash. `location` becomes a `loci` box beside the list, with
+  FFmpeg's language code 0, so that a reader prints the same tags for both files.
+- **A stream's** `title` is a `name` box in the track's `udta`, and its
+  `handler_name` the name in the track's handler box. The `encoder` of a copied
+  video is the compressor name of its sample entry, cut at 31 bytes and a whole
+  character. An encoded stream has none: the source's names another encoder.
+- **No other tag is written**, as in FFmpeg. Tags that describe the source's
+  encoding, such as the statistics of mkvmerge and `iTunSMPB`, are left out on
+  purpose: MP4 can hold them, but they would be false for an encoded stream.
+- **A `name` of up to four bytes** is Mac OS Roman to `ffprobe` and `coreav
+  ffprobe`, so `日` would read as other characters, as it does in FFmpeg's own
+  file. Both need five bytes or more to take a name for UTF-8, and both end it at
+  the first zero, so the writer fills such a name with zeros to five bytes.
+  Apple's AVFoundation gives the bytes as they are stored, with the zeros. A
+  name in ASCII reads the same both ways and stays as it is. Copies and cuts of
+  MP4 files do the same with the names they take over.
+- **A long `name`** is QuickTime text to `ffprobe` once it has as many bytes as
+  its first two say, read as a big-endian number: `ffprobe` then drops four bytes
+  and cuts the rest at that length. That is at 28,270 bytes for a name that starts
+  with `nn`, at 8,224 for one that starts with two spaces, and past 65,535 for
+  any. No form of such a name is read whole by both probes, so it is left out.
+  FFmpeg writes it. Copies of MP4 files keep the name as it is stored.
+
+The boxes hold up to `Limits::max_retained_bytes` together, 16 MiB by default,
+which is what a further copy reads. Tags of up to 1 MiB are placed first.
+A handler's name is also left out when its box would be over
+`Limits::max_box_bytes`, 1 MiB by default: `coreav` could not open a file with
+such a box. `MatroskaRemuxSummary::left_out_tags` counts what is left out, and
+`coreav ffmpeg` warns of it.
+
+Matroska strings are UTF-8 (RFC 8794 7.5), and so are these texts in MP4. Bytes
+of a source that are not UTF-8 become U+FFFD, where FFmpeg copies them.
+`MatroskaRemuxSummary::replaced_texts` counts the texts written with that
+character, `OutputSummary::replaced_texts` those of Matroska output, and
+`coreav ffmpeg` prints one line with the count per command, the highest of its
+outputs. They count what stands in the output, titles of chapters included, and
+not what a limit cuts off. A source that has U+FFFD itself is counted too.
+
+Differences from FFmpeg's file:
+
+- The language is an ISO 639-2/T code, as ISO/IEC 14496-12 8.4.2.3 says: `deu`
+  where FFmpeg copies Matroska's bibliographic `ger`. It is that of the track, not
+  of a tag named `LANGUAGE`. A language of two letters is `und`, where FFmpeg
+  writes the code for an unspecified one.
+- The file does not name FFmpeg as its writer (`©too`).
+- The movie keeps the segment's date as its creation time.
+- A `timecode` tag does not become a timecode track.
+
+`coreav remux` and `coreav transcode` pass no tags.
+
 ## Replaced streams
 
 `remux_matroska_replacing` is `remux_matroska` with the samples of one

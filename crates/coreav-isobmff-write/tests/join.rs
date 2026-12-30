@@ -775,6 +775,8 @@ fn compatible_join(
         },
         &mut out,
     )?;
+    let encoder = b"\xa9too\0\0\0\x14data\0\0\0\x01\0\0\0\0test";
+    assert!(out.windows(encoder.len()).any(|w| w == encoder));
     Ok((summary, out))
 }
 

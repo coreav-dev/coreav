@@ -1222,7 +1222,7 @@ fn run_transcode(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: None,
         matroska_output: None,
-        matroska_metadata: None,
+        source_metadata: None,
         flv_output: None,
         crf: args.crf,
         bitrate: args.bitrate,
@@ -1728,6 +1728,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
         enable_default_tracks: false,
+        metadata: None,
     };
     write_output(&args.input, &args.output, args.force, |out| {
         match (remote.as_mut(), detected) {

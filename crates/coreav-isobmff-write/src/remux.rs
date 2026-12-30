@@ -12,6 +12,7 @@ use crate::audio;
 use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::covers::{self, Covers, LARGE_BOX};
+use crate::item_list;
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale, rescale_up};
 use crate::mux::{
@@ -1726,13 +1727,17 @@ pub(crate) fn tags_without<S: Source>(
             if marked {
                 covers.marked.push(boxes.len());
             }
-            boxes.push(match edited {
+            let mut tag = match edited {
                 Edited::Changed(payload) => RawBox {
                     kind: tag.kind,
                     payload,
                 },
                 Edited::Same | Edited::Removed(_) => tag,
-            });
+            };
+            if tag.kind.0 == *b"udta" && !marked {
+                make_names_readable(&mut tag.payload);
+            }
+            boxes.push(tag);
         }
     }
     retained.cut |= left.tails;
@@ -1751,6 +1756,33 @@ pub(crate) fn tags_without<S: Source>(
         }
     }
     Ok(boxes)
+}
+
+/// Writes the names of a user data box as [`item_list::readable_name`] does.
+fn make_names_readable(user_data: &mut Vec<u8>) {
+    let mut out = Vec::new();
+    let (mut copied, mut pos) = (0, 0);
+    while let Some(rest) = user_data.get(pos..)
+        && let Ok(Parsed::Done(child)) = parse_box_header(rest, 0, rest.len() as u64)
+        && let Ok(size) = usize::try_from(child.size)
+        && let Some(stored) = rest.get(..size).filter(|stored| !stored.is_empty())
+    {
+        let end = pos.saturating_add(size);
+        let name = stored.get(usize::from(child.header_len)..);
+        let name = name.filter(|_| child.kind.0 == *b"name");
+        if let Some(name) = name.and_then(item_list::readable_name) {
+            out.extend_from_slice(user_data.get(copied..pos).unwrap_or_default());
+            out.extend((name.len() as u32 + 8).to_be_bytes());
+            out.extend(child.kind.0);
+            out.extend(name);
+            copied = end;
+        }
+        pos = end;
+    }
+    if copied > 0 {
+        out.extend_from_slice(user_data.get(copied..).unwrap_or_default());
+        *user_data = out;
+    }
 }
 
 /// Boxes as stored; a box larger than what `max_retained_bytes` leaves is

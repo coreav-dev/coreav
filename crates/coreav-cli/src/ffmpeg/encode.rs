@@ -532,7 +532,7 @@ pub fn request(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: None,
         matroska_output: command.muxer.matroska(),
-        matroska_metadata: job.matroska_tags.as_ref().map(|tags| tags.metadata.clone()),
+        source_metadata: job.source_tags.as_ref().map(|tags| tags.metadata.clone()),
         flv_output: job.flv_tags.clone(),
         crf,
         bitrate,
@@ -1029,18 +1029,21 @@ pub(super) fn write_inner(
         let file = FileSource::open(input).map_err(WriteFailure::from)?;
         let source = BufferedSource::new(file);
         let summary = transcode::run(&request, Some(&this), source, &path, out)?;
-        if let coreav_transcode::Remuxed::OutputMatroska(written) = &summary.remux
-            && command.warnings
-            && (written.left_out > 0
-                || job
-                    .matroska_tags
-                    .as_ref()
-                    .is_some_and(|tags| tags.incomplete))
-        {
-            let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+        if let coreav_transcode::Remuxed::OutputMatroska(written) = &summary.remux {
+            command.replaced_texts.set(written.replaced_texts);
+            let incomplete = job.source_tags.as_ref().is_some_and(|tags| tags.incomplete);
+            if command.warnings && (written.left_out > 0 || incomplete) {
+                let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+            }
         }
         let document = transcode::document(&summary);
         Ok(match &summary.remux {
+            coreav_transcode::Remuxed::Matroska(written) => {
+                let tags = job.source_tags.as_ref();
+                super::warn_of_missing_tags(command, tags, written.left_out_tags);
+                command.replaced_texts.set(written.replaced_texts);
+                document
+            }
             coreav_transcode::Remuxed::Mp4(written) => {
                 super::with_uncopied(document, &written.uncopied_metadata)
             }
@@ -1370,7 +1373,7 @@ mod tests {
             left_out_covers: Vec::new(),
             chapters: coreav_isobmff_write::Chapters::default(),
             flv_tags: None,
-            matroska_tags: None,
+            source_tags: None,
             pace: None,
         }
     }

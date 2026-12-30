@@ -316,14 +316,16 @@ pub(super) fn write(
         if matroska.is_some() || command.muxer.ogg() {
             let source = report.streams.get(stream);
             match matroska {
-                Some(doc_type) => encoded.write_matroska(
-                    doc_type,
-                    source.is_some_and(super::is_default),
-                    &stream_tags,
-                    &file_tags,
-                    &time,
-                    out,
-                ),
+                Some(doc_type) => encoded
+                    .write_matroska(
+                        doc_type,
+                        source.is_some_and(super::is_default),
+                        &stream_tags,
+                        &file_tags,
+                        &time,
+                        out,
+                    )
+                    .map(|replaced| command.replaced_texts.set(replaced)),
                 None => encoded.write_ogg(&stream_tags, &file_tags, &time, out),
             }
             .map_err(|error| match error {
