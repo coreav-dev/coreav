@@ -332,13 +332,16 @@ mod tests {
         assert!(!writer.has_room());
         assert!(writer.waited().is_zero());
         let held = Duration::from_millis(100);
+        // The caller had other work while the first part of the write ran.
+        thread::sleep(held);
         let reader = thread::spawn(move || {
             thread::sleep(held);
             (0..3).for_each(|_| go.send(()).unwrap());
         });
+        let gave = Instant::now();
         assert_eq!(writer.give(3), Ok(()));
-        let waited = writer.waited();
-        assert!(waited > held / 2, "{waited:?}");
+        let (waited, gave) = (writer.waited(), gave.elapsed());
+        assert!(waited > held / 2 && waited <= gave, "{waited:?} {gave:?}");
         assert_eq!(writer.settle(), Ok(()));
         reader.join().unwrap();
         assert_eq!(numbers(&mut writer), [1, 2, 3]);

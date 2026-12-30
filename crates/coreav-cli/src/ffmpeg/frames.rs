@@ -2920,6 +2920,45 @@ mod tests {
         }
     }
 
+    /// Later images would take the place of the one that failed.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn no_image_is_written_after_one_that_failed() {
+        struct FailsOnce(bool);
+        impl Write for FailsOnce {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Ok(bytes.len());
+                }
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        for apart in [false, true] {
+            running(args, VideoEncoder::Rawvideo, 0, |run| {
+                let slow = |image| {
+                    std::thread::sleep(Duration::from_millis(50));
+                    Image::encoded(image)
+                };
+                run.images = InOrder::new(slow, 3, u64::MAX);
+                let mut output = Output::new(run.command, &Arc::default());
+                output.continuous = Some(to_reader(FailsOnce(false)));
+                run.output = writer(output, apart);
+                let given = (0..8).try_for_each(|pts| {
+                    run.last = Some(Last::Decoded(picture(pts, PixelFormat::Rgb24)));
+                    let given = run.write_last(1);
+                    run.after_images(given)
+                });
+                assert!(given.and_then(|()| run.write_images(true)).is_err());
+                assert!(run.write_images(true).is_ok());
+                assert_eq!(run.output.output().unwrap().count, 0);
+            });
+        }
+    }
+
     #[test]
     #[allow(clippy::unwrap_used)]
     fn images_get_the_threads_asked_for() {
