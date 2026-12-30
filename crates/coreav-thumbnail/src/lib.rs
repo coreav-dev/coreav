@@ -826,15 +826,12 @@ struct DisplayGeometry {
     pixel_aspect: Option<(u64, u64)>,
 }
 
-/// How to show the pictures decoded for `choice`: as the container states, or
-/// if that leaves them upright, as a message where decoding starts asks.
-fn shown<S: Source>(source: &mut S, plan: &Plan, choice: Choice) -> Orientation {
-    match (plan.orientation, plan.packets.get(choice.start)) {
-        (Some(Orientation::UPRIGHT), Some(packet)) => {
-            let place = (packet.offset, packet.size);
-            starts::packet_orientation(source, &plan.stream, place, plan.prefix_of(choice.start))
-        }
-        (orientation, _) => orientation.unwrap_or_default(),
+/// How to show the decoded pictures: as the container states, or if that leaves
+/// them upright, as `message`, what a message where decoding starts asks.
+fn shown(plan: &Plan, message: impl FnOnce() -> Orientation) -> Orientation {
+    match plan.orientation {
+        Some(Orientation::UPRIGHT) => message(),
+        orientation => orientation.unwrap_or_default(),
     }
 }
 
@@ -861,7 +858,14 @@ impl Prepared {
         backends: &[&dyn Backend],
     ) -> Result<DecodedThumbnail, Error> {
         let Self { plan, choice } = self;
-        let orientation = shown(source, &plan, choice);
+        let orientation = shown(&plan, || {
+            let prefix = plan.prefix_of(choice.start);
+            plan.packets
+                .get(choice.start)
+                .map_or_else(Orientation::default, |p| {
+                    starts::packet_orientation(source, &plan.stream, (p.offset, p.size), prefix)
+                })
+        });
         let (mut frame, decoder, skipped, packets_decoded) =
             decode(source, &plan, choice, options, backends)?;
         frame.color = frame_color(plan.stream.codec, frame.color, plan.stream.color);

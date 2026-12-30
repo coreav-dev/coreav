@@ -1396,7 +1396,7 @@ fn coded_orientation<S: Source>(
     let last = (video.packets.iter()).rposition(|p| p.presented && p.pts <= placed.last);
     let first = from.unsure.unwrap_or(from.first);
     let range = first..last.map_or(first, |last| last + 1);
-    Ok(video.coded_orientation(source, range, shown_at))
+    Ok(video.coded_orientation(source, range, shown_at, || true))
 }
 
 /// Whether `now` is known and differs from the `first` one that was.

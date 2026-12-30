@@ -67,12 +67,13 @@ impl VideoStream {
     /// no turn changes nothing. Upright unless every picture is turned the same
     /// way, by quarter turns, or where a packet can't be read. Reads what
     /// [`Self::read_start`] does of every packet, but only of the first when
-    /// that one asks for no turn.
+    /// that one asks for no turn, and only as long as `go_on` allows.
     pub fn coded_orientation<S: Source>(
         &self,
         source: &mut S,
         range: Range<usize>,
         shown_at: impl Fn(usize) -> Option<i64>,
+        go_on: impl Fn() -> bool,
     ) -> Orientation {
         let first = self.read_start(source, range.start).unwrap_or_default();
         let asked = first.orientation.and_then(of_message);
@@ -84,6 +85,9 @@ impl VideoStream {
         let shown = (range.clone()).filter_map(|index| Some((shown_at(index)?, index)));
         let shown_first = shown.min().map(|(_, index)| index);
         let mut agree = range.skip(1).map(|index| {
+            if !go_on() {
+                return None;
+            }
             let start = self.read_start(source, index).ok()?;
             // A message without a turn or mirror counts as none.
             let own = (start.orientation).filter(|own| *own != DisplayOrientation::default());
@@ -147,6 +151,17 @@ pub(crate) fn packet_orientation<S: Source>(
 ) -> Orientation {
     let read = read_head(source, stream, place, prefix);
     let message = read.ok().and_then(|(start, _)| start.orientation);
+    message.and_then(of_message).unwrap_or_default()
+}
+
+/// The same for a packet that was read: `packet` holds `prefix` bytes and then
+/// the file's. Allocates nothing.
+#[cfg(feature = "native-h264")]
+pub(crate) fn read_orientation(stream: &StreamConfig, packet: &[u8], prefix: usize) -> Orientation {
+    let most = prefix.saturating_add(MOST_BYTES as usize);
+    let head = packet.get(..most).unwrap_or(packet);
+    let start = start_format(stream).and_then(|format| sample_start(format, head).ok());
+    let message = start.and_then(|start| start.orientation);
     message.and_then(of_message).unwrap_or_default()
 }
 
@@ -254,9 +269,9 @@ mod tests {
             prefix: Vec::new(),
             in_band: crate::InBand::default(),
         };
-        video.coded_orientation(&mut SliceSource::new(&file), 0..pictures.len(), |index| {
-            pictures[index].1
-        })
+        let shown_at = |index: usize| pictures[index].1;
+        let mut source = SliceSource::new(&file);
+        video.coded_orientation(&mut source, 0..pictures.len(), shown_at, || true)
     }
 
     #[test]

@@ -154,17 +154,24 @@ fn hevc_unit(header: u8) -> Unit {
 
 fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> SampleStart {
     let mut start = SampleStart::default();
-    let mut sequences = Vec::new();
+    // The first one, and the last that differs from it.
+    let mut sequences: Option<[Sequence; 2]> = None;
     let mut rest = head;
     while let Some((unit, after)) = next_unit(rest, length_size) {
         match unit.first().map(|header| kind(*header)) {
             None | Some(Unit::Other) => {}
             Some(Unit::Picture) => {
-                return start.with(&sequences);
+                return start.with(sequences.as_ref().map_or(&[], |both| both));
             }
             // A unit that ends with the bytes given may go on after them.
             Some(_) if after.is_none() => break,
-            Some(Unit::Sequence(read)) => sequences.push(read(unit)),
+            Some(Unit::Sequence(read)) => {
+                let sequence = read(unit);
+                let [first, other] = sequences.get_or_insert([sequence; 2]);
+                if sequence != *first {
+                    *other = sequence;
+                }
+            }
             Some(Unit::Messages(header)) => {
                 let messages = unit.get(header..).unwrap_or_default();
                 with_parameter_set_rbsp(messages, |messages| asked(messages, &mut start));
@@ -174,7 +181,7 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
         rest = after;
     }
     SampleStart {
-        disagrees: start.with(&sequences).disagrees,
+        disagrees: sequences.is_some_and(|[first, other]| first != other),
         cut: true,
         ..start
     }

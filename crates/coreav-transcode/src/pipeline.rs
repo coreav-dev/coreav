@@ -950,9 +950,11 @@ fn encode_and_mux<S: Source, W: Write>(
             Some(OutputStart::Output(_)) => 0,
             _ => first,
         };
-        orientation = video.coded_orientation(&mut source, from..end, |index| {
-            shown_at.get(index).copied().flatten()
-        });
+        let shown_at = |index: usize| shown_at.get(index).copied().flatten();
+        orientation = video.coded_orientation(&mut source, from..end, shown_at, || time.step());
+        if time.reached() {
+            return Err(timed_out(&time));
+        }
     }
     if orientation.swaps_sides() {
         video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
@@ -3521,6 +3523,95 @@ mod tests {
                 "{stuck:?}: {ended:?}"
             );
         }
+    }
+
+    /// Counts the reads from `packets` on, and waits before the first `slow`.
+    #[cfg(feature = "h264-native")]
+    struct SlowPackets<'a> {
+        file: coreav_isobmff::SliceSource<'a>,
+        packets: u64,
+        slow: u64,
+        each: Duration,
+        read: &'a AtomicU64,
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl Source for SlowPackets<'_> {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.file.len()
+        }
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            bytes: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            if offset >= self.packets {
+                if self.read.fetch_add(1, Ordering::Relaxed) < self.slow {
+                    std::thread::sleep(self.each);
+                }
+            }
+            self.file.read_exact_at(offset, bytes)
+        }
+    }
+
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn a_look_for_orientation_messages_ends_at_the_limit() {
+        const PACKETS: u64 = 12;
+        let patience = Duration::from_secs(1);
+        let mut data = movie(25, 12);
+        // NAL unit lengths of one byte, and half a turn in every packet.
+        let record = (data.windows(5)).position(|bytes| bytes == [1, 66, 0, 30, 0xff]);
+        data[record.unwrap() + 4] = 0xfc;
+        let packets = data.len() - 12 * 8;
+        for packet in data[packets..].chunks_mut(8) {
+            packet.copy_from_slice(&[6, 6, 47, 3, 0x10, 0, 0x14, 0]);
+        }
+        let output = std::env::temp_dir().join(format!("coreav-turn-{}.mp4", std::process::id()));
+        let encode = |time| {
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                rotation: Rotation::Applied,
+                timeout: patience,
+                time,
+                ..TranscodeOptions::default()
+            };
+            let read = AtomicU64::new(0);
+            let source = SlowPackets {
+                file: coreav_isobmff::SliceSource::new(&data),
+                packets: packets as u64,
+                // The first packet is read once before.
+                slow: PACKETS + 1,
+                each: Duration::from_millis(150),
+                read: &read,
+            };
+            let backend = Slow {
+                each: Duration::ZERO,
+                stuck: None,
+            };
+            let done = transcode(
+                source,
+                SourceKind::Mp4,
+                &options,
+                &[&backend],
+                None,
+                &output,
+                &mut Vec::new(),
+            );
+            (done.map(|done| done.video.frames), read.into_inner())
+        };
+        let (ended, read) = encode(None);
+        assert!(
+            matches!(&ended, Err(Error::Decode(e)) if e.kind == ErrorKind::Timeout),
+            "{ended:?}"
+        );
+        assert!(read < PACKETS, "{read}");
+        // Every packet looked at is progress.
+        let (ended, read) = encode(Some(TimeLimit::progress(patience).unwrap()));
+        assert_eq!(ended.unwrap(), PACKETS);
+        assert!(read >= 2 * PACKETS, "{read}");
     }
 
     /// x264 gives most pictures after its last frame, and the reader holds
