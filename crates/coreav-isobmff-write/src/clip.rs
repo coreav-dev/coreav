@@ -232,8 +232,8 @@ pub(crate) struct Kept<'a> {
 }
 
 impl<'a> Kept<'a> {
-    /// The boxes are as stored, without cover pictures and `iTunSMPB` items
-    /// ([`Exclude::Cut`]). A box larger than what `max_retained_bytes` leaves
+    /// The boxes are as stored, without cover pictures and what measures the
+    /// whole source ([`Exclude::Cut`]). A box larger than what `max_retained_bytes` leaves
     /// is left out.
     pub(crate) fn read<S: Source>(
         movie: &Movie,

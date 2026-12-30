@@ -51,11 +51,17 @@ fn localized(key: &str) -> (&str, Option<String>) {
 /// source encodes the stream: false for the stream once it is encoded again.
 /// These are the encoder, the duration and what mkvmerge counts.
 pub fn describes_encoding(key: &str) -> bool {
+    localized(key).0.eq_ignore_ascii_case("ENCODER") || describes_extent(key)
+}
+
+/// Whether a tag of the name `key`, of a stream or the file and in any
+/// language, measures all of the source: false for a part of it.
+pub fn describes_extent(key: &str) -> bool {
     let name = localized(key).0.to_ascii_uppercase().replace(' ', "_");
     name.starts_with("_STATISTICS_")
         || matches!(
             name.as_str(),
-            "ENCODER" | "DURATION" | "BPS" | "NUMBER_OF_FRAMES" | "NUMBER_OF_BYTES"
+            "DURATION" | "BPS" | "NUMBER_OF_FRAMES" | "NUMBER_OF_BYTES"
         )
         || describes_sound(key)
 }

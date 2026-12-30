@@ -1503,7 +1503,7 @@ fn a_cut_keeps_the_tags_of_its_source() {
             .unwrap();
             assert!(has(&out, &items_udta(&titles[1..])));
             assert!(has(&out, &items_udta(&titles[..1])[8..]));
-            assert!(has(&out, &bx(b"meta", &[])));
+            assert!(!has(&out, &bx(b"meta", &[])));
             assert!(!has(&out, b"covr") && !has(&out, b"iTunSMPB"));
             assert!(!has(&out, &list(5)));
             assert_eq!(has(&out, b"chpl"), !chapters.is_empty());
@@ -1633,6 +1633,194 @@ fn keyed_meta(keys: &[&[u8]], count: u32, entries: &[(u32, u32, &[u8])]) -> Vec<
             bx(b"ilst", &cat(&items)),
         ]),
     )
+}
+
+/// The first half second of `source`, copied within `limits`.
+fn cut_within(source: &[u8], limits: &Limits) -> Vec<u8> {
+    let mut out = Vec::new();
+    clip_audio_mp4(
+        SliceSource::new(source),
+        limits,
+        &Allowlist::default(),
+        &AudioClipOptions {
+            audio: TrackChoice::FirstAudio,
+            start: Rational::from_int(0),
+            end: Rational::new(1, 2),
+        },
+        &[],
+        &mut out,
+    )
+    .unwrap();
+    out
+}
+
+fn cut(source: &[u8]) -> Vec<u8> {
+    cut_within(source, &Limits::default())
+}
+
+/// `tags` in the user data of the movie and of its track.
+fn tagged_twice(tags: &[Vec<u8>]) -> Vec<u8> {
+    let udta = bx(b"udta", &cat(tags));
+    let plain = aac_movie(100, 10, None, false);
+    let tracked = inserted(&plain, &[b"moov", b"trak"], plain.len(), &udta);
+    with_moov_children(&tracked, &udta)
+}
+
+/// Tags that measure the whole source, keyed or free-form, would be false in a
+/// cut.
+#[test]
+fn a_cut_leaves_out_what_measures_its_source() {
+    let stale: [&[u8]; 8] = [
+        b"DURATION",
+        b"duration-eng",
+        b"BPS",
+        b"NUMBER_OF_FRAMES-kor",
+        b"NUMBER OF BYTES",
+        b"_STATISTICS_TAGS",
+        b"_statistics_writing_app-eng",
+        b"iTunSMPB",
+    ];
+    let own: [&[u8]; 4] = [b"title", b"ENCODER", b"DURATION_NOTE", b"BPS-x"];
+    let names = [&stale[..], &own].concat();
+    let values: Vec<_> = names
+        .iter()
+        .map(|n| [b"value of ", *n, b"."].concat())
+        .collect();
+    let entries: Vec<_> = (1..).zip(&values).map(|(i, v)| (i, 1, &v[..])).collect();
+    let keyed = keyed_meta(&names, names.len() as u32, &entries);
+    let free = names.iter().zip(&values).map(|(name, value)| {
+        let parts = [
+            full(b"mean", 0, 0, b"com.apple.iTunes"),
+            full(b"name", 0, 0, name),
+            bx(b"data", &cat(&[u32s(&[1, 0]), value.clone()])),
+        ];
+        bx(b"----", &cat(&parts))
+    });
+    let free = items_udta(&free.collect::<Vec<_>>())[8..].to_vec();
+    for tags in [keyed, free] {
+        let out = cut(&tagged_twice(&[tags]));
+        for (index, value) in values.iter().enumerate() {
+            let copies = out.windows(value.len()).filter(|w| w == value).count();
+            let wanted = if index < stale.len() { 0 } else { 2 };
+            assert_eq!(copies, wanted, "{}", names[index].escape_ascii());
+        }
+    }
+    let alone = keyed_meta(&[b"DURATION"], 1, &[(1, 1, b"4 s")]);
+    assert!(!has(&cut(&tagged_twice(&[alone])), b"udta"));
+}
+
+/// A box that can hold times or offsets of the source, or that is not known,
+/// stays out of a cut.
+#[test]
+fn a_cut_keeps_only_boxes_known_to_hold_for_a_part() {
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let list = bx(b"ilst", &title);
+    let handler = cat(&[b"\0\0\0\0mdirappl".to_vec(), vec![0; 9]]);
+    let handler = full(b"hdlr", 0, 0, &handler);
+    let kept = [
+        bx(b"\xa9day", b"\0\x042024"),
+        full(b"titl", 0, 0, b"\x55\xc4A title\0"),
+        full(b"loci", 0, 0, &cat(&[vec![0; 16], b"earth\0\0".to_vec()])),
+        bx(b"name", b"A name"),
+        full(b"kind", 0, 0, b"urn:mpeg:dash:role:2011\0dub\0"),
+        full(b"meta", 0, 0, &cat(&[handler.clone(), list.clone()])),
+    ];
+    let times = u32s(&[2, 100, 1500]);
+    let left_out = [
+        bx(b"HMMT", &times),
+        bx(b"XMP_", b"<xmpDM:duration/>"),
+        bx(b"hnti", &bx(b"rtp ", &times)),
+        bx(b"\xa9TIM", b"\0\x0b\0\x0001:00:00:00"),
+        bx(b"what", &times),
+        full(b"meta", 0, 0, &handler),
+        full(
+            b"meta",
+            0,
+            0,
+            &cat(&[handler.clone(), full(b"iloc", 0, 0, &times)]),
+        ),
+    ];
+    let located = [
+        handler,
+        full(b"iloc", 0, 0, &times),
+        list,
+        bx(b"xml ", b"<x/>"),
+    ];
+    let mixed = cat(&[
+        left_out[..3].concat(),
+        kept[..5].concat(),
+        full(b"meta", 0, 0, &cat(&located)),
+        left_out[3..].concat(),
+    ]);
+    let out = cut(&tagged_twice(&[mixed]));
+    let udta = bx(b"udta", &cat(&kept));
+    assert_eq!(out.windows(udta.len()).filter(|w| *w == udta).count(), 2);
+    for kind in [
+        b"HMMT", b"XMP_", b"hnti", b"\xa9TIM", b"what", b"iloc", b"xml ",
+    ] {
+        assert!(!has(&out, kind), "{}", kind.escape_ascii());
+    }
+    assert!(!has(&cut(&tagged_twice(&left_out)), b"udta"));
+}
+
+/// Covers that cannot be told apart or do not fit take no title with them, and
+/// the limit is one for the movie and its tracks.
+#[test]
+fn a_cut_keeps_tags_beside_damaged_and_large_covers() {
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let without_data = [9, 1_100_000].map(|size| bx(b"covr", &bx(b"name", &vec![9; size])));
+    let [small, without_data] = without_data;
+    let damaged = cat(&[u32s(&[0x100]), b"covr".to_vec(), b"\x89PNG".to_vec()]);
+    let large = list_item(b"covr", 13, &vec![9; 1_100_000]);
+    let limits = Limits {
+        max_retained_bytes: 1_060_000,
+        ..Limits::default()
+    };
+    for (cover, limits) in [
+        (small, &Limits::default()),
+        (without_data, &Limits::default()),
+        (damaged, &Limits::default()),
+        (large, &limits),
+    ] {
+        let tags = items_udta(&[title.clone(), cover]);
+        let source = with_moov_children(&aac_movie(100, 10, None, false), &tags);
+        let out = cut_within(&source, limits);
+        assert!(has(&out, &items_udta(std::slice::from_ref(&title))));
+        assert!(!has(&out, b"covr"));
+    }
+    let picture: [&[u8]; 2] = [b"title", b"com.apple.quicktime.artwork"];
+    let short = keyed_meta(&picture[..1], 2, &[(1, 1, b"A title"), (2, 13, b"\x89PNG")]);
+    assert!(!has(&cut(&tagged_twice(&[short])), b"\x89PNG"));
+    let long = bx(b"\xa9cmt", &[7; 600]);
+    let limits = Limits {
+        max_retained_bytes: 1_000,
+        ..Limits::default()
+    };
+    let out = cut_within(&tagged_twice(std::slice::from_ref(&long)), &limits);
+    assert_eq!(out.windows(long.len()).filter(|w| *w == long).count(), 1);
+}
+
+/// The boxes of a compressed movie are not where its file has bytes for them.
+#[test]
+fn a_cut_of_a_compressed_movie_has_no_user_data() {
+    let title = bx(b"udta", &bx(b"\xa9nam", b"\0\x05\0\0Title"));
+    let plain = aac_movie(100, 100, None, false);
+    let source = inserted(&plain, &[b"moov", b"trak"], plain.len(), &title);
+    let at = source.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let moov = &source[at..];
+    let mut cmvd = u32s(&[moov.len() as u32]);
+    cmvd.extend(miniz_oxide::deflate::compress_to_vec_zlib(moov, 6));
+    let cmov = bx(b"cmov", &cat(&[bx(b"dcom", b"zlib"), bx(b"cmvd", &cmvd)]));
+    // The title is also where its place in the inflated movie box would be.
+    let mut packed = cat(&[source[..at].to_vec(), bx(b"moov", &cmov)]);
+    let end = moov.len();
+    packed[end - title.len()..end].copy_from_slice(&title);
+    for (source, tagged) in [(&source, true), (&packed, false)] {
+        let out = cut(source);
+        let source = SliceSource::new(&out);
+        let movie = probe(source, &Limits::default(), &Allowlist::default()).unwrap();
+        assert_eq!(!movie.tracks[0].tag_boxes().is_empty(), tagged);
+    }
 }
 
 /// Keyed artwork over 1 MiB is found with its keys before or after it. Where

@@ -578,7 +578,9 @@ fn outputs_keep_the_tags_and_names_of_their_source() {
     ));
     make(&format!("-i bare.mp4 {tags} in.mov"));
     make(&format!(
-        "-i bare.mp4 {tags} -metadata mine=Own -movflags use_metadata_tags keys.mov"
+        "-i bare.mp4 {tags} -metadata mine=Own -metadata DURATION=00:00:04.000000000 \
+         -metadata NUMBER_OF_FRAMES-eng=100 -metadata iTunSMPB=0 \
+         -movflags use_metadata_tags keys.mov"
     ));
     for name in ["in.mp4", "in.mov"] {
         let list = format!("file '{name}'\nfile '{name}'\n");
@@ -649,15 +651,32 @@ fn outputs_keep_the_tags_and_names_of_their_source() {
         "ffmpeg -y -i in.mov -map 0:a -c copy out.m4a",
     );
     assert_eq!(kept("out.m4a"), kept("expected.m4a"));
-    let segments = "-i in.mp4 -c copy -f segment -segment_time 1";
-    make(&format!("-y {segments} expected%d.mp4"));
-    run(
-        Path::new(env!("CARGO_BIN_EXE_coreav")),
-        &format!("ffmpeg -y {segments} out%d.mp4"),
-    );
-    for index in 0..4 {
-        let expected = kept(&format!("expected{index}.mp4"));
-        assert_eq!(kept(&format!("out{index}.mp4")), expected, "{index}");
+    for input in ["in.mp4", "keys.mov"] {
+        let segments = format!("-i {input} -c copy -f segment -segment_time 1");
+        make(&format!("-y {segments} expected%d.mp4"));
+        run(
+            Path::new(env!("CARGO_BIN_EXE_coreav")),
+            &format!("ffmpeg -y {segments} out%d.mp4"),
+        );
+        for index in 0..4 {
+            let expected = kept(&format!("expected{index}.mp4"));
+            assert_eq!(
+                kept(&format!("out{index}.mp4")),
+                expected,
+                "{input} {index}"
+            );
+        }
+    }
+    for (command, output) in [
+        ("clip --start 0 --end 1 in.mp4 plain.mp4", "plain.mp4"),
+        ("split --every 1 in.mp4 plain%d.mp4", "plain0.mp4"),
+    ] {
+        run(Path::new(env!("CARGO_BIN_EXE_coreav")), command);
+        let tags = kept(output);
+        assert!(
+            !tags.iter().any(|line| line.contains(".title=")),
+            "{tags:?}"
+        );
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
