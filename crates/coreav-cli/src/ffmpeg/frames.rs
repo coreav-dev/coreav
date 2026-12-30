@@ -1016,7 +1016,7 @@ fn decode(
         times: VecDeque::new(),
         output: writer(
             output,
-            writes_apart(command, capture.is_some(), threads, pixels, cpus),
+            writes_apart(command, encoder, capture.is_some(), threads, pixels, cpus),
             threads > 0,
         ),
         shape: None,
@@ -1689,8 +1689,7 @@ impl Run<'_> {
                     );
                     self.pictures.pending(0);
                 }
-                // An image that waits for the output counts as one of those.
-                while self.images.full(bytes) || self.images.busy() && !self.output.has_room() {
+                while self.images.full(bytes, self.output.held()) {
                     self.write_first(true)?;
                 }
                 self.images.give(image, bytes);
@@ -2081,15 +2080,17 @@ const LARGE_IMAGE: u64 = 1_500_000;
 
 /// Whether a thread of its own writes the images, of `pixels` each: not when
 /// there is one image, a capture or one thread for all the work, nor when it
-/// gains nothing.
+/// gains nothing. A PNG file takes far longer to make than to write.
 fn writes_apart(
     command: &Command,
+    encoder: VideoEncoder,
     captured: bool,
     image_threads: usize,
     pixels: u64,
     cpus: usize,
 ) -> bool {
     let several = !captured && command.frames.limit != Some(1) && !one_thread(command);
+    let quick = encoder != VideoEncoder::Png;
     // Samples written as decoded, at 8 bits in 4:2:0, take the decoder's thread
     // little time.
     let (bytes, busy) = if image_threads == 0 {
@@ -2097,7 +2098,7 @@ fn writes_apart(
     } else {
         (pixels.saturating_mul(3), 1)
     };
-    several && cpus > busy && (command.muxer == Muxer::Image2 || bytes >= LARGE_IMAGE)
+    several && quick && cpus > busy && (command.muxer == Muxer::Image2 || bytes >= LARGE_IMAGE)
 }
 
 fn one_thread(command: &Command) -> bool {
@@ -2995,7 +2996,10 @@ mod tests {
             for pts in 0..8 {
                 run.last = Some(Last::Decoded(picture(pts, PixelFormat::Rgb24)));
                 assert!(run.write_last(1).is_ok());
-                assert!(!run.images.full(1) || run.output.has_room(), "{pts}");
+                // The one just given may be one more than there are threads.
+                let others = run.output.held().checked_sub(1);
+                let full = others.is_some_and(|others| run.images.full(1, others));
+                assert!(!full, "{pts}");
             }
             assert!(run.write_images(true).is_ok());
             assert_eq!(run.output.output().unwrap().count, 8);
@@ -3016,13 +3020,15 @@ mod tests {
             assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
         }
         let hd = 1920 * 1080;
-        for (args, threads, pixels, cpus, apart) in [
-            ("-i in.mp4 -f rawvideo -", 0, hd, 3, true),
-            ("-i in.mp4 -f rawvideo -", 0, hd, 2, false),
-            ("-i in.mp4 -f rawvideo -", 0, 960 * 540, 3, false),
-            ("-i in.mp4 -threads 1 -f rawvideo -", 0, hd, 3, false),
+        let (raw, bmp, png) = (VideoEncoder::Rawvideo, VideoEncoder::Bmp, VideoEncoder::Png);
+        for (args, encoder, threads, pixels, cpus, apart) in [
+            ("-i in.mp4 -f rawvideo -", raw, 0, hd, 3, true),
+            ("-i in.mp4 -f rawvideo -", raw, 0, hd, 2, false),
+            ("-i in.mp4 -f rawvideo -", raw, 0, 960 * 540, 3, false),
+            ("-i in.mp4 -threads 1 -f rawvideo -", raw, 0, hd, 3, false),
             (
                 "-i in.mp4 -f rawvideo -pix_fmt rgb24 -",
+                raw,
                 2,
                 960 * 540,
                 2,
@@ -3030,20 +3036,23 @@ mod tests {
             ),
             (
                 "-i in.mp4 -f rawvideo -pix_fmt rgb24 -",
+                raw,
                 2,
                 854 * 480,
                 3,
                 false,
             ),
-            ("-i in.mp4 -threads 2 %d.bmp", 2, 16 * 16, 2, true),
-            ("-i in.mp4 -threads 2 %d.bmp", 2, hd, 1, false),
-            ("-i in.mp4 -frames:v 1 %d.bmp", 0, hd, 3, false),
+            ("-i in.mp4 -threads 2 %d.bmp", bmp, 2, 16 * 16, 2, true),
+            ("-i in.mp4 -threads 2 %d.bmp", bmp, 2, hd, 1, false),
+            ("-i in.mp4 -frames:v 1 %d.bmp", bmp, 0, hd, 3, false),
+            ("-i in.mp4 -threads 2 %d.png", png, 2, hd, 3, false),
         ] {
             let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
             let command = crate::ffmpeg::args::parse(&words).unwrap();
-            let got = writes_apart(&command, false, threads, pixels, cpus);
-            assert_eq!(got, apart, "{args} {pixels} {cpus}");
-            assert!(!writes_apart(&command, true, threads, pixels, cpus));
+            let apart_if =
+                |captured| writes_apart(&command, encoder, captured, threads, pixels, cpus);
+            assert_eq!(apart_if(false), apart, "{args} {pixels} {cpus}");
+            assert!(!apart_if(true));
         }
         let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
         assert_eq!(threads(one, VideoEncoder::Png), 0);

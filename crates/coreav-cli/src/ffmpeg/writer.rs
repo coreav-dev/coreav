@@ -134,6 +134,12 @@ impl<O, T, E> Writer<O, T, E> {
         self.thread.is_none() || self.shared.lock().has_room(self.ahead)
     }
 
+    /// How many items the thread writes or keeps.
+    pub(super) fn held(&self) -> usize {
+        let state = self.shared.lock();
+        usize::from(state.busy) + usize::from(state.next.is_some())
+    }
+
     /// The output, unless the thread has it: before the first item and after
     /// [`Self::settle`].
     pub(super) fn output(&mut self) -> Option<&mut O> {
@@ -345,6 +351,7 @@ mod tests {
         assert!(writer.has_room());
         assert_eq!(writer.give(2), Ok(()));
         assert!(!writer.has_room());
+        assert_eq!(writer.held(), 2);
         assert!(writer.waited().is_zero());
         let held = Duration::from_millis(100);
         // The caller had other work while the first part of the write ran.
@@ -359,6 +366,7 @@ mod tests {
         assert!(waited > held / 2 && waited <= gave, "{waited:?} {gave:?}");
         assert_eq!(writer.settle(), Ok(()));
         reader.join().unwrap();
+        assert_eq!(writer.held(), 0);
         assert_eq!(numbers(&mut writer), [1, 2, 3]);
     }
 

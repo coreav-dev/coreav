@@ -50,15 +50,12 @@ impl<J: Send + 'static, R: Send + 'static> InOrder<J, R> {
     }
 
     /// Whether a result must be taken before a job of `bytes` is given: one
-    /// job for each thread and one more may wait, or a single larger one.
-    pub(super) fn full(&self, bytes: u64) -> bool {
+    /// job for each thread and one more may wait, or a single larger one. The
+    /// `taken` results that are still in use count as jobs.
+    pub(super) fn full(&self, bytes: u64, taken: usize) -> bool {
         !self.waiting.is_empty()
-            && (self.waiting.len() > self.most || self.bytes.saturating_add(bytes) > self.budget)
-    }
-
-    /// Whether as many jobs wait as there are threads.
-    pub(super) fn busy(&self) -> bool {
-        self.most > 0 && self.waiting.len() >= self.most
+            && (self.waiting.len().saturating_add(taken) > self.most
+                || self.bytes.saturating_add(bytes) > self.budget)
     }
 
     /// Whether jobs run on the caller's own thread.
@@ -165,7 +162,7 @@ mod tests {
             let mut work = InOrder::new(slower_first, most, u64::MAX);
             let mut taken = Vec::new();
             for n in 0..20 {
-                while work.full(1) {
+                while work.full(1, 0) {
                     taken.extend(work.take(true).flatten());
                 }
                 assert!(work.waiting.len() <= most, "{most} threads");
@@ -185,16 +182,26 @@ mod tests {
     #[test]
     fn the_bytes_that_wait_are_limited() {
         let mut work = InOrder::new(slower_first, 8, 100);
-        assert!(!work.full(1000), "one job may always wait");
+        assert!(!work.full(1000, 0), "one job may always wait");
         work.give(1, 60);
-        assert!(!work.full(40));
-        assert!(work.full(41));
+        assert!(!work.full(40, 0));
+        assert!(work.full(41, 0));
         work.give(2, 40);
-        assert!(work.full(1));
+        assert!(work.full(1, 0));
         assert!(work.take(true).is_some());
-        assert!(!work.full(60));
+        assert!(!work.full(60, 0));
         work.clear();
-        assert!(work.waiting.is_empty() && !work.full(1000));
+        assert!(work.waiting.is_empty() && !work.full(1000, 0));
+    }
+
+    #[test]
+    fn results_in_use_take_the_place_of_jobs() {
+        let mut work = InOrder::new(slower_first, 2, u64::MAX);
+        assert!(!work.full(1, 2), "one job may always wait");
+        work.give(1, 1);
+        assert!(!work.full(1, 1) && work.full(1, 2));
+        work.give(2, 1);
+        assert!(!work.full(1, 0) && work.full(1, 1));
     }
 
     #[test]
