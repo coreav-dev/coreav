@@ -20,7 +20,7 @@ use crate::frame::FrameHeader;
 use crate::mv::Mv;
 use crate::palette::color_map_size;
 use crate::parsed::{Level, ParsedTransform, Superblock};
-use crate::refs::FrameReferences;
+use crate::refs::{FrameReferences, NUM_REF_FRAMES};
 use crate::sequence::SequenceHeader;
 use crate::stored::View;
 use crate::tables::{
@@ -615,14 +615,31 @@ pub(crate) struct Scratch {
     pub(crate) views: Vec<View>,
 }
 
-impl Default for Scratch {
-    fn default() -> Self {
+/// The coefficients of the largest transform block.
+const DEQUANT_LEN: usize = 32 * 32;
+
+impl Scratch {
+    /// The samples of the largest block that a frame of `hdr` predicts from
+    /// samples of a frame: none when it has no such block.
+    fn block_len(seq: &SequenceHeader, hdr: &FrameHeader) -> usize {
+        if hdr.frame_type.is_intra() && !hdr.allow_intrabc {
+            0
+        } else if seq.use_128x128_superblock {
+            128 * 128
+        } else {
+            64 * 64
+        }
+    }
+
+    /// The buffers for the blocks of a frame of `hdr`.
+    pub(crate) fn new(seq: &SequenceHeader, hdr: &FrameHeader) -> Self {
+        let len = Scratch::block_len(seq, hdr);
         Scratch {
             block_decoded: BlockDecoded::default(),
             max_luma: (0, 0),
-            dequant: vec![0; 1024],
-            preds: Default::default(),
-            mask: vec![0; 128 * 128],
+            dequant: vec![0; DEQUANT_LEN],
+            preds: [vec![0; len], vec![0; len]],
+            mask: vec![0; len],
             mask_stride: 0,
             local_warp: None,
             views: Vec::new(),
@@ -651,6 +668,24 @@ pub(crate) struct Reconstruction<'a> {
 }
 
 impl Scratch {
+    /// The bytes of [`Scratch::new`], and of the views of the references.
+    pub(crate) fn bytes_for(seq: &SequenceHeader, hdr: &FrameHeader) -> u64 {
+        let block = Scratch::block_len(seq, hdr) * (2 * size_of::<i16>() + 1);
+        (DEQUANT_LEN * size_of::<i32>() + block + NUM_REF_FRAMES * size_of::<View>()) as u64
+    }
+
+    /// The bytes the buffers take.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        let preds: usize = self.preds.iter().map(|p| size_of_val(&p[..])).sum();
+        size_of_val(&self.dequant[..]) + preds + self.mask.len()
+    }
+
+    /// Whether the buffers are those of a frame of `hdr`.
+    pub(crate) fn is_for(&self, seq: &SequenceHeader, hdr: &FrameHeader) -> bool {
+        self.mask.len() == Scratch::block_len(seq, hdr)
+    }
+
     /// Reads the references `refs` from now on.
     pub(crate) fn start_frame(&mut self, refs: &FrameReferences) {
         self.end_frame();

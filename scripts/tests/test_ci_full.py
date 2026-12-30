@@ -138,7 +138,9 @@ class FailureReporting(unittest.TestCase):
                                     (43, 'corpus (7)', 'VP9 decoding'),
                                     (44, 'interpolation-fuzz (macos-15)', 'VP9 decoding'),
                                     (45, 'hevc-vectors', 'HEVC decoding')] + [
-                (45, f'profile-census ({index})', 'HEVC decoding') for index in range(4)]:
+                (45, f'profile-census ({index})', 'HEVC decoding') for index in range(4)] + [
+                (46, 'rows-miri', 'AV1 decoding'), (46, 'rows-thread-sanitizer', 'AV1 decoding'),
+                (46, 'copy-miri', 'Memory copies of the static Linux builds')]:
             with self.subTest(job=name):
                 api = FakeApi()
                 api.fail(name, run_id)
@@ -301,7 +303,8 @@ class FinalHead(unittest.TestCase):
                          ['hevc-conformance'])
         self.assertEqual(ci.selected_suites(), ['ci-full', 'vp9-corpus', 'vp9-conformance'])
         with mock.patch.dict(ci.FULL_WORKFLOWS['hevc-conformance'], final_head='always'):
-            self.assertEqual(ci.selected_suites(), list(ci.FULL_WORKFLOWS))
+            self.assertEqual(ci.selected_suites(), ['ci-full', 'vp9-corpus', 'vp9-conformance',
+                                                    'hevc-conformance'])
 
     def test_verifier_requires_every_full_workflow_at_the_exact_unchanged_head(self):
         api = FakeApi()
@@ -380,18 +383,19 @@ class FinalHead(unittest.TestCase):
 
 class Pagination(unittest.TestCase):
     def test_hevc_registry_matches_existing_full_proof_steps_and_trusted_wiring(self):
-        self.assertEqual(set(ci.AREAS), {'ci', 'h264', 'transcode', 'vp9', 'hevc'})
-        self.assertEqual(set(ci.FULL_WORKFLOWS), {'ci-full', 'vp9-corpus', 'vp9-conformance', 'hevc-conformance'})
+        self.assertEqual(set(ci.AREAS), {'ci', 'h264', 'transcode', 'vp9', 'hevc', 'av1', 'copy'})
+        self.assertEqual(set(ci.FULL_WORKFLOWS), {'ci-full', 'vp9-corpus', 'vp9-conformance', 'hevc-conformance',
+                                                  'unsafe-memory'})
         self.assertEqual(ci.FULL_WORKFLOWS['hevc-conformance']['final_head'], 'area')
         self.assertEqual(ci.FULL_WORKFLOWS['hevc-conformance']['areas']['hevc'],
                          ('hevc-vectors', 'profile-census (0)', 'profile-census (1)',
                           'profile-census (2)', 'profile-census (3)'))
         self.assertIn('Check complete scalar conformance output',
                       ci.PROOF_STEPS['hevc-conformance', 'hevc-vectors'])
-        source = (ROOT / '.github/workflows/hevc-conformance.yml').read_text()
         for (workflow, job), names in ci.PROOF_STEPS.items():
-            if workflow != 'hevc-conformance':
+            if workflow not in ('hevc-conformance', 'unsafe-memory'):
                 continue
+            source = (ROOT / '.github/workflows' / ci.FULL_WORKFLOWS[workflow]['file']).read_text()
             body = re.split(r'\n  \S', source.split('  ' + job + ':\n', 1)[1], maxsplit=1)[0]
             for name in names:
                 self.assertIn('- name: ' + name + '\n', body)

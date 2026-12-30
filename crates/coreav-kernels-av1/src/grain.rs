@@ -675,6 +675,16 @@ impl Synthesis<'_> {
     }
 }
 
+/// The most bytes [`film_grain`] allocates while it runs on `frame`: the
+/// grain arrays, the scaling tables, two noise stripes and three rows.
+pub fn film_grain_bytes(frame: GrainFrame) -> usize {
+    let planes = if frame.mono_chrome { 1 } else { 3 };
+    let samples = 2 * LUMA_W * LUMA_H * 3;
+    let tables = 3 * size_of::<Scaling>();
+    let row = 2 * frame.w.next_multiple_of(32).saturating_add(2);
+    samples + tables + row.saturating_mul(2 * 34 * planes + 3 * 2)
+}
+
 /// The film grain synthesis process (section 7.18.3) on the output arrays
 /// `OutY`, `OutU` and `OutV` of `frame`, which `planes` holds: one plane
 /// for a monochrome frame and three otherwise. Returns `None`, writing

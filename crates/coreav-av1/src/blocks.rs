@@ -441,11 +441,24 @@ impl FrameBlocks {
         }
     }
 
-    /// About the bytes [`FrameBlocks::new`] allocates for a frame of
-    /// `mi_rows` by `mi_cols` 4x4 blocks, each decoded as a block of its own.
-    pub(crate) fn bytes_for(mi_rows: u32, mi_cols: u32) -> u64 {
+    /// The most bytes the arrays of a frame of `hdr` take, each of its 4x4
+    /// blocks decoded as a block of its own and all of its `lr_units` loop
+    /// restoration units read, whose vectors double as they grow.
+    pub(crate) fn bytes_for(hdr: &FrameHeader, lr_units: u64) -> u64 {
+        let (rows, cols) = (u64::from(hdr.size.mi_rows), u64::from(hdr.size.mi_cols));
         let per_block = size_of::<u32>() + size_of::<ModeInfo>() + 2 + FRAME_LF_COUNT + 3;
-        u64::from(mi_rows) * u64::from(mi_cols) * per_block as u64
+        let unit = size_of::<PlacedLrUnit>();
+        let per_tile = size_of::<TileBlocks>()
+            + size_of::<ModeInfo>()
+            + 2 * size_of::<Range<usize>>()
+            + if lr_units > 0 { 4 * unit } else { 0 };
+        let (sb_rows, sb_cols) = (rows.div_ceil(16), cols.div_ceil(16));
+        rows * cols * per_block as u64
+            + u64::from(hdr.tile_info.num_tiles().max(1)) * per_tile as u64
+            + 3 * lr_units * unit as u64
+            + sb_rows * sb_cols
+            + sb_rows
+            + sb_cols
     }
 
     /// The arrays of tile `tile_num`.
@@ -562,6 +575,7 @@ pub(crate) struct LrUnit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile::tests::{Config, headers};
 
     #[test]
     fn a_block_gives_its_mode_info_to_the_positions_it_covers_in_the_tile() {
@@ -614,15 +628,38 @@ mod tests {
 
     #[test]
     fn the_budget_covers_the_arrays_of_a_frame() {
-        let t = TileBlocks::new(0..40, 0..70, (1, 1)).unwrap();
-        let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
-        let bytes = size_of_val(&t.mi[..])
-            + (t.infos.capacity() - 1) * size_of::<ModeInfo>()
-            + size_of_val(&t.delta_lf[..])
-            + t.uv_mode.len()
-            + t.inter_tx_size.len()
-            + lf_tx_size;
-        assert_eq!(FrameBlocks::bytes_for(40, 70), bytes as u64);
+        let (_, hdr) = headers(&Config {
+            width: 280,
+            height: 160,
+            subsampling: (true, true),
+            ..Config::default()
+        })
+        .unwrap();
+        let mut frame = FrameBlocks::new(&hdr, (1, 1)).unwrap();
+        assert_eq!((frame.mi_dims(), frame.tiles.len()), ((40, 70), 1));
+        for units in 0..100 {
+            let t = &frame.tiles[0];
+            let lf_tx_size: usize = t.lf_tx_size.iter().map(Vec::len).sum();
+            let arrays = size_of_val(&t.mi[..])
+                + t.infos.capacity() * size_of::<ModeInfo>()
+                + size_of_val(&t.delta_lf[..])
+                + t.uv_mode.len()
+                + t.inter_tx_size.len()
+                + lf_tx_size
+                + t.cdef_idx.len()
+                + frame.row_tile.len()
+                + frame.col_tile.len()
+                + size_of_val(&frame.tiles[..])
+                + 2 * size_of::<Range<usize>>();
+            let charged = FrameBlocks::bytes_for(&hdr, units) as usize;
+            // A vector that grows holds its old memory too, half as large.
+            let read = t.lr_units.capacity() * size_of::<PlacedLrUnit>();
+            assert!(charged - arrays >= read + read / 2, "{units}");
+            if units == 0 {
+                assert_eq!(charged, arrays);
+            }
+            frame.tiles[0].push_lr_unit(0, 0, 0, LrUnit::default());
+        }
     }
 
     /// Every block size sets `InterTxSizes` over all of its area and no more.
