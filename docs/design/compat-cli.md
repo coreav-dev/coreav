@@ -1546,8 +1546,8 @@ The clip starts at the keyframe at or before the start, as `coreav clip` does, w
 edit list that presents from the start. `ffmpeg`'s output seeking with `-c
 copy` differs: it writes no video before the next keyframe, so a range
 shorter than a GOP has no video at all (black box: `-ss 100ms -t 600ms` on
-the fixtures). It compares decode times, which B pictures put before the
-presentation times, so `-ss 0` also leaves out the first GOP of such a file.
+the fixtures). It compares decode times, so where B pictures give the
+first keyframe one below zero, `-ss 0` also leaves out the first GOP.
 The clip oracle is the bar, at its own rules.
 
 `coreav clip` starts and ends the audio with the video. `coreav ffmpeg` keeps
