@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coreav_decode::picture_pool::Pool;
-use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
+use coreav_decode::{Codec, ConfigKind, Decoder, DecoderInfo, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Orientation,
     Picture, PixelFormat, RgbLayout,
@@ -261,7 +261,7 @@ fn start_unknown(report: &Report, video: &VideoStream) -> bool {
         delay => delay.saturating_add(2),
     };
     video.container == Container::Matroska
-        && video.stream.codec == coreav_decode::Codec::H264
+        && video.stream.codec == Codec::H264
         && video.packets.len() < known_from
 }
 
@@ -286,7 +286,7 @@ fn decoded_start(report: &Report, video: &VideoStream) -> Rational {
 /// that a VP9 track in MP4 states. Each frame then lasts one frame at a rate
 /// that FFmpeg guesses.
 fn split_into_frames(video: &VideoStream) -> bool {
-    video.container != Container::Matroska && video.stream.codec == coreav_decode::Codec::Vp9
+    video.container != Container::Matroska && video.stream.codec == Codec::Vp9
 }
 
 fn reordering(stream: &Stream) -> Option<usize> {
@@ -933,7 +933,10 @@ fn decode(
     let clock = time.clock().cloned();
     #[cfg(not(feature = "transcode"))]
     let clock = None;
-    let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
+    // Conversion to RGB takes every picture's own matrix and range.
+    let to_rgb = encoder != VideoEncoder::Rawvideo || raw_rgb(command).is_some();
+    let backends =
+        crate::thumbnail::backends(this.as_deref(), threads, false, to_rgb, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
     #[cfg(feature = "transcode")]
     raise_limits(
@@ -943,14 +946,22 @@ fn decode(
     );
     let failed =
         |e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e))));
+    let open = |limits: &coreav_decode::Limits| {
+        coreav_decode::open(&video.stream, &options.policy, limits, &backends.list())
+    };
     // Before the checks, which need to know who turns the pictures. What they
     // refuse is refused also where no decoder opens.
-    let opened = coreav_decode::open(
-        &video.stream,
-        &options.policy,
-        &options.decode_limits,
-        &backends.list(),
-    );
+    #[cfg_attr(not(feature = "transcode"), allow(unused_mut))]
+    let mut opened = open(&options.decode_limits);
+    #[cfg(feature = "transcode")]
+    if let (Muxer::Image2, Ok(first)) = (command.muxer, &opened) {
+        let (info, limits) = (first.decoder.info(), &options.decode_limits);
+        let go_on = |read| time.go_on(read);
+        let raised = limits_of_larger_pictures(&video, &mut file, info, limits, go_on);
+        if let Some(limits) = raised.map_err(failed)? {
+            opened = open(&limits);
+        }
+    }
     let turns = |opened: &coreav_decode::Opened| opened.decoder.info().turns_frames();
     let coded = if opened.as_ref().is_ok_and(turns) {
         Orientation::UPRIGHT
@@ -986,6 +997,9 @@ fn decode(
             .map_err(failed)?
     };
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
+    if to_rgb {
+        decoder.follow_colors(video.stream.codec);
+    }
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -1094,7 +1108,10 @@ fn give_frames<S: Source>(
         }
         let read = video.read_packet(source, index, options.decode_limits.max_packet_bytes);
         let data = match read {
-            Ok(data) => data,
+            Ok(data) => {
+                decoder.note_color(video, source, index);
+                data
+            }
             Err(error) => {
                 unread = Some(image_error(error));
                 break;
@@ -2041,10 +2058,8 @@ impl Run<'_> {
                     _ => None,
                 });
                 let codec = self.stream.codec;
-                let jpeg = matches!(
-                    codec,
-                    coreav_decode::Codec::H264 | coreav_decode::Codec::Hevc
-                ) && color.full_range == Some(true);
+                let jpeg =
+                    matches!(codec, Codec::H264 | Codec::Hevc) && color.full_range == Some(true);
                 chroma = match location {
                     _ if jpeg => "420jpeg",
                     Some("left") => "420mpeg2",
@@ -2262,8 +2277,23 @@ impl Image {
         }
         let mut layout = RgbLayout::Rgb;
         let own = (self.picture.width(), self.picture.height());
-        let size = self.size.filter(|size| !turned_last && *size != own);
-        if let Some(((width, height), color)) = size.zip(color) {
+        let size = (self.size)
+            .map(|(width, height)| {
+                if turned_last {
+                    (height, width)
+                } else {
+                    (width, height)
+                }
+            })
+            .filter(|size| *size != own);
+        if let Some(((width, height), mut color)) = size.zip(color) {
+            // FFmpeg turns 4:2:2 first. Its chroma then has the full width.
+            let chroma = if turned_last {
+                color.chroma_location = Some(ChromaLocation::Center);
+                ChromaUpsampling::Full
+            } else {
+                ChromaUpsampling::FfmpegScaled
+            };
             self.picture = self
                 .picture
                 .resize_to_rgb_with_parallelism(
@@ -2271,7 +2301,7 @@ impl Image {
                     height,
                     Filter::Bicubic,
                     &color,
-                    ChromaUpsampling::FfmpegCompatible,
+                    chroma,
                     self.threads,
                 )
                 .map_err(frame_error)?;
@@ -2431,6 +2461,26 @@ fn raise_limits(limits: &mut coreav_decode::Limits, packets: usize, size: Option
     );
 }
 
+/// The limits for image files of a video whose later pictures are larger than
+/// the container states, if they are higher than `limits`: those that the
+/// largest size would get. A sandboxed decoder keeps its own.
+#[cfg(feature = "transcode")]
+fn limits_of_larger_pictures<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    decoder: &DecoderInfo,
+    limits: &coreav_decode::Limits,
+    go_on: impl Fn(bool) -> Result<(), coreav_decode::Error>,
+) -> Result<Option<coreav_decode::Limits>, coreav_decode::Error> {
+    if decoder.isolation != Isolation::InProcess {
+        return Ok(None);
+    }
+    let mut raised = limits.clone();
+    let largest = video.largest_size(source, go_on)?;
+    raise_limits(&mut raised, video.packets.len(), largest);
+    Ok((raised.max_decoded_bytes > limits.max_decoded_bytes).then_some(raised))
+}
+
 /// The decoder of a whole stream, which may give more than its first limit
 /// of decoded bytes only as long as it gives at most a frame a packet.
 struct Decoding {
@@ -2443,6 +2493,11 @@ struct Decoding {
     bytes: u64,
     unconditional: u64,
     format: Option<PixelFormat>,
+    /// The colours that the coded data states for the pictures shown at these
+    /// times, for a decoder that gives every frame those of the stream.
+    colors: Option<BTreeMap<i64, ColorInfo>>,
+    /// The colours stated last.
+    color: Option<ColorInfo>,
 }
 
 impl Decoding {
@@ -2455,6 +2510,31 @@ impl Decoding {
             bytes: 0,
             unconditional,
             format: None,
+            colors: None,
+            color: None,
+        }
+    }
+
+    /// Gives every frame the matrix and range that its own coded data states.
+    /// The native H.264 and HEVC decoders do so themselves.
+    fn follow_colors(&mut self, codec: Codec) {
+        let follows = matches!(codec, Codec::H264 | Codec::Hevc) && !self.inner.info().fell_back();
+        self.colors = (!follows).then(BTreeMap::new);
+    }
+
+    /// Notes the colours of the picture of packet `index`, which is about to be
+    /// decoded.
+    fn note_color<S: Source>(&mut self, video: &VideoStream, source: &mut S, index: usize) {
+        let Some((colors, packet)) = self.colors.as_mut().zip(video.packets.get(index)) else {
+            return;
+        };
+        if packet.keyframe {
+            // Decoding reports a sample that can't be read.
+            let start = video.read_start(source, index).unwrap_or_default();
+            self.color = start.color.or(self.color);
+        }
+        if let Some(color) = self.color.filter(|_| packet.presented) {
+            colors.insert(packet.pts, color);
         }
     }
 
@@ -2487,9 +2567,14 @@ impl Decoding {
     }
 
     fn receive(&mut self) -> Result<Option<Frame>, Stop> {
-        let Some(frame) = self.inner.receive_frame().map_err(decode_error)? else {
+        let Some(mut frame) = self.inner.receive_frame().map_err(decode_error)? else {
             return Ok(None);
         };
+        let stated = (self.colors.as_ref().zip(frame.pts)).and_then(|(all, pts)| all.get(&pts));
+        if let Some(color) = stated {
+            frame.color.matrix = color.matrix;
+            frame.color.full_range = color.full_range.or(frame.color.full_range);
+        }
         let (width, height, format) = (frame.width(), frame.height(), frame.format());
         // FFmpeg as the decoder names the new format but keeps writing the first.
         let changed = self.format.replace(format).is_some_and(|old| old != format);
@@ -2638,6 +2723,34 @@ mod tests {
         assert!(limits.max_decoded_bytes >= minute);
         assert_eq!(limits.max_frame_bytes, one_thumbnail.max_frame_bytes);
         assert_eq!(limits.max_pending_bytes, one_thumbnail.max_pending_bytes);
+    }
+
+    #[cfg(feature = "transcode")]
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn larger_pictures_than_the_container_states_raise_the_limits_of_an_own_decoder() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/six-images/h264.mp4");
+        let mut source = BufferedSource::new(FileSource::open(&path).unwrap());
+        let options = ThumbnailOptions::at(Rational::from_int(0));
+        let mut video = coreav_thumbnail::video_stream(&mut source, &options).unwrap();
+        // The pictures are 64x64.
+        (video.stream.width, video.stream.height) = (Some(16), Some(16));
+        let later = video.packets.last().copied().unwrap();
+        video.packets.resize(400_000, later);
+        let mut limits = options.decode_limits;
+        raise_limits(&mut limits, video.packets.len(), Some((16, 16)));
+        let mut raised = |isolation, limits: &coreav_decode::Limits| {
+            let decoder = DecoderInfo {
+                backend: coreav_decode::BackendKind::Native,
+                isolation,
+                decoder: "test".into(),
+            };
+            limits_of_larger_pictures(&video, &mut source, &decoder, limits, |_| Ok(())).unwrap()
+        };
+        let higher = raised(Isolation::InProcess, &limits).unwrap();
+        assert_eq!(higher.max_decoded_bytes, 400_000 * 64 * 64 * 6);
+        assert!(raised(Isolation::InProcess, &higher).is_none());
+        assert!(raised(Isolation::Sandboxed, &limits).is_none());
     }
 
     /// How many frames an encode at 25 fps writes for ten source frames, a gap
@@ -2794,7 +2907,7 @@ mod tests {
         )
         .unwrap();
         let original_shape = (2, 2, PixelFormat::Rgb24);
-        let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::H264);
+        let stream = coreav_decode::StreamConfig::new(Codec::H264);
         let time_base = Rational::new(1, 5).unwrap();
         let (rate, window) = (command.frames.rate.unwrap(), Window::default());
         let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
@@ -2870,7 +2983,7 @@ mod tests {
     ) -> T {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         let command = crate::ffmpeg::args::parse(&args).unwrap();
-        let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
+        let stream = coreav_decode::StreamConfig::new(Codec::Vp9);
         let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
         let rate = Rational::from_int(5);
         let mut started = false;
@@ -3290,7 +3403,7 @@ mod tests {
     fn piped<T>(args: &str, encoder: VideoEncoder, work: impl FnOnce(&mut Run<'_>) -> T) -> T {
         let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
         let command = crate::ffmpeg::args::parse(&args).unwrap();
-        let stream = coreav_decode::StreamConfig::new(coreav_decode::Codec::Vp9);
+        let stream = coreav_decode::StreamConfig::new(Codec::Vp9);
         let (time_base, window) = (Rational::new(1, 5).unwrap(), Window::default());
         let rate = Rational::from_int(5);
         let time = |start| FrameTime {
@@ -3404,7 +3517,8 @@ mod tests {
             let mut options = ThumbnailOptions::at(Rational::from_int(0));
             options.decode_limits.timeout = limit;
             let video = coreav_thumbnail::video_stream(&mut source, &options).unwrap();
-            let backends = crate::thumbnail::backends(None, 0, false, None, StrictSafe::new(false));
+            let backends =
+                crate::thumbnail::backends(None, 0, false, false, None, StrictSafe::new(false));
             let opened = coreav_decode::open(
                 &video.stream,
                 &options.policy,

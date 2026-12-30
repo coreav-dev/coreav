@@ -642,7 +642,8 @@ fixed:
       -flags unaligned -protocol_whitelist pipe -nofind_stream_info -copyts
       -f matroska -c:v <decoder> -i pipe:0
       -map 0:v:0 -fps_mode passthrough -noautoscale
-      -vf showinfo=checksum=0 -flush_packets 1 -f rawvideo pipe:1
+      -vf showinfo=checksum=0[,setparams=colorspace=bt709:range=pc]
+      -flush_packets 1 -f rawvideo pipe:1
 
 - Frames come back as raw video on standard output, in the decoder's own
   pixel format, so frames are compared with `framemd5` without a
@@ -680,6 +681,16 @@ fixed:
   do not report.
 - `-noautoscale`: frames keep their own size when a stream changes it;
   FFmpeg otherwise scales every frame to the first one's.
+- `setparams`, with `WorkerOptions::as_coded`: the samples stay as they are
+  coded where the stream changes its matrix or range. FFmpeg otherwise
+  converts later frames to the matrix and range of the first before it
+  writes them, though `showinfo` reports their own. The filter gives every
+  frame the same description after `showinfo`, so there is nothing left to
+  convert. Measured with H.264, HEVC, VP9 and AV1: `range=tv` isn't enough,
+  because 8-bit full-range H.264 and HEVC has a pixel format of its own in
+  FFmpeg. Image files and raw RGB use it, since they convert each picture
+  by its own matrix and range. Raw Y'CbCr and encodes don't: they need one
+  matrix and range for the whole output.
 - `-copyts` keeps the timestamps as written, so that each reported pts is
   the packet's own; `-flush_packets 1` writes each frame at once.
 - A `showinfo` frame number that restarts at 0 is accepted: FFmpeg

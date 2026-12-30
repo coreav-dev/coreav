@@ -74,9 +74,10 @@ pub(crate) fn applied_with_planning(
     Ok(applied_record(codec, described, keyframe, container))
 }
 
-/// The colour that decoding applies from a later sync sample on, which
-/// starts with `head` and holds the parameter set of `described`; `None`
-/// when it states none. `applied` is the stream's.
+/// The colour that decoding applies from a sync sample on, which starts with
+/// `head` and holds the parameter set of `described`; `None` when it states
+/// none. `applied` is the stream's. FFmpeg converts VP9 whose header leaves
+/// the matrix open as BT.601, also where the container states another.
 pub(crate) fn keyframe_color(
     codec: Codec,
     described: Option<coreav_isobmff::Color>,
@@ -84,7 +85,13 @@ pub(crate) fn keyframe_color(
     applied: ColorInfo,
 ) -> Option<ColorInfo> {
     let stated = match codec {
-        Codec::Vp9 => vp9(head).is_some(),
+        Codec::Vp9 => {
+            return vp9(head).map(|own| ColorInfo {
+                matrix: own.matrix,
+                full_range: own.full_range,
+                ..applied
+            });
+        }
         Codec::ProRes => prores(head).is_some(),
         _ => described.is_some(),
     };
@@ -287,6 +294,20 @@ mod tests {
         }
         let color = vp9(&bytes).expect("header");
         assert_eq!((color.matrix, color.full_range), (Some(1), Some(false)));
+        let container = ColorInfo {
+            primaries: Some(9),
+            matrix: Some(7),
+            full_range: Some(true),
+            ..ColorInfo::default()
+        };
+        let applied = |head: &[u8]| keyframe_color(Codec::Vp9, None, head, container);
+        let own = applied(&bytes).expect("header");
+        assert_eq!((own.matrix, own.full_range), (Some(1), Some(false)));
+        assert_eq!(own.primaries, Some(9));
+        // color_space 0 leaves the matrix open.
+        bytes[4] &= !0x40;
+        let open = applied(&bytes).expect("header");
+        assert_eq!((open.matrix, open.full_range), (None, Some(false)));
         assert_eq!(vp9(&[0xFF; 8]), None);
         assert_eq!(vp9(&[]), None);
     }

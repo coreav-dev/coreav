@@ -27,7 +27,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use coreav_frame::{Chroma, ChromaSiting, Filter, Picture, PixelFormat, Plane};
+use coreav_frame::{
+    Chroma, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat, Plane,
+};
 
 /// Bars, per plane: PSNR at the format's peak, and the largest difference.
 const MIN_PSNR: f64 = 50.0;
@@ -118,11 +120,26 @@ fn ffmpeg_scale(
     ow: u32,
     oh: u32,
 ) -> Vec<u8> {
+    ffmpeg_scale_to(ffmpeg, name, w, h, raw, ow, oh, name)
+}
+
+/// The same with frames of the format `to` out.
+#[allow(clippy::too_many_arguments)]
+fn ffmpeg_scale_to(
+    ffmpeg: &Path,
+    name: &str,
+    w: u32,
+    h: u32,
+    raw: Vec<u8>,
+    ow: u32,
+    oh: u32,
+    to: &str,
+) -> Vec<u8> {
     let mut child = Command::new(ffmpeg)
         .args(["-hide_banner", "-loglevel", "error", "-f", "rawvideo"])
         .args(["-pix_fmt", name, "-s", &format!("{w}x{h}"), "-i", "-"])
         .args(["-vf", &format!("scale={ow}:{oh}")])
-        .args(["-f", "rawvideo", "-pix_fmt", name, "-"])
+        .args(["-f", "rawvideo", "-pix_fmt", to, "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -279,6 +296,58 @@ fn test_pictures_match_ffmpeg_scale() {
                     &format!("{name} {w}x{h}->{ow}x{oh} picture {kind}"),
                     &ours,
                     &theirs,
+                );
+            }
+        }
+    }
+}
+
+/// `Picture::resize_to_rgb`: chroma keeps the full width at an odd output width
+/// and from 4:4:4, and half of it otherwise. Its placement is that of the
+/// plane's own grid, which only odd sizes tell from the luma grid.
+#[test]
+fn rgb_pictures_match_ffmpeg_scale() {
+    let Some(ffmpeg) = ffmpeg_or_skip("RGB pictures") else {
+        return;
+    };
+    let color = ColorInfo::default();
+    let chroma = ChromaUpsampling::FfmpegScaled;
+    for name in ["yuv420p", "yuv422p", "yuv444p"] {
+        for (w, h, ow, oh) in [
+            (352, 288, 176, 144),
+            (176, 144, 352, 288),
+            (151, 95, 77, 51),
+            (77, 51, 151, 95),
+            (151, 95, 78, 52),
+            (152, 96, 77, 51),
+            (152, 95, 78, 52),
+            (151, 96, 78, 52),
+            (77, 51, 152, 96),
+        ] {
+            let format = format(name);
+            for kind in 0..4 {
+                let src = test_picture(format, w, h, kind);
+                let theirs = ffmpeg_scale_to(&ffmpeg, name, w, h, to_raw(&src), ow, oh, "rgb24");
+                let ours = src
+                    .resize_to_rgb(ow, oh, Filter::Bicubic, &color, chroma)
+                    .unwrap();
+                let ours = to_raw(&ours);
+                assert_eq!(ours.len(), theirs.len());
+                let sum: f64 = (ours.iter().zip(&theirs))
+                    .map(|(a, b)| f64::from(a.abs_diff(*b)))
+                    .sum();
+                let mean = sum / ours.len() as f64;
+                eprintln!("{name} {w}x{h}->{ow}x{oh} picture {kind}: {mean:.3}");
+                // Two pixels that share a chroma sample are converted by FFmpeg
+                // with less precision.
+                let most = if ow % 2 != 0 || name == "yuv444p" {
+                    0.3
+                } else {
+                    1.7
+                };
+                assert!(
+                    mean < most,
+                    "{name} {w}x{h}->{ow}x{oh} picture {kind}: {mean}"
                 );
             }
         }

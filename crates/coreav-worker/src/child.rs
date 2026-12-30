@@ -709,6 +709,7 @@ fn ffmpeg_decoder(open: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors),
     let options = FfmpegOptions {
         program: program.into(),
         threads: (open.threads > 0).then_some(open.threads),
+        as_coded: open.as_coded,
     };
     let decoder = FfmpegDecoder::open(&options, &open.stream, &open.limits)?;
     let errors = decoder.errors();

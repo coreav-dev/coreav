@@ -129,6 +129,30 @@ impl VideoStream {
         Ok(false)
     }
 
+    /// The largest size, by its area, that the container, the decoder's
+    /// configuration or a sync sample states, as far as [`Self::read_start`]
+    /// reads. `go_on` is asked as in [`Self::several_sizes`].
+    pub fn largest_size<S: Source>(
+        &self,
+        source: &mut S,
+        go_on: impl Fn(bool) -> Result<(), coreav_decode::Error>,
+    ) -> Result<Option<Size>, coreav_decode::Error> {
+        let area = |&(width, height): &Size| u64::from(width) * u64::from(height);
+        let declared = self.stream.width.zip(self.stream.height);
+        let mut largest = [declared, self.configured_start().size]
+            .into_iter()
+            .flatten()
+            .max_by_key(area);
+        go_on(false)?;
+        for (index, _) in (self.packets.iter().enumerate()).filter(|(_, p)| p.keyframe) {
+            let start = self.read_start(source, index);
+            go_on(start.is_ok())?;
+            let stated = start.unwrap_or_default().size;
+            largest = largest.into_iter().chain(stated).max_by_key(area);
+        }
+        Ok(largest)
+    }
+
     fn start(&self, start: SampleStart, head: &[u8]) -> Start {
         let format = start.samples.and_then(|samples| {
             let chroma = match samples.chroma_format {
@@ -297,6 +321,51 @@ mod tests {
         let shown_at = |index: usize| pictures[index].1;
         let mut source = SliceSource::new(&file[..file.len() - missing]);
         video.coded_orientation(&mut source, 0..pictures.len(), shown_at, || true)
+    }
+
+    #[test]
+    fn the_largest_size_counts_later_keyframes_and_the_container() {
+        let sizes = [(64u16, 48u16), (320, 240), (96, 64)];
+        let (mut file, mut packets) = (Vec::new(), Vec::new());
+        for (index, (width, height)) in sizes.into_iter().enumerate() {
+            packets.push(StreamPacket {
+                offset: file.len() as u64,
+                size: 10,
+                pts: index as i64,
+                time: None,
+                dts: None,
+                duration: None,
+                keyframe: true,
+                presented: true,
+            });
+            // The start of a VP8 key frame (RFC 6386, 9.1).
+            file.extend([0x10, 0, 0, 0x9D, 1, 0x2A]);
+            file.extend([width.to_le_bytes(), height.to_le_bytes()].concat());
+        }
+        let mut stream = StreamConfig::new(Codec::Vp8);
+        (stream.width, stream.height) = (Some(64), Some(48));
+        let mut video = VideoStream {
+            container: crate::Container::Matroska,
+            stream_index: 0,
+            stream,
+            pixel_aspect: None,
+            orientation: Some(Orientation::UPRIGHT),
+            time_base: crate::Rational::from_int(1),
+            presentation: None,
+            packets,
+            warnings: Vec::new(),
+            prefix: Vec::new(),
+            in_band: crate::InBand::default(),
+        };
+        let mut source = SliceSource::new(&file);
+        let largest = video.largest_size(&mut source, |_| Ok(())).unwrap();
+        assert_eq!(largest, Some((320, 240)));
+        (video.stream.width, video.stream.height) = (Some(640), Some(360));
+        let largest = video.largest_size(&mut source, |_| Ok(())).unwrap();
+        assert_eq!(largest, Some((640, 360)));
+        let late = || Error::new(ErrorKind::Limit, "late");
+        let read = video.largest_size(&mut source, |read| if read { Err(late()) } else { Ok(()) });
+        assert!(read.is_err());
     }
 
     #[test]

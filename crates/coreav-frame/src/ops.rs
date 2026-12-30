@@ -306,13 +306,12 @@ impl Picture {
         }
         let mut out = Picture::zeroed(width, height, PixelFormat::Rgb24)?;
         let unscaled = width == self.width() && height == self.height();
-        if chroma == ChromaUpsampling::FfmpegCompatible
-            && self.unscaled_to_rgb(color, RgbLayout::Rgb, &mut out)
+        if chroma != ChromaUpsampling::Full && self.unscaled_to_rgb(color, RgbLayout::Rgb, &mut out)
         {
             return Ok(out);
         }
-        let compatible = chroma == ChromaUpsampling::FfmpegCompatible
-            && !matches!(format, PixelFormat::Gbr { .. });
+        let compatible =
+            chroma != ChromaUpsampling::Full && !matches!(format, PixelFormat::Gbr { .. });
         let siting = if compatible {
             ChromaLocation::Center
         } else {
@@ -323,8 +322,11 @@ impl Picture {
         let lw = f64::from(self.width()) / f64::from(width);
         let lh = f64::from(self.height()) / f64::from(height);
         let (dst_w, dst_h) = (to_usize(width)?, to_usize(height)?);
-        // In the FFmpeg-compatible mode chroma has half the output width.
-        let chroma_w = if compatible && !unscaled {
+        let own_grid = chroma == ChromaUpsampling::FfmpegScaled;
+        // FFmpeg shows one chroma sample on two output pixels, but not at an
+        // odd output width or from chroma of the full width.
+        let wide = own_grid && (dst_w % 2 != 0 || (sx == 0 && format.plane_count() > 1));
+        let chroma_w = if compatible && !unscaled && !wide {
             dst_w.div_ceil(2)
         } else {
             dst_w
@@ -358,6 +360,11 @@ impl Picture {
                     } else {
                         nearest_taps(dst_h, fy)?
                     },
+                )
+            } else if own_grid {
+                (
+                    ffmpeg_taps(src_w, chroma_w, filter)?,
+                    ffmpeg_taps(src_h, dst_h, filter)?,
                 )
             } else {
                 (
@@ -577,6 +584,11 @@ pub enum ChromaUpsampling {
     /// between rows, and an odd width with it also between columns.
     #[default]
     FfmpegCompatible,
+    /// The same, but closer to FFmpeg where the size changes: chroma is
+    /// placed on its plane's own grid, as [`ChromaSiting::FfmpegCompatible`]
+    /// does, which tells at odd sizes, and resampled to every output pixel at
+    /// an odd output width and from 4:4:4.
+    FfmpegScaled,
 }
 
 /// Where the chroma samples of [`Picture::resize_with`] sit.
@@ -1001,7 +1013,11 @@ mod tests {
             ] {
                 let picture = gradient(sw, sh, format);
                 for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                    for upsampling in [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible] {
+                    for upsampling in [
+                        ChromaUpsampling::Full,
+                        ChromaUpsampling::FfmpegCompatible,
+                        ChromaUpsampling::FfmpegScaled,
+                    ] {
                         let native = picture
                             .resize_to_rgb(dw, dh, filter, &ColorInfo::default(), upsampling)
                             .expect("native RGB");
@@ -1025,7 +1041,11 @@ mod tests {
             for turns in 0..4 {
                 let rotated = picture.rotate(turns).expect("rotate");
                 for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                    for upsampling in [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible] {
+                    for upsampling in [
+                        ChromaUpsampling::Full,
+                        ChromaUpsampling::FfmpegCompatible,
+                        ChromaUpsampling::FfmpegScaled,
+                    ] {
                         let native = rotated
                             .resize_to_rgb(13, 7, filter, &ColorInfo::default(), upsampling)
                             .expect("native RGB");
@@ -1065,9 +1085,11 @@ mod tests {
                         ..ColorInfo::default()
                     };
                     for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                        for upsampling in
-                            [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible]
-                        {
+                        for upsampling in [
+                            ChromaUpsampling::Full,
+                            ChromaUpsampling::FfmpegCompatible,
+                            ChromaUpsampling::FfmpegScaled,
+                        ] {
                             let native = picture
                                 .resize_to_rgb(37, 13, filter, &color, upsampling)
                                 .expect("native RGB");

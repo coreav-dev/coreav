@@ -82,6 +82,7 @@ fn decode(file: &Path, codec: Codec, kind: ConfigKind) -> (Vec<u8>, Vec<i64>) {
     let options = FfmpegOptions {
         program: ffmpeg(),
         threads: None,
+        as_coded: false,
     };
     let mut decoder = FfmpegDecoder::open(&options, &stream, &Limits::default()).expect("open");
     let mut budget = Budget::new(&Default::default());
@@ -191,6 +192,7 @@ fn ffv1_odd_dimensions_match_source_bytes() {
             let options = FfmpegOptions {
                 program: ffmpeg(),
                 threads: Some(2),
+                as_coded: false,
             };
             let mut decoder =
                 FfmpegDecoder::open(&options, &stream, &Limits::default()).expect("open");

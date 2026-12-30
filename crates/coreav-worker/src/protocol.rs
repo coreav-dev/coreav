@@ -266,6 +266,8 @@ pub struct Open {
     pub ffmpeg: Option<String>,
     /// Decoder threads; 0 for the backend's default.
     pub threads: u32,
+    /// Whether [`WorkerBackend::Ffmpeg`] keeps the samples as they are coded.
+    pub as_coded: bool,
 }
 
 /// What the parent sends.
@@ -470,6 +472,7 @@ fn encode_open(p: &mut Vec<u8>, open: &Open) {
     put_u64(p, opt(open.sandbox.open_files));
     put_bytes(p, open.ffmpeg.as_deref().unwrap_or("").as_bytes());
     put_u32(p, open.threads);
+    p.push(u8::from(open.as_coded));
 }
 
 fn decode_open(w: &mut Wire<'_>) -> Result<Open, ProtocolError> {
@@ -520,6 +523,11 @@ fn decode_open(w: &mut Wire<'_>) -> Result<Open, ProtocolError> {
     };
     let ffmpeg = String::from_utf8(w.bytes(4096)?.to_vec()).map_err(|_| ProtocolError("path"))?;
     let threads = w.u32()?;
+    let as_coded = match w.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(ProtocolError("samples as coded")),
+    };
     Ok(Open {
         backend,
         stream: StreamConfig {
@@ -534,6 +542,7 @@ fn decode_open(w: &mut Wire<'_>) -> Result<Open, ProtocolError> {
         sandbox,
         ffmpeg: (!ffmpeg.is_empty()).then_some(ffmpeg),
         threads,
+        as_coded,
     })
 }
 
@@ -821,6 +830,7 @@ mod tests {
             },
             ffmpeg: Some("/usr/bin/ffmpeg".into()),
             threads: 0,
+            as_coded: true,
         }));
         assert_eq!(round_trip_parent(&open), open);
         for m in [

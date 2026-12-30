@@ -309,7 +309,8 @@ pub fn run<S: Source>(
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
     let clock = request.time.clock().cloned();
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, clock, request.strict_safe);
+    let decoders =
+        crate::thumbnail::backends(Some(this), 0, true, false, clock, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));

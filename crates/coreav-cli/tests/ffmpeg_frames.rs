@@ -4431,11 +4431,13 @@ fn joined(f: &Fixture, name: &str, encoder: &str, parts: &[(&str, &str)]) -> Pat
     let mut list = String::new();
     for (index, (size, format)) in parts.iter().enumerate() {
         let part = format!("{index}-{name}");
+        // `testsrc2` rounds odd sizes.
         checked(
             Command::new(f.oracle.ffmpeg())
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-                .arg(format!("testsrc2=size={size}:rate=10:duration=1"))
+                .arg(format!("testsrc=size={size}:rate=10:duration=1"))
                 .args(["-pix_fmt", format, "-c:v", encoder, "-threads", "1"])
+                .args(["-x265-params", "repeat-headers=1"])
                 .arg(f.dir.join(&part)),
         );
         list += &format!("file '{part}'\n");
@@ -4473,18 +4475,37 @@ fn images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does() {
             &[("96x64", "gray"), ("64x48", "gray")],
         ),
     ];
-    let turned = f.dir.join("turned.mp4");
-    checked(
-        Command::new(f.oracle.ffmpeg())
-            .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
-            .arg(&inputs[0])
-            .args(["-c", "copy"])
-            .arg(&turned),
-    );
-    inputs.push(turned);
+    let turned = |input: &Path, name: &str| {
+        let output = f.dir.join(name);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-display_rotation", "90", "-i"])
+                .arg(input)
+                .args(["-c", "copy"])
+                .arg(&output),
+        );
+        output
+    };
+    inputs.push(turned(&inputs[0], "turned.mp4"));
     if cfg!(any(feature = "native-vp9", feature = "libvpx")) {
-        let odd = [("65x49", yuv), ("97x63", yuv)];
-        inputs.push(joined(&f, "odd.webm", "libvpx-vp9", &odd));
+        for (name, sizes, format) in [
+            ("odd.webm", ["65x49", "97x63"], yuv),
+            ("odd-first.webm", ["65x49", "96x64"], yuv),
+            ("odd-later.webm", ["64x48", "97x63"], yuv),
+            ("full.webm", ["96x64", "64x48"], "yuv444p"),
+        ] {
+            // The native decoder takes 4:2:0 only, and comes first.
+            if format != yuv && cfg!(feature = "native-vp9") {
+                continue;
+            }
+            let parts = sizes.map(|size| (size, format));
+            inputs.push(joined(&f, name, "libvpx-vp9", &parts));
+        }
+        if !cfg!(feature = "native-vp9") {
+            let parts = ["64x48", "96x64"].map(|size| (size, "yuv422p"));
+            let upright = joined(&f, "half.mp4", "libvpx-vp9", &parts);
+            inputs.push(turned(&upright, "half-turned.mp4"));
+        }
     }
     for input in &inputs {
         for (before, after) in [
@@ -4561,7 +4582,163 @@ fn images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does() {
                     let sum: u64 = (ours.iter().zip(theirs))
                         .map(|(a, b)| u64::from(a.abs_diff(*b)))
                         .sum();
-                    assert!(sum < 2 * image as u64, "{label}: {sum} in {image}");
+                    assert!(2 * sum < 3 * image as u64, "{label}: {sum} in {image}");
+                }
+            }
+        }
+    }
+}
+
+/// Grey pictures stay grey in PNG files, also scaled ones.
+#[cfg(feature = "ffmpeg-fallback")]
+#[test]
+fn grey_images_are_scaled_whichever_decoder_runs() {
+    let Some(f) = fixture("image-greys") else {
+        return;
+    };
+    let grey = |size| (size, "gray");
+    for (name, sizes) in [
+        ("grows.mkv", ["64x48", "96x64"]),
+        ("shrinks.mkv", ["320x240", "96x64"]),
+    ] {
+        let input = joined(&f, name, "libx265", &sizes.map(grey));
+        let images = |program: &mut Command, prefix: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&input)
+                    .arg(f.dir.join(format!("{prefix}-%03d.png")))
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+            // Decoding the files together would scale them to the first size.
+            let last = f.fields(&format!("{prefix}-020.png"))["streams"][0].clone();
+            assert_eq!(last["pix_fmt"], "gray", "{name} {prefix}");
+            let size = format!("{}x{}", last["width"], last["height"]);
+            assert_eq!(size, sizes[0], "{name} {prefix}");
+            f.decode(&format!("{prefix}-%03d.png"), "gray")
+        };
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        let ours = images(own.arg("ffmpeg"), "ours");
+        let theirs = images(&mut Command::new(f.oracle.ffmpeg()), "theirs");
+        assert_eq!(ours.len(), theirs.len(), "{name}");
+        let most = ours.iter().zip(&theirs).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most <= Some(2), "{name}: {most:?}");
+    }
+}
+
+/// FFmpeg converts every picture to RGB by the matrix and range that its own
+/// coded data states, whatever the container says.
+#[test]
+fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
+    let Some(f) = fixture("image-colours") else {
+        return;
+    };
+    let mut codecs = vec![("libx264", "h264_metadata", "mp4")];
+    // FFmpeg joins HEVC in MP4 under the first part's parameter sets.
+    if cfg!(any(feature = "native-hevc", feature = "ffmpeg-fallback")) {
+        codecs.push(("libx265", "hevc_metadata", "mkv"));
+    }
+    if cfg!(any(
+        feature = "native-vp9",
+        feature = "libvpx",
+        feature = "ffmpeg-fallback"
+    )) {
+        codecs.push(("libvpx-vp9", "vp9_metadata", "mkv"));
+    }
+    if cfg!(any(
+        feature = "native-av1",
+        feature = "dav1d",
+        feature = "ffmpeg-fallback"
+    )) {
+        codecs.push(("libsvtav1", "av1_metadata", "mkv"));
+    }
+    // Matrix coefficients and full range. FFmpeg names the matrices of VP9.
+    let orders = [
+        [(1, 0), (6, 0), (1, 1)],
+        [(1, 0), (2, 0), (1, 0)],
+        [(6, 1), (1, 0), (6, 0)],
+    ];
+    for (encoder, filter, extension) in codecs {
+        for (order, colours) in orders.iter().enumerate() {
+            for sizes in [["64x48"; 3], ["64x48", "96x64", "64x48"]] {
+                let label = format!("{encoder}-{order}-{}", sizes[1]);
+                let mut list = String::new();
+                for (part, ((matrix, full), size)) in colours.iter().zip(sizes).enumerate() {
+                    let range = ["tv", "pc"][*full];
+                    let stated = match filter {
+                        "vp9_metadata" => {
+                            let name = ["", "bt709", "unknown", "", "", "", "bt601"][*matrix];
+                            format!("color_space={name}:color_range={range}")
+                        }
+                        "av1_metadata" => {
+                            format!("matrix_coefficients={matrix}:color_range={range}")
+                        }
+                        _ => format!("matrix_coefficients={matrix}:video_full_range_flag={full}"),
+                    };
+                    let name = format!("{part}-{label}.mkv");
+                    checked(
+                        Command::new(f.oracle.ffmpeg())
+                            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                            .arg(format!("testsrc2=size={size}:rate=10:duration=0.3"))
+                            // Without a delay in the decoder, in which FFmpeg gives a
+                            // picture that states no matrix that of the next part.
+                            .args(["-pix_fmt", "yuv420p", "-c:v", encoder, "-bf", "0"])
+                            .args(["-x265-params", "repeat-headers=1"])
+                            .args(["-threads", "1", "-bsf:v", &format!("{filter}={stated}")])
+                            .arg(f.dir.join(&name)),
+                    );
+                    list += &format!("file '{name}'\n");
+                }
+                std::fs::write(f.dir.join("list"), list).unwrap();
+                let input = f.dir.join(format!("{label}.{extension}"));
+                checked(
+                    Command::new(f.oracle.ffmpeg())
+                        .args(["-v", "error", "-y", "-f", "concat", "-i"])
+                        .arg(f.dir.join("list"))
+                        .args(["-c", "copy", "-colorspace", "smpte240m"])
+                        .arg(&input),
+                );
+                let convert = |program: &mut Command, output: &str, raw: bool| {
+                    let options = ["-pix_fmt", "rgb24", "-f", "rawvideo"];
+                    checked(
+                        program
+                            .args(["-v", "error", "-y", "-i"])
+                            .arg(&input)
+                            .args(options.iter().filter(|_| raw))
+                            .arg(f.dir.join(output))
+                            .env_remove("COREAV_STRICT_SAFE")
+                            .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                            .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+                    );
+                };
+                let own = || {
+                    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+                    own.arg("ffmpeg");
+                    own
+                };
+                convert(&mut own(), "%03d.png", false);
+                let mut all = vec![("images", f.decode("%03d.png", "rgb24"))];
+                // Raw video of several sizes isn't native.
+                if sizes[0] == sizes[1] {
+                    convert(&mut own(), "ours.rgb", true);
+                    all.push(("raw", std::fs::read(f.dir.join("ours.rgb")).unwrap()));
+                }
+                convert(&mut Command::new(f.oracle.ffmpeg()), "theirs.rgb", true);
+                let theirs = std::fs::read(f.dir.join("theirs.rgb")).unwrap();
+                let image = 64 * 48 * 3;
+                assert_eq!(theirs.len(), 9 * image, "{label}");
+                for (kind, ours) in all {
+                    assert_eq!(ours.len(), theirs.len(), "{label} {kind}");
+                    let pairs = ours.chunks(image).zip(theirs.chunks(image));
+                    for (index, (ours, theirs)) in pairs.enumerate() {
+                        let sum: u64 = (ours.iter().zip(theirs))
+                            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                            .sum();
+                        let near = 2 * sum < 3 * image as u64;
+                        assert!(near, "{label} {kind} {index}: {sum} in {image}");
+                    }
                 }
             }
         }
