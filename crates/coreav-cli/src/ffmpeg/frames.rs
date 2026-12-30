@@ -2597,7 +2597,7 @@ struct Decoding {
     color: ColorInfo,
     /// The packet that FFmpeg starts to decode at, where no other has stated any.
     first: usize,
-    /// The decoder states what the parameter sets of each picture do.
+    /// Every H.264 decoder states what the parameter sets of a picture do.
     states: bool,
 }
 
@@ -2624,7 +2624,7 @@ impl Decoding {
         self.colors = Some(BTreeMap::new());
         self.color = video.initial_color();
         self.first = first;
-        self.states = video.stream.codec == Codec::H264 && !self.inner.info().fell_back();
+        self.states = video.stream.codec == Codec::H264;
     }
 
     /// Notes the colours of the picture of packet `index`, which is about to be
@@ -3639,7 +3639,10 @@ mod tests {
                 .ok()
                 .map(|picture| Frame {
                     pts: Some(0),
-                    color: ColorInfo::default(),
+                    color: ColorInfo {
+                        matrix: Some(1),
+                        ..ColorInfo::default()
+                    },
                     pixels: picture.into(),
                 }))
         }
@@ -3660,6 +3663,24 @@ mod tests {
             decoder: "endless".to_owned(),
         };
         Decoding::new(Box::new(Endless(info)), packets, 5 * 24)
+    }
+
+    /// The parameter sets of a picture can lie where the start of its keyframe
+    /// isn't read.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn colours_that_a_decoder_states_come_before_those_read_from_the_file() {
+        let of = |matrix, range| ColorInfo {
+            matrix: Some(matrix),
+            full_range: Some(range),
+            ..ColorInfo::default()
+        };
+        for (states, expected) in [(true, of(1, true)), (false, of(6, true))] {
+            let mut decoder = endless(Isolation::InProcess, 1);
+            decoder.colors = Some(BTreeMap::from([(0, of(6, true))]));
+            decoder.states = states;
+            assert_eq!(decoder.receive().unwrap().unwrap().color, expected);
+        }
     }
 
     /// Keeps what each [`Decoder::hold`] returned.

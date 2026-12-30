@@ -4743,16 +4743,22 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
     // Matrix coefficients and full range, or no description of them. FFmpeg
     // names the matrices of VP9.
     let orders = [
-        [Some((1, 0)), Some((6, 0)), Some((1, 1))],
-        [Some((1, 0)), Some((2, 0)), Some((1, 0))],
-        [Some((6, 1)), Some((1, 0)), Some((6, 0))],
-        [Some((6, 0)), Some((1, 0)), None],
-        [None, Some((1, 0)), None],
+        vec![Some((1, 0)), Some((6, 0)), Some((1, 1))],
+        vec![Some((1, 0)), Some((2, 0)), Some((1, 0))],
+        vec![Some((6, 1)), Some((1, 0)), Some((6, 0))],
+        vec![Some((6, 0)), Some((1, 0)), None],
+        vec![None, Some((1, 0)), None],
+        vec![Some((1, 0)), None, Some((6, 0))],
+        // Only the container has the parameter sets of H.264 and HEVC.
+        vec![Some((1, 0))],
     ];
     for (encoder, filter, extension) in codecs {
         for (order, colours) in orders.iter().enumerate() {
             for sizes in [["64x48"; 3], ["64x48", "96x64", "64x48"]] {
                 let label = format!("{encoder}-{order}-{}", sizes[1]);
+                let single = colours.len() == 1;
+                let extension = if single { "mp4" } else { extension };
+                let repeats = format!("repeat-headers={}", u8::from(!single));
                 let mut list = String::new();
                 for (part, (colour, size)) in colours.iter().zip(sizes).enumerate() {
                     let stated = colour.map(|(matrix, full): (usize, usize)| {
@@ -4779,9 +4785,8 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                             // Without a delay in the decoder, in which FFmpeg gives a
                             // picture that states no matrix that of the next part.
                             .args(["-pix_fmt", "yuv420p", "-c:v", encoder, "-bf", "0"])
-                            // The second keyframe can come without parameter sets.
                             .args(["-g", "2"])
-                            .args(["-x265-params", "repeat-headers=1"])
+                            .args(["-x265-params", &repeats])
                             .args(["-threads", "1", "-bsf:v"])
                             .arg(stated.as_deref().unwrap_or("null"))
                             .arg(f.dir.join(&name)),
@@ -4819,15 +4824,15 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                 let rgb = ["-pix_fmt", "rgb24", "-f", "rawvideo"];
                 let same_size = sizes[0] == sizes[1];
                 // What came before the keyframe that a seek starts at doesn't count.
-                for (seek, count) in [("0", 9), ("0.6", 3)] {
-                    if count < 9 && !same_size {
+                for (seek, count) in [("0", 3 * colours.len()), ("0.6", 3)] {
+                    if seek != "0" && (single || !same_size) {
                         continue;
                     }
                     let names = format!("{count}-%03d.png");
                     convert(&mut own(), seek, &[], &names);
                     let mut all = vec![("images", f.decode(&names, "rgb24"))];
                     // Raw video of several sizes isn't native.
-                    if count == 9 && same_size {
+                    if seek == "0" && same_size {
                         convert(&mut own(), seek, &rgb, "ours.rgb");
                         all.push(("raw", std::fs::read(f.dir.join("ours.rgb")).unwrap()));
                     }
