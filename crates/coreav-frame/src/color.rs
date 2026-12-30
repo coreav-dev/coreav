@@ -239,10 +239,10 @@ pub(crate) struct Lookup {
     red: [u16; 256],
     green: [[i64; 256]; 2],
     blue: [u16; 256],
-    /// What a row's chroma samples add to red, green and blue.
-    samples: [Vec<u16>; 3],
+    /// What a span's chroma samples add to red, green and blue.
+    samples: [[u16; SPAN / 2]; 3],
     /// The same, a value per pixel.
-    pixels: [Vec<u16>; 3],
+    pixels: [[u16; SPAN]; 3],
 }
 
 /// Limited-range luma steps by 255/219 = 85/73 of a level and full-range luma
@@ -261,10 +261,12 @@ const UNIT: u32 = 32;
 const NEAR: f64 = 1024.0;
 /// Pixels converted at a time.
 const BLOCK: usize = 128;
+/// The most pixels of a row that [`Lookup`] takes at once, so that what it
+/// holds doesn't grow with the picture.
+pub(crate) const SPAN: usize = 8 * BLOCK;
 
 impl Lookup {
-    /// For rows of `width` pixels.
-    pub(crate) fn new(matrix: Matrix, levels: Levels, width: usize) -> Option<Self> {
+    pub(crate) fn new(matrix: Matrix, levels: Levels) -> Option<Self> {
         let Matrix::Kr {
             cr_r,
             cb_g,
@@ -296,23 +298,22 @@ impl Lookup {
             red: table(cr_r, first).map(whole_parts),
             green: [table(-cb_g, first), table(-cr_g, 0.0)],
             blue: table(cb_b, first).map(whole_parts),
-            samples: [(); 3].map(|()| vec![0; width]),
-            pixels: [(); 3].map(|()| vec![0; width]),
+            samples: [[0; SPAN / 2]; 3],
+            pixels: [[0; SPAN]; 3],
         })
     }
 
-    /// Takes the chroma of the rows that follow, a sample per `step` pixels (1
-    /// or 2).
+    /// Takes the chroma of the spans that follow, a sample per `step` pixels
+    /// (1 or 2).
     pub(crate) fn chroma(&mut self, cb: &[u8], cr: &[u8], step: usize) {
         fn of<T: Copy + Default>(table: &[T; 256], sample: u8) -> T {
             table.get(usize::from(sample)).copied().unwrap_or_default()
         }
-        let to = if step == 2 {
-            &mut self.samples
+        let [red, green, blue] = if step == 2 {
+            self.samples.each_mut().map(<[u16; SPAN / 2]>::as_mut_slice)
         } else {
-            &mut self.pixels
+            self.pixels.each_mut().map(<[u16; SPAN]>::as_mut_slice)
         };
-        let [red, green, blue] = to;
         let [green_cb, green_cr] = &self.green;
         let samples = (red.iter_mut().zip(green).zip(blue)).zip(cb.iter().zip(cr));
         for (((red, green), blue), (cb, cr)) in samples {
@@ -322,21 +323,15 @@ impl Lookup {
         }
         if step == 2 {
             for (pixels, samples) in self.pixels.iter_mut().zip(&self.samples) {
-                let mut pairs = pixels.chunks_exact_mut(2);
-                let mut samples = samples.iter();
-                for (pair, sample) in (&mut pairs).zip(&mut samples) {
+                let samples = samples.iter().take(cb.len());
+                for (pair, sample) in pixels.chunks_exact_mut(2).zip(samples) {
                     pair.fill(*sample);
-                }
-                if let (Some(last), Some(sample)) =
-                    (pairs.into_remainder().first_mut(), samples.next())
-                {
-                    *last = *sample;
                 }
             }
         }
     }
 
-    /// Converts a row of luma, with the chroma taken last.
+    /// Converts a span of luma, with the chroma taken last.
     pub(crate) fn row(&self, luma: &[u8], blue_first: bool, out: &mut [u8]) {
         let [red, green, blue] = &self.pixels;
         let [first, last] = if blue_first { [blue, red] } else { [red, blue] };
@@ -517,7 +512,7 @@ mod tests {
         let luma: Vec<f32> = samples.iter().copied().map(f32::from).collect();
         for ((code, kr, kb), full) in MATRICES.into_iter().flat_map(|m| [(m, false), (m, true)]) {
             let (matrix, levels) = (Matrix::from_code(Some(code)), Levels::new(8, full));
-            let mut lookup = Lookup::new(matrix, levels, 256).unwrap();
+            let mut lookup = Lookup::new(matrix, levels).unwrap();
             for (cb, cr) in (0..=255u8).flat_map(|cb| (0..=255u8).map(move |cr| (cb, cr))) {
                 let mut row = [0u8; 768];
                 let chroma = (&[f64::from(cb); 256], &[f64::from(cr); 256]);
@@ -542,10 +537,12 @@ mod tests {
         let (matrix, levels) = (Matrix::from_code(None), Levels::new(8, false));
         for chroma in [Chroma::Mono, Chroma::Cs420, Chroma::Cs422, Chroma::Cs444] {
             let format = PixelFormat::Yuv { chroma, depth: 8 };
-            for width in 1..=2 * BLOCK as u32 + 3 {
+            let spans = SPAN as u32 - 1..=SPAN as u32 + 2;
+            for width in (1..=2 * BLOCK as u32 + 3).chain(spans) {
                 let planes = (0..format.plane_count()).map(|plane| {
                     let (w, h) = format.plane_size(plane, width, 4).unwrap();
-                    let samples = (0..w * h).map(|n| (n * [37, 91, 53][plane] + width) as u8);
+                    let samples =
+                        (0..w * h).map(|n| (n * [37, 91, 53][plane] + n / 256 * 29 + width) as u8);
                     Plane::new(samples.collect(), w as usize)
                 });
                 let picture = Picture::new(width, 4, format, planes.collect()).unwrap();
