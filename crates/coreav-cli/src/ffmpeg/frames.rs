@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use coreav_decode::picture_pool::Pool;
-use coreav_decode::{Codec, ConfigKind, Decoder, DecoderInfo, Frame, Isolation, Packet};
+use coreav_decode::{Codec, ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
     Chroma, ChromaLocation, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Orientation,
     Picture, PixelFormat, RgbLayout,
@@ -2468,7 +2468,7 @@ fn raise_limits(limits: &mut coreav_decode::Limits, packets: usize, size: Option
 fn limits_of_larger_pictures<S: Source>(
     video: &VideoStream,
     source: &mut S,
-    decoder: &DecoderInfo,
+    decoder: &coreav_decode::DecoderInfo,
     limits: &coreav_decode::Limits,
     go_on: impl Fn(bool) -> Result<(), coreav_decode::Error>,
 ) -> Result<Option<coreav_decode::Limits>, coreav_decode::Error> {
@@ -2740,7 +2740,7 @@ mod tests {
         let mut limits = options.decode_limits;
         raise_limits(&mut limits, video.packets.len(), Some((16, 16)));
         let mut raised = |isolation, limits: &coreav_decode::Limits| {
-            let decoder = DecoderInfo {
+            let decoder = coreav_decode::DecoderInfo {
                 backend: coreav_decode::BackendKind::Native,
                 isolation,
                 decoder: "test".into(),
