@@ -56,6 +56,11 @@ impl<J: Send + 'static, R: Send + 'static> InOrder<J, R> {
             && (self.waiting.len() > self.most || self.bytes.saturating_add(bytes) > self.budget)
     }
 
+    /// Whether as many jobs wait as there are threads.
+    pub(super) fn busy(&self) -> bool {
+        self.most > 0 && self.waiting.len() >= self.most
+    }
+
     /// Whether jobs run on the caller's own thread.
     pub(super) fn runs_here(&self) -> bool {
         self.most == 0

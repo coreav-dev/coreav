@@ -38,6 +38,7 @@ impl Clock {
 pub(super) struct Writer<O, T, E> {
     work: fn(&mut O, T) -> Result<(), E>,
     apart: bool,
+    ahead: bool,
     /// `None` while the thread has it.
     output: Option<O>,
     thread: Option<JoinHandle<()>>,
@@ -55,6 +56,8 @@ struct State<O, T, E> {
     /// Here for the thread when it starts, and for the caller when it ends.
     output: Option<O>,
     next: Option<T>,
+    /// The thread writes an item.
+    busy: bool,
     /// No item comes after `next`.
     ended: bool,
     /// The thread takes no more items.
@@ -83,6 +86,8 @@ impl<O, T, E> Shared<O, T, E> {
                 break;
             };
             error = work(&mut output, item).err();
+            self.lock().busy = false;
+            self.changed.notify_all();
         }
         let mut state = self.lock();
         state.output = Some(output);
@@ -94,6 +99,7 @@ impl<O, T, E> Shared<O, T, E> {
         let mut state = self.lock();
         loop {
             if let Some(item) = state.next.take() {
+                state.busy = true;
                 self.changed.notify_all();
                 return Some(item);
             }
@@ -102,6 +108,12 @@ impl<O, T, E> Shared<O, T, E> {
             }
             state = self.wait(state);
         }
+    }
+}
+
+impl<O, T, E> State<O, T, E> {
+    fn has_room(&self, ahead: bool) -> bool {
+        self.stopped || self.next.is_none() && (ahead || !self.busy)
     }
 }
 
@@ -119,8 +131,7 @@ impl<O, T, E> Drop for Stopped<'_, O, T, E> {
 impl<O, T, E> Writer<O, T, E> {
     /// Whether the caller waits for nothing when it gives an item.
     pub(super) fn has_room(&self) -> bool {
-        let state = self.shared.lock();
-        self.thread.is_none() || state.next.is_none() || state.stopped
+        self.thread.is_none() || self.shared.lock().has_room(self.ahead)
     }
 
     /// The output, unless the thread has it: before the first item and after
@@ -169,17 +180,20 @@ impl<O, T, E> Writer<O, T, E> {
 }
 
 impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
-    /// Writes with `work`, on a thread if `apart` and one can start. `clock`
-    /// is the one `work` uses.
+    /// Writes with `work`, on a thread if `apart` and one can start. With
+    /// `ahead` it keeps an item that waits while another is written. `clock` is
+    /// the one `work` uses.
     pub(super) fn new(
         output: O,
         work: fn(&mut O, T) -> Result<(), E>,
         apart: bool,
+        ahead: bool,
         clock: Arc<Clock>,
     ) -> Self {
         let state = State {
             output: None,
             next: None,
+            busy: false,
             ended: false,
             stopped: false,
             error: None,
@@ -187,6 +201,7 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
         Self {
             work,
             apart,
+            ahead,
             output: Some(output),
             thread: None,
             shared: Arc::new(Shared {
@@ -198,8 +213,8 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
         }
     }
 
-    /// Writes `item`, or leaves it to the thread once that has begun with the
-    /// item before. The error may be that of an earlier item.
+    /// Writes `item`, or leaves it to the thread once there is room. The error
+    /// may be that of an earlier item.
     pub(super) fn give(&mut self, item: T) -> Result<(), E> {
         if self.apart {
             self.start();
@@ -212,8 +227,8 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
         }
         let shared = Arc::clone(&self.shared);
         let mut state = shared.lock();
-        if state.next.is_some() {
-            while state.next.is_some() && !state.stopped {
+        if !state.has_room(self.ahead) {
+            while !state.has_room(self.ahead) {
                 state = shared.wait(state);
             }
             self.count_from(before);
@@ -295,7 +310,7 @@ mod tests {
             go: gone,
             clock: Arc::clone(&clock),
         };
-        (Writer::new(output, write, apart, clock), began, go)
+        (Writer::new(output, write, apart, true, clock), began, go)
     }
 
     fn numbers(writer: &mut Numbers) -> Vec<u32> {
@@ -348,6 +363,22 @@ mod tests {
     }
 
     #[test]
+    fn without_an_item_ahead_the_caller_waits_for_the_one_written() {
+        let (mut writer, began, go) = slow(true);
+        writer.ahead = false;
+        assert!(writer.has_room());
+        assert_eq!(writer.give(1), Ok(()));
+        assert_eq!(began.recv(), Ok(1));
+        assert!(!writer.has_room());
+        go.send(()).unwrap();
+        assert_eq!(writer.give(2), Ok(()));
+        assert_eq!(began.recv(), Ok(2));
+        go.send(()).unwrap();
+        assert_eq!(writer.settle(), Ok(()));
+        assert_eq!(numbers(&mut writer), [1, 2]);
+    }
+
+    #[test]
     fn the_first_error_ends_the_writing() {
         for apart in [false, true] {
             let (mut writer, _began, go) = slow(apart);
@@ -395,7 +426,7 @@ mod tests {
     fn a_panic_in_the_thread_is_the_callers() {
         let clock = Arc::new(Clock::default());
         let broken = |_: &mut (), _: u32| -> Result<(), u32> { panic!("the output broke") };
-        let mut writer = Writer::new((), broken, true, clock);
+        let mut writer = Writer::new((), broken, true, true, clock);
         for _ in 0..3 {
             let _ = writer.give(1);
         }

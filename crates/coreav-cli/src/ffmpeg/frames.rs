@@ -989,6 +989,7 @@ fn decode(
     {
         output.capture = capture.map(super::image_capture::Recorder::new);
     }
+    let threads = image_threads(command, encoder, capture.is_some());
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -1007,14 +1008,14 @@ fn decode(
         choice,
         rate,
         last: None,
-        images: InOrder::new(
-            Image::encoded,
-            image_threads(command, encoder, capture.is_some()),
-            WAITING_IMAGES,
-        ),
+        images: InOrder::new(Image::encoded, threads, WAITING_IMAGES),
         pictures: Arc::default(),
         times: VecDeque::new(),
-        output: writer(output, writes_apart(command, capture.is_some())),
+        output: writer(
+            output,
+            writes_apart(command, threads, capture.is_some()),
+            threads > 0,
+        ),
         shape: None,
         input_shape: None,
     };
@@ -1685,7 +1686,8 @@ impl Run<'_> {
                     );
                     self.pictures.pending(0);
                 }
-                while self.images.full(bytes) {
+                // An image that waits for the output counts as one of those.
+                while self.images.full(bytes) || self.images.busy() && !self.output.has_room() {
                     self.write_first(true)?;
                 }
                 self.images.give(image, bytes);
@@ -2070,10 +2072,12 @@ fn image_threads(command: &Command, encoder: VideoEncoder, captured: bool) -> us
 }
 
 /// Whether a thread of its own writes the images: not when there is one image or
-/// one thread for all the work.
-fn writes_apart(command: &Command, captured: bool) -> bool {
+/// one thread for all the work. Pictures written as decoded leave the decoder
+/// too little time to gain from it on two CPUs.
+fn writes_apart(command: &Command, image_threads: usize, captured: bool) -> bool {
     let one = captured || command.frames.limit == Some(1) || one_thread(command);
-    !one && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1)
+    let busy = if image_threads == 0 { 2 } else { 1 };
+    !one && std::thread::available_parallelism().is_ok_and(|n| n.get() > busy)
 }
 
 fn one_thread(command: &Command) -> bool {
@@ -2375,9 +2379,9 @@ impl Output {
     }
 }
 
-fn writer(output: Output, apart: bool) -> Writer<Output, Repeated, Stop> {
+fn writer(output: Output, apart: bool, ahead: bool) -> Writer<Output, Repeated, Stop> {
     let clock = Arc::clone(&output.clock);
-    Writer::new(output, Output::write, apart, clock)
+    Writer::new(output, Output::write, apart, ahead, clock)
 }
 
 struct Continuous {
@@ -2786,7 +2790,7 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            output: writer(Output::new(&command, &Arc::default()), false),
+            output: writer(Output::new(&command, &Arc::default()), false, false),
             shape: Some(original_shape),
             input_shape: Some(original_shape),
         };
@@ -2842,7 +2846,7 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            output: writer(Output::new(&command, &Arc::default()), false),
+            output: writer(Output::new(&command, &Arc::default()), false, false),
             shape: None,
             input_shape: None,
         };
@@ -2909,7 +2913,7 @@ mod tests {
             run.images = InOrder::new(slow, 1, u64::MAX);
             let mut output = Output::new(run.command, &Arc::default());
             output.continuous = Some(to_reader(std::io::sink()));
-            run.output = writer(output, apart);
+            run.output = writer(output, apart, true);
             assert!(give(run, Some(1)).is_ok());
             assert_eq!(run.output.output().unwrap().count, 0);
             assert!(matches!(give(run, Some(3)), Err(Stop::Failed(_))));
@@ -2946,7 +2950,7 @@ mod tests {
                 run.images = InOrder::new(slow, 3, u64::MAX);
                 let mut output = Output::new(run.command, &Arc::default());
                 output.continuous = Some(to_reader(FailsOnce(false)));
-                run.output = writer(output, apart);
+                run.output = writer(output, apart, true);
                 let given = (0..8).try_for_each(|pts| {
                     run.last = Some(Last::Decoded(picture(pts, PixelFormat::Rgb24)));
                     let given = run.write_last(1);
@@ -2972,17 +2976,17 @@ mod tests {
             let colours = format!("-i in.mp4 -threads {asked} -f rawvideo -pix_fmt bgr24 -");
             assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
         }
-        let several = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
-        for (args, captured, apart) in [
-            ("-i in.mp4 -f rawvideo -", false, several),
-            ("-i in.mp4 -threads 2 %d.bmp", false, several),
-            ("-i in.mp4 -threads 1 -f rawvideo -", false, false),
-            ("-i in.mp4 -frames:v 1 %d.bmp", false, false),
-            ("-i in.mp4 %d.bmp", true, false),
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        for (args, threads, captured, apart) in [
+            ("-i in.mp4 -f rawvideo -", 0, false, cpus > 2),
+            ("-i in.mp4 -threads 2 %d.bmp", 2, false, cpus > 1),
+            ("-i in.mp4 -threads 1 -f rawvideo -", 0, false, false),
+            ("-i in.mp4 -frames:v 1 %d.bmp", 0, false, false),
+            ("-i in.mp4 %d.bmp", 0, true, false),
         ] {
             let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
             let command = crate::ffmpeg::args::parse(&words).unwrap();
-            assert_eq!(writes_apart(&command, captured), apart, "{args}");
+            assert_eq!(writes_apart(&command, threads, captured), apart, "{args}");
         }
         let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
         assert_eq!(threads(one, VideoEncoder::Png), 0);
@@ -3293,7 +3297,7 @@ mod tests {
             images: InOrder::new(Image::encoded, 0, 0),
             pictures: Arc::default(),
             times: VecDeque::new(),
-            output: writer(output, false),
+            output: writer(output, false, false),
             shape: None,
             input_shape: None,
         };
@@ -3383,7 +3387,7 @@ mod tests {
                 let mut output = Output::new(run.command, &Arc::default());
                 output.held = vec![0; HELD_IMAGES];
                 output.continuous = Some(to_reader(SlowReader(Duration::from_millis(300))));
-                run.output = writer(output, apart);
+                run.output = writer(output, apart, true);
                 let shown: BTreeSet<_> = video.packets.iter().map(|p| p.pts).collect();
                 run.choice.times = (0..)
                     .zip(shown)
@@ -3538,40 +3542,45 @@ mod tests {
     #[allow(clippy::unwrap_used)]
     #[test]
     fn a_write_moves_the_decoders_deadline_only_while_it_holds_up_the_decoder() {
-        let (sender, times) = std::sync::mpsc::channel();
-        let mut decoder = endless(Isolation::InProcess, 4);
-        let info = decoder.inner.info().clone();
-        decoder.inner = Box::new(Held(Endless(info), sender));
-        piped("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo, |run| {
-            let mut output = Output::new(run.command, &Arc::default());
-            output.continuous = Some(to_reader(SlowReader(SLOW)));
-            run.output = writer(output, true);
-            let time = run.choice.times[&1].clone();
-            run.choice.times = (0..)
-                .zip(0..3)
-                .map(|(start, pts)| {
-                    let mut time = time.clone();
-                    time.iter_mut().for_each(|time| time.start = start);
-                    (pts, time)
-                })
-                .collect();
-            let began = Instant::now();
-            for pts in 0..3 {
-                let given = decoder.give(run, picture(pts, PixelFormat::Rgb24));
-                assert!(given.is_ok());
-            }
-            let gave = began.elapsed();
-            assert!(run.finish().is_ok());
-            assert_eq!(run.output.output().unwrap().count, 3);
-            assert!(began.elapsed() >= SLOW * 3);
-            drop(decoder);
-            let times: Vec<_> = times.iter().collect();
-            assert!(
-                matches!(times[..], [first, second, third]
-                    if first.is_zero() && second < third && third <= gave),
-                "{times:?} of {gave:?}"
-            );
-        });
+        for ahead in [false, true] {
+            let (sender, times) = std::sync::mpsc::channel();
+            let mut decoder = endless(Isolation::InProcess, 4);
+            let info = decoder.inner.info().clone();
+            decoder.inner = Box::new(Held(Endless(info), sender));
+            piped("-i in.mp4 -f rawvideo -", VideoEncoder::Rawvideo, |run| {
+                let mut output = Output::new(run.command, &Arc::default());
+                output.continuous = Some(to_reader(SlowReader(SLOW)));
+                run.output = writer(output, true, ahead);
+                let time = run.choice.times[&1].clone();
+                run.choice.times = (0..)
+                    .zip(0..3)
+                    .map(|(start, pts)| {
+                        let mut time = time.clone();
+                        time.iter_mut().for_each(|time| time.start = start);
+                        (pts, time)
+                    })
+                    .collect();
+                let began = Instant::now();
+                for pts in 0..3 {
+                    let given = decoder.give(run, picture(pts, PixelFormat::Rgb24));
+                    assert!(given.is_ok());
+                }
+                let gave = began.elapsed();
+                assert!(run.finish().is_ok());
+                assert_eq!(run.output.output().unwrap().count, 3);
+                assert!(began.elapsed() >= SLOW * 3);
+                drop(decoder);
+                let times: Vec<_> = times.iter().collect();
+                assert!(
+                    matches!(times[..], [first, second, third]
+                        if first.is_zero()
+                            && (second < SLOW / 2) == ahead
+                            && third > SLOW / 2
+                            && second + third <= gave),
+                    "{times:?} of {gave:?}"
+                );
+            });
+        }
     }
 
     #[test]
