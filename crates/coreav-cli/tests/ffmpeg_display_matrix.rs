@@ -352,6 +352,13 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
         dir,
         &[&["-f", "concat", "-i", "list.txt"], &joined[..]].concat(),
     );
+    // The message comes with a keyframe after the last frame written.
+    std::fs::write(dir.join("list.txt"), "file 'one.mp4'\nfile 'whole.mp4'\n").unwrap();
+    let joined = ["-c", "copy", "later.mkv"];
+    oracle(
+        dir,
+        &[&["-f", "concat", "-i", "list.txt"], &joined[..]].concat(),
+    );
     // Keyframes that the pictures shown before them don't start at.
     let open = "keyint=4:min-keyint=4:bframes=3:b-adapt=0:open-gop=1:scenecut=0";
     let open = [&x264[..], &["-x264-params", open, "open.mp4"]].concat();
@@ -379,6 +386,7 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
         ("first.mp4", &[], &["-ss", "0.24"]),
         ("cut.mp4", &[], &[]),
         ("changes.mp4", &[], &["-frames:v", "10"]),
+        ("later.mkv", &["-ss", "0.12"], &["-t", "0.12"]),
         ("every.mp4", late, &[]),
         ("only.mp4", late, &[]),
         ("only.mp4", &[], late),

@@ -952,11 +952,15 @@ fn encode_and_mux<S: Source, W: Write>(
         let from = match options.start {
             Some(OutputStart::Output(_)) | None => 0,
             Some(OutputStart::Input(_)) => {
-                let wanted = video.packets.iter().filter(|p| p.presented);
-                let wanted = wanted.map(|p| p.pts).min();
-                let reached =
-                    |p: &coreav_thumbnail::StreamPacket| p.keyframe && Some(p.pts) <= wanted;
-                let last = video.packets.iter().rposition(reached);
+                let shown = video.packets.iter().enumerate();
+                let shown = shown.filter(|(_, p)| p.presented);
+                let wanted = shown.min_by_key(|(_, p)| p.pts);
+                let last = wanted.and_then(|(index, wanted)| {
+                    let before = video.packets.get(..=index)?;
+                    before
+                        .iter()
+                        .rposition(|p| p.keyframe && p.pts <= wanted.pts)
+                });
                 last.unwrap_or(first).max(first)
             }
         };
