@@ -82,7 +82,7 @@ pub fn thumbnail_bounded_with_budgets<S: Source>(
     drop(decoder);
     drop(data);
     let display = DisplayGeometry {
-        orientation: plan.orientation.unwrap_or_default(),
+        orientation: crate::shown(&mut source, &plan, choice),
         pixel_aspect: plan.pixel_aspect,
     };
     let stream_index = plan.stream_index;

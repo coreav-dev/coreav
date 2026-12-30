@@ -823,16 +823,21 @@ fn encode_and_mux<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
-    if options.rotation == Rotation::Applied && !matches!(mode, VideoMode::H264) {
+    let turn = options.rotation == Rotation::Applied;
+    if turn && !matches!(mode, VideoMode::H264) {
         return Err(unsupported("turned pictures for an AV1 encoder"));
     }
-    let orientation = match video.orientation {
-        Some(orientation) if options.rotation == Rotation::Applied => orientation,
+    let mut orientation = match video.orientation {
+        Some(orientation) if turn => orientation,
         _ => Orientation::UPRIGHT,
     };
-    if orientation.swaps_sides() {
-        video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
-    }
+    // When the container presents the pictures, before a seek or a frame rate
+    // moves them and leaves some out.
+    let shown_at = (turn && video.orientation == Some(Orientation::UPRIGHT)).then(|| {
+        let packets = video.packets.iter();
+        let times = packets.map(|p| p.presented.then_some(p.pts));
+        times.collect::<Vec<_>>()
+    });
     let repeats = match &options.numbered {
         Some(_) if kind != SourceKind::Matroska || !matches!(mode, VideoMode::H264) => {
             return Err(unsupported(
@@ -939,6 +944,19 @@ fn encode_and_mux<S: Source, W: Write>(
             PreparedVideo::Av1(av1_input::Plan::new(&video, options, runtime, &time)?)
         }
     };
+    if let Some(shown_at) = shown_at {
+        // FFmpeg decodes from the start where the seek is the output's.
+        let from = match options.start {
+            Some(OutputStart::Output(_)) => 0,
+            _ => first,
+        };
+        orientation = video.coded_orientation(&mut source, from..end, |index| {
+            shown_at.get(index).copied().flatten()
+        });
+    }
+    if orientation.swaps_sides() {
+        video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
+    }
     #[cfg(feature = "h264-native")]
     let native_rate = match &prepared {
         PreparedVideo::H264 {

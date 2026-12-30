@@ -349,6 +349,16 @@ pub(crate) struct Plan {
     pub presentation: Presentation,
 }
 
+impl Plan {
+    /// As [`VideoStream::prefix_of`].
+    fn prefix_of(&self, index: usize) -> &[u8] {
+        match self.in_band.prefix(index) {
+            [] => &self.prefix,
+            sets => sets,
+        }
+    }
+}
+
 /// Where the container presents a video stream (an MP4 edit list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Presentation {
@@ -816,6 +826,18 @@ struct DisplayGeometry {
     pixel_aspect: Option<(u64, u64)>,
 }
 
+/// How to show the pictures decoded for `choice`: as the container states, or
+/// if that leaves them upright, as a message where decoding starts asks.
+fn shown<S: Source>(source: &mut S, plan: &Plan, choice: Choice) -> Orientation {
+    match (plan.orientation, plan.packets.get(choice.start)) {
+        (Some(Orientation::UPRIGHT), Some(packet)) => {
+            let place = (packet.offset, packet.size);
+            starts::packet_orientation(source, &plan.stream, place, plan.prefix_of(choice.start))
+        }
+        (orientation, _) => orientation.unwrap_or_default(),
+    }
+}
+
 struct DecodedThumbnail {
     frame: Frame,
     display: DisplayGeometry,
@@ -839,6 +861,7 @@ impl Prepared {
         backends: &[&dyn Backend],
     ) -> Result<DecodedThumbnail, Error> {
         let Self { plan, choice } = self;
+        let orientation = shown(source, &plan, choice);
         let (mut frame, decoder, skipped, packets_decoded) =
             decode(source, &plan, choice, options, backends)?;
         frame.color = frame_color(plan.stream.codec, frame.color, plan.stream.color);
@@ -851,7 +874,7 @@ impl Prepared {
         Ok(DecodedThumbnail {
             frame,
             display: DisplayGeometry {
-                orientation: plan.orientation.unwrap_or_default(),
+                orientation,
                 pixel_aspect: plan.pixel_aspect,
             },
             stream_index: plan.stream_index,
@@ -1032,11 +1055,13 @@ fn read_packet<S: Source>(
         .packets
         .get(index)
         .ok_or_else(|| Error::Unsupported("no such packet".into()))?;
-    let prefix = match plan.in_band.prefix(index) {
-        [] => plan.prefix.as_slice(),
-        sets => sets,
-    };
-    read_bytes(source, packet.offset, packet.size, prefix, max)
+    read_bytes(
+        source,
+        packet.offset,
+        packet.size,
+        plan.prefix_of(index),
+        max,
+    )
 }
 
 /// `prefix` and then the `size` bytes at `offset`; more than `max` bytes

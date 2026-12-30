@@ -306,6 +306,40 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
     .unwrap();
     oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
     compared("in.mkv", &[], &x264, "a Matroska projection");
+    let messages = "h264_metadata=display_orientation=insert:rotate=90:flip=horizontal";
+    for name in ["message.mp4", "message.mkv"] {
+        let filter = ["-c", "copy", "-bsf:v", messages, name];
+        oracle(dir, &[&["-i", "short.mp4"], &filter[..]].concat());
+        compared(name, &[], &x264, "a message in the video");
+        // FFmpeg states the message's turn in the output instead.
+        let kept = |out| ["-noautorotate", "-i", name, "-c:v", "libx264", out];
+        oracle(dir, &kept("theirs.mp4"));
+        assert!(encode(dir, &kept("ours.mp4")).status.success());
+        let stored = |out| {
+            let decode = ["-noautorotate", "-i", out, "-f", "framemd5", "-"];
+            oracle(dir, &decode)
+        };
+        assert!(stored("ours.mp4") == stored("theirs.mp4"), "{name}");
+    }
+    // The message is in the first group of pictures alone.
+    let shape = ["-vf", "setsar=4/3", "-g", "4", "-bf", "0"];
+    let groups = [&x264[..], &shape, &["groups.mp4"]].concat();
+    oracle(
+        dir,
+        &[&["-i", "source.mp4", "-t", "0.4"], &groups[..]].concat(),
+    );
+    let filter = ["-c", "copy", "-bsf:v", messages, "first.mp4"];
+    oracle(dir, &[&["-i", "groups.mp4"], &filter[..]].concat());
+    for (before, after) in [(&["-ss", "0.24"][..], &[][..]), (&[], &["-ss", "0.24"])] {
+        let args = |out| [before, &["-i", "first.mp4"], after, &x264, &[out]].concat();
+        oracle(dir, &args("theirs.mp4"));
+        let done = encode(dir, &args("ours.mp4"));
+        let error = String::from_utf8_lossy(&done.stderr);
+        assert!(done.status.success(), "{before:?} {after:?}: {error}");
+        let same = |of: &dyn Fn(&str) -> bool| assert!(of("ours.mp4"), "{before:?} {after:?}");
+        same(&|ours| stated(dir, ours) == stated(dir, "theirs.mp4"));
+        same(&|ours| shown(dir, ours) == shown(dir, "theirs.mp4"));
+    }
     let sized = [&x264[..], &["-s", "48x64"]].concat();
     compared("in.mp4", &[], &sized, "the size of the turned picture");
     let cropped = [&x264[..], &["-vf", "crop=32:48:8:10"]].concat();

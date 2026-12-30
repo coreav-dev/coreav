@@ -12,6 +12,18 @@ use crate::size::{
 };
 use crate::{Error, FourCc};
 
+/// How a message asks to show a picture (ITU-T H.264 D.2.27, ITU-T H.265
+/// D.3.17): mirrored, then turned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayOrientation {
+    /// Left and right change places.
+    pub mirrored: bool,
+    /// Top and bottom change places.
+    pub flipped: bool,
+    /// The turn anticlockwise after that, in 1/65536 of a full one.
+    pub anticlockwise: u16,
+}
+
 /// What a sync sample states before its first picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SampleStart {
@@ -23,9 +35,9 @@ pub struct SampleStart {
     pub samples: Option<Samples>,
     /// The colour of a sequence parameter set or an AV1 sequence header.
     pub color: Option<Color>,
-    /// An H.264 or HEVC message asks to turn or mirror the picture for
-    /// display (ITU-T H.264 D.1.27, ITU-T H.265 D.2.17).
-    pub turned: bool,
+    /// What the last H.264 or HEVC display orientation message asks for,
+    /// unless it cancels earlier ones.
+    pub orientation: Option<DisplayOrientation>,
     /// An H.264 or HEVC message says that decoding from here gives right
     /// pictures only some pictures later (ITU-T H.264 D.2.8, ITU-T H.265
     /// D.3.8, a recovery point).
@@ -107,7 +119,7 @@ const CUT: SampleStart = SampleStart {
     size: None,
     samples: None,
     color: None,
-    turned: false,
+    orientation: None,
     gradual: false,
     disagrees: false,
     cut: true,
@@ -155,9 +167,7 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
             Some(Unit::Sequence(read)) => sequences.push(read(unit)),
             Some(Unit::Messages(header)) => {
                 let messages = unit.get(header..).unwrap_or_default();
-                let (turned, gradual) = with_parameter_set_rbsp(messages, asked);
-                start.turned |= turned;
-                start.gradual |= gradual;
+                with_parameter_set_rbsp(messages, |messages| asked(messages, &mut start));
             }
         }
         let Some(after) = after else { break };
@@ -188,13 +198,11 @@ fn next_unit(data: &[u8], length_size: Option<u8>) -> Option<(&[u8], Option<&[u8
     })
 }
 
-/// Whether supplemental enhancement information holds a display orientation
-/// message (type 47) that doesn't cancel an earlier one, and a recovery point
-/// message (type 6) that counts pictures up to the first right one. Both start
-/// with what decides it: a flag, and an Exp-Golomb code, whose first bit is 1
-/// only for 0.
-fn asked(messages: &[u8]) -> (bool, bool) {
-    let (mut turned, mut gradual) = (false, false);
+/// Reads the display orientation messages (type 47) and the recovery point
+/// messages (type 6) of supplemental enhancement information into `start`. A
+/// recovery point starts with an Exp-Golomb code of how many pictures come
+/// before the first right one, whose first bit is 1 only for 0.
+fn asked(messages: &[u8], start: &mut SampleStart) {
     let mut at = 0usize;
     while messages.get(at).is_some_and(|b| *b != 0x80) {
         let Some(kind) = sei_value(messages, &mut at) else {
@@ -203,16 +211,32 @@ fn asked(messages: &[u8]) -> (bool, bool) {
         let Some(size) = sei_value(messages, &mut at) else {
             break;
         };
-        let clear = messages.get(at).is_some_and(|byte| byte & 0x80 == 0);
-        turned |= kind == 47 && clear;
-        gradual |= kind == 6 && clear;
         let next = usize::try_from(size).ok().and_then(|n| at.checked_add(n));
         let Some(next) = next else {
             break;
         };
+        // One that goes on after the bytes given is read as far as it is here.
+        let end = next.min(messages.len());
+        let payload = messages.get(at..end).unwrap_or_default();
+        match kind {
+            47 => start.orientation = orientation(payload),
+            6 => start.gradual |= payload.first().is_some_and(|byte| byte & 0x80 == 0),
+            _ => {}
+        }
         at = next;
     }
-    (turned, gradual)
+}
+
+/// A cancel flag, two mirror flags and 16 bits of angle.
+fn orientation(payload: &[u8]) -> Option<DisplayOrientation> {
+    let [a, b, c, ..] = *payload else {
+        return None;
+    };
+    (a & 0x80 == 0).then_some(DisplayOrientation {
+        mirrored: a & 0x40 != 0,
+        flipped: a & 0x20 != 0,
+        anticlockwise: u16::from_be_bytes([(a << 3) | (b >> 5), (b << 3) | (c >> 5)]),
+    })
 }
 
 /// AV1 specification 5.3 and 5.9.1: the sequence header, then the frame.
@@ -298,7 +322,7 @@ mod tests {
         let stated = |size: Option<Size>| (size, false, false);
         let sample_start = |format, head: &[u8]| {
             let start = super::sample_start(format, head).unwrap();
-            (start.size, start.turned, start.cut)
+            (start.size, start.orientation.is_some(), start.cut)
         };
         let both = sized(&[delimiter, &small, slice, &large]);
         assert_eq!(sample_start(format, &both), stated(Some((320, 240))));
@@ -512,20 +536,37 @@ mod tests {
     }
 
     #[test]
-    fn a_display_orientation_turns_the_picture_unless_it_cancels() {
+    fn the_last_display_orientation_message_counts() {
         let format = FrameFormat::H264 { length_size: 4 };
-        let turned = |message: &[u8]| {
-            let unit = [&[0x06, 5, 2, 0xAA, 0xBB], message, &[0x80]].concat();
-            sample_start(format, &sized(&[&unit, &[0x65]])).turned
+        let asked = |messages: &[u8]| {
+            let unit = [&[0x06, 5, 2, 0xAA, 0xBB], messages, &[0x80]].concat();
+            sample_start(format, &sized(&[&unit, &[0x65]])).orientation
         };
-        assert!(turned(&[47, 3, 0x48, 0, 0x14]));
-        assert!(turned(&[6, 1, 0xc4, 47, 3, 0x48, 0, 0x14]));
-        assert!(!turned(&[47, 1, 0x80]));
-        assert!(!turned(&[45, 3, 0x48, 0, 0x14]));
-        assert!(!turned(&[]));
+        let turn = |mirrored, flipped, anticlockwise| {
+            Some(DisplayOrientation {
+                mirrored,
+                flipped,
+                anticlockwise,
+            })
+        };
+        // The angle's bits cross both byte borders.
+        assert_eq!(asked(&[47, 3, 0x48, 0, 0x14]), turn(true, false, 0x4000));
+        assert_eq!(asked(&[47, 3, 0x35, 0x5F, 0xF4]), turn(false, true, 0xAAFF));
+        let earlier = [6, 1, 0xC4, 47, 3, 0x48, 0, 0x14];
+        assert_eq!(asked(&earlier), turn(true, false, 0x4000));
+        let again = [&earlier[..], &[47, 3, 0x10, 0, 0x14]].concat();
+        assert_eq!(asked(&again), turn(false, false, 0x8000));
+        assert_eq!(asked(&[&earlier[..], &[47, 1, 0xC0]].concat()), None);
+        assert_eq!(asked(&[47, 1, 0x80]), None);
+        // One that cancels, whatever follows its flag, and one cut short.
+        assert_eq!(asked(&[47, 3, 0xC8, 0, 0x14]), None);
+        assert_eq!(asked(&[47, 1, 0x48, 5, 2, 0xAA, 0xBB]), None);
+        assert_eq!(asked(&[45, 3, 0x48, 0, 0x14]), None);
+        assert_eq!(asked(&[]), None);
         let hevc = FrameFormat::Hevc { length_size: 4 };
         let unit = [0x4E, 0x01, 47, 3, 0x48, 0, 0x14, 0x80];
-        assert!(sample_start(hevc, &sized(&[&unit, &[0x26, 0x01]])).turned);
+        let start = sample_start(hevc, &sized(&[&unit, &[0x26, 0x01]]));
+        assert_eq!(start.orientation, turn(true, false, 0x4000));
     }
 
     #[test]

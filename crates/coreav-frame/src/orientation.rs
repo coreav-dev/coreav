@@ -98,6 +98,32 @@ impl Orientation {
         Some(if mirror { turned.of_mirrored() } else { turned })
     }
 
+    /// What FFmpeg does for a display orientation message of H.264 or HEVC
+    /// (ITU-T H.264 D.2.27, ITU-T H.265 D.3.17): mirrors left to right, top to
+    /// bottom, then turns `anticlockwise` by 1/65536 of a full turn each.
+    /// `None` for an angle that isn't within half a degree of a quarter turn.
+    pub fn from_message(mirrored: bool, flipped: bool, anticlockwise: u16) -> Option<Self> {
+        const QUARTER: u16 = 1 << 14;
+        // Half a degree is 91.02 of them.
+        const HALF_DEGREE: u16 = 91;
+        let past = anticlockwise.wrapping_add(HALF_DEGREE);
+        if past % QUARTER > 2 * HALF_DEGREE {
+            return None;
+        }
+        let quarters = u8::try_from(past / QUARTER).unwrap_or(0);
+        let mut turned = Self::clockwise(4 - quarters);
+        if mirrored {
+            turned = turned.of_mirrored();
+        }
+        // Upside down is mirrored and turned by a half.
+        if flipped {
+            turned = turned.of_mirrored();
+            turned.mirrored = !turned.mirrored;
+            turned.flipped = !turned.flipped;
+        }
+        Some(turned)
+    }
+
     /// This orientation of a picture that is mirrored left to right first.
     fn of_mirrored(self) -> Self {
         if self.transposed {
@@ -287,6 +313,35 @@ mod tests {
     fn name(orientation: Option<Orientation>) -> &'static str {
         let known = FILTERS.iter().find(|(_, o)| Some(*o) == orientation);
         known.map_or("other", |(name, _)| *name)
+    }
+
+    #[test]
+    fn messages_are_read_as_ffmpeg_reads_them() {
+        let read = |angle, h, v| name(Orientation::from_message(h, v, angle));
+        for (angle, filters) in [
+            (0, ["null", "hflip", "vflip", "hflip,vflip"]),
+            (
+                0x4000,
+                ["transpose=2", "transpose=0", "transpose=3", "transpose=1"],
+            ),
+            (0x8000, ["hflip,vflip", "vflip", "hflip", "null"]),
+            (
+                0xC000,
+                ["transpose=1", "transpose=3", "transpose=0", "transpose=2"],
+            ),
+        ] {
+            let flips = [(false, false), (true, false), (false, true), (true, true)];
+            for ((h, v), filter) in flips.into_iter().zip(filters) {
+                for off in [0, 91, 0u16.wrapping_sub(91)] {
+                    let angle = off.wrapping_add(angle);
+                    assert_eq!(read(angle, h, v), filter, "{angle} {h} {v}");
+                }
+                for off in [92, 0x2000, 0u16.wrapping_sub(92)] {
+                    let angle = off.wrapping_add(angle);
+                    assert_eq!(read(angle, h, v), "other", "{angle} {h} {v}");
+                }
+            }
+        }
     }
 
     #[test]

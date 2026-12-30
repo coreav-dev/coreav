@@ -1095,6 +1095,202 @@ fn encodes_of_4_2_2_on_its_side_are_those_of_the_pinned_ffmpeg() {
     }
 }
 
+/// Copies `input` with an H.264 display orientation message, which FFmpeg
+/// writes into the first keyframe.
+fn with_message(f: &Fixture, input: &Path, message: &str, name: &str) -> PathBuf {
+    let path = f.dir.join(name);
+    let filter = format!("h264_metadata=display_orientation=insert:{message}");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(input)
+            .args(["-c", "copy", "-bsf:v", &filter])
+            .arg(&path),
+    );
+    path
+}
+
+#[test]
+fn frames_follow_an_orientation_message_as_in_the_pinned_ffmpeg() {
+    let Some(mut f) = fixture("orientation-messages") else {
+        return;
+    };
+    let plain = f.input.clone();
+    let stored = f.decode("input.mp4", "yuv420p");
+    let mut seen = Vec::new();
+    for rotation in [0, 90, 180, 270] {
+        for flip in ["0", "horizontal", "vertical", "horizontal+vertical"] {
+            for container in ["mp4", "mkv"] {
+                let label = format!("{rotation}-{flip}.{container}");
+                let message = format!("rotate={rotation}:flip={flip}");
+                f.input = with_message(&f, &plain, &message, &label);
+                let reference = f.decode(&label, "yuv420p");
+                assert!(
+                    f.success(&["-f", "rawvideo"], "-") == reference,
+                    "{label}: raw"
+                );
+                let kept = checked(
+                    Command::new(env!("CARGO_BIN_EXE_coreav"))
+                        .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
+                        .arg(&f.input)
+                        .args(["-f", "rawvideo", "-"]),
+                );
+                assert!(kept == stored, "{label}: -noautorotate");
+                if !seen.contains(&reference) {
+                    if reference == stored {
+                        check_left_to_ffmpeg(&f, &["-f", "rawvideo", "-pix_fmt", "rgb24"]);
+                    } else {
+                        check_raw_colours(&f, &[], 10);
+                    }
+                    let y4m = format!("{label}.y4m");
+                    f.success(&[], &y4m);
+                    assert!(f.decode(&y4m, "yuv420p") == reference, "{label}: Y4M");
+                    if reference != stored {
+                        let theirs = f.dir.join("reference.y4m");
+                        checked(
+                            Command::new(f.oracle.ffmpeg())
+                                .args(["-v", "error", "-y", "-i"])
+                                .arg(&f.input)
+                                .arg(&theirs),
+                        );
+                        let ours = std::fs::read(f.dir.join(&y4m)).unwrap();
+                        assert!(ours == std::fs::read(theirs).unwrap(), "{label}: header");
+                    }
+                    let image = f.dir.join(format!("{label}.png"));
+                    checked(
+                        Command::new(env!("CARGO_BIN_EXE_coreav"))
+                            .arg("thumbnail")
+                            .arg(&f.input)
+                            .arg("-o")
+                            .arg(&image),
+                    );
+                    let image = image.file_name().unwrap().to_str().unwrap();
+                    let first = format!("{label}-first.png");
+                    f.success(&["-frames:v", "1"], &first);
+                    assert!(
+                        f.decode(image, "rgb24") == f.decode(&first, "rgb24"),
+                        "{label}: thumbnail"
+                    );
+                    seen.push(reference);
+                }
+            }
+        }
+    }
+    assert_eq!(seen.len(), 8, "each orientation gives other samples");
+}
+
+#[test]
+fn an_orientation_message_counts_from_the_picture_that_decoding_starts_at() {
+    let Some(mut f) = fixture("orientation-seeks") else {
+        return;
+    };
+    let clip = |name: &str, options: &[&str]| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&f.input)
+                .args(["-c:v", "libx264", "-g", "4", "-bf", "2"])
+                .args(["-sc_threshold", "0", "-pix_fmt", "yuv420p"])
+                .args(options)
+                .arg(f.dir.join(name)),
+        );
+        f.dir.join(name)
+    };
+    let groups = clip("groups.mp4", &[]);
+    let one = clip("one.mp4", &["-g", "10"]);
+    let raw = ["-f", "rawvideo", "-"];
+    let same = |input: &Path, before: &[&str], after: &[&str]| {
+        let run = |program: &mut Command| {
+            checked(
+                program
+                    .args(before)
+                    .arg("-i")
+                    .arg(input)
+                    .args(after)
+                    .args(raw),
+            )
+        };
+        let reference = run(Command::new(f.oracle.ffmpeg()).args(["-v", "error"]));
+        let native = run(Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg"])
+            .env("COREAV_FALLBACK", f.dir.join("must-not-run")));
+        assert!(
+            native == reference,
+            "{} {before:?} {after:?}",
+            input.display()
+        );
+        native
+    };
+    let first = with_message(&f, &groups, "rotate=180", "first.mp4");
+    let plain = same(&groups, &["-ss", "1.2"], &[]);
+    // The message is in the first group of pictures alone.
+    assert!(same(&first, &["-ss", "1.2"], &[]) == plain);
+    assert!(same(&first, &[], &["-ss", "1.2"]) != plain);
+    let whole = with_message(&f, &one, "rotate=180", "whole.mp4");
+    let turned = same(&whole, &["-ss", "1.2"], &[]);
+    assert!(turned != same(&one, &["-ss", "1.2"], &[]));
+    // An edit list hides the keyframe, and with it the message.
+    let cut = f.dir.join("cut.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-ss", "0.4", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy"])
+            .arg(&cut),
+    );
+    same(&cut, &[], &[]);
+
+    // FFmpeg counts the time again from the second picture, which has no
+    // message, and writes a frame more.
+    f.input = whole;
+    let rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"];
+    let short = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["--strict-safe", "ffmpeg", "-t", "0.6", "-i"])
+        .arg(&f.input)
+        .args(rgb)
+        .output()
+        .unwrap();
+    assert_eq!(short.status.code(), Some(4));
+    let kept = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args([
+            "--strict-safe",
+            "ffmpeg",
+            "-noautorotate",
+            "-t",
+            "0.6",
+            "-i",
+        ])
+        .arg(&f.input)
+        .args(rgb)
+        .output()
+        .unwrap();
+    assert_eq!(checked_output(kept).len(), 3 * 64 * 48 * 3);
+
+    // A later message that asks for another turn, of the same size.
+    let list = f.dir.join("list.txt");
+    with_message(&f, &one, "rotate=0:flip=vertical", "flipped.mp4");
+    std::fs::write(&list, "file 'whole.mp4'\nfile 'flipped.mp4'\n").unwrap();
+    let changes = f.dir.join("changes.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-f", "concat", "-i"])
+            .arg(&list)
+            .args(["-c", "copy"])
+            .arg(&changes),
+    );
+    let early = same(&changes, &[], &["-frames:v", "10"]);
+    let stored = checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["--strict-safe", "ffmpeg", "-noautorotate", "-i"])
+            .arg(&changes)
+            .args(raw),
+    );
+    f.input = changes;
+    let unsettled = f.success(&["-f", "rawvideo"], "-");
+    assert!(unsettled == stored && !unsettled.starts_with(&early));
+    check_left_to_ffmpeg(&f, &["-f", "rawvideo", "-pix_fmt", "rgb24"]);
+}
+
 fn input_is_track_alone(label: &str) -> bool {
     label.ends_with(".mp4") && !label.starts_with("movie")
 }
@@ -2836,7 +3032,10 @@ fn raw_colours_at_other_angles_are_left_to_the_fallback() {
             inputs.push(copy(options, &format!("{name}.{container}"), &[]));
         }
     }
-    for (name, message) in [("sei-90", "rotate=90"), ("sei-h", "flip=horizontal")] {
+    for (name, message) in [
+        ("sei-45", "rotate=45"),
+        ("sei-2h", "rotate=2:flip=horizontal"),
+    ] {
         let filter = format!("h264_metadata=display_orientation=insert:{message}");
         inputs.push(copy(&[], &format!("{name}.mp4"), &["-bsf:v", &filter]));
     }

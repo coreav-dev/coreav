@@ -911,12 +911,17 @@ fn decode(
         count: 0,
         any: false,
     };
+    // Without the window, which would read far more than is looked at.
+    let mut file = source.into_inner();
+    let coded = if video.orientation == Some(Orientation::UPRIGHT) && !command.noautorotate {
+        coded_orientation(&video, &mut file, choice.clone(), &from)?
+    } else {
+        Orientation::UPRIGHT
+    };
     if command.muxer != Muxer::Image2 {
-        // Without the window, which would read far more than is looked at.
-        let mut file = source.into_inner();
-        check_starts(command, &video, &mut file, choice.clone(), &from)?;
-        source = BufferedSource::new(file);
+        check_starts(command, &video, &mut file, choice.clone(), &from, coded)?;
     }
+    source = BufferedSource::new(file);
     let this = std::env::current_exe().ok();
     let image_pipe = command.muxer == Muxer::Image2Pipe;
     let threads = command
@@ -967,11 +972,13 @@ fn decode(
         orientation: if command.noautorotate {
             Orientation::UPRIGHT
         } else {
-            video.orientation.unwrap_or_default()
+            (video.orientation)
+                .filter(|orientation| !orientation.is_upright())
+                .unwrap_or(coded)
         },
         own_turn,
         other_angle: video.orientation.is_none(),
-        listed: listed.filter(|_| turned),
+        listed: listed.filter(|_| turned || !coded.is_upright()),
         choice,
         rate,
         last: None,
@@ -1295,17 +1302,20 @@ fn fits_decoded_bytes(
 /// Refuses, before any output, what the first bytes of the sync samples
 /// already show that the conversion or the output can't follow: pictures of
 /// several sizes or pixel formats, and for raw RGB a matrix that FFmpeg
-/// doesn't convert, a turn or mirror that the coded data asks for, parameter
-/// sets that disagree, or a seek past which FFmpeg may write fewer frames.
+/// doesn't convert, a turn or mirror that the coded data asks for and that
+/// isn't in `followed`, parameter sets that disagree, or a seek past which
+/// FFmpeg may write fewer frames.
 /// FFmpeg scales and converts every picture as the first one it decodes, also
 /// when `-ss` leaves that one out. After a change it counts a `-t` before `-i`
-/// anew.
+/// anew, also where a picture with a message for its turn comes before one
+/// without.
 fn check_starts<S: Source>(
     command: &Command,
     video: &VideoStream,
     source: &mut S,
     choice: Choice,
     from: &Start,
+    followed: Orientation,
 ) -> Result<(), Stop> {
     let Some(placed) = choice.placed(video)? else {
         return Ok(());
@@ -1321,6 +1331,11 @@ fn check_starts<S: Source>(
             "raw RGB from before the keyframe that the seek starts at",
         ));
     }
+    if colours && !followed.is_upright() && placed.input_ended {
+        return Err(unsupported(
+            "raw RGB of an input's first seconds from video that states its own turn",
+        ));
+    }
     let disagrees = || unsupported("raw RGB from video whose parameter sets disagree");
     let mut now = video.configured_start();
     if colours && now.disagrees {
@@ -1333,7 +1348,11 @@ fn check_starts<S: Source>(
             let Ok(start) = video.read_start(source, index) else {
                 return Ok(());
             };
-            if colours && start.turned && !command.noautorotate {
+            if colours
+                && start.orientation.is_some()
+                && followed.is_upright()
+                && !command.noautorotate
+            {
                 return Err(unsupported("raw RGB from video that states its own turn"));
             }
             if colours && start.disagrees {
@@ -1357,6 +1376,27 @@ fn check_starts<S: Source>(
         }
     }
     Ok(())
+}
+
+/// How the messages in the coded data ask to show the frames that `choice`
+/// places.
+fn coded_orientation<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    choice: Choice,
+    from: &Start,
+) -> Result<Orientation, Stop> {
+    let Some(placed) = choice.placed(video)? else {
+        return Ok(Orientation::UPRIGHT);
+    };
+    let shown_at = |index: usize| {
+        let packet = video.packets.get(index).filter(|p| p.presented)?;
+        Some(packet.pts)
+    };
+    let last = (video.packets.iter()).rposition(|p| p.presented && p.pts <= placed.last);
+    let first = from.unsure.unwrap_or(from.first);
+    let range = first..last.map_or(first, |last| last + 1);
+    Ok(video.coded_orientation(source, range, shown_at))
 }
 
 /// Whether `now` is known and differs from the `first` one that was.

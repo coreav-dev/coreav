@@ -596,6 +596,23 @@ fn ordinary_mp4_and_matroska_match_the_same_bounded_native_operation() {
 }
 
 #[test]
+fn a_display_orientation_message_turns_the_image() {
+    // Three macroblocks by two, turned by a quarter.
+    let message = [47, 3, 0x08, 0, 0x14, 0x80];
+    for (messages, height) in [(Vec::new(), 21), (nal(0, 6, message.to_vec()), 48)] {
+        let packet = [
+            sps(3, 2, 0, None),
+            nal(3, 8, pps()),
+            messages,
+            dc_slice(0, 6, 0, false),
+        ];
+        let bytes = matroska(&[(packet.concat(), true, false)], 48, 32, &[]);
+        let summary = run(&bytes, &options()).0.unwrap();
+        assert_eq!(summary["output"]["height"], height, "{summary}");
+    }
+}
+
+#[test]
 fn selected_recovery_and_inter_frame_fallback_are_not_replaced_with_another_idr() {
     for case in hostile()
         .into_iter()

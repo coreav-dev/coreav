@@ -463,7 +463,9 @@ same rule (`decode.md`, "The FFmpeg fallback").
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav
   ffmpeg` turns the frames instead (`TranscodeOptions::rotation`,
-  "Autorotation" below).
+  "Autorotation" below). A turn that only a display orientation message in
+  H.264 or HEVC video asks for is lost here, because the message isn't
+  written again.
 - **Which frames.** Every frame the source presents, in presentation
   order: frames the source's edit list does not present are decoded as
   references and not encoded. Edit lists of the simple model (at most one
@@ -2363,6 +2365,11 @@ output, before the encoder starts:
   applies any other angle with its `rotate` filter: a track that states one
   is refused, and one stated by the movie header alone is left out, frames
   and matrix. A turned track beside a movie matrix of zeros is refused too.
+  A display orientation message in H.264 or HEVC video turns the frames as
+  it does images; with `-noautorotate`, FFmpeg writes its turn as the
+  output's matrix, and this pipeline doesn't.
+  After `-ss` before a Matroska input with reordered frames, FFmpeg can start
+  at an earlier keyframe than this pipeline and follow the message there.
   With `-noautorotate` both write the source's matrix, translation and
   projection included and whatever the output's size, or its Matroska projection. A Matroska source with a
   pose other than zero is then refused, and one with a projection other than
