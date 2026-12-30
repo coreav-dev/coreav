@@ -45,7 +45,7 @@ Without `-noautorotate`, every output shows the pictures as the file asks: turne
 
 - MP4 and MOV: from the track header's matrix multiplied by the movie header's (ISO/IEC 14496-12 6.2.2, 8.3.2 and 8.2.2). Each axis is taken without its scale, and offsets and perspective are ignored. Beside a movie matrix of zeros the pictures are shown as stored, because FFmpeg multiplies by it.
 - Matroska: from the pose of a rectangular projection (RFC 9559 5.1.4.1.28.44 to 5.1.4.1.28.46). A yaw of 180 degrees mirrors, and the roll turns counter-clockwise. A pose with a pitch or another yaw is ignored.
-- H.264 and HEVC, when the container leaves the pictures upright: from the display orientation message (ITU-T H.264 D.2.27, ITU-T H.265 D.3.17) of the keyframe that decoding starts at. It mirrors, then turns counter-clockwise. The last message of a picture counts, unless it cancels the turn.
+- H.264 and HEVC, when the container leaves the pictures upright: from the display orientation message (ITU-T H.264 D.2.27, ITU-T H.265 D.3.17) of the keyframe that decoding starts at. It mirrors, then turns counter-clockwise. The last message of a picture counts, unless it cancels the turn. FFmpeg as the sandboxed decoder already hands over turned pictures (`DecoderInfo::turns_frames`), so they aren't turned again.
 
 FFmpeg turns each picture as the last message so far asks. A later message that cancels the turn, or that states neither an angle nor a mirror, changes nothing. CoreAV therefore reads the start of every packet up to the last frame written, but only when the first one asks for a turn. If a later message asks for another turn, or one can't be read, all pictures are shown as stored. The H.264 decoder of FFmpeg loses the message of a picture that the edit list hides, and the HEVC decoder doesn't. After a cut, H.264 pictures are therefore turned only if the first one shown has the message too.
 
@@ -116,6 +116,7 @@ Some differences from FFmpeg remain:
 - Images and raw video in the decoded format aren't turned where the file asks for an angle other than a quarter turn. FFmpeg turns them with its `rotate` filter. Raw RGB goes to the fallback there, and so does YUV4MPEG2 when the track header alone states a quarter turn. Raw YUV of such a track goes there when the video is 4:2:2 or when `-s` names another size than that turn gives. They aren't turned either where an H.264 or HEVC message for a turn comes after the first picture, or another one follows it; raw RGB then goes to the fallback if a keyframe has the message.
 - FFmpeg counts a `-t` before `-i` anew when an H.264 picture with an orientation message is followed by one without, or an HEVC message is cancelled, and can write a few more frames. CoreAV doesn't. Raw RGB of such a command goes to the fallback.
 - FFmpeg fails on a file that states a matrix and has an orientation message. CoreAV follows the matrix.
+- FFmpeg as the sandboxed decoder follows an orientation message also with `-noautorotate`, and the message of an H.264 keyframe that the edit list hides.
 
 ## RGB values
 

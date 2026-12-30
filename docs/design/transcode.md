@@ -2366,7 +2366,7 @@ output, before the encoder starts:
   is refused, and one stated by the movie header alone is left out, frames
   and matrix. A turned track beside a movie matrix of zeros is refused too.
   A display orientation message in H.264 or HEVC video turns the frames as
-  it does images; with `-noautorotate`, FFmpeg writes its turn as the
+  it does images, once whichever decoder runs; with `-noautorotate`, FFmpeg writes its turn as the
   output's matrix, and this pipeline doesn't.
   After `-ss` before a Matroska input with reordered frames, FFmpeg can start
   at an earlier keyframe than this pipeline and follow the message there.

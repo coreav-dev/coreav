@@ -1239,6 +1239,17 @@ fn an_orientation_message_counts_from_the_picture_that_decoding_starts_at() {
             .arg(&cut),
     );
     same(&cut, &[], &[]);
+    f.input = cut;
+    f.success(&["-frames:v", "1"], "cut.png");
+    checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("thumbnail")
+            .arg(&f.input)
+            .arg("-o")
+            .arg(f.dir.join("cut-thumbnail.png")),
+    );
+    let [thumbnail, shown] = ["cut-thumbnail.png", "cut.png"].map(|name| f.decode(name, "rgb24"));
+    assert!(thumbnail == shown, "a hidden keyframe's message");
 
     // FFmpeg counts the time again from the second picture, which has no
     // message, and writes a frame more.
@@ -1289,6 +1300,222 @@ fn an_orientation_message_counts_from_the_picture_that_decoding_starts_at() {
     let unsettled = f.success(&["-f", "rawvideo"], "-");
     assert!(unsettled == stored && !unsettled.starts_with(&early));
     check_left_to_ffmpeg(&f, &["-f", "rawvideo", "-pix_fmt", "rgb24"]);
+}
+
+/// Writes H.265 whose keyframes ask for a quarter turn. FFmpeg can't add the
+/// message, so this puts it before each of their slices.
+fn h265_with_message(f: &Fixture, format: &str) -> PathBuf {
+    let stream = f.dir.join(format!("{format}.265"));
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&f.input)
+            .args(["-c:v", "libx265", "-g", "5", "-pix_fmt", format])
+            .args(["-x265-params", "log-level=0:bframes=0:repeat-headers=1"])
+            .arg(&stream),
+    );
+    let plain = std::fs::read(&stream).unwrap();
+    // A prefix SEI unit: message 47, no mirrors, 0x4000 of 65,536, to persist.
+    const MESSAGE: [u8; 11] = [0, 0, 1, 0x4E, 1, 47, 3, 0x08, 0, 0x18, 0x80];
+    let mut turned = Vec::new();
+    for (at, byte) in plain.iter().enumerate() {
+        // The first slice of an IDR picture, units 19 and 20.
+        if plain[at..].starts_with(&[0, 0, 1])
+            && matches!(plain.get(at + 3).map(|header| header >> 1), Some(19 | 20))
+        {
+            turned.extend(MESSAGE);
+        }
+        turned.push(*byte);
+    }
+    assert!(turned.len() > plain.len());
+    std::fs::write(&stream, turned).unwrap();
+    let file = f.dir.join(format!("h265-{format}.mp4"));
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-r", "5", "-i"])
+            .arg(&stream)
+            .args(["-c", "copy", "-bsf:v"])
+            .arg("setts=dts=N:pts=N:duration=1:time_base=1/5")
+            .arg(&file),
+    );
+    file
+}
+
+/// FFmpeg as the decoder turns the pictures itself, and CoreAV's decoders
+/// don't.
+#[test]
+fn a_message_turns_pictures_once_whichever_decoder_runs() {
+    let Some(mut f) = fixture("turned-once") else {
+        return;
+    };
+    let source = f.input.clone();
+    let native = (true, "yuv420p");
+    let mut files = vec![(native, with_message(&f, &source, "rotate=90", "h264.mp4"))];
+    if cfg!(feature = "ffmpeg-fallback") {
+        for format in ["yuv422p", "yuv444p", "yuv420p10le"] {
+            let name = format!("h264-{format}.mp4");
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&source)
+                    .args(["-c:v", "libx264", "-pix_fmt", format, "-bsf:v"])
+                    .arg("h264_metadata=display_orientation=insert:rotate=90")
+                    .arg(f.dir.join(&name)),
+            );
+            files.push(((false, format), f.dir.join(name)));
+        }
+        files.push(((false, "yuv444p"), h265_with_message(&f, "yuv444p")));
+    }
+    if cfg!(any(feature = "native-hevc", feature = "ffmpeg-fallback")) {
+        let own = cfg!(feature = "native-hevc");
+        files.push(((own, "yuv420p"), h265_with_message(&f, "yuv420p")));
+    }
+    for ((native, format), input) in files {
+        let label = input.display().to_string();
+        f.input = input;
+        // Strict-safe mode leaves out FFmpeg as the decoder.
+        let strict = f.coreav(&["-f", "rawvideo"], "-").status.code();
+        assert_eq!(strict, Some(if native { 0 } else { 4 }), "{label}");
+        let run = |arguments: &[&str], output: &str| {
+            checked(
+                Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["ffmpeg", "-v", "error", "-y", "-i"])
+                    .arg(&f.input)
+                    .args(arguments)
+                    .arg(f.dir.join(output))
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_X264", f.dir.join("no-x264-program"))
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&f.input)
+                    .args(arguments)
+                    .arg(f.dir.join(format!("reference-{output}"))),
+            );
+        };
+        run(&["-f", "rawvideo"], "out.yuv");
+        let [ours, theirs] =
+            ["out.yuv", "reference-out.yuv"].map(|name| std::fs::read(f.dir.join(name)).unwrap());
+        assert!(ours == theirs, "{label}: raw");
+        let first = f.dir.join("reference.png");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&f.input)
+                .args(["-frames:v", "1"])
+                .arg(&first),
+        );
+        let mut images = vec!["thumbnail.png", "exact.png"];
+        if format != "yuv420p10le" {
+            run(&["-frames:v", "1"], "out.png");
+            images.push("out.png");
+        }
+        run(&["-c:v", "libx264", "-crf", "1"], "out.mp4");
+        for (name, exact) in [("thumbnail.png", None), ("exact.png", Some("--exact"))] {
+            checked(
+                Command::new(env!("CARGO_BIN_EXE_coreav"))
+                    .args(["thumbnail", "--force"])
+                    .args(exact)
+                    .arg(&f.input)
+                    .arg("-o")
+                    .arg(f.dir.join(name))
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
+            );
+        }
+        let size = |name: &str| {
+            let fields = f.fields(name);
+            let stream = &fields["streams"][0];
+            (stream["width"].as_u64(), stream["height"].as_u64())
+        };
+        for name in ["out.mp4", "reference-out.mp4", "reference.png"] {
+            assert_eq!(size(name), (Some(48), Some(64)), "{label}: {name}");
+        }
+        let [ours, theirs] = ["out.mp4", "reference-out.mp4"].map(|name| f.decode(name, format));
+        assert!(near(&ours, &theirs), "{label}: encode");
+        let first = f.decode("reference.png", "rgb24");
+        for name in images {
+            assert_eq!(size(name), (Some(48), Some(64)), "{label}: {name}");
+            assert!(near(&f.decode(name, "rgb24"), &first), "{label}: {name}");
+        }
+    }
+}
+
+#[test]
+fn a_message_swaps_the_pixel_shape_whichever_decoder_runs() {
+    let Some(mut f) = fixture("turned-shape") else {
+        return;
+    };
+    let source = f.input.clone();
+    let mut formats = vec!["yuv420p"];
+    if cfg!(feature = "ffmpeg-fallback") {
+        formats.push("yuv444p");
+    }
+    let sizes = formats.into_iter().map(|format| {
+        f.input = f.dir.join(format!("{format}.mp4"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&source)
+                .args(["-vf", "setsar=4/3", "-c:v", "libx264", "-pix_fmt", format])
+                .args([
+                    "-bsf:v",
+                    "h264_metadata=display_orientation=insert:rotate=90",
+                ])
+                .arg(&f.input),
+        );
+        let encode = |program: &mut Command, name: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&f.input)
+                    .args(["-c:v", "libx264"])
+                    .arg(f.dir.join(name))
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_X264", f.dir.join("no-x264-program"))
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            )
+        };
+        encode(
+            Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"),
+            "ours.mp4",
+        );
+        encode(&mut Command::new(f.oracle.ffmpeg()), "theirs.mp4");
+        let ours = f.fields("ours.mp4");
+        assert_eq!(ours, f.fields("theirs.mp4"), "{format}");
+        assert_eq!(ours["streams"][0]["sample_aspect_ratio"], "3:4");
+        let image = f.dir.join("thumbnail.png");
+        checked(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .args(["thumbnail", "--force"])
+                .arg(&f.input)
+                .arg("-o")
+                .arg(&image)
+                .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
+        );
+        let stream = f.fields("thumbnail.png")["streams"][0].clone();
+        [&stream["width"], &stream["height"]].map(|side| side.as_u64().unwrap())
+    });
+    // 48x64 pixels that are 3:4, shown as square ones.
+    assert!(
+        sizes
+            .collect::<Vec<_>>()
+            .iter()
+            .all(|size| *size == [48, 85])
+    );
+}
+
+/// Whether samples differ by rounding and by how chroma is scaled, not by
+/// their place.
+fn near(a: &[u8], b: &[u8]) -> bool {
+    assert_eq!(a.len(), b.len());
+    let sum: u64 = a
+        .iter()
+        .zip(b)
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    sum < 8 * a.len() as u64
 }
 
 fn input_is_track_alone(label: &str) -> bool {

@@ -956,7 +956,9 @@ fn encode_and_mux<S: Source, W: Write>(
             return Err(timed_out(&time));
         }
     }
-    if orientation.swaps_sides() {
+    // Also where the decoder turns the frames itself, which is known later.
+    let sideways = orientation.swaps_sides();
+    if sideways {
         video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
     }
     #[cfg(feature = "h264-native")]
@@ -1111,6 +1113,9 @@ fn encode_and_mux<S: Source, W: Write>(
     // The encoder may not take an odd size, and other decoders' frames went to
     // it whole.
     let native = opened.decoder.info().backend == BackendKind::Native;
+    if video.orientation == Some(Orientation::UPRIGHT) && opened.decoder.info().turns_frames() {
+        orientation = Orientation::UPRIGHT;
+    }
     let asked = options
         .asked_size
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
@@ -1153,6 +1158,7 @@ fn encode_and_mux<S: Source, W: Write>(
             options,
             video: &video,
             orientation,
+            sideways,
             keep: part.then_some(presented.times.len()),
             presented,
             frame_rate,
@@ -2324,6 +2330,8 @@ struct Run<'a> {
     video: &'a VideoStream,
     /// How the decoded pictures are turned before the encoder.
     orientation: Orientation,
+    /// The source's sides change places, turned here or by the decoder.
+    sideways: bool,
     /// With an output limit: the frames it keeps, the first of
     /// `presented`'s times.
     keep: Option<usize>,
@@ -2763,11 +2771,7 @@ impl Run<'_> {
             PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
             PixelShape::Stream(shape) => shape
                 .map(|(h, v)| {
-                    let (h, v) = if self.orientation.swaps_sides() {
-                        (v, h)
-                    } else {
-                        (h, v)
-                    };
+                    let (h, v) = if self.sideways { (v, h) } else { (h, v) };
                     let shape = Some((u64::from(h), u64::from(v)));
                     sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
                 })

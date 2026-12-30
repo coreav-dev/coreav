@@ -823,6 +823,9 @@ pub(crate) struct Prepared {
 #[derive(Clone, Copy)]
 struct DisplayGeometry {
     orientation: Orientation,
+    /// The decoder has already put the pictures on their side.
+    on_side: bool,
+    /// The shape of the pixels as stored.
     pixel_aspect: Option<(u64, u64)>,
 }
 
@@ -858,17 +861,28 @@ impl Prepared {
         backends: &[&dyn Backend],
     ) -> Result<DecodedThumbnail, Error> {
         let Self { plan, choice } = self;
-        let orientation = shown(&plan, || {
-            let prefix = plan.prefix_of(choice.start);
-            plan.packets
-                .get(choice.start)
-                .map_or_else(Orientation::default, |p| {
-                    starts::packet_orientation(source, &plan.stream, (p.offset, p.size), prefix)
-                })
-        });
         let (mut frame, decoder, skipped, packets_decoded) =
             decode(source, &plan, choice, options, backends)?;
+        // The H.264 decoder passes on a message with its picture, so one with a
+        // picture that the edit list hides doesn't count.
+        let hidden = plan.stream.codec == Codec::H264
+            && !decoder.turns_frames()
+            && (plan.samples.get(choice.start)).is_some_and(|sample| !sample.presented);
+        let asking = if hidden { choice.target } else { choice.start };
+        let mut orientation = shown(&plan, || {
+            plan.packets
+                .get(asking)
+                .map_or_else(Orientation::default, |p| {
+                    let place = (p.offset, p.size);
+                    starts::packet_orientation(source, &plan.stream, place, plan.prefix_of(asking))
+                })
+        });
         frame.color = frame_color(plan.stream.codec, frame.color, plan.stream.color);
+        let turned = plan.orientation == Some(Orientation::UPRIGHT) && decoder.turns_frames();
+        let on_side = turned && orientation.swaps_sides();
+        if turned {
+            orientation = Orientation::UPRIGHT;
+        }
         let time = plan
             .samples
             .get(choice.target)
@@ -879,6 +893,7 @@ impl Prepared {
             frame,
             display: DisplayGeometry {
                 orientation,
+                on_side,
                 pixel_aspect: plan.pixel_aspect,
             },
             stream_index: plan.stream_index,
@@ -1501,12 +1516,13 @@ fn render_profile(
 ) -> Result<Picture, Error> {
     let picture = frame.to_cpu()?;
     let (pw, ph) = (u64::from(picture.width()), u64::from(picture.height()));
+    let (sw, sh) = if display.on_side { (ph, pw) } else { (pw, ph) };
     let (dw, dh) = match display.pixel_aspect {
-        // Stretch the width to make pixels square.
-        Some((h, v)) if h > 0 && v > 0 && h != v => (scale(pw, h, v).max(1), ph),
-        _ => (pw, ph),
+        // Stretch the stored width to make pixels square.
+        Some((h, v)) if h > 0 && v > 0 && h != v => (scale(sw, h, v).max(1), sh),
+        _ => (sw, sh),
     };
-    let turned = display.orientation.swaps_sides();
+    let turned = display.orientation.swaps_sides() || display.on_side;
     let (vw, vh) = if turned { (dh, dw) } else { (dw, dh) };
     let requested = match (options.width, options.height) {
         (None, None) if bounded => (Some(320), None),
@@ -1920,6 +1936,7 @@ mod skip_tests {
         let shown = |orientation| {
             let display = DisplayGeometry {
                 orientation,
+                on_side: false,
                 pixel_aspect: None,
             };
             render(&frame, display, &options).expect("render")

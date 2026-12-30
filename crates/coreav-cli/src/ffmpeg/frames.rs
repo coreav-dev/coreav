@@ -918,10 +918,6 @@ fn decode(
     } else {
         Orientation::UPRIGHT
     };
-    if command.muxer != Muxer::Image2 {
-        check_starts(command, &video, &mut file, choice.clone(), &from, coded)?;
-    }
-    source = BufferedSource::new(file);
     let this = std::env::current_exe().ok();
     let image_pipe = command.muxer == Muxer::Image2Pipe;
     let threads = command
@@ -938,28 +934,42 @@ fn decode(
     let clock = None;
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
-    let placed = if image_pipe {
-        choice.clone().placed(&video)?
-    } else {
-        None
-    };
     #[cfg(feature = "transcode")]
     raise_limits(
         &mut options.decode_limits,
         video.packets.len(),
         video.stream.width.zip(video.stream.height),
     );
-    if let Some(placed) = placed {
-        fits_decoded_bytes(&video, &placed, &options.decode_limits)?;
-    }
+    // Before the checks, which need to know who turns the pictures. What they
+    // refuse is refused also where no decoder opens.
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
         &options.decode_limits,
         &backends.list(),
-    )
-    .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
-    let decoder = opened.decoder;
+    );
+    let turns = |opened: &coreav_decode::Opened| opened.decoder.info().turns_frames();
+    let coded = if opened.as_ref().is_ok_and(turns) {
+        Orientation::UPRIGHT
+    } else {
+        coded
+    };
+    if command.muxer != Muxer::Image2 {
+        check_starts(command, &video, &mut file, choice.clone(), &from, coded)?;
+    }
+    source = BufferedSource::new(file);
+    if image_pipe {
+        if let Some(placed) = choice.clone().placed(&video)? {
+            fits_decoded_bytes(&video, &placed, &options.decode_limits)?;
+        }
+    }
+    let decoder = opened
+        .map_err(|e| {
+            source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e))))
+        })?
+        .decoder;
+    #[cfg(feature = "transcode")]
+    time.moved();
     #[cfg(feature = "transcode")]
     let decoder = coreav_transcode::progress::followed(decoder, &time);
     let decoder = video.cut(&mut source, decoder, None);

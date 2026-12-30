@@ -88,6 +88,7 @@ pub fn thumbnail_bounded_with_budgets<S: Source>(
     drop(data);
     let display = DisplayGeometry {
         orientation,
+        on_side: false,
         pixel_aspect: plan.pixel_aspect,
     };
     let stream_index = plan.stream_index;

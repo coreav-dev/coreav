@@ -170,6 +170,13 @@ impl DecoderInfo {
     pub fn fell_back(&self) -> bool {
         self.backend == BackendKind::Fallback
     }
+
+    /// Whether the frames come turned as the display orientation messages in
+    /// H.264 and HEVC video ask. FFmpeg's command line does that, and no other
+    /// decoder.
+    pub fn turns_frames(&self) -> bool {
+        self.fell_back()
+    }
 }
 
 /// The codecs that may be decoded at all (`docs/design/decode.md`, "Codec
