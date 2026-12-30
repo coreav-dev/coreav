@@ -2054,7 +2054,8 @@ stream oracle checks. The other fields include:
   packets' presentation order shows.
 - `sample_aspect_ratio`: the `pasp` box if neither of its terms is 0, else
   the two scales of the track's matrix times the movie's where they differ
-  by more than a hundredth, else the track header's size in whole pixels
+  by more than a hundredth (`N/A` when their lengths are not whole numbers,
+  where FFmpeg gives a ratio near them), else the track header's size in whole pixels
   where it differs from the picture, else the stream's VUI. Configured AV1 defaults to square
   pixels when none of those signals supplies a ratio; see
   [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md). In Matroska, the display
