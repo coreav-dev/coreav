@@ -64,6 +64,7 @@ pub fn thumbnail_bounded_with_budgets<S: Source>(
         .ok_or_else(|| Error::Unsupported("selected presentation time is out of range".into()))?;
     let packet = *plan.packets.get(choice.target).ok_or_else(no_frame)?;
     let data = read_packet(&mut source, &plan, choice.target, limits.max_packet_bytes)?;
+    drop(source);
     let backend = NativeH264::one_idr_with_admission(admit_geometry);
     let mut decoder = backend.open(&plan.stream, &limits)?;
     decoder.send_packet(&Packet {
@@ -80,9 +81,14 @@ pub fn thumbnail_bounded_with_budgets<S: Source>(
     }
     let decoder_info = decoder.info().clone();
     drop(decoder);
+    let orientation = crate::shown(&plan, || {
+        let prefix = plan.prefix_of(choice.target).len();
+        crate::starts::read_orientation(&plan.stream, &data, prefix)
+    });
     drop(data);
     let display = DisplayGeometry {
-        orientation: plan.orientation.unwrap_or_default(),
+        orientation,
+        on_side: false,
         pixel_aspect: plan.pixel_aspect,
     };
     let stream_index = plan.stream_index;

@@ -306,6 +306,104 @@ fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
     .unwrap();
     oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
     compared("in.mkv", &[], &x264, "a Matroska projection");
+    let messages = "h264_metadata=display_orientation=insert:rotate=90:flip=horizontal";
+    for name in ["message.mp4", "message.mkv"] {
+        let filter = ["-c", "copy", "-bsf:v", messages, name];
+        oracle(dir, &[&["-i", "short.mp4"], &filter[..]].concat());
+        compared(name, &[], &x264, "a message in the video");
+        // FFmpeg states the message's turn in the output instead.
+        let kept = |out| ["-noautorotate", "-i", name, "-c:v", "libx264", out];
+        oracle(dir, &kept("theirs.mp4"));
+        assert!(encode(dir, &kept("ours.mp4")).status.success());
+        let stored = |out| {
+            let decode = ["-noautorotate", "-i", out, "-f", "framemd5", "-"];
+            oracle(dir, &decode)
+        };
+        assert!(stored("ours.mp4") == stored("theirs.mp4"), "{name}");
+    }
+    // The message is in the first group of pictures alone.
+    let shape = ["-vf", "setsar=4/3", "-g", "4", "-bf", "0"];
+    let groups = [&x264[..], &shape, &["groups.mp4"]].concat();
+    oracle(
+        dir,
+        &[&["-i", "source.mp4", "-t", "0.4"], &groups[..]].concat(),
+    );
+    let filter = ["-c", "copy", "-bsf:v", messages, "first.mp4"];
+    oracle(dir, &[&["-i", "groups.mp4"], &filter[..]].concat());
+    // An edit list hides the only keyframe, and with it the message.
+    let one = [&x264[..], &["-g", "50", "-bf", "0", "one.mp4"]].concat();
+    oracle(
+        dir,
+        &[&["-i", "source.mp4", "-t", "0.4"], &one[..]].concat(),
+    );
+    let filter = ["-c", "copy", "-bsf:v", messages, "whole.mp4"];
+    oracle(dir, &[&["-i", "one.mp4"], &filter[..]].concat());
+    oracle(
+        dir,
+        &["-ss", "0.12", "-i", "whole.mp4", "-c", "copy", "cut.mp4"],
+    );
+    // A later message asks for another turn, after the last frame written.
+    let half = "h264_metadata=display_orientation=insert:rotate=180";
+    let filter = ["-c", "copy", "-bsf:v", half, "half.mp4"];
+    oracle(dir, &[&["-i", "one.mp4"], &filter[..]].concat());
+    std::fs::write(dir.join("list.txt"), "file 'whole.mp4'\nfile 'half.mp4'\n").unwrap();
+    let joined = ["-c", "copy", "changes.mp4"];
+    oracle(
+        dir,
+        &[&["-f", "concat", "-i", "list.txt"], &joined[..]].concat(),
+    );
+    // The message comes with a keyframe after the last frame written.
+    std::fs::write(dir.join("list.txt"), "file 'one.mp4'\nfile 'whole.mp4'\n").unwrap();
+    let joined = ["-c", "copy", "later.mkv"];
+    oracle(
+        dir,
+        &[&["-f", "concat", "-i", "list.txt"], &joined[..]].concat(),
+    );
+    // Keyframes that the pictures shown before them don't start at.
+    let open = "keyint=4:min-keyint=4:bframes=3:b-adapt=0:open-gop=1:scenecut=0";
+    let open = [&x264[..], &["-x264-params", open, "open.mp4"]].concat();
+    oracle(
+        dir,
+        &[&["-i", "source.mp4", "-t", "0.8"], &open[..]].concat(),
+    );
+    let filter = ["-c", "copy", "-bsf:v", messages, "every.mp4"];
+    oracle(dir, &[&["-i", "open.mp4"], &filter[..]].concat());
+    // The same with the message in the first keyframe alone: the others get a
+    // type that states nothing.
+    let mut bytes = std::fs::read(dir.join("every.mp4")).unwrap();
+    let message = |bytes: &[u8]| bytes.starts_with(&[47, 3, 0x48, 0]);
+    let places: Vec<_> = (0..bytes.len())
+        .filter(|at| message(&bytes[*at..]))
+        .collect();
+    assert!(places.len() > 1);
+    for at in &places[1..] {
+        bytes[*at] = 200;
+    }
+    std::fs::write(dir.join("only.mp4"), bytes).unwrap();
+    let late = &["-ss", "0.48"][..];
+    for (input, before, after) in [
+        ("first.mp4", &["-ss", "0.24"][..], &[][..]),
+        ("first.mp4", &[], &["-ss", "0.24"]),
+        ("cut.mp4", &[], &[]),
+        ("changes.mp4", &[], &["-frames:v", "10"]),
+        ("later.mkv", &["-ss", "0.12"], &["-t", "0.12"]),
+        ("every.mp4", late, &[]),
+        ("only.mp4", late, &[]),
+        ("only.mp4", &[], late),
+    ] {
+        let args = |out| [before, &["-i", input], after, &x264, &[out]].concat();
+        oracle(dir, &args("theirs.mp4"));
+        let done = encode(dir, &args("ours.mp4"));
+        let error = String::from_utf8_lossy(&done.stderr);
+        assert!(
+            done.status.success(),
+            "{input} {before:?} {after:?}: {error}"
+        );
+        let same =
+            |of: &dyn Fn(&str) -> bool| assert!(of("ours.mp4"), "{input} {before:?} {after:?}");
+        same(&|ours| stated(dir, ours) == stated(dir, "theirs.mp4"));
+        same(&|ours| shown(dir, ours) == shown(dir, "theirs.mp4"));
+    }
     let sized = [&x264[..], &["-s", "48x64"]].concat();
     compared("in.mp4", &[], &sized, "the size of the turned picture");
     let cropped = [&x264[..], &["-vf", "crop=32:48:8:10"]].concat();

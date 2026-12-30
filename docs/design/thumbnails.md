@@ -91,7 +91,9 @@ without an edit list).
   Presentation times near 2^32 ticks cannot place a frame.
 
 **Size and orientation.** The frame is turned and mirrored as the file
-asks (MP4 track and movie matrices, Matroska projection;
+asks (MP4 track and movie matrices, Matroska projection, or the display
+orientation message of the keyframe that decoding starts at, or of the
+H.264 picture shown when the edit list hides that keyframe;
 [frame-output.md](frame-output.md)), and pixels are made square using the
 pixel aspect ratio (`pasp`, Matroska display size): the display size.
 `--width` alone keeps the display aspect ratio, `--height` alone too,

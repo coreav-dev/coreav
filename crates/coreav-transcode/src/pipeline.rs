@@ -823,16 +823,21 @@ fn encode_and_mux<S: Source, W: Write>(
         // keeps.
         return Err(unsupported(format!("the video stream has {warning}")));
     }
-    if options.rotation == Rotation::Applied && !matches!(mode, VideoMode::H264) {
+    let turn = options.rotation == Rotation::Applied;
+    if turn && !matches!(mode, VideoMode::H264) {
         return Err(unsupported("turned pictures for an AV1 encoder"));
     }
-    let orientation = match video.orientation {
-        Some(orientation) if options.rotation == Rotation::Applied => orientation,
+    let mut orientation = match video.orientation {
+        Some(orientation) if turn => orientation,
         _ => Orientation::UPRIGHT,
     };
-    if orientation.swaps_sides() {
-        video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
-    }
+    // When the container presents the pictures, before a seek or a frame rate
+    // moves them and leaves some out.
+    let shown_at = (turn && video.orientation == Some(Orientation::UPRIGHT)).then(|| {
+        let packets = video.packets.iter();
+        let times = packets.map(|p| p.presented.then_some(p.pts));
+        times.collect::<Vec<_>>()
+    });
     let repeats = match &options.numbered {
         Some(_) if kind != SourceKind::Matroska || !matches!(mode, VideoMode::H264) => {
             return Err(unsupported(
@@ -939,6 +944,40 @@ fn encode_and_mux<S: Source, W: Write>(
             PreparedVideo::Av1(av1_input::Plan::new(&video, options, runtime, &time)?)
         }
     };
+    if let Some(shown_at) = shown_at {
+        // FFmpeg decodes from the start where the seek is the output's, and
+        // else from the last keyframe, also one that a decoder can't start at
+        // without losing the pictures shown before it.
+        let pts = |index: usize| video.packets.get(index).map(|p| p.pts);
+        let from = match options.start {
+            Some(OutputStart::Output(_)) | None => 0,
+            Some(OutputStart::Input(_)) => {
+                let shown = video.packets.iter().enumerate();
+                let shown = shown.filter(|(_, p)| p.presented);
+                let wanted = shown.min_by_key(|(_, p)| p.pts);
+                let last = wanted.and_then(|(index, wanted)| {
+                    let before = video.packets.get(..=index)?;
+                    before
+                        .iter()
+                        .rposition(|p| p.keyframe && p.pts <= wanted.pts)
+                });
+                last.unwrap_or(first).max(first)
+            }
+        };
+        let shown_at = |index: usize| {
+            let shown = shown_at.get(index).copied().flatten();
+            shown.filter(|_| from == 0 || pts(index) >= pts(from))
+        };
+        orientation = video.coded_orientation(&mut source, from..end, shown_at, || time.step());
+        if time.reached() {
+            return Err(timed_out(&time));
+        }
+    }
+    // Also where the decoder turns the frames itself, which is known later.
+    let sideways = orientation.swaps_sides();
+    if sideways {
+        video.pixel_aspect = video.pixel_aspect.map(|(h, v)| (v, h));
+    }
     #[cfg(feature = "h264-native")]
     let native_rate = match &prepared {
         PreparedVideo::H264 {
@@ -1092,6 +1131,9 @@ fn encode_and_mux<S: Source, W: Write>(
     // The encoder may not take an odd size, and other decoders' frames went to
     // it whole.
     let native = opened.decoder.info().backend == BackendKind::Native;
+    if video.orientation == Some(Orientation::UPRIGHT) && opened.decoder.info().turns_frames() {
+        orientation = Orientation::UPRIGHT;
+    }
     let asked = options
         .asked_size
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
@@ -1137,6 +1179,7 @@ fn encode_and_mux<S: Source, W: Write>(
             options,
             video: &video,
             orientation,
+            sideways,
             keep: part.then_some(presented.times.len()),
             presented,
             frame_rate,
@@ -2309,6 +2352,8 @@ struct Run<'a> {
     video: &'a VideoStream,
     /// How the decoded pictures are turned before the encoder.
     orientation: Orientation,
+    /// The source's sides change places, turned here or by the decoder.
+    sideways: bool,
     /// With an output limit: the frames it keeps, the first of
     /// `presented`'s times.
     keep: Option<usize>,
@@ -2748,11 +2793,7 @@ impl Run<'_> {
             PixelShape::File => sample_aspect(self.video.pixel_aspect, (width, height), scaled_to),
             PixelShape::Stream(shape) => shape
                 .map(|(h, v)| {
-                    let (h, v) = if self.orientation.swaps_sides() {
-                        (v, h)
-                    } else {
-                        (h, v)
-                    };
+                    let (h, v) = if self.sideways { (v, h) } else { (h, v) };
                     let shape = Some((u64::from(h), u64::from(v)));
                     sample_aspect(shape, (width, height), scaled_to).unwrap_or((1, 1))
                 })
@@ -3510,6 +3551,95 @@ mod tests {
         }
     }
 
+    /// Counts the reads from `packets` on, and waits before the first `slow`.
+    #[cfg(feature = "h264-native")]
+    struct SlowPackets<'a> {
+        file: coreav_isobmff::SliceSource<'a>,
+        packets: u64,
+        slow: u64,
+        each: Duration,
+        read: &'a AtomicU64,
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl Source for SlowPackets<'_> {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.file.len()
+        }
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            bytes: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            if offset >= self.packets {
+                if self.read.fetch_add(1, Ordering::Relaxed) < self.slow {
+                    std::thread::sleep(self.each);
+                }
+            }
+            self.file.read_exact_at(offset, bytes)
+        }
+    }
+
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn a_look_for_orientation_messages_ends_at_the_limit() {
+        const PACKETS: u64 = 12;
+        let patience = Duration::from_secs(1);
+        let mut data = movie(25, 12);
+        // NAL unit lengths of one byte, and half a turn in every packet.
+        let record = (data.windows(5)).position(|bytes| bytes == [1, 66, 0, 30, 0xff]);
+        data[record.unwrap() + 4] = 0xfc;
+        let packets = data.len() - 12 * 8;
+        for packet in data[packets..].chunks_mut(8) {
+            packet.copy_from_slice(&[6, 6, 47, 3, 0x10, 0, 0x14, 0]);
+        }
+        let output = std::env::temp_dir().join(format!("coreav-turn-{}.mp4", std::process::id()));
+        let encode = |time| {
+            let options = TranscodeOptions {
+                native_h264: Some(crate::native_h264::NativeH264::new(
+                    crate::native_h264::RateMode::Crf(23),
+                )),
+                rotation: Rotation::Applied,
+                timeout: patience,
+                time,
+                ..TranscodeOptions::default()
+            };
+            let read = AtomicU64::new(0);
+            let source = SlowPackets {
+                file: coreav_isobmff::SliceSource::new(&data),
+                packets: packets as u64,
+                // The first packet is read once before.
+                slow: PACKETS + 1,
+                each: Duration::from_millis(150),
+                read: &read,
+            };
+            let backend = Slow {
+                each: Duration::ZERO,
+                stuck: None,
+            };
+            let done = transcode(
+                source,
+                SourceKind::Mp4,
+                &options,
+                &[&backend],
+                None,
+                &output,
+                &mut Vec::new(),
+            );
+            (done.map(|done| done.video.frames), read.into_inner())
+        };
+        let (ended, read) = encode(None);
+        assert!(
+            matches!(&ended, Err(Error::Decode(e)) if e.kind == ErrorKind::Timeout),
+            "{ended:?}"
+        );
+        assert!(read < PACKETS, "{read}");
+        // Every packet looked at is progress.
+        let (ended, read) = encode(Some(TimeLimit::progress(patience).unwrap()));
+        assert_eq!(ended.unwrap(), PACKETS);
+        assert!(read >= 2 * PACKETS, "{read}");
+    }
+
     /// x264 gives most pictures after its last frame, and the reader holds
     /// them until the period ends.
     #[cfg(unix)]
@@ -3577,35 +3707,6 @@ mod tests {
         encode(None).unwrap();
         let ended = encode(Some(2)).unwrap_err();
         assert!(matches!(ended, crate::ffv1::Error::Timeout), "{ended:?}");
-    }
-
-    /// Counts the reads from `packets` on, and waits before the first `slow`.
-    #[cfg(feature = "h264-native")]
-    struct SlowPackets<'a> {
-        file: coreav_isobmff::SliceSource<'a>,
-        packets: u64,
-        slow: u64,
-        each: Duration,
-        read: &'a AtomicU64,
-    }
-
-    #[cfg(feature = "h264-native")]
-    impl Source for SlowPackets<'_> {
-        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
-            self.file.len()
-        }
-        fn read_exact_at(
-            &mut self,
-            offset: u64,
-            bytes: &mut [u8],
-        ) -> Result<(), coreav_isobmff::Error> {
-            if offset >= self.packets {
-                if self.read.fetch_add(1, Ordering::Relaxed) < self.slow {
-                    std::thread::sleep(self.each);
-                }
-            }
-            self.file.read_exact_at(offset, bytes)
-        }
     }
 
     /// The native decoder's frames may need cutting, so every keyframe's header

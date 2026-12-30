@@ -26,7 +26,7 @@ The synthetic `many-slices` fixture supplies five slices for a four-macroblock p
 
 Caller-lowered frame width, height and pixel limits constrain the codec's visible geometry in that same callback, not its macroblock padding. For example, caller limits of 1,920 by 1,080 and 2,073,600 pixels permit a coded 1,920-by-1,088 grid cropped to 1,080. The fixed coded-grid caps still apply before allocation even if the visible crop is small.
 
-The codec owns its 32 MiB bound, including packed output. The caller owns the restored packet and planning account separately. The operation requires exactly one frame at the selected packet's timestamp. Decoder state and packet bytes drop first, then the plan and account drop before rendering. The source is the codec-produced CPU picture, not an arbitrary `Picture` with unknown capacity or a GPU download. The bounded path does not call the native retry timer or `Instant`; Node owns its external worker deadline.
+The codec owns its 32 MiB bound, including packed output. The caller owns the restored packet and planning account separately. The operation requires exactly one frame at the selected packet's timestamp. The file's reader drops once the packet is read, so nothing after that can read the file again. The display orientation message comes from the packet's first 4,096 bytes and is read without heap allocation. Decoder state drops first, then the packet bytes, then the plan and account before rendering. The source is the codec-produced CPU picture, not an arbitrary `Picture` with unknown capacity or a GPU download. The bounded path does not call the native retry timer or `Instant`; Node owns its external worker deadline.
 
 ## Rendering reuses the phase
 
