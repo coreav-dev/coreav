@@ -412,7 +412,7 @@ AC-3 decoder, so these entries are in the default build.
   layer, alternate group, volume and presentation size;
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes
   mapped through the QuickTime File Format table (code 0, English, becomes
-  `eng`); creation times.
+  `eng`), which every writer of MP4 and M4A copies uses; creation times.
 - The matrix (rotation) of a copied video track is the track header's
   multiplied by the movie header's (ISO/IEC 14496-12 8.3.2 and 8.2.2), and
   the output's movie header has the identity, as FFmpeg writes them. A movie

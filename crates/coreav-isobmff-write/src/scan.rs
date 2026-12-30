@@ -1,11 +1,11 @@
 //! A bounded walk of the source's box tree for the full-file remux
 //! (`docs/design/remux.md`): what the parser does not expose (edit lists as
-//! stored, track header flags, the raw language code, the children of the
-//! first sample entry, the metadata boxes) and every box the output does not
-//! carry, for the summary. Box headers only, plus a few small payloads read
-//! through fixed buffers and every edit list (bounded by
-//! `max_box_bytes`); the boxes visited count against `max_total_boxes`,
-//! `max_top_level_boxes` and `max_fragments`, as probe counts them.
+//! stored, track header flags, the children of the first sample entry, the
+//! metadata boxes) and every box the output does not carry, for the summary.
+//! Box headers only, plus a few small payloads read through fixed buffers and
+//! every edit list (bounded by `max_box_bytes`); the boxes visited count
+//! against `max_total_boxes`, `max_top_level_boxes` and `max_fragments`, as
+//! probe counts them.
 
 use crate::moov::{EditEntry, TrackFlags, overflow};
 use coreav_isobmff::{
@@ -91,8 +91,6 @@ pub(crate) struct TrakScan {
     /// The edit list box (the last one, as probe reads it); its entries
     /// are read only for the streams that are kept ([`read_elst`]).
     pub(crate) elst: Option<BoxHeader>,
-    /// The media header's language field as stored.
-    pub(crate) language: Option<u16>,
     /// `udta` and `meta` children of the `trak`, in order.
     pub(crate) tags: Vec<BoxHeader>,
     /// `stbl` children that hold per-sample information without file
@@ -348,7 +346,7 @@ fn walk_trak<S: Source>(
                 let mut minf = Vec::new();
                 walk.children(&child, 0, 3, &mut |walk, m| {
                     match &m.kind.0 {
-                        b"mdhd" => out.language = mdhd_language(walk, &m)?,
+                        b"mdhd" => {}
                         b"hdlr" => {
                             let mut buf = [0u8; 12];
                             if walk.prefix(&m, &mut buf)? == buf.len() {
@@ -523,22 +521,6 @@ fn tkhd<S: Source>(
         be_u32(bytes, 4 + 16).map(u64::from)
     };
     Ok((fields, duration))
-}
-
-/// The media header's 16-bit language field (8.4.2).
-fn mdhd_language<S: Source>(
-    walk: &mut Walk<'_, S>,
-    header: &BoxHeader,
-) -> Result<Option<u16>, Error> {
-    let mut buf = [0u8; 36];
-    let n = walk.prefix(header, &mut buf)?;
-    let bytes = buf.get(..n).unwrap_or(&[]);
-    let at = if bytes.first() == Some(&1) {
-        4 + 28
-    } else {
-        4 + 16
-    };
-    Ok(be_i16(bytes, at).map(|v| u16::from_be_bytes(v.to_be_bytes())))
 }
 
 /// Bytes charged per edit list entry: the source's entry and the output's

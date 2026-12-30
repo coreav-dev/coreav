@@ -831,7 +831,7 @@ impl Header {
                 movie.creation_time,
                 track.creation_time,
                 track.media_creation_time,
-                language(track.language),
+                language(track),
             ),
             HeaderMetadata::Clear => (0, 0, 0, *b"und"),
             HeaderMetadata::MediaTime => (
