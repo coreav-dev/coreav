@@ -165,6 +165,7 @@ jobs:
             3.9
             3.13
       - name: Test the wheel against the coreav binary
+        timeout-minutes: 10
         env:
           COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
           COREAV_CLI: ${{ github.workspace }}/target/release/coreav
@@ -218,6 +219,7 @@ jobs:
         with:
           platforms: arm64
       - name: Test the wheel on arm64 (emulated)
+        timeout-minutes: 10
         run: |
           docker run --rm --platform linux/arm64 \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/coreav-fixtures:/fixtures:ro" \
@@ -265,6 +267,7 @@ jobs:
           name: fixtures
           path: ${{ runner.temp }}/coreav-fixtures
       - name: Test the wheel
+        timeout-minutes: 10
         env:
           COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
           PYTHONDONTWRITEBYTECODE: '1'
