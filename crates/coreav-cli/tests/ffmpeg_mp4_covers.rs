@@ -253,6 +253,12 @@ fn a_command_that_keeps_no_cover_names_it() {
         ),
         (&sound, &["-c:a", "copy"], "out.mp4", None),
         (
+            &sound,
+            &["-i", second, "-vn", "-c", "copy"],
+            "out.mp4",
+            None,
+        ),
+        (
             &plain,
             &["-i", second, "-map", "0:v", "-map", "1", "-c", "copy"],
             "out.mp4",
@@ -270,7 +276,7 @@ fn a_command_that_keeps_no_cover_names_it() {
         assert_eq!(printed, expected.unwrap_or_default(), "{args:?}");
     }
     // Beside more metadata than a copy holds, the cover goes with it.
-    let why = "the metadata around it is too large to copy";
+    let why = "the metadata around it cannot be copied";
     for (input, output) in [
         (&sound, "out.m4a"),
         (&sound, "out.mp4"),

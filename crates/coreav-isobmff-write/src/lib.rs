@@ -127,7 +127,8 @@ pub struct Summary {
     pub timescale: u32,
     /// Sum of the decode durations, in media ticks of `timescale`.
     pub duration: u64,
-    /// As [`RemuxSummary::uncopied_metadata`].
+    /// As [`RemuxSummary::uncopied_metadata`], and where the other boxes are
+    /// that were left out with a cover picture to keep in them.
     pub uncopied_metadata: Vec<core::ops::Range<u64>>,
 }
 

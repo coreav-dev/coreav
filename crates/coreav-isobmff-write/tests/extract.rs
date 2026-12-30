@@ -1497,6 +1497,61 @@ fn keyed_meta(keys: &[&[u8]], count: u32, entries: &[(u32, u32, &[u8])]) -> Vec<
     )
 }
 
+/// Keyed artwork over 1 MiB is found with its keys before or after it. Where
+/// the keys do not tell what is artwork, the box is left out and named, and what
+/// comes after it stays.
+#[test]
+fn large_keyed_artwork_stays_when_its_keys_are_whole() {
+    let keys: [&[u8]; 2] = [b"com.apple.quicktime.title", b"com.apple.quicktime.artwork"];
+    let picture = vec![9; 1_100_000];
+    let entries: [(u32, u32, &[u8]); 2] = [(1, 1, b"Keyed title"), (2, 13, &picture)];
+    let plain = aac_movie(100, 10, None, false);
+    let whole = keyed_meta(&keys, 2, &entries);
+    let at = |kind: &[u8]| whole.windows(4).position(|w| w == kind).unwrap() - 4;
+    let (first, list) = (at(b"keys"), at(b"ilst"));
+    let last = [
+        &whole[..first],
+        &whole[list..],
+        &whole[first..list],
+        &bx(b"free", &vec![0; 15 << 20]),
+    ]
+    .concat();
+    let last = bx(b"meta", &last[8..]);
+    let covr = u32::from_be_bytes(*b"covr");
+    let short = keyed_meta(&keys, 3, &[entries[0], (covr, 13, &picture)]);
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let gapless = smpb_item(" 00000000 00000840 00000120 00000000000186A0 00000000");
+    let after = items_udta(&[title.clone(), gapless]);
+    let title = items_udta(&[title]);
+    for (meta, kept) in [(&whole, true), (&last, true), (&short, false)] {
+        let inside = [&meta[..], &after[8..]].concat();
+        let udta = bx(b"udta", &inside);
+        let source = with_moov_children(&plain, &udta);
+        let place = source.windows(64).position(|w| w == &picture[..64]);
+        let place = place.unwrap() as u64;
+        let mut out = Vec::new();
+        let summary = extract_audio_from(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            Rational::from_int(0),
+            &[],
+            &[place],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(has(&out, meta), kept);
+        assert!(has(&out, &title[8..]));
+        let named = summary.uncopied_metadata.iter();
+        assert_eq!(
+            named.filter(|b| b.contains(&place)).count(),
+            usize::from(!kept)
+        );
+    }
+}
+
 #[test]
 fn keyed_artwork_is_left_out() {
     // QuickTime metadata whose second key is the artwork key, in the movie

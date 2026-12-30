@@ -524,17 +524,24 @@ fn described<'m, S: Source>(
     }
     let mut retained = Retained::new(limits);
     let mut covers = Covers::default();
+    let keep: BTreeSet<u64> = keep.iter().copied().collect();
+    let mut gone = Vec::new();
     let movie_boxes = tags_without(
         None,
         movie.tag_boxes(),
         Exclude::Extraction {
             item: smpb,
-            keep: &keep.iter().copied().collect(),
+            keep: &keep,
         },
         source,
         &mut retained,
         &mut covers,
-        &mut |_| {},
+        &mut |left_out| {
+            let place = left_out.place();
+            if keep.range(place.clone()).next().is_some() {
+                gone.push(place);
+            }
+        },
     )?;
     let track_boxes = tags_without(
         Some(track.stream_index),
@@ -548,12 +555,13 @@ fn described<'m, S: Source>(
         &mut Covers::default(),
         &mut |_| {},
     )?;
+    gone.extend(retained.uncopied());
     Ok(Described {
         movie: movie_boxes,
         track: track_boxes,
         handler_name,
         covers,
-        uncopied: retained.uncopied(),
+        uncopied: gone,
     })
 }
 

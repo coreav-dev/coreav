@@ -1434,6 +1434,11 @@ pub(crate) struct Gone {
 }
 
 impl Gone {
+    /// Where the box is in the source.
+    pub(crate) fn place(&self) -> Range<u64> {
+        self.skipped.header.offset..self.skipped.header.end()
+    }
+
     fn not_carried(parent: Path, header: BoxHeader) -> Self {
         Self {
             skipped: Skipped { parent, header },

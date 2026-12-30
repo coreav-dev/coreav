@@ -123,7 +123,13 @@ impl<S: Source> Reader<'_, S> {
                 }
             }
         }
-        let mut own_keys = Vec::new();
+        let own_keys = match level {
+            Level::Meta => match self.keys((at, end))? {
+                Some(keys) => keys,
+                None => return Ok(None),
+            },
+            _ => Vec::new(),
+        };
         let listed = match level {
             Level::List => metadata::keys(keys).unwrap_or_default(),
             _ => Vec::new(),
@@ -149,9 +155,6 @@ impl<S: Source> Reader<'_, S> {
                 if inner == Level::Item && has_markers(body) {
                     return Ok(None);
                 }
-                if level == Level::Meta && child.kind.0 == *b"keys" {
-                    own_keys = body.to_vec();
-                }
                 copied
             } else {
                 self.container(
@@ -171,6 +174,28 @@ impl<S: Source> Reader<'_, S> {
             at = next;
         }
         self.copy(at, end)
+    }
+
+    /// The payload of the `keys` box among the children of a `meta` box, empty
+    /// without one. `None` when it is larger than the room or lacks a key that
+    /// it counts, so that a keyed cover could not be told apart.
+    fn keys(&mut self, (mut at, end): Range) -> Result<Option<Vec<u8>>, Error> {
+        while let Some(child) = self.child(at, end)? {
+            at = child.end();
+            if child.kind.0 != *b"keys" {
+                continue;
+            }
+            let start = child.payload_offset();
+            let len = usize::try_from(at.saturating_sub(start)).unwrap_or(usize::MAX);
+            let mut keys = Vec::new();
+            if len > self.room || keys.try_reserve_exact(len).is_err() {
+                return Ok(None);
+            }
+            keys.resize(len, 0);
+            self.source.read_exact_at(start, &mut keys)?;
+            return Ok(metadata::keys(&keys).is_some().then_some(keys));
+        }
+        Ok(Some(Vec::new()))
     }
 
     /// Adds a box whose children are read, with the size they then have.

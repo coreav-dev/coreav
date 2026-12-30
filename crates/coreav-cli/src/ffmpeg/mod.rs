@@ -1621,6 +1621,7 @@ fn selected_covers(command: &Command, reports: &[Report]) -> Vec<(usize, usize)>
     let video = |stream: &&Stream| stream.kind == StreamKind::Video && !stream.attached_pic;
     let selected = match select_sources(command, &streams, &ranges) {
         Ok(selected) => selected,
+        Err(_) if command.no_video => Vec::new(),
         // `ffmpeg` takes a video before any cover picture.
         Err(_) if streams.iter().any(video) => Vec::new(),
         Err(_) => (0..streams.len()).collect(),
@@ -1664,7 +1665,7 @@ fn over_mp4_covers(
         } else if let Some(rest) = rest {
             left = rest;
             kept = Some(place.offset);
-            "the metadata around it is too large to copy"
+            "the metadata around it cannot be copied"
         } else {
             over.insert(place.offset);
             PAST_LIMIT
