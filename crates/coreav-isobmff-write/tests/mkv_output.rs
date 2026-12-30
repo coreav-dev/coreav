@@ -31,6 +31,7 @@ fn options() -> OutputOptions<'static> {
         encoders: &[],
         origin: Rational::from_int(0),
         unknown_shape: false,
+        frame_rate: None,
     }
 }
 fn copy(input: &[u8]) -> Result<Vec<u8>, coreav_mkv::Error> {

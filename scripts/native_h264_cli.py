@@ -516,11 +516,12 @@ def retimed(ffmpeg, ffprobe, root, current, previous, options):
 
 
 def paced(ffmpeg, root, current, previous, options):
-    """Whether a copy to Matroska states a frame duration for its video where
-    the base states none. It is the pinned FFmpeg's, to the nanosecond, every
+    """Whether a copy or a libx264 encode to Matroska states a frame duration
+    for its video where the base states none. It is the pinned FFmpeg's, to the nanosecond, every
     block lasts as long as the base's, and all else but the tags is the
     base's too, as for `without_tags`."""
-    if current.suffix != '.mkv' or list(options[-2:]) != ['-c', 'copy']:
+    pairs = list(zip(options, options[1:]))
+    if current.suffix != '.mkv' or ('-c', 'copy') not in pairs and ('-c:v', 'libx264') not in pairs:
         return False
     oracle = root / 'paced.mkv'
     run([ffmpeg, '-nostdin', '-v', 'error', '-y', *options, oracle])

@@ -44,6 +44,10 @@ pub struct OutputOptions<'a> {
     /// Whether a replaced video whose sample entry states no pixel shape is
     /// written as one of unknown shape, not as square.
     pub unknown_shape: bool,
+    /// The frame rate of the source of the replaced video, if known. It gives
+    /// the track's frame duration where the frames keep to it. Without it,
+    /// only frames that are even in milliseconds state theirs.
+    pub frame_rate: Option<(u32, u32)>,
 }
 
 /// Tags, each a name and its text.
@@ -509,8 +513,12 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                         None => None,
                     };
                 }
+            } else if options.frame_rate.is_some() {
+                t.state_frame_duration(options.frame_rate);
             } else {
-                cadence(t);
+                let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
+                times.sort_unstable();
+                t.header.default_duration_ns = equal_step(&times);
             }
             t.prefix.clear();
         }
@@ -1142,58 +1150,72 @@ fn with_room_for(
     }
 }
 
-fn cadence(t: &mut InputTrack) {
-    if !matches!(t.header.media, Media::Video { .. }) {
-        return;
-    }
-    let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
-    times.sort_unstable();
-    let step = times.windows(2).next().and_then(|w| match w {
-        [a, b] => b.checked_sub(*a),
-        _ => None,
-    });
-    if let Some(step) = step.filter(|s| *s > 0)
-        && times
-            .windows(2)
-            .all(|w| matches!(w,[a,b] if b.checked_sub(*a)==Some(step)))
-    {
-        t.header.default_duration_ns = Some(step as u64);
-    }
-}
-
 /// Whether `ticks` is `length / steps` ticks, or that rounded up or down where
 /// it is no whole number.
 fn rounded(ticks: i128, length: i128, steps: i128) -> bool {
     (ticks * steps - length).abs() < steps
 }
 
-/// States the frame duration of a copied video track whose frames are evenly
-/// spaced: exactly where the source's clock can hold their duration, otherwise
-/// up to its rounding, from 10 ticks a frame. A 90 kHz clock has 23.976 frames a second 3,753 or 3,754
-/// ticks apart. The presentation times are rounded to milliseconds already, so
-/// the decode times give the step: with the last frame's duration as FFmpeg
-/// averages them, or without it where that frame lasts longer or shorter than
-/// the others. Frames that are even only in milliseconds get the step of
-/// `cadence`, and keep their own durations where those differ.
-fn copied_cadence(t: &mut InputTrack) {
-    cadence(t);
+/// The step between presentation times that are all equally far apart.
+fn equal_step(times: &[i64]) -> Option<u64> {
+    let mut steps = times.windows(2).map(|pair| match pair {
+        [a, b] => b.checked_sub(*a),
+        _ => None,
+    });
+    let step = steps.next()?.filter(|step| *step > 0)?;
+    steps
+        .all(|other| other == Some(step))
+        .then_some(step as u64)
+}
+
+/// States the frame duration of a video track whose frames are evenly spaced:
+/// exactly where the clock of `time_base` can hold their duration, otherwise
+/// up to its rounding, from 10 ticks a frame. A 90 kHz clock has 23.976
+/// frames a second 3,753 or 3,754 ticks apart. `packets` are the track's in
+/// decode order, each with its decode time in nanoseconds. The presentation
+/// times are rounded to milliseconds already, so the decode times give the
+/// step: with the last frame's duration as FFmpeg averages them, or without
+/// it where that frame lasts longer or shorter than the others. A known `rate`
+/// comes first, in a clock of any resolution, if every frame is in its place
+/// up to the clock's rounding; frames that don't keep to it and are even in
+/// milliseconds get that step. So do frames that are even only in
+/// milliseconds, and they keep their own durations where those differ. With a
+/// known rate, no step below a millisecond is stated, which readers of a
+/// clock in milliseconds would round to nothing, and the last frame shown
+/// keeps its own duration, which ends the file. Without `average` only the
+/// known rate is stated. A track that states no duration leaves its packets'
+/// as they are.
+pub fn state_frame_duration<'a>(
+    track: &mut Track,
+    time_base: Rational,
+    rate: Option<(u32, u32)>,
+    average: bool,
+    packets: impl IntoIterator<Item = (&'a mut Packet, i64)>,
+) {
     const SECOND: i128 = 1_000_000_000;
-    if !matches!(t.header.media, Media::Video { .. }) {
+    if !matches!(track.media, Media::Video { .. }) {
         return;
     }
-    let (num, den) = (t.time_base.num, i128::from(t.time_base.den));
+    let mut packets: Vec<_> = packets.into_iter().collect();
+    let mut times: Vec<_> = packets.iter().map(|(packet, _)| packet.pts_ns).collect();
+    times.sort_unstable();
+    let frame = rate
+        .filter(|(frames, _)| *frames > 0)
+        .map(|(frames, seconds)| u64::from(seconds) * 1_000_000_000 / u64::from(frames));
+    let equal = equal_step(&times).filter(|step| average || Some(*step) == frame);
+    track.default_duration_ns = equal;
+    let (num, den) = (time_base.num, i128::from(time_base.den));
     let ticks = |ns: i64| (i128::from(ns) * den + num * SECOND / 2).div_euclid(num * SECOND);
-    let (Some(first), Some(last)) = (t.packets.first(), t.packets.last()) else {
+    let (Some((_, first)), Some((last, last_dts))) = (packets.first(), packets.last()) else {
         return;
     };
-    let (first, steps) = (ticks(first.dts_ns), t.packets.len() as i128 - 1);
-    let length = ticks(last.dts_ns) - first;
-    let own = last.packet.duration_ns.and_then(|d| i64::try_from(d).ok());
+    let (first, steps) = (ticks(*first), packets.len() as i128 - 1);
+    let length = ticks(*last_dts) - first;
+    let own = last.duration_ns.and_then(|d| i64::try_from(d).ok());
     let whole = own.map(|own| (length + ticks(own), steps + 1));
-    let places: Vec<_> = t.packets.iter().map(|s| ticks(s.dts_ns) - first).collect();
+    let places: Vec<_> = packets.iter().map(|(_, dts)| ticks(*dts) - first).collect();
     let even = |&(length, steps): &(i128, i128)| {
         length > 0
-            && (length >= 10 * steps || length % steps == 0)
             && places
                 .iter()
                 .zip(0..)
@@ -1202,32 +1224,40 @@ fn copied_cadence(t: &mut InputTrack) {
                 .windows(2)
                 .all(|pair| matches!(pair, [a, b] if rounded(b - a, length, steps)))
     };
-    let mut lengths = whole.into_iter().chain([(length, steps)]);
-    let Some((length, steps)) = lengths.find(even).filter(|_| steps > 0) else {
+    let known = rate
+        .filter(|(frames, _)| *frames > 0 && num <= SECOND)
+        .map(|(frames, seconds)| (i128::from(seconds) * den, i128::from(frames) * num));
+    let averaged = whole.into_iter().chain([(length, steps)]);
+    let mut averaged = averaged
+        .filter(|(length, steps)| *steps > 0 && (*length >= 10 * steps || length % steps == 0));
+    let known = known.filter(even);
+    let average = average && times.len() > 1 && (rate.is_none() || equal.is_none());
+    let averaged = || averaged.find(even).filter(|_| average);
+    let Some((length, steps)) = known.or_else(averaged) else {
         return;
     };
     let step = length * num * SECOND / (steps * den);
     let tick = i128::from(length >= 10 * steps) * num * SECOND / den + 1;
-    if step == 0 {
+    if step == 0 || rate.is_some() && step < 1_000_000 {
         return;
     }
-    let mut times: Vec<_> = t.packets.iter().map(|s| s.packet.pts_ns).collect();
-    times.sort_unstable();
     let start = times.first().map_or(0, |start| i128::from(*start));
     let slack = (tick + 1_000_000).min(step / 2);
     let presented = times.iter().zip(0..).all(|(time, n)| {
-        let place = length * n * num * SECOND / (steps * den);
-        (i128::from(*time) - start - place).abs() <= slack
+        let place = length.checked_mul(n * num * SECOND);
+        place
+            .is_some_and(|place| (i128::from(*time) - start - place / (steps * den)).abs() <= slack)
     });
     let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
         return;
     };
-    t.header.default_duration_ns = Some(step);
-    for stored in &mut t.packets {
-        let own = stored.packet.duration_ns;
-        let own = own.and_then(|own| i64::try_from(own).ok());
-        if own.is_some_and(|own| rounded(ticks(own), length, steps)) {
-            stored.packet.duration_ns = Some(step);
+    track.default_duration_ns = Some(step);
+    let last = times.last().filter(|_| rate.is_some());
+    for (packet, _) in &mut packets {
+        let own = packet.duration_ns.and_then(|own| i64::try_from(own).ok());
+        if Some(&packet.pts_ns) != last && own.is_some_and(|own| rounded(ticks(own), length, steps))
+        {
+            packet.duration_ns = Some(step);
         }
     }
 }
@@ -1272,6 +1302,11 @@ fn output_pts(value: i64, delay: u64) -> Result<i64, Error> {
         .ok_or_else(overflow)
 }
 impl InputTrack {
+    fn state_frame_duration(&mut self, rate: Option<(u32, u32)>) {
+        let packets = self.packets.iter_mut().map(|s| (&mut s.packet, s.dts_ns));
+        state_frame_duration(&mut self.header, self.time_base, rate, true, packets);
+    }
+
     fn presentation_ns(&self, value: i64) -> Result<i64, Error> {
         let shifted = Rational::from_int(i128::from(value))
             .checked_add(self.offset)

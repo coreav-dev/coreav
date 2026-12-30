@@ -476,6 +476,13 @@ that expose CoreAV limitations. They do not mask differences in
   timestamp window, using the signalled clock when no standard rate fits.
   FFmpeg's estimator can choose another rate. Neither estimate replaces
   the stored timestamps; no container clause chooses between them.
+- **Packet durations and level of a browser's VP9 recording.** In a
+  fragmented MP4 recorded by Chrome, each `trun` box states its samples'
+  durations (ISO/IEC 14496-12 8.8.8), and the `vpcC` box states level 0.
+  CoreAV prints both as stored: packets of 921 to 1,977 ticks and the MIME
+  codec string `vp09.00.00.08`. The pinned ffprobe prints 1,000 ticks or
+  no duration for the packets, and `vp09.00.21.08`, a level that the file
+  doesn't state.
 - **Cover picture positions in a compressed movie.** A cover picture's
   bytes are stored inside the movie box. When that box is compressed
   (QuickTime `cmov`, [`design/compressed-movie.md`](design/compressed-movie.md)),

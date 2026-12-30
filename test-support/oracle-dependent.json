@@ -302,6 +302,7 @@
     "an_encode_leaves_out_a_title_that_a_second_command_cannot_read",
     "an_encode_that_leaves_tags_out_says_so_unless_told_not_to",
     "an_encode_to_matroska_keeps_tags_and_dispositions_as_the_oracle_does",
+    "an_encode_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does",
     "an_ffv1_encode_has_the_oracles_tags",
     "audio_replacements_keep_sample_exact_priming_and_padding_in_matroska",
     "automatic_text_subtitles_are_refused_unless_explicitly_excluded",
