@@ -1721,6 +1721,18 @@ fn a_cut_leaves_out_what_measures_its_source() {
     assert!(!has(&cut(&tagged_twice(&[alone])), b"udta"));
 }
 
+/// Many items can name one long key, which must not be read for each of them.
+#[test]
+fn a_cut_reads_no_long_key_for_each_of_its_items() {
+    let key = [&b"DURATION-"[..], &vec![b'a'; 1 << 20]].concat();
+    let entries = vec![(1, 1, &b"v"[..]); 20_000];
+    let file = tagged_twice(&[keyed_meta(&[&key], 1, &entries)]);
+    let started = std::time::Instant::now();
+    assert!(has(&cut(&file), b"DURATION-aaaa"));
+    let taken = started.elapsed();
+    assert!(taken < std::time::Duration::from_secs(5), "{taken:?}");
+}
+
 /// A box that can hold times or offsets of the source, or that is not known,
 /// stays out of a cut.
 #[test]

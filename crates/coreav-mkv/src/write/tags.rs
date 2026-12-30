@@ -73,10 +73,13 @@ const GAPLESS: &str = "iTunSMPB";
 /// (RFC 5646) of up to 35 bytes, which its section 4.4.1 asks readers to hold.
 fn named(key: &[u8], names: &[&str]) -> bool {
     let is_language = |tag: &[u8]| {
+        // Many items of a file can name one long key, so its length comes first.
+        if tag.len() > 35 {
+            return false;
+        }
         let mut parts = tag.split(|byte| *byte == b'-');
         let language = parts.next().unwrap_or_default();
-        tag.len() <= 35
-            && matches!(language.len(), 2 | 3)
+        matches!(language.len(), 2 | 3)
             && language.iter().all(u8::is_ascii_alphabetic)
             && parts.all(|p| matches!(p.len(), 1..=8) && p.iter().all(u8::is_ascii_alphanumeric))
     };
