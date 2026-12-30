@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use crate::{Error, ErrorKind};
+use crate::{Error, ErrorKind, after};
 
 /// How often the time that counts is added up at least.
 const TICK: Duration = Duration::from_millis(100);
@@ -83,6 +83,14 @@ impl Progress {
     pub fn left(&self) -> Duration {
         self.0.patience.saturating_sub(self.0.time().idle)
     }
+
+    /// When this ends the work if nothing finishes from now on, or `None` once
+    /// it has. The time and what is left of it are read at one moment.
+    pub fn deadline(&self) -> Option<Instant> {
+        let time = self.0.time();
+        let left = self.0.patience.saturating_sub(time.idle);
+        (!left.is_zero()).then(|| after(time.until, left))
+    }
 }
 
 impl PartialEq for Progress {
@@ -109,15 +117,19 @@ impl Clock {
     /// The time, added up until now.
     fn time(&self) -> MutexGuard<'_, Time> {
         let mut time = self.time.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        let passed = now.saturating_duration_since(time.until);
-        time.until = now;
-        time.add(passed);
+        time.pass(Instant::now());
         time
     }
 }
 
 impl Time {
+    /// Adds up the time until `now`, unless a clock that stepped back gave it.
+    fn pass(&mut self, now: Instant) {
+        let passed = now.saturating_duration_since(self.until);
+        self.until = self.until.max(now);
+        self.add(passed);
+    }
+
     fn add(&mut self, passed: Duration) {
         let counted = passed.min(LONGEST_TICK);
         self.counted = self.counted.saturating_add(counted);
@@ -175,6 +187,32 @@ mod tests {
         let idle = progress.patience() - progress.left();
         let worked = started.elapsed() - waited;
         assert!(idle <= worked, "{idle:?} of {worked:?}");
+    }
+
+    #[test]
+    fn no_time_counts_twice_after_a_step_back() {
+        let start = Instant::now();
+        let mut time = Time {
+            idle: Duration::ZERO,
+            counted: Duration::ZERO,
+            until: start,
+        };
+        for millis in [100, 40, 100, 130] {
+            time.pass(start + Duration::from_millis(millis));
+        }
+        assert_eq!(time.idle, Duration::from_millis(130));
+        assert_eq!(time.counted, Duration::from_millis(130));
+    }
+
+    #[test]
+    fn a_deadline_is_what_is_left_until_there_is_nothing() {
+        let progress = Progress::new(Duration::from_secs(60)).unwrap();
+        let before = Instant::now();
+        let deadline = progress.deadline().unwrap();
+        assert!(deadline <= Instant::now() + progress.patience());
+        assert!(deadline >= before + Duration::from_secs(59));
+        progress.0.time().idle = Duration::from_secs(60);
+        assert_eq!(progress.deadline(), None);
     }
 
     #[test]
