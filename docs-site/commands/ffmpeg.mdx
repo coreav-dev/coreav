@@ -40,7 +40,7 @@ Copies into MP4 or M4A keep the cover pictures that they select, as FFmpeg does,
 
 Copies, cuts and segments from MP4 or MOV into MP4 keep the title, artist and other tags of the file, and each stream's name. With `-ss` before `-i`, a source with tags goes to FFmpeg.
 
-In MPEG-TS and HLS, the only tags are the names of the service and of its provider. As with FFmpeg, a `service_name` tag or else the title becomes the name, and a `service_provider` tag names the provider. The other tags are left out. When the two names together are longer than 252 bytes, or one is not UTF-8, the file goes to FFmpeg, but a tag over 1 MiB counts as missing, and the service is then named `Service01`.
+In MPEG-TS and HLS, the only tags are the names of the service and of its provider. As with FFmpeg, a `service_name` tag or else the title becomes the name, and a `service_provider` tag names the provider. The other tags are left out. When the two names together are longer than 252 bytes, or one is not UTF-8, the file goes to FFmpeg. A tag over 1 MiB counts as missing.
 
 Copying AAC from Matroska to MP4 requires a qualified source clock. The initial subset is one 32 kHz mono/stereo AAC-LC stream, explicit configuration without SBR, a millisecond transport clock, 32 ms delay and full 1,024-sample frames with matching timestamps and duration declarations. Lacing, padding, source-clock changes and AAC selected beside video remain refused before output staging, with ordinary FFmpeg fallback outside strict-safe mode. A video-only selection from the same source and native `coreav remux` retain their existing behavior. Matroska to the M4A `ipod` muxer remains unsupported; `-f mp4` selects the MP4 rules regardless of the file extension.
 

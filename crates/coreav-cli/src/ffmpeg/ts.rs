@@ -84,7 +84,7 @@ pub(super) fn service(report: &Report) -> Result<Service, Refusal> {
         .any(|text| text.contains('\u{fffd}'))
     {
         return Err(Refusal::not_native(
-            "MPEG-TS with a title that is not UTF-8",
+            "MPEG-TS with a title or provider that may not be UTF-8",
         ));
     }
     Service::new(provider, name).ok_or_else(|| {

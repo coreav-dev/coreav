@@ -57,9 +57,9 @@ The language descriptor of the audio (H.222.0 2.6.19) has the type 2 where the s
 
 No other tag of the file changes a byte of FFmpeg's transport stream or playlist, so the others are left out here too.
 
-A descriptor holds 255 bytes, so with the provider `FFmpeg` a name has at most 246. FFmpeg writes a wrong length for one slightly longer, and stops at names over 255 bytes. In a name that starts with a control character, that character would name a character table. A name that is not UTF-8 stands with its own bytes in FFmpeg's table. All three are left to FFmpeg.
+A descriptor holds 255 bytes, so with the provider `FFmpeg` a name has at most 246. FFmpeg writes a wrong length for one slightly longer, and stops at names over 255 bytes. In a name that starts with a control character, that character would name a character table. A name that is not UTF-8 stands with its own bytes in FFmpeg's table. All three are left to FFmpeg. The probe replaces bytes that are not UTF-8 with U+FFFD, so a name that really has this character is left to FFmpeg too.
 
-A tag over 1 MiB is not read, so the service gets the name it has without that tag. FFmpeg stops with an error there.
+A tag over 1 MiB is not read, so the names are those of the file without that tag. FFmpeg stops with an error where it would use the tag.
 
 ### Rules
 

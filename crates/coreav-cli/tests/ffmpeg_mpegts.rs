@@ -433,11 +433,17 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         ],
     );
     // Latin-1, whose bytes FFmpeg writes as they are.
-    let latin = derived("latin.mp4", &[], &["-metadata", "title=Caf~"]);
-    let mut bytes = std::fs::read(&latin).unwrap();
-    let title = bytes.windows(4).position(|text| text == b"Caf~").unwrap();
-    bytes[title + 3] = 0xe9;
-    std::fs::write(&latin, bytes).unwrap();
+    let latin = |name: &str, tag: &str| {
+        let keyed = ["-movflags", "use_metadata_tags", "-metadata", tag];
+        let path = derived(name, &[], &keyed);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let text = bytes.windows(4).position(|text| text == b"Caf~").unwrap();
+        bytes[text + 3] = 0xe9;
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let title = latin("latin.mp4", "title=Caf~");
+    let provider = latin("provider.mp4", "service_provider=Caf~");
     let control = derived("control.mp4", &[], &["-metadata", "title=\tTitle"]);
     // An edit list that ends early, and one that starts after a keyframe.
     let edited = dir.join("edited.mp4");
@@ -476,7 +482,8 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         (&between, vec![], vec![], "out.ts"),
         (&titled, vec![], vec![], "out.ts"),
         (&named, vec![], vec![], "out.ts"),
-        (&latin, vec![], vec![], "out.ts"),
+        (&title, vec![], vec![], "out.ts"),
+        (&provider, vec![], vec![], "out.ts"),
         (&control, vec![], vec![], "out.ts"),
         (&ends, vec![], vec![], "out.ts"),
         (&skips, vec![], vec![], "out.ts"),
