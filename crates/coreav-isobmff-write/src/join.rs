@@ -321,7 +321,7 @@ pub fn join_mp4<S: Source, W: Write>(
     let video_entry = visual_sample_entry(first.video, &labels).map_err(JoinError::Output)?;
     Shared(source).release();
     let mut tracks = vec![TrackBox {
-        handler_name: None,
+        handler_name: first.video.handler_name.as_deref(),
         track_id: VIDEO_ID,
         header: TrackFlags::DEFAULT,
         media: Media::Video {
@@ -376,7 +376,7 @@ pub fn join_mp4<S: Source, W: Write>(
         }
         movie_duration = movie_duration.max(duration);
         tracks.push(TrackBox {
-            handler_name: None,
+            handler_name: a.track.handler_name.as_deref(),
             track_id: AUDIO_ID,
             header: TrackFlags::DEFAULT,
             media: Media::Audio,

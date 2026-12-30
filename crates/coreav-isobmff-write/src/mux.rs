@@ -22,10 +22,9 @@
 //! copies with; never the size of the media.
 
 use crate::boxes::{Fill, Node};
-use crate::chapters::ChapterTrack;
+use crate::chapters::{ChapterTrack, replace_nero_list};
 use crate::copy::{COPY_BUFFER, Window};
 use crate::covers::Covers;
-use crate::m4a::remove_chapters;
 use crate::moov::{
     CopiedBox, Media, MovieBox, Ties, TrackBox, TrackFlags, ftyp_minor, interleave, no_pictures,
     overflow, rescale, write_head, write_readable_head,
@@ -185,6 +184,7 @@ impl Head {
 }
 
 struct MuxTrack {
+    handler_name: Option<String>,
     header: TrackHeader,
     tables: Tables,
 }
@@ -307,7 +307,11 @@ impl Muxer {
             Chunking::Packets => Tables::with_chunk_bytes(header.timescale, self.table_limit, 0),
             Chunking::Contiguous => Tables::contiguous(header.timescale, self.table_limit),
         };
-        self.tracks.push(MuxTrack { header, tables });
+        self.tracks.push(MuxTrack {
+            header,
+            handler_name: None,
+            tables,
+        });
         Ok(self.tracks.len().saturating_sub(1))
     }
 
@@ -399,6 +403,15 @@ impl Muxer {
         Ok(())
     }
 
+    /// Sets a track's handler name (ISO/IEC 14496-12 8.4.3), in place of the
+    /// generic one.
+    pub fn set_handler_name(&mut self, track: usize, name: String) -> Result<(), Error> {
+        self.open()?;
+        let t = self.tracks.get_mut(track).ok_or(Error::NoSuchTrack)?;
+        t.handler_name = Some(name);
+        Ok(())
+    }
+
     /// Sets the boxes written at the end of a track box, such as `udta`.
     pub fn set_boxes(&mut self, track: usize, boxes: Vec<RawBox>) -> Result<(), Error> {
         self.open()?;
@@ -439,17 +452,7 @@ impl Muxer {
     /// Writes the Nero list of this user data box, or none, in place of any
     /// that the movie boxes have.
     pub(crate) fn replace_nero_list(&mut self, list: Option<RawBox>) {
-        let mut boxes = self.movie.boxes.iter_mut();
-        for user_data in boxes.by_ref().filter(|b| b.kind.0 == *b"udta") {
-            remove_chapters(&mut user_data.payload);
-        }
-        let Some(list) = list else { return };
-        let mut boxes = self.movie.boxes.iter_mut();
-        match boxes.find(|b| b.kind == list.kind) {
-            // In front, as a terminator can follow the boxes.
-            Some(user_data) => drop(user_data.payload.splice(..0, list.payload)),
-            None => self.movie.boxes.push(list),
-        }
+        replace_nero_list(&mut self.movie.boxes, list);
     }
 
     /// Sets the movie timescale, the unit of the edits and track durations
@@ -700,7 +703,7 @@ impl Muxer {
                 ),
             };
             boxes.push(TrackBox {
-                handler_name: None,
+                handler_name: track.handler_name.as_deref(),
                 track_id: u32::try_from(index)
                     .ok()
                     .and_then(|i| i.checked_add(1))

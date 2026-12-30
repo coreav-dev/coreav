@@ -1558,7 +1558,8 @@ fn list_samples<S: Source>(
             }
             .into());
         }
-        let (Ok(stored), Ok(size)) = (
+        let mut offset = packet.offset;
+        let (Ok(mut stored), Ok(mut size)) = (
             u32::try_from(packet.stored_size),
             u32::try_from(packet.size()),
         ) else {
@@ -1598,6 +1599,16 @@ fn list_samples<S: Source>(
         // listing passes the frame rather than in a pass of their own,
         // which over a network would read the file a second time.
         let source = packets.source_mut();
+        if plan.codec == Codec::Av1 && plan.prefix.is_empty() {
+            let mut head = [0u8; 3];
+            let filled = frame_head(source, &[], offset, stored, &mut head)?;
+            let delimiter = temporal_delimiter(head.get(..filled).unwrap_or_default());
+            if delimiter < stored {
+                offset += u64::from(delimiter);
+                stored -= delimiter;
+                size -= delimiter;
+            }
+        }
         let mut stated = false;
         let frame = match plan.codec {
             Codec::Opus => {
@@ -1662,7 +1673,7 @@ fn list_samples<S: Source>(
             _ => u32::try_from(plan.quantum).unwrap_or(0),
         };
         plan.samples.push(Record {
-            offset: packet.offset,
+            offset,
             stored,
             size,
             pts_ns,
@@ -1774,6 +1785,17 @@ fn frame_head<S: Source>(
         filled += wanted;
     }
     Ok(filled)
+}
+
+/// The bytes of the temporal delimiter OBU that a frame beginning with `head`
+/// starts with (AV1 specification 5.3 and 5.6), 0 without one. MP4 samples
+/// should have none (AV1 ISOBMFF binding 2.4).
+fn temporal_delimiter(head: &[u8]) -> u32 {
+    match head {
+        [0x12, 0, ..] => 2,
+        [0x16, _, 0] => 3,
+        _ => 0,
+    }
 }
 
 /// The samples at 48 kHz in an Opus packet whose first `len` bytes (at

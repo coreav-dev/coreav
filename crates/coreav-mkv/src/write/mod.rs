@@ -14,7 +14,7 @@ mod tags;
 
 pub use codec::CodecId;
 pub use plan::{Plan, plan, plan_with_metadata};
-pub use tags::{describes_encoding, describes_sound, duration_tag, source_tags};
+pub use tags::{describes_encoding, describes_extent, describes_sound, duration_tag, source_tags};
 
 use crate::{DocType, Limits};
 

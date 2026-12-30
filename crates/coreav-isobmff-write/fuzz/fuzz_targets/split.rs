@@ -62,6 +62,7 @@ fuzz_target!(|data: &[u8]| {
             _ => AudioChoice::Stream(usize::from(audio / 3)),
         },
         at,
+        keep_tags: audio % 2 == 0,
     };
     let collected = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
     let source = BufferedSource::new(SliceSource::new(input));

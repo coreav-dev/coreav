@@ -1526,6 +1526,7 @@ fn an_hevc_window_that_leaves_no_picture_is_refused_by_every_writer() {
         video: VideoChoice::First,
         audio: AudioChoice::First,
         at: SplitAt::Every(q(1, 2)),
+        keep_tags: false,
     };
     let mut opened = 0;
     source_error(

@@ -106,7 +106,8 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
     "chapters_change_neither_the_program_nor_the_media",
-    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does"
+    "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does",
+    "outputs_keep_the_tags_and_names_of_their_source"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",
@@ -168,10 +169,12 @@
     "a_damaged_offset_never_fills_more_than_the_pinned_ffmpeg",
     "a_fragmented_cut_keeps_its_first_frame_as_the_pinned_ffmpeg_does",
     "a_fragmented_h265_cut_starts_as_in_the_pinned_ffmpeg",
+    "a_hidden_h265_message_turns_the_thumbnail_whichever_decoder_runs",
     "a_late_seek_does_not_wait_for_the_frames_it_leaves_out",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_long_image_pipe_is_whole_or_left_to_the_fallback",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
+    "a_matrix_turns_an_encode_once_whichever_decoder_runs",
     "a_message_swaps_the_pixel_shape_whichever_decoder_runs",
     "a_message_turns_pictures_once_whichever_decoder_runs",
     "a_movie_matrix_of_zeros_shows_the_stored_frames",
@@ -269,6 +272,7 @@
     "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
+    "a_limit_before_the_input_counts_from_the_first_sample",
     "a_short_last_packet_ends_every_output",
     "a_subtitle_less_than_a_second_ahead_sets_the_files_start",
     "an_edit_past_the_declared_end_keeps_the_last_packet",
@@ -278,6 +282,7 @@
     "encoded_audio_leaves_the_sources_gapless_item_out",
     "encoded_outputs_place_late_audio_after_the_files_start",
     "lossless_outputs_have_no_silence_before_late_audio",
+    "opus_without_an_edit_list_keeps_its_time",
     "text_behind_many_bytes_in_fragments_does_not_set_the_start",
     "text_behind_two_videos_in_fragments_can_set_the_start",
     "text_in_fragments_sets_the_start_only_where_ffprobe_reads_it"

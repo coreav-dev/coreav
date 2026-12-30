@@ -2,6 +2,7 @@
 //! text sample per chapter, written from the text media of the QuickTime File
 //! Format, which the other tracks name with a `chap` reference.
 
+use crate::m4a::remove_chapters;
 use crate::moov::{Media, TrackBox, TrackFlags, overflow};
 use crate::mux::{Edit, Muxer, RawBox, Sample, TrackHeader, TrackMedia};
 use crate::rational::{round, scale, to_u64};
@@ -83,6 +84,20 @@ pub(crate) fn nero_list(chapters: &[Chapter], track: bool) -> Option<RawBox> {
         kind: FourCc(*b"udta"),
         payload: [&size.to_be_bytes()[..], &list].concat(),
     })
+}
+
+/// Writes the Nero list of the user data box `list`, or none, in place of any
+/// that the movie boxes `boxes` have.
+pub(crate) fn replace_nero_list(boxes: &mut Vec<RawBox>, list: Option<RawBox>) {
+    for user_data in boxes.iter_mut().filter(|b| b.kind.0 == *b"udta") {
+        remove_chapters(&mut user_data.payload);
+    }
+    let Some(list) = list else { return };
+    match boxes.iter_mut().find(|b| b.kind == list.kind) {
+        // In front, as a terminator can follow the boxes.
+        Some(user_data) => drop(user_data.payload.splice(..0, list.payload)),
+        None => boxes.push(list),
+    }
 }
 
 /// Follows the text of a sample: it is UTF-8.

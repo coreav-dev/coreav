@@ -541,3 +541,142 @@ fn start_inside_a_frame(path: &Path) {
     bytes[media_time..media_time + 4].copy_from_slice(&moved.to_be_bytes());
     std::fs::write(path, bytes).unwrap();
 }
+
+/// Cuts, copies, joins and encodes of the video keep the tags, names,
+/// languages and roles that the pinned FFmpeg keeps.
+#[test]
+fn outputs_keep_the_tags_and_names_of_their_source() {
+    let pin = test_oracle::require();
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("kept-tags-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |program: &Path, args: &str| {
+        let result = Command::new(program)
+            .args(args.split_whitespace())
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "off")
+            .env("COREAV_FFMPEG", pin.ffmpeg())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args}: {result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let make = |args: &str| run(pin.ffmpeg(), &format!("-nostdin -v error {args}"));
+    let audio_inputs = include_str!("../../../scripts/oracle-audio-args.txt");
+    make(&format!(
+        "-f lavfi {audio_inputs} -i testsrc2=size=64x48:rate=25:duration=4 \
+         -f lavfi {audio_inputs} -i sine=frequency=440:sample_rate=44100:duration=4 \
+         -c:v libx264 -threads:v 1 -g 25 -pix_fmt yuv420p -c:a aac bare.mp4"
+    ));
+    let tags = "-map 0 -c copy -metadata title=Song -metadata artist=Me -metadata album=Album \
+                -metadata date=2024 -metadata comment=Hi -metadata genre=Rock \
+                -metadata:s:v language=fra -metadata:s:a language=kor \
+                -metadata:s:a handler_name=Sound";
+    make(&format!(
+        "-i bare.mp4 {tags} -metadata track=3/9 -metadata:s:v handler_name=Picture \
+         -disposition:v default+forced in.mp4"
+    ));
+    make(&format!("-i bare.mp4 {tags} in.mov"));
+    make(&format!(
+        "-i bare.mp4 {tags} -metadata mine=Own -metadata DURATION=00:00:04.000000000 \
+         -metadata NUMBER_OF_FRAMES-eng=100 -metadata iTunSMPB=0 \
+         -movflags use_metadata_tags keys.mov"
+    ));
+    for name in ["in.mp4", "in.mov"] {
+        let list = format!("file '{name}'\nfile '{name}'\n");
+        std::fs::write(dir.join(format!("{name}.txt")), list).unwrap();
+    }
+    let kept = |file: &str| {
+        let shown = run(
+            pin.ffprobe(),
+            &format!(
+                "-v error -of flat -show_entries format_tags:stream_tags:stream_disposition {file}"
+            ),
+        );
+        let lines = shown.lines().filter(|line| {
+            // Named by the writer, or kept by CoreAV alone.
+            ![
+                "brand",
+                "minor_version",
+                "encoder",
+                "creation_time",
+                ".mine=",
+            ]
+            .iter()
+            .any(|own| line.contains(own))
+        });
+        let mut lines: Vec<_> = lines.map(str::to_owned).collect();
+        lines.sort();
+        lines
+    };
+    for (input, args) in [
+        ("in.mp4", "-c copy -t 1"),
+        ("in.mp4", "-c copy -ss 1"),
+        ("in.mp4", "-c copy -to 1.5"),
+        ("in.mp4", "-map 0:a -c copy -ss 0.5 -t 1"),
+        ("in.mp4", "-map 0:v -c copy -t 1"),
+        ("in.mp4", "-c copy"),
+        ("in.mp4", "-c:v libx264 -c:a copy"),
+        ("in.mp4", "-c:v libx264 -c:a aac -t 1"),
+        ("in.mov", "-c copy -t 1"),
+        ("in.mov", "-map 0:a -c copy -ss 0.5 -t 1"),
+        ("in.mov", "-c copy"),
+        ("keys.mov", "-c copy -t 1"),
+        ("keys.mov", "-map 0:a -c copy -ss 0.5 -t 1"),
+        ("in.mp4.txt", "-c copy"),
+        ("in.mov.txt", "-c copy"),
+    ] {
+        let list = if input.ends_with("txt") {
+            "-f concat -safe 0 "
+        } else {
+            ""
+        };
+        make(&format!("-y {list}-i {input} {args} expected.mp4"));
+        run(
+            Path::new(env!("CARGO_BIN_EXE_coreav")),
+            &format!("ffmpeg -y {list}-i {input} {args} out.mp4"),
+        );
+        let expected = kept("expected.mp4");
+        assert!(
+            expected
+                .iter()
+                .any(|line| line.contains("\"Sound\"") || line.contains("\"Picture\"")),
+            "{input} {args}"
+        );
+        assert_eq!(kept("out.mp4"), expected, "{input} {args}");
+    }
+    make("-y -i in.mov -map 0:a -c copy expected.m4a");
+    run(
+        Path::new(env!("CARGO_BIN_EXE_coreav")),
+        "ffmpeg -y -i in.mov -map 0:a -c copy out.m4a",
+    );
+    assert_eq!(kept("out.m4a"), kept("expected.m4a"));
+    for input in ["in.mp4", "keys.mov"] {
+        let segments = format!("-i {input} -c copy -f segment -segment_time 1");
+        make(&format!("-y {segments} expected%d.mp4"));
+        run(
+            Path::new(env!("CARGO_BIN_EXE_coreav")),
+            &format!("ffmpeg -y {segments} out%d.mp4"),
+        );
+        for index in 0..4 {
+            let expected = kept(&format!("expected{index}.mp4"));
+            assert_eq!(
+                kept(&format!("out{index}.mp4")),
+                expected,
+                "{input} {index}"
+            );
+        }
+    }
+    for (command, output) in [
+        ("clip --start 0 --end 1 in.mp4 plain.mp4", "plain.mp4"),
+        ("split --every 1 in.mp4 plain%d.mp4", "plain0.mp4"),
+    ] {
+        run(Path::new(env!("CARGO_BIN_EXE_coreav")), command);
+        let tags = kept(output);
+        assert!(
+            !tags.iter().any(|line| line.contains(".title=")),
+            "{tags:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

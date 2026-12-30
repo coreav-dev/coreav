@@ -8,7 +8,7 @@
 //! the segment's start.
 
 use crate::clip::{
-    AudioPlan, Cut, CutAudio, Run, Scaled, Timeline, VideoPlan, WindowEdits, copy_cut,
+    AudioPlan, Cut, CutAudio, Kept, Run, Scaled, Timeline, VideoPlan, WindowEdits, copy_cut,
     exact_timescale, select_audio, select_video, tables_of, video_sample_entry, write_cut_head,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
@@ -146,6 +146,12 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
         .into());
     }
 
+    let kept = if options.keep_tags {
+        Kept::read(&movie, Some(video), selected_audio, &mut source, limits)?
+    } else {
+        Kept::default()
+    };
+
     // Listings 2 and 3, each going on from one segment to the next.
     let shared = RefCell::new(source);
     let remaining = limits.max_sample_work.saturating_sub(budget.used());
@@ -197,6 +203,7 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
     let tv = video.timescale;
     let seconds = |ticks: Rational| scale(ticks, 1, tv);
     for (index, plan) in plans.iter().enumerate() {
+        let kept = kept.clone();
         let video_built = tables_of(
             &mut video_tables,
             video,
@@ -223,6 +230,7 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
                 // Without an edit list, ffprobe 7.0.2 reports an audio track
                 // shorter than the movie at the movie's length.
                 keep_identity: true,
+                named: kept.audio,
             }),
             _ => None,
         };
@@ -236,6 +244,8 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
             audio: cut_audio,
             chapters: Vec::new(),
             chapter_bytes: 0,
+            boxes: kept.movie,
+            named: kept.video,
         };
         let mut out = open(index)?;
         let mut cut = cut;
@@ -902,6 +912,7 @@ mod tests {
             video: VideoChoice::First,
             audio: AudioChoice::None,
             at: SplitAt::Every(r),
+            keep_tags: false,
         };
         assert!(check_targets(&every(q(0, 1)).at).is_err());
         assert!(check_targets(&every(q(1, 10)).at).is_ok());

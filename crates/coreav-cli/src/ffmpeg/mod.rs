@@ -2342,6 +2342,7 @@ pub fn plan(
             video: VideoChoice::Stream(video),
             audio,
             at: SplitAt::Every(command.segment_time),
+            keep_tags: true,
         }));
     }
     if command.muxer.matroska().is_some() {

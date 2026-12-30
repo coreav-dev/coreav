@@ -41,6 +41,7 @@ fn every(step: Rational) -> SplitOptions {
         video: VideoChoice::First,
         audio: AudioChoice::First,
         at: SplitAt::Every(step),
+        keep_tags: false,
     }
 }
 
@@ -49,6 +50,7 @@ fn at(times: Vec<Rational>) -> SplitOptions {
         video: VideoChoice::First,
         audio: AudioChoice::First,
         at: SplitAt::Times(times),
+        keep_tags: false,
     }
 }
 

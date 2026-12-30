@@ -232,6 +232,10 @@ pub trait Sink {
     /// With [`Gaps::Report`]: the samples written next start `samples` per
     /// channel after the end of those before, or that many before it. A gap
     /// that begins in what the sink takes is reported whole.
+    ///
+    /// With every [`Gaps`], a jump before the first samples tells how much of
+    /// Opus's pre-skip was left out of an MP4 stream without an edit list to
+    /// apply: the media after it keeps its time.
     fn jump(&mut self, samples: i64) -> Result<(), Error> {
         let _ = samples;
         Ok(())
@@ -471,6 +475,7 @@ fn decode_mp4<'scope, 'env, S: Source>(
     // media edits as their windows, sample-exact.
     let rate = u64::from(stream.out.format.sample_rate);
     let first_dts = first.as_ref().map_or(0, |p| p.dts);
+    let mut pre_skip = 0;
     match track.edit_list {
         // Without an edit list to present, the codec's priming samples are
         // still dropped: Opus's pre-skip, which the Opus-in-ISOBMFF mapping
@@ -490,7 +495,10 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 (if placed { 0 } else { at(start) }, end)
             });
             stream.end = window.map(|(_, to)| to);
-            let (from, to) = window.unwrap_or((stream.pre_skip, u64::MAX));
+            if window.is_none() {
+                pre_skip = stream.pre_skip;
+            }
+            let (from, to) = window.unwrap_or((pre_skip, u64::MAX));
             stream.out.plan = VecDeque::from([Piece::Media { from, to }]);
         }
         mp4::EditList::Simple { .. } | mp4::EditList::Multiple => {
@@ -538,8 +546,9 @@ fn decode_mp4<'scope, 'env, S: Source>(
         }
         mp4::EditList::Unsupported => {
             stream.out.warnings.push(Warning::EditListIgnored);
+            pre_skip = stream.pre_skip;
             stream.out.plan = VecDeque::from([Piece::Media {
-                from: stream.pre_skip,
+                from: pre_skip,
                 to: u64::MAX,
             }]);
         }
@@ -555,6 +564,12 @@ fn decode_mp4<'scope, 'env, S: Source>(
         .min()
         .unwrap_or(0);
     stream.sink_started(sink)?;
+    // The media keeps its times without an edit list (ISO/IEC 14496-12
+    // 8.6.5).
+    if pre_skip > 0 {
+        let samples = i64::try_from(pre_skip).unwrap_or(i64::MAX);
+        stream.out.jump(samples, sink)?;
+    }
     let mut next = first;
     let end = stream.end;
     // The packet's start in samples from the first packet, compared exactly:
