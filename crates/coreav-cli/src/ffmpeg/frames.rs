@@ -2945,6 +2945,31 @@ mod tests {
         })
     }
 
+    /// A small picture can become a large image, and the other way round.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_waiting_image_counts_the_picture_and_the_size_it_is_scaled_to() {
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs420,
+            depth: 8,
+        };
+        for (own, size) in [((16, 16), (640, 480)), ((640, 480), (16, 16))] {
+            let picture = Picture::zeroed(own.0, own.1, format).unwrap();
+            let mut counted = 0;
+            let args = "-i input.mp4 out%d.bmp";
+            let image = written_after(args, VideoEncoder::Bmp, 0, &picture, |image| {
+                image.size = Some(size);
+                counted = image.bytes();
+            });
+            // The scaled samples and the file, which takes as much.
+            let taken = picture.packed_len() + 2 * image.len();
+            assert!(
+                counted >= taken as u64,
+                "{own:?} {size:?}: {counted} {taken}"
+            );
+        }
+    }
+
     /// Or FFmpeg would write its images after those that still waited.
     #[test]
     #[allow(clippy::unwrap_used)]
