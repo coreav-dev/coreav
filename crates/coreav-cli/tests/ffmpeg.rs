@@ -5927,6 +5927,76 @@ fn covers_agree(name: &str, pictures: &[(&str, &str)], selections: &[&[&str]]) {
     assert!(!ours.exists());
 }
 
+/// Copies of a file whose media headers name the language with a Macintosh
+/// code, as Apple's tools write English, give the language that the pinned
+/// `ffmpeg` gives: a whole copy, a cut, a join and an M4A.
+#[test]
+fn copies_name_the_language_of_a_macintosh_code_as_the_pinned_ffmpeg_does() {
+    let Some((ffmpeg_bin, ffprobe_bin)) = oracle() else {
+        return;
+    };
+    let dir = scratch("ffmpeg-macintosh-language");
+    let input = dir.join("in.mp4");
+    let status = Command::new(&ffmpeg_bin)
+        .args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"])
+        .args(["testsrc2=size=64x48:rate=10:duration=1", "-f", "lavfi"])
+        .args(["-i", "sine=duration=1", "-c:v", "libx264", "-c:a", "aac"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let list = dir.join("list.txt");
+    std::fs::write(&list, "file 'in.mp4'\nfile 'in.mp4'\n").unwrap();
+    let made = std::fs::read(&input).unwrap();
+    for (code, language) in [(0u16, "eng"), (11, "jpn"), (138, "jav"), (0x7fff, "und")] {
+        let mut file = made.clone();
+        for at in 0..made.len() - 30 {
+            if &made[at..at + 4] == b"mdhd" {
+                file[at + 24..at + 26].copy_from_slice(&code.to_be_bytes());
+            }
+        }
+        std::fs::write(&input, file).unwrap();
+        for (source, options, output, streams) in [
+            (&input, &["-c", "copy"][..], "mp4", 2),
+            (&input, &["-t", "0.5", "-c", "copy"], "mp4", 2),
+            (&input, &["-vn", "-c:a", "copy"], "m4a", 1),
+            (&list, &["-c", "copy"], "mp4", 2),
+        ] {
+            let mut args = vec!["-v", "error", "-y"];
+            if source == &list {
+                args.extend(["-f", "concat"]);
+            }
+            args.extend(["-i", source.to_str().unwrap()]);
+            args.extend(options);
+            let theirs = dir.join(format!("ffmpeg.{output}"));
+            let ours = dir.join(format!("coreav.{output}"));
+            let status = Command::new(&ffmpeg_bin)
+                .arg("-nostdin")
+                .args(&args)
+                .arg(&theirs)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            args.push(ours.to_str().unwrap());
+            let r = ffmpeg(&args);
+            assert_eq!(r.code, 0, "{args:?}: {}", r.stderr);
+            let languages = |path: &Path| -> Vec<Value> {
+                let out = Command::new(&ffprobe_bin)
+                    .args(["-v", "error", "-show_entries", "stream_tags=language"])
+                    .args(["-of", "json"])
+                    .arg(path)
+                    .output()
+                    .unwrap();
+                let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+                let streams = listed["streams"].as_array().unwrap().iter();
+                streams.map(|s| s["tags"]["language"].clone()).collect()
+            };
+            assert_eq!(languages(&ours), languages(&theirs), "{args:?}");
+            assert_eq!(languages(&ours), vec![json!(language); streams], "{args:?}");
+        }
+    }
+}
+
 /// `-map_metadata -1` on an M4A extraction against the pinned `ffmpeg`, on
 /// a file it makes with a language, a handler name, a title and a creation
 /// time: both outputs carry none of them (the language `und`, the creation

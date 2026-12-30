@@ -7,7 +7,7 @@ use crate::ExtractError;
 use crate::boxes::{Node, header_len, write_header};
 use crate::tables::{Chunk, ChunkIter, Tables, push_offset};
 use core::cmp::{Ordering, Reverse};
-use coreav_isobmff::Error;
+use coreav_isobmff::{Error, Track};
 use std::borrow::Cow;
 use std::collections::BinaryHeap;
 use std::io::Write;
@@ -630,10 +630,41 @@ pub(crate) fn rescale_up(value: u64, from: u32, to: u32) -> Result<u64, Error> {
     u64::try_from(scaled.div_ceil(from.into())).map_err(|_| overflow())
 }
 
-/// The language as an ISO 639-2/T code, `und` when the source has none.
-pub(crate) fn language(code: Option<[u8; 3]>) -> [u8; 3] {
-    code.filter(|l| l.iter().all(u8::is_ascii_lowercase))
+/// The track's language as an ISO 639-2/T code: the media header's code, or
+/// for a QuickTime Macintosh language code (below `0x400`) the code of that
+/// language, else `und`.
+pub(crate) fn language(track: &Track) -> [u8; 3] {
+    track
+        .language
+        .filter(|l| l.iter().all(u8::is_ascii_lowercase))
+        .or_else(|| macintosh_language(track.language_code))
         .unwrap_or(*b"und")
+}
+
+/// ISO 639-2/T codes of the QuickTime Macintosh language codes (QuickTime
+/// File Format, "Language code values").
+fn macintosh_language(code: u16) -> Option<[u8; 3]> {
+    const CODES: [&[u8; 3]; 95] = [
+        b"eng", b"fra", b"deu", b"ita", b"nld", b"swe", b"spa", b"dan", b"por", b"nor", // 0
+        b"heb", b"jpn", b"ara", b"fin", b"ell", b"isl", b"mlt", b"tur", b"hrv", b"zho", // 10
+        b"urd", b"hin", b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"sme", // 20
+        b"fao", b"fas", b"rus", b"zho", b"nld", b"gle", b"sqi", b"ron", b"ces", b"slk", // 30
+        b"slv", b"yid", b"srp", b"mkd", b"bul", b"ukr", b"bel", b"uzb", b"kaz", b"aze", // 40
+        b"aze", b"hye", b"kat", b"ron", b"kir", b"tgk", b"tuk", b"mon", b"mon", b"pus", // 50
+        b"kur", b"kas", b"snd", b"bod", b"nep", b"san", b"mar", b"ben", b"asm", b"guj", // 60
+        b"pan", b"ori", b"mal", b"kan", b"tam", b"tel", b"sin", b"mya", b"khm", b"lao", // 70
+        b"vie", b"ind", b"tgl", b"msa", b"msa", b"amh", b"tir", b"orm", b"som", b"swa", // 80
+        b"kin", b"run", b"nya", b"mlg", b"epo", // 90
+    ];
+    const HIGH: [&[u8; 3]; 11] = [
+        b"cym", b"eus", b"cat", b"lat", b"que", b"grn", b"aym", b"tat", b"uig", b"dzo", b"jav",
+    ];
+    let index = usize::from(code);
+    match index {
+        0..=94 => CODES.get(index).map(|c| **c),
+        128..=138 => HIGH.get(index.saturating_sub(128)).map(|c| **c),
+        _ => None,
+    }
 }
 
 pub(crate) fn overflow() -> Error {

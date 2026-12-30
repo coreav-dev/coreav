@@ -110,6 +110,12 @@ fn audio_bearing_input_seek_plans_complete_samples_before_writing() {
     ]);
     h264_frames(&mut original, "IPPPIPPPIPPPIPPPIPPP");
     let (_, mut source) = clip(&original, &options(q(0, 1), Some(q(256, 125)))).unwrap();
+    // Macintosh code 11, Japanese, in both media headers.
+    for at in 0..source.len() - 26 {
+        if &source[at..at + 4] == b"mdhd" {
+            source[at + 24..at + 26].copy_from_slice(&11u16.to_be_bytes());
+        }
+    }
     let mirror = [-0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000i32];
     let movie_matrix = source.windows(4).position(|w| w == b"mvhd").unwrap() + 40;
     for (i, value) in mirror.iter().enumerate() {
@@ -140,6 +146,8 @@ fn audio_bearing_input_seek_plans_complete_samples_before_writing() {
     )
     .unwrap();
     assert_eq!(parsed.tracks[0].matrix, mirror);
+    assert_eq!(parsed.tracks[0].language, Some(*b"jpn"));
+    assert_eq!(parsed.tracks[1].language, Some(*b"jpn"));
     assert_eq!(
         parsed.tracks[0].edit_list,
         EditList::Simple {

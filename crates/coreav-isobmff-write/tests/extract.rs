@@ -957,6 +957,36 @@ fn declared_media_duration_is_copied() {
 }
 
 #[test]
+fn a_macintosh_language_code_names_its_language() {
+    let mut source = aac_movie(100, 10, None, false);
+    let at = source.windows(4).position(|w| w == b"mdhd").unwrap() + 4 + 20;
+    // Codes of the QuickTime File Format's "Language code values": the first
+    // and the last of each range, and the values next to them.
+    for (code, language) in [
+        (0u16, b"eng"),
+        (11, b"jpn"),
+        (94, b"epo"),
+        (95, b"und"),
+        (127, b"und"),
+        (128, b"cym"),
+        (138, b"jav"),
+        (139, b"und"),
+        (0x3ff, b"und"),
+        (0x7fff, b"und"),
+    ] {
+        source[at..at + 2].copy_from_slice(&code.to_be_bytes());
+        let (_, output) = extract(&source, TrackChoice::FirstAudio).unwrap();
+        let movie = probe(
+            SliceSource::new(&output),
+            &Limits::default(),
+            &Allowlist::default(),
+        )
+        .unwrap();
+        assert_eq!(movie.tracks[0].language, Some(*language), "{code}");
+    }
+}
+
+#[test]
 fn a_matching_gapless_item_becomes_an_edit_list() {
     // 100 samples of 1024 = 102,400 = 2,112 delay + 100,000 + 288 padding.
     let plain = aac_movie(100, 10, None, false);
