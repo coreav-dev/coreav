@@ -194,6 +194,59 @@ fn copies_match_the_pinned_ffmpeg() {
     assert!(most > 9, "{most}");
 }
 
+/// The names of the service and of its provider in each segment, and what it
+/// says of the streams.
+fn services(dir: &Path) -> Vec<String> {
+    let segments = names(dir)
+        .into_iter()
+        .filter(|name| Path::new(name).extension().is_some_and(|end| end == "ts"));
+    let read = |name: String| {
+        let output = Command::new(test_oracle::require().ffprobe())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "program_tags:stream_disposition",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(dir.join(name))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    segments.map(read).collect()
+}
+
+#[test]
+fn a_title_names_the_service_of_every_segment() {
+    let files = Files::new("titled");
+    let marked = [
+        "-metadata",
+        "title=Title 제목",
+        "-disposition:a:0",
+        "hearing_impaired",
+    ];
+    let source = files.encoded("source.mp4", "rate=25", &marked);
+    let copy = ("copy", &["-c", "copy", "-hls_time", "1"][..]);
+    let encode = &["-an", "-g", "25", "-threads", "1", "-hls_time", "1"][..];
+    let decodes = cfg!(feature = "native-h264");
+    for (name, options) in [copy]
+        .into_iter()
+        .chain(decodes.then_some(("encode", encode)))
+    {
+        let [ours, theirs] = files.both(name, &source, options);
+        assert!(segments(&ours) == segments(&theirs), "{name}");
+        assert_eq!(services(&ours), services(&theirs), "{name}");
+        let named = services(&ours);
+        assert!(named.len() > 1, "{name}");
+        assert!(
+            named.iter().all(|line| line.contains("Title 제목")),
+            "{named:?}"
+        );
+    }
+}
+
 /// How many pictures a decoder gets that has only this segment.
 fn decoded_alone(segment: &Path) -> usize {
     let mut command = Command::new(test_oracle::require().ffmpeg());
@@ -325,9 +378,10 @@ fn existing_files_are_replaced_together_or_not_at_all() {
 fn what_would_differ_is_left_to_the_fallback() {
     let files = Files::new("refused");
     let source = files.encoded("source.mp4", "rate=25", &[]);
+    let long = format!("title={}", "x".repeat(247));
     let titled = files.make(
         "titled.mp4",
-        &["-i", &source, "-c", "copy", "-metadata", "title=one"],
+        &["-i", &source, "-c", "copy", "-metadata", &long],
     );
     let chaptered = files.chaptered("chaptered.mp4", &source);
     let list = files.0.join("list.txt").to_str().unwrap().to_owned();

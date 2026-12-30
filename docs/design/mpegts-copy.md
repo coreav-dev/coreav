@@ -7,7 +7,7 @@
 | Property | Copied | Refused, and left to FFmpeg |
 |---|---|---|
 | Streams | One H.264 video, with at most one AAC audio | Other codecs, two streams of a kind, no video |
-| Container | A whole local MP4 or MOV file | Fragments, lists, seeks, limits, other inputs, a title, dispositions but the default, `.m2ts` |
+| Container | A whole local MP4 or MOV file | Fragments, lists, seeks, limits, other inputs, a title or provider that a service cannot have ("The service"), `.m2ts` |
 | Edit lists | One media edit that starts at a frame of the video, after an empty edit or not | Edits that start between two frames, skip a keyframe or hide whole frames at the end; several edits |
 | H.264 | One SPS and one PPS in `avcC`, the same everywhere | Parameter sets that change |
 | AAC | LC, one or two channels, a rate ADTS has an index for | HE-AAC, more channels, a program config element |
@@ -44,6 +44,24 @@ At 44.1 kHz a frame is 2,089.8 ticks long, so a reader computes other times for 
 ## Transport packets
 
 Program 1, PMT PID 0x1000, video PID 0x100 with the clock (PCR), audio PID 0x101. PAT, PMT and SDT come first and are repeated. The clock is 0.7 s behind the decode time of the video packet that carries it.
+
+### The service
+
+FFmpeg names the service in the SDT (EN 300 468 6.2.33) after the tags of the file, whose names count in any case, and so does this:
+
+- The name is the tag `service_name`, else `title`, else `Service01`. The provider is the tag `service_provider`, else `FFmpeg`. In an MP4 file the two `service_` tags are keyed ones (`-movflags use_metadata_tags`) or free-form items of iTunes (`----`).
+- ASCII text stands as it is. Other text is UTF-8 after the byte 0x15 (Annex A, table A.3).
+- With long names the table takes two transport packets.
+
+The language descriptor of the audio (H.222.0 2.6.19) has the type 2 where the source marks it as hearing impaired, else 3 where it is visual impaired, else 0, as FFmpeg writes it. Where the file leaves the language open, there is a descriptor only for the types 2 and 3, with the language `und`. FFmpeg's HLS segments always have the type 0, so these have it too. The other dispositions, and all of the video, change nothing in FFmpeg's stream.
+
+No other tag of the file changes a byte of FFmpeg's transport stream or playlist, so the others are left out here too.
+
+A descriptor holds 255 bytes, so with the provider `FFmpeg` a name has at most 246. FFmpeg writes a wrong length for one slightly longer, and stops at names over 255 bytes. In a name that starts with a control character, that character would name a character table. A name that is not UTF-8 stands with its own bytes in FFmpeg's table. All three are left to FFmpeg. The probe replaces bytes that are not UTF-8 with U+FFFD, so a name that really has this character is left to FFmpeg too.
+
+A tag over 1 MiB is not read, so the names are those of the file without that tag. FFmpeg stops with an error where it would use the tag.
+
+### Rules
 
 The writer keeps these rules of H.222.0 and stops with an error where a file would break one:
 
