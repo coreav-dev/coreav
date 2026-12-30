@@ -68,17 +68,28 @@ impl VideoStream {
 
     /// Whether the decoder's configuration and the sync samples state more
     /// than one size, as far as [`Self::read_start`] reads. A sample that
-    /// can't be read states none; decoding reports it.
-    pub(crate) fn several_sizes<S: Source>(&self, source: &mut S) -> bool {
+    /// can't be read states none; decoding reports it. `go_on` is asked before
+    /// each sample.
+    pub(crate) fn several_sizes<S: Source>(
+        &self,
+        source: &mut S,
+        go_on: impl Fn() -> Result<(), coreav_decode::Error>,
+    ) -> Result<bool, coreav_decode::Error> {
         let mut first = None;
         let mut other = |start: Start| {
             let size = start.size;
             start.disagrees || size.is_some_and(|size| *first.get_or_insert(size) != size)
         };
-        other(self.configured_start())
-            || (0..self.packets.len())
-                .filter(|index| self.packets.get(*index).is_some_and(|p| p.keyframe))
-                .any(|index| other(self.read_start(source, index).unwrap_or_default()))
+        if other(self.configured_start()) {
+            return Ok(true);
+        }
+        for (index, _) in (self.packets.iter().enumerate()).filter(|(_, p)| p.keyframe) {
+            go_on()?;
+            if other(self.read_start(source, index).unwrap_or_default()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn start(&self, start: SampleStart, head: &[u8]) -> Start {

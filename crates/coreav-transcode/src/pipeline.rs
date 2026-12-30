@@ -1094,7 +1094,10 @@ fn encode_and_mux<S: Source, W: Write>(
     let asked = options
         .asked_size
         .filter(|(width, height)| native || (width % 2 == 0 && height % 2 == 0));
-    let decoder = video.cut(&mut source, followed(opened.decoder, &time), asked);
+    let decoder = followed(opened.decoder, &time);
+    let decoder = video
+        .cut(&mut source, decoder, asked, || time.go_on())
+        .map_err(Error::Decode)?;
     #[cfg(not(feature = "av1-measurement"))]
     let mut decoder = decoder;
     #[cfg(feature = "av1-measurement")]
@@ -3572,6 +3575,100 @@ mod tests {
         encode(None).unwrap();
         let ended = encode(Some(2)).unwrap_err();
         assert!(matches!(ended, crate::ffv1::Error::Timeout), "{ended:?}");
+    }
+
+    /// Counts the reads from `packets` on, and waits before the first `slow`.
+    #[cfg(feature = "h264-native")]
+    struct SlowPackets<'a> {
+        file: coreav_isobmff::SliceSource<'a>,
+        packets: u64,
+        slow: u64,
+        each: Duration,
+        read: &'a AtomicU64,
+    }
+
+    #[cfg(feature = "h264-native")]
+    impl Source for SlowPackets<'_> {
+        fn len(&mut self) -> Result<u64, coreav_isobmff::Error> {
+            self.file.len()
+        }
+        fn read_exact_at(
+            &mut self,
+            offset: u64,
+            bytes: &mut [u8],
+        ) -> Result<(), coreav_isobmff::Error> {
+            if offset >= self.packets {
+                if self.read.fetch_add(1, Ordering::Relaxed) < self.slow {
+                    std::thread::sleep(self.each);
+                }
+            }
+            self.file.read_exact_at(offset, bytes)
+        }
+    }
+
+    /// The native decoder's frames may need cutting, so every keyframe's header
+    /// is read before the encode.
+    #[cfg(feature = "h264-native")]
+    #[test]
+    fn a_look_for_several_sizes_ends_at_the_limit() {
+        const PACKETS: u64 = 12;
+        let patience = Duration::from_secs(1);
+        let data = movie(25, 12);
+        let output = std::env::temp_dir().join(format!("coreav-sizes-{}", std::process::id()));
+        let encode = |ffv1, time| {
+            let time = Some(time);
+            let read = AtomicU64::new(0);
+            let source = SlowPackets {
+                file: coreav_isobmff::SliceSource::new(&data),
+                packets: data.len() as u64 - 8 * PACKETS,
+                // The first packet is read once before.
+                slow: PACKETS + 1,
+                each: Duration::from_millis(150),
+                read: &read,
+            };
+            let backends: &[&dyn Backend] = &[&Slow {
+                each: Duration::ZERO,
+                stuck: None,
+            }];
+            let late = if ffv1 {
+                let options = crate::ffv1::Options {
+                    progressive: true,
+                    time,
+                    ..crate::ffv1::Options::default()
+                };
+                match crate::ffv1::transcode(source, &options, backends, &output, Vec::new()) {
+                    Ok(_) => false,
+                    Err(crate::ffv1::Error::Timeout) => true,
+                    Err(error) => panic!("{error}"),
+                }
+            } else {
+                let options = TranscodeOptions {
+                    native_h264: Some(crate::native_h264::NativeH264::new(
+                        crate::native_h264::RateMode::Crf(23),
+                    )),
+                    time,
+                    ..TranscodeOptions::default()
+                };
+                let kind = SourceKind::Mp4;
+                let mut file = Vec::new();
+                match transcode(source, kind, &options, backends, None, &output, &mut file) {
+                    Ok(done) => {
+                        assert_eq!(done.video.frames, PACKETS);
+                        false
+                    }
+                    Err(Error::Decode(e)) if e.kind == ErrorKind::Timeout => true,
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            (late, read.into_inner())
+        };
+        for ffv1 in [false, true] {
+            let (late, read) = encode(ffv1, TimeLimit::from(Instant::now() + patience));
+            assert!(late && read < PACKETS, "{ffv1} {late} {read}");
+            // Every keyframe looked at is progress.
+            let (late, read) = encode(ffv1, TimeLimit::progress(patience).unwrap());
+            assert!(!late && read > PACKETS, "{ffv1} {late} {read}");
+        }
     }
 
     /// Takes `waits` as long as the clock lasts, each in one write.

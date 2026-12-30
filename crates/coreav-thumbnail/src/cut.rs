@@ -12,23 +12,26 @@ impl VideoStream {
     /// for an H.264 stream ([`Frame::trim`]): where that is the size `asked`
     /// for, or where the native decoder decodes a stream whose headers state
     /// several sizes. That decoder cuts a picture as FFmpeg does, one at a
-    /// time, and the frames could then change size.
+    /// time, and the frames could then change size. The headers are looked at
+    /// as long as `go_on` allows, and its error ends that.
     pub fn cut<S: Source>(
         &self,
         source: &mut S,
         decoder: Box<dyn Decoder>,
         asked: Option<(u32, u32)>,
-    ) -> Box<dyn Decoder> {
+        go_on: impl Fn() -> Result<(), Error>,
+    ) -> Result<Box<dyn Decoder>, Error> {
         let native = decoder.info().backend == BackendKind::Native;
-        match self.stream.width.zip(self.stream.height) {
-            Some(size)
-                if self.stream.codec == Codec::H264
-                    && (asked == Some(size) || (native && self.several_sizes(source))) =>
-            {
-                Box::new(Cut { decoder, size })
-            }
-            _ => decoder,
-        }
+        let size = self.stream.width.zip(self.stream.height);
+        let Some(size) = size.filter(|_| self.stream.codec == Codec::H264) else {
+            return Ok(decoder);
+        };
+        let cuts = asked == Some(size) || (native && self.several_sizes(source, go_on)?);
+        Ok(if cuts {
+            Box::new(Cut { decoder, size })
+        } else {
+            decoder
+        })
     }
 }
 

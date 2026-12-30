@@ -60,6 +60,11 @@ impl TimeLimit {
         goes_on
     }
 
+    /// Ends a step as [`Self::step`] does, with the error of work that has to end.
+    pub fn go_on(&self) -> Result<(), Error> {
+        self.step().then_some(()).ok_or_else(|| self.error())
+    }
+
     /// Records that a step finished something. A fixed time stays.
     pub fn moved(&self) {
         if let Self::Progress(progress) = self {

@@ -2550,6 +2550,8 @@ again:
 - a packet that the decoder took and whose frame isn't wanted, as before the
   start of a cut;
 - a read of the source by an audio encode, whose number the file bounds;
+- a keyframe whose header is read to tell whether the pictures change size
+  (`VideoStream::cut`), whose number the file bounds too;
 - for an encoder process, a whole video frame or block of samples that its pipe
   took, or output that starts a picture or completes a packet; x264 gives many
   pictures only after its last frame, and no more count than it got frames; AAC

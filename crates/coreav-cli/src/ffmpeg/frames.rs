@@ -947,17 +947,25 @@ fn decode(
     if let Some(placed) = placed {
         fits_decoded_bytes(&video, &placed, &options.decode_limits)?;
     }
+    let failed =
+        |e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e))));
     let opened = coreav_decode::open(
         &video.stream,
         &options.policy,
         &options.decode_limits,
         &backends.list(),
     )
-    .map_err(|e| source_error(backends.explain(WriteFailure::Rejected(Failure::VideoDecode(e)))))?;
+    .map_err(failed)?;
     let decoder = opened.decoder;
     #[cfg(feature = "transcode")]
     let decoder = coreav_transcode::progress::followed(decoder, &time);
-    let decoder = video.cut(&mut source, decoder, None);
+    #[cfg(feature = "transcode")]
+    let go_on = || time.go_on();
+    #[cfg(not(feature = "transcode"))]
+    let go_on = || Ok(());
+    let decoder = video
+        .cut(&mut source, decoder, None, go_on)
+        .map_err(failed)?;
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let mut run = Run {
         command,
@@ -3108,7 +3116,8 @@ mod tests {
                 coreav_decode::BackendKind::Native,
                 "{name}"
             );
-            let decoder = video.cut(&mut source, opened.decoder, None);
+            let decoder = video.cut(&mut source, opened.decoder, None, || Ok(()));
+            let decoder = decoder.unwrap();
             let time = coreav_transcode::TimeLimit::Progress(
                 coreav_transcode::progress::Progress::new(limit).unwrap(),
             );
