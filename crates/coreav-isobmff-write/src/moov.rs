@@ -647,7 +647,7 @@ fn macintosh_language(code: u16) -> Option<[u8; 3]> {
     const CODES: [&[u8; 3]; 95] = [
         b"eng", b"fra", b"deu", b"ita", b"nld", b"swe", b"spa", b"dan", b"por", b"nor", // 0
         b"heb", b"jpn", b"ara", b"fin", b"ell", b"isl", b"mlt", b"tur", b"hrv", b"zho", // 10
-        b"urd", b"hin", b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"sme", // 20
+        b"urd", b"hin", b"tha", b"kor", b"lit", b"pol", b"hun", b"est", b"lav", b"smi", // 20
         b"fao", b"fas", b"rus", b"zho", b"nld", b"gle", b"sqi", b"ron", b"ces", b"slk", // 30
         b"slv", b"yid", b"srp", b"mkd", b"bul", b"ukr", b"bel", b"uzb", b"kaz", b"aze", // 40
         b"aze", b"hye", b"kat", b"ron", b"kir", b"tgk", b"tuk", b"mon", b"mon", b"pus", // 50

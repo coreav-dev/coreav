@@ -753,14 +753,11 @@ fn assert_round_trip(source: &[u8], stream_index: usize, output: &[u8], summary:
     assert_eq!(out.descriptions, 1);
     assert_eq!(out.timescale, src.timescale);
     assert_eq!(out.media_creation_time, src.media_creation_time);
-    // `a_macintosh_language_code_names_its_language` checks the codes below.
-    if src.language_code >= 0x400 {
-        let language = src
-            .language
-            .filter(|l| l.iter().all(u8::is_ascii_lowercase))
-            .unwrap_or(*b"und");
-        assert_eq!(out.language, Some(language));
-    }
+    let language = src
+        .language
+        .filter(|l| l.iter().all(u8::is_ascii_lowercase))
+        .unwrap_or_else(|| macintosh_language(src.language_code));
+    assert_eq!(out.language, Some(language));
     let handler_name = src
         .handler_name
         .as_deref()
@@ -959,24 +956,60 @@ fn declared_media_duration_is_copied() {
     assert_round_trip(&source, 0, &output, &summary);
 }
 
+/// Apple's list of Macintosh language codes, with its names (QuickTime File
+/// Format, "Language code values"), and their ISO 639-2/T codes. The list
+/// leaves out 86, which Apple's `Script.h` calls `langTigrinya`.
+#[rustfmt::skip]
+const MACINTOSH_LANGUAGES: [(u16, &str, &[u8; 3]); 106] = [
+    (0, "English", b"eng"), (1, "French", b"fra"), (2, "German", b"deu"),
+    (3, "Italian", b"ita"), (4, "Dutch", b"nld"), (5, "Swedish", b"swe"),
+    (6, "Spanish", b"spa"), (7, "Danish", b"dan"), (8, "Portuguese", b"por"),
+    (9, "Norwegian", b"nor"), (10, "Hebrew", b"heb"), (11, "Japanese", b"jpn"),
+    (12, "Arabic", b"ara"), (13, "Finnish", b"fin"), (14, "Greek", b"ell"),
+    (15, "Icelandic", b"isl"), (16, "Maltese", b"mlt"), (17, "Turkish", b"tur"),
+    (18, "Croatian", b"hrv"), (19, "Traditional Chinese", b"zho"), (20, "Urdu", b"urd"),
+    (21, "Hindi", b"hin"), (22, "Thai", b"tha"), (23, "Korean", b"kor"),
+    (24, "Lithuanian", b"lit"), (25, "Polish", b"pol"), (26, "Hungarian", b"hun"),
+    (27, "Estonian", b"est"), (28, "Latvian", b"lav"), (29, "Sami", b"smi"),
+    (30, "Faroese", b"fao"), (31, "Farsi", b"fas"), (32, "Russian", b"rus"),
+    (33, "Simplified Chinese", b"zho"), (34, "Flemish", b"nld"), (35, "Irish", b"gle"),
+    (36, "Albanian", b"sqi"), (37, "Romanian", b"ron"), (38, "Czech", b"ces"),
+    (39, "Slovak", b"slk"), (40, "Slovenian", b"slv"), (41, "Yiddish", b"yid"),
+    (42, "Serbian", b"srp"), (43, "Macedonian", b"mkd"), (44, "Bulgarian", b"bul"),
+    (45, "Ukrainian", b"ukr"), (46, "Belarusian", b"bel"), (47, "Uzbek", b"uzb"),
+    (48, "Kazakh", b"kaz"), (49, "Azerbaijani", b"aze"), (50, "AzerbaijanAr", b"aze"),
+    (51, "Armenian", b"hye"), (52, "Georgian", b"kat"), (53, "Moldavian", b"ron"),
+    (54, "Kirghiz", b"kir"), (55, "Tajiki", b"tgk"), (56, "Turkmen", b"tuk"),
+    (57, "Mongolian", b"mon"), (58, "MongolianCyr", b"mon"), (59, "Pashto", b"pus"),
+    (60, "Kurdish", b"kur"), (61, "Kashmiri", b"kas"), (62, "Sindhi", b"snd"),
+    (63, "Tibetan", b"bod"), (64, "Nepali", b"nep"), (65, "Sanskrit", b"san"),
+    (66, "Marathi", b"mar"), (67, "Bengali", b"ben"), (68, "Assamese", b"asm"),
+    (69, "Gujarati", b"guj"), (70, "Punjabi", b"pan"), (71, "Oriya", b"ori"),
+    (72, "Malayalam", b"mal"), (73, "Kannada", b"kan"), (74, "Tamil", b"tam"),
+    (75, "Telugu", b"tel"), (76, "Sinhala", b"sin"), (77, "Burmese", b"mya"),
+    (78, "Khmer", b"khm"), (79, "Lao", b"lao"), (80, "Vietnamese", b"vie"),
+    (81, "Indonesian", b"ind"), (82, "Tagalog", b"tgl"), (83, "MalayRoman", b"msa"),
+    (84, "MalayArabic", b"msa"), (85, "Amharic", b"amh"), (86, "Tigrinya", b"tir"),
+    (87, "Oromo", b"orm"), (88, "Somali", b"som"), (89, "Swahili", b"swa"),
+    (90, "Kinyarwanda", b"kin"), (91, "Rundi", b"run"), (92, "Nyanja", b"nya"),
+    (93, "Malagasy", b"mlg"), (94, "Esperanto", b"epo"), (128, "Welsh", b"cym"),
+    (129, "Basque", b"eus"), (130, "Catalan", b"cat"), (131, "Latin", b"lat"),
+    (132, "Quechua", b"que"), (133, "Guarani", b"grn"), (134, "Aymara", b"aym"),
+    (135, "Tatar", b"tat"), (136, "Uighur", b"uig"), (137, "Dzongkha", b"dzo"),
+    (138, "JavaneseRom", b"jav"),
+];
+
+/// The ISO 639-2/T code of a Macintosh language code, `und` for others.
+fn macintosh_language(code: u16) -> [u8; 3] {
+    let listed = MACINTOSH_LANGUAGES.iter().find(|row| row.0 == code);
+    listed.map_or(*b"und", |row| *row.2)
+}
+
 #[test]
 fn a_macintosh_language_code_names_its_language() {
     let mut source = aac_movie(100, 10, None, false);
     let at = source.windows(4).position(|w| w == b"mdhd").unwrap() + 4 + 20;
-    // Codes of the QuickTime File Format's "Language code values": the first
-    // and the last of each range, and the values next to them.
-    for (code, language) in [
-        (0u16, b"eng"),
-        (11, b"jpn"),
-        (94, b"epo"),
-        (95, b"und"),
-        (127, b"und"),
-        (128, b"cym"),
-        (138, b"jav"),
-        (139, b"und"),
-        (0x3ff, b"und"),
-        (0x7fff, b"und"),
-    ] {
+    for code in (0..=151u16).chain([0x3ff, 0x7fff]) {
         source[at..at + 2].copy_from_slice(&code.to_be_bytes());
         let (_, output) = extract(&source, TrackChoice::FirstAudio).unwrap();
         let movie = probe(
@@ -985,7 +1018,8 @@ fn a_macintosh_language_code_names_its_language() {
             &Allowlist::default(),
         )
         .unwrap();
-        assert_eq!(movie.tracks[0].language, Some(*language), "{code}");
+        let named = movie.tracks[0].language;
+        assert_eq!(named, Some(macintosh_language(code)), "{code}");
     }
 }
 

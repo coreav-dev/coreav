@@ -242,8 +242,8 @@ pub struct Track {
     /// ISO 639-2/T language code, `None` for QuickTime Macintosh codes.
     pub language: Option<[u8; 3]>,
     /// The media header's language field as stored: a packed ISO 639-2/T
-    /// code (ISO/IEC 14496-12 8.4.2), or below `0x400` a QuickTime
-    /// Macintosh language code.
+    /// code (ISO/IEC 14496-12 8.4.2), or a QuickTime Macintosh language
+    /// code: below `0x400`, or `0x7fff` for an unspecified language.
     pub language_code: u16,
     /// Media timescale (ticks per second).
     pub timescale: u32,
