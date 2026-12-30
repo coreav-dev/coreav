@@ -156,7 +156,7 @@ pub(crate) fn packet_orientation<S: Source>(
 
 /// The same for a packet that was read: `packet` holds `prefix` bytes and then
 /// the file's. Allocates nothing.
-#[cfg(feature = "native-h264")]
+#[cfg(any(test, feature = "native-h264"))]
 pub(crate) fn read_orientation(stream: &StreamConfig, packet: &[u8], prefix: usize) -> Orientation {
     let most = prefix.saturating_add(MOST_BYTES as usize);
     let head = packet.get(..most).unwrap_or(packet);
@@ -233,6 +233,15 @@ mod tests {
     /// What the messages of pictures ask for, each given with the time it is
     /// shown at, if it is.
     fn asked(codec: Codec, pictures: &[(&[u8], Option<i64>)]) -> Orientation {
+        asked_in_part(codec, pictures, 0)
+    }
+
+    /// The same where the file ends `missing` bytes early.
+    fn asked_in_part(
+        codec: Codec,
+        pictures: &[(&[u8], Option<i64>)],
+        missing: usize,
+    ) -> Orientation {
         let mut file = Vec::new();
         let mut packets = Vec::new();
         for (index, (message, _)) in pictures.iter().enumerate() {
@@ -270,7 +279,7 @@ mod tests {
             in_band: crate::InBand::default(),
         };
         let shown_at = |index: usize| pictures[index].1;
-        let mut source = SliceSource::new(&file);
+        let mut source = SliceSource::new(&file[..file.len() - missing]);
         video.coded_orientation(&mut source, 0..pictures.len(), shown_at, || true)
     }
 
@@ -293,14 +302,39 @@ mod tests {
                 assert_eq!(asked([HALF, NONE, later]), half, "{codec:?} {later:?}");
             }
             for later in [QUARTER, ODD, BACK] {
-                let unsettled = asked([HALF, NONE, later]);
-                assert!(unsettled.is_upright(), "{codec:?} {later:?}");
+                for messages in [[HALF, NONE, later], [HALF, later, NONE]] {
+                    let unsettled = asked(messages);
+                    assert!(unsettled.is_upright(), "{codec:?} {later:?}");
+                }
             }
             for first in [NONE, CANCEL, ZERO, ODD, BACK] {
                 let unsettled = asked([first, HALF, HALF]);
                 assert!(unsettled.is_upright(), "{codec:?} {first:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_that_cannot_be_read_leaves_the_turn_unsettled() {
+        for codec in [Codec::H264, Codec::Hevc] {
+            let pictures = [(HALF, Some(0)), (NONE, Some(1))];
+            assert_eq!(
+                asked_in_part(codec, &pictures, 0),
+                Orientation::clockwise(2)
+            );
+            assert!(asked_in_part(codec, &pictures, 1).is_upright());
+        }
+    }
+
+    #[test]
+    fn a_packet_in_memory_is_read_behind_its_parameter_sets() {
+        // A filler unit longer than what is read of the file's own bytes.
+        let sets = [&[0, 0, 1, 12][..], &[0xFF; 5000]].concat();
+        let picture = [&[0, 0, 1, 6][..], HALF, &[0x80, 0, 0, 1, 0x65, 0x88]].concat();
+        let packet = [&sets[..], &picture].concat();
+        let stream = StreamConfig::new(Codec::H264);
+        let asked = read_orientation(&stream, &packet, sets.len());
+        assert_eq!(asked, Orientation::clockwise(2));
     }
 
     #[test]

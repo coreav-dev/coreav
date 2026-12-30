@@ -945,12 +945,25 @@ fn encode_and_mux<S: Source, W: Write>(
         }
     };
     if let Some(shown_at) = shown_at {
-        // FFmpeg decodes from the start where the seek is the output's.
+        // FFmpeg decodes from the start where the seek is the output's, and
+        // else from the last keyframe, also one that a decoder can't start at
+        // without losing the pictures shown before it.
+        let pts = |index: usize| video.packets.get(index).map(|p| p.pts);
         let from = match options.start {
-            Some(OutputStart::Output(_)) => 0,
-            _ => first,
+            Some(OutputStart::Output(_)) | None => 0,
+            Some(OutputStart::Input(_)) => {
+                let wanted = video.packets.iter().filter(|p| p.presented);
+                let wanted = wanted.map(|p| p.pts).min();
+                let reached =
+                    |p: &coreav_thumbnail::StreamPacket| p.keyframe && Some(p.pts) <= wanted;
+                let last = video.packets.iter().rposition(reached);
+                last.unwrap_or(first).max(first)
+            }
         };
-        let shown_at = |index: usize| shown_at.get(index).copied().flatten();
+        let shown_at = |index: usize| {
+            let shown = shown_at.get(index).copied().flatten();
+            shown.filter(|_| from == 0 || pts(index) >= pts(from))
+        };
         orientation = video.coded_orientation(&mut source, from..end, shown_at, || time.step());
         if time.reached() {
             return Err(timed_out(&time));

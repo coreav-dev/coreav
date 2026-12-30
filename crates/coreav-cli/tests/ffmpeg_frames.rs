@@ -1198,6 +1198,8 @@ fn an_orientation_message_counts_from_the_picture_that_decoding_starts_at() {
     };
     let groups = clip("groups.mp4", &[]);
     let one = clip("one.mp4", &["-g", "10"]);
+    let open = "keyint=4:min-keyint=4:bframes=3:b-adapt=0:open-gop=1:scenecut=0";
+    let open = clip("open.mp4", &["-t", "1.8", "-x264-params", open]);
     let raw = ["-f", "rawvideo", "-"];
     let same = |input: &Path, before: &[&str], after: &[&str]| {
         let run = |program: &mut Command| {
@@ -1226,7 +1228,48 @@ fn an_orientation_message_counts_from_the_picture_that_decoding_starts_at() {
     // The message is in the first group of pictures alone.
     assert!(same(&first, &["-ss", "1.2"], &[]) == plain);
     assert!(same(&first, &[], &["-ss", "1.2"]) != plain);
+    // Pictures before the keyframe that FFmpeg starts at can't be decoded, so
+    // the ones without a message don't count.
+    let open = [
+        with_message(&f, &open, "rotate=180", "open-message.mp4"),
+        with_message(&f, &open, "rotate=180", "open-message.mkv"),
+    ];
+    for input in &open {
+        for time in ["0.8", "1.0", "1.2", "1.4"] {
+            same(input, &["-ss", time], &[]);
+        }
+    }
+    // Two video tracks leave it uncertain where FFmpeg starts.
+    let two = f.dir.join("two.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&first)
+            .args(["-map", "0:v", "-map", "0:v", "-c", "copy"])
+            .arg(&two),
+    );
+    same(&two, &["-ss", "1.2"], &["-map", "0:0"]);
     let whole = with_message(&f, &one, "rotate=180", "whole.mp4");
+    // The message is in the keyframe alone, and the frame shown is a later one.
+    f.input = whole.clone();
+    checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["thumbnail", "--exact", "--at", "1"])
+            .arg(&f.input)
+            .arg("-o")
+            .arg(f.dir.join("exact.png"))
+            .env("COREAV_FFMPEG", f.oracle.ffmpeg()),
+    );
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-ss", "1", "-i"])
+            .arg(&f.input)
+            .args(["-frames:v", "1"])
+            .arg(f.dir.join("exact-reference.png")),
+    );
+    let [exact, reference] =
+        ["exact.png", "exact-reference.png"].map(|name| f.decode(name, "rgb24"));
+    assert!(near(&exact, &reference), "a message before the frame shown");
     let turned = same(&whole, &["-ss", "1.2"], &[]);
     assert!(turned != same(&one, &["-ss", "1.2"], &[]));
     // An edit list hides the keyframe, and with it the message.

@@ -370,7 +370,11 @@ mod tests {
             disagrees: true,
             ..SampleStart::default()
         };
-        for sets in [&[&small[..], &large][..], &[&small, &small, &large]] {
+        for sets in [
+            &[&small[..], &large][..],
+            &[&small, &small, &large],
+            &[&small, &large, &small],
+        ] {
             assert_eq!((record(sets), sample(sets)), (nothing, nothing));
         }
         let twice = [&small[..], &small];
@@ -538,6 +542,7 @@ mod tests {
             assert!(!gradual(&[6, 1, 0xC4]));
             assert!(gradual(&[6, 2, 0x0C, 0xA0]));
             assert!(!gradual(&[45, 2, 0x0C, 0xA0]));
+            assert!(gradual(&[6, 2, 0x0C, 0xA0, 6, 1, 0xC4]));
             assert!(!gradual(&[]));
         }
     }
@@ -570,6 +575,10 @@ mod tests {
         assert_eq!(asked(&[47, 1, 0x48, 5, 2, 0xAA, 0xBB]), None);
         assert_eq!(asked(&[45, 3, 0x48, 0, 0x14]), None);
         assert_eq!(asked(&[]), None);
+        // A unit that the bytes given cut is left out.
+        let unit = sized(&[&[0x06, 47, 3, 0x48, 0, 0x14, 0x80]]);
+        let cut = |by| sample_start(format, &unit[..unit.len() - by]).orientation;
+        assert_eq!((cut(0), cut(1)), (turn(true, false, 0x4000), None));
         let hevc = FrameFormat::Hevc { length_size: 4 };
         let unit = [0x4E, 0x01, 47, 3, 0x48, 0, 0x14, 0x80];
         let start = sample_start(hevc, &sized(&[&unit, &[0x26, 0x01]]));

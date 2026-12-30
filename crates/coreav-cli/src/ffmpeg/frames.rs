@@ -1401,7 +1401,7 @@ fn coded_orientation<S: Source>(
     };
     let shown_at = |index: usize| {
         let packet = video.packets.get(index).filter(|p| p.presented)?;
-        Some(packet.pts)
+        from.gives(&video.packets, index).then_some(packet.pts)
     };
     let last = (video.packets.iter()).rposition(|p| p.presented && p.pts <= placed.last);
     let first = from.unsure.unwrap_or(from.first);
