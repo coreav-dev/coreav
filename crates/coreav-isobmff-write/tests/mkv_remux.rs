@@ -722,6 +722,63 @@ fn hevc_and_av1_keep_their_records() {
     }
 }
 
+/// AV1 samples should have no temporal delimiter (AV1 ISOBMFF binding 2.4),
+/// which Chrome's recorder writes before each frame.
+#[test]
+fn av1_samples_leave_the_temporal_delimiter_out() {
+    let frame: &[u8] = &[0x32, 3, 0x10, 0, 0];
+    let cases: [(&[u8], &[u8]); 6] = [
+        (&[0x12, 0], &[]),
+        (&[0x16, 0x08, 0], &[]),
+        (&[], &[]),
+        (&[0x12, 1, 0], &[0x12, 1, 0]),
+        (&[0x0A, 1, 0], &[0x0A, 1, 0]),
+        (&[0x16, 0x08, 1, 0], &[0x16, 0x08, 1, 0]),
+    ];
+    let mut frames: Vec<_> = cases
+        .iter()
+        .map(|(head, _)| [*head, frame].concat())
+        .collect();
+    let mut kept: Vec<_> = cases
+        .iter()
+        .map(|(_, head)| [*head, frame].concat())
+        .collect();
+    // Nothing else in the frame: a sample cannot be empty.
+    frames.push(vec![0x12, 0]);
+    kept.push(vec![0x12, 0]);
+    let mut hvcc = vec![0; 23];
+    hvcc[0] = 1;
+    let av1c = vec![0x81, 0x04, 0x0C, 0x00];
+    for (codec, record, kept) in [("V_AV1", av1c, &kept), ("V_MPEGH/ISO/HEVC", hvcc, &frames)] {
+        let blocks: Vec<Vec<u8>> = frames
+            .iter()
+            .enumerate()
+            .map(|(n, frame)| simple_block(1, n as i16 * 40, n == 0, frame))
+            .collect();
+        let video = video_el(64, 48, &[]);
+        let source = file(
+            "matroska",
+            &[
+                info(None),
+                tracks(&[entry(1, 1, codec, &video, &el(CODEC_PRIVATE, &record))]),
+                cluster(0, &blocks),
+            ],
+        );
+        let (_, output) = remux(&source);
+        let movie = coreav_isobmff::probe(
+            SliceSource::new(&output),
+            &coreav_isobmff::Limits::default(),
+            &coreav_isobmff::Allowlist::default(),
+        )
+        .unwrap();
+        let written: Vec<_> = mp4_packets(&output, &movie, 0)
+            .iter()
+            .map(|p| output[p.offset as usize..][..p.size as usize].to_vec())
+            .collect();
+        assert_eq!(&written, kept, "{codec}");
+    }
+}
+
 #[test]
 fn aac_from_a_legacy_codec_id_with_laced_frames() {
     // Four 1,024-sample frames per block at 44.1 kHz, without

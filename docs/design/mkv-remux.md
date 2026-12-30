@@ -45,7 +45,9 @@ sources. No sample is decoded or re-encoded.
     bytes; `hev1` allows parameter sets in the samples as well, which
     Matroska files often repeat).
   - AV1 → `av01` with the `av1C` of `CodecPrivate` (marker and version
-    byte `0x81`), as stored.
+    byte `0x81`), as stored. A temporal delimiter at the start of a frame, as
+    Chrome's recorder writes one, is left out: samples should have none (AV1
+    ISOBMFF binding 2.4).
   - VP9 → `vp09` with a `vpcC` (VP codec ISO binding, version 1) built from
     the WebM feature metadata, the first frame header (profile, bit depth,
     chroma subsampling) and `Colour`; level 0 when nothing states it. 4:4:0,
