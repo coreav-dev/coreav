@@ -3140,9 +3140,35 @@ fn a_failed_write_ends_the_output_as_on_one_thread() {
             assert!(write(threads) == one, "{kind}, -threads {threads:?}");
         }
     }
+    // Small pictures have no output thread.
+    let large = f.dir.join("large.mp4");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=1920x1080:r=25",
+            ])
+            .args(["-frames:v", "6", "-c:v", "libx264", "-preset", "ultrafast"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&large),
+    );
     for format in ["yuv420p", "rgb24"] {
+        let write = |threads: &[&str]| {
+            let output = (f.native("ffmpeg").arg("-i").arg(&large))
+                .args(threads)
+                .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{format}: {output:?}");
+            output.stdout
+        };
+        assert!(write(&[]) == write(&["-threads", "1"]), "{format}");
         for threads in [&[][..], &["-threads", "1"], &["-threads", "4"]] {
-            let mut child = (f.native("ffmpeg").arg("-i").arg(&held))
+            let mut child = (f.native("ffmpeg").arg("-i").arg(&large))
                 .args(threads)
                 .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
                 .stdout(Stdio::piped())

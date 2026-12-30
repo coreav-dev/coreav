@@ -990,6 +990,9 @@ fn decode(
         output.capture = capture.map(super::image_capture::Recorder::new);
     }
     let threads = image_threads(command, encoder, capture.is_some());
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let (width, height) = (video.stream.width, video.stream.height);
+    let pixels = u64::from(width.unwrap_or(0)).saturating_mul(height.unwrap_or(0).into());
     let mut run = Run {
         command,
         stream: &video.stream,
@@ -1013,7 +1016,7 @@ fn decode(
         times: VecDeque::new(),
         output: writer(
             output,
-            writes_apart(command, threads, capture.is_some()),
+            capture.is_none() && writes_apart(command, threads, pixels, cpus),
             threads > 0,
         ),
         shape: None,
@@ -2071,13 +2074,23 @@ fn image_threads(command: &Command, encoder: VideoEncoder, captured: bool) -> us
     if threads == 1 { 0 } else { threads.min(16) }
 }
 
-/// Whether a thread of its own writes the images: not when there is one image or
-/// one thread for all the work. Pictures written as decoded leave the decoder
-/// too little time to gain from it on two CPUs.
-fn writes_apart(command: &Command, image_threads: usize, captured: bool) -> bool {
-    let one = captured || command.frames.limit == Some(1) || one_thread(command);
-    let busy = if image_threads == 0 { 2 } else { 1 };
-    !one && std::thread::available_parallelism().is_ok_and(|n| n.get() > busy)
+/// The fewest bytes of an image that go to a file or pipe with all others from
+/// a thread of its own. With smaller ones the change between threads costs more
+/// than it gains.
+const LARGE_IMAGE: u64 = 1_500_000;
+
+/// Whether a thread of its own writes the images, of `pixels` each: not when
+/// there is one image or one thread for all the work, nor when it gains nothing.
+fn writes_apart(command: &Command, image_threads: usize, pixels: u64, cpus: usize) -> bool {
+    let several = command.frames.limit != Some(1) && !one_thread(command);
+    // Samples written as decoded, at 8 bits in 4:2:0, take the decoder's thread
+    // little time.
+    let (bytes, busy) = if image_threads == 0 {
+        (pixels.saturating_mul(3) / 2, 2)
+    } else {
+        (pixels.saturating_mul(3), 1)
+    };
+    several && cpus > busy && (command.muxer == Muxer::Image2 || bytes >= LARGE_IMAGE)
 }
 
 fn one_thread(command: &Command) -> bool {
@@ -2995,17 +3008,34 @@ mod tests {
             let colours = format!("-i in.mp4 -threads {asked} -f rawvideo -pix_fmt bgr24 -");
             assert_eq!(threads(&colours, VideoEncoder::Rawvideo), started);
         }
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        for (args, threads, captured, apart) in [
-            ("-i in.mp4 -f rawvideo -", 0, false, cpus > 2),
-            ("-i in.mp4 -threads 2 %d.bmp", 2, false, cpus > 1),
-            ("-i in.mp4 -threads 1 -f rawvideo -", 0, false, false),
-            ("-i in.mp4 -frames:v 1 %d.bmp", 0, false, false),
-            ("-i in.mp4 %d.bmp", 0, true, false),
+        let hd = 1920 * 1080;
+        for (args, threads, pixels, cpus, apart) in [
+            ("-i in.mp4 -f rawvideo -", 0, hd, 3, true),
+            ("-i in.mp4 -f rawvideo -", 0, hd, 2, false),
+            ("-i in.mp4 -f rawvideo -", 0, 960 * 540, 3, false),
+            ("-i in.mp4 -threads 1 -f rawvideo -", 0, hd, 3, false),
+            (
+                "-i in.mp4 -f rawvideo -pix_fmt rgb24 -",
+                2,
+                960 * 540,
+                2,
+                true,
+            ),
+            (
+                "-i in.mp4 -f rawvideo -pix_fmt rgb24 -",
+                2,
+                854 * 480,
+                3,
+                false,
+            ),
+            ("-i in.mp4 -threads 2 %d.bmp", 2, 16 * 16, 2, true),
+            ("-i in.mp4 -threads 2 %d.bmp", 2, hd, 1, false),
+            ("-i in.mp4 -frames:v 1 %d.bmp", 0, hd, 3, false),
         ] {
             let words: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
             let command = crate::ffmpeg::args::parse(&words).unwrap();
-            assert_eq!(writes_apart(&command, threads, captured), apart, "{args}");
+            let got = writes_apart(&command, threads, pixels, cpus);
+            assert_eq!(got, apart, "{args} {pixels} {cpus}");
         }
         let one = "-i in.mp4 -threads 3 -frames:v 1 one.png";
         assert_eq!(threads(one, VideoEncoder::Png), 0);
