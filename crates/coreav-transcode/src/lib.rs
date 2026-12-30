@@ -54,6 +54,7 @@ pub mod x264mkv;
 pub use aac::AacAudio;
 pub use audio::{AudioSummary, OpusAudio};
 pub use coreav_frame::PixelFormat;
+pub use coreav_isobmff_write::Rotation;
 pub use pcm::{PcmAudio, PcmWriter};
 pub use pipeline::{
     AudioMode, Error, Numbered, OutputLimit, OutputStart, Place, Remuxed, SourceKind, Summary,

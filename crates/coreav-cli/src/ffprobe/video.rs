@@ -382,6 +382,7 @@ fn avc_sps_read(nal: &[u8], full_range: bool) -> Option<(VideoInfo, Option<AvcSp
     };
     if !b.flag()? {
         info.sar = Aspect::Unspecified;
+        info.chroma_location = None;
         return Some((info, (valid && b.trailing()).then_some(authority)));
     }
     // VUI (E.1.1).

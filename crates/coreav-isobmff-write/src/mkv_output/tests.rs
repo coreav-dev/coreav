@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use super::*;
-use crate::{Replacement, ReplacementSample};
+use crate::{Replacement, ReplacementSample, Rotation};
 use coreav_isobmff::SliceSource;
 use coreav_mkv::write::{CodecId, plan};
 
@@ -13,6 +13,7 @@ struct Fixture {
     samples: Vec<ReplacementSample>,
     data: Vec<u8>,
     last_duration: u32,
+    rotation: Rotation,
 }
 
 impl Fixture {
@@ -59,6 +60,7 @@ impl Fixture {
                 .collect(),
             data: vec![7; times.len()],
             last_duration,
+            rotation: Rotation::Follow,
         }
     }
 
@@ -77,6 +79,7 @@ impl Fixture {
                 height: 16 << 16,
                 samples: &self.samples,
                 last_duration: self.last_duration,
+                rotation: self.rotation,
                 own_timeline: None,
                 clock: None,
                 data: SliceSource::new(&self.data),
@@ -574,7 +577,7 @@ fn opus_edit_fixture(media_time: u32) -> Fixture {
 }
 
 #[test]
-fn a_replaced_picture_of_a_turned_track_is_refused() {
+fn a_replaced_picture_keeps_the_tracks_turn_unless_it_is_turned_itself() {
     let mut fixture = opus_edit_fixture(0);
     let options = OutputOptions {
         matroska_source: false,
@@ -590,12 +593,23 @@ fn a_replaced_picture_of_a_turned_track_is_refused() {
         assert_eq!(fixture.input[at..at + 4], 0x1_0000i32.to_be_bytes());
         fixture.input[at..at + 4].copy_from_slice(&(-0x1_0000i32).to_be_bytes());
     }
-    let mut bytes = Vec::new();
-    assert!(matches!(
-        fixture.write(None, 0, &options, &mut bytes),
-        Err(Error::Unsupported { .. })
-    ));
-    assert!(bytes.is_empty());
+    for (rotation, roll) in [
+        (Rotation::Follow, 180.0),
+        (Rotation::Keep, 180.0),
+        (Rotation::Applied, 0.0),
+    ] {
+        fixture.rotation = rotation;
+        let mut bytes = Vec::new();
+        fixture.write(None, 0, &options, &mut bytes).unwrap();
+        let segment = coreav_mkv::probe(
+            SliceSource::new(&bytes),
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        )
+        .unwrap();
+        let video = segment.tracks.iter().find_map(|t| t.video).unwrap();
+        assert_eq!(video.pose, [0.0, 0.0, roll]);
+    }
 }
 
 #[test]

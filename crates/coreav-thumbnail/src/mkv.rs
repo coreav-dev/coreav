@@ -2,6 +2,7 @@
 //! asked for, read from the Cues' cluster when the file has Cues.
 
 use coreav_decode::{Codec, CodecConfig, ConfigKind, StreamConfig};
+use coreav_frame::Orientation;
 use coreav_isobmff::access::AccessFormat;
 use coreav_isobmff::{PlanningBudget, Rational};
 use coreav_mkv::{Allowlist, Encoding, Packet, Segment, Source, TrackKind, probe};
@@ -114,10 +115,12 @@ pub(crate) fn plan<S: Source>(
         }
         _ => None,
     };
-    let quarter_turns = video
-        .rotation()
-        .and_then(|d| u8::try_from((d / 90) % 4).ok())
-        .unwrap_or(0);
+    // A sphere is shown by looking around in it, not by turning its picture.
+    let orientation = if video.projection_type == 0 {
+        Orientation::from_pose(video.pose)
+    } else {
+        Some(Orientation::UPRIGHT)
+    };
     let stream = StreamConfig {
         codec,
         config,
@@ -158,8 +161,7 @@ pub(crate) fn plan<S: Source>(
         warnings: Vec::new(),
         stream_index: track.stream_index,
         stream,
-        quarter_turns,
-        otherwise_shown: video.rotation().is_none(),
+        orientation,
         pixel_aspect,
         start,
         samples,

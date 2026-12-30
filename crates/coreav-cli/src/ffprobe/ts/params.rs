@@ -373,7 +373,8 @@ pub struct Vui {
     /// Colour primaries, transfer characteristics and matrix
     /// coefficients, when the colour description is stated.
     pub colour: Option<(u8, u8, u8)>,
-    /// `chroma_sample_loc_type_top_field`, when stated.
+    /// `chroma_sample_loc_type_top_field`, when stated. In an H.264 VUI
+    /// without it, 0.
     pub chroma_location: Option<u32>,
     /// `num_units_in_tick` and `time_scale`, when stated.
     pub timing: Option<(u32, u32)>,
@@ -581,6 +582,7 @@ pub fn h264_sps(nal: &[u8]) -> Option<Sps> {
         return Some(sps);
     }
     let vui = &mut sps.vui;
+    vui.chroma_location = Some(0);
     vui_head(&mut bits, vui)?;
     if bits.flag()? {
         let units = bits.bits(32)?;

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use coreav_decode::{Backend, Frame, Packet};
-use coreav_frame::{ColorInfo, PixelFormat, Pixels};
+use coreav_frame::{ColorInfo, Orientation, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
 use coreav_mkv::write::{
     CodecId, Display, Flags, Media, Metadata, Options as WriteOptions, PACKET_CHARGE,
@@ -540,7 +540,7 @@ pub fn transcode<S: Source, W: Write>(
             "source codec has no verified progressive decoder for FFV1",
         ));
     }
-    if !video.warnings.is_empty() || video.quarter_turns != 0 {
+    if !video.warnings.is_empty() || video.orientation != Some(Orientation::UPRIGHT) {
         return Err(Error::Unsupported(
             "ambiguous timing or rotated source video",
         ));

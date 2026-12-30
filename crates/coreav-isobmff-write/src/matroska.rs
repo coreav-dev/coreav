@@ -13,7 +13,8 @@ use crate::mux::{
     audio_sample_entry, esds, visual_sample_entry,
 };
 use crate::replace::{
-    Replacement, Replacements, audio_edits, list_audio, roll_boxes, validate, validate_audio,
+    Replacement, Replacements, Rotation, audio_edits, list_audio, roll_boxes, validate,
+    validate_audio,
 };
 use crate::{Chapters, ExtractError, OnUnsupported, TrackDropReason};
 use core::fmt;
@@ -906,6 +907,11 @@ fn remux<S: Source, R: Source, W: Write>(
             .filter(|_| plan.replaced == Some(Replaced::Audio));
         let header = TrackHeader {
             media: match (plan.media, replaced) {
+                (Media::Video, Some(r)) if r.rotation == Rotation::Applied => TrackMedia::Video {
+                    matrix: coreav_isobmff::IDENTITY_MATRIX,
+                    width: r.width,
+                    height: r.height,
+                },
                 (Media::Video, Some(r)) => turned_media(track, r.width, r.height),
                 (Media::Video, None) => video_media(track),
                 (Media::Audio, _) => TrackMedia::Audio { volume: 0x0100 },

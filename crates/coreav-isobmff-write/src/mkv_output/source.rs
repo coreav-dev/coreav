@@ -5,6 +5,14 @@ use super::{
 };
 use coreav_isobmff::{Allowlist, EditList, Limits, TrackKind};
 
+/// What stands in the place of a source stream.
+pub(super) struct Replaced {
+    pub index: usize,
+    pub header: Track,
+    /// Whether the samples show the rotation, `Rotation::Applied`.
+    pub turned: bool,
+}
+
 pub(super) struct IsoOptions<'a> {
     pub output: &'a OutputOptions<'a>,
     pub preserve_opus_edit: bool,
@@ -15,7 +23,7 @@ pub(super) fn isobmff<S: Source>(
     options: IsoOptions<'_>,
     limits: &Limits,
     mkv_limits: &coreav_mkv::Limits,
-    replacements: &[(usize, Track)],
+    replacements: &[Replaced],
     held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
@@ -74,20 +82,16 @@ pub(super) fn isobmff<S: Source>(
             .iter()
             .find(|t| t.stream_index == index)
             .ok_or_else(|| unsupported("a selected ISO track is not readable"))?;
-        let replacement = replacements
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, h)| h);
+        let replacement = replacements.iter().find(|replaced| replaced.index == index);
         if !matches!(t.edit_list, EditList::None | EditList::Simple { .. }) {
             return Err(unsupported("Matroska output needs a simple edit list"));
         }
         if t.kind == TrackKind::Video
-            && (replacement.is_some() || movie.matrix == [0; 9])
+            && movie.matrix == [0; 9]
             && t.matrix != coreav_isobmff::IDENTITY_MATRIX
         {
             return Err(unsupported(
-                "a transformed ISO track in Matroska output, with a replaced picture or a movie \
-                 matrix of zeros",
+                "a transformed ISO track with a movie matrix of zeros in Matroska output",
             ));
         }
         if t.kind == TrackKind::Video && t.matrix != coreav_isobmff::IDENTITY_MATRIX {
@@ -115,7 +119,7 @@ pub(super) fn isobmff<S: Source>(
                 "Matroska copy needs one internal frame-based sample description",
             ));
         }
-        let mut header = if let Some(header) = replacement {
+        let mut header = if let Some(Replaced { header, turned, .. }) = replacement {
             if matches!(header.media, Media::Video { .. }) != (t.kind == TrackKind::Video)
                 || !matches!(t.kind, TrackKind::Video | TrackKind::Audio)
             {
@@ -129,7 +133,13 @@ pub(super) fn isobmff<S: Source>(
                 header.name.as_ref().map_or(0, |s| s.len()),
                 0,
             )?;
-            header.clone()
+            let mut header = header.clone();
+            if let Media::Video { pose, .. } = &mut header.media
+                && !turned
+            {
+                *pose = config::pose(&t.display_matrix);
+            }
+            header
         } else {
             metadata.track(
                 d.codec_config
@@ -245,7 +255,7 @@ pub(super) fn isobmff<S: Source>(
             time_base: Rational::new(1, u64::from(t.timescale)).ok_or_else(overflow)?,
             offset,
             prefix: Vec::new(),
-            data: Data::of(replacement),
+            data: Data::of(replacement.map(|replaced| &replaced.header)),
         };
         if replacement.is_some() {
             tracks.push(track);
@@ -400,7 +410,7 @@ pub(super) fn matroska<S: Source>(
     source: &mut S,
     options: &OutputOptions<'_>,
     limits: &coreav_mkv::Limits,
-    replacements: &[(usize, Track)],
+    replacements: &[Replaced],
     held: &mut Held,
     metadata: &mut MetadataBudget,
 ) -> Result<Vec<InputTrack>, Error> {
@@ -441,10 +451,7 @@ pub(super) fn matroska<S: Source>(
             .iter()
             .find(|t| t.stream_index == index)
             .ok_or_else(|| unsupported("a selected Matroska track is not readable"))?;
-        let replacement = replacements
-            .iter()
-            .find(|(i, _)| *i == index)
-            .map(|(_, h)| h);
+        let replacement = replacements.iter().find(|replaced| replaced.index == index);
         if !t.timestamp_scale_one || replacement.is_none() && !t.packets_available() {
             return Err(unsupported(
                 "a Matroska track with unsupported timing or encoding",
@@ -452,7 +459,8 @@ pub(super) fn matroska<S: Source>(
         }
         let media = match (&t.video, &t.audio) {
             (Some(v), _) => {
-                if v.rotation() != Some(0) || v.crop != [0; 4] || v.alpha_mode != 0 {
+                let turned = replacement.is_some_and(|replaced| replaced.turned);
+                if !turned && v.rotation() != Some(0) || v.crop != [0; 4] || v.alpha_mode != 0 {
                     return Err(unsupported("a transformed or alpha Matroska video track"));
                 }
                 Media::Video {
@@ -496,7 +504,7 @@ pub(super) fn matroska<S: Source>(
         metadata.track(
             replacement.map_or_else(
                 || t.codec_private.as_ref().map_or(0, |p| p.len()),
-                |h| h.private.len(),
+                |replaced| replaced.header.private.len(),
             ),
             t.language_iso639.as_ref().map_or(3, |s| s.len()),
             t.name.as_ref().map_or(0, |s| s.len()),
@@ -512,7 +520,7 @@ pub(super) fn matroska<S: Source>(
                 ));
             }
         };
-        let mut header = if let Some(header) = replacement {
+        let mut header = if let Some(Replaced { header, .. }) = replacement {
             if matches!(header.media, Media::Video { .. }) != matches!(media, Media::Video { .. }) {
                 return Err(unsupported(
                     "a replacement does not match its source stream kind",
@@ -544,7 +552,7 @@ pub(super) fn matroska<S: Source>(
                 .ok_or_else(overflow)?,
             offset: Rational::from_int(0),
             prefix,
-            data: Data::of(replacement),
+            data: Data::of(replacement.map(|replaced| &replaced.header)),
         });
     }
     let scale = segment.timestamp_scale.max(1);

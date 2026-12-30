@@ -482,6 +482,7 @@ mod tests {
                 height: 32 << 16,
                 samples: &samples,
                 last_duration,
+                rotation: crate::Rotation::Follow,
                 own_timeline: None,
                 clock: None,
                 data: Sevens(bytes),

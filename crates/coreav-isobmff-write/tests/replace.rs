@@ -35,7 +35,7 @@ use coreav_isobmff_write::mux::{
 use coreav_isobmff_write::{
     AudioReplacement, AudioSample, BoxDropReason, ExtractError, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
-    ReplacementSample, Replacements, remux_matroska, remux_matroska_replacing, remux_mp4,
+    ReplacementSample, Replacements, Rotation, remux_matroska, remux_matroska_replacing, remux_mp4,
     remux_mp4_replacing,
 };
 use movies::{S, TrackSpec, aac_audio, av_movie, ibbp_video, movie};
@@ -80,6 +80,7 @@ struct Own {
     height: u32,
     samples: Vec<ReplacementSample>,
     last_duration: u32,
+    rotation: Rotation,
     data: Vec<u8>,
 }
 
@@ -93,6 +94,7 @@ impl Own {
                 height: self.height,
                 samples: &self.samples,
                 last_duration: self.last_duration,
+                rotation: self.rotation,
                 own_timeline: None,
                 clock: None,
                 data: SliceSource::new(&self.data),
@@ -150,6 +152,7 @@ fn own_samples(source: &[u8], stream_index: usize) -> Own {
         height: track.presentation_size.1,
         samples,
         last_duration: list.last().unwrap().duration,
+        rotation: Rotation::Follow,
         data,
     }
 }
@@ -519,9 +522,75 @@ fn the_replaced_stream_keeps_its_place_rotation_and_language() {
         unsupported(replaced(&source, &own)),
         "the replaced stream's matrix has a translation that does not follow a new size"
     );
+    let own = Own {
+        rotation: Rotation::Keep,
+        ..own
+    };
+    let (_, out) = replaced(&source, &own).unwrap();
+    assert_eq!(probe_out(&out).tracks[1].matrix, odd);
     let own = own_samples(&source, 1);
     let (_, out) = replaced(&source, &own).unwrap();
     assert_eq!(probe_out(&out).tracks[1].matrix, odd);
+    // Samples that show the turn themselves leave none to state.
+    let own = Own {
+        rotation: Rotation::Applied,
+        width: 240 << 16,
+        height: 320 << 16,
+        ..own
+    };
+    let (_, out) = replaced(&source, &own).unwrap();
+    let track = &probe_out(&out).tracks[1];
+    assert_eq!(track.matrix, coreav_isobmff::IDENTITY_MATRIX);
+    assert_eq!(track.presentation_size, (240 << 16, 320 << 16));
+}
+
+#[test]
+fn the_replaced_stream_keeps_the_movie_headers_turn() {
+    let mut source = movie(&[ibbp_video(100, 25)]);
+    let quarter = [0, 0x10000, 0, -0x10000, 0, 0, 0, 0, 0x4000_0000];
+    let moved = [0x10000, 0, 0, 0, 0x10000, 0, 5 << 16, 0, 0x4000_0000];
+    let movie_matrix = |data: &mut Vec<u8>, matrix: [i32; 9]| {
+        let at = data.windows(4).position(|w| w == b"mvhd").unwrap() + 4;
+        let at = at + if data[at] == 1 { 48 } else { 36 };
+        for (i, v) in matrix.iter().enumerate() {
+            data[at + 4 * i..at + 4 * i + 4].copy_from_slice(&v.to_be_bytes());
+        }
+    };
+    movie_matrix(&mut source, quarter);
+    let (_, out) = replaced(&source, &own_samples(&source, 0)).unwrap();
+    assert_eq!(probe_out(&out).tracks[0].matrix, quarter);
+    // Its translation is for the old size, so a new size leaves it out.
+    movie_matrix(&mut source, moved);
+    let own = own_samples(&source, 0);
+    let (_, out) = replaced(&source, &own).unwrap();
+    assert_eq!(probe_out(&out).tracks[0].matrix, moved);
+    let own = Own {
+        width: 640 << 16,
+        ..own
+    };
+    let (_, out) = replaced(&source, &own).unwrap();
+    assert_eq!(
+        probe_out(&out).tracks[0].matrix,
+        coreav_isobmff::IDENTITY_MATRIX
+    );
+    // Its turn stays where only the track's translation follows the new size.
+    let tagged = [0, 0x10000, 0, -0x10000, 0, 0, 240 << 16, 0, 0x4000_0000];
+    set_matrix(&mut source, 0, tagged);
+    movie_matrix(&mut source, quarter);
+    let sized = |rotation| Own {
+        width: 640 << 16,
+        height: 480 << 16,
+        rotation,
+        ..own_samples(&source, 0)
+    };
+    for (rotation, y) in [(Rotation::Follow, 480 << 16), (Rotation::Keep, 240 << 16)] {
+        let (_, out) = replaced(&source, &sized(rotation)).unwrap();
+        assert_eq!(
+            probe_out(&out).tracks[0].matrix,
+            [-0x10000, 0, 0, 0, -0x10000, 0, 0, y, 0x4000_0000],
+            "{rotation:?}"
+        );
+    }
 }
 
 /// Overwrites the matrix of the `nth` track header of `data`.
@@ -1025,6 +1094,7 @@ fn mkv_own(source: &[u8]) -> Own {
         height: 48 << 16,
         samples,
         last_duration: 40,
+        rotation: Rotation::Follow,
         data,
     }
 }

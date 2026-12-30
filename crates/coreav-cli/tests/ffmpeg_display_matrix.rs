@@ -1,5 +1,6 @@
-//! Copies keep how the picture is turned: the track header's matrix
-//! multiplied by the movie header's, against the pinned `ffmpeg`.
+//! Copies keep how the picture is turned, the track header's matrix
+//! multiplied by the movie header's, and encodes turn the picture itself,
+//! against the pinned `ffmpeg`.
 #![allow(
     clippy::indexing_slicing,
     clippy::unwrap_used,
@@ -207,6 +208,229 @@ fn copies_turn_the_picture_as_the_pinned_ffmpeg_does() {
             }
         }
     }
+}
+
+/// The size, pixel shape and rotation that `ffprobe` finds in an encode.
+#[cfg(feature = "native-h264")]
+fn stated(dir: &Path, name: &str) -> String {
+    let out = Command::new(test_oracle::require().ffprobe())
+        .args(["-v", "error", "-of", "json", "-show_entries"])
+        .arg("stream=width,height,sample_aspect_ratio:stream_side_data")
+        .arg(name)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A native encode with the pinned `ffmpeg`'s libx264, so that equal frames
+/// give equal pictures.
+#[cfg(feature = "native-h264")]
+fn encode(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-v", "error", "-y"])
+        .args(args)
+        .current_dir(dir)
+        .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+        .env("COREAV_X264", dir.join("no-x264-program"))
+        .env("COREAV_FALLBACK", dir.join("no-whole-command-fallback"))
+        .env_remove("COREAV_STRICT_SAFE")
+        .output()
+        .unwrap()
+}
+
+#[test]
+#[cfg(feature = "native-h264")]
+fn encodes_turn_the_picture_as_the_pinned_ffmpeg_does() {
+    let scratch = Scratch::new("encodes");
+    let dir = &scratch.0;
+    source(dir);
+    oracle(
+        dir,
+        &[
+            "-i",
+            "source.mp4",
+            "-t",
+            "0.4",
+            "-vf",
+            "setsar=4/3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "short.mp4",
+        ],
+    );
+    let source = std::fs::read(dir.join("short.mp4")).unwrap();
+    let compared = |input: &str, before: &[&str], options: &[&str], case: &str| {
+        for name in ["mp4", "mkv"] {
+            let (ours, theirs) = (format!("ours.{name}"), format!("theirs.{name}"));
+            let args = |out| [before, &["-i", input], options, &[out]].concat();
+            oracle(dir, &args(&theirs));
+            let done = encode(dir, &args(&ours));
+            assert!(
+                done.status.success(),
+                "{case}, {name}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            assert_eq!(stated(dir, &ours), stated(dir, &theirs), "{case}, {name}");
+            assert_eq!(shown(dir, &ours), shown(dir, &theirs), "{case}, {name}");
+        }
+    };
+    let x264 = ["-c:v", "libx264"];
+    for (track, movie) in [
+        (TURN_90, IDENTITY_MATRIX),
+        (TURN_180, IDENTITY_MATRIX),
+        (TURN_270, IDENTITY_MATRIX),
+        (MIRROR, IDENTITY_MATRIX),
+        (FLIP, IDENTITY_MATRIX),
+        (TRANSPOSE, IDENTITY_MATRIX),
+        (MOVED_90, IDENTITY_MATRIX),
+        (MOVED, IDENTITY_MATRIX),
+        (DOUBLE, IDENTITY_MATRIX),
+        (PERSPECTIVE, IDENTITY_MATRIX),
+        (IDENTITY_MATRIX, TURN_90),
+        (IDENTITY_MATRIX, TRANSPOSE),
+        (TURN_90, MIRROR),
+    ] {
+        let case = format!("track {track:?}, movie {movie:?}");
+        std::fs::write(dir.join("in.mp4"), turned(&source, track, movie)).unwrap();
+        compared("in.mp4", &[], &x264, &case);
+        compared("in.mp4", &["-noautorotate"], &x264, &case);
+    }
+    std::fs::write(
+        dir.join("in.mp4"),
+        turned(&source, TRANSPOSE, IDENTITY_MATRIX),
+    )
+    .unwrap();
+    oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
+    compared("in.mkv", &[], &x264, "a Matroska projection");
+    let sized = [&x264[..], &["-s", "48x64"]].concat();
+    compared("in.mp4", &[], &sized, "the size of the turned picture");
+    let cropped = [&x264[..], &["-vf", "crop=32:48:8:10"]].concat();
+    compared("in.mp4", &[], &cropped, "a crop of the turned picture");
+    // With `-noautorotate` the matrix stays as it is, also at another size.
+    for (track, movie) in [
+        (MOVED, IDENTITY_MATRIX),
+        (MOVED_90, IDENTITY_MATRIX),
+        (MOVED_90, TURN_90),
+        (TURN_90, MOVED),
+    ] {
+        std::fs::write(dir.join("kept.mp4"), turned(&source, track, movie)).unwrap();
+        for options in [["-vf", "scale=32:24"], ["-vf", "crop=32:24:8:10"]] {
+            let input = ["-noautorotate", "-i", "kept.mp4"];
+            let args = |out| [&input[..], &x264, &options, &[out]].concat();
+            oracle(dir, &args("theirs.mp4"));
+            let done = encode(dir, &args("ours.mp4"));
+            let error = String::from_utf8_lossy(&done.stderr);
+            assert!(done.status.success(), "{track:?}, {movie:?}: {error}");
+            let ours = matrices(&dir.join("ours.mp4"));
+            let theirs = matrices(&dir.join("theirs.mp4"));
+            assert_eq!(ours, theirs, "{track:?}, {movie:?}, {options:?}");
+        }
+    }
+    // The two scale with other rounding, so their pictures differ a little.
+    let scaled = |out| ["-i", "in.mp4", "-c:v", "libx264", "-s", "64x48", out];
+    oracle(dir, &scaled("theirs.mp4"));
+    assert!(encode(dir, &scaled("ours.mp4")).status.success());
+    assert_eq!(stated(dir, "ours.mp4"), stated(dir, "theirs.mp4"));
+    // The encoder that no option names, also with the size before the turn.
+    for options in [&[][..], &["-s", "64x48"]] {
+        let args = |out| [&["-i", "in.mp4"], options, &[out]].concat();
+        oracle(dir, &args("theirs.mp4"));
+        let done = encode(dir, &args("ours.mp4"));
+        assert!(
+            done.status.success(),
+            "{options:?}: {}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+        assert_eq!(
+            stated(dir, "ours.mp4"),
+            stated(dir, "theirs.mp4"),
+            "{options:?}"
+        );
+    }
+}
+
+/// A sample entry may state fewer rows than the video stream, here by more
+/// than FFmpeg cuts off.
+#[test]
+#[cfg(feature = "native-h264")]
+fn a_size_asked_for_is_that_of_the_turned_picture() {
+    let scratch = Scratch::new("asked");
+    let dir = &scratch.0;
+    let mut source = source(dir);
+    let entry = (0..source.len() - 4)
+        .find(|at| &source[*at..*at + 4] == b"avc1" && source[*at + 4..*at + 10] == [0; 6])
+        .unwrap();
+    source[entry + 30..entry + 32].copy_from_slice(&32_u16.to_be_bytes());
+    for matrix in [TURN_90, TURN_180, MIRROR] {
+        std::fs::write(dir.join("in.mp4"), turned(&source, matrix, IDENTITY_MATRIX)).unwrap();
+        for size in ["64x32", "64x48"] {
+            let args = |out| ["-i", "in.mp4", "-t", "0.4", "-s", size, out];
+            oracle(dir, &args("theirs.mp4"));
+            let done = encode(dir, &args("ours.mp4"));
+            let case = format!("{matrix:?}, {size}");
+            assert!(
+                done.status.success(),
+                "{case}: {}",
+                String::from_utf8_lossy(&done.stderr)
+            );
+            let (ours, theirs) = (stated(dir, "ours.mp4"), stated(dir, "theirs.mp4"));
+            assert_eq!(ours, theirs, "{case}");
+        }
+    }
+    // FFmpeg scales upright frames of another size, CoreAV leaves them whole.
+    std::fs::write(dir.join("in.mp4"), &source).unwrap();
+    let upright = ["-i", "in.mp4", "-t", "0.4", "-s", "64x32", "upright.mp4"];
+    assert!(encode(dir, &upright).status.success());
+    let size = stated(dir, "upright.mp4");
+    assert!(size.contains("\"height\": 48"), "{size}");
+}
+
+#[test]
+#[cfg(feature = "native-h264")]
+fn encodes_leave_other_angles_of_the_track_to_the_fallback() {
+    let scratch = Scratch::new("angles");
+    let dir = &scratch.0;
+    let source = source(dir);
+    for (track, movie) in [
+        (TURN_30, IDENTITY_MATRIX),
+        (TURN_90, TURN_30),
+        (TURN_90, [0; 9]),
+    ] {
+        std::fs::write(dir.join("in.mp4"), turned(&source, track, movie)).unwrap();
+        let done = encode(dir, &["-i", "in.mp4", "-c:v", "libx264", "out.mp4"]);
+        assert_eq!(done.status.code(), Some(4), "{track:?}, {movie:?}");
+        assert!(!dir.join("out.mp4").exists());
+    }
+    for (matrix, option) in [(TURN_30, None), (MIRROR, Some("-noautorotate"))] {
+        std::fs::write(dir.join("in.mp4"), turned(&source, matrix, IDENTITY_MATRIX)).unwrap();
+        oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
+        let mut args: Vec<&str> = option.into_iter().collect();
+        args.extend(["-i", "in.mkv", "-c:v", "libx264", "out.mp4"]);
+        assert_eq!(encode(dir, &args).status.code(), Some(4), "{args:?}");
+        assert!(!dir.join("out.mp4").exists());
+    }
+    // The roll of an equirectangular projection turns the viewer.
+    std::fs::write(
+        dir.join("in.mp4"),
+        turned(&source, TRANSPOSE, IDENTITY_MATRIX),
+    )
+    .unwrap();
+    oracle(dir, &["-i", "in.mp4", "-c", "copy", "in.mkv"]);
+    let mut sphere = std::fs::read(dir.join("in.mkv")).unwrap();
+    let yaw = [&[0x76, 0x73, 0x88][..], &180_f64.to_be_bytes()].concat();
+    let at = (0..sphere.len() - yaw.len())
+        .find(|at| sphere[*at..].starts_with(&yaw))
+        .unwrap();
+    // ProjectionType 1, then a Void element in the rest of the yaw's place.
+    sphere[at..at + yaw.len()].copy_from_slice(&[0x76, 0x71, 0x81, 1, 0xEC, 0x85, 0, 0, 0, 0, 0]);
+    std::fs::write(dir.join("sphere.mkv"), sphere).unwrap();
+    let done = encode(dir, &["-i", "sphere.mkv", "-c:v", "libx264", "out.mp4"]);
+    assert_eq!(done.status.code(), Some(4), "a sphere");
+    assert!(!dir.join("out.mp4").exists());
 }
 
 #[test]

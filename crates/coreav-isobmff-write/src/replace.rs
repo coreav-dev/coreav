@@ -25,6 +25,20 @@ pub struct ReplacementSample {
     pub presentation_time: i64,
 }
 
+/// What the output states of the rotation of a replaced video stream, which is
+/// the source's matrix or Matroska projection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rotation {
+    /// The source's. A translation in its matrix follows a new size, or the
+    /// stream is refused.
+    #[default]
+    Follow,
+    /// The source's as it stands, whatever the size.
+    Keep,
+    /// None, because the samples show the pictures turned already.
+    Applied,
+}
+
 /// Samples that replace one video stream of a remuxed source: what
 /// [`crate::remux_mp4_replacing`] and [`crate::remux_matroska_replacing`]
 /// write in that stream's place.
@@ -70,6 +84,8 @@ pub struct Replacement<'a, R> {
     pub width: u32,
     /// The track header's presentation height, 16.16 fixed point.
     pub height: u32,
+    /// What the output states of the source's rotation.
+    pub rotation: Rotation,
     /// The samples, in decode order; at least one.
     pub samples: &'a [ReplacementSample],
     /// Duration of the last sample (in decode order), in the units of the

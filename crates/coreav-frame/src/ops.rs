@@ -1,4 +1,4 @@
-//! Frame operations on CPU pictures: crop, rotate, resize, conversion to
+//! Frame operations on CPU pictures: crop, resize, conversion to
 //! RGB and the thumbnail path that resizes and converts in one pass.
 
 use crate::color::{Levels, Lookup, Matrix, row_to_rgb8};
@@ -6,7 +6,7 @@ use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
 };
-use crate::{ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
+use crate::{Chroma, ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
 
 /// A rectangle of a picture, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,56 +59,6 @@ impl Picture {
                     .ok_or(FrameError::InvalidGeometry("crop outside the plane"))?;
                 if let Some(dst) = out.row_mut(plane, y) {
                     dst.copy_from_slice(src);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Turns the picture clockwise by `quarter_turns` × 90°. A quarter or
-    /// three-quarter turn of a 4:2:2 picture would give 4:4:0, which the
-    /// frame model has no format for; convert it first.
-    pub fn rotate(&self, quarter_turns: u8) -> Result<Picture, FrameError> {
-        let turns = quarter_turns % 4;
-        let format = self.format();
-        if turns % 2 == 1 && format.chroma() == Some(crate::Chroma::Cs422) {
-            return Err(FrameError::Unsupported(
-                "a quarter turn of 4:2:2 has no pixel format",
-            ));
-        }
-        let (w, h) = if turns % 2 == 1 {
-            (self.height(), self.width())
-        } else {
-            (self.width(), self.height())
-        };
-        let mut out = Picture::zeroed(w, h, format)?;
-        for plane in 0..format.plane_count() {
-            let element = format.element_bytes(plane);
-            let (sw, sh) = format
-                .plane_size(plane, self.width(), self.height())
-                .ok_or(FrameError::InvalidGeometry("no such plane"))?;
-            let (sw, sh) = (to_usize(sw)?, to_usize(sh)?);
-            let (dw, dh) = format
-                .plane_size(plane, w, h)
-                .ok_or(FrameError::InvalidGeometry("no such plane"))?;
-            let (dw, dh) = (to_usize(dw)?, to_usize(dh)?);
-            for dy in 0..dh {
-                let Some(dst) = out.row_mut(plane, dy) else {
-                    continue;
-                };
-                for (dx, d) in dst.chunks_exact_mut(element).take(dw).enumerate() {
-                    // Source element shown at (dx, dy) after the turn.
-                    let (x, y) = match turns {
-                        0 => (dx, dy),
-                        1 => (dy, sh.saturating_sub(1 + dx)),
-                        2 => (sw.saturating_sub(1 + dx), sh.saturating_sub(1 + dy)),
-                        _ => (sw.saturating_sub(1 + dy), dx),
-                    };
-                    let s = self
-                        .row(plane, y)
-                        .and_then(|r| r.get(x * element..(x + 1) * element))
-                        .ok_or(FrameError::InvalidGeometry("rotation outside the plane"))?;
-                    d.copy_from_slice(s);
                 }
             }
         }
@@ -200,7 +150,9 @@ impl Picture {
         }
         let chroma_location = match siting {
             ChromaSiting::Location(location) => location,
-            ChromaSiting::FfmpegCompatible => return self.resize_compatible(width, height, filter),
+            ChromaSiting::FfmpegCompatible => {
+                return self.resize_compatible(width, height, self.format(), filter);
+            }
         };
         let format = self.format();
         let mut out = Picture::zeroed(width, height, format)?;
@@ -226,6 +178,14 @@ impl Picture {
         Ok(out)
     }
 
+    /// This planar Y'CbCr picture with `chroma`, resampled as FFmpeg's
+    /// default scaler does ([`ChromaSiting::FfmpegCompatible`]).
+    pub fn with_chroma(&self, chroma: Chroma) -> Result<Picture, FrameError> {
+        let depth = self.format().depth();
+        let format = PixelFormat::Yuv { chroma, depth };
+        self.resize_compatible(self.width(), self.height(), format, Filter::Bicubic)
+    }
+
     /// [`ChromaSiting::FfmpegCompatible`]: every plane from its own size to
     /// its own share of the new size, sample centres aligned on the
     /// plane's own grid, FFmpeg's edges.
@@ -233,10 +193,12 @@ impl Picture {
         &self,
         width: u32,
         height: u32,
+        format: PixelFormat,
         filter: Filter,
     ) -> Result<Picture, FrameError> {
-        let format = self.format();
-        if !matches!(format, PixelFormat::Yuv { .. }) {
+        if !matches!(self.format(), PixelFormat::Yuv { .. })
+            || self.format().plane_count() != format.plane_count()
+        {
             // Measured for Y'CbCr (and grey) only.
             return Err(FrameError::Unsupported(
                 "FFmpeg-compatible resize of a format other than planar Y'CbCr",
@@ -250,7 +212,7 @@ impl Picture {
             max: 2f32.powi(i32::from(format.depth())),
         };
         for plane in 0..format.plane_count() {
-            let (src_w, src_h) = plane_dims(format, plane, self.width(), self.height())?;
+            let (src_w, src_h) = plane_dims(self.format(), plane, self.width(), self.height())?;
             let (dst_w, dst_h) = plane_dims(format, plane, width, height)?;
             let h = ffmpeg_taps(src_w, dst_w, filter)?;
             let v = ffmpeg_taps(src_h, dst_h, filter)?;

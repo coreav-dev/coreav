@@ -8,16 +8,16 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use coreav_frame::Rect;
+use coreav_frame::{Orientation, Rect};
 use coreav_isobmff::{BufferedSource, FileSource, Parsed, Rational, Source, parse_box_header};
 use coreav_thumbnail::ThumbnailOptions;
-use coreav_transcode::PixelFormat;
 use coreav_transcode::aac;
 use coreav_transcode::audio::{Application, Bandwidth, OpusOptions, Vbr};
 use coreav_transcode::encoder::{
     Constraints, LEVELS, MAX_BITRATE, MAX_KEYINT, MAX_THREADS, PRESETS, PixelShape, Profile,
 };
 use coreav_transcode::mp3;
+use coreav_transcode::{PixelFormat, Rotation};
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
 use super::args::{AudioEncoder, Codec, Command, Encoding, whole_micros};
@@ -541,6 +541,11 @@ pub fn request(
         constraints,
         scale,
         crop,
+        rotation: if command.noautorotate {
+            Rotation::Keep
+        } else {
+            Rotation::Applied
+        },
         asked_size: job.asked_size,
         no_audio: audio.is_empty(),
         audio_streams: Some(audio.clone()),
@@ -640,8 +645,7 @@ fn literal_crop(text: &str) -> Option<Rect> {
 const NOT_COPIED: &str = "copying audio the MP4 writer does not take (AAC, MP3 or Opus as MP4 \
      carries them)";
 
-/// The track matrix of an MP4 track that leaves the frames as they are.
-const IDENTITY: [i32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
+const ANGLE: &str = "a video shown at an angle that is not a quarter turn, without -noautorotate";
 
 /// The refusals read from the `container` of the input, whose `video` is
 /// encoded. Copied `audio` the MP4 writer does not take is refused before
@@ -652,11 +656,11 @@ const IDENTITY: [i32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
 /// next to an encoded video yet. Matroska output skips that MP4 list: the
 /// adapter's mapping check in [`check_source`] refuses what the writer
 /// cannot map, with the writer's error, before the encoder starts. The
-/// display transform is read whole: without
-/// `-noautorotate` `ffmpeg` applies any transform other than the identity
-/// to the frames, and with it `ffmpeg` writes the source's matrix, which
-/// the transcode writes the same only when the matrix has no translation or
-/// projection. A Matroska projection or rotation is refused.
+/// display transform is read whole: without `-noautorotate` the frames are
+/// turned and mirrored by it as `ffmpeg` does, except for an angle that is
+/// not a quarter turn, which is refused where the track states it. With
+/// `-noautorotate` an MP4 source's matrix is written, and a Matroska
+/// source's rotation is refused. So is any other projection.
 pub(super) fn check_container(
     command: &Command,
     container: coreav_thumbnail::Container,
@@ -694,21 +698,17 @@ pub(super) fn check_container(
             let Some(track) = movie.tracks.iter().find(|t| t.stream_index == video) else {
                 return refused("a source whose track matrix could not be read");
             };
-            let m = track.matrix;
-            if m == IDENTITY {
+            if track.matrix == coreav_isobmff::IDENTITY_MATRIX {
                 return Ok(());
             }
-            if !command.noautorotate {
-                return refused(
-                    "a track matrix other than the identity, without -noautorotate \
-                     (ffmpeg would apply it to the frames)",
-                );
+            if command.noautorotate {
+                return Ok(());
             }
-            if [m[2], m[5], m[6], m[7]] != [0; 4] || m[8] != 0x4000_0000 {
-                return refused(
-                    "a track matrix with a translation or a projection, which the transcode does \
-                     not write as ffmpeg does",
-                );
+            if movie.matrix == [0; 9] {
+                return refused("a track matrix beside a movie matrix of zeros");
+            }
+            if Orientation::from_matrix(&track.display_matrix).is_none() {
+                return refused(ANGLE);
             }
             Ok(())
         }
@@ -730,16 +730,21 @@ pub(super) fn check_container(
             if !copied {
                 return refused(NOT_COPIED);
             }
-            let turned = segment
+            let shown = segment
                 .tracks
                 .iter()
                 .find(|t| t.stream_index == video)
-                .and_then(|t| t.video.as_ref())
-                .is_none_or(|v| v.projection_type != 0 || v.pose != [0.0; 3]);
-            if turned {
-                return refused("a Matroska projection or rotation");
+                .and_then(|t| t.video.as_ref());
+            match shown {
+                Some(v) if v.projection_type == 0 && v.pose == [0.0; 3] => Ok(()),
+                Some(v) if v.projection_type == 0 && !command.noautorotate => {
+                    match Orientation::from_pose(v.pose) {
+                        Some(_) => Ok(()),
+                        None => refused(ANGLE),
+                    }
+                }
+                _ => refused("a Matroska projection, or a rotation with -noautorotate"),
             }
-            Ok(())
         }
     }
 }

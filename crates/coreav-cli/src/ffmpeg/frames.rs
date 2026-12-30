@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use coreav_decode::picture_pool::Pool;
 use coreav_decode::{ConfigKind, Decoder, Frame, Isolation, Packet};
 use coreav_frame::{
-    Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat,
+    Chroma, ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Orientation, Picture, PixelFormat,
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{Container, StreamPacket, ThumbnailOptions, VideoStream};
@@ -728,6 +728,37 @@ pub(super) fn write(
     result
 }
 
+/// The degrees that the track itself turns the pictures, when it states exactly
+/// a quarter turn without a mirror.
+fn track_turn(source: &mut BufferedSource<FileSource>, video: &VideoStream) -> u16 {
+    let turn = if video.container == Container::Mp4 {
+        let movie = coreav_isobmff::probe(
+            source,
+            &coreav_isobmff::Limits::default(),
+            &coreav_isobmff::Allowlist::listing(),
+        );
+        movie.ok().and_then(|movie| {
+            let mut tracks = movie.tracks.iter();
+            let track = tracks.find(|t| t.stream_index == video.stream_index);
+            track.and_then(|t| t.rotation)
+        })
+    } else {
+        let segment = coreav_mkv::probe(
+            source,
+            &coreav_mkv::Limits::default(),
+            &coreav_mkv::Allowlist::any(),
+        );
+        segment.ok().and_then(|segment| {
+            let mut tracks = segment.tracks.iter();
+            let track = tracks.find(|t| t.stream_index == video.stream_index);
+            track
+                .and_then(|t| t.video.as_ref())
+                .and_then(|v| v.rotation())
+        })
+    };
+    turn.unwrap_or(0)
+}
+
 /// The end of a command that writes images to a pipe, whose first byte decides
 /// who writes them all: until it is `started`, FFmpeg can still write the
 /// whole pipe unless a time limit was reached, and from then on it must not write to it.
@@ -785,8 +816,19 @@ fn decode(
     let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
     let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
     let (source_rate, rate) = validate(command, &video, decoded_rate)?;
-    if raw_rgb(command).is_some() && video.otherwise_shown && !command.noautorotate {
-        return Err(unsupported("raw RGB from video shown other than turned"));
+    if raw_rgb(command).is_some() && video.orientation.is_none() && !command.noautorotate {
+        return Err(unsupported(
+            "raw RGB from video shown at an angle that is not a quarter turn",
+        ));
+    }
+    if command.muxer == Muxer::Yuv4mpeg
+        && video.orientation.is_none()
+        && !command.noautorotate
+        && track_turn(&mut source, &video) != 0
+    {
+        return Err(unsupported(
+            "YUV4MPEG from a turned track in a movie shown at another angle",
+        ));
     }
     if command.muxer == Muxer::Yuv4mpeg
         && report.streams.get(stream).is_none_or(|s| {
@@ -797,6 +839,18 @@ fn decode(
     {
         return Err(unsupported("YUV4MPEG without known progressive frames"));
     }
+    let shown = video.orientation.unwrap_or_default();
+    let yuv4mpeg = command.muxer == Muxer::Yuv4mpeg;
+    let needed = shown.swaps_sides()
+        || video.orientation.is_none()
+        || command.encoding.size.is_some()
+        || yuv4mpeg;
+    let own_turn = if command.noautorotate || !needed {
+        Orientation::UPRIGHT
+    } else {
+        Orientation::clockwise((track_turn(&mut source, &video) / 90) as u8)
+    };
+    let turned = !command.noautorotate && !(shown.is_upright() && own_turn.is_upright());
     let delayed = video
         .packets
         .iter()
@@ -910,7 +964,14 @@ fn decode(
         stream: &video.stream,
         encoder,
         pixel_aspect: video.pixel_aspect,
-        quarter_turns: video.quarter_turns,
+        orientation: if command.noautorotate {
+            Orientation::UPRIGHT
+        } else {
+            video.orientation.unwrap_or_default()
+        },
+        own_turn,
+        other_angle: video.orientation.is_none(),
+        listed: listed.filter(|_| turned),
         choice,
         rate,
         last: None,
@@ -1411,7 +1472,15 @@ struct Run<'a> {
     stream: &'a coreav_decode::StreamConfig,
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
-    quarter_turns: u8,
+    orientation: Orientation,
+    /// The turn without a mirror that the track itself states, for raw video
+    /// that can't be shown in `orientation`. Set where that can happen.
+    own_turn: Orientation,
+    /// The file shows the pictures at an angle other than a quarter turn.
+    other_angle: bool,
+    /// The stream as `ffprobe` lists it, when the file states a turn. FFmpeg
+    /// takes the header of YUV4MPEG2 from it.
+    listed: Option<&'a Stream>,
     choice: Choice,
     rate: Rational,
     last: Option<Last>,
@@ -1610,16 +1679,6 @@ impl Run<'_> {
         frame.color =
             coreav_thumbnail::frame_color(self.stream.codec, frame.color, self.stream.color);
         let picture = frame.pixels.into_cpu().map_err(frame_error)?;
-        let turns = if self.command.noautorotate {
-            0
-        } else {
-            self.quarter_turns
-        };
-        if turns != 0 && self.command.muxer == Muxer::Yuv4mpeg {
-            return Err(unsupported(
-                "YUV4MPEG autorotation without chroma resiting (use -noautorotate)",
-            ));
-        }
         let raw_rgb = raw_rgb(self.command);
         let content = match self.encoder {
             VideoEncoder::Png => Content::Png(self.aspect()),
@@ -1663,10 +1722,49 @@ impl Run<'_> {
             }),
             _ => Some(frame.color),
         };
+        // 4:2:2 on its side has no pixel format here, and raw video isn't
+        // scaled. FFmpeg converts and scales it.
+        let cs422 = matches!(
+            format,
+            PixelFormat::Yuv {
+                chroma: Chroma::Cs422,
+                ..
+            }
+        );
+        let sideways = self.orientation.swaps_sides() && cs422;
+        let asked = |by: Orientation| {
+            let (width, height) = (picture.width(), picture.height());
+            let size = if by.swaps_sides() {
+                format!("{height}x{width}")
+            } else {
+                format!("{width}x{height}")
+            };
+            (self.command.encoding.size.as_ref()).is_none_or(|asked| *asked == size)
+        };
+        // With a size, FFmpeg changes the chroma of 4:2:2 on its side before it
+        // converts the colours.
+        let sized = self.command.encoding.size.is_some();
+        if raw_rgb.is_some() && sideways && sized && self.orientation != self.own_turn {
+            return Err(unsupported("a size for the colours of 4:2:2 on its side"));
+        }
+        if color.is_none()
+            && self.other_angle
+            && self.own_turn.swaps_sides()
+            && (cs422 || !asked(self.own_turn))
+        {
+            return Err(unsupported("a turned track in a movie at another angle"));
+        }
+        // YUV4MPEG2 takes only pictures that this leaves as stored.
+        let taken = self.command.muxer != Muxer::Yuv4mpeg || self.own_turn.is_upright();
+        let instead = sideways || !asked(self.orientation) && asked(self.own_turn);
+        if color.is_none() && taken && instead {
+            self.orientation = self.own_turn;
+            self.listed = None;
+        }
         #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
         let mut image = Image {
             picture,
-            turns,
+            orientation: self.orientation,
             color,
             content,
             threads: self.images.runs_here() && !one_thread(self.command),
@@ -1830,7 +1928,36 @@ impl Run<'_> {
             } => "mono",
             _ => return Err(unsupported("a pixel format outside 8-bit planar YUV4MPEG")),
         };
-        let (a, b) = self.aspect().unwrap_or((0, 0));
+        let mut chroma = chroma.to_owned();
+        let (mut a, mut b) = self.aspect().unwrap_or((0, 0));
+        if let Some(listed) = self.listed {
+            if chroma.starts_with("420") {
+                let location = listed.entries.iter().find_map(|(key, value)| match value {
+                    Value::Str(text) if *key == "chroma_location" => Some(text.as_str()),
+                    Value::Unset(text) if *key == "chroma_location" => Some(*text),
+                    _ => None,
+                });
+                let codec = self.stream.codec;
+                let jpeg = matches!(
+                    codec,
+                    coreav_decode::Codec::H264 | coreav_decode::Codec::Hevc
+                ) && color.full_range == Some(true);
+                chroma = match location {
+                    _ if jpeg => "420jpeg",
+                    Some("left") => "420mpeg2",
+                    Some("center" | "unspecified") => "420jpeg",
+                    _ => return Err(unsupported("turned YUV4MPEG with this chroma location")),
+                }
+                .to_owned();
+            }
+            (a, b) = super::shape(listed).unwrap_or((0, 0));
+            if self.orientation.swaps_sides() {
+                (a, b) = (b, a);
+            }
+            if chroma != "mono" {
+                chroma = format!("{chroma} XYSCSS={}", chroma.to_uppercase());
+            }
+        }
         let range = match color.full_range {
             Some(true) => " XCOLORRANGE=FULL",
             Some(false) => " XCOLORRANGE=LIMITED",
@@ -1844,7 +1971,7 @@ impl Run<'_> {
 
     fn aspect(&self) -> Option<(u64, u64)> {
         self.pixel_aspect.map(|(a, b)| {
-            if !self.command.noautorotate && self.quarter_turns % 2 != 0 {
+            if self.orientation.swaps_sides() {
                 (b, a)
             } else {
                 (a, b)
@@ -1946,8 +2073,7 @@ fn one_thread(command: &Command) -> bool {
 /// An image to make from a decoded picture, on any thread.
 struct Image {
     picture: Picture,
-    /// Quarter turns.
-    turns: u8,
+    orientation: Orientation,
     /// What the samples mean, where they become RGB.
     color: Option<ColorInfo>,
     content: Content,
@@ -1974,10 +2100,10 @@ impl Image {
             Some(_) => PixelFormat::Rgb24,
             None => self.picture.format(),
         };
-        if self.turns % 2 == 0 {
-            (width, height, format)
-        } else {
+        if self.orientation.swaps_sides() {
             (height, width, format)
+        } else {
+            (width, height, format)
         }
     }
 
@@ -1989,11 +2115,11 @@ impl Image {
 
     /// Turns the picture and converts it to RGB where it must be.
     fn convert(&mut self) -> Result<(), Stop> {
-        let turns = std::mem::take(&mut self.turns);
+        let orientation = std::mem::take(&mut self.orientation);
         let color = self.color.take();
         // A quarter turn of 4:2:2 would need chroma between samples.
         let turned_last = color.is_some()
-            && turns % 2 != 0
+            && orientation.swaps_sides()
             && matches!(
                 self.picture.format(),
                 PixelFormat::Yuv {
@@ -2001,8 +2127,8 @@ impl Image {
                     ..
                 }
             );
-        if turns != 0 && !turned_last {
-            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+        if !orientation.is_upright() && !turned_last {
+            self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
         if let Some(color) = color {
             let (width, height) = (self.picture.width(), self.picture.height());
@@ -2025,7 +2151,7 @@ impl Image {
             self.picture = rgb;
         }
         if turned_last {
-            self.picture = self.picture.rotate(turns).map_err(frame_error)?;
+            self.picture = self.picture.oriented(orientation).map_err(frame_error)?;
         }
         Ok(())
     }
@@ -2504,7 +2630,10 @@ mod tests {
             stream: &stream,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
-            quarter_turns: 0,
+            orientation: Orientation::UPRIGHT,
+            own_turn: Orientation::UPRIGHT,
+            other_angle: false,
+            listed: None,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
                 left_out: BTreeMap::new(),
@@ -2566,7 +2695,10 @@ mod tests {
             stream: &stream,
             encoder,
             pixel_aspect: None,
-            quarter_turns,
+            orientation: Orientation::clockwise(quarter_turns),
+            own_turn: Orientation::clockwise(quarter_turns),
+            other_angle: false,
+            listed: None,
             choice: Choice {
                 times: BTreeMap::new(),
                 left_out: BTreeMap::new(),
@@ -2867,7 +2999,10 @@ mod tests {
             stream: &stream,
             encoder,
             pixel_aspect: None,
-            quarter_turns: 0,
+            orientation: Orientation::UPRIGHT,
+            own_turn: Orientation::UPRIGHT,
+            other_angle: false,
+            listed: None,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
                 left_out: BTreeMap::new(),

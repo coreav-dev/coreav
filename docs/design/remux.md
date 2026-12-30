@@ -417,8 +417,9 @@ AC-3 decoder, so these entries are in the default build.
   multiplied by the movie header's (ISO/IEC 14496-12 8.3.2 and 8.2.2), and
   the output's movie header has the identity, as FFmpeg writes them. A movie
   matrix of zeros states no transformation and is left out; FFmpeg multiplies
-  by it and writes a track matrix of zeros. A replaced video stream keeps the
-  track header's matrix alone.
+  by it and writes a track matrix of zeros. A replaced video stream has the
+  same matrix, or the identity when its pictures are turned already
+  (`Rotation::Applied` in `Replacement::rotation`).
 - Rebuilt: `ftyp` (major brand `isom`, minor version 512, compatible
   `isom`, `iso2`, `mp41`, plus `avc1`, `av01` or `Opus` when such a stream is
   kept; `coreav ffmpeg` lists them as FFmpeg does, `isom`, `av01` for AV1,
@@ -539,14 +540,17 @@ fixture against the previous build).
   1,000) from the time the contract gives.
 - **Plain path.** The replaced stream's copy pass is a function of its
   own, so the plain remux's loop is the one it was.
-- **Matrix.** The source track's matrix places the picture for the
-  source's presentation size. When the replacement's size differs and the
+- **Matrix.** The source's matrix, the track header's multiplied by the
+  movie header's, places the picture for the source's presentation size. When the replacement's size differs and the
   matrix is a quarter turn or a flip (`a`, `b`, `c`, `d` each 0 or ±1, no
   perspective) whose translation is the one that keeps the old size in
   the positive quadrant (what a rotation tag writes), the translation is
   computed again for the new size; another translated matrix fails with
   `Unsupported` when the size changes, since its meaning for another size
-  is unknown. A matrix without a translation is kept as stored.
+  is unknown. Where only the movie header's matrix brings such a
+  translation, that translation is left out. A matrix without a
+  translation is kept as stored. With `Rotation::Keep`, as for
+  `coreav ffmpeg -noautorotate`, every matrix is, as FFmpeg does.
 - **Kept from the source track:** its place in the track order, language,
   matrix (rotation, its translation as above), flags, layer, alternate
   group, creation times, media timescale, and its `udta` and `meta` boxes
