@@ -2845,11 +2845,12 @@ pub fn disposition(default: bool) -> Entries {
 
 /// The sample aspect ratio that a track's matrix or the size in its header
 /// gives. Found black box on entries without `pasp`: a matrix whose scales
-/// across and down differ by more than a hundredth gives their ratio, however
-/// it turns the picture. With any other matrix, the size over the picture's
-/// size does: a 640×240 header over a 320×240 picture is 2:1, a 400×300 one
-/// 1:1, and the picture's own size none. Only whole pixels of it count. A
-/// width or height of exactly 0 in the header rules out the matrix's scales too.
+/// across and down are both under 256 and differ by more than a hundredth
+/// gives their ratio, however it turns the picture. With any other matrix,
+/// the size over the picture's size does: a 640×240 header over a 320×240
+/// picture is 2:1, a 400×300 one 1:1, and the picture's own size none. Only
+/// whole pixels of it count. A width or height of exactly 0 in the header
+/// rules out the matrix's scales too.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
@@ -2862,7 +2863,8 @@ fn header_aspect(
     let square = |v: i32| u64::from(v.unsigned_abs()).pow(2);
     let [a, b, _, c, d, ..] = matrix.map(square);
     let (across, down) = ((a + c).isqrt(), (b + d).isqrt());
-    if across != 0 && down != 0 && 100 * across.abs_diff(down) > down {
+    let scales = 1..256 << 16;
+    if scales.contains(&across) && scales.contains(&down) && 100 * across.abs_diff(down) > down {
         let exact = across * across == a + c && down * down == b + d;
         return exact.then(|| lowest(across, down)).flatten();
     }
@@ -5894,6 +5896,14 @@ mod tests {
             ((80, 48), [66_191, 0, 0, ONE], Some((5, 4))),
             ((80, 48), [66_197, 0, 0, ONE], Some((66_197, 65_536))),
             ((80, 48), [0; 4], Some((5, 4))),
+            (
+                (80, 48),
+                [256 * ONE - 1, 0, 0, ONE],
+                Some((0xff_ffff, 0x1_0000)),
+            ),
+            ((80, 48), [256 * ONE, 0, 0, ONE], Some((5, 4))),
+            ((80, 48), [0, ONE, -256 * ONE, 0], Some((5, 4))),
+            ((64, 48), [300 * ONE, 0, 0, 600 * ONE], None),
             ((400, 300), [ONE, 0, 0, ONE], Some((1, 1))),
             ((0, 48), [ONE, 0, 0, ONE], None),
             ((0, 0), [2 * ONE, 0, 0, ONE], None),
