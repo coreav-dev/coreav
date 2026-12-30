@@ -610,36 +610,118 @@ fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
     let no_edit = &["-use_editlist", "0"][..];
     // The edit list then ends 1,000 samples before the last sample does.
     let shorter = &["-use_editlist", "1"][..];
-    for (codec, seconds, args, samples) in [
-        ("ac3", "2", &[][..], 96_000),
-        ("ac3", "2", shorter, 95_000),
-        ("eac3", "2", &[], 96_000),
-        ("libmp3lame", "2", &[], 96_000),
-        ("ac3", "0.3", no_edit, 14_656),
-        ("libmp3lame", "0.3", no_edit, 15_505),
+    let alone = &[
+        "-use_editlist",
+        "0",
+        "-bsf:a",
+        "noise=drop=n,setts=duration=1000",
+    ][..];
+    let delayed = &["-movie_timescale", "90000", "-bsf:a", "setts=ts='TS+1000'"][..];
+    // FFmpeg's encoder then writes frames of three blocks, two in a packet.
+    let halves = &["-b:a", "1200k", "-use_editlist", "0"][..];
+    let edited_halves = &["-b:a", "1200k"][..];
+    for (codec, rate, seconds, args, clock, samples, oracle) in [
+        ("ac3", 48_000, "2", &[][..], 48_000, 96_000, 96_000),
+        ("ac3", 48_000, "2", shorter, 48_000, 95_000, 95_000),
+        ("eac3", 48_000, "2", &[], 48_000, 96_000, 96_000),
+        ("libmp3lame", 48_000, "2", &[], 48_000, 96_000, 96_000),
+        ("ac3", 48_000, "0.3", no_edit, 48_000, 14_656, 14_656),
+        ("libmp3lame", 48_000, "0.3", no_edit, 48_000, 15_505, 15_505),
+        ("ac3", 44_100, "2", &[], 44_100, 88_200, 88_200),
+        ("eac3", 32_000, "2", &[], 32_000, 64_000, 64_000),
+        ("libmp3lame", 44_100, "2", &[], 44_100, 88_200, 88_200),
+        ("libmp3lame", 22_050, "2", &[], 22_050, 44_100, 44_100),
         // The last of 32 frames is whole, the one before it short.
-        ("libmp3lame", "0.72098", no_edit, 36_864),
-        ("ac3", "0.01", no_edit, 736),
-        ("eac3", "0.01", no_edit, 1_536),
-        ("libmp3lame", "1", fragments, 49_536),
-        ("ac3", "0.3", &["-bsf:a", "setts=ts='TS+20000'"], 15_360),
+        (
+            "libmp3lame",
+            48_000,
+            "0.72098",
+            no_edit,
+            48_000,
+            36_864,
+            36_864,
+        ),
+        ("ac3", 48_000, "0.01", no_edit, 48_000, 736, 736),
+        ("eac3", 48_000, "0.01", no_edit, 48_000, 1_536, 1_536),
+        ("libmp3lame", 48_000, "0.1", alone, 48_000, 1_152, 1_152),
+        ("libmp3lame", 48_000, "1", fragments, 48_000, 49_536, 49_536),
+        (
+            "ac3",
+            48_000,
+            "0.3",
+            &["-bsf:a", "setts=ts='TS+20000'"],
+            48_000,
+            15_360,
+            15_360,
+        ),
         // FFmpeg takes the delay of 744 samples off the end too.
-        ("ac3", "0.3", &["-bsf:a", "setts=ts='TS+1000'"], 14_656),
+        (
+            "ac3",
+            48_000,
+            "0.3",
+            &["-bsf:a", "setts=ts='TS+1000'"],
+            48_000,
+            14_656,
+            13_912,
+        ),
+        // The sound starts a tick less late than the last sample lasts, and a
+        // tick is less than one sample.
+        ("ac3", 48_000, "0.2", delayed, 90_000, 10_752, 10_752),
+        // FFmpeg's copy has a block for each frame. In a packet of two it
+        // takes the padding off both, so there is none.
+        ("eac3", 48_000, "0.5", halves, 48_000, 24_576, 24_256),
+        ("eac3", 48_000, "0.5", edited_halves, 48_000, 24_064, 24_000),
+        // Clocks that round a whole frame down.
+        ("ac3", 32_000, "0.2", no_edit, 600, 7_680, 7_680),
+        ("ac3", 44_100, "0.2", no_edit, 48_000, 9_216, 9_216),
+        ("libmp3lame", 44_100, "0.2", no_edit, 90_000, 10_368, 10_368),
+        // The last frame shows 313 of 1,044 ticks.
+        ("ac3", 44_100, "0.2", no_edit, 30_000, 8_141, 8_141),
     ] {
-        let name = format!("{codec}, {seconds}, {args:?}");
+        let name = format!("{codec}, {rate}, {seconds}, {args:?}, {clock}");
         let [input, mine, theirs] = ["in.mp4", "mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
         run(Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
-            .arg(format!("sine=r=48000:d={seconds}"))
+            .arg(format!("sine=r={rate}:d={seconds}"))
             .args(["-c:a", codec])
             .args(args)
             .arg(&input));
+        let mut bytes = std::fs::read(&input).unwrap();
+        let at = |bytes: &[u8], kind| bytes.windows(4).position(|found| found == kind);
         if args == shorter {
-            let mut bytes = std::fs::read(&input).unwrap();
-            let edit = bytes.windows(4).position(|kind| kind == b"elst").unwrap() + 12;
+            let edit = at(&bytes, b"elst").unwrap() + 12;
             bytes[edit..edit + 4].copy_from_slice(&95_000u32.to_be_bytes());
-            std::fs::write(&input, bytes).unwrap();
         }
+        if clock != rate {
+            let header = at(&bytes, b"mdhd").unwrap() + 16;
+            bytes[header..header + 4].copy_from_slice(&u32::to_be_bytes(clock));
+            // Every sample lasts a whole frame, rounded down to a tick.
+            let frame = if codec == "ac3" { 1536 } else { 1152 };
+            let whole: u32 = frame * clock / rate;
+            let end = match clock {
+                30_000 => 313,
+                _ if args == delayed => 1_000,
+                _ => whole,
+            };
+            if args == delayed {
+                // An empty edit of 999 ticks, then the sound from its start.
+                let edits = at(&bytes, b"elst").unwrap() + 12;
+                for (at, value) in [(0, end - 1), (12, clock), (16, 0)] {
+                    bytes[edits + at..edits + at + 4].copy_from_slice(&u32::to_be_bytes(value));
+                }
+            }
+            let times = at(&bytes, b"stts").unwrap();
+            let mut length = 0;
+            let entries = usize::from(bytes[times + 11]);
+            for entry in 0..entries {
+                let count = times + 12 + 8 * entry;
+                let ticks = if entry + 1 == entries { end } else { whole };
+                length += u32::from(bytes[count + 3]) * ticks;
+                bytes[count + 4..count + 8].copy_from_slice(&ticks.to_be_bytes());
+            }
+            bytes[header + 4..header + 8].copy_from_slice(&length.to_be_bytes());
+        }
+        std::fs::write(&input, bytes).unwrap();
         let _ = std::fs::remove_file(&mine);
         success(core(&input, &mine, &["-c", "copy"], &ffmpeg, true));
         run(Command::new(&ffmpeg)
@@ -653,14 +735,16 @@ fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
                 .arg(file)
                 .args(["-f", "s16le", "-"]))
         });
-        assert_eq!(mine.len() / 2, samples, "{name}");
-        let trimmed = if samples == 14_656 && args != no_edit {
-            744
-        } else {
-            0
-        };
-        assert_eq!(theirs.len() / 2, samples - trimmed, "{name}");
-        assert!(mine.starts_with(&theirs), "{name}");
+        assert_eq!(
+            [mine.len() / 2, theirs.len() / 2],
+            [samples, oracle],
+            "{name}"
+        );
+        // It takes the delay at the start off both frames too, so the sound of
+        // that copy starts later.
+        if args != edited_halves {
+            assert!(mine.starts_with(&theirs), "{name}");
+        }
     }
 }
 

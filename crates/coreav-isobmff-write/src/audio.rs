@@ -575,6 +575,15 @@ struct Eac3Header {
     bsmod: u32,
 }
 
+/// The bytes of the E-AC-3 syncframe that `sample` starts with.
+pub(crate) fn eac3_frame_size(sample: &[u8]) -> Option<usize> {
+    let mut bits = Bits {
+        data: sample,
+        at: 16,
+    };
+    eac3_header(&mut bits).map(|header| header.size)
+}
+
 /// Reads `bsi()` (ETSI TS 102 366 E.1.2.2) up to `bsmod`, which is 0 when
 /// `infomdate` is 0 (F.6.2.8).
 fn eac3_header(bits: &mut Bits<'_>) -> Option<Eac3Header> {
