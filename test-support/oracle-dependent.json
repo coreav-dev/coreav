@@ -297,6 +297,7 @@
     "a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does",
     "a_copy_of_audio_that_starts_before_zero_starts_as_the_oracles_does",
     "a_copy_states_the_display_size_as_the_oracle_does",
+    "a_copy_states_the_scan_type_its_source_states",
     "a_copy_that_leaves_a_cover_picture_out_names_it",
     "a_copy_that_leaves_tags_out_says_so_unless_told_not_to",
     "a_copy_to_matroska_ends_the_sound_where_the_oracle_does",
@@ -344,6 +345,7 @@
     "a_lossless_encode_keeps_every_picture",
     "a_stopped_command_leaves_no_playlist_of_two_runs",
     "a_stream_states_the_pixel_shape_that_ffmpeg_finds",
+    "a_title_names_the_service_of_every_segment",
     "an_encode_leaves_gaps_open_that_take_too_many_frames",
     "an_hevc_stream_states_the_pixel_shape",
     "copies_match_the_pinned_ffmpeg",
@@ -379,9 +381,12 @@
     "audio_after_a_gap_keeps_its_time_where_ffmpeg_loses_it",
     "audio_before_a_gap_is_sent_in_time",
     "audio_beside_video_keeps_every_packet_and_the_transport_rules",
+    "audio_for_impaired_people_is_marked_as_in_the_pinned_ffmpeg",
     "automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame",
+    "only_the_copied_audio_is_marked",
     "short_transport_outputs_match_the_pinned_ffmpeg",
     "starts_cuts_and_parameter_sets_match_the_pinned_ffmpeg",
+    "tags_name_the_service_as_in_the_pinned_ffmpeg",
     "unqualified_transport_options_and_sources_preserve_destinations_and_fallback"
   ],
   "crates/coreav-cli/tests/ffmpeg_flv.rs": [

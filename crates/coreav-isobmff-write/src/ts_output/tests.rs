@@ -214,7 +214,13 @@ fn transport_packets_are_whole_and_state_the_clock() {
     };
     for size in 1..400 {
         let mut out = Vec::new();
-        let mut writer = wire::Writer::new(&mut out, Vec::new(), Some(Some(*b"und")), true);
+        let mut writer = wire::Writer::new(
+            &mut out,
+            Vec::new(),
+            Some(Some((*b"und", 0))),
+            Service::new(None, None).unwrap(),
+            true,
+        );
         writer.audio(126_000, 157_000, &vec![7; size]).unwrap();
         writer
             .video(400_000, 390_000, true, &vec![7; size])
@@ -242,6 +248,26 @@ fn transport_packets_are_whole_and_state_the_clock() {
         );
     }
     // Audio that would come after its own time.
-    let mut writer = wire::Writer::new(Vec::new(), Vec::new(), Some(None), true);
+    let mut writer = wire::Writer::new(
+        Vec::new(),
+        Vec::new(),
+        Some(None),
+        Service::new(None, None).unwrap(),
+        true,
+    );
     assert!(writer.audio(126_000, 189_000, &[7]).is_err());
+}
+
+#[test]
+fn a_service_has_names_that_fit_its_descriptor() {
+    let service = |name: &str| Service::new(None, Some(name));
+    assert_eq!(service("Service01"), Service::new(Some("FFmpeg"), None));
+    for (longest, more) in [("x".repeat(246), "x"), ("é".repeat(122) + "x", "x")] {
+        assert!(service(&longest).is_some());
+        assert!(service(&(longest + more)).is_none());
+    }
+    assert!(Service::new(Some(&"x".repeat(253)), Some("")).is_none());
+    // A first byte below 0x20 names a character table (EN 300 468, Annex A).
+    assert!(service("\u{1}name").is_none());
+    assert!(service("na\tme").is_some());
 }

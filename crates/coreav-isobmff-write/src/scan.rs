@@ -111,6 +111,17 @@ pub(crate) struct TrakScan {
 }
 
 impl TrakScan {
+    /// The first two bytes of the sample entry's `fiel` box: the number of
+    /// fields and their order (QuickTime File Format, "Field handling").
+    pub(crate) fn fiel<S: Source>(&self, source: &mut S) -> Result<Option<[u8; 2]>, Error> {
+        let Some(header) = self.fiel else {
+            return Ok(None);
+        };
+        let mut bytes = [0; 2];
+        source.read_exact_at(header.payload_offset(), &mut bytes)?;
+        Ok(Some(bytes))
+    }
+
     /// Whether the track may state a stereo or spherical layout: by a box of
     /// its sample entry, or by the `uuid` box of Spherical Video V1.
     pub(crate) fn may_state_a_layout(&self) -> bool {

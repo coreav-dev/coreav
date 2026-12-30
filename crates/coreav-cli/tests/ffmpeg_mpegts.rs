@@ -200,6 +200,167 @@ fn automatic_and_explicit_avc_copy_keep_every_packet_clock_and_frame() {
     }
 }
 
+/// The language descriptor states whom the audio is for, also beside a
+/// language that the file leaves open.
+#[test]
+fn audio_for_impaired_people_is_marked_as_in_the_pinned_ffmpeg() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("roles");
+    let dir = &owner.0;
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "30", "2", true, 60);
+    let [output, reference] = ["out.ts", "reference.ts"].map(|name| dir.join(name));
+    for (roles, marks) in [
+        ("0", [0, 0]),
+        ("hearing_impaired", [1, 0]),
+        ("visual_impaired", [0, 1]),
+        ("hearing_impaired+visual_impaired+dub", [1, 0]),
+        ("forced+comment", [0, 0]),
+    ] {
+        for (name, open) in [("marked.mp4", false), ("open.mov", true)] {
+            let marked = dir.join(name);
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&input)
+                .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+                .args(["-c:v", "copy", "-c:a", "aac", "-f", "mp4"])
+                .args([
+                    "-disposition:v:0",
+                    "visual_impaired",
+                    "-disposition:a:0",
+                    roles,
+                ])
+                .args(["-metadata:s:a:0", "language=kor"])
+                .arg(&marked));
+            if open {
+                let mut bytes = std::fs::read(&marked).unwrap();
+                let header = bytes.windows(4).rposition(|kind| kind == b"mdhd").unwrap();
+                bytes[header + 24..header + 26].copy_from_slice(&[0x7f, 0xff]);
+                std::fs::write(&marked, bytes).unwrap();
+            }
+            let args = ["-y", "-i", marked.to_str().unwrap(), "-c", "copy"];
+            success(core(
+                &[&args[..], &[output.to_str().unwrap()]].concat(),
+                None,
+            ));
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error"])
+                .args(args)
+                .arg(&reference));
+            let ours = fields(&ffprobe, &output);
+            assert_eq!(ours, fields(&ffprobe, &reference), "{name} {roles}");
+            let sound = &ours["streams"][1]["disposition"];
+            let read = ["hearing_impaired", "visual_impaired"].map(|mark| sound[mark].clone());
+            assert_eq!(read, marks.map(Value::from), "{name} {roles}");
+        }
+    }
+}
+
+/// Marks of an audio that is not copied change nothing.
+#[test]
+fn only_the_copied_audio_is_marked() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("two-sounds");
+    let dir = &owner.0;
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "30", "2", true, 60);
+    let source = dir.join("two.mp4");
+    run(Command::new(&ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&input)
+        .args(["-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2"])
+        .args(["-map", "0:v", "-map", "1:a", "-map", "1:a"])
+        .args(["-c:v", "copy", "-c:a", "aac"])
+        .args(["-disposition:a:1", "hearing_impaired"])
+        .arg(&source));
+    for (audio, mark) in [("0:a:0", 0), ("0:a:1", 1)] {
+        let maps = ["-map", "0:v", "-map", audio, "-c", "copy"];
+        let args = [&["-y", "-i", source.to_str().unwrap()], &maps[..]].concat();
+        let [output, reference] = ["out.ts", "reference.ts"].map(|name| dir.join(name));
+        success(core(
+            &[&args[..], &[output.to_str().unwrap()]].concat(),
+            None,
+        ));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error"])
+            .args(&args)
+            .arg(&reference));
+        let ours = fields(&ffprobe, &output);
+        assert_eq!(ours, fields(&ffprobe, &reference), "{audio}");
+        assert_eq!(
+            ours["streams"][1]["disposition"]["hearing_impaired"], mark,
+            "{audio}"
+        );
+    }
+}
+
+/// The packets of the service description table that a stream starts with.
+fn service(path: &Path) -> Vec<u8> {
+    let bytes = std::fs::read(path).unwrap();
+    let packets = bytes.chunks_exact(188);
+    let table = packets.take_while(|packet| packet[1] & 0x1f == 0 && packet[2] == 0x11);
+    table.flatten().copied().collect()
+}
+
+#[test]
+fn tags_name_the_service_as_in_the_pinned_ffmpeg() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let owner = scratch("service");
+    let dir = &owner.0;
+    let input = dir.join("in.mp4");
+    fixture(&ffmpeg, &input, "30", "2", true, 60);
+    let longest = format!("title={}", "x".repeat(246));
+    let longest_encoded = format!("title={}", "한".repeat(81));
+    let keyed = ["-movflags", "use_metadata_tags", "-metadata"];
+    let cases: [(&[&str], usize); 9] = [
+        (&["-metadata", "title=Title"], 1),
+        (&["-metadata", "title=é 한국어"], 1),
+        (&["-metadata", "title=a\tb\nc"], 1),
+        (&["-metadata", &longest], 2),
+        (&["-metadata", &longest_encoded], 2),
+        (&["-metadata", "artist=A", "-metadata", "album=B"], 1),
+        (&[&keyed[..], &["Title=Upper"]].concat(), 1),
+        (
+            &[&keyed[..], &["title=T", "-metadata", "service_name=S"]].concat(),
+            1,
+        ),
+        (&[&keyed[..], &["service_provider=Provider"]].concat(), 1),
+    ];
+    let outputs = ["out.ts", "reference.ts"].map(|name| dir.join(name));
+    for (tags, packets) in cases {
+        let tagged = dir.join("tagged.mp4");
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-c", "copy"])
+            .args(tags)
+            .arg(&tagged));
+        let args = ["-y", "-i", tagged.to_str().unwrap(), "-c", "copy"];
+        let [output, reference] = &outputs;
+        success(core(
+            &[&args[..], &[output.to_str().unwrap()]].concat(),
+            None,
+        ));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error"])
+            .args(args)
+            .arg(reference));
+        assert_eq!(service(output), service(reference), "{tags:?}");
+        assert_eq!(service(output).len(), packets * 188, "{tags:?}");
+        assert_eq!(
+            fields(&ffprobe, output),
+            fields(&ffprobe, reference),
+            "{tags:?}"
+        );
+    }
+}
+
 #[derive(PartialEq)]
 struct FileState {
     bytes: Vec<u8>,
@@ -257,7 +418,10 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         path
     };
     let between = derived("between.mp4", &["-ss", "0.71"], &[]);
-    let titled = derived("titled.mp4", &[], &["-metadata", "title=Title"]);
+    // One byte more than a service descriptor holds, where FFmpeg writes a
+    // wrong length.
+    let long = "x".repeat(247);
+    let titled = derived("titled.mp4", &[], &["-metadata", &format!("title={long}")]);
     let named = derived(
         "named.mp4",
         &[],
@@ -265,9 +429,22 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
             "-movflags",
             "use_metadata_tags",
             "-metadata",
-            "service_name=Name",
+            &format!("service_name={long}"),
         ],
     );
+    // Latin-1, whose bytes FFmpeg writes as they are.
+    let latin = |name: &str, tag: &str| {
+        let keyed = ["-movflags", "use_metadata_tags", "-metadata", tag];
+        let path = derived(name, &[], &keyed);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let text = bytes.windows(4).position(|text| text == b"Caf~").unwrap();
+        bytes[text + 3] = 0xe9;
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let title = latin("latin.mp4", "title=Caf~");
+    let provider = latin("provider.mp4", "service_provider=Caf~");
+    let control = derived("control.mp4", &[], &["-metadata", "title=\tTitle"]);
     // An edit list that ends early, and one that starts after a keyframe.
     let edited = dir.join("edited.mp4");
     fixture(&ffmpeg, &edited, "30", "2", true, 60);
@@ -305,6 +482,9 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         (&between, vec![], vec![], "out.ts"),
         (&titled, vec![], vec![], "out.ts"),
         (&named, vec![], vec![], "out.ts"),
+        (&title, vec![], vec![], "out.ts"),
+        (&provider, vec![], vec![], "out.ts"),
+        (&control, vec![], vec![], "out.ts"),
         (&ends, vec![], vec![], "out.ts"),
         (&skips, vec![], vec![], "out.ts"),
         (&fragmented, vec![], vec![], "out.ts"),
@@ -352,19 +532,6 @@ fn unqualified_transport_options_and_sources_preserve_destinations_and_fallback(
         std::fs::remove_file(&output).unwrap();
         std::fs::remove_file(&reference).unwrap();
     }
-    // A role of the audio, which FFmpeg states in the transport stream.
-    let impaired = dir.join("impaired.mp4");
-    run(Command::new(&ffmpeg)
-        .args(["-v", "error", "-i"])
-        .arg(&input)
-        .args(["-f", "lavfi", "-i", "sine=duration=1", "-c:v", "copy"])
-        .args(["-c:a", "aac", "-disposition:a:0", "hearing_impaired"])
-        .arg(&impaired));
-    let args = ["-y", "-i", impaired.to_str().unwrap(), "-c", "copy"];
-    let result = core(&[&args[..], &[output.to_str().unwrap()]].concat(), None);
-    assert_eq!(result.status.code(), Some(4));
-    assert!(!output.exists());
-
     let mut bytes = std::fs::read(&input).unwrap();
     let limits = coreav_isobmff::Limits::default();
     let movie = coreav_isobmff::probe(

@@ -414,6 +414,101 @@ fn a_copy_to_matroska_states_the_rate_of_even_frames_as_the_oracle_does() {
     }
 }
 
+/// Copies between MP4 and Matroska state the scan type their source states,
+/// as FFmpeg's do. H.264 without a `fiel` box states it in its pictures only.
+#[test]
+fn a_copy_states_the_scan_type_its_source_states() {
+    let Some((ffmpeg, ffprobe)) = tools() else {
+        return;
+    };
+    let dir = scratch("scan-type");
+    let order = |path: &Path| {
+        let entries = ["-show_entries", "stream=field_order", "-of", "csv=p=0"];
+        let mut probe = Command::new(&ffprobe);
+        String::from_utf8(run(probe.args(["-v", "error"]).args(entries).arg(path))).unwrap()
+    };
+    let ours = |from: &Path, to: &Path| {
+        let args = ["-y", "-map", "0", "-c", "copy"];
+        success(core(from, to, &args, &ffmpeg, true));
+        order(to)
+    };
+    let theirs = |from: &Path, to: &Path, options: &[&str]| {
+        let mut copy = Command::new(&ffmpeg);
+        copy.args(["-nostdin", "-v", "error", "-y", "-i"]).arg(from);
+        run(copy
+            .args(["-map", "0:v", "-c", "copy"])
+            .args(options)
+            .arg(to));
+        order(to)
+    };
+    let names = ["progressive", "tt", "bb", "tb", "bt"];
+    for (codec, video) in [
+        ("hevc", "libx265"),
+        ("vp9", "libvpx-vp9"),
+        ("h264", "libx264"),
+    ] {
+        let coded = dir.join(format!("{codec}.mkv"));
+        fixture(&ffmpeg, &coded, video, "aac");
+        for name in names {
+            for (from, to) in [("mp4", "mkv"), ("mkv", "mp4")] {
+                let case = format!("{codec} {name} {from}");
+                let source = dir.join(format!("{codec}-{name}.{from}"));
+                let stated = theirs(&coded, &source, &["-field_order", name, "-an"]);
+                // FFmpeg writes no `fiel` box for H.264 in MP4.
+                assert!(stated.trim() == name || codec == "h264", "{case}: {stated}");
+                let expected = theirs(&source, &dir.join(format!("theirs.{to}")), &[]);
+                assert_eq!(
+                    ours(&source, &dir.join(format!("ours.{to}"))),
+                    expected,
+                    "{case}"
+                );
+            }
+        }
+    }
+    // Each of two tracks keeps its own.
+    let both = dir.join("both.mp4");
+    let orders = ["-field_order:v:0", "tt", "-field_order:v:1", "bb"];
+    let options = [&["-map", "0:v"][..], &orders].concat();
+    assert_eq!(theirs(&dir.join("hevc.mkv"), &both, &options), "tt\nbb\n");
+    assert_eq!(ours(&both, &dir.join("both.mkv")), "tt\nbb\n");
+    // Numbers that name no scan type. x265's settings in the media also hold
+    // the word `field`.
+    let undetermined: [(&str, &[u8], usize, u8, &str); 4] = [
+        ("hevc-tt.mp4", b"\0\0\0\x0afiel\x02", 8, 0, "fields.mkv"),
+        ("hevc-bb.mp4", b"\0\0\0\x0afiel\x02\x06", 9, 3, "order.mkv"),
+        ("hevc-progressive.mkv", b"\x9a\x81\x02", 2, 0, "flag.mp4"),
+        (
+            "hevc-tt.mkv",
+            b"\x9a\x81\x01\x9d\x81\x01",
+            5,
+            2,
+            "order.mp4",
+        ),
+    ];
+    let flags = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let limits = coreav_mkv::Limits::default();
+        let source = coreav_mkv::SliceSource::new(&bytes);
+        let segment = coreav_mkv::probe(source, &limits, &coreav_mkv::Allowlist::any()).unwrap();
+        let video = segment.tracks[0].video.as_ref().unwrap();
+        (video.interlaced, video.field_order)
+    };
+    for (name, stated, value, unnamed, output) in undetermined {
+        let source = dir.join(name);
+        let mut bytes = std::fs::read(&source).unwrap();
+        let at = bytes.windows(stated.len()).position(|b| b == stated);
+        bytes[at.unwrap() + value] = unnamed;
+        std::fs::write(&source, bytes).unwrap();
+        let [mine, oracle] = ["", "theirs-"].map(|by| dir.join(format!("{by}{output}")));
+        let expected = theirs(&source, &oracle, &[]);
+        assert_eq!(expected.trim(), "unknown", "{name}");
+        assert_eq!(ours(&source, &mine), expected, "{name}");
+        if output.ends_with("mkv") {
+            assert_eq!(flags(&mine), flags(&oracle), "{name}");
+        }
+    }
+}
+
 /// An encode states the duration of frames that keep to the source's rate, in
 /// clocks that hold it and in clocks that round it, and none for frames that
 /// don't keep to any.

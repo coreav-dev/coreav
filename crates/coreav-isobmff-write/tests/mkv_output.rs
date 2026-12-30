@@ -1773,3 +1773,73 @@ fn unrepresentable_sampling_frequencies_are_refused_instead_of_changed() {
         );
     }
 }
+
+#[test]
+fn a_failed_header_walk_for_the_scan_type_is_not_repeated() {
+    // FlagInterlaced 2: progressive.
+    let video = [(0xB0, 320), (0xBA, 240), (0x9A, 2)].map(|(id, value)| mkv::uint(id, value));
+    let track = [
+        mkv::uint(0xD7, 1),
+        mkv::uint(0x73C5, 1),
+        mkv::uint(0x83, 1),
+        mkv::string(0x86, "V_VP9"),
+        mkv::el(0xE0, &mkv::cat(&video)),
+    ];
+    let track = mkv::el(mkv::TRACK_ENTRY, &mkv::cat(&track));
+    let frame = mkv::simple_block(1, 0, true, &mkv::VP9_KEY_FRAME);
+    let children = [
+        mkv::info(None),
+        mkv::el(mkv::TRACKS, &track),
+        mkv::cluster(0, &[frame]),
+    ];
+    let source = mkv::file("matroska", &children);
+    let mut input = Vec::new();
+    coreav_isobmff_write::remux_matroska(
+        SliceSource::new(&source),
+        &coreav_mkv::Limits::default(),
+        &Limits::default(),
+        &Allowlist::any(),
+        &coreav_isobmff_write::MatroskaRemuxOptions::default(),
+        &mut input,
+    )
+    .unwrap();
+    let mut selection = options();
+    selection.streams = Some(vec![0; 32]);
+    let copy = |max_total_boxes| {
+        let reads = std::cell::Cell::new(0);
+        let mut output = Vec::new();
+        let counted = BeforePackets {
+            bytes: &input,
+            reads: &reads,
+            limit: usize::MAX,
+        };
+        let limits = Limits {
+            max_total_boxes,
+            ..Limits::default()
+        };
+        let written = write_output(
+            counted,
+            &selection,
+            &limits,
+            &coreav_mkv::Limits::default(),
+            Replacements::<SliceSource<'_>> {
+                video: None,
+                audio: None,
+            },
+            &mut output,
+        );
+        let tracks = written.ok().map(|_| probe(&output).tracks)?;
+        let flags: Vec<_> = tracks
+            .iter()
+            .map(|track| track.video.as_ref().unwrap().interlaced)
+            .collect();
+        Some((reads.get(), flags))
+    };
+    let (whole, stated) = copy(Limits::default().max_total_boxes).unwrap();
+    assert_eq!(stated, [2; 32]);
+    // The walk also counts the boxes of the sample entry, so the least limit
+    // that reads the movie stops it.
+    let (stopped, stated) = (1..200).find_map(copy).unwrap();
+    assert_eq!(stated, [0; 32]);
+    assert!(stopped <= whole, "{stopped} reads against {whole}");
+}

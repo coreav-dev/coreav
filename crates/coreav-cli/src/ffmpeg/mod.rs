@@ -144,7 +144,10 @@ impl From<WriteFailure> for Stop {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Job {
     /// One qualified ISO AVC video copied to MPEG-TS.
-    Mpegts(coreav_isobmff_write::ts_output::Streams),
+    Mpegts(
+        coreav_isobmff_write::ts_output::Streams,
+        coreav_isobmff_write::ts_output::Service,
+    ),
     /// A fully registered raw audio conversion.
     RawAudio(raw_audio::Plan),
     /// Selected streams written to AVI, with explicit audio jobs.
@@ -1645,7 +1648,7 @@ impl<'a> SelectedCovers<'a> {
             Job::Clip(..) | Job::AudioClip(..) | Job::Split(_) => "a cut copy keeps none",
             Job::Join { .. } => "a join keeps none",
             Job::AudioEncode { .. } => "an audio encode keeps none",
-            Job::Mpegts(_)
+            Job::Mpegts(..)
             | Job::RawAudio(_)
             | Job::Avi { .. }
             | Job::Pcm { .. }
@@ -4180,7 +4183,7 @@ impl Job {
                 | Job::MatroskaOutput { .. }
                 | Job::Join { .. }
                 | Job::Split(_)
-                | Job::Mpegts(_)
+                | Job::Mpegts(..)
         )
     }
 }
@@ -4429,8 +4432,8 @@ fn also_an_input(command: &Command, path: &Path, listed: &[PathBuf]) -> Result<(
 /// moved into place only once the whole job succeeded. A transcode is
 /// [`encode::write`]'s, in a build that has it.
 fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_json::Value, Stop> {
-    if let Job::Mpegts(streams) = job {
-        return ts::write(command, *streams);
+    if let Job::Mpegts(streams, service) = job {
+        return ts::write(command, *streams, service);
     }
     if let Job::RawAudio(plan) = job {
         return raw_audio::write(command, plan);
@@ -4701,7 +4704,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 })?;
             Ok(crate::join::document(&summary, paths))
         }
-        Job::Mpegts(_)
+        Job::Mpegts(..)
         | Job::Avi { .. }
         | Job::Split(_)
         | Job::Transcode(_)
