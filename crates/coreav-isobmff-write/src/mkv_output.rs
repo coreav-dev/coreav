@@ -1181,7 +1181,9 @@ fn equal_step(times: &[i64]) -> Option<u64> {
 /// milliseconds get that step. So do frames that are even only in
 /// milliseconds, and they keep their own durations where those differ.
 /// Without a known rate, frames may be missing between the presentation times:
-/// a cut that copies packets ends without some of its last B pictures. With a
+/// a cut that copies packets ends without some of its last B pictures. These
+/// would be decoded next, so none of them is shown before that time, and the
+/// last packet lasts one step too: a real gap follows a longer one. With a
 /// known rate, no step below a millisecond is stated, which readers of a
 /// clock in milliseconds would round to nothing, and the last frame shown
 /// keeps its own duration, which ends the file. Without `average` only the
@@ -1245,17 +1247,22 @@ pub fn state_frame_duration<'a>(
     }
     let start = times.first().map_or(0, |start| i128::from(*start));
     let slack = (tick + 1_000_000).min(step / 2);
-    let gaps = rate.is_none() && slack * 2 < step;
+    let gaps = rate.is_none()
+        && (tick + 1_000_000) * 2 < step
+        && steps == i128::try_from(packets.len()).unwrap_or(0);
+    // A missing frame is decoded after the last packet, so not shown before.
+    let missing = i128::from(*last_dts) - start + step - slack;
     let mut next = 0;
     let presented = times.iter().all(|time| {
         let time = i128::from(*time) - start;
-        if gaps {
+        let at = |place: i128| Some(length.checked_mul(place * num * SECOND)? / (steps * den));
+        if gaps && at(next).is_some_and(|place| place >= missing) {
             let steps = (time + slack).checked_mul(steps * den);
             next = next.max(steps.map_or(0, |steps| steps / (length * num * SECOND)));
         }
-        let place = length.checked_mul(next * num * SECOND);
+        let place = at(next);
         next += 1;
-        place.is_some_and(|place| (time - place / (steps * den)).abs() <= slack)
+        place.is_some_and(|place| (time - place).abs() <= slack)
     });
     let Some(step) = u64::try_from(step).ok().filter(|_| presented) else {
         return;

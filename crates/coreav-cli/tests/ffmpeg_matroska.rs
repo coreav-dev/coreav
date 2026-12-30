@@ -319,7 +319,9 @@ fn a_copy_to_matroska_keeps_the_source_tags_as_the_oracle_does() {
 }
 
 /// A cut that copies packets in decode order ends without some of its last B
-/// pictures, so the frames it shows have a gap that its decode times lack.
+/// pictures, so the frames it shows have a gap that its decode times lack. A
+/// gap in the recording itself is no missing picture: the last packet lasts
+/// longer, or frames follow the gap that are shown before the next decode time.
 #[test]
 fn a_copy_of_a_cut_to_matroska_states_the_rate_as_the_oracle_does() {
     let Some((ffmpeg, ffprobe)) = tools() else {
@@ -334,21 +336,41 @@ fn a_copy_of_a_cut_to_matroska_states_the_rate_as_the_oracle_does() {
     };
     // The last frame half a frame late, which no gap explains.
     let off = "setts=pts='PTS+if(eq(N,17),1500,0)'";
+    // Every frame from the ninth on a frame late, with even decode times.
+    let early = "setts=pts='PTS+if(gte(N,9),3000,0)'";
+    // Two frames shown at once behind the gap.
+    let twice = "setts=pts='PTS+if(eq(N,16),15000,0)':dts=DTS-6000";
+    // A screen recorder's frames, on the places of 30 a second.
+    let dropped = "60,select='not(eq(n,2)+eq(n,3))'";
+    let recorder = "30,select='lt(mod(n,13),5)+eq(mod(n,13),8)'";
     for (rate, clock, frames, times, stated) in [
         ("30", "15360", 18, "null", Some(33_333_333)),
         ("24000/1001", "90000", 18, "null", Some(41_708_641)),
         ("60", "1000", 18, "null", Some(16_666_666)),
         ("240", "90000", 18, "null", Some(4_166_666)),
         ("30", "90000", 18, off, None),
-        // In milliseconds, no frame is off the grid of a step this short.
+        ("30", "90000", 18, early, None),
+        ("30", "90000", 18, twice, None),
+        (recorder, "1000", 6, "null", None),
+        (dropped, "15360", 3, "null", None),
+        // In milliseconds, no frame is off the grid of a step this short,
+        // whether it is an even number of nanoseconds or an odd one.
         ("500", "90000", 18, "null", None),
+        (
+            "900",
+            "90000",
+            18,
+            "setts=pts='PTS+if(eq(N,17),40,0)'",
+            None,
+        ),
     ] {
         let name = format!("{rate}, {clock}, {times}");
         let source = dir.join("in.mp4");
         run(Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
             .arg(format!("testsrc2=s=64x48:r={rate}"))
-            .args(["-frames:v", "40", "-enc_time_base", &format!("1/{clock}")])
+            .args(["-frames:v", "40", "-fps_mode", "vfr"])
+            .args(["-enc_time_base", &format!("1/{clock}")])
             .args(["-c:v", "libx264", "-x264-params"])
             .args(["bframes=3:b-adapt=0:b-pyramid=none", "-bsf:v", times])
             .args(["-video_track_timescale", clock])
