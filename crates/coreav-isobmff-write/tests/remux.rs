@@ -4056,14 +4056,22 @@ fn fixtures(out_var: &str, keep: Option<Keep>) {
 /// `data` box of an item that keeps another, an item that keeps none (an
 /// `ilst` item, or a QuickTime keyed one), each listed as dropped; every
 /// other box is copied as stored. An offset that starts no `data` value
-/// fails before anything is written.
+/// fails before anything is written. A box over 1 MiB is read without its
+/// pictures, with the same output.
 #[test]
 fn left_out_covers_leave_the_copied_item_lists() {
+    for padding in [0, 1_100_000] {
+        covers_leave_the_item_lists(padding);
+    }
+}
+
+fn covers_leave_the_item_lists(padding: usize) {
+    let picture = |head: &[u8]| cat(&[head.to_vec(), vec![0; padding]]);
     let data = |kind: u32, value: &[u8]| bx(b"data", &cat(&[u32s(&[kind, 0]), value.to_vec()]));
     let (jpeg, png, art) = (
-        data(13, &[0xFF, 0xD8, 1]),
-        data(14, &[0x89, b'P', 2]),
-        data(13, &[0xFF, 0xD8, 3]),
+        data(13, &picture(&[0xFF, 0xD8, 1])),
+        data(14, &picture(&[0x89, b'P', 2])),
+        data(13, &picture(&[0xFF, 0xD8, 3])),
     );
     let title = bx(b"\xa9nam", &data(1, b"title"));
     let udta = bx(
@@ -4136,5 +4144,188 @@ fn left_out_covers_leave_the_copied_item_lists() {
             left_out(offsets),
             Err(ExtractError::Source(Error::NoSuchTrack))
         ));
+    }
+}
+
+/// The item list of a `udta` box with these items.
+fn listed(items: &[Vec<u8>]) -> Vec<u8> {
+    let handler = full(b"hdlr", 0, 0, b"\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+    let list = bx(b"ilst", &cat(items));
+    bx(b"udta", &full(b"meta", 0, 0, &cat(&[handler, list])))
+}
+
+fn with_movie_boxes(extra: Vec<Vec<u8>>) -> Vec<u8> {
+    let mut f = file(vec![video(10, 5), aac(10, false)]);
+    f.moov_extra = extra;
+    build(&f)
+}
+
+/// An output holds 16 MiB of pictures from boxes over 1 MiB, in their order,
+/// and every tag beside them.
+#[test]
+fn covers_past_the_limit_leave_the_tags() {
+    let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
+    let cover = |mark: u8, size: usize| bx(b"covr", &data(vec![mark; size]));
+    let title = bx(b"\xa9nam", &data(b"title".to_vec()));
+    let comment = bx(b"\xa9cmt", &data(vec![b'c'; 2 << 20]));
+    let (most, more) = (cover(1, 15 << 20), cover(2, (1 << 20) + 1));
+    let last = cover(3, 1 << 20);
+    let items = [
+        most.clone(),
+        title.clone(),
+        more.clone(),
+        last.clone(),
+        comment.clone(),
+    ];
+    let source = with_movie_boxes(vec![listed(&items)]);
+    let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    assert_round_trip(&source, &output, &summary);
+    let kept = listed(&[most, title, last, comment]);
+    assert!(output.windows(kept.len()).any(|w| w == kept));
+    assert_eq!(paths(&summary), ["moov/udta/meta/ilst/covr"]);
+    let gone = &summary.dropped_boxes[0];
+    let at = source.windows(more.len()).position(|w| w == more).unwrap();
+    assert_eq!((gone.offset, gone.size), (at as u64, more.len() as u64));
+    assert_eq!(gone.reason, BoxDropReason::TooLarge);
+}
+
+/// Only the pictures that stay count against the 16 MiB.
+#[test]
+fn a_left_out_cover_takes_no_room() {
+    let cover = |mark: u8| {
+        let value = cat(&[u32s(&[13, 0]), vec![mark; 10 << 20]]);
+        bx(b"covr", &bx(b"data", &value))
+    };
+    let source = with_movie_boxes(vec![listed(&[cover(1), cover(2)])]);
+    let at = source.windows(64).position(|w| w == [1; 64]).unwrap();
+    let options = RemuxOptions {
+        left_out_covers: vec![at as u64],
+        ..RemuxOptions::default()
+    };
+    let (_, output) = remux(&source, &options).unwrap();
+    let kept = listed(&[cover(2)]);
+    assert!(output.windows(kept.len()).any(|w| w == kept));
+}
+
+/// What one metadata box takes of the limits does not depend on another, and all
+/// of them together stay within what a copy holds.
+#[test]
+fn metadata_boxes_are_read_one_by_one() {
+    let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
+    let cover = |mark: u8, size: usize| bx(b"covr", &data(vec![mark; size]));
+    let text = |size: usize| bx(b"\xa9cmt", &data(vec![b'c'; size]));
+    let has = |output: &[u8], wanted: &[u8]| output.windows(wanted.len()).any(|w| w == wanted);
+
+    // The first is given up for its text, and its pictures take no room.
+    let last = listed(&[cover(2, 15 << 20)]);
+    let source = with_movie_boxes(vec![
+        listed(&[cover(1, 15 << 20), text(17 << 20)]),
+        last.clone(),
+    ]);
+    let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    assert!(has(&output, &last) && summary.uncopied_metadata.len() == 1);
+
+    // Together their text is over the limit.
+    let boxes = [1, 2].map(|mark| listed(&[cover(mark, 1_100_000), text(9 << 20)]));
+    let source = with_movie_boxes(boxes.to_vec());
+    let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    assert!(has(&output, &boxes[0]) && !has(&output, &boxes[1]));
+    assert_eq!(summary.uncopied_metadata.len(), 1);
+
+    // A picture is found in the second as in the first.
+    let boxes = [1, 2].map(|mark| listed(&[cover(mark, 1_100_000), cover(mark + 2, 65_537)]));
+    let source = with_movie_boxes(boxes.to_vec());
+    let at = source.windows(64).position(|w| w == [2; 64]).unwrap() as u64;
+    let options = RemuxOptions {
+        left_out_covers: vec![at],
+        ..RemuxOptions::default()
+    };
+    let (_, output) = remux(&source, &options).unwrap();
+    assert!(has(&output, &boxes[0]) && has(&output, &listed(&[cover(4, 65_537)])));
+}
+
+/// A track's metadata has no cover pictures of streams, so it stays as it is.
+#[test]
+fn a_track_with_a_large_picture_keeps_it() {
+    let value = cat(&[u32s(&[13, 0]), vec![6; 1_100_000]]);
+    let kept = listed(&[bx(b"covr", &bx(b"data", &value))]);
+    let plain = build(&file(vec![video(10, 5), aac(10, false)]));
+    let at = plain.windows(4).position(|w| w == b"moov").unwrap() - 4;
+    let trak = plain.windows(4).position(|w| w == b"trak").unwrap() - 4;
+    let size = |at: usize| u32::from_be_bytes(plain[at..at + 4].try_into().unwrap());
+    let end = trak + size(trak) as usize;
+    let mut source = cat(&[plain[..end].to_vec(), kept.clone(), plain[end..].to_vec()]);
+    for at in [at, trak] {
+        let size = size(at) + kept.len() as u32;
+        source[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    assert!(output.windows(kept.len()).any(|w| w == kept));
+    assert!(summary.uncopied_metadata.is_empty());
+}
+
+#[test]
+fn an_empty_metadata_box_beside_a_large_cover_is_copied() {
+    let value = cat(&[u32s(&[13, 0]), vec![6; 1_100_000]]);
+    let list = listed(&[bx(b"covr", &bx(b"data", &value))]);
+    let source = with_movie_boxes(vec![bx(
+        b"udta",
+        &cat(&[list[8..].to_vec(), bx(b"meta", &[])]),
+    )]);
+    let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+    let kept = &source[source.windows(4).position(|w| w == b"udta").unwrap()..][..list.len() + 4];
+    assert!(output.windows(kept.len()).any(|w| w == kept));
+}
+
+/// A cover in a metadata box past the most that a copy holds is named, and is no
+/// reason to refuse the copy.
+#[test]
+fn covers_past_the_last_copied_box_are_named() {
+    for (size, boxes, copied) in [
+        (1_100_000, 63, true),
+        (1_100_000, 64, false),
+        (64, 66, false),
+    ] {
+        let value = cat(&[u32s(&[13, 0]), vec![6; size]]);
+        let list = listed(&[bx(b"covr", &bx(b"data", &value))]);
+        let mut children = vec![bx(b"udta", &[]); boxes];
+        children.push(list.clone());
+        let source = with_movie_boxes(children);
+        let at = source.windows(64).position(|w| w == [6; 64]).unwrap() as u64;
+        let (summary, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        assert_eq!(output.windows(list.len()).any(|w| w == list), copied);
+        let named = summary.uncopied_metadata.iter().any(|b| b.contains(&at));
+        assert_eq!(named, !copied);
+        let options = RemuxOptions {
+            left_out_covers: vec![at],
+            ..RemuxOptions::default()
+        };
+        let (_, output) = remux(&source, &options).unwrap();
+        assert!(!output.windows(64).any(|w| w == [6; 64]));
+    }
+}
+
+/// The writer marks the pictures of a large box with types that no file uses.
+/// A file that uses them is copied as it is.
+#[test]
+fn boxes_with_the_types_of_markers_are_copied() {
+    let data = |value: Vec<u8>| bx(b"data", &cat(&[u32s(&[13, 0]), value]));
+    let marker = || bx(&[0xFF, 0, 0, 0], &[7; 8]);
+    let marked = |size: usize| bx(b"covr", &cat(&[data(vec![5; size]), marker()]));
+    let large = listed(&[bx(b"covr", &data(vec![6; 1_100_000]))]);
+    for extra in [
+        vec![listed(&[marked(3)])],
+        vec![listed(&[marked(1_100_000)])],
+        vec![listed(&[marked(1_100_000)]), large],
+        vec![listed(&[
+            bx(b"\xa9nam", &[data(vec![4; 3]), marker()].concat()),
+            bx(b"covr", &data(vec![6; 1_100_000])),
+        ])],
+    ] {
+        let source = with_movie_boxes(extra.clone());
+        let (_, output) = remux(&source, &RemuxOptions::default()).unwrap();
+        for wanted in extra {
+            assert!(output.windows(wanted.len()).any(|w| w == wanted));
+        }
     }
 }

@@ -85,6 +85,7 @@ fn summary() -> Av1Summary {
             dropped_tracks: Vec::new(),
             dropped_boxes: Vec::new(),
             dropped_boxes_not_listed: 0,
+            uncopied_metadata: Vec::new(),
             cleared: Vec::new(),
             source_moov_first: true,
             bytes_written: 4096,

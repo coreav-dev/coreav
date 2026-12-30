@@ -177,6 +177,7 @@ fn unlisted_covers(meta: &metadata::Metadata) -> Vec<super::CoverPlace> {
             offset,
             size,
             in_file: !meta.compressed,
+            listed: false,
             readable: true,
             srgb: false,
         })

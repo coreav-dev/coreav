@@ -960,12 +960,16 @@ fn cover_streams(
             offset: cover.offset,
             size: u64::try_from(cover.data.len()).unwrap_or(u64::MAX),
             in_file,
+            listed: true,
             readable: true,
             srgb: false,
         };
         match picture(&cover.data) {
             Some(picture) => out.push(cover_stream(report, &picture, place, times)),
-            None => report.unlisted_covers.push(place),
+            None => report.unlisted_covers.push(super::CoverPlace {
+                listed: false,
+                ..place
+            }),
         }
     }
     out

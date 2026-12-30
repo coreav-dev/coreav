@@ -39,6 +39,7 @@ mod boxes;
 mod chapters;
 mod clip;
 mod copy;
+mod covers;
 mod cut;
 pub mod flv_output;
 pub mod hls;
@@ -61,7 +62,7 @@ pub mod ts_output;
 pub use chapters::chapters_within;
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range};
 pub use join::join_mp4;
-pub use m4a::{extract_audio, extract_audio_from};
+pub use m4a::{KeptCovers, extract_audio, extract_audio_from};
 pub use matroska::{
     DroppedAdditions, MAX_LISTED_ADDITIONS, MatroskaDroppedTrack, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, MatroskaRemuxTrack, check_matroska_aac_copy,
@@ -111,7 +112,7 @@ pub enum TrackChoice {
 }
 
 /// What [`extract_audio`] wrote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Summary {
     /// Position of the extracted track among all tracks of the source.
     pub stream_index: usize,
@@ -126,6 +127,9 @@ pub struct Summary {
     pub timescale: u32,
     /// Sum of the decode durations, in media ticks of `timescale`.
     pub duration: u64,
+    /// As [`RemuxSummary::uncopied_metadata`], and where the other boxes are
+    /// that were left out with a cover picture to keep in them.
+    pub uncopied_metadata: Vec<core::ops::Range<u64>>,
 }
 
 /// Which video track a clip keeps.
@@ -673,6 +677,9 @@ pub struct RemuxSummary {
     pub dropped_boxes: Vec<DroppedBox>,
     /// Dropped boxes beyond those listed.
     pub dropped_boxes_not_listed: u64,
+    /// Where the movie's `udta` and `meta` boxes that are too large to copy
+    /// are in the source, with every cover picture in them.
+    pub uncopied_metadata: Vec<core::ops::Range<u64>>,
     /// Header fields that sanitization cleared, in source order.
     pub cleared: Vec<Cleared>,
     /// Whether the source's movie box already came before its media data.

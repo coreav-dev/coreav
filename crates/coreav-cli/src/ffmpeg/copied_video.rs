@@ -20,7 +20,7 @@ pub(super) struct CopiedVideo {
     audio_first: bool,
     /// The audio's language, `und` for none.
     language: [u8; 3],
-    left_out_covers: Vec<u64>,
+    pub(super) left_out_covers: Vec<u64>,
     timecodes: Vec<StreamTimecode>,
     chapters: Chapters,
     /// The video's encode, or `None` to copy it.
@@ -579,7 +579,7 @@ fn encode_and_copy(
             .map(|file| -> &mut dyn Source { file })
             .collect();
         sources.push(&mut encoded);
-        time.while_writing(
+        let written = time.while_writing(
             out,
             |out| {
                 Ok(coreav_isobmff_write::remux_mp4_inputs_with_options(
@@ -594,7 +594,10 @@ fn encode_and_copy(
             },
             |late| WriteFailure::Rejected(crate::error::Failure::Encode(late)),
         )?;
-        Ok(serde_json::Value::Null)
+        Ok(super::with_uncopied(
+            serde_json::Value::Null,
+            &written.uncopied_metadata,
+        ))
     })
     .map_err(|failure| super::encode::failed(failure, Some(AudioEncoder::Aac)))
 }

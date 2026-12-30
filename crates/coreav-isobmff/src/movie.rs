@@ -13,6 +13,7 @@ use crate::{
     Allowlist, Codec, Error, FourCc, Limits, Rational, SampleDescription, SliceSource, Source,
 };
 use core::cell::Cell;
+use core::ops::Range;
 
 /// What a track carries, from its handler type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -387,7 +388,8 @@ impl Track {
     }
 
     /// The track box's `udta` and `meta` boxes (ISO/IEC 14496-12 8.10.1
-    /// and 8.11.1), in file order, at most four: located by probe, their
+    /// and 8.11.1), in file order, at most
+    /// [`MAX_TAG_ROOTS`]: located by probe, their
     /// contents unread.
     pub fn tag_boxes(&self) -> &[BoxHeader] {
         &self.tag_boxes
@@ -758,14 +760,23 @@ pub struct Movie {
     /// Movie-level `udta` and `meta` boxes, located but never read by probe;
     /// see [`Movie::itunes_gapless`].
     pub(crate) tag_boxes: Vec<BoxHeader>,
+    pub(crate) more_tag_boxes: Option<Range<u64>>,
 }
 
 impl Movie {
     /// The movie box's `udta` and `meta` boxes (ISO/IEC 14496-12 8.10.1
-    /// and 8.11.1), in file order, at most four: located by probe, their
+    /// and 8.11.1), in file order, at most
+    /// [`MAX_TAG_ROOTS`]: located by probe, their
     /// contents unread.
     pub fn tag_boxes(&self) -> &[BoxHeader] {
         &self.tag_boxes
+    }
+
+    /// Where the `udta` and `meta` boxes of the movie box that
+    /// [`tag_boxes`](Movie::tag_boxes) leaves out for its bound start and end
+    /// in the file.
+    pub fn more_tag_boxes(&self) -> Option<Range<u64>> {
+        self.more_tag_boxes.clone()
     }
 
     /// Whether the movie has fragments: an `mvex` box and at least one `moof`.
@@ -799,8 +810,8 @@ impl Movie {
     }
 
     /// The iTunes gapless item `iTunSMPB` of the movie, if it has a
-    /// well-formed one. Reads only the
-    /// movie's `udta` and `meta` boxes from `source` (the probed file),
+    /// well-formed one. Reads only the movie's
+    /// first four `udta` and `meta` boxes from `source` (the probed file),
     /// bounded by [`MAX_TAG_BOXES`](crate::MAX_TAG_BOXES) box headers and small payloads; anything
     /// malformed gives `Ok(None)`, never an error. A source that fails to
     /// read ([`Error::Io`]) is an error, so that a transient read error
@@ -1516,8 +1527,8 @@ impl<S: Source> Walker<'_, S> {
     }
 }
 
-/// Movie-level `udta` and `meta` boxes remembered for tag reading.
-const MAX_TAG_ROOTS: usize = 4;
+/// The most entries of [`Movie::tag_boxes`] and [`Track::tag_boxes`].
+pub const MAX_TAG_ROOTS: usize = 64;
 
 /// Most `track_ID`s kept in [`Movie::chapter_tracks`]; later ones are
 /// ignored.
@@ -1797,6 +1808,7 @@ fn parse_moov<S: Source>(
     let mut fragmented = false;
     let mut mehd: Option<u64> = None;
     let mut tag_boxes: Vec<BoxHeader> = Vec::new();
+    let mut more_tag_boxes: Option<Range<u64>> = None;
     let mut chapter_tracks: Vec<u32> = Vec::new();
     let mut chapter_references: Vec<u32> = Vec::new();
     w.children(moov, 0, &mut |w, child, depth| {
@@ -1804,6 +1816,10 @@ fn parse_moov<S: Source>(
             b"udta" | b"meta" if tag_boxes.len() < MAX_TAG_ROOTS => {
                 crate::planning::reserve(w.planning, &mut tag_boxes, 1, child.offset)?;
                 tag_boxes.push(child);
+            }
+            b"udta" | b"meta" => {
+                let more = more_tag_boxes.get_or_insert(child.offset..child.offset);
+                more.end = child.end();
             }
             b"cmov" if cmov.is_none() => cmov = Some((child, depth)),
             b"mvhd" => {
@@ -2009,6 +2025,7 @@ fn parse_moov<S: Source>(
         file_len: 0,
         all_trex: trex,
         tag_boxes,
+        more_tag_boxes,
     })
 }
 
@@ -2068,6 +2085,7 @@ fn parse_compressed_moov<S: Source>(
     }
     movie.inflated_gapless = Some(gapless.ok().flatten().map(|(values, _)| values));
     movie.tag_boxes.clear();
+    movie.more_tag_boxes = None;
     Ok(movie)
 }
 

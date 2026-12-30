@@ -53,7 +53,7 @@ pub use header::{BoxHeader, MAX_HEADER_LEN, Parsed, parse_box_header};
 pub use limits::Limits;
 pub use movie::{
     DropReason, DroppedStream, DurationSource, EditList, IDENTITY_MATRIX, MAX_CHAPTER_REFERENCES,
-    Movie, PresentationSpan, SampleTotals, Track, TrackKind, multiplied, probe,
+    MAX_TAG_ROOTS, Movie, PresentationSpan, SampleTotals, Track, TrackKind, multiplied, probe,
     probe_with_planning, unix_time,
 };
 pub use packets::{Budget, Packet, Packets, SampleRun, StoredSample};

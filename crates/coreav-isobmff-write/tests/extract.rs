@@ -18,7 +18,8 @@ use coreav_isobmff::{
     Source, Track, probe,
 };
 use coreav_isobmff_write::{
-    Chapter, ExtractError, HeaderMetadata, Summary, TrackChoice, extract_audio, extract_audio_from,
+    Chapter, ExtractError, HeaderMetadata, KeptCovers, Summary, TrackChoice, extract_audio,
+    extract_audio_from,
 };
 use std::io::{self, Write};
 use std::path::Path;
@@ -497,6 +498,7 @@ fn edits_from(source: &[u8], origin: Rational) -> Result<Vec<(u64, i64)>, Extrac
         HeaderMetadata::Copy,
         origin,
         &[],
+        KeptCovers::default(),
         &mut out,
     )?;
     let movie = probe(
@@ -580,6 +582,7 @@ fn an_origin_moves_the_nero_chapters() {
             HeaderMetadata::Copy,
             origin,
             &[],
+            KeptCovers::default(),
             &mut out,
         )
         .unwrap();
@@ -643,6 +646,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
             HeaderMetadata::Copy,
             Rational::from_int(0),
             &chapters,
+            KeptCovers::default(),
             &mut out,
         )
         .unwrap();
@@ -1468,6 +1472,66 @@ fn every_cover_picture_is_left_out() {
     assert!(has(&output, b"A title") && has(&output, b"Track title"));
 }
 
+/// The gapless item that the edit list stands for is found behind a cover.
+#[test]
+fn a_cover_before_the_gapless_item_changes_nothing() {
+    let gapless = " 00000000 00000840 00000120 00000000000186A0 00000000";
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let plain = aac_movie(100, 10, None, false);
+    let output = |items: &[Vec<u8>]| {
+        let source = with_moov_children(&plain, &items_udta(items));
+        extract(&source, TrackChoice::FirstAudio).unwrap().1
+    };
+    let bare = output(&[title.clone(), smpb_item(gapless)]);
+    assert!(!has(&bare, b"iTunSMPB"));
+    for size in [100, 1_100_000] {
+        let cover = list_item(b"covr", 13, &vec![1; size]);
+        let covered = output(&[title.clone(), cover, smpb_item(gapless)]);
+        assert!(covered == bare, "{size}");
+    }
+}
+
+/// The pictures that the caller names stay, of any size.
+#[test]
+fn named_cover_pictures_stay() {
+    for size in [100, 1_100_000] {
+        let data = |mark: u8| bx(b"data", &cat(&[u32s(&[13, 0]), vec![mark; size]]));
+        let pictures = [1, 2, 3].map(data);
+        let title = list_item(b"\xa9nam", 1, b"A title");
+        let list = |pictures: &[Vec<u8>]| items_udta(&[title.clone(), bx(b"covr", &cat(pictures))]);
+        let plain = aac_movie(100, 10, None, false);
+        let source = with_moov_children(&plain, &list(&pictures));
+        let at = |picture: &Vec<u8>| {
+            let found = source.windows(picture.len()).position(|w| w == picture);
+            found.unwrap() as u64 + 16
+        };
+        let kept = [at(&pictures[2]), at(&pictures[0])];
+        let mut out = Vec::new();
+        extract_audio_from(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            Rational::from_int(0),
+            &[],
+            KeptCovers {
+                offsets: &kept,
+                all_metadata: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+        let [first, _, last] = pictures;
+        assert!(has(&out, &list(&[first, last])), "{size}");
+        let none = extract(&source, TrackChoice::FirstAudio).unwrap().1;
+        assert!(
+            has(&none, &items_udta(std::slice::from_ref(&title))),
+            "{size}"
+        );
+    }
+}
+
 /// A QuickTime `meta` box (no version and flags) with handler `mdta`, a
 /// `keys` box counting `count` keys and holding `keys`, and an `ilst`
 /// whose entries are numbered by key (from 1), each with one `data` box of
@@ -1502,6 +1566,171 @@ fn keyed_meta(keys: &[&[u8]], count: u32, entries: &[(u32, u32, &[u8])]) -> Vec<
             bx(b"ilst", &cat(&items)),
         ]),
     )
+}
+
+/// Keyed artwork over 1 MiB is found with its keys before or after it. Where
+/// the keys do not tell what is artwork, the box is left out and named, and what
+/// comes after it stays.
+#[test]
+fn large_keyed_artwork_stays_when_its_keys_are_whole() {
+    let keys: [&[u8]; 2] = [b"com.apple.quicktime.title", b"com.apple.quicktime.artwork"];
+    let picture = vec![9; 1_100_000];
+    let entries: [(u32, u32, &[u8]); 2] = [(1, 1, b"Keyed title"), (2, 13, &picture)];
+    let plain = aac_movie(100, 10, None, false);
+    let whole = keyed_meta(&keys, 2, &entries);
+    let at = |kind: &[u8]| whole.windows(4).position(|w| w == kind).unwrap() - 4;
+    let (first, list) = (at(b"keys"), at(b"ilst"));
+    let last = [
+        &whole[..first],
+        &whole[list..],
+        &whole[first..list],
+        &bx(b"free", &vec![0; 15 << 20]),
+    ]
+    .concat();
+    let last = bx(b"meta", &last[8..]);
+    let covr = u32::from_be_bytes(*b"covr");
+    let short = keyed_meta(&keys, 3, &[entries[0], (covr, 13, &picture)]);
+    let title = list_item(b"\xa9nam", 1, b"A title");
+    let gapless = smpb_item(" 00000000 00000840 00000120 00000000000186A0 00000000");
+    let after = items_udta(&[title.clone(), gapless]);
+    let title = items_udta(&[title]);
+    for (meta, kept) in [(&whole, true), (&last, true), (&short, false)] {
+        let inside = [&meta[..], &after[8..]].concat();
+        let udta = bx(b"udta", &inside);
+        let source = with_moov_children(&plain, &udta);
+        let place = source.windows(64).position(|w| w == &picture[..64]);
+        let place = place.unwrap() as u64;
+        let mut out = Vec::new();
+        let summary = extract_audio_from(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            TrackChoice::FirstAudio,
+            HeaderMetadata::Copy,
+            Rational::from_int(0),
+            &[],
+            KeptCovers {
+                offsets: &[place],
+                all_metadata: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(has(&out, meta), kept);
+        assert!(has(&out, &title[8..]));
+        let named = summary.uncopied_metadata.iter();
+        assert_eq!(
+            named.filter(|b| b.contains(&place)).count(),
+            usize::from(!kept)
+        );
+    }
+}
+
+/// Extracts with the cover pictures at `offsets`.
+fn extract_with(
+    source: &[u8],
+    offsets: &[u64],
+    all_metadata: bool,
+) -> Result<(Summary, Vec<u8>), ExtractError> {
+    let mut out = Vec::new();
+    let summary = extract_audio_from(
+        SliceSource::new(source),
+        &Limits::default(),
+        &Allowlist::default(),
+        TrackChoice::FirstAudio,
+        HeaderMetadata::Copy,
+        Rational::from_int(0),
+        &[],
+        KeptCovers {
+            offsets,
+            all_metadata,
+        },
+        &mut out,
+    )?;
+    Ok((summary, out))
+}
+
+/// A caller that needs all of the metadata gets an error where a box of it
+/// cannot be copied, and another caller learns which.
+#[test]
+fn metadata_that_cannot_be_copied_is_refused_or_named() {
+    let plain = aac_movie(100, 10, None, false);
+    let title = items_udta(&[list_item(b"\xa9nam", 1, b"A title")]);
+    let cover = items_udta(&[list_item(b"covr", 13, &[7; 100])]);
+    let empty = |count: usize| vec![bx(b"udta", &[]); count];
+    let whole = keyed_meta(&[b"com.apple.quicktime.title"], 1, &[(1, 1, b"Keyed")]);
+    let short = keyed_meta(&[b"com.apple.quicktime.title"], 2, &[(1, 1, b"Keyed")]);
+    let large = bx(b"udta", &bx(b"free", &vec![0; 17 << 20]));
+    // The box of a type states one byte more than its parent has room for.
+    let over = |kind: &[u8; 4]| {
+        let mut boxes = title.clone();
+        let at = boxes.windows(4).position(|w| w == kind).unwrap();
+        boxes[at - 1] += 1;
+        boxes
+    };
+    for (boxes, copied) in [
+        (vec![cover.clone(), over(b"\xa9nam")], false),
+        (vec![cover.clone(), over(b"ilst")], false),
+        (vec![cover.clone(), over(b"meta")], false),
+        (vec![cover.clone(), title.clone()], true),
+        (
+            [vec![cover.clone()], empty(62), vec![title.clone()]].concat(),
+            true,
+        ),
+        (
+            [vec![cover.clone()], empty(63), vec![title.clone()]].concat(),
+            false,
+        ),
+        (vec![cover.clone(), whole], true),
+        (vec![cover.clone(), short], false),
+        (vec![cover.clone(), large], false),
+    ] {
+        let source = with_moov_children(&plain, &cat(&boxes));
+        let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+        let (_, output) = extract_with(&source, &[at], false).unwrap();
+        assert!(has(&output, &cover));
+        match extract_with(&source, &[at], true) {
+            Ok((_, output)) => assert!(copied && has(&output, boxes.last().unwrap())),
+            Err(ExtractError::Source(Error::Unsupported { .. })) => assert!(!copied),
+            Err(error) => panic!("{error}"),
+        }
+    }
+    // Boxes of the track that are not copied.
+    let short = keyed_meta(&[b"com.apple.quicktime.title"], 2, &[(1, 1, b"Keyed")]);
+    for (boxes, copied) in [(title, true), (short, false), (empty(65).concat(), false)] {
+        let source = inserted(&plain, &[b"moov", b"trak"], plain.len(), &boxes);
+        let source = with_moov_children(&source, &cover);
+        let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+        assert_eq!(extract_with(&source, &[at], true).is_ok(), copied);
+    }
+    let boxes = [empty(66), vec![cover]].concat();
+    let source = with_moov_children(&plain, &cat(&boxes));
+    let at = source.windows(100).position(|w| w == [7; 100]).unwrap() as u64;
+    let (summary, _) = extract_with(&source, &[at], false).unwrap();
+    assert!(summary.uncopied_metadata.iter().any(|b| b.contains(&at)));
+}
+
+/// The gapless item is found, and left out, behind pictures whose boxes have
+/// 64-bit sizes, also in the second box.
+#[test]
+fn a_gapless_item_behind_large_box_headers_is_left_out() {
+    let wide = |kind: &[u8; 4], body: &[u8]| {
+        let size = (body.len() as u64 + 16).to_be_bytes();
+        cat(&[u32s(&[1]), kind.to_vec(), size.to_vec(), body.to_vec()])
+    };
+    let gapless = smpb_item(" 00000000 00000840 00000120 00000000000186A0 00000000");
+    let value = cat(&[u32s(&[13, 0]), vec![7; 1_100_000]]);
+    let cover = wide(b"covr", &wide(b"data", &value));
+    let plain = aac_movie(100, 10, None, false);
+    let first = items_udta(&[list_item(b"covr", 13, &vec![8; 1_100_000])]);
+    let boxes = cat(&[first, items_udta(&[cover.clone(), gapless])]);
+    let source = with_moov_children(&plain, &boxes);
+    let at = source.windows(64).position(|w| w == [7; 64]).unwrap() as u64;
+    let (_, output) = extract_with(&source, &[at], true).unwrap();
+    assert!(!has(&output, b"iTunSMPB"));
+    let whole = wide(b"covr", &bx(b"data", &value));
+    assert!(has(&output, &whole) || has(&output, &cover));
+    assert!(extract(&output, TrackChoice::FirstAudio).is_ok());
 }
 
 #[test]
@@ -2449,6 +2678,16 @@ fn a_failed_read_of_the_gapless_item_is_an_error() {
     )
     .unwrap();
     assert_eq!(movie.itunes_gapless(SliceSource::new(&malformed)), Ok(None));
+    // An item past the fourth box is not looked for.
+    for (boxes, found) in [(3, true), (4, false)] {
+        let item = smpb_udta(" 00000000 00000840 00000120 00000000000186A0 00000000");
+        let children = [bx(b"udta", &[]).repeat(boxes), item].concat();
+        let source = with_moov_children(&aac_movie(100, 10, None, false), &children);
+        let (limits, allowlist) = (Limits::default(), Allowlist::default());
+        let movie = probe(SliceSource::new(&source), &limits, &allowlist).unwrap();
+        let item = movie.itunes_gapless(SliceSource::new(&source)).unwrap();
+        assert_eq!(item.is_some(), found);
+    }
 }
 
 /// A source that records the advice it gets.

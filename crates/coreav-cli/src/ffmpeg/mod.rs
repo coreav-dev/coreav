@@ -66,11 +66,12 @@ use coreav_isobmff::{FileSource, Limits, Rational};
 use coreav_isobmff_write::mkv_output::{SourceChapter, SourceCover, SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     AudioChoice, AudioClipOptions, Chapter, Chapters, ClipOptions, HeaderMetadata, InputStream,
-    JoinAudio, JoinOptions, MatroskaRemuxOptions, OnUnsupported, Placement, RemuxInputsOptions,
-    RemuxOptions, SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice, VideoChoice,
-    chapters_within,
+    JoinAudio, JoinOptions, KeptCovers, MatroskaRemuxOptions, OnUnsupported, Placement,
+    RemuxInputsOptions, RemuxOptions, SplitAt, SplitOptions, StreamTimecode, Timecode, TrackChoice,
+    VideoChoice, chapters_within,
 };
 use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -216,6 +217,12 @@ pub enum Job {
         origin: Rational,
         /// The chapters to write.
         chapters: Vec<Chapter>,
+        /// The selected cover pictures, as `RemuxOptions::left_out_covers`
+        /// names others.
+        covers: Vec<u64>,
+        /// Whether `ffmpeg` runs the command when the output would lack some of
+        /// the source's metadata.
+        all_metadata: bool,
     },
     /// A keyframe-aligned clip, and the range to take where its own holds
     /// nothing, with the source's chapters.
@@ -852,10 +859,23 @@ fn assumed(kind: StreamKind) -> Stream {
     }
 }
 
+/// What a command wrote.
+struct Written {
+    document: serde_json::Value,
+    /// The cover pictures that the command selects and the output lacks.
+    covers: Vec<LeftOutCover>,
+}
+
+impl From<serde_json::Value> for Written {
+    fn from(document: serde_json::Value) -> Self {
+        let covers = Vec::new();
+        Self { document, covers }
+    }
+}
+
 /// `read` becomes what the inputs hold once all of them are read.
-#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
 fn plan_and_write(
-    mut command: Cow<'_, Command>,
+    command: Cow<'_, Command>,
     read: &mut Option<Vec<Report>>,
     strict_safe: StrictSafe,
     capture: Option<&Path>,
@@ -863,12 +883,39 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
+    let warnings = command.warnings;
+    let Written { document, covers } = write_planned(
+        command,
+        read,
+        strict_safe,
+        capture,
+        image_capture,
+        spooled,
+        #[cfg(feature = "native-h264-encoder")]
+        attempt,
+    )?;
+    if warnings {
+        warn_of_covers(&covers, &document);
+    }
+    Ok(document)
+}
+
+#[cfg_attr(not(feature = "transcode"), allow(unused_variables))]
+fn write_planned(
+    mut command: Cow<'_, Command>,
+    read: &mut Option<Vec<Report>>,
+    strict_safe: StrictSafe,
+    capture: Option<&Path>,
+    image_capture: Option<&Path>,
+    spooled: Option<&std::fs::File>,
+    #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
+) -> Result<Written, Stop> {
     if let Some(Demuxer::RawVideo(_) | Demuxer::PngFiles(_)) = command.demuxer {
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("raw video input that is captured or stored").into());
         }
         #[cfg(feature = "transcode")]
-        return raw_video::write(&command, strict_safe);
+        return Ok(raw_video::write(&command, strict_safe)?.into());
         #[cfg(not(feature = "transcode"))]
         {
             return Err(Refusal::not_native("raw video input in a build without encoding").into());
@@ -878,14 +925,14 @@ fn plan_and_write(
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("-f null with a captured or stored input").into());
         }
-        return null::run(&command);
+        return Ok(null::run(&command)?.into());
     }
     if let Some(hls) = command.hls {
         if capture.is_some() || image_capture.is_some() || spooled.is_some() {
             return Err(Refusal::not_native("HLS output of a captured or stored input").into());
         }
         command.to_mut().hls = None;
-        return hls::run(&command, hls, read, |command| {
+        let written = hls::run(&command, hls, read, |command| {
             run_command(
                 command,
                 strict_safe,
@@ -895,7 +942,8 @@ fn plan_and_write(
                 #[cfg(feature = "native-h264-encoder")]
                 attempt,
             )
-        });
+        })?;
+        return Ok(written.into());
     }
     #[cfg(feature = "native-h264-encoder")]
     let native = attempt.as_ref().and_then(|attempt| attempt.native);
@@ -960,14 +1008,15 @@ fn plan_and_write(
         Some(Demuxer::S16le(format))
             if command.muxer == Muxer::Mp3 && args::stdout(&command.output) =>
         {
-            return raw_audio::write_mp3(&command, format, strict_safe);
+            return Ok(raw_audio::write_mp3(&command, format, strict_safe)?.into());
         }
         Some(Demuxer::S16le(format)) => {
-            return if matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
+            let written = if matches!(command.muxer, Muxer::S16le | Muxer::F32le) {
                 raw_audio::write_raw(&command, format)
             } else {
                 pcm::write_raw(&command, format)
             };
+            return Ok(written?.into());
         }
         Some(Demuxer::Concat { safe }) => (Some(list(&input, safe)?), None),
         // Taken above.
@@ -1047,7 +1096,11 @@ fn plan_and_write(
                 .report,
         );
     }
+    let hidden = list_mp4_covers(&command, &mut reports, &mut file, list.is_some())
+        .map_err(WriteFailure::from)?;
     let reports = read.insert(reports).as_slice();
+    // Before a map or an input is taken out of the command.
+    let selected = SelectedCovers::new(&command, hidden.as_deref().unwrap_or(reports));
     #[cfg(feature = "native-h264-encoder")]
     let copies_video = native.is_none();
     #[cfg(all(feature = "transcode", not(feature = "native-h264-encoder")))]
@@ -1058,20 +1111,21 @@ fn plan_and_write(
         && list.is_none()
         && capture.is_none()
         && image_capture.is_none()
-        && let Some(job) = copied_video::plan(&command, reports)?
+        && let Some(mut job) = copied_video::plan(&command, reports)?
     {
-        let written = copied_video::write(&command, reports, &job, strict_safe)?;
-        warn_of_covers(&command, &covers);
-        return Ok(written);
+        let covers = selected.leave_out(&mut job.left_out_covers);
+        let document = copied_video::write(&command, reports, &job, strict_safe)?;
+        return Ok(Written { document, covers });
     }
     if !command.more_inputs.is_empty() {
         let Some(maps) = first_input_encode(&command, reports)? else {
-            let (job, corrected) =
+            let (mut job, mut corrected) =
                 plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
+            let covers = selected.keep(&command, &mut job, corrected.as_mut());
             let missing = with_chapters(reports).and_then(missing_chapters);
-            let written = write(&command, &job, corrected.as_ref())?;
+            let document = write(&command, &job, corrected.as_ref())?;
             warn_of_missing_chapters(&command, missing);
-            return Ok(written);
+            return Ok(Written { document, covers });
         };
         command.to_mut().maps = maps;
     }
@@ -1082,6 +1136,7 @@ fn plan_and_write(
         let report = reports.first().unwrap_or(report);
         plan(&command, report, list.clone())
     })?;
+    covers.extend(selected.keep(&command, &mut job, corrected.as_mut()));
     if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
     }
@@ -1129,7 +1184,8 @@ fn plan_and_write(
     }
     #[cfg(feature = "thumbnail")]
     if let Job::Frames { video, encoder } = job {
-        return frames::write(&command, video, encoder, report, strict_safe, image_capture);
+        let document = frames::write(&command, video, encoder, report, strict_safe, image_capture)?;
+        return Ok(Written { document, covers });
     }
     #[cfg(feature = "transcode")]
     if let Job::Transcode(transcode) = &job {
@@ -1141,7 +1197,7 @@ fn plan_and_write(
             return Err(Refusal::not_native("input capture without a native AAC encode").into());
         }
         let encoder = encode::encoder(transcode, strict_safe)?;
-        let written = encode::write_inner(
+        let document = encode::write_inner(
             &command,
             report,
             transcode,
@@ -1151,8 +1207,7 @@ fn plan_and_write(
             #[cfg(feature = "native-h264-encoder")]
             attempt,
         )?;
-        warn_of_covers(&command, &covers);
-        return Ok(written);
+        return Ok(Written { document, covers });
     }
     #[cfg(feature = "native-h264-encoder")]
     if native.is_some() {
@@ -1163,9 +1218,8 @@ fn plan_and_write(
     }
     #[cfg(feature = "transcode")]
     if let Job::Ffv1 { video } = job {
-        let written = ffv1::write(&command, report, video, strict_safe)?;
-        warn_of_covers(&command, &covers);
-        return Ok(written);
+        let document = ffv1::write(&command, report, video, strict_safe)?;
+        return Ok(Written { document, covers });
     }
     #[cfg(feature = "transcode")]
     if let Job::AudioEncode {
@@ -1174,9 +1228,8 @@ fn plan_and_write(
         chapters,
     } = job
     {
-        let written = audio::write(&command, report, stream, encoder, &chapters, strict_safe)?;
-        warn_of_covers(&command, &covers);
-        return Ok(written);
+        let document = audio::write(&command, report, stream, encoder, &chapters, strict_safe)?;
+        return Ok(Written { document, covers });
     }
     drop(file);
     let mp4 = matches!(
@@ -1196,8 +1249,6 @@ fn plan_and_write(
             if first {
                 covers.extend(left_out);
             }
-        } else if first {
-            covers.clear();
         }
     }
     let source = long_tags
@@ -1223,10 +1274,9 @@ fn plan_and_write(
             }
         }
     }
-    let written = write(&command, &job, corrected.as_ref())?;
+    let document = write(&command, &job, corrected.as_ref())?;
     warn_of_missing_chapters(&command, missing);
-    warn_of_covers(&command, &covers);
-    Ok(written)
+    Ok(Written { document, covers })
 }
 
 /// The warning about the chapters that `report` lacks for a limit.
@@ -1368,8 +1418,8 @@ fn source_tags(report: &Report) -> SourceMetadata {
 /// Where the stream at `index` is a cover picture that a copy can take from the
 /// file.
 fn source_cover(report: &Report, index: usize) -> Option<SourceCover> {
-    let mut covers = report.covers.iter();
-    let (_, place) = covers.find(|(i, place)| *i == index && place.in_file && place.readable)?;
+    let place = report.cover(index);
+    let place = place.filter(|place| place.in_file && place.readable)?;
     let png = codec_name(report.streams.get(index)?) == Some("png");
     Some(SourceCover {
         codec: if png {
@@ -1399,7 +1449,10 @@ fn codec_name(stream: &Stream) -> Option<&str> {
 /// Why an output lacks a cover picture without a JPEG or PNG header.
 const UNREADABLE: &str = "it could not be read";
 
-/// The most bytes of cover pictures in one Matroska output.
+/// Why an output lacks one of its cover pictures.
+const PAST_LIMIT: &str = "the output holds up to 16 MiB of pictures";
+
+/// The most bytes of cover pictures in one output.
 const COVER_BYTES: u64 = 16 << 20;
 
 /// Lists every cover picture in the reports where the output is a Matroska
@@ -1414,7 +1467,8 @@ fn list_covers(
     if report.unlisted_covers.is_empty() || command.muxer.matroska().is_none() {
         return Ok(Vec::new());
     }
-    let unlisted = report.unlisted_covers.clone();
+    let unlisted = report.unlisted_covers.iter().map(|cover| cover.offset);
+    let unlisted: HashSet<u64> = unlisted.collect();
     let mut listed = report.clone();
     crate::ffprobe::list_all_covers(&mut listed, source)?;
     if command.muxer.matroska() == Some(coreav_mkv::DocType::Matroska)
@@ -1431,7 +1485,7 @@ fn list_covers(
     let covers = listed.covers.iter().filter(|(stream, place)| {
         let selected = selected.as_ref();
         selected.is_none_or(|selected| selected.contains(stream))
-            && unlisted.iter().any(|cover| cover.offset == place.offset)
+            && unlisted.contains(&place.offset)
     });
     let why = "only a copy of every stream into Matroska keeps it";
     Ok(covers
@@ -1445,7 +1499,7 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
     let mut left = COVER_BYTES;
     let mut left_out = Vec::new();
     streams.retain(|index| {
-        let Some((_, place)) = report.covers.iter().find(|(i, _)| i == index) else {
+        let Some(place) = report.cover(*index) else {
             return true;
         };
         if !place.readable {
@@ -1455,16 +1509,231 @@ fn bound_covers(report: &Report, streams: &mut Vec<usize>) -> Vec<LeftOutCover> 
         let rest = left.checked_sub(place.size);
         left = rest.unwrap_or(left);
         if rest.is_none() {
-            let why = "the output holds up to 16 MiB of pictures";
-            left_out.extend(LeftOutCover::of(report, *index, why));
+            left_out.extend(LeftOutCover::of(report, *index, PAST_LIMIT));
         }
         rest.is_some()
     });
     left_out
 }
 
+/// Lists every cover picture in the reports of an MP4 or M4A output. Returns
+/// the reports with all of them for a command that runs natively only as if
+/// those that the reader leaves out were not there.
+fn list_mp4_covers(
+    command: &Command,
+    reports: &mut Vec<Report>,
+    source: &mut impl coreav_isobmff::Source,
+    joined: bool,
+) -> Result<Option<Vec<Report>>, coreav_isobmff::Error> {
+    if !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Segment)
+        || reports
+            .iter()
+            .all(|report| report.unlisted_covers.is_empty())
+    {
+        return Ok(None);
+    }
+    let mut listed = reports.clone();
+    if let Some((first, others)) = listed.split_first_mut() {
+        crate::ffprobe::list_all_covers(first, source)?;
+        for (report, path) in others.iter_mut().zip(&command.more_inputs) {
+            crate::ffprobe::list_all_covers(report, &mut FileSource::open(path)?)?;
+        }
+    }
+    // A map can name only a picture that the reader leaves out.
+    let (streams, ranges) = input_streams(reports);
+    let selected = mapped_streams(command, &streams, &ranges, usize::MAX);
+    let pictures = |i: &usize| streams.get(*i).is_some_and(|s| s.attached_pic);
+    if matches!(&selected, Ok(selected) if !selected.iter().any(pictures)) {
+        // Without the pictures left out, the command selects none.
+        for (_, place) in listed.iter_mut().flat_map(|report| &mut report.covers) {
+            place.listed = false;
+        }
+    }
+    let unmatched = matches!(selected, Err(Refusal::Usage(_)));
+    if !joined && (unmatched || runs_natively(command, &listed)) {
+        *reports = listed;
+        return Ok(None);
+    }
+    Ok(Some(listed))
+}
+
+/// Whether a command with an MP4 or M4A output has a native job.
+fn runs_natively(command: &Command, reports: &[Report]) -> bool {
+    #[cfg(feature = "transcode")]
+    match copied_video::plan(command, reports) {
+        Ok(None) => {}
+        job => return job.is_ok(),
+    }
+    let mut command = Cow::Borrowed(command);
+    if !command.more_inputs.is_empty() {
+        match first_input_encode(&command, reports) {
+            Ok(Some(maps)) => command.to_mut().maps = maps,
+            Ok(None) => {
+                return plan_admitted(reports, |reports| plan_inputs(&command, reports)).is_ok();
+            }
+            Err(_) => return false,
+        }
+    }
+    let Some(report) = reports.first() else {
+        return false;
+    };
+    let job = plan_admitted(std::slice::from_ref(report), |reports| {
+        plan(&command, reports.first().unwrap_or(report), None)
+    });
+    job.is_ok()
+}
+
+/// The cover pictures that a command selects for an MP4 or M4A output. What the
+/// output keeps of them and what a warning names are both decided here.
+struct SelectedCovers<'a> {
+    /// The inputs, with all of their cover pictures.
+    reports: &'a [Report],
+    /// The inputs of the selected ones, and their places in the lists there.
+    covers: Vec<(usize, usize)>,
+}
+
+impl<'a> SelectedCovers<'a> {
+    /// Those that `ffmpeg` selects, also for a command that is native only
+    /// without some of them.
+    fn new(command: &Command, reports: &'a [Report]) -> Self {
+        let mut covers = Vec::new();
+        if reports.iter().any(|report| !report.covers.is_empty()) {
+            let (streams, ranges) = input_streams(reports);
+            let selected = mapped_streams(command, &streams, &ranges, usize::MAX);
+            let selected: HashSet<usize> = selected.into_iter().flatten().collect();
+            for (input, (report, range)) in reports.iter().zip(&ranges).enumerate() {
+                let places = report.covers.iter().enumerate();
+                let places = places
+                    .filter(|(_, (stream, _))| selected.contains(&(range.start + stream)))
+                    .map(|(index, _)| (input, index));
+                covers.extend(places);
+            }
+        }
+        Self { reports, covers }
+    }
+
+    /// Has `job`, and `corrected`, keep up to [`COVER_BYTES`] of those of the
+    /// first input. Returns those that the output of `job` lacks.
+    fn keep(
+        &self,
+        command: &Command,
+        job: &mut Job,
+        corrected: Option<&mut Job>,
+    ) -> Vec<LeftOutCover> {
+        if !matches!(command.muxer, Muxer::Mp4 | Muxer::Ipod | Muxer::Segment) {
+            return Vec::new();
+        }
+        if let Some(corrected) = corrected {
+            self.keep(command, corrected, None);
+        }
+        let why = match job {
+            Job::Remux {
+                left_out_covers, ..
+            }
+            | Job::RemuxInputs {
+                left_out_covers, ..
+            }
+            | Job::Transcode(TranscodeJob {
+                left_out_covers, ..
+            }) => return self.leave_out(left_out_covers),
+            Job::ExtractAudio {
+                covers,
+                metadata: HeaderMetadata::Copy,
+                ..
+            } => return self.keep_beside_audio(covers),
+            Job::ExtractAudio { .. } => "the copy leaves the source's metadata out",
+            Job::Clip(..) | Job::AudioClip(..) | Job::Split(_) => "a cut copy keeps none",
+            Job::Join { .. } => "a join keeps none",
+            Job::AudioEncode { .. } => "an audio encode keeps none",
+            Job::Mpegts(_)
+            | Job::RawAudio(_)
+            | Job::Avi { .. }
+            | Job::Pcm { .. }
+            | Job::MatroskaOutput { .. }
+            | Job::Ffv1 { .. }
+            | Job::Frames { .. } => "the output keeps none",
+        };
+        let covers = self.covers.iter();
+        covers
+            .filter_map(|cover| LeftOutCover::at(self.reports, *cover, why))
+            .collect()
+    }
+
+    /// Takes those past the limit out of the `covers` that an audio stream is
+    /// extracted with.
+    fn keep_beside_audio(&self, covers: &mut Vec<u64>) -> Vec<LeftOutCover> {
+        let (over, mut gone) = self.over();
+        covers.retain(|offset| !over.contains(offset));
+        // The job is without those that the command would encode.
+        let copied: HashSet<u64> = covers.iter().copied().collect();
+        for cover in &mut gone {
+            if cover.kept.is_some_and(|at| !copied.contains(&at)) {
+                cover.kept = None;
+                cover.why = "only a copy of every stream keeps it";
+            }
+        }
+        gone
+    }
+
+    /// Makes `left_out` the cover pictures of the first input that are not
+    /// selected, or that the output cannot hold.
+    fn leave_out(&self, left_out: &mut Vec<u64>) -> Vec<LeftOutCover> {
+        let (over, gone) = self.over();
+        let first = self.reports.first().map(|report| report.covers.as_slice());
+        let kept: HashSet<usize> = self
+            .covers
+            .iter()
+            .filter(|(input, _)| *input == 0)
+            .map(|(_, index)| *index)
+            .collect();
+        let places = first.unwrap_or_default().iter().enumerate();
+        *left_out = places
+            .filter(|(index, (_, place))| !kept.contains(index) || over.contains(&place.offset))
+            .map(|(_, (_, place))| place.offset)
+            .collect();
+        gone
+    }
+
+    /// Where the pictures of the first input start that are past
+    /// [`COVER_BYTES`], and every one that the output lacks: these, those of
+    /// other inputs and those that the file does not hold as they are.
+    fn over(&self) -> (HashSet<u64>, Vec<LeftOutCover>) {
+        let mut left = COVER_BYTES;
+        let mut over = HashSet::new();
+        let mut gone = Vec::new();
+        for cover in &self.covers {
+            let (input, index) = *cover;
+            let report = self.reports.get(input);
+            let Some((_, place)) = report.and_then(|report| report.covers.get(index)) else {
+                continue;
+            };
+            let rest = left.checked_sub(place.size);
+            let mut kept = None;
+            let why = if input > 0 {
+                "the output has the metadata of the first input"
+            } else if !place.in_file {
+                "the source's movie box is compressed"
+            } else if let Some(rest) = rest {
+                left = rest;
+                kept = Some(place.offset);
+                "the metadata around it cannot be copied"
+            } else {
+                over.insert(place.offset);
+                PAST_LIMIT
+            };
+            let cover = LeftOutCover::at(self.reports, *cover, why);
+            gone.extend(cover.map(|cover| LeftOutCover { kept, ..cover }));
+        }
+        (over, gone)
+    }
+}
+
 /// A cover picture that the command selects and the output lacks.
 struct LeftOutCover {
+    /// Where it starts in the source, when the output lacks it only if the
+    /// writer leaves out the metadata box around it ([`with_uncopied`]).
+    kept: Option<u64>,
+    input: usize,
     stream: usize,
     /// Its codec and size, unless it cannot be read.
     shape: Option<String>,
@@ -1474,17 +1743,31 @@ struct LeftOutCover {
 
 impl LeftOutCover {
     fn of(report: &Report, stream: usize, why: &'static str) -> Option<Self> {
-        let picture = report.streams.get(stream)?;
-        let (_, place) = report.covers.iter().find(|(i, _)| *i == stream)?;
+        let index = report
+            .covers
+            .binary_search_by_key(&stream, |(i, _)| *i)
+            .ok()?;
+        let (_, place) = report.covers.get(index)?;
+        let why = if place.readable { why } else { UNREADABLE };
+        Self::at(std::slice::from_ref(report), (0, index), why)
+    }
+
+    /// The one at `index` of the covers of the input `input`.
+    fn at(reports: &[Report], (input, index): (usize, usize), why: &'static str) -> Option<Self> {
+        let report = reports.get(input)?;
+        let (stream, place) = report.covers.get(index)?;
+        let picture = report.streams.get(*stream)?;
         let codec = codec_name(picture)?;
         let (width, height) = (int(picture, "width"), int(picture, "height"));
         Some(Self {
-            stream,
+            kept: None,
+            input,
+            stream: *stream,
             shape: place
                 .readable
                 .then(|| format!("{codec}, {width}x{height}, ")),
             bytes: place.size,
-            why: if place.readable { why } else { UNREADABLE },
+            why,
         })
     }
 }
@@ -1492,22 +1775,61 @@ impl LeftOutCover {
 /// The most cover pictures that warnings name.
 const NAMED_COVERS: usize = 5;
 
-fn warn_of_covers(command: &Command, covers: &[LeftOutCover]) {
-    if !command.warnings {
-        return;
+/// `document` with the places of the metadata boxes that the writer left out.
+fn with_uncopied(document: serde_json::Value, boxes: &[std::ops::Range<u64>]) -> serde_json::Value {
+    let mut document = match document {
+        serde_json::Value::Object(document) => document,
+        other if boxes.is_empty() => return other,
+        _ => serde_json::Map::new(),
+    };
+    if !boxes.is_empty() {
+        let places = boxes
+            .iter()
+            .map(|place| serde_json::json!([place.start, place.end]));
+        document.insert(UNCOPIED.to_owned(), places.collect());
     }
+    document.into()
+}
+
+const UNCOPIED: &str = "uncopied_metadata";
+
+/// Names those of `covers` that the output lacks, of which `written` is what the
+/// writer says.
+fn warn_of_covers(covers: &[LeftOutCover], written: &serde_json::Value) {
+    let boxes = written.get(UNCOPIED).and_then(serde_json::Value::as_array);
+    let boxes = boxes.into_iter().flatten().filter_map(|place| {
+        let end = |index| place.get(index).and_then(serde_json::Value::as_u64);
+        Some((end(0)?, end(1)?))
+    });
+    // By their starts, each to the end of the last box around it.
+    let mut boxes: BTreeMap<u64, u64> = boxes.collect();
+    let mut last = 0;
+    for end in boxes.values_mut() {
+        last = last.max(*end);
+        *end = last;
+    }
+    let uncopied = |at: u64| {
+        let before = boxes.range(..=at).next_back();
+        before.is_some_and(|(_, end)| at < *end)
+    };
+    let covers: Vec<_> = covers
+        .iter()
+        .filter(|cover| cover.kept.is_none_or(uncopied))
+        .collect();
     let mut out = std::io::stderr();
     for cover in covers.iter().take(NAMED_COVERS) {
         let LeftOutCover {
+            input,
             stream,
             shape,
             bytes,
             why,
+            kept: _,
         } = cover;
         let shape = shape.as_deref().unwrap_or_default();
         let _ = writeln!(
             out,
-            "coreav ffmpeg: warning: the cover picture in stream #0:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
+            "coreav ffmpeg: warning: the cover picture in stream #{input}:{stream} ({shape}{bytes} bytes) is not in the output: {why}"
         );
     }
     let more = covers.len().saturating_sub(NAMED_COVERS);
@@ -1821,7 +2143,7 @@ pub fn plan(
             "an image or raw codec in this container",
         ));
     }
-    let cover = |i: usize| report.covers.iter().any(|(c, _)| *c == i);
+    let cover = |i: usize| report.cover(i).is_some();
     let kind = |i: usize| streams.get(i).map(|s| s.kind);
     let of = |k: StreamKind| {
         selected
@@ -2141,11 +2463,23 @@ pub fn plan(
                 "an M4A output from a Matroska or WebM input",
             ));
         }
-        let [stream] = selected.as_slice() else {
+        let mut tracks = selected.iter().filter(|i| !cover(**i));
+        let (Some(stream), None) = (tracks.next(), tracks.next()) else {
             return Err(Refusal::not_native(
                 "an M4A output of other than one audio stream",
             ));
         };
+        let pictures: Vec<usize> = selected.iter().copied().filter(|i| cover(*i)).collect();
+        if !pictures.is_sorted_by(|a, b| a < b) {
+            return Err(Refusal::not_native(
+                "cover pictures mapped twice or out of the input's order",
+            ));
+        }
+        if !pictures.is_empty() && command.map_metadata != MapMetadata::Default {
+            return Err(Refusal::not_native(
+                "cover pictures in M4A output without the source's metadata",
+            ));
+        }
         if streams
             .get(*stream)
             .is_none_or(|s| s.kind != StreamKind::Audio)
@@ -2160,6 +2494,13 @@ pub fn plan(
         return Ok(Job::ExtractAudio {
             stream: *stream,
             origin,
+            covers: report
+                .covers
+                .iter()
+                .filter(|(i, _)| pictures.binary_search(i).is_ok())
+                .map(|(_, cover)| cover.offset)
+                .collect(),
+            all_metadata: !pictures.is_empty() && report.covers.iter().any(|(_, c)| c.listed),
             // Without metadata `ffmpeg` drops their titles.
             chapters: match command.map_metadata {
                 MapMetadata::Strip => Vec::new(),
@@ -2439,7 +2780,7 @@ fn transcode_job(
             "a selection that maps a stream twice or out of the input's order",
         ));
     }
-    let cover = |i: usize| report.covers.iter().any(|(c, _)| *c == i);
+    let cover = |i: usize| report.cover(i).is_some();
     if encoded
         .iter()
         .chain(audio.iter().map(|(i, _)| i))
@@ -3330,6 +3671,55 @@ fn select_sources(
             "a negative -map before any positive -map",
         ));
     }
+    if command.maps.is_empty()
+        && ranges.len() > 1
+        && streams
+            .iter()
+            .any(|s| s.attached_pic || s.kind == StreamKind::Subtitle)
+    {
+        return Err(Refusal::not_native(
+            "automatic stream selection across several inputs with a cover picture or subtitles",
+        ));
+    }
+    let most = usize::try_from(Limits::default().max_tracks).unwrap_or(usize::MAX);
+    let selected = mapped_streams(command, streams, ranges, most)?;
+    if selected.is_empty() {
+        return Err(Refusal::Usage(
+            "Output file does not contain any stream".to_owned(),
+        ));
+    }
+    let output: Vec<(usize, &Stream)> = selected
+        .iter()
+        .filter_map(|i| streams.get(*i).map(|s| (*i, *s)))
+        .collect();
+    if command.muxer != Muxer::Avi && codecs(command, &output).contains(&None) {
+        return Err(Refusal::not_native(
+            "a selected stream that no -c copy option covers (it would be encoded)",
+        ));
+    }
+    if output.iter().any(|(_, s)| s.kind == StreamKind::Subtitle) {
+        return Err(Refusal::not_native("copying a subtitle stream"));
+    }
+    if command.experimental
+        && codecs(command, &output)
+            .iter()
+            .any(|codec| !matches!(codec, Some(Codec::Libx264 | Codec::Audio(_))))
+    {
+        return Err(Refusal::not_native(
+            "-strict with a copied stream or another encoder than libx264, aac, libmp3lame and libopus",
+        ));
+    }
+    Ok(selected)
+}
+
+/// The streams that the maps of a command select, or the ones that `ffmpeg`
+/// takes without any. Fails when there are more than `most`.
+fn mapped_streams(
+    command: &Command,
+    streams: &[&Stream],
+    ranges: &[std::ops::Range<usize>],
+    most: usize,
+) -> Result<Vec<usize>, Refusal> {
     let all: Vec<(usize, &Stream)> = streams.iter().copied().enumerate().collect();
     let disabled = |s: &Stream| match s.kind {
         StreamKind::Video => {
@@ -3342,15 +3732,6 @@ fn select_sources(
     };
     let mut selected: Vec<usize> = Vec::new();
     if command.maps.is_empty() {
-        if ranges.len() > 1
-            && streams
-                .iter()
-                .any(|s| s.attached_pic || s.kind == StreamKind::Subtitle)
-        {
-            return Err(Refusal::not_native(
-                "automatic stream selection across several inputs with a cover picture or subtitles",
-            ));
-        }
         let best = |kind: StreamKind, score: &dyn Fn(&Stream) -> i64| {
             ranges
                 .iter()
@@ -3410,7 +3791,6 @@ fn select_sources(
         // map removes it or its type is disabled. Only the first outputs
         // past the writer's track limit are kept, so the work is one pass
         // over the maps whatever they add.
-        let most = usize::try_from(Limits::default().max_tracks).unwrap_or(usize::MAX);
         let mut removed = vec![false; streams.len()];
         let mut outputs = 0usize;
         for map in command.maps.iter().rev() {
@@ -3454,32 +3834,6 @@ fn select_sources(
             ));
         }
         selected.reverse();
-    }
-    if selected.is_empty() {
-        return Err(Refusal::Usage(
-            "Output file does not contain any stream".to_owned(),
-        ));
-    }
-    let output: Vec<(usize, &Stream)> = selected
-        .iter()
-        .filter_map(|i| streams.get(*i).map(|s| (*i, *s)))
-        .collect();
-    if command.muxer != Muxer::Avi && codecs(command, &output).contains(&None) {
-        return Err(Refusal::not_native(
-            "a selected stream that no -c copy option covers (it would be encoded)",
-        ));
-    }
-    if output.iter().any(|(_, s)| s.kind == StreamKind::Subtitle) {
-        return Err(Refusal::not_native("copying a subtitle stream"));
-    }
-    if command.experimental
-        && codecs(command, &output)
-            .iter()
-            .any(|codec| !matches!(codec, Some(Codec::Libx264 | Codec::Audio(_))))
-    {
-        return Err(Refusal::not_native(
-            "-strict with a copied stream or another encoder than libx264, aac, libmp3lame and libopus",
-        ));
     }
     Ok(selected)
 }
@@ -4148,7 +4502,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             };
             let run = |options: &RemuxInputsOptions, out: &mut dyn Write| {
                 crate::remux::run_inputs(&paths, streams, left_out_covers, options, &allowlist, out)
-                    .map(|summary| crate::remux::document(&summary, &RemuxOptions::default()))
+                    .map(|summary| {
+                        let document = crate::remux::document(&summary, &RemuxOptions::default());
+                        with_uncopied(document, &summary.uncopied_metadata)
+                    })
             };
             if options.rebuild_durations {
                 return run(&options, out);
@@ -4237,8 +4594,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 chapters: chapters.clone(),
                 ..RemuxOptions::default()
             };
-            crate::remux::run(input, &options, &allowlist, out)
-                .map(|summary| crate::remux::document(&summary, &options))
+            crate::remux::run(input, &options, &allowlist, out).map(|summary| {
+                let document = crate::remux::document(&summary, &options);
+                with_uncopied(document, &summary.uncopied_metadata)
+            })
         }
         Job::Remux {
             streams,
@@ -4272,6 +4631,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             metadata,
             origin,
             chapters,
+            covers,
+            all_metadata,
         } => crate::extract::run_from(
             input,
             TrackChoice::Stream(*stream),
@@ -4279,9 +4640,16 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             *metadata,
             *origin,
             chapters,
+            KeptCovers {
+                offsets: covers,
+                all_metadata: *all_metadata,
+            },
             out,
         )
-        .map(|summary| crate::extract::document(&summary)),
+        .map(|summary| {
+            let document = crate::extract::document(&summary);
+            with_uncopied(document, &summary.uncopied_metadata)
+        }),
         Job::Clip(options, otherwise, chapters) => {
             let of = |(start, end)| ClipOptions {
                 start,

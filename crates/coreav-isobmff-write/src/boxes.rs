@@ -11,12 +11,18 @@ use std::io::{self, Read, Write};
 /// Largest box size a 32-bit size field holds.
 const COMPACT_MAX: u64 = u32::MAX as u64;
 
+/// Writes this many bytes of the source from this offset.
+pub(crate) type Fill<'f, W, E> = dyn FnMut(&mut W, u64, u64) -> Result<(), E> + 'f;
+
 /// The large part of a leaf's payload.
 pub(crate) enum Body<'a> {
     /// Contiguous bytes.
     Bytes(Cow<'a, [u8]>),
     /// A table kept in blocks, written block by block.
     Blocks(&'a Blocks),
+    /// These bytes, and between them ranges of the source: each goes where
+    /// its first number says.
+    Pictures(&'a [u8], &'a [(usize, (u64, u64))]),
     /// This many zero bytes, never allocated: a table's size when only the
     /// box sizes are needed.
     Zeros(u64),
@@ -27,16 +33,35 @@ impl Body<'_> {
         match self {
             Self::Bytes(bytes) => len64(bytes),
             Self::Blocks(blocks) => u64::try_from(blocks.len()).unwrap_or(u64::MAX),
+            Self::Pictures(bytes, pictures) => pictures
+                .iter()
+                .fold(len64(bytes), |sum, (_, (_, len))| sum.saturating_add(*len)),
             Self::Zeros(len) => *len,
         }
     }
 
-    fn write<W: Write>(&self, out: &mut W) -> io::Result<()> {
+    fn write<W: Write, E: From<io::Error>>(
+        &self,
+        out: &mut W,
+        fill: &mut Fill<'_, W, E>,
+    ) -> Result<(), E> {
         match self {
-            Self::Bytes(bytes) => out.write_all(bytes),
-            Self::Blocks(blocks) => blocks.slices().try_for_each(|slice| out.write_all(slice)),
-            Self::Zeros(len) => io::copy(&mut io::repeat(0).take(*len), out).map(|_| ()),
+            Self::Bytes(bytes) => out.write_all(bytes)?,
+            Self::Blocks(blocks) => blocks.slices().try_for_each(|slice| out.write_all(slice))?,
+            Self::Pictures(bytes, pictures) => {
+                let mut from = 0;
+                for (at, (offset, len)) in *pictures {
+                    out.write_all(bytes.get(from..*at).unwrap_or_default())?;
+                    fill(out, *offset, *len)?;
+                    from = *at;
+                }
+                out.write_all(bytes.get(from..).unwrap_or_default())?;
+            }
+            Self::Zeros(len) => {
+                io::copy(&mut io::repeat(0).take(*len), out)?;
+            }
         }
+        Ok(())
     }
 }
 
@@ -120,8 +145,17 @@ impl<'a> Node<'a> {
         }
     }
 
-    /// Writes the box.
+    /// Writes a box without parts of the source.
     pub(crate) fn write<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        self.write_with(out, &mut |_, _, _| Err(io::ErrorKind::Unsupported.into()))
+    }
+
+    /// Writes the box, and with `fill` its parts of the source.
+    pub(crate) fn write_with<W: Write, E: From<io::Error>>(
+        &self,
+        out: &mut W,
+        fill: &mut Fill<'_, W, E>,
+    ) -> Result<(), E> {
         let (kind, content) = match self {
             Self::Leaf { kind, .. } | Self::Parent { kind, .. } => (kind, self.content_len()),
         };
@@ -129,11 +163,11 @@ impl<'a> Node<'a> {
         match self {
             Self::Leaf { head, body, .. } => {
                 out.write_all(head)?;
-                body.write(out)
+                body.write(out, fill)
             }
             Self::Parent { children, .. } => {
                 for child in children {
-                    child.write(out)?;
+                    child.write_with(out, fill)?;
                 }
                 Ok(())
             }

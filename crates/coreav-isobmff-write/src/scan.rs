@@ -133,6 +133,8 @@ pub(crate) struct FileScan {
     pub(crate) moov_first: bool,
     /// `udta` and `meta` children of `moov`, in order.
     pub(crate) tags: Vec<BoxHeader>,
+    /// Where those beyond [`MAX_TAGS`] start and end.
+    pub(crate) more_tags: Option<core::ops::Range<u64>>,
     /// One entry per `trak`, in file order: the parser's `stream_index`.
     pub(crate) traks: Vec<TrakScan>,
     /// Boxes outside the tracks the output does not carry.
@@ -143,7 +145,7 @@ pub(crate) struct FileScan {
 
 /// Most `udta` and `meta` boxes remembered per movie or track; more are
 /// reported as skipped.
-const MAX_TAGS: usize = 8;
+const MAX_TAGS: usize = coreav_isobmff::MAX_TAG_ROOTS;
 
 /// Top-level boxes rewritten or without content, never reported: the file
 /// type, the movie, sample data, fragments, their indexes and padding.
@@ -307,6 +309,11 @@ fn walk_moov<S: Source>(
                 file.traks.push(trak);
             }
             b"udta" | b"meta" if file.tags.len() < MAX_TAGS => file.tags.push(child),
+            b"udta" | b"meta" => {
+                let more = file.more_tags.get_or_insert(child.offset..child.offset);
+                more.end = child.end();
+                file.skipped.push(path, child);
+            }
             _ => file.skipped.push(path, child),
         }
         Ok(())

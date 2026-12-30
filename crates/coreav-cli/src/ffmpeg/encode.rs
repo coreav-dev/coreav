@@ -1039,7 +1039,13 @@ pub(super) fn write_inner(
         {
             let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
         }
-        Ok(transcode::document(&summary))
+        let document = transcode::document(&summary);
+        Ok(match &summary.remux {
+            coreav_transcode::Remuxed::Mp4(written) => {
+                super::with_uncopied(document, &written.uncopied_metadata)
+            }
+            _ => document,
+        })
     };
     match job.pace {
         None => output::to_file(&path, placement, write),

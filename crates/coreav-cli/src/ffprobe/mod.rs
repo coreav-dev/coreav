@@ -323,6 +323,12 @@ pub struct PrintedTiming {
 }
 
 impl Report {
+    /// The cover picture that the stream at `index` is.
+    pub(crate) fn cover(&self, index: usize) -> Option<&CoverPlace> {
+        let at = self.covers.binary_search_by_key(&index, |(i, _)| *i).ok()?;
+        self.covers.get(at).map(|(_, place)| place)
+    }
+
     /// States the times to print in place of those for planning, `listed` once
     /// every packet is read.
     fn state_printed(&mut self, listed: bool) {
@@ -462,7 +468,7 @@ pub struct Report {
     /// What each stream's decoder is given besides its packets.
     pub setups: Vec<Setup>,
     /// The streams that are cover pictures of an ISO base media file's item
-    /// lists, not tracks, by its index in `streams`.
+    /// lists, not tracks, by its index in `streams`, in that order.
     pub covers: Vec<(usize, CoverPlace)>,
     /// The others, which `streams` lacks: those over the reader's limits,
     /// those without a JPEG or PNG header and BMP pictures.
@@ -484,6 +490,9 @@ pub struct CoverPlace {
     pub size: u64,
     /// Whether the file holds it as it is, not in a compressed movie box.
     pub in_file: bool,
+    /// Whether the reader lists it by itself, not only [`list_all_covers`],
+    /// and the command selects a cover among those.
+    pub listed: bool,
     /// Whether its JPEG or PNG header could be read.
     pub readable: bool,
     /// Whether it is a PNG in the sRGB colour space.

@@ -1494,12 +1494,31 @@ cover picture out and `-map 0 -c:v libx264 -c:v:1 copy -c:a copy` keeps it
 unchanged, as `ffmpeg` does (black box, also with `-c:a libopus` or `aac`). A
 command that would encode a cover picture (`-map 0 -c:v libx264`) is
 refused (`encoding a cover picture`): `ffmpeg` fails on it, exit status
-234, and writes nothing. The clip, segment and M4A jobs carry no cover
-picture: their selection rules refuse one by name (`one video and one
-audio stream`, `an M4A output of other than one audio stream`). Of several
+234, and writes nothing. An M4A copy keeps the selected cover pictures of its
+source too (`Job::ExtractAudio::covers`), and goes to `ffmpeg` when a metadata
+box of the movie or the track cannot be copied beside a picture that
+`ffprobe` lists (`KeptCovers::all_metadata`): the movie box is compressed, it has
+more than 64 `udta` and `meta` boxes, they hold over 16 MiB besides their
+pictures, or a box in them states a size that its parent has no room for. The clip and segment jobs carry
+none: their selection rules refuse one by name (`one video and one audio
+stream`). Of several
 cover pictures without a video track, the default selection takes the first,
 whatever their sizes (black box). A copy into Matroska writes a selected
 cover picture as a video track ([`mkv-write.md`](mkv-write.md)).
+
+The ISO reader leaves out pictures over 1 MiB (`Limits::max_box_bytes`) and
+those without a JPEG or PNG header, so `coreav ffprobe` does not list them.
+For MP4 and M4A output `list_mp4_covers` lists them too, and they are selected
+like the others. `SelectedCovers` finds the pictures that a command selects once,
+from its own maps and all of its inputs, and says for every kind of job which
+ones the output lacks. A command that has no native job with them, such as a cut or
+an audio encode, runs as if they were not there. An MP4 or M4A output holds up
+to 16 MiB of pictures in the file's order; the bytes are not read for it, so a
+picture without a header is kept as well. For a selected picture that the output
+lacks, a warning on standard error gives the reason, for up to five of them: it is past the limit, a cut, a
+join or an audio encode keeps none, `-map_metadata -1` leaves it out of an M4A copy, an M4A copy would encode it
+(`-c:a copy` alone), the metadata around it cannot be copied, or
+it is in another input than the first, whose metadata the output has.
 
 Ordinary single-input ISO copy rebuilds media durations from copied samples and track durations from validated edits or media, rather than keeping conflicting declared header overrides. Simple edits that cut the copied presentation refuse before output; AAC may retain a partial final sample. Edits extending beyond the complete end's movie-tick ceiling refuse unless they are AAC edits that can be shortened to an exactly representable end. Native `coreav remux` retains its separate default preservation policy. This changes neither sample selection nor source packet clocks; see [the copied-header plan](copy-header-durations.md).
 
