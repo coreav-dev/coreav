@@ -445,9 +445,11 @@ the guarantee without need.
     names, no temporary file left), and probing from several threads.
   - `conftest.py` ends a run that hangs for two minutes in a test, before the
     first or after the last: it prints every thread's stack to standard error
-    and exits. `pytest -v` prints each test's name before it starts, so the
-    last name in the log is that of the test. The step ends after 10 minutes,
-    well before its job, so that the log is kept when the installation hangs.
+    and exits. `pytest -v` prints each test's name before it starts, so when a
+    test hangs, the last name in the log is its own. When the run hangs after
+    the last test, for example on a thread that an earlier one left behind,
+    only the stacks show where. The step ends after 10 minutes, well before
+    its job, so that the log is kept when the installation hangs.
 - What runs when, to keep Actions minutes down:
   - pushes to `main` that change the crates, the Rust build inputs or the
     workflow, and ready pull requests that change those, the fixture
