@@ -2965,6 +2965,25 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn an_image_that_waits_for_the_output_takes_the_place_of_another() {
+        let args = "-i input.mp4 -f rawvideo -pix_fmt rgb24 -";
+        running(args, VideoEncoder::Rawvideo, 0, |run| {
+            run.images = InOrder::new(Image::encoded, 2, u64::MAX);
+            let mut output = Output::new(run.command, &Arc::default());
+            output.continuous = Some(to_reader(SlowReader(Duration::from_millis(50))));
+            run.output = writer(output, true, true);
+            for pts in 0..8 {
+                run.last = Some(Last::Decoded(picture(pts, PixelFormat::Rgb24)));
+                assert!(run.write_last(1).is_ok());
+                assert!(!run.images.full(1) || run.output.has_room(), "{pts}");
+            }
+            assert!(run.write_images(true).is_ok());
+            assert_eq!(run.output.output().unwrap().count, 8);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn images_get_the_threads_asked_for() {
         let threads = |args: &str, encoder| {
             let args: Vec<_> = args.split_whitespace().map(str::to_owned).collect();
