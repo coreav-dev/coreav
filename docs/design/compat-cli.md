@@ -2056,7 +2056,11 @@ stream oracle checks. The other fields include:
   the two scales of the track's matrix times the movie's where they differ
   by more than a hundredth (`N/A` when their lengths are not whole numbers,
   where FFmpeg gives a ratio near them), else the track header's size in whole pixels
-  where it differs from the picture, else the stream's VUI. Configured AV1 defaults to square
+  where it differs from the picture, else the stream's VUI. A header width
+  or height of exactly 0 leaves out both the scales and the size. FFmpeg
+  also leaves out the scales when one of them is 256 or more, and can leave
+  out a header size of 32,768 pixels or more, where CoreAV states the
+  ratio. Configured AV1 defaults to square
   pixels when none of those signals supplies a ratio; see
   [ISO AV1 aspect ratios](ffprobe-aspect-ratio.md). In Matroska, the display
   size, else the stream's VUI: an unknown display unit (RFC 9559

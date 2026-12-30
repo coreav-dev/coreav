@@ -2848,13 +2848,17 @@ pub fn disposition(default: bool) -> Entries {
 /// across and down differ by more than a hundredth gives their ratio, however
 /// it turns the picture. With any other matrix, the size over the picture's
 /// size does: a 640×240 header over a 320×240 picture is 2:1, a 400×300 one
-/// 1:1, and the picture's own size none. Only whole pixels of it count.
+/// 1:1, and the picture's own size none. Only whole pixels of it count. A
+/// width or height of exactly 0 in the header rules out the matrix's scales too.
 fn header_aspect(
     size: (u32, u32),
     matrix: &[i32; 9],
     w: Option<u32>,
     h: Option<u32>,
 ) -> Option<(u32, u32)> {
+    if size.0 == 0 || size.1 == 0 {
+        return None;
+    }
     let square = |v: i32| u64::from(v.unsigned_abs()).pow(2);
     let [a, b, _, c, d, ..] = matrix.map(square);
     let (across, down) = ((a + c).isqrt(), (b + d).isqrt());
@@ -5874,11 +5878,11 @@ mod tests {
     #[test]
     fn the_scales_of_a_matrix_give_the_pixel_shape() {
         const ONE: i32 = 0x1_0000;
-        let shape = |size: (u32, u32), [a, b, c, d]: [i32; 4]| {
+        let fixed = |size: (u32, u32), [a, b, c, d]: [i32; 4]| {
             let matrix = [a, b, 0, c, d, 0, 0, 0, 0x4000_0000];
-            let size = (size.0 << 16, size.1 << 16);
             header_aspect(size, &matrix, Some(64), Some(48))
         };
+        let shape = |size: (u32, u32), matrix| fixed((size.0 << 16, size.1 << 16), matrix);
         for (size, matrix, expected) in [
             ((64, 48), [ONE, 0, 0, ONE], None),
             ((64, 48), [2 * ONE, 0, 0, 2 * ONE], None),
@@ -5892,9 +5896,14 @@ mod tests {
             ((80, 48), [0; 4], Some((5, 4))),
             ((400, 300), [ONE, 0, 0, ONE], Some((1, 1))),
             ((0, 48), [ONE, 0, 0, ONE], None),
+            ((0, 0), [2 * ONE, 0, 0, ONE], None),
+            ((0, 48), [2 * ONE, 0, 0, ONE], None),
+            ((64, 0), [0, 2 * ONE, -ONE, 0], None),
         ] {
             assert_eq!(shape(size, matrix), expected, "{size:?} {matrix:?}");
         }
+        assert_eq!(fixed((1, 1), [2 * ONE, 0, 0, ONE]), Some((2, 1)));
+        assert_eq!(fixed((1, 1), [ONE, 0, 0, ONE]), None);
     }
 
     #[test]
