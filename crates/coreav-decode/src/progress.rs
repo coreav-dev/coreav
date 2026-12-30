@@ -14,6 +14,10 @@ const TICK: Duration = Duration::from_millis(100);
 const LONGEST_TICK: Duration = Duration::from_secs(1);
 
 /// The time since a step of the output last finished something.
+///
+/// One clock is for steps that wait one at a time: waits that two threads leave
+/// out at once ([`Self::leave_out`]) are both taken off, so together they can
+/// give back more time than passed.
 #[derive(Clone, Debug)]
 pub struct Progress(Arc<Clock>);
 
@@ -187,6 +191,24 @@ mod tests {
         let idle = progress.patience() - progress.left();
         let worked = started.elapsed() - waited;
         assert!(idle <= worked, "{idle:?} of {worked:?}");
+    }
+
+    #[test]
+    fn each_look_sees_the_time_until_now() {
+        for _ in 0..5 {
+            let progress = Progress::new(Duration::from_secs(60)).unwrap();
+            let started = Instant::now();
+            std::thread::sleep(Duration::from_millis(30));
+            let worked = started.elapsed();
+            let idle = progress.patience() - progress.left();
+            assert!(idle >= worked, "{idle:?} of {worked:?}");
+            std::thread::sleep(Duration::from_millis(30));
+            let moved = Instant::now();
+            progress.moved();
+            std::thread::sleep(Duration::from_millis(150));
+            let idle = progress.patience() - progress.left();
+            assert!(idle <= moved.elapsed(), "{idle:?} of {:?}", moved.elapsed());
+        }
     }
 
     #[test]

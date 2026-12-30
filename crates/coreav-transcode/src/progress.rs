@@ -300,8 +300,8 @@ mod tests {
 
     #[test]
     fn time_without_progress_counts_by_itself_and_a_deadline_stays() {
-        let limit = TimeLimit::Progress(Progress::new(Duration::from_millis(300)).unwrap());
         let started = Instant::now();
+        let limit = TimeLimit::Progress(Progress::new(Duration::from_millis(300)).unwrap());
         while !limit.reached() {
             assert!(started.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(10));
