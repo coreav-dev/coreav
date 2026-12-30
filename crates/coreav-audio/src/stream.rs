@@ -1672,6 +1672,7 @@ impl<'scope> Stream<'scope> {
             timeline: Timeline {
                 start: out.media_start.unwrap_or(out.written),
                 silence: out.silence,
+                pre_skip: 0,
             },
             warnings: out.warnings,
         })

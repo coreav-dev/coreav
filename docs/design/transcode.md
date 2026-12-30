@@ -734,9 +734,12 @@ the encode does not take is refused before the video encoder starts:
    Matroska's `CodecDelay` and `DiscardPadding`; leading empty edits are
    silence) and resamples to 48 kHz 32-bit float
    (`docs/design/audio-decode.md`, "Resampling and downmixing"). Sample 0
-   is presentation time 0 of an MP4 stream; a Matroska stream's sample 0
-   is its first frame's presentation time on the segment's timeline
-   (`coreav_mkv::Packet::pts_ns`) plus the `CodecDelay` the decoder drops
+   is presentation time 0 of an MP4 stream, except that Opus without an edit
+   list, as Chrome records it, starts after the pre-skip the decoder drops
+   (80 ms in its files): the output starts that much later, as with
+   `ffmpeg`, or with that much silence after a seek or under a limit. A
+   Matroska stream's sample 0 is its first frame's presentation time on the
+   segment's timeline (`coreav_mkv::Packet::pts_ns`) plus the `CodecDelay` the decoder drops
    (the first block's timestamp, for a block that is not laced), which the edit
    list keeps as an empty edit (below), where the remux presents a copied
    frame of it ([`mkv-remux.md`](mkv-remux.md), "Edit lists"); a Matroska

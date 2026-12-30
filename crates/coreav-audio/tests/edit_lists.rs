@@ -310,6 +310,40 @@ fn opus_edits_own_presentation_and_missing_edits_keep_legacy_preskip() {
     assert_eq!(length(Some(&[(180, 100)])), 8640);
 }
 
+/// The pre-skip left out without an edit list is counted, or written as
+/// silence, in the output's samples.
+#[test]
+fn opus_without_an_edit_list_tells_its_preskip() {
+    let edit: &[(u64, i64)] = &[(180, 312)];
+    let ignored: &[(u64, i64)] = &[(180, 312), (180, 312)];
+    for (edits, pre_skip, left_out) in [
+        (None, 3840, 3840),
+        (None, 0, 0),
+        (Some(edit), 3840, 0),
+        (Some(ignored), 3840, 3840),
+    ] {
+        let file = opus_mp4(10, edits, pre_skip);
+        for (sample_rate, scale) in [(None, 1), (Some(24_000), 2)] {
+            let run = |silent_pre_skip| {
+                let options = Options {
+                    sample_rate,
+                    silent_pre_skip,
+                    ..Options::default()
+                };
+                let limits = Limits::default();
+                let mut sink = Keep::default();
+                decode(SliceSource::new(&file), &options, &limits, &mut sink).unwrap()
+            };
+            let (dropped, silent) = (run(false), run(true));
+            assert_eq!(dropped.timeline.pre_skip, left_out / scale);
+            assert_eq!(dropped.timeline.start, 0);
+            assert_eq!(silent.timeline.pre_skip, left_out / scale);
+            assert_eq!(silent.timeline.start, left_out / scale);
+            assert_eq!(silent.samples, dropped.samples + left_out / scale);
+        }
+    }
+}
+
 #[test]
 fn informative_opus_preskip_cannot_shorten_a_finite_edit() {
     for format in [SampleFormat::S16, SampleFormat::F32] {

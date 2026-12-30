@@ -1588,6 +1588,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         channels: args.channels,
         unscaled_mix: false,
         skip_leading_silence: false,
+        silent_pre_skip: false,
         trim_last_packet: false,
         strict: false,
         gaps: coreav_audio::Gaps::Join,

@@ -653,6 +653,104 @@ fn a_subtitle_less_than_a_second_ahead_sets_the_files_start() {
     }
 }
 
+/// When the audio first passes half of full scale, in samples at 48 kHz from
+/// the start of `file`'s timeline.
+fn onset(dir: &Path, file: &str) -> usize {
+    let filter = "aresample=async=1:first_pts=0,aresample=48000";
+    let decoded = ffmpeg(
+        dir,
+        &[
+            "-copyts", "-i", file, "-map", "0:a", "-af", filter, "-ac", "1", "-f", "s16le", "-",
+        ],
+    );
+    let loud = |s: &[u8]| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 1 << 14;
+    decoded.chunks_exact(2).position(loud).unwrap()
+}
+
+/// Without an edit list the media keeps its times (ISO/IEC 14496-12 8.6.5):
+/// leaving out Opus's pre-skip does not bring the rest forward.
+#[test]
+fn opus_without_an_edit_list_keeps_its_time() {
+    let fixture = fixture("pre-skip");
+    let dir = &fixture.0;
+    let video = "testsrc2=size=64x48:rate=25:duration=3";
+    let audio = "aevalsrc='gte(t,1.5)*0.9*sin(6000*t)':s=48000:d=3";
+    ffmpeg(
+        dir,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            video,
+            "-f",
+            "lavfi",
+            "-i",
+            audio,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "0",
+            "-c:a",
+            "libopus",
+            "-bsf:a",
+            "setts=ts=TS+312",
+            "-use_editlist",
+            "0",
+            "312.mp4",
+        ],
+    );
+    let mut bytes = std::fs::read(dir.join("312.mp4")).unwrap();
+    let dops = bytes.windows(4).position(|kind| kind == b"dOps").unwrap();
+    assert_eq!(bytes[dops + 6..dops + 8], 312u16.to_be_bytes());
+    bytes[dops + 6..dops + 8].copy_from_slice(&3840u16.to_be_bytes());
+    std::fs::write(dir.join("3840.mp4"), bytes).unwrap();
+    let encodes: &[(&[&str], f64, &str)] = &[
+        (&["-c:v", "copy", "-c:a", "aac"], 0.0, "mp4"),
+        (&["-c:v", "libx264", "-c:a", "aac"], 0.0, "mp4"),
+        (
+            &["-ss", "0.04", "-c:v", "libx264", "-c:a", "aac"],
+            0.04,
+            "mp4",
+        ),
+        (
+            &["-ss", "1", "-t", "1", "-c:v", "libx264", "-c:a", "aac"],
+            1.0,
+            "mp4",
+        ),
+        (&["-c:v", "libx264", "-c:a", "libmp3lame"], 0.0, "mp4"),
+        (
+            &["-t", "2", "-c:v", "libx264", "-c:a", "libmp3lame"],
+            0.0,
+            "mp4",
+        ),
+        (&["-vn", "-c:a", "aac", "-map_metadata", "-1"], 0.0, "m4a"),
+        #[cfg(feature = "libopus")]
+        (&["-c:v", "libx264", "-c:a", "libopus"], 0.0, "mkv"),
+        #[cfg(feature = "libopus")]
+        (&["-vn", "-c:a", "libopus"], 0.0, "webm"),
+        #[cfg(feature = "libopus")]
+        (&["-vn", "-c:a", "libopus"], 0.0, "opus"),
+    ];
+    for source in ["312.mp4", "3840.mp4"] {
+        for &(options, seek, output) in encodes {
+            let case = format!("{source} {options:?} {output}");
+            let (mine, theirs) = (format!("mine.{output}"), format!("theirs.{output}"));
+            let command = [&["-i", source][..], options].concat();
+            let result = native(dir, &[&command[..], &[&mine]].concat());
+            assert!(result.status.success(), "{case}: {result:?}");
+            ffmpeg(dir, &[&command[..], &[&theirs]].concat());
+            let (mine, theirs) = (onset(dir, &mine), onset(dir, &theirs));
+            // Matroska rounds a start to 48 samples.
+            assert!(mine.abs_diff(theirs) <= 64, "{case}: {mine}, {theirs}");
+            // The encoder's 312 samples come before the source's first one.
+            let place = ((1.5 - seek) * 48_000.0) as usize + 312;
+            assert!(mine.abs_diff(place) <= 128, "{case}: {mine}, {place}");
+        }
+    }
+}
+
 #[test]
 fn encoded_outputs_place_late_audio_after_the_files_start() {
     let fixture = fixture("encoded");

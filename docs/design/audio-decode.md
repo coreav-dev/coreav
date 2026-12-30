@@ -280,7 +280,10 @@ video presentation times those commands give.
   `dOps.PreSkip` informative for this purpose; it cannot clamp that
   window's beginning or shorten its duration. Without a supported edit,
   the existing legacy behavior drops PreSkip, with an ignored-edit
-  warning for unsupported lists. This is not a claim that such files
+  warning for unsupported lists. The media keeps its times without an edit
+  list (ISO/IEC 14496-12 8.6.5), so the first sample written then comes
+  PreSkip after the start: `timeline.pre_skip` states that distance, and
+  `silent_pre_skip` writes it as silence. This is not a claim that such files
   satisfy the mapping's required edit-list structure. See
   [Opus MP4 presentation](opus-mp4-presentation.md).
 - **Apple's gapless item**: Apple's encoders can state the priming and the
