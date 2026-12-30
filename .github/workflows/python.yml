@@ -165,6 +165,7 @@ jobs:
             3.9
             3.13
       - name: Test the wheel against the coreav binary
+        timeout-minutes: 10
         env:
           COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
           COREAV_CLI: ${{ github.workspace }}/target/release/coreav
@@ -175,7 +176,7 @@ jobs:
           for python in python3.9 python3.13; do
             "$python" -m venv "$RUNNER_TEMP/venv-$python"
             "$RUNNER_TEMP/venv-$python/bin/pip" install --quiet dist/*.whl pytest
-            (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv-$python/bin/python" -m pytest -q -p no:cacheprovider \
+            (cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv-$python/bin/python" -m pytest -v -p no:cacheprovider \
               "$GITHUB_WORKSPACE/crates/coreav-py/tests")
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -218,12 +219,13 @@ jobs:
         with:
           platforms: arm64
       - name: Test the wheel on arm64 (emulated)
+        timeout-minutes: 10
         run: |
           docker run --rm --platform linux/arm64 \
             -v "$GITHUB_WORKSPACE:/src:ro" -v "$RUNNER_TEMP/coreav-fixtures:/fixtures:ro" \
             -e COREAV_FIXTURES=/fixtures -e PYTHONDONTWRITEBYTECODE=1 \
             python:3.12-slim@sha256:16bf2b5c59a08523519d3c8589deca849285dee1d62a3653e124c3dba340f15e \
-            sh -euc 'pip install --quiet /src/dist/*.whl pytest && cd /tmp && python -m pytest -q -p no:cacheprovider /src/crates/coreav-py/tests'
+            sh -euc 'pip install --quiet /src/dist/*.whl pytest && cd /tmp && python -m pytest -v -p no:cacheprovider /src/crates/coreav-py/tests'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-linux-arm64
@@ -265,6 +267,7 @@ jobs:
           name: fixtures
           path: ${{ runner.temp }}/coreav-fixtures
       - name: Test the wheel
+        timeout-minutes: 10
         env:
           COREAV_FIXTURES: ${{ runner.temp }}/coreav-fixtures
           PYTHONDONTWRITEBYTECODE: '1'
@@ -272,7 +275,7 @@ jobs:
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet dist/*.whl pytest
-          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider \
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/venv/bin/python" -m pytest -v -p no:cacheprovider \
             "$GITHUB_WORKSPACE/crates/coreav-py/tests"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
