@@ -47,6 +47,9 @@ pub(super) struct Writer<O, T, E> {
     waited: Duration,
 }
 
+/// What the thread runs.
+type Run = Box<dyn FnOnce() + Send>;
+
 struct Shared<O, T, E> {
     state: Mutex<State<O, T, E>>,
     changed: Condvar,
@@ -291,7 +294,7 @@ impl<O: Send + 'static, T: Send + 'static, E: Send + 'static> Writer<O, T, E> {
 
     /// Starts the thread, which takes the output, or leaves all as it is when
     /// `spawn` can't start one.
-    fn start(&mut self, spawn: fn(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>) {
+    fn start(&mut self, spawn: fn(Run) -> std::io::Result<JoinHandle<()>>) {
         self.apart = false;
         self.shared.lock().output = self.output.take();
         let (work, shared) = (self.work, Arc::clone(&self.shared));
@@ -506,10 +509,26 @@ mod tests {
     }
 
     #[test]
+    fn settling_counts_the_time_of_a_write_that_still_runs() {
+        let (mut writer, began, go) = slow(true);
+        assert_eq!(writer.give(1, 10), Ok(()));
+        assert_eq!(began.recv(), Ok(1));
+        let wait = Duration::from_millis(100);
+        let reader = thread::spawn(move || {
+            thread::sleep(wait);
+            go.send(()).unwrap();
+        });
+        assert_eq!(writer.settle(), Ok(()));
+        assert!(writer.waited() > wait / 2);
+        reader.join().unwrap();
+    }
+
+    #[test]
     fn without_a_thread_the_caller_writes() {
         let (mut writer, _began, go) = slow(true);
         (0..2).for_each(|_| go.send(()).unwrap());
         writer.start(|_| Err(std::io::ErrorKind::WouldBlock.into()));
+        assert!(writer.output().is_some());
         for n in [1, 2] {
             assert_eq!(writer.give(n, 10), Ok(()));
         }
