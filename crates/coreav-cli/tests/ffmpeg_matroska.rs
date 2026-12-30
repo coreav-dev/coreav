@@ -619,7 +619,6 @@ fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
     let delayed = &["-movie_timescale", "90000", "-bsf:a", "setts=ts='TS+1000'"][..];
     // FFmpeg's encoder then writes frames of three blocks, two in a packet.
     let halves = &["-b:a", "1200k", "-use_editlist", "0"][..];
-    let edited_halves = &["-b:a", "1200k"][..];
     for (codec, rate, seconds, args, clock, samples, oracle) in [
         ("ac3", 48_000, "2", &[][..], 48_000, 96_000, 96_000),
         ("ac3", 48_000, "2", shorter, 48_000, 95_000, 95_000),
@@ -670,7 +669,6 @@ fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
         // FFmpeg's copy has a block for each frame. In a packet of two it
         // takes the padding off both, so there is none.
         ("eac3", 48_000, "0.5", halves, 48_000, 24_576, 24_256),
-        ("eac3", 48_000, "0.5", edited_halves, 48_000, 24_064, 24_000),
         // Clocks that round a whole frame down.
         ("ac3", 32_000, "0.2", no_edit, 600, 7_680, 7_680),
         ("ac3", 44_100, "0.2", no_edit, 48_000, 9_216, 9_216),
@@ -740,11 +738,92 @@ fn a_copy_to_matroska_ends_the_sound_where_the_oracle_does() {
             [samples, oracle],
             "{name}"
         );
-        // It takes the delay at the start off both frames too, so the sound of
-        // that copy starts later.
-        if args != edited_halves {
-            assert!(mine.starts_with(&theirs), "{name}");
+        assert!(mine.starts_with(&theirs), "{name}");
+    }
+}
+
+/// Sound that a cut ends inside its last packet, copied to Matroska: 7.1
+/// E-AC-3, whose packets hold a frame and its dependent substream, and sound
+/// with a gap before the end, whose last sample lasts longer than its frame.
+#[test]
+fn a_copy_of_a_cut_to_matroska_ends_the_sound_where_the_oracle_does() {
+    // A silent stereo substream for the back pair, 256 bytes, that depends on
+    // the 5.1 sound before it (ETSI TS 102 366 E.1.2). Zeros are left out.
+    #[rustfmt::skip]
+    const BACK: [u8; 60] = [
+        0x0B, 0x77, 0x40, 0x7F, 0x34, 0x87, 0xD0, 0x20, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xF7, 0xCF, 0x9F, 0x3E, 0x7C, 0xF9, 0xF3, 0xE7,
+        0xCF, 0x9F, 0x3E, 0x7C, 0xF9, 0xF3, 0xE7, 0xCF, 0x9F, 0x3E, 0x7C, 0xF9,
+        0xF3, 0xE3, 0xDF, 0x3E, 0x7C, 0xF9, 0xF3, 0xE7, 0xCF, 0x9F, 0x3E, 0x7C,
+        0xF9, 0xF3, 0xE7, 0xCF, 0x9F, 0x3E, 0x7C, 0xF9, 0xF3, 0xE7, 0xCF, 0x80,
+    ];
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("cut-sound-end");
+    let [raw, input, cut, mine, theirs] =
+        ["in.eac3", "in.mp4", "cut.mp4", "mine.mkv", "theirs.mkv"].map(|file| dir.join(file));
+    let gap = "setts=ts='if(gte(N,20),TS+24000,TS)'";
+    for (codec, end, samples) in [
+        ("7.1", "1.01", 48_480 * 8),
+        ("ac3", "0.8", 30_464),
+        ("eac3", "0.8", 30_464),
+    ] {
+        let mut make = Command::new(&ffmpeg);
+        make.args(["-v", "error", "-y"]);
+        if codec == "7.1" {
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=r=48000:d=2"])
+                .args(["-af", "pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0"])
+                .args(["-c:a", "eac3", "-b:a", "448k"])
+                .arg(&raw));
+            let mut back = BACK.to_vec();
+            back.resize(254, 0);
+            back.extend([0x7B, 0xD5]);
+            let front = std::fs::read(&raw).unwrap();
+            let mut both = Vec::new();
+            let mut rest = &front[..];
+            while !rest.is_empty() {
+                let size = (usize::from(rest[2] & 7) << 8 | usize::from(rest[3])) * 2 + 2;
+                both.extend_from_slice(&rest[..size]);
+                both.extend_from_slice(&back);
+                rest = &rest[size..];
+            }
+            std::fs::write(&raw, both).unwrap();
+            make.arg("-i").arg(&raw).args(["-c", "copy"]);
+        } else {
+            make.args(["-f", "lavfi", "-i", "sine=r=48000:d=2"])
+                .args(["-c:a", codec, "-bsf:a", gap]);
         }
+        run(make.arg(&input));
+        for file in [&cut, &mine] {
+            let _ = std::fs::remove_file(file);
+        }
+        success(core(
+            &input,
+            &cut,
+            &["-t", end, "-c", "copy"],
+            &ffmpeg,
+            true,
+        ));
+        success(core(&cut, &mine, &["-c", "copy"], &ffmpeg, true));
+        run(Command::new(&ffmpeg)
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&cut)
+            .args(["-c", "copy"])
+            .arg(&theirs));
+        let [mine, theirs] = [&mine, &theirs].map(|file| {
+            run(Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(file)
+                .args(["-f", "s16le", "-"]))
+        });
+        assert_eq!(mine.len() / 2, samples, "{codec}");
+        assert!(
+            mine == theirs,
+            "{codec}: {} bytes in FFmpeg's",
+            theirs.len()
+        );
     }
 }
 

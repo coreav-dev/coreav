@@ -350,37 +350,31 @@ pub(super) fn isobmff<S: Source>(
         // lasts.
         let whole = movie.has_fragments()
             || matches!(d.codec, Codec::Eac3 | Codec::Mp3) && track.packets.len() == 1;
-        if let Some(stored) = track.packets.last_mut() {
+        if let Some(stored) = track.packets.last_mut().filter(|_| !whole)
+            && let Some((samples, rate)) = last_frame(d.codec, stored, source)?
+            && d.sample_rate.is_none_or(|stated| u64::from(stated) == rate)
+        {
             let scale = u64::from(t.timescale);
-            let last = last_frame(d.codec, stored, source)?;
             let packet = &mut stored.packet;
+            let duration = packet.duration_ns.unwrap_or(0);
             let padding = u64::try_from(packet.discard_padding_ns.unwrap_or(0)).unwrap_or(0);
-            let shown = packet.duration_ns.unwrap_or(0).saturating_sub(padding);
+            let shown = duration.saturating_sub(padding);
             let late = t.rounded_presentation_offset(movie.timescale).unwrap_or(0);
-            match last {
-                LastFrame::One(samples, rate)
-                    if !whole && d.sample_rate.is_none_or(|stated| u64::from(stated) == rate) =>
-                {
-                    // Both ends in the source's clock, whose rounding is no
-                    // padding. A last frame that shows less than one sample
-                    // after the late start is played whole.
-                    let full = ns_u(samples * scale / rate, scale)?;
-                    let late = u64::try_from(ns(late, scale)?).unwrap_or(0);
-                    let cut = full.saturating_sub(shown).max(padding);
-                    if cut * rate >= 500_000_000
-                        && (shown.saturating_sub(late) + 1) * rate >= 1_000_000_000
-                    {
-                        let padding = i64::try_from(cut).map_err(|_| overflow())?;
-                        packet.duration_ns = Some(ns_u(samples, rate)?);
-                        packet.discard_padding_ns = Some(padding);
-                    }
-                }
-                // FFmpeg trims the padding of a packet from each of its frames.
-                // Without padding a duration must not round to 0 ms.
-                LastFrame::Several if packet.duration_ns.is_some_and(|d| d >= 500_000) => {
-                    packet.discard_padding_ns = None;
-                }
-                _ => {}
+            let late = u64::try_from(ns(late, scale)?).unwrap_or(0);
+            // Both ends in the source's clock, whose rounding is no padding.
+            // A sample that lasts over a tick longer than its frame has a gap
+            // after it. A last frame that shows less than one sample after the
+            // late start is played whole.
+            let coded = ns_u(samples, rate)?;
+            let full = ns_u(samples * scale / rate, scale)?;
+            let cut = full.saturating_sub(shown).max(padding).min(coded);
+            if shown < full
+                && duration <= coded.saturating_add(ns_u(1, scale)?)
+                && cut * rate >= 500_000_000
+                && (shown.saturating_sub(late) + 1) * rate >= 1_000_000_000
+            {
+                packet.duration_ns = Some(coded);
+                packet.discard_padding_ns = Some(i64::try_from(cut).map_err(|_| overflow())?);
             }
         }
         track.state_frame_duration(None);
@@ -389,57 +383,37 @@ pub(super) fn isobmff<S: Source>(
     Ok(tracks)
 }
 
-/// What the last packet of a track holds.
-#[derive(Debug, PartialEq)]
-enum LastFrame {
-    /// One frame of so many samples at a sample rate.
-    One(u64, u64),
-    /// Several frames, one after another.
-    Several,
-    Unknown,
-}
-
-/// Reads the last packet of an AC-3, E-AC-3 or MP3 track, whose frames all
-/// decode to the same length.
+/// The samples and the sample rate of the last frame of an AC-3, E-AC-3 or
+/// MP3 track, whose frames all decode to the same length. `None` for a packet
+/// that is not exactly one frame: FFmpeg trims the padding of a packet from
+/// each frame in it.
 fn last_frame<S: Source>(
     codec: Codec,
     stored: &Stored,
     source: &mut S,
-) -> Result<LastFrame, Error> {
+) -> Result<Option<(u64, u64)>, Error> {
     if !matches!(codec, Codec::Ac3 | Codec::Eac3 | Codec::Mp3) || stored.packet.size > 1 << 16 {
-        return Ok(LastFrame::Unknown);
+        return Ok(None);
     }
     let mut frame = vec![0; usize::try_from(stored.packet.size).map_err(|_| overflow())?];
     source
         .read_exact_at(stored.offset, &mut frame)
         .map_err(iso)?;
-    let (samples, rate, alone) = match codec {
-        Codec::Ac3 => match audio::dac3(&frame) {
-            Some((_, rate, Some(size))) if size <= frame.len() => {
-                (audio::AC3_FRAME.into(), rate, size == frame.len())
-            }
-            _ => return Ok(LastFrame::Unknown),
-        },
-        // Frames of fewer than six blocks and dependent substreams follow
-        // each other in a packet.
-        Codec::Eac3 => match (audio::dec3(&frame), audio::eac3_frame_size(&frame)) {
-            (Ok((_, rate)), Some(size)) => (audio::AC3_FRAME.into(), rate, size == frame.len()),
-            _ => return Ok(LastFrame::Unknown),
-        },
-        _ => match coreav_audio::mp3::Header::parse(&frame) {
-            Ok(header) if header.frame_bytes().is_some_and(|size| size <= frame.len()) => (
-                header.samples() as u64,
-                header.sample_rate,
-                header.frame_bytes() == Some(frame.len()),
-            ),
-            _ => return Ok(LastFrame::Unknown),
-        },
-    };
-    Ok(match alone {
-        true if rate > 0 => LastFrame::One(samples, rate.into()),
-        true => LastFrame::Unknown,
-        false => LastFrame::Several,
-    })
+    Ok(match codec {
+        Codec::Ac3 => audio::dac3(&frame)
+            .filter(|(_, _, size)| *size == Some(frame.len()))
+            .map(|(_, rate, _)| (audio::AC3_FRAME.into(), rate)),
+        // Frames of fewer than six blocks follow each other in a packet.
+        Codec::Eac3 => (audio::dec3(&frame).ok())
+            .filter(|_| audio::eac3_independent_frames(&frame) == 1)
+            .map(|(_, rate)| (audio::AC3_FRAME.into(), rate)),
+        _ => coreav_audio::mp3::Header::parse(&frame)
+            .ok()
+            .filter(|header| header.frame_bytes() == Some(frame.len()))
+            .map(|header| (header.samples() as u64, header.sample_rate)),
+    }
+    .map(|(samples, rate)| (samples, u64::from(rate)))
+    .filter(|(_, rate)| *rate > 0))
 }
 
 /// A cover picture as FFmpeg writes it, a track with one packet at 0.
@@ -867,27 +841,24 @@ mod tests {
             (Codec::Mp3, &mp3, 1152, 44_100),
             (Codec::Mp3, &half, 576, 22_050),
         ] {
-            assert_eq!(held(codec, frame), LastFrame::One(samples, rate));
-            assert_eq!(held(codec, &frame.repeat(2)), LastFrame::Several);
-            assert_eq!(held(codec, &frame[1..]), LastFrame::Unknown);
-            assert_eq!(held(codec, &frame[..frame.len() - 1]), LastFrame::Unknown);
-            // Larger packets are not read.
-            assert_eq!(held(codec, &sized(frame, 1 << 16)), LastFrame::Several);
-            assert_eq!(
-                held(codec, &sized(frame, (1 << 16) + 1)),
-                LastFrame::Unknown
-            );
+            assert_eq!(held(codec, frame), Some((samples, rate)));
+            assert_eq!(held(codec, &frame.repeat(2)), None);
+            assert_eq!(held(codec, &frame[1..]), None);
+            assert_eq!(held(codec, &frame[..frame.len() - 1]), None);
+            assert_eq!(held(codec, &sized(frame, (1 << 16) + 1)), None);
         }
-        assert_eq!(held(Codec::Aac, &ac3), LastFrame::Unknown);
+        assert_eq!(held(Codec::Aac, &ac3), None);
         // E-AC-3 at 48 kHz in stereo: six blocks, the same in a dependent
         // substream, and three blocks.
         let eac3 = sized(&[0x0B, 0x77, 0, 63, 0x34, 0x80], 128);
         let dependent = sized(&[0x0B, 0x77, 0x40, 63, 0x34, 0x80], 128);
         let half = sized(&[0x0B, 0x77, 0, 63, 0x24, 0x80], 128);
-        assert_eq!(held(Codec::Eac3, &eac3), LastFrame::One(1536, 48_000));
-        let both = [eac3, dependent].concat();
-        assert_eq!(held(Codec::Eac3, &both), LastFrame::Several);
-        assert_eq!(held(Codec::Eac3, &half.repeat(2)), LastFrame::Several);
-        assert_eq!(held(Codec::Eac3, &half), LastFrame::Unknown);
+        assert_eq!(held(Codec::Eac3, &eac3), Some((1536, 48_000)));
+        let both = [&eac3[..], &dependent].concat();
+        assert_eq!(held(Codec::Eac3, &both), Some((1536, 48_000)));
+        let programs = [&eac3[..], &sized(&[0x0B, 0x77, 0x08, 63, 0x34, 0x80], 128)].concat();
+        assert_eq!(held(Codec::Eac3, &programs), None);
+        assert_eq!(held(Codec::Eac3, &half.repeat(2)), None);
+        assert_eq!(held(Codec::Eac3, &half), None);
     }
 }

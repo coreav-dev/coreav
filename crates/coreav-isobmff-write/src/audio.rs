@@ -575,13 +575,18 @@ struct Eac3Header {
     bsmod: u32,
 }
 
-/// The bytes of the E-AC-3 syncframe that `sample` starts with.
-pub(crate) fn eac3_frame_size(sample: &[u8]) -> Option<usize> {
-    let mut bits = Bits {
-        data: sample,
-        at: 16,
-    };
-    eac3_header(&mut bits).map(|header| header.size)
+/// The independent E-AC-3 syncframes in `sample`. The dependent ones that
+/// follow each decode together with it (ETSI TS 102 366 E.1.3.1.1).
+pub(crate) fn eac3_independent_frames(sample: &[u8]) -> usize {
+    let (mut at, mut frames) = (0usize, 0);
+    while let Some(header) = sample
+        .get(at..)
+        .and_then(|data| eac3_header(&mut Bits { data, at: 16 }))
+    {
+        frames += usize::from(header.strmtyp != 1);
+        at = at.saturating_add(header.size);
+    }
+    frames
 }
 
 /// Reads `bsi()` (ETSI TS 102 366 E.1.2.2) up to `bsmod`, which is 0 when
