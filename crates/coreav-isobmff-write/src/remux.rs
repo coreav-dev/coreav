@@ -3054,7 +3054,12 @@ fn list<S: Source>(
         // The end of the last packet can be the encoder's padding.
         let padded = matches!(track.description.codec, Codec::Aac | Codec::Opus);
         let lower = if padded {
-            last_cts.ok_or_else(overflow)?.max(media_time)
+            let last = last_cts.ok_or_else(overflow)?;
+            if (last..end).contains(&media_time) {
+                media_time
+            } else {
+                last
+            }
         } else {
             end
         };

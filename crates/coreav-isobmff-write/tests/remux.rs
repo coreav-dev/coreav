@@ -2850,6 +2850,53 @@ fn rebuilt_durations_keep_an_opus_edit_that_ends_inside_the_last_packet() {
     }
 }
 
+/// Sound can start inside the last packet, but an edit that starts where the
+/// media ends presents nothing.
+#[test]
+fn rebuilt_durations_keep_an_aac_edit_that_starts_before_the_media_ends() {
+    // The last packet lasts from sample 50,176 to 51,200.
+    for (start, kept) in [
+        (50_176, true),
+        (50_500, true),
+        (51_200, false),
+        (51_201, false),
+    ] {
+        for segment in [1, 14] {
+            let mut track = aac(50, false);
+            track.edits = vec![(segment, start, 0x10000)];
+            let copied = remux(
+                &build(&file(vec![track])),
+                &RemuxOptions {
+                    rebuild_durations: true,
+                    ..RemuxOptions::default()
+                },
+            );
+            if kept {
+                let (_, output) = copied.unwrap();
+                let written = probe(
+                    SliceSource::new(&output),
+                    &Limits::default(),
+                    &Allowlist::default(),
+                )
+                .unwrap();
+                assert_eq!(
+                    written.tracks[0].edit_list,
+                    EditList::Simple {
+                        empty: 0,
+                        media_time: start.into(),
+                        segment: segment.into(),
+                    }
+                );
+            } else {
+                assert!(
+                    matches!(copied, Err(ExtractError::Source(Error::Unsupported { .. }))),
+                    "{start} {segment}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn fragmented_sources_are_flattened() {
     for edit in [None, Some((0, 1024)), Some((80, 1024))] {
