@@ -223,6 +223,8 @@ MP4 and MOV video whose frames are not evenly spaced, such as many phone recordi
 
 When it encodes the video of an MP4 file with libx264 to MP4, `coreav ffmpeg` takes `-ss` before or after `-i`, and ends the output with `-t`, before or after `-i`, or an output `-frames:v`.
 
+When the colour matrix or range changes within the video, as in files joined without encoding, a libx264 encode converts the later frames to the first matrix and range, as FFmpeg does. The output states them.
+
 ```sh
 coreav ffmpeg -ss 10 -i input.mp4 -t 5 output.mp4
 coreav ffmpeg -i input.mp4 -ss 10 -frames:v 1 frame.mp4

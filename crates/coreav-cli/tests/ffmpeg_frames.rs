@@ -5072,6 +5072,154 @@ fn raw_frames_follow_the_matrix_that_ffmpeg_opens_h264_with() {
     }
 }
 
+/// An encode has one matrix and range too: FFmpeg converts every frame to those
+/// of the first one it decodes, and the output states them. `-ss` after `-i`
+/// leaves frames out that count, and one before `-i` starts anew. FFmpeg is the
+/// decoder of 4:4:4.
+#[test]
+fn encodes_follow_the_first_matrix_and_range_whichever_decoder_runs() {
+    let Some(f) = fixture("encode-colours") else {
+        return;
+    };
+    encodes_follow_the_first_colours(&f, "yuv420p");
+    if cfg!(feature = "ffmpeg-fallback") {
+        encodes_follow_the_first_colours(&f, "yuv444p");
+    }
+}
+
+fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
+    let part = |name: &str, colour: &str, more: &[&str]| {
+        let source = format!("testsrc2=size=64x48:rate=10:duration=1,setparams={colour}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", format, "-c:v", "libx264", "-bf", "0"])
+                .args(["-g", "5", "-threads", "1"])
+                .args(more)
+                .arg(f.dir.join(name)),
+        );
+    };
+    let of = |matrix: &str, range: &str| {
+        format!("range={range}:colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}")
+    };
+    part("a.mkv", &of("bt709", "tv"), &[]);
+    part("b.mkv", &of("smpte170m", "tv"), &[]);
+    part("c.mkv", &of("smpte170m", "pc"), &["-color_range", "pc"]);
+    let unknown = "range=unknown:colorspace=unknown";
+    part("d.mkv", unknown, &[]);
+    part(
+        "full.mkv",
+        "range=pc:colorspace=unknown",
+        &["-color_range", "pc"],
+    );
+    part("short.mkv", unknown, &["-frames:v", "2"]);
+    // Its parameter set allows B-frames, but the two pictures leave no room.
+    let reordering = ["-frames:v", "2", "-g", "2", "-bf", "2"];
+    part("reordering.mkv", unknown, &reordering);
+    let run = |program: &mut Command, input: &Path, before: &[&str], after: &[&str], out: &str| {
+        checked(
+            program
+                .args(["-v", "error", "-y"])
+                .args(before)
+                .arg("-i")
+                .arg(input)
+                .args(after)
+                .args(["-c:v", "libx264", "-crf", "1"])
+                .arg(f.dir.join(out))
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                .env("COREAV_X264", f.dir.join("no-x264-program"))
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+    };
+    let colours = |name: &str| {
+        let entries = "stream=color_range,color_space,color_primaries,color_transfer";
+        let listed = checked(
+            Command::new(f.oracle.ffprobe())
+                .args(["-v", "error", "-of", "default=nk=1:nw=1"])
+                .args(["-show_entries", entries])
+                .arg(f.dir.join(name)),
+        );
+        String::from_utf8(listed).unwrap().replace('\n', " ")
+    };
+    // The samples as the output holds them, whatever it states.
+    let samples = |name: &str| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(f.dir.join(name))
+                .args(["-vf", "setparams=range=tv:colorspace=bt709"])
+                .args(["-f", "rawvideo", "-"]),
+        )
+    };
+    let (early, late) = (["-ss", "0.5"], ["-ss", "1.3"]);
+    let unstated = "unknown unknown unknown unknown";
+    // FFmpeg opens a file that isn't indexed with a matrix from its first
+    // packets, but not where pictures may be reordered.
+    // The parts, the options before and after the input, and what is stated.
+    type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], &'a str);
+    let cases: [Case<'_>; 16] = [
+        (&["a", "b"], &[], &[], "tv bt709 bt709 bt709"),
+        (&["b", "a"], &[], &[], "tv smpte170m smpte170m smpte170m"),
+        (&["a", "c"], &[], &[], "tv bt709 bt709 bt709"),
+        (&["a", "b", "a"], &[], &[], "tv bt709 bt709 bt709"),
+        (&["d", "a"], &[], &[], unstated),
+        (&["d", "c"], &[], &[], unstated),
+        (&["short", "a"], &[], &[], "tv bt709 bt709 bt709"),
+        (&["reordering", "a"], &[], &[], unstated),
+        (&["a", "b"], &early, &[], "tv bt709 bt709 bt709"),
+        (&["a", "b"], &late, &[], "tv smpte170m smpte170m smpte170m"),
+        (&["a", "c"], &late, &[], "pc smpte170m smpte170m smpte170m"),
+        (&["a", "b"], &[], &early, "tv bt709 bt709 bt709"),
+        (
+            &["full", "a", "full", "b"],
+            &[],
+            &["-ss", "2.3"],
+            "pc bt709 bt709 bt709",
+        ),
+        (&["a", "b"], &[], &late, "tv bt709 smpte170m smpte170m"),
+        (&["d", "c", "d"], &["-ss", "2.3"], &[], unstated),
+        (&["a", "b", "a"], &[], &late, "tv bt709 smpte170m smpte170m"),
+    ];
+    for (parts, before, after, expected) in cases {
+        let label = format!("{format} {parts:?} {before:?} {after:?}");
+        let list: String = (parts.iter())
+            .map(|part| format!("file '{part}.mkv'\n"))
+            .collect();
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        let indexed = !matches!(parts, ["short" | "reordering", ..]);
+        let extension = if indexed { "mp4" } else { "mkv" };
+        let input = f.dir.join(format!("{}.{extension}", parts.concat()));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "concat", "-i"])
+                .arg(f.dir.join("list"))
+                .args(["-c", "copy"])
+                .arg(&input),
+        );
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        run(own.arg("ffmpeg"), &input, before, after, "ours.mp4");
+        let mut pinned = Command::new(f.oracle.ffmpeg());
+        run(&mut pinned, &input, before, after, "theirs.mp4");
+        assert_eq!(colours("theirs.mp4").trim(), expected, "{label}: FFmpeg");
+        assert_eq!(colours("ours.mp4").trim(), expected, "{label}");
+        let (ours, theirs) = (samples("ours.mp4"), samples("theirs.mp4"));
+        assert_eq!(ours.len(), theirs.len(), "{label}");
+        let frame = 64 * 48 * if format == "yuv444p" { 6 } else { 3 } / 2;
+        // FFmpeg as the decoder converts these frames itself.
+        if format == "yuv444p" && (parts, after) == (&["a", "b"], &early) {
+            assert!(ours == theirs, "{label}");
+        }
+        let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
+        for (index, (ours, theirs)) in pairs.enumerate() {
+            let sum: u64 = (ours.iter().zip(theirs))
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            assert!(2 * sum < 3 * frame as u64, "{label} {index}: {sum}");
+        }
+    }
+}
+
 /// x265 can repeat its parameter sets at every keyframe. After a copy to
 /// MPEG-TS its message about the encoder comes twice, before the picture.
 #[cfg(any(feature = "native-hevc", feature = "ffmpeg-fallback"))]

@@ -406,20 +406,21 @@ fn encode_and_copy(
             return Err(Refusal::not_native("a fragmented first input").into());
         }
         let encoder = super::encode::encoder(job, strict_safe)?;
-        let request = super::encode::request(command, job, encoder, strict_safe)?;
+        let mut request = super::encode::request(command, job, encoder, strict_safe)?;
         let input = Path::new(&command.input);
         let report = reports
             .get(video.input)
             .ok_or_else(|| Refusal::not_native("an input that was not read"))?;
-        let reordered = job.reordered;
-        if super::encode::check_source(command, report, job.video, &[], reordered, input)?.is_some()
-        {
+        let checked =
+            super::encode::check_source(command, report, job.video, &[], job.reordered, input)?;
+        if checked.numbered.is_some() {
             return Err(Refusal::not_native(
                 "several inputs with encoded video whose frames do not start at time 0 \
                  or are not evenly spaced",
             )
             .into());
         }
+        request.first_decoded = checked.first_decoded;
         // The encode keeps the clock of its source, or a multiple of it.
         let other = probe(open(video.input)?)?;
         options.movie_timescale = Some(common_timescale(movie.timescale, other.timescale)?);

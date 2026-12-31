@@ -31,6 +31,7 @@ mod bmp;
 mod bounded;
 mod color;
 mod cut;
+mod follow;
 mod image;
 mod jpeg;
 mod mkv;
@@ -71,6 +72,7 @@ pub use bmp::headers as bmp_headers;
 #[cfg(feature = "native-h264")]
 pub use bounded::{thumbnail_bounded, thumbnail_bounded_with_budgets};
 pub use color::frame_color;
+pub use follow::{FirstColors, StatedColors, Tags};
 pub use image::{BuiltinEncoder, ImageEncoder, ImageFormat};
 pub use png::encode as encode_png;
 pub use png::encode_with_aspect as encode_png_with_aspect;

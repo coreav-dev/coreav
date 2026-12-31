@@ -145,7 +145,7 @@ A unit test checks all 2^24 combinations of 8-bit samples against the equations 
 
 Raw RGB is native for the matrices that FFmpeg converts: those in the table, matrix 5 (the same as BT.601), and full-range 4:4:4 video whose planes are green, blue and red (matrix 0). Any other matrix goes to the fallback before any output, also when only a later keyframe states it. So do some seeks to a time just before a keyframe ("Where an input seek starts" above). So does video that is shown at an angle other than a quarter turn, or whose keyframes have an H.264 or HEVC display orientation message that the pictures don't follow ("Ownership and limits" above), unless `-noautorotate` is given. A display orientation message after the first 4,096 bytes of a keyframe, or only in other pictures, isn't seen, and the pictures are written unturned. FFmpeg refuses YCgCo, constant luminance, SMPTE ST 2085, the matrices derived from the primaries and ICtCp, and the reserved codes in AV1. PNG and BMP files are still written for these matrices. They use YCgCo's own equations, take BT.2020 constant luminance as non-constant, and take the others as BT.601, so except for YCgCo their colours are only approximate.
 
-When the matrix or the range changes within the video, CoreAV converts each frame by its own, as FFmpeg does. The native H.264 decoder states it with each picture. For the other decoders the frame loop reads it from the keyframe that the picture follows (`Decoding::note_color`), and FFmpeg as the decoder is told to leave the samples as they are coded (decode.md, `setparams`).
+When the matrix or the range changes within the video, CoreAV converts each frame by its own, as FFmpeg does. The native H.264 decoder states it with each picture. For the other decoders the frame loop reads it from the keyframe that the picture follows (`StatedColors`), and FFmpeg as the decoder is told to leave the samples as they are coded (decode.md, `setparams`).
 
 A later part can state its matrix as unspecified, or leave its colour description out, as x264, x265 and SVT-AV1 do by default. A matrix stated as unspecified is converted as BT.601, also after a part that stated another and where the container states one. A missing description depends on the codec, as in FFmpeg except for the reordered pictures named below (`VideoStream::color_after`):
 
@@ -166,7 +166,7 @@ Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg inter
 
 ## A change of matrix or range
 
-A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpeg converts every frame to the first ones, and so does CoreAV (`Run::follow_tags`, `Picture::recolored`). A file whose matrix and range never change isn't converted.
+A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpeg converts every frame to the first ones, and so does CoreAV (`FirstColors`, `Picture::recolored`). A file whose matrix and range never change isn't converted.
 
 - The target is the matrix and range of the first frame decoded. The two are found independently: if that frame states no matrix, the first matrix stated after it is the target, and until then frames keep theirs, but a new range is still converted to the first one. Without a stated matrix a frame counts as BT.601. What a missing description means is under "RGB values" above.
 - `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
@@ -177,7 +177,7 @@ A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpe
 
 A new range alone maps each sample. A new matrix goes through R'G'B' limited to its nominal range (ITU-T H.273, 8.3): a chroma sample counts for all its pixels, and the new one is the mean of theirs. Each sample is rounded once, to the nearest integer. A new range is worked out in whole numbers and a new matrix in single precision, at most 0.51 from the equations.
 
-FFmpeg as the decoder converts the frames itself, and those bytes are kept. It gets the samples as they are coded instead, and CoreAV converts them, where the decoder can't know the first colours: after `-ss` before `-i`, and when only the container states the first matrix or, for H.264, the first range.
+FFmpeg as the decoder converts the frames itself, and those bytes are kept. It gets the samples as they are coded instead, and CoreAV converts them, where the decoder can't know the first colours: after `-ss` before `-i` to a keyframe that doesn't state the colours of the file's first one, and when only the container states the first matrix or, for H.264, the first range.
 
 Differences from FFmpeg on a test pattern of 96x64, over all pairs and some triples of the common descriptions, as the mean of the worst frame and the worst sample, of 255:
 
@@ -193,6 +193,8 @@ The large ones are at edges between colours, where FFmpeg also mixes the chroma 
 These figures hold for that pattern only. Noise and fully saturated colours differ more, with no limit known: the largest values seen in random files were 12.4 on average for a frame of 4:4:4 and 7.3 for one of 10-bit 4:2:0, and 129 for a single sample of 4:4:4, where sums in FFmpeg wrap around. At an odd height the last chroma row is 9 to 35 off on average. At an odd width the last column is off by up to 219, because the pinned FFmpeg for macOS arm64 leaves it black.
 
 Four cases have other differences. After limited, full and again limited range with a new matrix in between, FFmpeg reads the last part as full range. CoreAV converts it as limited. After `-ss` before `-i` into H.264 whose keyframe states no description, FFmpeg starts with the matrix and range that it found when it opened the file, and CoreAV with the container's. In H.264 with a frame rate under 1.5 per second, FFmpeg looks at the first packets for more than 5 seconds when Matroska states no frame duration or MP4 is fragmented. And in MP4 with sample tables whose frame rate changes exactly after the sixth frame, FFmpeg looks at the first 7 packets too.
+
+An encode with libx264 follows the same rules ("Colour" in `docs/design/transcode.md`).
 
 ## Local correctness comparison
 

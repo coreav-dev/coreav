@@ -59,13 +59,13 @@ impl VideoStream {
         }
     }
 
-    /// [`Self::initial_color`] with the matrix that FFmpeg gives H.264 whose
-    /// pictures are `in_order` until a sync sample states one: it decodes the
-    /// first packets when it opens the file, and starts with the last matrix
-    /// found there. It doesn't for an MP4 file whose movie box lists them, or
+    /// [`Self::initial_color`] with the matrix, primaries and transfer that
+    /// FFmpeg gives H.264 whose pictures are `in_order` until a sync sample
+    /// states them: it decodes the first packets when it opens the file, and
+    /// starts with the last ones found there. It doesn't for an MP4 file whose movie box lists them, or
     /// where the container states a matrix.
     pub fn opening_color<S: Source>(&self, source: &mut S, in_order: bool) -> ColorInfo {
-        let mut color = self.initial_color();
+        let color = self.initial_color();
         let container = self.container_matrix.is_some_and(|matrix| matrix != 2);
         if self.stream.codec != Codec::H264 || !in_order || self.indexed || container {
             return color;
@@ -87,8 +87,10 @@ impl VideoStream {
                 now = self.color_after(&start, now);
             }
         }
-        color.matrix = now.matrix;
-        color
+        ColorInfo {
+            full_range: color.full_range,
+            ..now
+        }
     }
 
     /// The colour that decoding applies from `start` on, after `before`.
@@ -586,6 +588,18 @@ mod tests {
         }
     }
 
+    /// Keyframes with these parameter sets, and their file.
+    fn keyframes(sets: [Option<Option<u8>>; 3]) -> (VideoStream, Vec<u8>) {
+        let (mut file, mut packets) = (Vec::new(), Vec::new());
+        for (time, set) in (0..).zip(sets) {
+            let set = set.map(parameter_set).unwrap_or_default();
+            let sample = [&set[..], &[0, 0, 1, 0x65, 0x88]].concat();
+            packets.push(packet(file.len(), sample.len() as u64, time, true));
+            file.extend(sample);
+        }
+        (h264(packets), file)
+    }
+
     fn packet(offset: usize, size: u64, time: i64, keyframe: bool) -> StreamPacket {
         StreamPacket {
             offset: offset as u64,
@@ -646,6 +660,58 @@ mod tests {
             pictures.extend(vec![(64, 0, None); between]);
             pictures.push((64, 0, YES));
             assert_eq!(opened(&pictures), matrix, "{between}");
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_starts_in_the_first_colours_can_convert_to_them() {
+        let (none, one, six) = (Some(None), Some(Some(1)), Some(Some(6)));
+        for (sets, starts, expected) in [
+            ([one, six, one], [0, 0], false),
+            ([one, six, one], [0, 1], true),
+            ([one, six, one], [0, 2], false),
+            ([one, six, one], [1, 2], true),
+            // The last one keeps the matrix before it.
+            ([none, one, none], [0, 2], true),
+        ] {
+            let (video, file) = keyframes(sets);
+            let source = &mut SliceSource::new(&file);
+            let own = video.needs_own_colors(source, ColorInfo::default(), &starts, false);
+            assert_eq!(own, expected, "{sets:?} {starts:?}");
+        }
+    }
+
+    /// FFmpeg starts at the keyframe that a seek finds. CoreAV can decode from
+    /// an earlier one, whose parameter set FFmpeg then hasn't read.
+    #[test]
+    fn a_seek_past_a_parameter_set_leaves_out_what_the_decoder_states() {
+        let (video, file) = keyframes([Some(Some(6)), None, Some(Some(6))]);
+        let source = &mut SliceSource::new(&file);
+        let of = |matrix| ColorInfo {
+            matrix: Some(matrix),
+            ..ColorInfo::default()
+        };
+        let decoder = coreav_decode::DecoderInfo {
+            backend: coreav_decode::BackendKind::Native,
+            isolation: coreav_decode::Isolation::InProcess,
+            decoder: String::new(),
+        };
+        for (first, expected) in [(0, [9, 9, 9]), (1, [9, 1, 9])] {
+            let mut colors = crate::StatedColors::new(&video, &decoder, first, of(1));
+            let applied = [0, 1, 2].map(|index| {
+                colors.note(&video, source, index);
+                let pixels = coreav_frame::PixelFormat::YUV420P;
+                let mut frame = coreav_frame::Frame {
+                    pts: Some(index as i64),
+                    color: of(9),
+                    pixels: coreav_frame::Picture::zeroed(16, 16, pixels)
+                        .unwrap()
+                        .into(),
+                };
+                colors.apply(&mut frame).unwrap();
+                frame.color.matrix.unwrap()
+            });
+            assert_eq!(applied, expected, "{first}");
         }
     }
 

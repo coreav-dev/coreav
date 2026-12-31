@@ -124,7 +124,7 @@ pub(super) fn write(
     let this = std::env::current_exe().ok();
     let time = super::encode_limit()?;
     let clock = time.clock().cloned();
-    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, false, clock, strict_safe);
+    let backends = crate::thumbnail::backends(this.as_deref(), 0, false, clock, strict_safe);
     let mut options = job_options(stream);
     options.start = (container == coreav_thumbnail::Container::Matroska
         && super::start_known(report))
