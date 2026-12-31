@@ -6,7 +6,7 @@ use crate::boxes::{Body, Node, write_header};
 use crate::chapters::cut_title;
 use crate::mkv_output::SourceMetadata;
 use crate::mux::RawBox;
-use coreav_isobmff::{FourCc, Limits};
+use coreav_isobmff::{FourCc, MAX_HANDLER_NAME};
 use std::borrow::Cow;
 
 /// The names whose items hold text, in the order of the items.
@@ -51,9 +51,6 @@ const INTEGER: u8 = 21;
 /// More than the boxes around one tag take.
 const BOXES: u64 = 64;
 
-/// More than the box of a name holds beside it.
-const NAMED: u64 = 32;
-
 /// More than the boxes around all tags and a Nero chapter list take.
 const REST: u64 = 72 << 10;
 
@@ -90,11 +87,11 @@ enum Place {
 }
 
 /// The tags of `source` that MP4 has a place for and that fit in
-/// `max_retained_bytes` together, for an output with these `streams` of the
-/// source. A tag of over 1 MiB takes no room from a shorter one. The name of a
-/// track or of its handler fits in a box of `max_box_bytes`, more than which no
-/// reader with the same limits takes, and that of a track is not [`counted`].
-pub(crate) fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], limits: &Limits) -> Kept<'a> {
+/// `room` bytes together, for an output with these `streams` of the source. A
+/// tag of over 1 MiB takes no room from a shorter one. The name of a track is not
+/// [`counted`], and that of its handler has at most [`MAX_HANDLER_NAME`] bytes, so
+/// that a reader gives both back whole.
+pub(crate) fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], room: u64) -> Kept<'a> {
     let mut found = items(&source.tags);
     for (track, stream) in streams.iter().enumerate() {
         let Some(stream) = source.streams.get(*stream) else {
@@ -107,14 +104,13 @@ pub(crate) fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], limits: &L
             found.extend(tag(&stream.tags, name).map(|text| (place, text.as_bytes().into())));
         }
     }
-    let mut left = limits.max_retained_bytes.saturating_sub(REST);
+    let mut left = room.saturating_sub(REST);
     let mut fits = vec![false; found.len()];
     for long in [false, true] {
         for ((place, value), fits) in found.iter().zip(&mut fits) {
-            let own_box = value.len() as u64 + NAMED;
             let misread = match place {
-                Place::Title(_) => own_box > limits.max_box_bytes || counted(value),
-                Place::Handler(_) => own_box > limits.max_box_bytes,
+                Place::Title(_) => counted(value),
+                Place::Handler(_) => value.len() > MAX_HANDLER_NAME,
                 Place::Item(..) | Place::Location => false,
             };
             if (value.len() > SHORT) == long
@@ -362,14 +358,6 @@ mod tests {
         tags.iter().map(own).collect()
     }
 
-    fn limits(room: u64) -> Limits {
-        Limits {
-            max_retained_bytes: room,
-            max_box_bytes: 1 << 30,
-            ..Limits::default()
-        }
-    }
-
     fn value(name: &str, text: &str) -> Option<Vec<u8>> {
         let tags = pairs(&[(name, text)]);
         let mut found = items(&tags);
@@ -469,9 +457,10 @@ mod tests {
     #[test]
     fn a_long_tag_takes_no_room_from_a_shorter_one() {
         let (long, longer) = ("l".repeat(SHORT + 1), "m".repeat(2 * SHORT));
-        let named = [("title", "T"), ("handler_name", &*long), ("comment", "C")];
+        let named = [("title", "T"), ("handler_name", "H"), ("comment", "C")];
+        let tags = [("title", &*longer), ("lyrics", &long), ("ARTIST", "A")];
         let source = SourceMetadata {
-            tags: pairs(&[("title", &longer), ("ARTIST", "A"), ("mood", "M")]),
+            tags: pairs(&[&tags[..], &[("mood", "M")]].concat()),
             streams: vec![SourceStream {
                 tags: pairs(&named),
                 ..SourceStream::default()
@@ -479,41 +468,45 @@ mod tests {
             ..SourceMetadata::default()
         };
         let size = |kept: &Kept| kept.movie.iter().map(|b| b.payload.len()).sum::<usize>();
-        for (room, title, handler, name, left_out) in [
-            (REST, false, false, false, 4),
-            (REST + 2 * (BOXES + 1) - 1, false, false, false, 3),
-            (REST + 2 * (BOXES + 1), false, false, true, 2),
-            (REST + BOXES + long.len() as u64, false, false, true, 2),
-            (REST + (2 << 20), false, true, true, 1),
-            (REST + (3 << 20) + 1_000, true, true, true, 0),
+        for (room, texts, name, handler, left_out) in [
+            (REST, 0, false, false, 5),
+            (REST + 3 * (BOXES + 1) - 1, 0, true, false, 3),
+            (REST + 3 * (BOXES + 1), 0, true, true, 2),
+            (REST + BOXES + long.len() as u64, 0, true, true, 2),
+            (REST + (2 << 20), long.len(), true, true, 1),
+            (REST + (3 << 20) + 1_000, 3 * SHORT + 1, true, true, 0),
         ] {
-            let kept = kept(&source, &[0], &limits(room));
+            let kept = kept(&source, &[0], room);
             assert_eq!(kept.left_out, left_out, "{room}");
-            assert_eq!(size(&kept) > longer.len(), title, "{room}");
+            assert!((texts..texts + 1_000).contains(&size(&kept)), "{room}");
             assert_eq!(kept.tracks[0].title.is_some(), name, "{room}");
             assert_eq!(kept.tracks[0].handler.is_some(), handler, "{room}");
-            let names = kept.tracks.iter().flat_map(|t| [&t.title, &t.handler]);
-            let names = names.flatten().map(|name| name.len()).sum::<usize>();
-            assert!((size(&kept) + names) as u64 <= room, "{room}");
+            assert!((size(&kept) + 2) as u64 <= room, "{room}");
         }
-        assert_eq!(kept(&source, &[7], &limits(1 << 30)).tracks.len(), 1);
+        assert_eq!(kept(&source, &[7], 1 << 30).tracks.len(), 1);
     }
 
     #[test]
-    fn a_name_fits_the_box_that_a_reader_takes() {
-        let limits = Limits::default();
-        let most = (limits.max_box_bytes - NAMED) as usize;
-        for (length, fits) in [(most, true), (most + 1, false)] {
+    fn a_handler_name_that_a_reader_cuts_is_left_out() {
+        let end = "n".repeat(MAX_HANDLER_NAME - 2);
+        for (name, fits) in [
+            (end.clone() + "n", true),
+            (end.clone() + "nn", true),
+            (end.clone() + "nnn", false),
+            (end.clone() + "é", true),
+            (end + "日", false),
+        ] {
             let source = SourceMetadata {
                 streams: vec![SourceStream {
-                    tags: pairs(&[("handler_name", &"n".repeat(length))]),
+                    tags: pairs(&[("handler_name", &name)]),
                     ..SourceStream::default()
                 }],
                 ..SourceMetadata::default()
             };
-            let kept = kept(&source, &[0], &limits);
-            assert_eq!(kept.tracks[0].handler.is_some(), fits, "{length}");
-            assert_eq!(kept.left_out, usize::from(!fits), "{length}");
+            let kept = kept(&source, &[0], 1 << 24);
+            let wanted = fits.then_some(name.as_str());
+            assert_eq!(kept.tracks[0].handler, wanted);
+            assert_eq!(kept.left_out, usize::from(!fits), "{}", name.len());
         }
     }
 
@@ -530,14 +523,13 @@ mod tests {
                 let title = format!("{start}{}", "n".repeat(length - start.len()));
                 let source = SourceMetadata {
                     streams: vec![SourceStream {
-                        tags: pairs(&[("title", &title), ("handler_name", &title)]),
+                        tags: pairs(&[("title", &title)]),
                         ..SourceStream::default()
                     }],
                     ..SourceMetadata::default()
                 };
-                let kept = kept(&source, &[0], &Limits::default());
+                let kept = kept(&source, &[0], 1 << 24);
                 assert_eq!(kept.tracks[0].title.is_some(), fits, "{length}");
-                assert!(kept.tracks[0].handler.is_some(), "{length}");
                 assert_eq!(kept.left_out, usize::from(!fits), "{length}");
             }
         }
@@ -557,9 +549,9 @@ mod tests {
             ],
             ..SourceMetadata::default()
         };
-        assert_eq!(kept(&source, &[0], &limits(1 << 20)).replaced, 2);
-        assert_eq!(kept(&source, &[0, 1], &limits(1 << 20)).replaced, 3);
-        assert_eq!(kept(&source, &[0, 1], &limits(0)).replaced, 0);
+        assert_eq!(kept(&source, &[0], 1 << 20).replaced, 2);
+        assert_eq!(kept(&source, &[0, 1], 1 << 20).replaced, 3);
+        assert_eq!(kept(&source, &[0, 1], 0).replaced, 0);
     }
 
     #[test]

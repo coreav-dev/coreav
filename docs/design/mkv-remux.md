@@ -223,7 +223,8 @@ time and all together):
 - **A stream's** `title` is a `name` box in the track's `udta`, and its
   `handler_name` the name in the track's handler box. The `encoder` of a copied
   video is the compressor name of its sample entry, cut at 31 bytes and a whole
-  character. An encoded stream has none: the source's names another encoder.
+  character. It is UTF-8, as ISO/IEC 14496-12 12.1.3 asks for and FFmpeg writes,
+  though `ffprobe` shows it as Mac OS Roman. An encoded stream has none: the source's names another encoder.
 - **No other tag is written**, as in FFmpeg. Tags that describe the source's
   encoding, such as the statistics of mkvmerge and `iTunSMPB`, are left out on
   purpose: MP4 can hold them, but they would be false for an encoded stream.
@@ -243,10 +244,10 @@ time and all together):
 
 The boxes hold up to `Limits::max_retained_bytes` together, 16 MiB by default,
 which is what a further copy reads. Tags of up to 1 MiB are placed first.
-A handler's name is also left out when its box would be over
-`Limits::max_box_bytes`, 1 MiB by default: `coreav` could not open a file with
-such a box. `MatroskaRemuxSummary::left_out_tags` counts what is left out, and
-`coreav ffmpeg` warns of it.
+A handler's name of over 256 bytes (`coreav_isobmff::MAX_HANDLER_NAME`) is also
+left out, since CoreAV's own readers cut it there. FFmpeg writes it.
+`MatroskaRemuxSummary::left_out_tags` counts what is left out, and `coreav ffmpeg`
+warns of it.
 
 Matroska strings are UTF-8 (RFC 8794 7.5), and so are these texts in MP4. Bytes
 of a source that are not UTF-8 become U+FFFD, where FFmpeg copies them.

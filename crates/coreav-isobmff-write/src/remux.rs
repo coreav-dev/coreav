@@ -3376,3 +3376,23 @@ fn report(
 fn unsupported(reason: &'static str) -> Error {
     Error::Unsupported { reason }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::make_names_readable;
+
+    #[test]
+    fn the_boxes_around_a_filled_name_stay() {
+        let boxed = |kind: &[u8; 4], payload: &[u8]| {
+            let size = (payload.len() as u32 + 8).to_be_bytes();
+            [&size[..], kind, payload].concat()
+        };
+        let (before, after) = (boxed(b"titl", b"T"), boxed(b"cprt", b"\0\0\0\0\x55\xc4C\0"));
+        let around = |name: &[u8]| [&before[..], &boxed(b"name", name), &after].concat();
+        for (name, wanted) in [("日", "日\0\0"), ("日本", "日本"), ("abc", "abc")] {
+            let mut user_data = around(name.as_bytes());
+            make_names_readable(&mut user_data);
+            assert_eq!(user_data, around(wanted.as_bytes()), "{name}");
+        }
+    }
+}

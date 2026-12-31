@@ -160,7 +160,7 @@ Where CoreAV encodes a stream, with or without video, it leaves out the tags tha
 
 ### Tags in MP4 files from Matroska
 
-A copy of a Matroska or WebM file into MP4, and an encode of its video into MP4, keeps the tags that MP4 has a place for, as FFmpeg does: the title, artist, album, date, comment, genre, track and disc numbers, lyrics, location and similar tags of the file, and each stream's name and language. Other tags are left out, as in FFmpeg. A copied video keeps the name of its encoder. An encoded one has none, since the source's would be wrong for it. A stream's name that is too long for `ffprobe` or CoreAV to read back from MP4 is left out, with a warning. For ordinary text that starts at about 8 KB.
+A copy of a Matroska or WebM file into MP4, and an encode of its video into MP4, keeps the tags that MP4 has a place for, as FFmpeg does: the title, artist, album, date, comment, genre, track and disc numbers, lyrics, location and similar tags of the file, and each stream's name and language. Other tags are left out, as in FFmpeg. A copied video keeps the name of its encoder. An encoded one has none, since the source's would be wrong for it. A stream's name that is too long for `ffprobe` or CoreAV to read back from MP4 is left out, with a warning. For ordinary text that starts at about 8 KB. So is a `handler_name` of over 256 bytes.
 
 Languages are written as the three-letter codes that the MP4 standard asks for, such as `deu` for German, where FFmpeg copies Matroska's `ger`. The file does not name FFmpeg as its writer.
 

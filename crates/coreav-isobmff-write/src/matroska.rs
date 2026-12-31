@@ -902,7 +902,7 @@ fn remux<S: Source, R: Source, W: Write>(
         .filter_map(|k| Some(segment.tracks.get(kept.get(*k)?.track)?.stream_index))
         .collect();
     let tags = options.metadata.as_deref();
-    let tags = tags.map(|tags| item_list::kept(tags, &streams, mux));
+    let tags = tags.map(|tags| item_list::kept(tags, &streams, mux.max_retained_bytes));
     let tags = tags.unwrap_or_default();
     muxer.set_movie_boxes(tags.movie)?;
     let mut names = tags.tracks.into_iter();

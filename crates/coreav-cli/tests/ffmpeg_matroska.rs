@@ -3289,8 +3289,9 @@ fn a_short_track_name_is_read_whole_from_mp4() {
     }
 }
 
-/// Our reader takes a handler box of up to 1 MiB. `ffprobe` takes the first two
-/// bytes of a track's name for a length where the name is that long.
+/// Our readers cut a handler's name at 256 bytes, also within a character.
+/// `ffprobe` takes the first two bytes of a track's name for a length where the
+/// name is that long.
 #[test]
 fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
     let Some((ffmpeg, ffprobe)) = tools() else {
@@ -3301,13 +3302,16 @@ fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
     let input = dir.join("in.mkv");
     let [first, second] = ["first.mp4", "second.mp4"].map(|name| dir.join(name));
     let copy = ["-y", "-c", "copy"];
-    for (tag, name, length, fits) in [
-        ("handler_name", "handler_name", (1 << 20) - 32, true),
-        ("handler_name", "handler_name", 1 << 20, false),
-        ("title", "name", 28_269, true),
-        ("title", "name", 28_270, false),
+    for (tag, name, end, length, fits) in [
+        ("handler_name", "handler_name", "n", 255, true),
+        ("handler_name", "handler_name", "n", 256, true),
+        ("handler_name", "handler_name", "n", 257, false),
+        ("handler_name", "handler_name", "日", 256, true),
+        ("handler_name", "handler_name", "日", 257, false),
+        ("title", "name", "n", 28_269, true),
+        ("title", "name", "n", 28_270, false),
     ] {
-        let text = "n".repeat(length);
+        let text = "n".repeat(length - end.len()) + end;
         std::fs::write(&metadata, format!(";FFMETADATA1\n[STREAM]\n{tag}={text}\n")).unwrap();
         run(Command::new(&ffmpeg)
             .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -3318,7 +3322,7 @@ fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
             .arg(&input));
         let result = core(&input, &first, &copy, &ffmpeg, true);
         let said = String::from_utf8_lossy(&result.stderr);
-        assert!(result.status.success(), "{tag} {length}: {said}");
+        assert!(result.status.success(), "{tag} {end} {length}: {said}");
         let warned = said.contains("some tags are not in the output");
         assert_eq!(
             (warned, said.lines().count()),
@@ -3326,7 +3330,7 @@ fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
             "{said}"
         );
         let result = core(&first, &second, &copy, &ffmpeg, true);
-        assert!(result.status.success(), "{tag} {length}");
+        assert!(result.status.success(), "{tag} {end} {length}");
         let own = Command::new(env!("CARGO_BIN_EXE_coreav"))
             .args(["ffprobe", "-v", "error", "-show_entries"])
             .args([&format!("stream_tags={name}"), "-of", "csv=p=0"])
@@ -3334,22 +3338,20 @@ fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
             .env("COREAV_FALLBACK", "off")
             .output()
             .unwrap();
-        assert!(own.status.success(), "{tag} {length}");
-        let read = tags(&ffprobe, &first)
-            .iter()
-            .find_map(|tags| Some(tags.get(name)?.as_str()?.to_owned()));
+        assert!(own.status.success(), "{tag} {end} {length}");
         let default = (tag == "handler_name").then_some("VideoHandler");
         let wanted = if fits { Some(&*text) } else { default };
-        assert!(read.as_deref() == wanted, "{tag} {length}");
-        // It shows 256 bytes of a handler's name.
-        let shown = wanted.unwrap_or_default();
-        let shown = if tag == "title" {
-            shown
-        } else {
-            shown.get(..256).unwrap_or(shown)
-        };
+        for output in [&first, &second] {
+            let read = tags(&ffprobe, output)
+                .iter()
+                .find_map(|tags| Some(tags.get(name)?.as_str()?.to_owned()));
+            assert!(read.as_deref() == wanted, "{tag} {end} {length}");
+        }
         let own = String::from_utf8(own.stdout).unwrap();
-        assert!(own.trim_end() == shown, "{tag} {length}");
+        assert!(
+            own.trim_end() == wanted.unwrap_or_default(),
+            "{tag} {end} {length}"
+        );
     }
 }
 
@@ -3361,8 +3363,12 @@ fn a_warning_counts_the_texts_that_stand_in_the_output() {
     };
     let dir = scratch("count-written");
     let chapters = dir.join("chapters.txt");
-    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=Clip \u{fffd}\n";
-    std::fs::write(&chapters, format!(";FFMETADATA1\n{chapter}")).unwrap();
+    let chapter = |start: u32, title| {
+        let end = start + 500;
+        format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={title}\n")
+    };
+    let both = chapter(0, "Clip \u{fffd}") + &chapter(500, "Clip");
+    std::fs::write(&chapters, format!(";FFMETADATA1\n{both}")).unwrap();
     let encoder = |length| format!("encoder={}\u{fffd}", "e".repeat(length));
     let (fits, cut) = (encoder(28), encoder(29));
     let copy = ["-an", "-c", "copy"];
@@ -3397,6 +3403,9 @@ fn a_warning_counts_the_texts_that_stand_in_the_output() {
     .into_iter()
     .enumerate()
     {
+        if args == sound && !cfg!(feature = "libopus") {
+            continue;
+        }
         let input = dir.join(format!("{n}.mkv"));
         let mut source = Command::new(&ffmpeg);
         source.args(["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=25:d=1"]);
