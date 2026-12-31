@@ -5158,7 +5158,7 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
     // packets, but not where pictures may be reordered.
     // The parts, the options before and after the input, and what is stated.
     type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], &'a str);
-    let cases: [Case<'_>; 16] = [
+    let cases: [Case<'_>; 17] = [
         (&["a", "b"], &[], &[], "tv bt709 bt709 bt709"),
         (&["b", "a"], &[], &[], "tv smpte170m smpte170m smpte170m"),
         (&["a", "c"], &[], &[], "tv bt709 bt709 bt709"),
@@ -5179,24 +5179,38 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         ),
         (&["a", "b"], &[], &late, "tv bt709 smpte170m smpte170m"),
         (&["d", "c", "d"], &["-ss", "2.3"], &[], unstated),
+        (&["cut", "a"], &[], &[], "tv smpte170m smpte170m smpte170m"),
         (&["a", "b", "a"], &[], &late, "tv bt709 smpte170m smpte170m"),
     ];
-    for (parts, before, after, expected) in cases {
-        let label = format!("{format} {parts:?} {before:?} {after:?}");
+    let join = |parts: &[&str], input: &Path| {
         let list: String = (parts.iter())
             .map(|part| format!("file '{part}.mkv'\n"))
             .collect();
         std::fs::write(f.dir.join("list"), list).unwrap();
-        let indexed = !matches!(parts, ["short" | "reordering", ..]);
-        let extension = if indexed { "mp4" } else { "mkv" };
-        let input = f.dir.join(format!("{}.{extension}", parts.concat()));
         checked(
             Command::new(f.oracle.ffmpeg())
                 .args(["-v", "error", "-y", "-f", "concat", "-i"])
                 .arg(f.dir.join("list"))
                 .args(["-c", "copy"])
-                .arg(&input),
+                .arg(input),
         );
+    };
+    // The second part under a configuration record that states the first one's
+    // colours.
+    join(&["a", "b"], &f.dir.join("whole.mkv"));
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "1", "-i"])
+            .arg(f.dir.join("whole.mkv"))
+            .args(["-c", "copy"])
+            .arg(f.dir.join("cut.mkv")),
+    );
+    for (parts, before, after, expected) in cases {
+        let label = format!("{format} {parts:?} {before:?} {after:?}");
+        let indexed = !matches!(parts, ["short" | "reordering", ..]);
+        let extension = if indexed { "mp4" } else { "mkv" };
+        let input = f.dir.join(format!("{}.{extension}", parts.concat()));
+        join(parts, &input);
         let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
         run(own.arg("ffmpeg"), &input, before, after, "ours.mp4");
         let mut pinned = Command::new(f.oracle.ffmpeg());

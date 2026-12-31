@@ -1211,7 +1211,7 @@ fn encode_and_mux<S: Source, W: Write>(
             colors: {
                 let info = decoder.info();
                 let converted = info.fell_back() && !as_coded;
-                let mut colors = Colors::new(&video, &mut source, info, converted, from, initial);
+                let mut colors = Colors::new(&video, info, converted, from, initial);
                 for index in from..first {
                     if video.packets.get(index).is_some_and(|p| p.keyframe) {
                         time.go_on(true).map_err(Error::Decode)?;
@@ -2405,7 +2405,7 @@ struct Colors {
     /// The colours of the pictures decoded before the first one shown.
     hidden: Vec<Tags>,
     shown: bool,
-    /// Those that decoding starts with at the beginning of the source.
+    /// Those that the file states apart from its pictures.
     source: ColorInfo,
     /// The matrix and range that the first frame encoded is converted to, and
     /// its own primaries and transfer.
@@ -2413,22 +2413,20 @@ struct Colors {
 }
 
 impl Colors {
-    fn new<S: Source>(
+    fn new(
         video: &VideoStream,
-        source: &mut S,
         decoder: &DecoderInfo,
         converted: bool,
         from: usize,
         initial: ColorInfo,
     ) -> Self {
-        let start = video.read_start(source, 0).unwrap_or_default();
         Self {
             stated: StatedColors::new(video, decoder, from, initial),
             first: FirstColors::new(video.stream.codec, converted),
             from,
             hidden: Vec::new(),
             shown: false,
-            source: video.color_after(&start, video.initial_color()),
+            source: video.initial_color(),
             opened: None,
         }
     }
