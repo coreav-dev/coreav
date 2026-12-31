@@ -1,5 +1,5 @@
 //! Ogg Opus output has the pinned FFmpeg's headers, tags, pages, timing and
-//! stream fields, to a file and to standard output.
+//! stream fields, to a file and to standard output. Opus in MP4 keeps its time.
 #![cfg(all(
     feature = "aac",
     feature = "libopus",
@@ -851,6 +851,58 @@ fn downmixes_have_the_oracles_level() {
                     );
                 }
             }
+        }
+    }
+}
+
+/// Opus in ISOBMFF 4.4: the edit list states where the sound ends inside the
+/// last packet. The pinned FFmpeg's copy plays that packet to its end.
+#[test]
+fn a_copy_of_encoded_opus_ends_where_its_edit_list_does() {
+    let fixture = fixture("copy");
+    let dir = &fixture.0;
+    let inputs = ["-i", "in.mp4", "-i", "in.mkv", "-map", "0:v", "-map", "1:a"];
+    let codecs = ["-c:v", "libx264", "-c:a", "copy", "both.mkv"];
+    oracle(dir, &[&inputs[..], &codecs].concat());
+    let samples = |file: &str| oracle(dir, &["-i", file, "-map", "0:a", "-f", "f32le", "-"]);
+    let packets = |file: &str| {
+        let probe = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-select_streams", "a", "-show_packets"])
+            .args(["-show_data_hash", "md5", "-of", "csv"])
+            .args(["-show_entries", "packet=pts,dts,duration,flags,data_hash"])
+            .arg(file)
+            .current_dir(dir)
+            .output();
+        String::from_utf8(success(probe.unwrap())).unwrap()
+    };
+    for (source, video) in [
+        ("in.mkv", &["-vn"][..]),
+        ("both.mkv", &["-c:v", "libx264"][..]),
+    ] {
+        let encode = [&["-i", source], video, &["-c:a", "libopus", "own.mp4"]].concat();
+        let run = coreav(dir, &encode)
+            .env("COREAV_FFMPEG", test_oracle::require().ffmpeg())
+            .output();
+        success(run.unwrap());
+        let (sound, stored) = (samples("own.mp4"), packets("own.mp4"));
+        assert_eq!(sound.len(), 120_000 * 8, "{source}");
+        for options in [
+            &["-c", "copy"][..],
+            &["-map", "0", "-c", "copy"],
+            &["-vn", "-c:a", "copy"],
+            &["-c", "copy", "-movflags", "+faststart"],
+        ] {
+            let case = format!("{source} {options:?}");
+            let args = [&["-i", "own.mp4"], options].concat();
+            native(dir, &[&args[..], &["mine.mp4"]].concat());
+            assert!(samples("mine.mp4") == sound, "{case}");
+            assert_eq!(packets("mine.mp4"), stored, "{case}");
+            native(dir, &["-i", "mine.mp4", "-c", "copy", "again.mp4"]);
+            assert!(samples("again.mp4") == sound, "{case}");
+            oracle(dir, &[&args[..], &["theirs.mp4"]].concat());
+            let theirs = samples("theirs.mp4");
+            assert_eq!(theirs.len(), sound.len() + 648 * 8, "{case}");
+            assert!(theirs.starts_with(&sound), "{case}");
         }
     }
 }

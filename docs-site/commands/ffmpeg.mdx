@@ -213,7 +213,7 @@ CoreAV writes the outputs one after another. Two encodes take as long as two sep
 
 ### Audio length
 
-Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. CoreAV does too when it writes Opus audio as raw PCM or as PCM in MP4. FLAC frames always stay whole, as in FFmpeg.
+Audio from an MP4 file has the length that the file declares, also when its last packet is declared shorter than it decodes to. FFmpeg writes up to one packet more when such a file is fragmented, when its audio starts late, and when its audio is Opus. CoreAV does too when it writes Opus audio as raw PCM or as PCM in MP4. A `-c copy` from MP4 to MP4 of Opus audio that CoreAV encoded keeps its length, where FFmpeg's copy plays up to one packet more. FLAC frames always stay whole, as in FFmpeg.
 
 ### Seek and trim an encode
 

@@ -3051,8 +3051,15 @@ fn list<S: Source>(
         && !(movie.has_fragments() && segment == 0)
     {
         let end = end.ok_or_else(overflow)?;
-        let lower = if track.description.codec == Codec::Aac {
-            last_cts.ok_or_else(overflow)?
+        // The end of the last packet can be the encoder's padding.
+        let padded = matches!(track.description.codec, Codec::Aac | Codec::Opus);
+        let lower = if padded {
+            let last = last_cts.ok_or_else(overflow)?;
+            if (last..end).contains(&media_time) {
+                media_time
+            } else {
+                last
+            }
         } else {
             end
         };
@@ -3069,7 +3076,7 @@ fn list<S: Source>(
         let upper = end.div_ceil(scale) * scale;
         let slack = if fine(movie.timescale) { scale } else { 0 };
         let shown = boundary + slack;
-        if shown < lower || (track.description.codec == Codec::Aac && shown == lower) {
+        if shown < lower || (padded && shown == lower) {
             return Err(unsupported("an edit changes the copied media's presentation end").into());
         }
         if boundary > upper + slack {
