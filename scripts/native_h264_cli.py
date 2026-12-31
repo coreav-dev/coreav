@@ -68,18 +68,22 @@ def rebrand(path):
     path.write_bytes(struct.pack('>I', len(ftyp) + 4) + ftyp + moved[size:])
 
 
-def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None, changed=None):
+def native_pair(candidate, baseline, command, *, env, group, label, groups, facts=None, changed=None,
+                base_input=None):
     """Runs one native command with the candidate and the base binary and
     compares the MP4 files: whole bytes, or `facts` of each file that exclude
     the coded H.264 samples. With `changed`, the facts are enough only when it
     says that the encoder codes the pictures of this output differently. The
-    base's file is compared with FFmpeg's brands (`rebrand`). Returns whether
-    the facts were compared."""
+    base's file is compared with FFmpeg's brands (`rebrand`). With `base_input`,
+    the base encodes that file in place of the command's first input: the same
+    video from time 0, for a command whose output counts from the source's
+    start. Returns whether the facts were compared."""
     output = Path(command[-1])
+    base_command = command if base_input is None else [command[0], base_input, *command[2:]]
     previous = output.with_name(output.stem + '.baseline' + output.suffix)
-    for executable, destination in ((candidate, output), (baseline, previous)):
+    for executable, arguments, destination in ((candidate, command, output), (baseline, base_command, previous)):
         try:
-            run([executable, '--native-h264-encoder', 'ffmpeg', *command[:-1], destination], env=env)
+            run([executable, '--native-h264-encoder', 'ffmpeg', *arguments[:-1], destination], env=env)
         except ValueError as error:
             raise ValueError(f'actual-base/{group}/{label}: {error}') from error
     rebrand(previous)
@@ -1000,6 +1004,7 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
     video25 = source('admitted-input-25', rate='25')
     run([tools.ffmpeg, '-v', 'error', '-i', video25, '-c', 'copy', '-fflags', '+bitexact', mkv_source])
     origin = source('source-origin', extra=('-output_ts_offset', '2'))
+    on_time = {origin: source_path}
     audio_sources = copied_audio_sources(root, tools.ffmpeg, source_path, video25)
     opus_sources = {path: opus_source_pcm(path, root / f'original-{label}', tools.ffmpeg, tools.ffprobe)
                     for label, path, _ in audio_sources if label.endswith('-opus')}
@@ -1017,7 +1022,7 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
     own_clock = {mkv_source: lambda path: dict(clock_facts(tools.ffprobe, path), beside=beside_pictures(path))}
     for label, path, rate, extra in axes:
         command = ['-i', path, '-c:v:0', 'libx264', *extra, root / f'axis-{label}.mp4']
-        native(command, 'source-audio-selection', label, own_clock.get(path))
+        native(command, 'source-audio-selection', label, own_clock.get(path), on_time.get(path))
         if path in own_clock:
             oracle_clock(tools, command, command[-1])
         cases.append((f'axis-{label}', path, rate, Fraction(1), 18, 34, 4, extra, True))
@@ -1036,7 +1041,8 @@ def matroska_matrix(args, tools, root, source, native, native_only, source_path,
             case = f'matroska/{label}/threads-{threads}'
             peer = root / f'mkv-{label}-{threads}.mp4'
             command = ['-i', path, '-c:v', 'libx264', *extra, '-threads', threads]
-            native([*command, peer], 'matroska-peer', f'{label}-threads-{threads}', own_clock.get(path))
+            native([*command, peer], 'matroska-peer', f'{label}-threads-{threads}', own_clock.get(path),
+                   on_time.get(path))
             output = peer.with_suffix('.mkv')
             try:
                 run([args.candidate, '--native-h264-encoder', 'ffmpeg', *command, output], env=native_only)
@@ -1235,10 +1241,11 @@ def verify(args):
                 same(accepted, False, 'an index that points nowhere')
         return found
 
-    def native(command, group, label, clock=None):
+    def native(command, group, label, clock=None, base_input=None):
         if native_pair(args.candidate, args.baseline_native, command, env=native_only,
                        group=group, label=label, groups=baseline_groups, facts=clock or facts,
-                       changed=None if clock else lambda output: pictures_changed(command, output)):
+                       changed=None if clock else lambda output: pictures_changed(command, output),
+                       base_input=base_input):
             fact_cases.setdefault(group, []).append(label)
         if encoder_changed:
             same_head_pictures(args.driver, tools.ffmpeg, tools.ffprobe, command, Path(command[-1]), anchors)
