@@ -240,6 +240,7 @@ mod tests {
         });
         let video = VideoStream {
             container_matrix: None,
+            indexed: false,
             container: Container::Mp4,
             stream_index: 0,
             stream,

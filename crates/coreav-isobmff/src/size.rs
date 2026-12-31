@@ -119,6 +119,8 @@ pub(crate) struct Sequence {
     pub(crate) size: Option<Size>,
     pub(crate) samples: Option<Samples>,
     pub(crate) color: Option<Color>,
+    /// The width and height of a pixel in H.264.
+    pub(crate) pixel_aspect: Option<(u16, u16)>,
 }
 
 impl Sequence {
@@ -127,7 +129,13 @@ impl Sequence {
             size: geometry.as_ref().and_then(Geometry::display),
             samples: geometry.and_then(|geometry| geometry.samples),
             color: signal.map(Signal::color),
+            pixel_aspect: signal.and_then(|signal| signal.pixel_aspect),
         }
+    }
+
+    /// Whether both state the same pictures, apart from the shape of a pixel.
+    pub(crate) fn agrees(&self, other: &Self) -> bool {
+        (self.size, self.samples, self.color) == (other.size, other.samples, other.color)
     }
 }
 
@@ -184,6 +192,7 @@ pub(crate) fn av1_stored(payload: &[u8]) -> Sequence {
         size: None,
         samples: stored.and_then(|(_, samples)| samples),
         color: stored.map(|(signal, _)| signal.color()),
+        pixel_aspect: None,
     }
 }
 

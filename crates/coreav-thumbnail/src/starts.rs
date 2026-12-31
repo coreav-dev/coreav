@@ -10,12 +10,19 @@ use coreav_isobmff::{
 };
 
 use crate::color::{following, keyframe_color, record_kind};
-use crate::{Error, VideoStream};
+use crate::{Error, Rational, VideoStream};
 
 /// Enough for the header of a picture without parameter sets before it.
 const FIRST_BYTES: u64 = 64;
 /// The most that is read when parameter sets or messages come first.
 const MOST_BYTES: u64 = 4096;
+
+/// The packets that FFmpeg decodes when it opens H.264 without reordered
+/// pictures. It stops earlier after so many bytes or seconds, but not before
+/// the second packet.
+const OPENING_PACKETS: usize = 7;
+const OPENING_BYTES: u64 = 5_000_000;
+const OPENING_SECONDS: i128 = 5;
 
 /// What a stream states about its pictures from some place on; `None` where
 /// it states nothing.
@@ -28,6 +35,8 @@ pub struct Start {
     /// Their colour as the coded data states it; [`VideoStream::color_after`]
     /// gives the one that decoding applies.
     pub color: Option<ColorInfo>,
+    /// The width and height of a pixel that H.264 states with its colour.
+    pub pixel_aspect: Option<(u16, u16)>,
     /// How a message asks to show them.
     pub orientation: Option<DisplayOrientation>,
     /// Pictures are right only some time after a start here.
@@ -48,6 +57,38 @@ impl VideoStream {
             },
             ..stream
         }
+    }
+
+    /// [`Self::initial_color`] with the matrix that FFmpeg gives H.264 whose
+    /// pictures are `in_order` until a sync sample states one: it decodes the
+    /// first packets when it opens the file, and starts with the last matrix
+    /// found there. It doesn't for an MP4 file whose movie box lists them, or
+    /// where the container states a matrix.
+    pub fn opening_color<S: Source>(&self, source: &mut S, in_order: bool) -> ColorInfo {
+        let mut color = self.initial_color();
+        let container = self.container_matrix.is_some_and(|matrix| matrix != 2);
+        if self.stream.codec != Codec::H264 || !in_order || self.indexed || container {
+            return color;
+        }
+        let packets = (self.packets.iter().enumerate()).skip_while(|(_, packet)| !packet.keyframe);
+        let mut now = color;
+        let (mut end, mut bytes) = (None, 0u64);
+        for (count, (index, packet)) in packets.take(OPENING_PACKETS).enumerate() {
+            let seconds = Rational::from_int(OPENING_SECONDS);
+            let end = *end.get_or_insert(packet.time.and_then(|time| time.checked_add(seconds)));
+            let late = (packet.time.zip(end))
+                .is_some_and(|(time, end)| time.checked_lt(end) == Some(false));
+            if count > 1 && (late || bytes >= OPENING_BYTES) {
+                break;
+            }
+            bytes = bytes.saturating_add(packet.size);
+            if packet.keyframe {
+                let start = self.read_start(source, index).unwrap_or_default();
+                now = self.color_after(&start, now);
+            }
+        }
+        color.matrix = now.matrix;
+        color
     }
 
     /// The colour that decoding applies from `start` on, after `before`.
@@ -192,6 +233,7 @@ impl VideoStream {
             size: start.size,
             format,
             color: keyframe_color(self.stream.codec, start.color, head),
+            pixel_aspect: start.pixel_aspect,
             orientation: start.orientation,
             gradual: start.gradual,
             disagrees: start.disagrees,
@@ -328,6 +370,7 @@ mod tests {
         }
         let video = VideoStream {
             container_matrix: None,
+            indexed: false,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(codec),
@@ -368,6 +411,7 @@ mod tests {
         (stream.width, stream.height) = (Some(64), Some(48));
         let mut video = VideoStream {
             container_matrix: None,
+            indexed: false,
             container: crate::Container::Matroska,
             stream_index: 0,
             stream,
@@ -473,6 +517,7 @@ mod tests {
         });
         let video = VideoStream {
             container_matrix: None,
+            indexed: false,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(Codec::H264),
@@ -507,5 +552,118 @@ mod tests {
             assert_eq!(several.unwrap_err().kind, ErrorKind::Timeout);
             assert_eq!(told.len(), most + 1);
         }
+    }
+
+    /// An H.264 parameter set of Baseline profile, 16x16, with a matrix or
+    /// without a colour description (ITU-T H.264, 7.3.2.1.1 and E.1.1).
+    fn parameter_set(matrix: Option<u8>) -> Vec<u8> {
+        let colour = matrix.map_or_else(
+            || "0".into(),
+            |matrix| format!("1 101 0 1 00000001 00000001 {matrix:08b}"),
+        );
+        let bits = format!("1 1 011 1 0 1 1 1 1 0 1 0 0 {colour} 0 0 0 0 0 0 1");
+        let mut bits: Vec<u8> = bits.bytes().filter(|bit| *bit != b' ').collect();
+        bits.resize(bits.len().next_multiple_of(8), b'0');
+        let set = (bits.chunks(8)).map(|byte| byte.iter().fold(0, |n, bit| n << 1 | (bit & 1)));
+        [0, 0, 1, 0x67, 66, 0, 30].into_iter().chain(set).collect()
+    }
+
+    fn h264(packets: Vec<StreamPacket>) -> VideoStream {
+        VideoStream {
+            container_matrix: None,
+            indexed: false,
+            container: crate::Container::Matroska,
+            stream_index: 0,
+            stream: StreamConfig::new(Codec::H264),
+            pixel_aspect: None,
+            orientation: None,
+            time_base: Rational::from_int(1),
+            presentation: None,
+            packets,
+            warnings: Vec::new(),
+            prefix: Vec::new(),
+            in_band: crate::InBand::default(),
+        }
+    }
+
+    fn packet(offset: usize, size: u64, time: i64, keyframe: bool) -> StreamPacket {
+        StreamPacket {
+            offset: offset as u64,
+            size,
+            pts: time,
+            time: Some(Rational::from_int(time.into())),
+            dts: None,
+            duration: None,
+            keyframe,
+            presented: true,
+        }
+    }
+
+    #[test]
+    fn a_sync_sample_states_its_colour_before_a_picture_beyond_what_is_read() {
+        let message = [&[0, 0, 1, 6][..], &[0xFF; 5000], &[0x80]].concat();
+        let sample = [
+            &parameter_set(Some(1)),
+            &message,
+            &[0, 0, 1, 0x65, 0x88][..],
+        ]
+        .concat();
+        let video = h264(vec![packet(0, sample.len() as u64, 0, true)]);
+        let start = video.read_start(&mut SliceSource::new(&sample), 0).unwrap();
+        assert_eq!(start.color.and_then(|color| color.matrix), Some(1));
+        assert_eq!((start.size, start.format), (None, None));
+    }
+
+    /// The matrix that H.264 starts with whose packets have these sizes, times
+    /// in seconds and, at sync samples, matrices in a parameter set.
+    fn opened(pictures: &[(u64, i64, Option<Option<u8>>)]) -> Option<u8> {
+        let (mut file, mut packets) = (Vec::new(), Vec::new());
+        for &(size, time, sync) in pictures {
+            packets.push(packet(file.len(), size, time, sync.is_some()));
+            let set = parameter_set(sync.flatten());
+            file.extend([&set[..], &[0, 0, 1, 0x65, 0x88], &[0xFF; 64]].concat());
+        }
+        let video = h264(packets);
+        let color = video.opening_color(&mut SliceSource::new(&file), true);
+        color.matrix
+    }
+
+    #[test]
+    fn h264_opens_with_a_matrix_only_from_its_first_packets() {
+        const NO: Option<Option<u8>> = Some(None);
+        const YES: Option<Option<u8>> = Some(Some(1));
+        let third = |first, time| opened(&[(first, 0, NO), (64, 0, None), (64, time, YES)]);
+        assert_eq!(third(64, 4), Some(1));
+        assert_eq!(third(64, 5), None);
+        assert_eq!(third(OPENING_BYTES - 65, 0), Some(1));
+        assert_eq!(third(OPENING_BYTES - 64, 0), None);
+        // Neither limit holds before the second packet.
+        assert_eq!(opened(&[(OPENING_BYTES, 0, NO), (64, 9, YES)]), Some(1));
+        // The packets count from the first sync sample on.
+        for (between, matrix) in [(5, Some(1)), (6, None)] {
+            let mut pictures = vec![(64, 0, None); 2];
+            pictures.push((64, 0, NO));
+            pictures.extend(vec![(64, 0, None); between]);
+            pictures.push((64, 0, YES));
+            assert_eq!(opened(&pictures), matrix, "{between}");
+        }
+    }
+
+    #[test]
+    fn h265_does_not_open_with_the_matrix_of_its_first_packets() {
+        // A sequence parameter set of 64x64 that states BT.709, from x265.
+        let set = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x1E, 0xA0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x69, 0x24, 0xCA, 0xF0,
+            0x16, 0xA0, 0x40, 0x40, 0x20, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03,
+            0x02, 0x84,
+        ];
+        let sample = [&[0, 0, 1][..], &set, &[0, 0, 1, 0x28, 1, 0xAF]].concat();
+        let mut video = h264(vec![packet(0, sample.len() as u64, 0, true)]);
+        video.stream = StreamConfig::new(Codec::Hevc);
+        let source = &mut SliceSource::new(&sample);
+        let stated = video.read_start(source, 0).unwrap().color;
+        assert_eq!(stated.and_then(|color| color.matrix), Some(1));
+        assert_eq!(video.opening_color(source, true).matrix, None);
     }
 }

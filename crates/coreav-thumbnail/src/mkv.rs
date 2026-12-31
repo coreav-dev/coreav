@@ -159,6 +159,7 @@ pub(crate) fn plan<S: Source>(
     stated.resize(packets.len(), true);
     Ok(Plan {
         container_matrix: None,
+        indexed: false,
         warnings: Vec::new(),
         stream_index: track.stream_index,
         stream,

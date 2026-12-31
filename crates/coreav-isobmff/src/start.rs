@@ -35,6 +35,8 @@ pub struct SampleStart {
     pub samples: Option<Samples>,
     /// The colour of a sequence parameter set or an AV1 sequence header.
     pub color: Option<Color>,
+    /// The width and height of a pixel that the first H.264 set states.
+    pub pixel_aspect: Option<(u16, u16)>,
     /// What the last H.264 or HEVC display orientation message asks for,
     /// unless it cancels earlier ones.
     pub orientation: Option<DisplayOrientation>,
@@ -45,7 +47,8 @@ pub struct SampleStart {
     /// Several parameter sets state different things, so that `size`,
     /// `samples` and `color` are unknown.
     pub disagrees: bool,
-    /// The bytes given end before the first picture.
+    /// The bytes given end before the first picture. `size` and `samples` are
+    /// then unknown.
     pub cut: bool,
 }
 
@@ -53,7 +56,7 @@ impl SampleStart {
     /// Which of several sets a picture uses isn't known.
     fn with(self, sequences: &[Sequence]) -> Self {
         let first = sequences.first().copied().unwrap_or_default();
-        let disagrees = sequences.iter().any(|other| *other != first);
+        let disagrees = sequences.iter().any(|other| !first.agrees(other));
         let stated = if disagrees {
             Sequence::default()
         } else {
@@ -63,6 +66,7 @@ impl SampleStart {
             size: stated.size,
             samples: stated.samples,
             color: stated.color,
+            pixel_aspect: stated.pixel_aspect,
             disagrees,
             ..self
         }
@@ -119,6 +123,7 @@ const CUT: SampleStart = SampleStart {
     size: None,
     samples: None,
     color: None,
+    pixel_aspect: None,
     orientation: None,
     gradual: false,
     disagrees: false,
@@ -168,7 +173,7 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
             Some(Unit::Sequence(read)) => {
                 let sequence = read(unit);
                 let [first, other] = sequences.get_or_insert([sequence; 2]);
-                if sequence != *first {
+                if !first.agrees(&sequence) {
                     *other = sequence;
                 }
             }
@@ -180,10 +185,13 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
         let Some(after) = after else { break };
         rest = after;
     }
+    // Whole parameter sets before the cut still state the colour.
+    let stated = start.with(sequences.as_ref().map_or(&[], |both| both));
     SampleStart {
-        disagrees: sequences.is_some_and(|[first, other]| first != other),
+        size: None,
+        samples: None,
         cut: true,
-        ..start
+        ..stated
     }
 }
 
@@ -429,6 +437,14 @@ mod tests {
         assert_eq!(start.samples, samples(2, 10));
         let color = start.color.unwrap();
         assert_eq!((color.matrix, color.full_range), (Some(14), Some(true)));
+        // The bytes end before the picture.
+        let cut = SampleStart {
+            size: None,
+            samples: None,
+            cut: true,
+            ..start
+        };
+        assert_eq!(sample_start(format, &sized(&[&sps])), cut);
         let mut record = vec![
             1,
             122,
