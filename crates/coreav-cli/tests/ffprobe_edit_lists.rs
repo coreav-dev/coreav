@@ -489,7 +489,12 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
                 let name = format!("{codec}-{start}-{}.mp4", maps.len());
                 let coded = ["-c:v", "copy", "-c:a", codec, "-t", "8"];
                 files.make(&name, &[&first[..], &late, maps, &coded, &clock].concat());
-                let shown = ["-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"];
+                let shown = [
+                    "-select_streams",
+                    "v",
+                    "-show_entries",
+                    "stream=r_frame_rate",
+                ];
                 let (native, reference) = both(&shown, Some(&files.0.join(&name)), &[]);
                 let print = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
                 assert!(native.status.success(), "{name}: {native:?}");
@@ -510,7 +515,12 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
     bytes[sizes + 4 * 120..][..4].copy_from_slice(&(200_u32 << 20).to_be_bytes());
     let large = files.0.join("large.mp4");
     std::fs::write(&large, bytes).unwrap();
-    let shown = ["-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"];
+    let shown = [
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "stream=r_frame_rate",
+    ];
     let (whole, _) = both(&shown, Some(&late), &[]);
     let (cut, _) = both(&shown, Some(&large), &[]);
     assert!(cut.status.success(), "{cut:?}");
