@@ -289,28 +289,23 @@ mod with_ffmpeg {
                 ffmpeg(&[&input[..], &["-c", "copy", turn.to_str().unwrap()]].concat());
                 src = turn;
             }
-            for width in ["320", "321", "160"] {
-                let label = format!("{name} {width}");
+            let kinds = ["png", "jpg"].map(|kind| ["320", "321", "160"].map(|width| (width, kind)));
+            for (width, kind) in kinds.concat() {
+                let label = format!("{name} {width} {kind}");
                 let [out, reference] =
-                    ["", "-ref"].map(|end| tmp(&format!("{name}-{width}{end}.png")));
+                    ["", "-ref"].map(|end| tmp(&format!("{name}-{width}{end}.{kind}")));
                 let (src, out) = (src.to_str().unwrap(), out.to_str().unwrap());
                 let (code, stdout, stderr) =
                     thumbnail(&[src, "--width", width, "-o", out, "--force"]);
                 assert_eq!(code, 0, "{label}: {stderr}");
                 let summary: Value = serde_json::from_str(&stdout).unwrap();
                 let scale = format!("scale={width}:{}", summary["output"]["height"]);
-                let theirs = reference.to_str().unwrap();
-                ffmpeg(&[
-                    "-i",
-                    src,
-                    "-frames:v",
-                    "1",
-                    "-vf",
-                    &scale,
-                    "-pix_fmt",
-                    "rgb24",
-                    theirs,
-                ]);
+                let own_format: &[&str] = match kind {
+                    "png" => &["-pix_fmt", "rgb24"],
+                    _ => &["-q:v", "2"],
+                };
+                let input = ["-i", src, "-frames:v", "1", "-vf", &scale];
+                ffmpeg(&[&input, own_format, &[reference.to_str().unwrap()]].concat());
                 let (ours, theirs) = (rgb(Path::new(out)), rgb(&reference));
                 assert_eq!(ours.len(), theirs.len(), "{label}");
                 let sum: u64 = (ours.iter().zip(&theirs))
@@ -321,8 +316,14 @@ mod with_ffmpeg {
                 // and 4:2:2, less exactly.
                 let pairs = width != "321" && format != "yuv444p";
                 // It scales turned 4:2:2 in two steps.
-                let most = match (format, turned) {
-                    ("yuv422p", true) => 4.0,
+                let most = match (kind, format, turned) {
+                    // A JPEG keeps noise less well, and FFmpeg's has more chroma
+                    // than 4:2:0 from 4:2:2 and 4:4:4.
+                    ("jpg", "yuv420p", _) => 9.0,
+                    ("jpg", "yuv422p", false) => 18.0,
+                    ("jpg", "yuv422p", true) if width == "160" => 25.0,
+                    ("jpg", ..) => 29.5,
+                    (_, "yuv422p", true) => 4.0,
                     _ if pairs => 2.0,
                     _ => 1.0,
                 };

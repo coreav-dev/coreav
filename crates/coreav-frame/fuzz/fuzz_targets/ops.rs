@@ -71,6 +71,7 @@ fuzz_target!(|data: &[u8]| {
     for chroma in [
         ChromaUpsampling::Full,
         ChromaUpsampling::FfmpegCompatible,
+        ChromaUpsampling::FfmpegShared,
     ] {
         if let Ok(rgb) = picture.resize_to_rgb(tw, th, filter, &color, chroma) {
             assert_eq!(rgb.format(), PixelFormat::Rgb24);

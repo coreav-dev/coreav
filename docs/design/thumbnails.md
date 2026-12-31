@@ -368,6 +368,15 @@ odd: then chroma is interpolated between rows, and with an odd width also
 between columns (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights). On
 the development set this lifted the files that agreed worst with FFmpeg's
 images (the results are in `docs/spikes/thumbnail-bench/`).
+Chroma at every output pixel is resampled in an upper and a lower half, one
+after the other, so it takes no more memory than chroma at every second one.
+A scaled JPEG thumbnail uses `FfmpegShared`: each chroma sample is shown on
+two by two output pixels, which the encoder's 4:2:0 keeps. FFmpeg also scales
+chroma to a JPEG's own chroma size at once. Resampling it to every pixel first
+and averaging it in the encoder blurs it twice. Where the video has more chroma
+than 4:2:0, FFmpeg writes a JPEG of 4:2:2 or 4:4:4 and CoreAV one of 4:2:0. At
+an odd side of the image, chroma that isn't subsampled in the video is then
+taken from the middle of the pixels that share it, where JFIF places it.
 `Full` (each chroma plane from its own siting
 to every output pixel) keeps more chroma detail and stays available; for a
 JPEG, which is 4:2:0 anyway, the difference is lost in the encoding.
@@ -375,7 +384,8 @@ Rotation is applied to the decoded picture before resampling, as FFmpeg's
 autorotation does, so that chroma pairs follow the image's orientation; a
 quarter turn of 4:2:2, which has no Y'CbCr format, turns the RGB result.
 FFmpeg turns such a picture as 4:4:4, so when it is scaled its chroma is
-resampled to every output pixel.
+resampled to every output pixel, or for a JPEG with even sides to every two by
+two.
 So does `Full`, since the chroma siting it honours describes the picture
 as decoded, not turned.
 

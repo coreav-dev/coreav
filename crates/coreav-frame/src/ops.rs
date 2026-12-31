@@ -322,19 +322,23 @@ impl Picture {
         // FFmpeg shows one chroma sample on two output pixels, but not at an
         // odd output width or from chroma of the full width.
         let wide = dst_w % 2 != 0 || (sx == 0 && format.plane_count() > 1);
-        let chroma_w = if compatible && !unscaled && !wide {
-            dst_w / 2
+        let scaled = compatible && !unscaled;
+        let shared = scaled && chroma == ChromaUpsampling::FfmpegShared;
+        let chroma_w = if shared || (scaled && !wide) {
+            dst_w.div_ceil(2)
         } else {
             dst_w
         };
+        // Chroma at every pixel is resampled in two parts, which take the room
+        // of chroma at every second one.
+        let parts = if scaled && chroma_w == dst_w { 2 } else { 1 };
+        let part_h = dst_h.div_ceil(parts);
         let sample = format.sample_bytes();
         // Chroma between rows is kept unrounded until the conversion.
         let between = compatible && unscaled && dst_h % 2 != 0;
         let mut whole: Vec<Vec<f64>> = Vec::new();
-        let mut channels: Vec<Vec<f32>> = Vec::new();
-        channels
-            .try_reserve_exact(format.plane_count())
-            .map_err(|_| FrameError::OutOfMemory)?;
+        let mut luma = Vec::new();
+        let mut narrow = Vec::new();
         for plane in 0..format.plane_count() {
             let (fx, fy) = if plane == 0 { (0, 0) } else { (sx, sy) };
             let (src_w, src_h) = plane_dims(format, plane, self.width(), self.height())?;
@@ -357,6 +361,11 @@ impl Picture {
                         nearest_taps(dst_h, fy)?
                     },
                 )
+            } else if shared {
+                (
+                    shared_taps(src_w, dst_w, fx, filter)?,
+                    shared_taps(src_h, dst_h, fy, filter)?,
+                )
             } else {
                 (
                     ffmpeg_taps(src_w, chroma_w, filter)?,
@@ -368,13 +377,12 @@ impl Picture {
                 whole.push(resample_whole(&source, &h, &v)?);
                 continue;
             }
-            channels.push(resample_with_parallelism(
-                &source,
-                &h,
-                &v,
-                Order::VerticalFirst,
-                parallel,
-            )?);
+            if plane == 0 {
+                let order = Order::VerticalFirst;
+                luma = resample_with_parallelism(&source, &h, &v, order, parallel)?;
+            } else {
+                narrow.push((source, h, v, Vec::new()));
+            }
         }
         let matrix = if let PixelFormat::Gbr { .. } = format {
             Matrix::Identity
@@ -382,8 +390,6 @@ impl Picture {
             Matrix::from_code(color.matrix)
         };
         let levels = Levels::new(format.depth(), color.full_range.unwrap_or(false));
-        let (luma, narrow) =
-            (channels.split_first()).ok_or(FrameError::InvalidGeometry("no luma plane"))?;
         // Monochrome has no chroma planes: neutral chroma.
         let mid = f64::from(1u16 << (format.depth().clamp(8, 16) - 1));
         let mut lines = [Vec::new(), Vec::new()];
@@ -394,11 +400,23 @@ impl Picture {
         }
         let step = if chroma_w == dst_w { 1 } else { 2 };
         for y in 0..dst_h {
-            let range = y * chroma_w..(y + 1) * chroma_w;
+            if y % part_h == 0 {
+                for (_, _, _, rows) in &mut narrow {
+                    *rows = Vec::new();
+                }
+                for (source, h, v, rows) in &mut narrow {
+                    let v = v.chunks(part_h).nth(y / part_h).unwrap_or_default();
+                    let order = Order::VerticalFirst;
+                    *rows = resample_with_parallelism(source, h, v, order, parallel)?;
+                }
+            }
+            let row = y % part_h;
+            let row = if shared { row / 2 } else { row };
+            let range = row * chroma_w..(row + 1) * chroma_w;
             for (plane, line) in lines.iter_mut().enumerate() {
                 if let Some(row) = whole.get(plane).and_then(|p| p.get(range.clone())) {
                     line.copy_from_slice(row);
-                } else if let Some(row) = narrow.get(plane).and_then(|p| p.get(range.clone())) {
+                } else if let Some(row) = (narrow.get(plane)).and_then(|p| p.3.get(range.clone())) {
                     for (to, from) in line.iter_mut().zip(row) {
                         *to = f64::from(*from);
                     }
@@ -578,6 +596,10 @@ pub enum ChromaUpsampling {
     /// between columns.
     #[default]
     FfmpegCompatible,
+    /// The same at the source size. Elsewhere each chroma sample is shown on
+    /// two by two output pixels, for an image that is then stored in 4:2:0:
+    /// FFmpeg scales chroma to that size at once and not first to every pixel.
+    FfmpegShared,
 }
 
 /// Where the chroma samples of [`Picture::resize_with`] sit.
@@ -617,6 +639,28 @@ fn ffmpeg_taps(src: usize, dst: usize, filter: Filter) -> Result<Vec<Taps>, Fram
     let step = fixed as f64 / 65536.0;
     taps(src, dst, step, filter, Edge::FfmpegCompatible, |i| {
         (index_f64(i) + 0.5) * step - 0.5
+    })
+}
+
+/// Taps of [`ChromaUpsampling::FfmpegShared`]: from `src` samples to one for
+/// each two of `dst` output positions, on the plane's own grid. FFmpeg keeps
+/// chroma that isn't subsampled (`shift` 0) at every position, so at an odd
+/// `dst` it is taken from the middle of the positions that share it.
+fn shared_taps(
+    src: usize,
+    dst: usize,
+    shift: u32,
+    filter: Filter,
+) -> Result<Vec<Taps>, FrameError> {
+    let pairs = dst.div_ceil(2);
+    if shift != 0 || dst % 2 == 0 {
+        return ffmpeg_taps(src, pairs, filter);
+    }
+    let step = index_f64(src) / index_f64(dst);
+    let edge = Edge::FfmpegCompatible;
+    taps(src, pairs, 2.0 * step, filter, edge, |i| {
+        let end = (2 * i + 2).min(dst);
+        index_f64(2 * i + end) / 2.0 * step - 0.5
     })
 }
 
@@ -901,6 +945,34 @@ mod tests {
             .resize_with(8, 4, Filter::Bicubic, ChromaSiting::FfmpegCompatible)
             .expect("resize");
         assert_eq!(resized.to_planar().expect("planar"), planar);
+    }
+
+    /// Over a ramp, each sample is the middle of the positions that share it.
+    #[test]
+    fn shared_taps_sit_in_the_middle_of_their_pixels() {
+        for dst in [8, 9] {
+            let taps = shared_taps(dst, dst, 0, Filter::Bilinear).expect("taps");
+            assert_eq!(taps.len(), dst.div_ceil(2));
+            for (i, tap) in taps.iter().enumerate().skip(1).take(taps.len() - 2) {
+                let mean: f32 = (tap.start..)
+                    .zip(&tap.weights)
+                    .map(|(at, w)| at as f32 * w)
+                    .sum();
+                let middle = 2.0 * i as f32 + 0.5;
+                assert!((mean - middle).abs() < 1e-3, "{dst} {i}: {mean}");
+            }
+        }
+        // The last position of an odd size has a sample of its own.
+        let last = shared_taps(9, 9, 0, Filter::Bilinear).expect("taps").pop();
+        let own = Taps {
+            start: 7,
+            weights: vec![0.25, 0.75],
+        };
+        assert_eq!(last, Some(own));
+        // Subsampled chroma stays on its own grid, as in FFmpeg.
+        let own = ffmpeg_taps(5, 5, Filter::Bicubic).expect("taps");
+        let shared = shared_taps(5, 9, 1, Filter::Bicubic).expect("taps");
+        assert_eq!(shared, own);
     }
 
     /// Weights of FFmpeg's default scaler, measured as a black box: 16-bit
