@@ -105,18 +105,21 @@ impl<O, T, E> Shared<O, T, E> {
         let Some(mut output) = self.lock().output.take() else {
             return;
         };
-        let mut error = None;
-        while error.is_none() {
-            let Some(item) = self.next() else {
-                break;
-            };
-            error = work(&mut output, item).err();
-            self.lock().busy = None;
+        while let Some(item) = self.next() {
+            let written = work(&mut output, item);
+            let mut state = self.lock();
+            state.busy = None;
+            if let Err(error) = written {
+                // In one step, or a caller could take the item for written.
+                state.error = Some(error);
+                state.output = Some(output);
+                state.stop();
+                return;
+            }
+            drop(state);
             self.changed.notify_all();
         }
-        let mut state = self.lock();
-        state.output = Some(output);
-        state.error = error;
+        self.lock().output = Some(output);
     }
 
     /// The next item, once there is one, or `None` after the last.
@@ -141,6 +144,11 @@ impl<O, T, E> State<O, T, E> {
         self.stopped || self.next.is_none() && (ahead || self.busy.is_none())
     }
 
+    fn stop(&mut self) {
+        self.stopped = true;
+        self.next = None;
+    }
+
     fn held(&self) -> Held {
         let next = self.next.as_ref().map(|(_, bytes)| *bytes);
         let bytes = [self.busy, next];
@@ -155,9 +163,7 @@ struct Stopped<'a, O, T, E>(&'a Shared<O, T, E>);
 
 impl<O, T, E> Drop for Stopped<'_, O, T, E> {
     fn drop(&mut self) {
-        let mut state = self.0.lock();
-        state.stopped = true;
-        state.next = None;
+        self.0.lock().stop();
         self.0.changed.notify_all();
     }
 }
@@ -508,6 +514,29 @@ mod tests {
         reader.join().unwrap();
     }
 
+    /// The thread and the caller meet at the lock in another order each time.
+    #[test]
+    fn a_failed_item_is_never_seen_as_written() {
+        let looks: [fn(&mut Numbers); 2] = [
+            |_| {},
+            |writer| {
+                while writer.held().items > 0 {
+                    std::hint::spin_loop();
+                }
+            },
+        ];
+        for look in looks {
+            for _ in 0..3_000 {
+                let (mut writer, _began, go) = slow(true);
+                assert_eq!(writer.give(13, 10), Ok(()));
+                go.send(()).unwrap();
+                look(&mut writer);
+                assert_eq!(writer.wait(), Err(13));
+                assert!(numbers(&mut writer).is_empty());
+            }
+        }
+    }
+
     #[test]
     fn settling_counts_the_time_of_a_write_that_still_runs() {
         let (mut writer, began, go) = slow(true);
@@ -535,8 +564,9 @@ mod tests {
         assert_eq!(numbers(&mut writer), [1, 2]);
     }
 
-    #[test]
-    fn a_panic_in_the_thread_ends_the_callers_wait() {
+    /// Whether a caller that does `rest` with a writer comes back when the
+    /// thread panics while it writes the caller's first item.
+    fn comes_back(rest: fn(&mut Writer<Receiver<()>, u32, u32>)) -> bool {
         let (go, gone) = sync_channel(1);
         let (done, ended) = sync_channel::<()>(1);
         let caller = thread::spawn(move || {
@@ -546,14 +576,23 @@ mod tests {
                 panic!("the output broke")
             };
             let mut writer = Writer::new(gone, broken, true, true, Arc::default());
-            for n in 0..3 {
-                let _ = writer.give(n, 10);
-            }
+            let _ = writer.give(0, 10);
+            rest(&mut writer);
         });
         thread::sleep(Duration::from_millis(100));
         go.send(()).unwrap();
         let ended = ended.recv_timeout(Duration::from_secs(20));
-        assert_eq!(ended, Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
-        assert!(caller.join().is_err());
+        ended == Err(std::sync::mpsc::RecvTimeoutError::Disconnected) && caller.join().is_err()
+    }
+
+    #[test]
+    fn a_panic_in_the_thread_ends_the_callers_wait() {
+        assert!(comes_back(|writer| {
+            let _ = writer.give(1, 10);
+            let _ = writer.give(2, 10);
+        }));
+        assert!(comes_back(|writer| {
+            let _ = writer.wait();
+        }));
     }
 }

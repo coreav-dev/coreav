@@ -295,6 +295,7 @@
     "a_copy_keeps_the_full_titles_that_fit_and_says_that_others_do_not",
     "a_copy_names_a_cover_picture_that_cannot_be_read",
     "a_copy_of_a_cut_to_matroska_ends_the_sound_where_the_oracle_does",
+    "a_copy_of_a_cut_to_matroska_states_the_rate_as_the_oracle_does",
     "a_copy_of_a_file_that_starts_late_starts_as_the_oracles_does",
     "a_copy_of_audio_that_starts_before_zero_starts_as_the_oracles_does",
     "a_copy_states_the_display_size_as_the_oracle_does",
