@@ -257,10 +257,11 @@ jobs:
           key: wasm-module-sizes-${{ github.sha }}
           restore-keys: wasm-module-sizes-
       - name: Print the module sizes against main's
+        id: sizes
         continue-on-error: true
         run: node packages/wasm/scripts/size-change.mjs "$RUNNER_TEMP/wasm-sizes/sizes.json" --record
       - name: Keep main's module sizes
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: steps.sizes.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
         with:
