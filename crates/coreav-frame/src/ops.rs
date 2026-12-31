@@ -1069,8 +1069,11 @@ mod tests {
                 }
             }
         }
-        for turns in 0..4 {
-            let turn = Orientation::clockwise(turns);
+        let turns = (0..4).flat_map(|quarters| {
+            [false, true].map(|mirrored| Orientation::from_message(mirrored, false, quarters << 14))
+        });
+        for turn in turns {
+            let turn = turn.expect("a quarter turn");
             for (width, height) in [(9, 7), (9, 8), (8, 7)] {
                 let chroma = ChromaUpsampling::FfmpegShared(turn);
                 let shown = picture
@@ -1090,11 +1093,11 @@ mod tests {
                     for at in (0..pair[0].len()).step_by(2) {
                         let block = pair.iter().flat_map(|row| row.iter().skip(at).take(2));
                         let block: std::collections::BTreeSet<_> = block.collect();
-                        assert_eq!(block.len(), 1, "{turns} {width}x{height}");
+                        assert_eq!(block.len(), 1, "{turn:?} {width}x{height}");
                         colours.extend(block.into_iter().copied());
                     }
                 }
-                assert!(colours.len() > 10, "{turns} {width}x{height}");
+                assert!(colours.len() > 10, "{turn:?} {width}x{height}");
                 let first = picture
                     .with_chroma(Chroma::Cs444)
                     .and_then(|whole| whole.oriented(turn))
@@ -1113,8 +1116,8 @@ mod tests {
                     .max();
                 // The upright picture keeps FFmpeg's place for subsampled chroma.
                 assert!(
-                    turns == 0 || furthest <= Some(2),
-                    "{turns} {width}x{height}: {furthest:?}"
+                    turn.is_upright() || furthest <= Some(2),
+                    "{turn:?} {width}x{height}: {furthest:?}"
                 );
             }
         }
