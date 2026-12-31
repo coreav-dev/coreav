@@ -140,6 +140,58 @@ class Timestamps(unittest.TestCase):
         self.assertEqual((r['reason'], r['packet']), ('duration differs from coreav remux', 1))
         self.assertFalse(tc.compare_audio(src, out, None)['ok'])
 
+    def test_the_start_of_a_file_is_exact(self):
+        f = Fraction
+        starts = [f(1, 2), f(21026, 44100), None]
+        self.assertEqual(tc.exact_start('0.476780', starts), f(10513, 22050))
+        self.assertEqual(tc.exact_start('0.500000', starts), f(1, 2))
+        for printed in ('0.476782', 'N/A', None):
+            self.assertIsNone(tc.exact_start(printed, starts))
+
+    def judge(self, frames, pts, printed='0.476780', passthrough=True, duration=1024):
+        """B2 and B3 of an output of a source whose video starts at 0.5 s and whose sound starts at 21026/44100 s."""
+        def sound(first, length=1024):
+            return '1/44100', [{'pts': first + 1024 * i, 'dts': first + 1024 * i, 'duration': length,
+                                'data_hash': f'MD5:{i}'} for i in range(3)]
+
+        def jrun(cmd, timeout=None):
+            return SimpleNamespace(returncode=0, stderr=b''), remuxed if 'remux' in cmd else document
+
+        videos = {'in.mp4': [6400, 6912, 7424], 'out.mp4': frames}
+        sounds = {'in.mp4': sound(21026), 'out.mp4': sound(pts, duration), 'remux.mp4': sound(21026)}
+        document = {'format': {'start_time': printed},
+                    'streams': [{'index': 0, 'codec_type': 'video', 'time_base': '1/12800', 'start_pts': 6400},
+                                {'index': 1, 'codec_type': 'audio', 'time_base': '1/44100', 'start_pts': 21026}]}
+        remuxed = {'streams': [{'kind': 'video', 'stream_index': 0}, {'kind': 'audio', 'stream_index': 1}]}
+        args = SimpleNamespace(ffprobe='ffprobe', coreav='coreav', decode_oracle=None)
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(tc, 'jrun', side_effect=jrun), \
+                mock.patch.object(tc, 'run', return_value=SimpleNamespace(returncode=0, stderr=b'')), \
+                mock.patch.object(tc, 'video_bytes_and_rate', return_value=(1, 1)), \
+                mock.patch.object(tc, 'frames', side_effect=lambda _, path, select: ('1/12800', videos[path])), \
+                mock.patch.object(tc, 'packets', side_effect=lambda _, path, select, data_hash=False:
+                                  sounds[os.path.basename(path)]):
+            layout = {'video': 0, 'audio': [1], 'videos': 1, 'streams': 2}
+            res = tc.judge_output(args, tc.Source(args, 'in.mp4'), 'out.mp4', layout, 0, [1], pathlib.Path(temp),
+                                  passthrough=passthrough)
+        return res['B2']['ok'], res['B3']['ok']
+
+    def test_passthrough_counts_from_the_start_of_the_file(self):
+        self.assertEqual(self.judge([297, 809, 1321], 0), (True, True))
+        # The times of the source, as every other command keeps them.
+        self.assertEqual(self.judge([6400, 6912, 7424], 21026), (False, False))
+        self.assertEqual(self.judge([6400, 6912, 7424], 21026, passthrough=False), (True, True))
+        self.assertEqual(self.judge([297, 809, 1321], 0, passthrough=False), (True, False))
+        # Both moved by one packet of sound too little, and the sound by one sample.
+        self.assertEqual(self.judge([594, 1106, 1618], 1024), (False, False))
+        self.assertEqual(self.judge([297, 809, 1321], 1), (True, False))
+        # Moved apart: by less than B2's millisecond, and by a frame.
+        self.assertEqual(self.judge([298, 810, 1322], 0), (False, True))
+        self.assertEqual(self.judge([809, 1321, 1833], 0), (False, True))
+        self.assertEqual(self.judge([297, 809, 1321], 0, duration=1023), (True, False))
+        # A start that no stream has is not judged as 0.
+        self.assertEqual(self.judge([297, 809, 1321], 0, printed='0.4'), (False, False))
+        self.assertEqual(self.judge([6400, 6912, 7424], 21026, printed=None), (False, False))
+
 
 class NotCarried(unittest.TestCase):
     def test_only_codec_refusals_count(self):

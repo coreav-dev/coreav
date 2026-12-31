@@ -58,6 +58,11 @@ Then, for each arm's output (and the baseline's, for information):
   cannot carry), `coreav remux --streams <the source's audio> IN`. A file
   counts as one with audio when that remux keeps an audio stream, for arms
   that fail and arms that succeed alike.
+- With --compat, the output of a command with `-fps_mode passthrough` counts
+  from the start of the source file, as `ffprobe` gives it for the source: B3
+  expects every audio timestamp at the remux's less exactly that start, and B2
+  the first video frame at the tick of the output nearest to its source time
+  less that start. A source that starts before 0 keeps its times.
 - B4: PSNR, the `average` of FFmpeg's `psnr` filter, pairing the n-th
   presented frame of each input: both inputs `-noautorotate -reinit_filter
   0`, each through `scale=W:H` at the output's size and then
@@ -437,9 +442,9 @@ def compare_offset(src_video, src_audio, out_video, out_audio):
     return {'ok': abs(d) <= AV_OFFSET, 'difference': fstr(d), 'difference_seconds': float(d)}
 
 
-def compare_audio(src, out, remux):
+def compare_audio(src, out, remux, start=Fraction(0)):
     """B3 for one stream: each argument is (time base, packets). Count and data against the source; pts, dts and
-    duration as exact rationals against `coreav remux`'s same stream."""
+    duration as exact rationals against `coreav remux`'s same stream, whose pts and dts count from `start`."""
     (_, sp), (otb, op) = src, out
     res = {'source_packets': len(sp), 'output_packets': len(op)}
     if len(sp) != len(op):
@@ -450,15 +455,41 @@ def compare_audio(src, out, remux):
         return dict(res, ok=False, reason='packet data differs', packet=bad)
     if remux is None:
         return dict(res, ok=False, reason='no coreav remux stream to compare timestamps with')
+    if start is None:
+        return dict(res, ok=False, reason='the start of the source is not known')
     rtb, rp = remux
     if len(rp) != len(op):
         return dict(res, ok=False, reason='packet count differs from coreav remux', remux_packets=len(rp))
     for i, (a, b) in enumerate(zip(op, rp)):
         for key in ('pts', 'dts', 'duration'):
-            if rational(a.get(key), otb) != rational(b.get(key), rtb):
+            expected = rational(b.get(key), rtb)
+            if expected is not None and key != 'duration':
+                expected -= start
+            if rational(a.get(key), otb) != expected:
                 return dict(res, ok=False, reason=f'{key} differs from coreav remux', packet=i,
                             output=fstr(rational(a.get(key), otb)), remux=fstr(rational(b.get(key), rtb)))
     return dict(res, ok=True)
+
+
+def compare_first_frame(src_tb, src, out_tb, out, start):
+    """The first video frame of an output that counts from `start`: at the tick of its time base nearest to the
+    source's time less that start."""
+    source, output = first_time(src_tb, src), first_time(out_tb, out)
+    if source is None or output is None or start is None:
+        return {'ok': False, 'reason': 'a first time, or the start of the source, is missing'}
+    tick = Fraction(str(out_tb))
+    expected = math.floor((source - start) / tick + Fraction(1, 2)) * tick
+    res = {'ok': output == expected, 'output': fstr(output), 'expected': fstr(expected)}
+    return res if res['ok'] else dict(res, reason='the first frame is not moved by the start of the source')
+
+
+def exact_start(printed, starts):
+    """The start of a file as an exact Fraction: `ffprobe` prints it in microseconds, and it is the first of the
+    streams' exact `starts` that lies within one of them. None when no stream does."""
+    if printed in (None, 'N/A', ''):
+        return None
+    near = [s for s in starts if s is not None and abs(s - Fraction(printed)) < Fraction(1, 10 ** 6)]
+    return min(near, default=None)
 
 
 def first_time(tb, values):
@@ -647,6 +678,17 @@ class Source:
             self._audio[index] = packets(self.args.ffprobe, self.path, str(index), data_hash=True)
         return self._audio[index]
 
+    def start(self):
+        """Where an output with `-fps_mode passthrough` counts from: the start of the file, or 0 when that is before
+        0 (docs/design/transcode.md, "Passthrough"). None when it is not known."""
+        r, d = jrun([self.args.ffprobe, '-v', 'error', '-show_entries', 'format=start_time:stream=time_base,start_pts',
+                     '-of', 'json', self.path])
+        if d is None or r.returncode != 0:
+            return None
+        start = exact_start((d.get('format') or {}).get('start_time'),
+                            [rational(s.get('start_pts'), s.get('time_base')) for s in d.get('streams', [])])
+        return None if start is None else max(start, Fraction(0))
+
     def has_audio(self):
         """Whether the file counts as one "with audio" for B3: `coreav remux IN` keeps an audio stream (or, when
         the remux cannot run, the source has one). The same rule for arms that succeed and arms that fail."""
@@ -794,13 +836,17 @@ def streams_read(ostreams, layout, audio):
                     for a in layout['audio']))
 
 
-def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expected_audio=None, extra_audio=0):
+def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expected_audio=None, extra_audio=0,
+                 passthrough=False):
     """B1 to B3 of one output file, and what B4 needs of it. `layout` places the written streams in the output
     (output_layout, baseline_layout); video_index and audio_indices are the source streams they come from.
     `expected_audio`: the source audio streams B3 expects written, by default those `coreav remux IN` keeps.
     `extra_audio`: the audio streams written beside audio_indices that are not their packets (encoded, say), which B1
-    counts and B3 leaves to the caller."""
+    counts and B3 leaves to the caller.
+    `passthrough`: the output counts from the start of the source file, which B2 and B3 then expect taken off the
+    first video frame and off every audio packet."""
     res = {'layout': layout}
+    start = src.start() if passthrough else Fraction(0)
     vi = layout['video']
     # B1
     r = run([args.ffprobe, '-v', 'error', '-select_streams', str(vi), '-show_frames', out], stdout=subprocess.DEVNULL)
@@ -840,6 +886,11 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
         b2['av_offsets'] = offsets
         if offsets and not offsets[0]['ok']:
             b2 = dict(b2, ok=False, reason=(b2.get('reason') or 'A/V offset differs'))
+        if passthrough:
+            moved = compare_first_frame(stb, sframes, otb, oframes, start)
+            b2.update(source_start=fstr(start), first_frame=moved)
+            if not moved['ok']:
+                b2 = dict(b2, ok=False, reason=(b2.get('reason') or moved['reason']))
         res['B2'] = b2
     # B3: judged on every file with audio (Source.has_audio) and every output that wrote some.
     if audio_indices or src.has_audio():
@@ -852,7 +903,7 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
                 per.append({'ok': False, 'reason': 'packets not read'})
                 continue
             rm = remux.get(a) if isinstance(remux, dict) else None
-            c = compare_audio(s, o, rm if rm and rm[0] is not None else None)
+            c = compare_audio(s, o, rm if rm and rm[0] is not None else None, start)
             if isinstance(remux, str):
                 c['remux_error'] = remux
             per.append(dict(c, stream_index=a))
@@ -1101,7 +1152,7 @@ def check_compat(args, path, key, cls, tmp):
         arm.update(judge_output(args, src, out, copy_layout, video, [source for _, source in copied], tmp,
                                 expected_audio=(None if expected is None else
                                                 [a for a in expected if a is not None]),
-                                extra_audio=len(encoded)))
+                                extra_audio=len(encoded), passthrough='passthrough' in shlex.split(commands[key])))
         arm['layout'] = layout
         if encoded:
             arm['B3'] = dict(arm.get('B3', {'ok': True}), encoded_streams=encoded,
