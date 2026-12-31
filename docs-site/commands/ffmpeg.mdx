@@ -166,7 +166,7 @@ Languages are written as the three-letter codes that the MP4 standard asks for, 
 
 ### Tags that are not UTF-8
 
-Matroska and MP4 ask for UTF-8. In Matroska output, in encodes of audio alone, and in MP4 output from a Matroska or WebM file, bytes of a tag or name that are not valid UTF-8 become the character U+FFFD, where FFmpeg copies them. One warning per command says how many texts were changed so. A text that has this character in the source is not counted.
+Matroska and MP4 ask for UTF-8. In Matroska output, in encodes of audio alone, and in MP4 output from a Matroska or WebM file, bytes of a tag or name that are not valid UTF-8 become the character U+FFFD, where FFmpeg copies them. One warning per command says how many texts were changed so. A text that has this character in the source is not counted, unless a changed text of the same file reads the same.
 
 ### Large source tags
 

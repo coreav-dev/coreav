@@ -370,7 +370,28 @@ fn the_tags_of_the_source_are_kept() {
         assert_eq!(actual.0["title"], "Song", "{file}");
         assert_eq!(actual.2.as_ref().and_then(Value::as_str), name, "{file}");
     }
-    let (source, output) = (dir.join("warned.mkv"), dir.join("out.mp4"));
+    // Long tags are read up to 16 MiB together.
+    let (source, output) = (dir.join("long.mp4"), dir.join("out.mp4"));
+    let list = dir.join("tags.txt");
+    for (length, kept) in [(5 << 18, true), (17 << 20, false)] {
+        let comment = "x".repeat(length);
+        let text = format!(";FFMETADATA1\ntitle=Song\ncomment={comment}\n");
+        std::fs::write(&list, text).unwrap();
+        let mut args = vec!["-i", list.to_str().unwrap(), "-map_metadata", "1"];
+        args.extend(["-c:a", "flac", "-strict", "-2"]);
+        run(&wav, &args, &source);
+        let result = native(&source, &output, true, &[]);
+        assert!(result.status.success(), "{length}: {result:?}");
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(said.lines().count(), usize::from(!kept), "{length}: {said}");
+        let missing = said.contains("some tags are not in the output");
+        assert_eq!(missing, !kept, "{length}: {said}");
+        let written = tags(&output).0;
+        assert_eq!(written["title"], "Song", "{length}");
+        let read = written.get("comment").and_then(Value::as_str);
+        assert_eq!(read, kept.then_some(comment.as_str()), "{length}");
+    }
+    let source = dir.join("warned.mkv");
     let name = format!("title={}", "n".repeat(28_270));
     let args = ["-c:a", "flac", "-metadata", "title=Caf~", "-metadata:s:a"];
     run(&wav, &[&args[..], &[&name]].concat(), &source);

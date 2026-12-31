@@ -1417,9 +1417,10 @@ fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool
 /// Whether the output is encoded audio and nothing else. Other encodes plan
 /// without the large tags, as tags they cannot keep would refuse the command.
 fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
+    let pcm = |codec: &_| matches!(codec, Some(Codec::AviAudio(AviAudio::PcmS16)));
     every_codec(command, report, |codec| {
         matches!(codec, Some(Codec::Audio(_)))
-    })
+    }) || command.muxer == Muxer::Mp4 && every_codec(command, report, pcm)
 }
 
 /// Whether the output is a copy whose writer keeps every tag.
