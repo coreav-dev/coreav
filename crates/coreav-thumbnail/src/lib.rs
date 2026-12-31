@@ -58,7 +58,9 @@ use coreav_decode::{
     Backend, Codec, CodecConfig, ConfigKind, Decoder, DecoderInfo, Packet, Policy, Skipped,
     StreamConfig,
 };
-use coreav_frame::{ChromaUpsampling, Filter, Frame, FrameError, Orientation, Picture};
+use coreav_frame::{
+    ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Frame, FrameError, Orientation, Picture,
+};
 use coreav_isobmff::{PlanningBudget, Rational, Source};
 
 pub use bmp::encode as encode_bmp;
@@ -1561,21 +1563,23 @@ fn render_profile(
             .ok_or_else(|| Error::Unsupported(format!("image size {v} outside 1 to {MAX_SIDE}")))
     };
     let (tw, th) = (side(tw)?, side(th)?);
-    let resize = |picture: &Picture, width, height| {
+    // A JPEG is stored in 4:2:0.
+    let upsampling = match (options.chroma, options.format) {
+        (ChromaUpsampling::FfmpegCompatible, ImageFormat::Jpeg) => {
+            ChromaUpsampling::FfmpegShared(Orientation::UPRIGHT)
+        }
+        (chroma, _) => chroma,
+    };
+    let mut color = frame.color;
+    let resize = |picture: &Picture, width, height, color: &ColorInfo, chroma| {
         if bounded {
-            picture.resize_to_rgb_single_thread(
-                width,
-                height,
-                options.filter,
-                &frame.color,
-                options.chroma,
-            )
+            picture.resize_to_rgb_single_thread(width, height, options.filter, color, chroma)
         } else {
-            picture.resize_to_rgb(width, height, options.filter, &frame.color, options.chroma)
+            picture.resize_to_rgb(width, height, options.filter, color, chroma)
         }
     };
     if display.orientation.is_upright() {
-        return Ok(resize(&picture, tw, th)?);
+        return Ok(resize(&picture, tw, th, &color, upsampling)?);
     }
     // Turn the decoded picture first, as FFmpeg's autorotation does, so
     // that chroma is resampled in the image's own orientation; a quarter
@@ -1589,10 +1593,18 @@ fn render_profile(
         Err(FrameError::Unsupported("convert first"))
     };
     match rotated {
-        Ok(turned_picture) => Ok(resize(&turned_picture, tw, th)?),
+        Ok(turned_picture) => Ok(resize(&turned_picture, tw, th, &color, upsampling)?),
         Err(FrameError::Unsupported(_)) => {
             let (rw, rh) = if turned { (th, tw) } else { (tw, th) };
-            let rgb = resize(&picture, rw, rh)?;
+            let mut chroma = upsampling;
+            // FFmpeg turns 4:2:2 first. Its chroma then has the full width.
+            if let ChromaUpsampling::FfmpegShared(turn) = &mut chroma {
+                *turn = display.orientation;
+            } else if turn_first && (rw, rh) != (picture.width(), picture.height()) {
+                color.chroma_location = Some(ChromaLocation::Center);
+                chroma = ChromaUpsampling::Full;
+            }
+            let rgb = resize(&picture, rw, rh, &color, chroma)?;
             Ok(rgb.oriented(display.orientation)?)
         }
         Err(e) => Err(e.into()),
@@ -1956,6 +1968,55 @@ mod skip_tests {
             let turned = shown(Orientation::clockwise(turns));
             let expected = upright.rotate(turns).expect("rotate");
             assert!(turned.rows(0).eq(expected.rows(0)), "{turns}");
+        }
+        // Scaled, its chroma is that of a picture turned as 4:4:4, unless pixels
+        // share it in a JPEG. `Full` keeps the place that the video states.
+        let left = ColorInfo {
+            chroma_location: Some(ChromaLocation::Left),
+            ..ColorInfo::default()
+        };
+        let center = ColorInfo {
+            chroma_location: Some(ChromaLocation::Center),
+            ..left
+        };
+        let frame = Frame {
+            color: left,
+            ..frame
+        };
+        let (full, compatible) = (ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible);
+        for (chroma, format, expected, color) in [
+            (compatible, ImageFormat::Png, full, center),
+            (
+                compatible,
+                ImageFormat::Jpeg,
+                ChromaUpsampling::FfmpegShared(Orientation::clockwise(1)),
+                left,
+            ),
+            (full, ImageFormat::Png, full, left),
+            (full, ImageFormat::Jpeg, full, left),
+        ] {
+            // One side of the stored picture, and none; then odd ones.
+            for (width, height) in [(8, 6), (6, 4), (6, 6), (7, 5)] {
+                let options = ThumbnailOptions {
+                    width: Some(height),
+                    height: Some(width),
+                    chroma,
+                    format,
+                    ..ThumbnailOptions::at(Rational::from_int(0))
+                };
+                let display = DisplayGeometry {
+                    orientation: Orientation::clockwise(1),
+                    on_side: false,
+                    pixel_aspect: None,
+                };
+                let turned = render(&frame, display, &options).expect("render");
+                let expected = (frame.to_cpu().expect("picture"))
+                    .resize_to_rgb(width, height, options.filter, &color, expected)
+                    .and_then(|rgb| rgb.rotate(1))
+                    .expect("resize");
+                let same = turned.rows(0).eq(expected.rows(0));
+                assert!(same, "{chroma:?} {format:?} {width}x{height}");
+            }
         }
     }
 

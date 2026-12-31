@@ -661,6 +661,7 @@
   ],
   "crates/coreav-cli/tests/thumbnail.rs": [
     "image_to_standard_output",
+    "thumbnails_are_scaled_as_the_pinned_ffmpeg_does",
     "thumbnails_of_generated_files_agree_with_ffmpeg"
   ],
   "crates/coreav-cli/tests/transcode.rs": [

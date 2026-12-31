@@ -6,7 +6,9 @@ use crate::picture::zeros;
 use crate::resample::{
     Channel, Edge, Order, Source, Taps, resample, resample_whole, resample_with_parallelism, taps,
 };
-use crate::{Chroma, ChromaLocation, ColorInfo, Filter, FrameError, Picture, PixelFormat, Plane};
+use crate::{
+    Chroma, ChromaLocation, ColorInfo, Filter, FrameError, Orientation, Picture, PixelFormat, Plane,
+};
 
 /// A rectangle of a picture, in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -312,33 +314,46 @@ impl Picture {
         }
         let compatible =
             chroma != ChromaUpsampling::Full && !matches!(format, PixelFormat::Gbr { .. });
-        let siting = if compatible {
-            ChromaLocation::Center
-        } else {
-            color.chroma_location.unwrap_or(ChromaLocation::Left)
-        }
-        .offsets();
+        let siting = (color.chroma_location)
+            .unwrap_or(ChromaLocation::Left)
+            .offsets();
         let (sx, sy) = subsampling(format);
         let lw = f64::from(self.width()) / f64::from(width);
         let lh = f64::from(self.height()) / f64::from(height);
         let (dst_w, dst_h) = (to_usize(width)?, to_usize(height)?);
-        let own_grid = chroma == ChromaUpsampling::FfmpegScaled;
         // FFmpeg shows one chroma sample on two output pixels, but not at an
         // odd output width or from chroma of the full width.
-        let wide = own_grid && (dst_w % 2 != 0 || (sx == 0 && format.plane_count() > 1));
-        let chroma_w = if compatible && !unscaled && !wide {
+        let wide = dst_w % 2 != 0 || (sx == 0 && format.plane_count() > 1);
+        let scaled = compatible && !unscaled;
+        let turn = match chroma {
+            ChromaUpsampling::FfmpegShared(turn) if scaled => Some(turn),
+            _ => None,
+        };
+        let shared = turn.is_some();
+        let turned = turn.is_some_and(|turn| !turn.is_upright());
+        // At an odd size turned around, the first position has a sample of its own.
+        let (left, top) = turn.unwrap_or_default().reverses();
+        let left = usize::from(left && dst_w % 2 != 0);
+        let top = usize::from(top && dst_h % 2 != 0);
+        let chroma_w = if shared || (scaled && !wide) {
             dst_w.div_ceil(2)
         } else {
             dst_w
         };
-        let sample = format.sample_bytes();
         // Chroma between rows is kept unrounded until the conversion.
         let between = compatible && unscaled && dst_h % 2 != 0;
+        // Chroma at every pixel is resampled in two parts, which take the room
+        // of chroma at every second one.
+        let parts = if !shared && !between && chroma_w == dst_w {
+            2
+        } else {
+            1
+        };
+        let part_h = dst_h.div_ceil(parts);
+        let sample = format.sample_bytes();
         let mut whole: Vec<Vec<f64>> = Vec::new();
-        let mut channels: Vec<Vec<f32>> = Vec::new();
-        channels
-            .try_reserve_exact(format.plane_count())
-            .map_err(|_| FrameError::OutOfMemory)?;
+        let mut luma = Vec::new();
+        let mut narrow = Vec::new();
         for plane in 0..format.plane_count() {
             let (fx, fy) = if plane == 0 { (0, 0) } else { (sx, sy) };
             let (src_w, src_h) = plane_dims(format, plane, self.width(), self.height())?;
@@ -361,15 +376,15 @@ impl Picture {
                         nearest_taps(dst_h, fy)?
                     },
                 )
-            } else if own_grid {
+            } else if shared {
                 (
-                    ffmpeg_taps(src_w, chroma_w, filter)?,
-                    ffmpeg_taps(src_h, dst_h, filter)?,
+                    shared_taps(src_w, dst_w, left, fx > 0 && !turned, filter)?,
+                    shared_taps(src_h, dst_h, top, fy > 0 && !turned, filter)?,
                 )
             } else {
                 (
-                    pair_taps(src_w, chroma_w, lw, fx, siting.0, filter)?,
-                    axis_taps(src_h, dst_h, lh, fy, siting.1, false, filter)?,
+                    ffmpeg_taps(src_w, chroma_w, filter)?,
+                    ffmpeg_taps(src_h, dst_h, filter)?,
                 )
             };
             let source = self.source(plane, src_w, 0, sample)?;
@@ -377,13 +392,12 @@ impl Picture {
                 whole.push(resample_whole(&source, &h, &v)?);
                 continue;
             }
-            channels.push(resample_with_parallelism(
-                &source,
-                &h,
-                &v,
-                Order::VerticalFirst,
-                parallel,
-            )?);
+            if plane == 0 {
+                let order = Order::VerticalFirst;
+                luma = resample_with_parallelism(&source, &h, &v, order, parallel)?;
+            } else {
+                narrow.push((source, h, v, Vec::new()));
+            }
         }
         let matrix = if let PixelFormat::Gbr { .. } = format {
             Matrix::Identity
@@ -391,25 +405,43 @@ impl Picture {
             Matrix::from_code(color.matrix)
         };
         let levels = Levels::new(format.depth(), color.full_range.unwrap_or(false));
-        let (luma, narrow) =
-            (channels.split_first()).ok_or(FrameError::InvalidGeometry("no luma plane"))?;
         // Monochrome has no chroma planes: neutral chroma.
         let mid = f64::from(1u16 << (format.depth().clamp(8, 16) - 1));
         let mut lines = [Vec::new(), Vec::new()];
+        let line_w = if left == 0 { chroma_w } else { dst_w };
         for line in &mut lines {
-            line.try_reserve_exact(chroma_w)
+            line.try_reserve_exact(line_w)
                 .map_err(|_| FrameError::OutOfMemory)?;
-            line.resize(chroma_w, mid);
+            line.resize(line_w, mid);
         }
-        let step = if chroma_w == dst_w { 1 } else { 2 };
+        let step = if line_w == dst_w { 1 } else { 2 };
         for y in 0..dst_h {
-            let range = y * chroma_w..(y + 1) * chroma_w;
+            if y % part_h == 0 {
+                for (_, _, _, rows) in &mut narrow {
+                    *rows = Vec::new();
+                }
+                for (source, h, v, rows) in &mut narrow {
+                    let v = v.chunks(part_h).nth(y / part_h).unwrap_or_default();
+                    let order = Order::VerticalFirst;
+                    *rows = resample_with_parallelism(source, h, v, order, parallel)?;
+                }
+            }
+            let row = y % part_h;
+            let row = if shared { (row + top) / 2 } else { row };
+            let range = row * chroma_w..(row + 1) * chroma_w;
             for (plane, line) in lines.iter_mut().enumerate() {
                 if let Some(row) = whole.get(plane).and_then(|p| p.get(range.clone())) {
                     line.copy_from_slice(row);
-                } else if let Some(row) = narrow.get(plane).and_then(|p| p.get(range.clone())) {
-                    for (to, from) in line.iter_mut().zip(row) {
-                        *to = f64::from(*from);
+                } else if let Some(row) = (narrow.get(plane)).and_then(|p| p.3.get(range.clone())) {
+                    if left == 0 {
+                        for (to, from) in line.iter_mut().zip(row) {
+                            *to = f64::from(*from);
+                        }
+                    } else {
+                        let twice = row.iter().flat_map(|sample| [sample; 2]).skip(left);
+                        for (to, from) in line.iter_mut().zip(twice) {
+                            *to = f64::from(*from);
+                        }
                     }
                 }
             }
@@ -577,18 +609,21 @@ pub enum ChromaUpsampling {
     Full,
     /// As FFmpeg's default scaler converts to RGB, measured as a black box
     /// (`docs/design/thumbnails.md`): chroma is taken as centred whatever
-    /// the stream signals, resampled to half the output width (rounded up)
-    /// and the full output height, and each chroma sample is shown on two
-    /// output pixels; at the source size, each chroma sample is repeated
-    /// over the pixels it covers, but an odd height resamples chroma
-    /// between rows, and an odd width with it also between columns.
+    /// the stream signals and placed on its plane's own grid, as
+    /// [`ChromaSiting::FfmpegCompatible`] does. From 4:2:0 and 4:2:2 at an
+    /// even output width it is resampled to half that width and the full
+    /// output height, and each chroma sample is shown on two output pixels;
+    /// otherwise it is resampled to every output pixel. At the source size,
+    /// each chroma sample is repeated over the pixels it covers, but an odd
+    /// height resamples chroma between rows, and an odd width with it also
+    /// between columns.
     #[default]
     FfmpegCompatible,
-    /// The same, but closer to FFmpeg where the size changes: chroma is
-    /// placed on its plane's own grid, as [`ChromaSiting::FfmpegCompatible`]
-    /// does, which tells at odd sizes, and resampled to every output pixel at
-    /// an odd output width and from 4:4:4.
-    FfmpegScaled,
+    /// The same at the source size. Elsewhere each chroma sample is shown on
+    /// two by two output pixels, for an image that is then turned this way and
+    /// stored in 4:2:0: FFmpeg scales chroma to that size at once and not first
+    /// to every pixel.
+    FfmpegShared(Orientation),
 }
 
 /// Where the chroma samples of [`Picture::resize_with`] sit.
@@ -631,6 +666,31 @@ fn ffmpeg_taps(src: usize, dst: usize, filter: Filter) -> Result<Vec<Taps>, Fram
     })
 }
 
+/// Taps of [`ChromaUpsampling::FfmpegShared`]: from `src` samples to one for
+/// each two of `dst` output positions. With `alone` 1, the first position of an
+/// odd `dst` has one of its own instead of the last. The sample is taken from
+/// the middle of its positions, or with `own_grid` as if `dst` were even, as
+/// FFmpeg does with subsampled chroma that isn't turned.
+fn shared_taps(
+    src: usize,
+    dst: usize,
+    alone: usize,
+    own_grid: bool,
+    filter: Filter,
+) -> Result<Vec<Taps>, FrameError> {
+    let pairs = dst.div_ceil(2);
+    if own_grid || dst % 2 == 0 {
+        return ffmpeg_taps(src, pairs, filter);
+    }
+    let step = index_f64(src) / index_f64(dst);
+    let edge = Edge::FfmpegCompatible;
+    taps(src, pairs, 2.0 * step, filter, edge, |i| {
+        let start = (2 * i).saturating_sub(alone);
+        let end = (2 * i + 2 - alone).min(dst);
+        index_f64(start + end) / 2.0 * step - 0.5
+    })
+}
+
 /// Each output position reads the source sample `i >> shift`.
 fn nearest_taps(dst: usize, shift: u32) -> Result<Vec<Taps>, FrameError> {
     let mut out = Vec::new();
@@ -648,24 +708,6 @@ fn nearest_taps(dst: usize, shift: u32) -> Result<Vec<Taps>, FrameError> {
         });
     }
     Ok(out)
-}
-
-/// Horizontal chroma taps of the FFmpeg-compatible mode: output chroma
-/// sample `m` stands for output pixels `2m` and `2m + 1`, centred between
-/// them.
-fn pair_taps(
-    src: usize,
-    dst: usize,
-    step: f64,
-    shift: u32,
-    siting: f64,
-    filter: Filter,
-) -> Result<Vec<Taps>, FrameError> {
-    let factor = f64::from(1u32 << shift);
-    let off = if shift == 0 { 0.0 } else { siting };
-    taps(src, dst, 2.0 * step / factor, filter, Edge::Clamp, |m| {
-        ((2.0 * index_f64(m) + 1.0) * step - 0.5 - off) / factor
-    })
 }
 
 /// Taps for one axis of one plane. `step` is source luma samples per
@@ -932,6 +974,155 @@ mod tests {
         assert_eq!(resized.to_planar().expect("planar"), planar);
     }
 
+    /// Over a ramp, each sample is the middle of the positions that share it.
+    #[test]
+    fn shared_taps_sit_in_the_middle_of_their_pixels() {
+        for dst in [8, 9] {
+            let taps = shared_taps(dst, dst, 0, false, Filter::Bilinear).expect("taps");
+            assert_eq!(taps.len(), dst.div_ceil(2));
+            for (i, tap) in taps.iter().enumerate().skip(1).take(taps.len() - 2) {
+                let mean: f32 = (tap.start..)
+                    .zip(&tap.weights)
+                    .map(|(at, w)| at as f32 * w)
+                    .sum();
+                let middle = 2.0 * i as f32 + 0.5;
+                assert!((mean - middle).abs() < 1e-3, "{dst} {i}: {mean}");
+            }
+        }
+        // The last position of an odd size has a sample of its own.
+        let last = shared_taps(9, 9, 0, false, Filter::Bilinear)
+            .expect("taps")
+            .pop();
+        let own = Taps {
+            start: 7,
+            weights: vec![0.25, 0.75],
+        };
+        assert_eq!(last, Some(own));
+        // Subsampled chroma stays on its own grid, as in FFmpeg.
+        let own = ffmpeg_taps(5, 5, Filter::Bicubic).expect("taps");
+        let shared = shared_taps(5, 9, 0, true, Filter::Bicubic).expect("taps");
+        assert_eq!(shared, own);
+    }
+
+    /// Chroma that differs only between rows, or only between columns, comes out
+    /// the same at one column or row as at two.
+    #[test]
+    fn shared_chroma_keeps_its_ramp_at_one_column_and_one_row() {
+        let ramp = |down: bool| {
+            let mut picture = Picture::zeroed(32, 32, PixelFormat::YUV420P).expect("picture");
+            for plane in 0..3 {
+                for y in 0..32 >> usize::from(plane > 0) {
+                    let row = picture.row_mut(plane, y).expect("row");
+                    for (x, value) in row.iter_mut().enumerate() {
+                        let at = if down { y } else { x };
+                        *value = if plane == 1 { 64 + 8 * at as u8 } else { 128 };
+                    }
+                }
+            }
+            picture
+        };
+        for turn in [Orientation::UPRIGHT, Orientation::clockwise(2)] {
+            let shrink = |down, width, height| {
+                let chroma = ChromaUpsampling::FfmpegShared(turn);
+                (ramp(down))
+                    .resize_to_rgb(
+                        width,
+                        height,
+                        Filter::Bicubic,
+                        &ColorInfo::default(),
+                        chroma,
+                    )
+                    .expect("resize")
+            };
+            for (one, two) in [
+                (shrink(true, 1, 32), shrink(true, 2, 32)),
+                (shrink(false, 32, 1), shrink(false, 32, 2)),
+            ] {
+                for (one, two) in one.rows(0).zip(two.rows(0)) {
+                    assert_eq!(Some(one), two.get(..one.len()), "{turn:?}");
+                }
+            }
+        }
+    }
+
+    /// Two by two pixels of the picture as shown share their chroma, from its
+    /// top left corner on, and it is near that of a picture turned as 4:4:4.
+    #[test]
+    fn shared_chroma_follows_the_turn() {
+        for chroma in [Chroma::Cs422, Chroma::Cs420] {
+            follows_the_turn(chroma);
+        }
+    }
+
+    fn follows_the_turn(chroma: Chroma) {
+        let format = PixelFormat::Yuv { chroma, depth: 8 };
+        let down = chroma.shifts().1;
+        let mut picture = Picture::zeroed(32, 32, format).expect("picture");
+        for plane in 0..3 {
+            for y in 0..32 >> if plane > 0 { down } else { 0 } {
+                for (x, value) in (picture.row_mut(plane, y).expect("row").iter_mut()).enumerate() {
+                    *value = if plane > 0 {
+                        (75 + 5 * x + y) as u8
+                    } else {
+                        128
+                    };
+                }
+            }
+        }
+        let turns = (0..4).flat_map(|quarters| {
+            [false, true].map(|mirrored| Orientation::from_message(mirrored, false, quarters << 14))
+        });
+        for turn in turns {
+            let turn = turn.expect("a quarter turn");
+            for (width, height) in [(9, 7), (9, 8), (8, 7)] {
+                let chroma = ChromaUpsampling::FfmpegShared(turn);
+                let shown = picture
+                    .resize_to_rgb(
+                        width,
+                        height,
+                        Filter::Bicubic,
+                        &ColorInfo::default(),
+                        chroma,
+                    )
+                    .and_then(|rgb| rgb.oriented(turn))
+                    .expect("resize");
+                let rows: Vec<Vec<&[u8]>> =
+                    shown.rows(0).map(|row| row.chunks(3).collect()).collect();
+                let mut colours: std::collections::BTreeSet<&[u8]> = [].into();
+                for pair in rows.chunks(2) {
+                    for at in (0..pair[0].len()).step_by(2) {
+                        let block = pair.iter().flat_map(|row| row.iter().skip(at).take(2));
+                        let block: std::collections::BTreeSet<_> = block.collect();
+                        assert_eq!(block.len(), 1, "{turn:?} {width}x{height}");
+                        colours.extend(block.into_iter().copied());
+                    }
+                }
+                assert!(colours.len() > 10, "{turn:?} {width}x{height}");
+                let first = picture
+                    .with_chroma(Chroma::Cs444)
+                    .and_then(|whole| whole.oriented(turn))
+                    .and_then(|whole| {
+                        whole.resize_to_rgb(
+                            shown.width(),
+                            shown.height(),
+                            Filter::Bicubic,
+                            &ColorInfo::default(),
+                            ChromaUpsampling::FfmpegShared(Orientation::UPRIGHT),
+                        )
+                    })
+                    .expect("turned first");
+                let furthest = (shown.rows(0).flatten().zip(first.rows(0).flatten()))
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                // The upright picture keeps FFmpeg's place for subsampled chroma.
+                assert!(
+                    turn.is_upright() || furthest <= Some(2),
+                    "{turn:?} {width}x{height}: {furthest:?}"
+                );
+            }
+        }
+    }
+
     /// Weights of FFmpeg's default scaler, measured as a black box: 16-bit
     /// grey, one impulse per source column (`docs/design/thumbnails.md`,
     /// "Y'CbCr to Y'CbCr").
@@ -1013,11 +1204,7 @@ mod tests {
             ] {
                 let picture = gradient(sw, sh, format);
                 for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                    for upsampling in [
-                        ChromaUpsampling::Full,
-                        ChromaUpsampling::FfmpegCompatible,
-                        ChromaUpsampling::FfmpegScaled,
-                    ] {
+                    for upsampling in [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible] {
                         let native = picture
                             .resize_to_rgb(dw, dh, filter, &ColorInfo::default(), upsampling)
                             .expect("native RGB");
@@ -1041,11 +1228,7 @@ mod tests {
             for turns in 0..4 {
                 let rotated = picture.rotate(turns).expect("rotate");
                 for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                    for upsampling in [
-                        ChromaUpsampling::Full,
-                        ChromaUpsampling::FfmpegCompatible,
-                        ChromaUpsampling::FfmpegScaled,
-                    ] {
+                    for upsampling in [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible] {
                         let native = rotated
                             .resize_to_rgb(13, 7, filter, &ColorInfo::default(), upsampling)
                             .expect("native RGB");
@@ -1085,11 +1268,9 @@ mod tests {
                         ..ColorInfo::default()
                     };
                     for filter in [Filter::Bilinear, Filter::Bicubic, Filter::Area] {
-                        for upsampling in [
-                            ChromaUpsampling::Full,
-                            ChromaUpsampling::FfmpegCompatible,
-                            ChromaUpsampling::FfmpegScaled,
-                        ] {
+                        for upsampling in
+                            [ChromaUpsampling::Full, ChromaUpsampling::FfmpegCompatible]
+                        {
                             let native = picture
                                 .resize_to_rgb(37, 13, filter, &color, upsampling)
                                 .expect("native RGB");

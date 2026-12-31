@@ -6,7 +6,7 @@
 #![no_main]
 
 use coreav_frame::{
-    Chroma, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Picture, PixelFormat, Plane, Rect,
+    Chroma, ChromaSiting, ChromaUpsampling, ColorInfo, Filter, Orientation, Picture, PixelFormat, Plane, Rect,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -71,7 +71,8 @@ fuzz_target!(|data: &[u8]| {
     for chroma in [
         ChromaUpsampling::Full,
         ChromaUpsampling::FfmpegCompatible,
-        ChromaUpsampling::FfmpegScaled,
+        ChromaUpsampling::FfmpegShared(Orientation::UPRIGHT),
+        ChromaUpsampling::FfmpegShared(Orientation::clockwise(2)),
     ] {
         if let Ok(rgb) = picture.resize_to_rgb(tw, th, filter, &color, chroma) {
             assert_eq!(rgb.format(), PixelFormat::Rgb24);
