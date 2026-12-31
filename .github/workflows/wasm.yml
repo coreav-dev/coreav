@@ -249,6 +249,24 @@ jobs:
           tarball="$RUNNER_TEMP/$(node -p 'JSON.parse(require("node:fs").readFileSync(process.argv[1]))[0].filename' "$private/pack.json")"
           env -u GITHUB_STEP_SUMMARY node packages/wasm-h264/scripts/check-package.mjs --tarball "$tarball" > "$private/package-record.json"
           echo "WASM_H264_PACKAGE=$tarball" >> "$GITHUB_ENV"
+      - name: Restore main's module sizes
+        continue-on-error: true
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/wasm-sizes
+          key: wasm-module-sizes-${{ github.sha }}
+          restore-keys: wasm-module-sizes-
+      - name: Print the module sizes against main's
+        id: sizes
+        continue-on-error: true
+        run: node packages/wasm/scripts/size-change.mjs "$RUNNER_TEMP/wasm-sizes/sizes.json" --record
+      - name: Keep main's module sizes
+        if: steps.sizes.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684
+        with:
+          path: ${{ runner.temp }}/wasm-sizes
+          key: wasm-module-sizes-${{ github.sha }}
       - name: Install the pinned thumbnail fixture encoder
         timeout-minutes: 5
         run: |
