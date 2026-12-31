@@ -179,6 +179,7 @@
     "a_message_swaps_the_pixel_shape_whichever_decoder_runs",
     "a_message_turns_pictures_once_whichever_decoder_runs",
     "a_movie_matrix_of_zeros_shows_the_stored_frames",
+    "a_new_pixel_format_ends_images_whichever_decoder_runs",
     "a_non_blocking_pipe_gets_every_frame",
     "a_refusal_behind_a_damaged_packet_starts_no_fallback",
     "a_refusal_while_the_last_frame_repeats_starts_no_fallback",
@@ -212,6 +213,7 @@
     "frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does",
     "frames_follow_an_orientation_message_as_in_the_pinned_ffmpeg",
     "frames_near_a_half_are_placed_as_by_the_pinned_ffmpeg",
+    "grey_images_are_scaled_whichever_decoder_runs",
     "guessed_rates_match_the_pinned_ffprobe",
     "hidden_frames_cost_no_wait",
     "image_names_limits_seeking_and_update_are_codec_independent",
@@ -219,6 +221,8 @@
     "image_pipes_outside_the_native_set_reach_the_pinned_ffmpeg",
     "images_and_raw_output_never_replace_the_input",
     "images_are_the_same_at_every_thread_count",
+    "images_follow_the_colours_of_each_picture_whichever_decoder_runs",
+    "images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does",
     "images_repeat_held_frames_as_the_pinned_ffmpeg_does",
     "images_to_a_pipe_are_the_pinned_ffmpegs",
     "late_video_beside_opus_starts_as_in_the_pinned_ffmpeg",
@@ -233,8 +237,8 @@
     "raw_file_pipe_and_y4m_keep_every_decoded_sample",
     "raw_stdout_keeps_the_closed_pipe_exit_status",
     "raw_stdout_reports_a_final_flush_failure",
-    "raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback",
     "raw_video_of_4_2_2_on_its_side_follows_the_track_alone",
+    "raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback",
     "raw_video_that_changes_size_is_left_to_the_fallback",
     "seeking_counts_leading_empty_edits_on_the_input_timeline",
     "several_frames_in_each_packet_end_at_the_first_limit",
@@ -698,6 +702,7 @@
   ],
   "crates/coreav-frame/tests/ffmpeg_scale.rs": [
     "resolution_change_fixture_matches_ffmpeg_scale",
+    "rgb_pictures_match_ffmpeg_scale",
     "test_pictures_match_ffmpeg_scale"
   ],
   "crates/coreav-isobmff-write/tests/replace.rs": [

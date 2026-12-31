@@ -1809,8 +1809,8 @@ and `coreav transcode` then cut each picture to that size themselves
   could not go on where the size changes.
 
 Each direction is cut on its own, by up to 15 pixels and less than half of the
-picture. A larger difference stays. FFV1 encodes, raw video and images follow
-the same rule. A thumbnail and `coreav ffprobe -show_frames` show single
+picture. A larger difference stays. FFV1 encodes, raw video and image pipes
+follow the same rule; image files are scaled to one size (frame-output.md). A thumbnail and `coreav ffprobe -show_frames` show single
 pictures, so they keep the decoder's. A size that only another picture than a
 sync sample states, or one past the first 4,096 bytes of it, is not seen.
 Explicit copy selection still refuses encoder options,

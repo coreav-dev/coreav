@@ -365,7 +365,13 @@ height is odd: then chroma is interpolated between rows, and with an odd
 width also between columns, on its own grid as in "Y'CbCr to Y'CbCr"
 below (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights); on the
 development set this lifted the files that agreed worst with FFmpeg's
-images (the results are in `docs/spikes/thumbnail-bench/`). `Full` (each chroma plane from its own siting
+images (the results are in `docs/spikes/thumbnail-bench/`). FFmpeg does
+this only at an even output width, from 4:2:0 and 4:2:2. At an odd output
+width, and from 4:4:4, it resamples chroma to every output pixel, and it
+always places chroma on the plane's own grid, as in "Y'CbCr to Y'CbCr"
+below, which tells at odd sizes. `FfmpegScaled` follows that. The image
+files of `coreav ffmpeg` use it (frame-output.md), and thumbnails don't yet.
+`Full` (each chroma plane from its own siting
 to every output pixel) keeps more chroma detail and stays available; for a
 JPEG, which is 4:2:0 anyway, the difference is lost in the encoding.
 Rotation is applied to the decoded picture before resampling, as FFmpeg's

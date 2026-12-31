@@ -199,6 +199,12 @@ impl Pacer {
         self.next
     }
 
+    /// Counts the duration of the input's window anew from the next frame, as
+    /// FFmpeg does after a frame of another size or format.
+    pub fn restart_input(&mut self) {
+        self.input.first = None;
+    }
+
     /// Whether a frame came after the `-t` or `-to` before `-i`.
     pub fn input_ended(&self) -> bool {
         self.input.ended
@@ -405,6 +411,23 @@ mod tests {
         let gap = [(0, 40), (40, 40), (280, 40), (320, 40)];
         assert_eq!(counts(&gap, None, true), [1, 5, 2, 1]);
         assert_eq!(counts(&gap, Some(200_000), true), [1, 4, 0, 0]);
+    }
+
+    #[test]
+    fn a_restarted_input_counts_its_duration_from_the_next_frame() {
+        let time_base = Rational::new(1, 1000).unwrap();
+        let window = Window {
+            start: Some(40),
+            duration: Some(100),
+        };
+        let (rate, output) = (Rational::from_int(25), Window::default());
+        let mut pacer = Pacer::new(time_base, rate, window, output, (0, None), true).unwrap();
+        let written = |pacer: &mut Pacer, time| pacer.take(time, 40).unwrap().is_some();
+        assert!(!written(&mut pacer, 0));
+        assert!(written(&mut pacer, 40) && written(&mut pacer, 120));
+        pacer.restart_input();
+        assert!(written(&mut pacer, 160) && written(&mut pacer, 240));
+        assert!(!written(&mut pacer, 280) && pacer.done());
     }
 
     /// The number and length of each frame of a 25 fps output that leaves gaps

@@ -197,6 +197,7 @@ fn run(args: &[String]) -> Result<Value, String> {
         let options = coreav_backend_ffmpeg::FfmpegOptions {
             program,
             threads: None,
+            as_coded: false,
         };
         Box::new(
             coreav_backend_ffmpeg::FfmpegDecoder::open(
