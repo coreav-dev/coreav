@@ -444,7 +444,7 @@ mod tests {
                 data,
             });
             crate::VideoStream {
-                container_matrix: None,
+                container_color: Default::default(),
                 indexed: false,
                 container: crate::Container::Mp4,
                 stream_index: 0,

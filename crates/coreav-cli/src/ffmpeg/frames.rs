@@ -2777,7 +2777,7 @@ impl Decoding {
         let Some(mut frame) = self.inner.receive_frame().map_err(decode_error)? else {
             return Ok(None);
         };
-        self.pixels = (self.colors.as_ref()).and_then(|colors| colors.apply(&mut frame)?.1);
+        self.pixels = (self.colors.as_mut()).and_then(|colors| colors.apply(&mut frame)?.1);
         let (width, height, format) = (frame.width(), frame.height(), frame.format());
         // FFmpeg as the decoder names the new format but keeps writing the first.
         let changed = self.format.replace(format).is_some_and(|old| old != format);

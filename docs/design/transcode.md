@@ -474,15 +474,17 @@ same rule (`decode.md`, "The FFmpeg fallback").
   matrix of its first packets, it takes their primaries and transfer
   too. What the first keyframe states comes before the configuration
   record, which in a cut from a joined file still names the colours of
-  the first part. A start without a stated range counts as limited here;
-  in raw output FFmpeg leaves such frames and later full-range ones as
-  they are. Video whose colours never change isn't converted. FFmpeg as
-  the decoder converts the frames itself, except after a seek to a
-  keyframe that doesn't state the colours of the file's first one, or
-  where only the container states the first colours or nothing states
-  the first range. FFV1 output isn't converted: from H.264 whose colours
-  change it ends with an error, and from VP9 and AV1 that CoreAV decodes
-  itself the later frames keep their own samples.
+  the first part. H.264 whose first keyframe has another parameter set
+  than the record starts with the container's colours. A start without a
+  stated range counts as limited here; in raw output FFmpeg leaves such
+  frames and later full-range ones as they are. Video whose colours
+  never change isn't converted. FFmpeg as the decoder converts the
+  frames itself, except after a seek to a keyframe that doesn't state
+  the colours of the file's first one, or where only the container
+  states the first colours or nothing states the first range. FFV1
+  output isn't converted: from H.264 whose colours change it ends with
+  an error, and from VP9 and AV1 that CoreAV decodes itself the later
+  frames keep their own samples.
 - **Orientation.** `coreav transcode` encodes frames as decoded and keeps
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav

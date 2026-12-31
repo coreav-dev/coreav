@@ -63,9 +63,9 @@ impl VideoStream {
 /// The matrix and range that FFmpeg applies to each picture, which the sync
 /// samples state.
 pub struct StatedColors {
-    /// By the time at which the picture is shown, and whether the colours that
-    /// the decoder states for it count.
-    all: BTreeMap<i64, (Tags, bool)>,
+    /// By the time at which the picture is shown and its packet, and whether the
+    /// colours that the decoder states for it count.
+    all: BTreeMap<(i64, usize), (Tags, bool)>,
     /// Those before the first sync sample states any.
     initial: ColorInfo,
     /// Those until a sync sample states others.
@@ -124,15 +124,22 @@ impl StatedColors {
             }
         }
         if packet.presented {
-            self.all.insert(packet.pts, (self.tags, !self.ahead));
+            self.all
+                .insert((packet.pts, index), (self.tags, !self.ahead));
         }
         self.tags
     }
 
     /// Gives `frame` the matrix and range of its picture, and returns what the
-    /// file states for it.
-    pub fn apply(&self, frame: &mut Frame) -> Option<Tags> {
-        let (tags, counts) = *self.all.get(&frame.pts?)?;
+    /// file states for it. Pictures of one time come in the order of their
+    /// packets.
+    pub fn apply(&mut self, frame: &mut Frame) -> Option<Tags> {
+        let pts = frame.pts?;
+        let mut same = self.all.range((pts, 0)..=(pts, usize::MAX));
+        let (&key, &(tags, counts)) = same.next()?;
+        if same.next().is_some() {
+            self.all.remove(&key);
+        }
         let (color, _) = tags;
         if self.by_decoder && !counts {
             frame.color.matrix = None;
@@ -300,8 +307,8 @@ mod tests {
                 isolation: Isolation::InProcess,
                 decoder: String::new(),
             };
-            let colors = StatedColors {
-                all: BTreeMap::from([(0, ((of(6, true), Some((4, 3))), true))]),
+            let mut colors = StatedColors {
+                all: BTreeMap::from([((0, 0), ((of(6, true), Some((4, 3))), true))]),
                 initial: ColorInfo::default(),
                 tags: Tags::default(),
                 first: 0,

@@ -158,6 +158,8 @@ A later part can state its matrix as unspecified, or leave its colour descriptio
 
 `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
 
+A configuration record can state other colours than the first keyframe, as in a file cut from a joined one. In H.264 those of the record then don't count (`VideoStream::opening_color`).
+
 Where H.264 or HEVC pictures state no matrix and are reordered, FFmpeg gives the last ones before a change the matrix of the part that follows, about 6 of 255 off on average between BT.601 and BT.709. It does the same with H.264 in a Matroska file whose first few pictures have no description. CoreAV gives all pictures of such a part one matrix: the one in the table, or BT.601 where the matrix is stated as unspecified. After a change from full to limited range, FFmpeg's frames differ from that by up to 20 of 255 on a test pattern; after the other changes measured, by 1.
 
 Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg: limited-range grey isn't stretched. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.

@@ -5011,7 +5011,25 @@ fn raw_frames_follow_the_matrix_that_ffmpeg_opens_h264_with() {
     part("grey-limited.mkv", "8", "unknown", "tv", &described);
     let fragments = ["-movflags", "frag_keyframe+empty_moov"];
     let container = ["-colorspace", "smpte240m"];
-    let cases: [(&[&str], &str, &[&str], bool); 11] = [
+    // A part without a matrix, under a configuration record that states the one
+    // of the part before it.
+    std::fs::write(f.dir.join("list"), "file 'bt601.mkv'\nfile 'first-6.mkv'\n").unwrap();
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "concat", "-i"])
+            .arg(f.dir.join("list"))
+            .args(["-c", "copy"])
+            .arg(f.dir.join("whole.mp4")),
+    );
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "0.2", "-i"])
+            .arg(f.dir.join("whole.mp4"))
+            .args(["-c", "copy", "-f", "mp4"])
+            .arg(f.dir.join("cut.mkv")),
+    );
+    let cases: [(&[&str], &str, &[&str], bool); 12] = [
+        (&["cut", "bt709"], "mp4", &[], true),
         (&["first-1", "bt709"], "mkv", &[], false),
         (&["first-6", "bt709"], "mkv", &[], false),
         (&["first-7", "bt709"], "mkv", &[], true),
@@ -5158,7 +5176,7 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
     // packets, but not where pictures may be reordered.
     // The parts, the options before and after the input, and what is stated.
     type Case<'a> = (&'a [&'a str], &'a [&'a str], &'a [&'a str], &'a str);
-    let cases: [Case<'_>; 17] = [
+    let cases: [Case<'_>; 18] = [
         (&["a", "b"], &[], &[], "tv bt709 bt709 bt709"),
         (&["b", "a"], &[], &[], "tv smpte170m smpte170m smpte170m"),
         (&["a", "c"], &[], &[], "tv bt709 bt709 bt709"),
@@ -5180,6 +5198,7 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         (&["a", "b"], &[], &late, "tv bt709 smpte170m smpte170m"),
         (&["d", "c", "d"], &["-ss", "2.3"], &[], unstated),
         (&["cut", "a"], &[], &[], "tv smpte170m smpte170m smpte170m"),
+        (&["plain-cut"], &[], &[], unstated),
         (&["a", "b", "a"], &[], &late, "tv bt709 smpte170m smpte170m"),
     ];
     let join = |parts: &[&str], input: &Path| {
@@ -5195,22 +5214,31 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
                 .arg(input),
         );
     };
-    // The second part under a configuration record that states the first one's
-    // colours.
-    join(&["a", "b"], &f.dir.join("whole.mkv"));
-    checked(
-        Command::new(f.oracle.ffmpeg())
-            .args(["-v", "error", "-y", "-ss", "1", "-i"])
-            .arg(f.dir.join("whole.mkv"))
-            .args(["-c", "copy"])
-            .arg(f.dir.join("cut.mkv")),
-    );
+    // Files whose configuration record states the colours of a part that was cut
+    // off. The container of the second one doesn't.
+    let open = ["-colorspace", "unknown"];
+    for (parts, whole, options, name) in [
+        (&["a", "b"][..], "whole.mkv", &[][..], "cut.mkv"),
+        (&["a", "d", "b"], "whole.mp4", &open, "plain-cut.mp4"),
+    ] {
+        join(parts, &f.dir.join(whole));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", "1", "-i"])
+                .arg(f.dir.join(whole))
+                .args(["-c", "copy"])
+                .args(options)
+                .arg(f.dir.join(name)),
+        );
+    }
     for (parts, before, after, expected) in cases {
         let label = format!("{format} {parts:?} {before:?} {after:?}");
         let indexed = !matches!(parts, ["short" | "reordering", ..]);
         let extension = if indexed { "mp4" } else { "mkv" };
         let input = f.dir.join(format!("{}.{extension}", parts.concat()));
-        join(parts, &input);
+        if parts != ["plain-cut"] {
+            join(parts, &input);
+        }
         let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
         run(own.arg("ffmpeg"), &input, before, after, "ours.mp4");
         let mut pinned = Command::new(f.oracle.ffmpeg());
