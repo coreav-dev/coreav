@@ -1635,22 +1635,49 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// is under 0.01;
 /// else the base rate of the intervals.
 pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
-    estimate_rate_on(times, tb, 0.75, &[0.0], f64::INFINITY, 0.01)
+    let fit = Fit {
+        cover: 0.75,
+        slowest: 0.0,
+        shifts: &[0.0],
+        most: f64::INFINITY,
+        fits: 0.01,
+        faster: false,
+    };
+    estimate_rate_on(times, tb, fit)
 }
 
-/// [`estimate_rate`] among the standard rates whose frames cover at least
-/// `cover` of the intervals, on the best of the grids `shifts` of a frame
-/// from the first time. A grid from which the first 11, 21, 31 and so on times
-/// stray by a variance above `most` is given up, however well the later ones
-/// fit it. A rate fits when the variance of all the times is under `fits`.
+/// What [`estimate_rate_on`] takes for a rate that times fit.
+#[derive(Clone, Copy)]
+pub(super) struct Fit<'a> {
+    /// The least share of the intervals that its frames cover.
+    pub cover: f64,
+    /// The fewest frames a second.
+    pub slowest: f64,
+    /// The grids to try, in frames from the first time. The best counts.
+    pub shifts: &'a [f64],
+    /// The variance above which the first 11, 21, 31 and so on times rule a
+    /// grid out, however well the later ones fit it.
+    pub most: f64,
+    /// The variance of all the times under which a rate fits.
+    pub fits: f64,
+    /// Whether the faster of two rates that fit equally badly is taken.
+    pub faster: bool,
+}
+
+/// [`estimate_rate`] with other limits.
 pub(super) fn estimate_rate_on(
     times: &[i64],
     (num, den): (i64, i64),
-    cover: f64,
-    shifts: &[f64],
-    most: f64,
-    fits: f64,
+    fit: Fit<'_>,
 ) -> Option<Estimate> {
+    let Fit {
+        cover,
+        slowest,
+        shifts,
+        most,
+        fits,
+        faster,
+    } = fit;
     let first = *times.first()?;
     let last = *times.last()?;
     let deltas: Vec<i64> = times
@@ -1681,7 +1708,7 @@ pub(super) fn estimate_rate_on(
     for (n, d) in standard_rates() {
         #[allow(clippy::cast_precision_loss)]
         let fps = n as f64 / d as f64;
-        if fps * span < cover * count {
+        if fps < slowest || fps * span < cover * count {
             continue;
         }
         #[allow(clippy::cast_precision_loss)]
@@ -1707,7 +1734,8 @@ pub(super) fn estimate_rate_on(
         });
         // A tie (the exact grids of a rate and of its multiples) keeps the
         // lower rate.
-        if best.is_none_or(|(_, e)| error < e - 1e-9) {
+        let tie = |e: f64| faster && e > 1e-6 && error < e + 1e-9;
+        if best.is_none_or(|(_, e)| error < e - 1e-9 || tie(e)) {
             best = Some(((n, d), error));
         }
     }

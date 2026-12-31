@@ -17,6 +17,9 @@ pub(super) struct Replaced {
 pub(super) struct IsoOptions<'a> {
     pub output: &'a OutputOptions<'a>,
     pub preserve_opus_edit: bool,
+    /// Whether the copied sound that an edit list hides starts up to a second
+    /// before the edit, as FFmpeg reads it, or with the first packet stored.
+    pub leave_out_early: bool,
 }
 
 pub(super) fn isobmff<S: Source>(
@@ -31,6 +34,7 @@ pub(super) fn isobmff<S: Source>(
     let IsoOptions {
         output: options,
         preserve_opus_edit,
+        leave_out_early,
     } = options;
     let probe_limits = Limits {
         max_retained_bytes: limits
@@ -226,19 +230,40 @@ pub(super) fn isobmff<S: Source>(
             Some(_) => 0,
             None => -i128::from(trim),
         });
-        if replacement.is_none() && t.kind == TrackKind::Audio {
+        let early = |packet: &coreav_isobmff::Packet| {
+            let end = packet.cts.saturating_add(i64::from(packet.duration));
+            packet.cts < media && end <= media.saturating_sub(i64::from(t.timescale))
+        };
+        let copied_sound = replacement.is_none() && t.kind == TrackKind::Audio;
+        let mut left_out = 0;
+        let mut hidden = trim;
+        if leave_out_early && copied_sound && t.edit_list != EditList::None {
+            let mut budget = coreav_isobmff::Budget::new(limits);
+            let packets = movie
+                .packets(t.index, &mut *source, limits, &mut budget)
+                .map_err(iso)?;
+            for packet in packets {
+                let packet = packet.map_err(iso)?;
+                if !early(&packet) {
+                    hidden = u64::try_from(media.saturating_sub(packet.cts)).unwrap_or(0);
+                    break;
+                }
+                left_out += 1;
+            }
+        }
+        if copied_sound {
             let scale = u64::from(t.timescale);
             if d.codec == Codec::Opus && t.edit_list != EditList::None && scale != 0 {
-                let samples = trim
-                    .checked_mul(96_000)
-                    .and_then(|v| v.checked_add(scale))
-                    .ok_or_else(overflow)?
-                    / (2 * scale);
-                config::set_delay(&mut header, samples, 48_000)?;
+                let samples = |ticks: u64| {
+                    let doubled = ticks.checked_mul(96_000).and_then(|v| v.checked_add(scale));
+                    Ok::<_, Error>(doubled.ok_or_else(overflow)? / (2 * scale))
+                };
+                config::set_delay(&mut header, samples(hidden)?, 48_000)?;
+                let samples = samples(trim)?;
                 shift = Rational::new(-i128::from(samples) * i128::from(scale), 48_000)
                     .ok_or_else(overflow)?;
             } else {
-                config::set_delay(&mut header, trim, t.timescale)?;
+                config::set_delay(&mut header, hidden, t.timescale)?;
             }
         }
         let origin = match replacement {
@@ -291,6 +316,7 @@ pub(super) fn isobmff<S: Source>(
         let mut packets = movie
             .packets(t.index, &mut *source, limits, &mut budget)
             .map_err(iso)?
+            .skip(left_out)
             .peekable();
         while let Some(packet) = packets.next() {
             let p = packet.map_err(iso)?;

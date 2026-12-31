@@ -2425,8 +2425,19 @@ output, before the encoder starts:
   the listed rate changes when the limits that choose it move a little (0.03
   and 0.08 in place of 0.04, 0.014 in place of 0.01, "`r_frame_rate`" in
   [compat-cli.md](compat-cli.md)) or when three packets more or fewer come
-  before the last track (`rate_is_clear` in `ffprobe/iso.rs`). This also
-  refuses some sources whose rate is right. Two more kinds are refused. The
+  before the last track (`rate_is_clear` in `ffprobe/iso.rs`). It also counts as
+  one where two rates fit equally badly, and in a file with fragments where one
+  packet more or fewer changes the rate, or taking only the samples of the movie
+  box does. Reordered frames in fragments are refused too: FFmpeg starts some of
+  those videos at another time or leaves out other frames (15 of 305 made files).
+  This also refuses some sources whose rate is right. A rate that is
+  far off can stay the same through all of that. So a source is also refused
+  where fewer than a fifth of its frames would have a number of their own, or
+  where the usual distance between two is more than 8 frames at a standard rate
+  (`rate_is_likely` in `ffmpeg/frames.rs`): of 80 uneven recordings, the one that
+  loses the most keeps a quarter and the largest distance is 6 frames, while a
+  wrong rate for a clip with a long pause left 4 of 60 frames. Two more kinds are
+  refused. The
   first is a video that starts later than its file and whose edit list starts
   inside a frame: FFmpeg leaves that frame out and starts the next one at the
   edit's start. The second is encoded

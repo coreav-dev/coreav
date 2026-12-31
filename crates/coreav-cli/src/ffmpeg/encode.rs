@@ -909,7 +909,7 @@ pub(super) fn check_source(
         return Ok(None);
     }
     let numbered = super::frames::numbered(command, report, &stream);
-    if numbered.is_some() {
+    if let Some(numbered) = &numbered {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
         let shown_from = stream.presentation.map(|window| window.start);
         let start = report.streams.get(video);
@@ -932,7 +932,14 @@ pub(super) fn check_source(
             )
             .into());
         }
-        return Ok(numbered);
+        if !matroska && !super::frames::rate_is_likely(&stream, numbered.rate) {
+            return Err(Refusal::not_native(
+                "a source whose rate is far from the distance of its frames \
+                 (ffmpeg could take another one)",
+            )
+            .into());
+        }
+        return Ok(Some(numbered.clone()));
     }
     let placed = [command.input_until, command.until, command.frames.rate];
     if matroska

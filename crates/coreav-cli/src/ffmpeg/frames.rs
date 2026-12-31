@@ -649,6 +649,39 @@ pub(super) fn numbered(
     filled.or_else(|| open().filter(|_| matroska))
 }
 
+/// Whether `rate` is not far from what the times of `video` show, however it was
+/// found. Around a long pause FFmpeg's rate is hard to tell, and a wrong one can
+/// leave out nearly all the frames or spread them over many numbers. So at least
+/// a fifth of the frames need a number of their own, and at a standard rate the
+/// usual distance between two may be at most 8 numbers. Of the recordings
+/// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
+/// numbers between them. Where no standard rate fits, FFmpeg can count in the
+/// ticks of the video's clock, hundreds to a frame.
+#[cfg(feature = "transcode")]
+pub(super) fn rate_is_likely(
+    video: &VideoStream,
+    rate: coreav_transcode::encoder::FrameRate,
+) -> bool {
+    const FASTEST: u32 = 240;
+    let shown = video.packets.iter().filter(|packet| packet.presented);
+    let mut times: Vec<_> = shown.map(|packet| i128::from(packet.pts)).collect();
+    times.sort_unstable();
+    let first = times.first().copied().unwrap_or(0);
+    let num = video.time_base.num * i128::from(rate.num);
+    let den = i128::from(video.time_base.den) * i128::from(rate.den);
+    let mut numbers: Vec<_> = (times.iter())
+        .map(|time| (2 * (time - first) * num + den).div_euclid(2 * den.max(1)))
+        .collect();
+    numbers.dedup();
+    let mut gaps: Vec<_> = (times.windows(2))
+        .filter_map(|pair| Some(pair.get(1)? - pair.first()?))
+        .collect();
+    gaps.sort_unstable();
+    let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+    let standard = rate.num <= FASTEST * rate.den;
+    5 * numbers.len() >= times.len() && !(standard && usual * num > 8 * den)
+}
+
 /// [`numbered`], with up to `repeats` frames written again where the source
 /// has none, or with its gaps left open.
 #[cfg(feature = "transcode")]

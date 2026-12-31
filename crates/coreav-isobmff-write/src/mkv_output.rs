@@ -322,6 +322,7 @@ pub fn packets_fit<S: Source>(
         let options = source::IsoOptions {
             output: options,
             preserve_opus_edit: false,
+            leave_out_early: false,
         };
         source::isobmff(
             source,
@@ -452,6 +453,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             source::IsoOptions {
                 output: options,
                 preserve_opus_edit: video_cadence.is_some(),
+                leave_out_early: (replacements.video.as_ref())
+                    .is_some_and(|video| video.clock.is_some()),
             },
             limits,
             mkv_limits,

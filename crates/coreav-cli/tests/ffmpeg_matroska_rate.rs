@@ -567,6 +567,108 @@ fn uneven_mp4_frames_of_an_unclear_rate_go_to_ffmpeg() {
     assert!(same.status.success(), "{same:?}");
 }
 
+/// The rate that `coreav ffprobe` lists, which has to be that of FFmpeg's.
+fn listed_alike(dir: &Path, file: &str) -> String {
+    let shown = ["-v", "error", "-select_streams", "v", "-show_entries"];
+    let shown = [&shown[..], &["stream=r_frame_rate", "-of", "csv=p=0", file]].concat();
+    let ours = std::process::Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .arg("ffprobe")
+        .args(&shown)
+        .env("COREAV_FALLBACK", dir.join("no-fallback"))
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(ours.status.success(), "{file}: {ours:?}");
+    let ours = String::from_utf8(ours.stdout).unwrap();
+    assert_eq!(ours, probe(dir, &shown[2..]), "{file}");
+    ours.trim().to_owned()
+}
+
+/// No standard rate is below one frame a second, however long a pause is. Where
+/// few frames would have a number of their own, or many numbers would lie
+/// between two, the rate is hard to tell.
+#[test]
+fn uneven_mp4_frames_around_a_long_pause_match_or_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-long-pause");
+    let dir = &fixture.0;
+    source(dir, "thirty.mp4", "30", 90, &[], &FINE);
+    let pause = "N*3000+gte(N\\,9)*33*90000+mod(N*7919\\,900)";
+    retimed(dir, "thirty.mp4", pause, "", "pause.mp4");
+    assert_eq!(listed_alike(dir, "pause.mp4"), "30/1");
+    compare_mp4(dir, "pause.mp4");
+    source(dir, "sixty.mp4", "60", 90, &[], &FINE);
+    for (at, seconds) in [("9", "33"), ("3", "120")] {
+        let pause = format!("N*1500+gte(N\\,{at})*{seconds}*90000+mod(N*7919\\,900)");
+        retimed(dir, "sixty.mp4", &pause, "", "few.mp4");
+        for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+            refused(dir, "few.mp4", &["-an"], output);
+        }
+    }
+    source(dir, "slow.mp4", "30", 110, &[], &FINE);
+    let slow = "N*900000+mod(N*7919\\,9000)";
+    retimed(dir, "slow.mp4", slow, "", "far.mp4");
+    refused(dir, "far.mp4", &["-an"], "out.mp4");
+}
+
+/// FFmpeg takes the rate of a fragmented video from its first 21 packets, or
+/// from all of those before the first of the sound.
+#[test]
+fn uneven_mp4_frames_in_fragments_match_or_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-fragments");
+    let dir = &fixture.0;
+    let fine = [&FINE[..], &["-g", "30"]].concat();
+    source(dir, "even.mp4", "30", 90, &[], &fine);
+    let fragments = |file: &str, options: &[&str], flags: &str, output: &str| {
+        let copy = [&["-i", file, "-c", "copy"], options].concat();
+        ffmpeg(&[&copy[..], &["-movflags", flags, output]].concat(), dir);
+    };
+    let (alone, held) = ("frag_keyframe+empty_moov", "frag_keyframe");
+    retimed(dir, "even.mp4", "N*3000+mod(N*7919\\,900)", "", "clear.mp4");
+    fragments("clear.mp4", &[], alone, "clear-parts.mp4");
+    assert_eq!(listed_alike(dir, "clear-parts.mp4"), "30/1");
+    for kind in ["mp4", "mkv", "m3u8", "flv"] {
+        compare_in(dir, &[], "clear-parts.mp4", &["-an"], kind);
+    }
+    compare(dir, &[], "clear-parts.mp4", &["-c:a", "copy"]);
+    compare_in(dir, &[], "clear-parts.mp4", &["-c:a", "aac"], "mp4");
+    let reordered = ["-video_track_timescale", "90000", "-bf", "2"];
+    let dropped = "select=not(between(n\\,9\\,14)+eq(n\\,42))";
+    let dropped = [&["-vf", dropped, "-fps_mode", "vfr"], &reordered[..]].concat();
+    source(dir, "gaps.mp4", "50", 60, &[], &dropped);
+    fragments("gaps.mp4", &[], alone, "reordered.mp4");
+    refused(dir, "reordered.mp4", &["-an"], "out.mp4");
+    for (from, silent, sounding) in [("20", "120/1", "60/1"), ("21", "30/1", "60/1")] {
+        let later = format!("N*3000+gte(N\\,{from})*mod(N*7919\\,2200)");
+        retimed(dir, "even.mp4", &later, "", "later.mp4");
+        fragments("later.mp4", &["-an"], alone, "silent.mp4");
+        assert_eq!(listed_alike(dir, "silent.mp4"), silent);
+        fragments("later.mp4", &[], alone, "sounding.mp4");
+        assert_eq!(listed_alike(dir, "sounding.mp4"), sounding);
+        fragments("later.mp4", &["-an"], held, "held.mp4");
+        for file in ["silent.mp4", "sounding.mp4", "held.mp4"] {
+            refused(dir, file, &["-an"], "out.mp4");
+        }
+    }
+}
+
+/// FFmpeg reads the sound that a cut hides from a second before it on.
+#[test]
+fn copied_sound_hidden_by_a_cut_starts_a_second_before_it() {
+    let fixture = Fixture::new("mp4-cut-sound");
+    let dir = &fixture.0;
+    let fine = [&FINE[..], &["-g", "250"]].concat();
+    source(dir, "even.mp4", "30", 144, &[], &fine);
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "whole.mp4");
+    for start in ["0.5", "3"] {
+        let cut = ["-ss", start, "-i", "whole.mp4", "-c", "copy", "cut.mp4"];
+        ffmpeg(&cut, dir);
+        compare(dir, &[], "cut.mp4", &["-c:a", "copy"]);
+        let times = |file| observed(dir, file).2;
+        assert_eq!(times("native.mkv"), times("oracle.mkv"), "{start}");
+    }
+}
+
 /// The x264 program finds one time base for all the times, and stops where
 /// that is past 32 bits.
 #[test]
