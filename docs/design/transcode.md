@@ -2404,7 +2404,8 @@ output, before the encoder starts:
   empty edit gets shorter by the start, so that what is left of it is the
   distance to the first stream. FFmpeg also moves each frame to the nearest
   place at the stream's `r_frame_rate`, where two can share a time; this
-  pipeline keeps the distances between the frames. Two kinds of source keep
+  pipeline keeps the distances between the frames, so that the first frame
+  can be off FFmpeg's by up to half a frame. Two kinds of source keep
   their times: one that starts before 0, and one in fragments whose sound is
   copied to MP4, because the writer moves copied streams of unfragmented
   files only. `coreav transcode` has no start to count from and keeps the

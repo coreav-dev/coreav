@@ -993,6 +993,33 @@ fn passthrough_encodes_count_from_the_files_start() {
         let moved = (new_video - new_sound) - (video - sound);
         assert!(moved.abs() < 0.0015, "{output}: {moved}");
     }
+    // A video without an edit list, whose first frame comes after the sound.
+    let reordered = ["-c:v", "libx264", "-bf", "2", "-c:a", "aac"];
+    let input = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=1"];
+    let tone = ["-f", "lavfi", "-i", "sine=r=48000:d=1"];
+    ffmpeg(dir, &[&input[..], &tone, &reordered, &["b.mp4"]].concat());
+    let delayed = [(50, None), (1000, Some(1024.0 / 48_000.0))];
+    edited(dir, "b.mp4", 1, &delayed, "plain.mp4");
+    let mut bytes = std::fs::read(dir.join("plain.mp4")).unwrap();
+    let list = bytes.windows(4).position(|name| name == b"edts").unwrap();
+    bytes[list..list + 4].copy_from_slice(b"free");
+    std::fs::write(dir.join("plain.mp4"), bytes).unwrap();
+    // Sound copied out of fragments, whose samples aren't in the movie box.
+    let late = ["-itsoffset", "0.7", "-i", "b.mp4", "-c", "copy", "-copyts"];
+    let flags = ["-movflags", "frag_keyframe+empty_moov+delay_moov"];
+    ffmpeg(dir, &[&late[..], &flags, &["parts.mp4"]].concat());
+    for (file, video) in [("plain.mp4", 0.03), ("parts.mp4", 0.7)] {
+        let copy = ["-c:a", "copy", "mine.mp4"];
+        let encode = [&["-i", file][..], &passthrough, &copy].concat();
+        success(native(dir, &encode));
+        let count = |file: &str| packets(file, "a").lines().count();
+        assert_eq!(count("mine.mp4"), count(file), "{file}");
+        let (new_video, new_sound) = first("mine.mp4");
+        assert!((new_video - video).abs() < 0.0015, "{file}: {new_video}");
+        let (video, sound) = first(file);
+        let moved = (new_video - new_sound) - (video - sound);
+        assert!(moved.abs() < 0.0015, "{file}: {moved}");
+    }
     // A subtitle a second or more ahead doesn't set the file's start.
     std::fs::write(dir.join("s.srt"), "1\n00:00:00,000 --> 00:00:00,500\na\n").unwrap();
     for (file, start, output) in [("early.mkv", "0", "0"), ("near.mkv", "0.8", "0.7")] {

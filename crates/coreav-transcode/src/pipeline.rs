@@ -337,7 +337,8 @@ pub struct TranscodeOptions {
     pub numbered: Option<Numbered>,
     /// The source's time at which the output starts where the frames keep
     /// their own times, in whole microseconds and not below 0: 0 for the
-    /// source's own timeline.
+    /// source's own timeline. It must not be later than the first video
+    /// frame, which stays at 0 then while the audio keeps moving.
     pub origin_us: i64,
     /// Wall clock for the whole transcode, without [`Self::time`].
     pub timeout: Duration,
