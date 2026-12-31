@@ -672,7 +672,9 @@ pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) 
 /// usual distance between two may be at most 20 numbers. Of the recordings
 /// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
 /// numbers between them. Where no standard rate fits, FFmpeg can count in the
-/// ticks of the video's clock, hundreds to a frame.
+/// ticks of the video's clock, hundreds to a frame. Frames that are usually more
+/// than a second apart are left to FFmpeg: its rate for a fifth of such made
+/// files is another one.
 #[cfg(feature = "transcode")]
 pub(super) fn rate_is_likely(
     packets: &[StreamPacket],
@@ -696,7 +698,8 @@ pub(super) fn rate_is_likely(
     gaps.sort_unstable();
     let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
     let standard = u64::from(rate.num) <= FASTEST * u64::from(rate.den);
-    5 * numbers.len() >= times.len() && !(standard && usual * num > 20 * den)
+    let slow = usual * time_base.num > i128::from(time_base.den);
+    5 * numbers.len() >= times.len() && !slow && !(standard && usual * num > 20 * den)
 }
 
 /// [`numbered`], with up to `repeats` frames written again where the source
@@ -3087,16 +3090,11 @@ mod tests {
         assert_eq!(found(&[(0, true), (-1, false)]), [false, false]);
     }
 
-    /// A rate of 1 is a standard one, however large its two numbers are.
     #[cfg(feature = "transcode")]
     #[test]
     fn a_rate_is_likely_at_the_largest_denominator() {
-        let largest = coreav_transcode::encoder::FrameRate {
-            num: u32::MAX,
-            den: u32::MAX,
-        };
-        let likely = |distance: i64| {
-            let packets: Vec<_> = (0..5)
+        let likely = |distance: i64, num| {
+            let packets: Vec<_> = (0..6)
                 .map(|i| StreamPacket {
                     offset: 0,
                     size: 0,
@@ -3108,11 +3106,14 @@ mod tests {
                     presented: true,
                 })
                 .collect();
-            rate_is_likely(&packets, Rational { num: 1, den: 1 }, largest)
+            let time_base = Rational { num: 1, den: 1000 };
+            let den = u32::MAX;
+            let rate = coreav_transcode::encoder::FrameRate { num, den };
+            rate_is_likely(&packets, time_base, rate)
         };
-        assert!(likely(1));
-        assert!(likely(20));
-        assert!(!likely(21));
+        assert!(likely(1000, u32::MAX));
+        assert!(!likely(1001, u32::MAX), "more than a second apart");
+        assert!(!likely(1000, 1), "every frame at the same number");
     }
 
     #[test]

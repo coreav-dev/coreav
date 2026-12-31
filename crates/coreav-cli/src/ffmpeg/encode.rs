@@ -940,7 +940,8 @@ pub(super) fn check_source(
             matroska || crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false);
         if !clear {
             return Err(Refusal::not_native(
-                "a source whose frames are not evenly spaced and fit no rate clearly \
+                "a source whose frames are not evenly spaced and fit no rate clearly, \
+                 or are in fragments \
                  (ffmpeg could take another one)",
             )
             .into());

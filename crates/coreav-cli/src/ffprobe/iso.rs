@@ -439,8 +439,8 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
 /// clear: it stays the same with the limits of [`Listing`], which are fitted to
 /// FFmpeg's answers, moved to either side, and with a few packets more or fewer
 /// before the last track. Another video moves the number of packets in ways
-/// that are not known, and in a movie with fragments FFmpeg starts some videos
-/// of reordered frames at another time or leaves out other frames.
+/// that are not known. FFmpeg's rate for a movie with fragments is not known
+/// well enough, nor is its start for one that only announces them.
 #[cfg(feature = "transcode")]
 pub(super) fn rate_is_clear<S: Source>(
     source: &mut S,
@@ -454,7 +454,7 @@ pub(super) fn rate_is_clear<S: Source>(
     let (Some(track), None) = (videos.next(), videos.next()) else {
         return Ok(false);
     };
-    if track.stream_index != stream_index {
+    if track.stream_index != stream_index || movie.fragmented {
         return Ok(false);
     }
     let head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
@@ -462,9 +462,6 @@ pub(super) fn rate_is_clear<S: Source>(
     let Some(before) = times_before_last(&movie, track, &head, &mut None, source, &limits) else {
         return Ok(true);
     };
-    if movie.has_fragments() && is_reordered(&movie, track, &mut *source, &limits)? {
-        return Ok(false);
-    }
     let mut budget = Budget::new(&limits);
     let packets = movie.packets(track.index, &mut *source, &limits, &mut budget);
     let more: Vec<i64> = (packets.map_err(Failure::library)?.map_while(Result::ok))
@@ -477,18 +474,6 @@ pub(super) fn rate_is_clear<S: Source>(
     let listed = rate(usual);
     // FFmpeg lists the timescale for some videos whose common step gives this.
     if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds) {
-        return Ok(false);
-    }
-    // Where the movie box holds samples too, some files get the rate of all of
-    // those, by no rule that is known.
-    let held = usize::try_from(track.sample_count).unwrap_or(usize::MAX);
-    let held = head.decode_times.get(..held).unwrap_or(&head.decode_times);
-    let fragments = [
-        Listing { moved: -1, ..usual },
-        Listing { moved: 1, ..usual },
-        Listing::new(held),
-    ];
-    if movie.has_fragments() && fragments.into_iter().any(|other| rate(other) != listed) {
         return Ok(false);
     }
     Ok([
@@ -513,27 +498,6 @@ pub(super) fn rate_is_clear<S: Source>(
     ]
     .into_iter()
     .all(|listing| rate(listing) == listed))
-}
-
-/// Whether a frame of `track` is shown before one that is stored earlier.
-#[cfg(feature = "transcode")]
-fn is_reordered<S: Source>(
-    movie: &Movie,
-    track: &Track,
-    source: &mut S,
-    limits: &Limits,
-) -> Result<bool, Failure> {
-    let mut budget = Budget::new(limits);
-    let packets = movie.packets(track.index, source, limits, &mut budget);
-    let mut latest = i64::MIN;
-    for packet in packets.map_err(Failure::library)? {
-        let shown = packet.map_err(Failure::library)?.cts;
-        if shown < latest {
-            return Ok(true);
-        }
-        latest = shown;
-    }
-    Ok(false)
 }
 
 /// Probes `source` as ISO base media.
@@ -801,8 +765,14 @@ pub(super) fn probe<S: Source>(
         let frame_bit_rate = eac3_frame_bit_rate(track, &audio_header);
         let described = undecoded.as_ref().unwrap_or(track);
         let printed = info.as_ref().zip(before.as_deref()).map(|(info, before)| {
-            let listing = Some(Listing::new(before));
-            video_rates(movie, described, &head, info, listing).0
+            let usual = Listing::new(before);
+            let slowest = if movie.has_fragments() {
+                0.0
+            } else {
+                usual.slowest
+            };
+            let listing = Listing { slowest, ..usual };
+            video_rates(movie, described, &head, info, Some(listing)).0
         });
         let mut stream = stream(movie, described, &head, info, frame_bit_rate);
         if track.kind == TrackKind::Video {
@@ -1536,9 +1506,13 @@ fn start_lost<S: Source>(
 /// stored.
 type Due = (i128, u64);
 
-/// The first packet of the video or sound track that comes last.
+/// The first packet of the video or sound track that comes last. A movie with
+/// fragments is read otherwise ([`fragment_rate_times`]).
 fn last_start<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Option<Due> {
     let mut last = None;
+    if movie.has_fragments() {
+        return last;
+    }
     for track in &movie.tracks {
         if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) {
             continue;
@@ -2866,11 +2840,9 @@ const RATE_TIMES: std::ops::Range<usize> = 3..99;
 const RATE_SKIP_FROM: usize = 17;
 
 /// From how many of a fragmented track's first decode times `ffprobe`
-/// guesses the rate: 40 in a time base coarser than 1/2,000 s, else 21. The
-/// encodes that have no [`Listing`] keep 20.
-fn fragment_rate_times(timescale: u32, listing: Option<Listing<'_>>) -> usize {
-    let fine = listing.map_or(20, |listing| 21_usize.saturating_add_signed(listing.moved));
-    if timescale < 2_000 { 40 } else { fine }
+/// guesses the rate: 20, or 40 in a time base coarser than 1/2,000 s.
+fn fragment_rate_times(timescale: u32) -> usize {
+    if timescale < 2_000 { 40 } else { 20 }
 }
 
 /// Below how many intervals a second the step every interval of the
@@ -2889,8 +2861,7 @@ pub(super) struct Listing<'a> {
     most: f64,
     fits: f64,
     faster: bool,
-    /// How many decode times more [`fragment_rate_times`] gives.
-    moved: isize,
+    slowest: f64,
 }
 
 impl<'a> Listing<'a> {
@@ -2900,7 +2871,7 @@ impl<'a> Listing<'a> {
             most: 0.04,
             fits: 0.01,
             faster: false,
-            moved: 0,
+            slowest: 1.0,
         }
     }
 }
@@ -2950,10 +2921,8 @@ pub(super) fn video_rates(
                 _ => None,
             });
         let read = if movie.has_fragments() {
-            let first = fragment_rate_times(track.timescale, listing);
-            let before = listing.map(|listing| listing.before);
-            (before.filter(|before| before.len() > first))
-                .or_else(|| head.decode_times.get(..first))
+            let first = fragment_rate_times(track.timescale);
+            head.decode_times.get(..first)
         } else {
             None
         };
@@ -3013,7 +2982,7 @@ fn real_rate(
     let tb = (1, i64::from(timescale.max(1)));
     let fit = super::mkv::Fit {
         cover: 0.8,
-        slowest: listing.map_or(0.0, |_| 1.0),
+        slowest: listing.map_or(0.0, |listing| listing.slowest),
         shifts: &[0.0, 0.5],
         most: listing.map_or(f64::INFINITY, |listing| listing.most),
         fits: listing.map_or(0.01, |listing| listing.fits),
@@ -6170,21 +6139,13 @@ mod tests {
     #[cfg(feature = "transcode")]
     #[test]
     #[allow(clippy::unwrap_used)]
-    fn the_last_start_counts_the_tracks_of_a_movie_with_fragments() {
+    fn a_movie_with_fragments_has_no_last_start() {
         let bytes = crate::test_isobmff::two_track_fragmented_movie(b"mp4a", false);
         let mut source = coreav_isobmff::SliceSource::new(&bytes);
         let limits = Limits::default();
         let movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
         assert_eq!(movie.tracks.len(), 2);
-        let mut first = |track: &Track| {
-            let mut budget = Budget::new(&limits);
-            let mut packets =
-                (movie.packets(track.index, &mut source, &limits, &mut budget)).unwrap();
-            packets.next().unwrap().unwrap().offset
-        };
-        let offsets: Vec<_> = movie.tracks.iter().map(&mut first).collect();
-        let last = last_start(&movie, &mut source, &limits).unwrap();
-        assert_eq!(Some(&last.1), offsets.iter().max());
+        assert_eq!(last_start(&movie, &mut source, &limits), None);
     }
 
     /// The rates the pinned `ffprobe` printed for crafted tracks.

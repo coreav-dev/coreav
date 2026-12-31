@@ -605,50 +605,49 @@ fn uneven_mp4_frames_around_a_long_pause_match_or_go_to_ffmpeg() {
         }
     }
     source(dir, "slow.mp4", "30", 110, &[], &FINE);
-    let slow = "N*900000+mod(N*7919\\,90000)";
-    retimed(dir, "slow.mp4", slow, "", "far.mp4");
-    refused(dir, "far.mp4", &["-an"], "out.mp4");
+    for slow in [
+        "N*900000+mod(N*7919\\,90000)",
+        "N*225000+mod(N*7919\\,90000)",
+    ] {
+        retimed(dir, "slow.mp4", slow, "", "far.mp4");
+        refused(dir, "far.mp4", &["-an"], "out.mp4");
+    }
 }
 
-/// FFmpeg takes the rate of a fragmented video from its first 21 packets, or
-/// from all of those before the first of the sound.
+/// No rule that is known gives FFmpeg's rate for every fragmented video.
 #[test]
-fn uneven_mp4_frames_in_fragments_match_or_go_to_ffmpeg() {
+fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {
     let fixture = Fixture::new("mp4-fragments");
     let dir = &fixture.0;
     let fine = [&FINE[..], &["-g", "30"]].concat();
     source(dir, "even.mp4", "30", 90, &[], &fine);
-    let fragments = |file: &str, options: &[&str], flags: &str, output: &str| {
-        let copy = [&["-i", file, "-c", "copy"], options].concat();
-        ffmpeg(&[&copy[..], &["-movflags", flags, output]].concat(), dir);
-    };
-    let (alone, held) = ("frag_keyframe+empty_moov", "frag_keyframe");
-    retimed(dir, "even.mp4", "N*3000+mod(N*7919\\,900)", "", "clear.mp4");
-    fragments("clear.mp4", &[], alone, "clear-parts.mp4");
-    assert_eq!(listed_alike(dir, "clear-parts.mp4"), "30/1");
-    for kind in ["mp4", "mkv", "m3u8", "flv"] {
-        compare_in(dir, &[], "clear-parts.mp4", &["-an"], kind);
-    }
-    compare(dir, &[], "clear-parts.mp4", &["-c:a", "copy"]);
-    compare_in(dir, &[], "clear-parts.mp4", &["-c:a", "aac"], "mp4");
-    let reordered = ["-video_track_timescale", "90000", "-bf", "2"];
-    let dropped = "select=not(between(n\\,9\\,14)+eq(n\\,42))";
-    let dropped = [&["-vf", dropped, "-fps_mode", "vfr"], &reordered[..]].concat();
-    source(dir, "gaps.mp4", "50", 60, &[], &dropped);
-    fragments("gaps.mp4", &[], alone, "reordered.mp4");
-    refused(dir, "reordered.mp4", &["-an"], "out.mp4");
-    for (from, silent, sounding) in [("20", "120/1", "60/1"), ("21", "30/1", "60/1")] {
-        let later = format!("N*3000+gte(N\\,{from})*mod(N*7919\\,2200)");
-        retimed(dir, "even.mp4", &later, "", "later.mp4");
-        fragments("later.mp4", &["-an"], alone, "silent.mp4");
-        assert_eq!(listed_alike(dir, "silent.mp4"), silent);
-        fragments("later.mp4", &[], alone, "sounding.mp4");
-        assert_eq!(listed_alike(dir, "sounding.mp4"), sounding);
-        fragments("later.mp4", &["-an"], held, "held.mp4");
-        for file in ["silent.mp4", "sounding.mp4", "held.mp4"] {
-            refused(dir, file, &["-an"], "out.mp4");
+    retimed(dir, "even.mp4", "N*3000+mod(N*7919\\,900)", "", "whole.mp4");
+    for flags in ["frag_keyframe+empty_moov", "frag_keyframe"] {
+        let copy = ["-i", "whole.mp4", "-c", "copy", "-movflags", flags];
+        ffmpeg(&[&copy[..], &["parts.mp4"]].concat(), dir);
+        for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+            refused(dir, "parts.mp4", &["-an"], output);
         }
+        refused(dir, "parts.mp4", &["-c:a", "copy"], "out.mp4");
     }
+    // All the pictures are in the movie box, which announces fragments.
+    let few = [&FINE[..], &["-g", "250"]].concat();
+    source(dir, "short.mp4", "30", 40, &[], &few);
+    retimed(dir, "short.mp4", "N*3000+mod(N*7919\\,900)", "", "one.mp4");
+    let copy = [
+        "-i",
+        "one.mp4",
+        "-an",
+        "-c",
+        "copy",
+        "-movflags",
+        "frag_keyframe",
+    ];
+    ffmpeg(&[&copy[..], &["held.mp4"]].concat(), dir);
+    let bytes = std::fs::read(dir.join("held.mp4")).unwrap();
+    let has = |name: &[u8]| bytes.windows(4).any(|part| part == name);
+    assert!(has(b"mvex") && !has(b"moof"));
+    refused(dir, "held.mp4", &["-an"], "out.mp4");
 }
 
 /// FFmpeg reads the sound that a cut hides from a second before it on.
