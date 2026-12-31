@@ -422,12 +422,14 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
     let limits = Limits::default();
     let movie = coreav_isobmff::probe(&mut *source, &limits, &Allowlist::listing())
         .map_err(Failure::library)?;
+    let sound = last_sound(&movie, source, &limits).map_err(Failure::library)?;
     movie
         .tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
         .map(|track| {
-            let head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
+            let head = head_beside(&movie, track, sound, &mut *source, &limits)
+                .map_err(Failure::library)?;
             let info = video_info(track, &head, &mut *source).unwrap_or_default();
             let (real, _) = video_rates(&movie, track, &head, &info);
             Ok((track.stream_index, real))
@@ -497,6 +499,7 @@ pub(super) fn probe<S: Source>(
     let mut copy_starts = Vec::new();
     let mut shown_starts = Vec::new();
     let mut first_starts = Vec::new();
+    let sound = last_sound(movie, &mut *source, limits).map_err(Failure::library)?;
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -535,7 +538,8 @@ pub(super) fn probe<S: Source>(
                 .and_then(|config| esds_config(&config.data))
                 .is_some_and(coreav_isobmff::aac_has_explicit_no_sbr);
         }
-        let mut head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
+        let mut head =
+            head_beside(movie, track, sound, &mut *source, limits).map_err(Failure::library)?;
         let skip = if track.kind != TrackKind::Audio {
             0
         } else if let Some(first) = head.first_pts.filter(|p| *p < 0) {
@@ -1425,17 +1429,19 @@ fn start_lost<S: Source>(
     Ok(false)
 }
 
-/// When the first packet of the sound track that comes last beside a `video`
-/// is due, and where it is stored. A movie with fragments is read
-/// otherwise ([`fragment_rate_times`]).
+/// When the first packet of a track is due, in microseconds, and where it is
+/// stored.
+type Due = (i128, u64);
+
+/// The first packet of the sound track that comes last beside a video. A movie
+/// with fragments is read otherwise ([`fragment_rate_times`]).
 fn last_sound<S: Source>(
     movie: &Movie,
-    video: &Track,
     source: &mut S,
     limits: &Limits,
-) -> Result<Option<(i128, u64)>, coreav_isobmff::Error> {
+) -> Result<Option<Due>, coreav_isobmff::Error> {
     let mut last = None;
-    if video.kind != TrackKind::Video || movie.has_fragments() {
+    if movie.has_fragments() || movie.tracks.iter().all(|t| t.kind != TrackKind::Video) {
         return Ok(last);
     }
     for track in movie.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
@@ -1464,7 +1470,17 @@ pub(super) fn head<S: Source>(
     source: &mut S,
     limits: &Limits,
 ) -> Result<Head, coreav_isobmff::Error> {
-    let sound = last_sound(movie, track, source, limits)?;
+    head_beside(movie, track, None, source, limits)
+}
+
+/// [`head`] of a track beside the `sound` of [`last_sound`].
+fn head_beside<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    sound: Option<Due>,
+    source: &mut S,
+    limits: &Limits,
+) -> Result<Head, coreav_isobmff::Error> {
     let mut budget = Budget::new(limits);
     let iter = match movie.packets(track.index, &mut *source, limits, &mut budget) {
         Ok(iter) => iter,
