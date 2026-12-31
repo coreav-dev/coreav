@@ -395,6 +395,12 @@ class Mapping(unittest.TestCase):
             self.assertIn('inapplicable x15 fixtures: 1', text)
             self.assertIn('video-only.mp4: ' + checker.NO_MAPPED_AUDIO, text)
 
+    def test_a_changed_box_reader_does_not_keep_old_evidence(self):
+        before, sha256_file = composed.method_digest(), composed.sha256_file
+        with mock.patch.object(composed, 'sha256_file',
+                side_effect=lambda path: '0' * 64 if Path(path).name == 'track_boxes.py' else sha256_file(path)):
+            self.assertNotEqual(composed.method_digest(), before)
+
     def test_an_audio_bearing_fixture_failure_is_still_judged(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

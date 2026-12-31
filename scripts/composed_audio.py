@@ -68,7 +68,8 @@ def registration():
 
 
 def method_digest():
-    sources = ('scripts/composed_audio.py', 'scripts/transcode_check.py', 'scripts/oracle_audio.py',
+    sources = ('scripts/composed_audio.py', 'scripts/transcode_check.py', 'scripts/track_boxes.py',
+               'scripts/oracle_audio.py',
                'scripts/oracle-audio-args.txt', 'scripts/oracle_pin.py', 'scripts/composed_audio_fixtures.py',
                'docs/design/composed-opus-aac-v2.json')
     sources += (registration()[0]['decoder']['reference_owner'],)
