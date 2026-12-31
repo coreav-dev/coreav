@@ -2800,8 +2800,11 @@ information command once).
    start of the source file, and the same durations. The amount is the one
    the clocks of the source and the output hold: a Matroska source that
    counts in milliseconds starts its sound at 477 ms, which a clock of
-   44,100 Hz has no tick for, and the output still starts at 0. Fixtures
-   100%; corpus at least 99% of files with audio.
+   44,100 Hz has no tick for, and the output still starts at 0. A distance
+   halfway between two ticks of either clock may be at either: Opus with
+   its usual 312 samples (6.5 ms) before the start, copied from a source in
+   milliseconds, has two such places 1 ms apart where it starts after the
+   file. Fixtures 100%; corpus at least 99% of files with audio.
 4. **B4, quality.** PSNR is the `average` of FFmpeg's `psnr` filter, over
    all planes, pairing the `n`-th presented frame of each input: both
    inputs read with `-noautorotate` and `-reinit_filter 0`, each through
