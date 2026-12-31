@@ -665,7 +665,7 @@ pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) 
     })
 }
 
-/// Whether `rate` is not far from what the times of `video` show, however it was
+/// Whether `rate` is not far from what the times of `packets` show, however it was
 /// found. Around a long pause FFmpeg's rate is hard to tell, and a wrong one can
 /// leave out nearly all the frames or spread them over many numbers. So at least
 /// a fifth of the frames need a number of their own, and at a standard rate the
@@ -675,16 +675,17 @@ pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) 
 /// ticks of the video's clock, hundreds to a frame.
 #[cfg(feature = "transcode")]
 pub(super) fn rate_is_likely(
-    video: &VideoStream,
+    packets: &[StreamPacket],
+    time_base: Rational,
     rate: coreav_transcode::encoder::FrameRate,
 ) -> bool {
-    const FASTEST: u32 = 240;
-    let shown = video.packets.iter().filter(|packet| packet.presented);
+    const FASTEST: u64 = 240;
+    let shown = packets.iter().filter(|packet| packet.presented);
     let mut times: Vec<_> = shown.map(|packet| i128::from(packet.pts)).collect();
     times.sort_unstable();
     let first = times.first().copied().unwrap_or(0);
-    let num = video.time_base.num * i128::from(rate.num);
-    let den = i128::from(video.time_base.den) * i128::from(rate.den);
+    let num = time_base.num * i128::from(rate.num);
+    let den = i128::from(time_base.den) * i128::from(rate.den);
     let mut numbers: Vec<_> = (times.iter())
         .map(|time| (2 * (time - first) * num + den).div_euclid(2 * den.max(1)))
         .collect();
@@ -694,7 +695,7 @@ pub(super) fn rate_is_likely(
         .collect();
     gaps.sort_unstable();
     let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
-    let standard = rate.num <= FASTEST * rate.den;
+    let standard = u64::from(rate.num) <= FASTEST * u64::from(rate.den);
     5 * numbers.len() >= times.len() && !(standard && usual * num > 20 * den)
 }
 
@@ -3084,6 +3085,34 @@ mod tests {
         assert_eq!(found(&open), [false, true]);
         assert_eq!(found(&[(4, true), (3, false), (5, true)]), [true, true]);
         assert_eq!(found(&[(0, true), (-1, false)]), [false, false]);
+    }
+
+    /// A rate of 1 is a standard one, however large its two numbers are.
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn a_rate_is_likely_at_the_largest_denominator() {
+        let largest = coreav_transcode::encoder::FrameRate {
+            num: u32::MAX,
+            den: u32::MAX,
+        };
+        let likely = |distance: i64| {
+            let packets: Vec<_> = (0..5)
+                .map(|i| StreamPacket {
+                    offset: 0,
+                    size: 0,
+                    pts: i * distance,
+                    time: None,
+                    dts: None,
+                    duration: None,
+                    keyframe: true,
+                    presented: true,
+                })
+                .collect();
+            rate_is_likely(&packets, Rational { num: 1, den: 1 }, largest)
+        };
+        assert!(likely(1));
+        assert!(likely(20));
+        assert!(!likely(21));
     }
 
     #[test]
