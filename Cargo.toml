@@ -132,3 +132,8 @@ panic = "abort"
 # Not `true`: wasm-bindgen reads the `target_features` section to find
 # reference types, which its JSPI support needs; it removes the rest itself.
 strip = "debuginfo"
+
+# At "s" this crate computes its powers of ten from a small table instead of
+# carrying them all, which do not compress.
+[profile.edge.package.zmij]
+opt-level = "s"

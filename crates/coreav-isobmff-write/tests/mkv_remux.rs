@@ -499,7 +499,7 @@ fn tags_go_with_the_file_and_the_streams_they_name() {
             }]
             .into_iter()
             .collect(),
-            metadata: metadata.map(std::sync::Arc::new),
+            metadata: metadata.map(|tags| std::sync::Arc::new(tags).into()),
             ..MatroskaRemuxOptions::default()
         };
         remux_with(&source, &Allowlist::default(), &options).unwrap()

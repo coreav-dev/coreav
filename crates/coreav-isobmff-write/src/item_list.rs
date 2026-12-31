@@ -8,6 +8,7 @@ use crate::mkv_output::SourceMetadata;
 use crate::mux::RawBox;
 use coreav_isobmff::{FourCc, MAX_HANDLER_NAME};
 use std::borrow::Cow;
+use std::sync::Arc;
 
 /// The names whose items hold text, in the order of the items.
 const TEXTS: [(&str, &[u8; 4]); 17] = [
@@ -57,6 +58,42 @@ const REST: u64 = 72 << 10;
 /// The longest text that comes before all longer ones.
 const SHORT: usize = 1 << 20;
 
+/// The tags that a remux writes where MP4 has a place for them.
+///
+/// They bring the function that makes their boxes, so that a program that
+/// never has any, such as the WebAssembly module, doesn't link it.
+#[derive(Clone)]
+pub struct SourceTags {
+    source: Arc<SourceMetadata>,
+    kept: for<'a> fn(&'a SourceMetadata, &[usize], u64) -> Kept<'a>,
+}
+
+impl From<Arc<SourceMetadata>> for SourceTags {
+    fn from(source: Arc<SourceMetadata>) -> Self {
+        Self { source, kept }
+    }
+}
+
+impl SourceTags {
+    pub(crate) fn kept(&self, streams: &[usize], room: u64) -> Kept<'_> {
+        (self.kept)(&self.source, streams, room)
+    }
+}
+
+impl core::fmt::Debug for SourceTags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl PartialEq for SourceTags {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source
+    }
+}
+
+impl Eq for SourceTags {}
+
 /// What an output keeps of the tags of its source.
 #[derive(Debug, Default)]
 pub(crate) struct Kept<'a> {
@@ -91,7 +128,7 @@ enum Place {
 /// tag of over 1 MiB takes no room from a shorter one. The name of a track is not
 /// [`counted`], and that of its handler has at most [`MAX_HANDLER_NAME`] bytes, so
 /// that a reader gives both back whole.
-pub(crate) fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], room: u64) -> Kept<'a> {
+fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], room: u64) -> Kept<'a> {
     let mut found = items(&source.tags);
     for (track, stream) in streams.iter().enumerate() {
         let Some(stream) = source.streams.get(*stream) else {

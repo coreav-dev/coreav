@@ -260,44 +260,54 @@ fn crc32(data: &[u8]) -> u32 {
 
 /// What each value of a byte adds to a CRC, by how many bytes follow it in a
 /// block of eight.
+#[cfg(not(target_family = "wasm"))]
 static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+/// Made at the first use: the tables do not compress, and a WebAssembly module
+/// is downloaded.
+#[cfg(target_family = "wasm")]
+static CRC_TABLES: std::sync::LazyLock<[[u32; 256]; 8]> = std::sync::LazyLock::new(crc_tables);
 
 const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut table = [0; 256];
+    let mut entries: &mut [u32] = &mut table;
+    let mut value = 0;
+    while let Some((entry, next)) = entries.split_first_mut() {
+        *entry = value;
+        entries = next;
+        value += 1;
+    }
     let mut tables = [[0; 256]; 8];
-    let mut following = 0;
     let mut rest: &mut [[u32; 256]] = &mut tables;
-    while let Some((table, more)) = rest.split_first_mut() {
-        let mut value = 0u32;
-        let mut entries: &mut [u32] = table;
+    while let Some((first, more)) = rest.split_first_mut() {
+        let mut entries: &mut [u32] = &mut table;
         while let Some((entry, next)) = entries.split_first_mut() {
-            let (mut crc, mut bit) = (value, 0);
-            while bit < 8 * (following + 1) {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0xEDB8_8320
+            let mut bit = 0;
+            while bit < 8 {
+                *entry = if *entry & 1 != 0 {
+                    (*entry >> 1) ^ 0xEDB8_8320
                 } else {
-                    crc >> 1
+                    *entry >> 1
                 };
                 bit += 1;
             }
-            *entry = crc;
             entries = next;
-            value += 1;
         }
+        *first = table;
         rest = more;
-        following += 1;
     }
     tables
 }
 
 fn crc_bytes(mut crc: u32, data: &[u8]) -> u32 {
     let entry = |table: &[u32; 256], byte: u8| table.get(usize::from(byte)).copied().unwrap_or(0);
-    let [one, ..] = &CRC_TABLES;
+    let tables: &[[u32; 256]; 8] = &CRC_TABLES;
+    let [one, ..] = tables;
     let blocks = data.chunks_exact(8);
     let rest = blocks.remainder();
     for block in blocks {
         let start = crc.to_le_bytes();
         let bytes = block.iter().zip(start.iter().chain(&[0; 4]));
-        crc = (bytes.zip(CRC_TABLES.iter().rev())).fold(0, |crc, ((byte, start), table)| {
+        crc = (bytes.zip(tables.iter().rev())).fold(0, |crc, ((byte, start), table)| {
             crc ^ entry(table, byte ^ start)
         });
     }

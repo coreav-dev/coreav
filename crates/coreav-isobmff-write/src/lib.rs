@@ -62,6 +62,7 @@ pub mod ts_output;
 
 pub use chapters::chapters_within;
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range};
+pub use item_list::SourceTags;
 pub use join::join_mp4;
 pub use m4a::{KeptCovers, extract_audio, extract_audio_from};
 pub use matroska::{
