@@ -429,8 +429,7 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
         .filter(|track| track.kind == TrackKind::Video)
         .map(|track| {
             let mut head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
-            read_before_sound(&movie, track, &mut head, &mut sound, source, &limits)
-                .map_err(Failure::library)?;
+            read_before_sound(&movie, track, &mut head, &mut sound, source, &limits);
             let info = video_info(track, &head, &mut *source).unwrap_or_default();
             let (real, _) = video_rates(&movie, track, &head, &info);
             Ok((track.stream_index, real))
@@ -540,8 +539,7 @@ pub(super) fn probe<S: Source>(
                 .is_some_and(coreav_isobmff::aac_has_explicit_no_sbr);
         }
         let mut head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
-        read_before_sound(movie, track, &mut head, &mut sound, source, limits)
-            .map_err(Failure::library)?;
+        read_before_sound(movie, track, &mut head, &mut sound, source, limits);
         let skip = if track.kind != TrackKind::Audio {
             0
         } else if let Some(first) = head.first_pts.filter(|p| *p < 0) {
@@ -1438,38 +1436,29 @@ type Due = (i128, u64);
 
 /// The first packet of the sound track that comes last beside a video. A movie
 /// with fragments is read otherwise ([`fragment_rate_times`]).
-fn last_sound<S: Source>(
-    movie: &Movie,
-    source: &mut S,
-    limits: &Limits,
-) -> Result<Option<Due>, coreav_isobmff::Error> {
+fn last_sound<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Option<Due> {
     let mut last = None;
     if movie.has_fragments() {
-        return Ok(last);
+        return last;
     }
     for track in movie.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
         let mut budget = Budget::new(limits);
-        let first = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-            Ok(mut packets) => packets.next().transpose(),
-            Err(error) => Err(error),
+        let packets = movie.packets(track.index, &mut *source, limits, &mut budget);
+        let Some(Ok(packet)) = packets.ok().and_then(|mut packets| packets.next()) else {
+            continue;
         };
-        match first {
-            Ok(Some(packet)) => {
-                let due = (listed_micros(Some(track), &packet, 0), packet.offset);
-                if last.is_none_or(|last| listed_first(last, due)) {
-                    last = Some(due);
-                }
-            }
-            Ok(None) => {}
-            Err(error) => quiet(error)?,
+        let due = (listed_micros(Some(track), &packet, 0), packet.offset);
+        if last.is_none_or(|last| listed_first(last, due)) {
+            last = Some(due);
         }
     }
-    Ok(last)
+    last
 }
 
 /// Fills [`Head::before_sound`] of a video whose first packets are not evenly
 /// spaced: evenly spaced ones give the rate alone ([`real_rate`]). `sound` is
-/// what [`last_sound`] gave for an earlier track of the same movie.
+/// what [`last_sound`] gave for an earlier track of the same movie. An error
+/// ends the reading and no more: these packets only serve the printed rate.
 fn read_before_sound<S: Source>(
     movie: &Movie,
     track: &Track,
@@ -1477,32 +1466,23 @@ fn read_before_sound<S: Source>(
     sound: &mut Option<Option<Due>>,
     source: &mut S,
     limits: &Limits,
-) -> Result<(), coreav_isobmff::Error> {
+) {
     let mut gaps = head.decode_times.windows(2).map(|w| match w {
         [a, b] => b.checked_sub(*a),
         _ => None,
     });
     let first = gaps.next();
     if track.kind != TrackKind::Video || gaps.all(|gap| Some(gap) == first) {
-        return Ok(());
+        return;
     }
-    let sound = match *sound {
-        Some(sound) => sound,
-        None => *sound.insert(last_sound(movie, &mut *source, limits)?),
-    };
-    let Some(sound) = sound else {
-        return Ok(());
+    let Some(sound) = *sound.get_or_insert_with(|| last_sound(movie, &mut *source, limits)) else {
+        return;
     };
     let mut budget = Budget::new(limits);
-    let packets = match movie.packets(track.index, &mut *source, limits, &mut budget) {
-        Ok(packets) => packets,
-        Err(error) => return quiet(error),
+    let Ok(packets) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
+        return;
     };
-    for packet in packets.take(BEFORE_SOUND) {
-        let packet = match packet {
-            Ok(packet) => packet,
-            Err(error) => return quiet(error),
-        };
+    for packet in packets.take(BEFORE_SOUND).map_while(Result::ok) {
         let from = head.before_sound.first().copied().unwrap_or(packet.dts);
         let early =
             i128::from(packet.dts.saturating_sub(from)) * 4 < i128::from(track.timescale) * 19;
@@ -1512,7 +1492,6 @@ fn read_before_sound<S: Source>(
         }
         head.before_sound.push(packet.dts);
     }
-    Ok(())
 }
 
 pub(super) fn head<S: Source>(

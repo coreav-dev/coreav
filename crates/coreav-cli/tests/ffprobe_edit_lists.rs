@@ -501,6 +501,20 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
     rates.sort();
     rates.dedup();
     assert!(rates.len() > 1, "{rates:?}");
+
+    // A picture too large to read, which only the rate reaches, ends the
+    // estimate and fails nothing.
+    let late = files.0.join("aac-6-4.mp4");
+    let mut bytes = std::fs::read(&late).unwrap();
+    let sizes = bytes.windows(4).position(|w| w == b"stsz").unwrap() + 16;
+    bytes[sizes + 4 * 120..][..4].copy_from_slice(&(200_u32 << 20).to_be_bytes());
+    let large = files.0.join("large.mp4");
+    std::fs::write(&large, bytes).unwrap();
+    let shown = ["-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"];
+    let (whole, _) = both(&shown, Some(&late), &[]);
+    let (cut, _) = both(&shown, Some(&large), &[]);
+    assert!(cut.status.success(), "{cut:?}");
+    assert_eq!(cut.stdout, whole.stdout);
 }
 
 #[test]
