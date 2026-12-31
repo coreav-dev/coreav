@@ -147,7 +147,7 @@ Raw RGB is native for the matrices that FFmpeg converts: those in the table, mat
 
 When the matrix or the range changes within the video, CoreAV converts each frame by its own, as FFmpeg does. The native H.264 decoder states it with each picture. For the other decoders the frame loop reads it from the keyframe that the picture follows (`Decoding::note_color`), and FFmpeg as the decoder is told to leave the samples as they are coded (decode.md, `setparams`).
 
-A later part can state its matrix as unspecified, or leave its colour description out, as x264, x265 and SVT-AV1 do by default. A matrix stated as unspecified is converted as BT.601, also after a part that stated another and where the container states one. A missing description depends on the codec, as in FFmpeg (`VideoStream::color_after`):
+A later part can state its matrix as unspecified, or leave its colour description out, as x264, x265 and SVT-AV1 do by default. A matrix stated as unspecified is converted as BT.601, also after a part that stated another and where the container states one. A missing description depends on the codec, as in FFmpeg except for the reordered pictures named below (`VideoStream::color_after`):
 
 | Codec | Matrix without a description | Range |
 |---|---|---|
@@ -158,7 +158,7 @@ A later part can state its matrix as unspecified, or leave its colour descriptio
 
 `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
 
-Where H.264 pictures state no matrix and are reordered, FFmpeg gives the last ones before a change the matrix of the part that follows. So it does in a Matroska file whose first few pictures have no description. CoreAV doesn't. After a change from full to limited range, FFmpeg's frames differ from that by up to 20 of 255 on a test pattern; after the other changes measured, by 1.
+Where H.264 or HEVC pictures state no matrix and are reordered, FFmpeg gives the last ones before a change the matrix of the part that follows, about 6 of 255 off on average between BT.601 and BT.709. It does the same with H.264 in a Matroska file whose first few pictures have no description. CoreAV gives all pictures of such a part one matrix: the one in the table, or BT.601 where the matrix is stated as unspecified. After a change from full to limited range, FFmpeg's frames differ from that by up to 20 of 255 on a test pattern; after the other changes measured, by 1.
 
 Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg: limited-range grey isn't stretched. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
 
