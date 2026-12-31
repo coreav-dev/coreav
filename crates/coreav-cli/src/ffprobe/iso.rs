@@ -475,6 +475,10 @@ pub(super) fn rate_is_clear<S: Source>(
     let usual = Listing::new(&before);
     let rate = |listing| video_rates(&movie, track, &head, &info, Some(listing)).0;
     let listed = rate(usual);
+    // FFmpeg lists the timescale for some videos whose common step gives this.
+    if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds) {
+        return Ok(false);
+    }
     // Where the movie box holds samples too, some files get the rate of all of
     // those, by no rule that is known.
     let held = usize::try_from(track.sample_count).unwrap_or(usize::MAX);
@@ -3003,7 +3007,6 @@ fn real_rate(
     if times.len() >= RATE_SKIP_FROM
         && step > 0
         && u64::from(timescale) < STEP_RATES.saturating_mul(step)
-        && (listing.is_none() || step <= u64::from(timescale))
     {
         return rate(u64::from(timescale), step);
     }

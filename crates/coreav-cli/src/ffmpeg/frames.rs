@@ -653,7 +653,7 @@ pub(super) fn numbered(
 /// found. Around a long pause FFmpeg's rate is hard to tell, and a wrong one can
 /// leave out nearly all the frames or spread them over many numbers. So at least
 /// a fifth of the frames need a number of their own, and at a standard rate the
-/// usual distance between two may be at most 8 numbers. Of the recordings
+/// usual distance between two may be at most 20 numbers. Of the recordings
 /// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
 /// numbers between them. Where no standard rate fits, FFmpeg can count in the
 /// ticks of the video's clock, hundreds to a frame.
@@ -679,7 +679,7 @@ pub(super) fn rate_is_likely(
     gaps.sort_unstable();
     let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
     let standard = rate.num <= FASTEST * rate.den;
-    5 * numbers.len() >= times.len() && !(standard && usual * num > 8 * den)
+    5 * numbers.len() >= times.len() && !(standard && usual * num > 20 * den)
 }
 
 /// [`numbered`], with up to `repeats` frames written again where the source
