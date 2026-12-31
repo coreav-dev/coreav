@@ -148,40 +148,54 @@ class Timestamps(unittest.TestCase):
         self.assertEqual(tc.nearest(f(1, 2), f(1)), [0, 1])
         self.assertEqual(tc.nearest(f(3), f(1)), [3])
 
-        def ticks(tick, source_start, start, remux_first):
-            starts = tc.moved_starts((tick, source_start), start, '1/44100', '1/44100', f(remux_first, 44100))
-            return [t * 44100 for t in starts]
+        def ticks(tick, source_start, start, cut):
+            return [t * 44100 for t in tc.moved_starts((tick, source_start), start, '1/44100', f(cut, 44100))]
         # MP4, whose sound clock holds every start.
-        self.assertEqual(ticks('1/44100', f(21026, 44100), f('0.476780'), 21026), [0])
-        # Matroska, sound first: 477 ms is tick 21036 of the remux, with 1024 samples cut before it.
-        self.assertEqual(ticks('1/1000', f(477, 1000), f(477, 1000), 20012), [-1024])
+        self.assertEqual(ticks('1/44100', f(21026, 44100), f('0.476780'), 0), [0])
+        # Matroska, sound first, with 1024 samples cut before its start: also at 5 ms, halfway between two ticks.
+        self.assertEqual(ticks('1/1000', f(477, 1000), f(477, 1000), 1024), [-1024])
+        self.assertEqual(ticks('1/1000', f(5, 1000), f(5, 1000), 1024), [-1024])
         # Sound after the picture: the output plays from its first packet, 400 ms less those samples, in milliseconds.
-        self.assertEqual(ticks('1/1000', f(900, 1000), f(500, 1000), 38666), [16626])
+        self.assertEqual(ticks('1/1000', f(900, 1000), f(500, 1000), 1024), [16626])
         # The start lies between the first packet and the sound that is played: 9 ms, less 1024 samples.
-        self.assertEqual(ticks('1/1000', f(690, 1000), f(681, 1000), 29405), [-627])
+        self.assertEqual(ticks('1/1000', f(690, 1000), f(681, 1000), 1024), [-627])
 
     def judge(self, frames, pts, printed='0.476780', passthrough=True, duration=1024, video=6400,
-              sound=('1/44100', 21026, 21026), remux_first=21026, movie=90000):
+              sound=('1/44100', 21026, 21026), remux=(21026, 21026), movie=90000,
+              edits=None):
         """B2 and B3 of an output of a source whose video starts at tick `video` of 1/12800 s and whose `sound` has a
-        time base, a start and a first packet. `movie`: the ticks in a second of the output's movie clock."""
+        time base, a start and a first packet; `remux`: the last two in the remux. `movie`: the ticks in a second of
+        the output's movie clock. `edits`: the edit list of the source's video, in ticks of 1/90000 s."""
         def packets(first, tick='1/44100', length=1024):
             return tick, [{'pts': first + 1024 * i, 'dts': first + 1024 * i, 'duration': length,
                            'data_hash': f'MD5:{i}'} for i in range(3)]
 
         def jrun(cmd, timeout=None):
-            return SimpleNamespace(returncode=0, stderr=b''), remuxed if 'remux' in cmd else document
+            if 'remux' in cmd:
+                return SimpleNamespace(returncode=0, stderr=b''), remuxed
+            return SimpleNamespace(returncode=0, stderr=b''), documents[os.path.basename(cmd[-1])]
+
+        read_movie = tc.track_boxes.read_movie
+
+        def source_movie(path):
+            if path != 'in.mp4':
+                return read_movie(path)
+            return {'movie_timescale': 90000, 'tracks': [{'edits': edits}, {'edits': None}]}
 
         videos = {'in.mp4': [video + 512 * i for i in range(3)], 'out.mp4': frames}
         sounds = {'in.mp4': packets(sound[2], sound[0]), 'out.mp4': packets(pts, length=duration),
-                  'remux.mp4': packets(remux_first)}
+                  'remux.mp4': packets(remux[1])}
         document = {'format': {'start_time': printed},
                     'streams': [{'index': 0, 'codec_type': 'video', 'time_base': '1/12800', 'start_pts': video},
                                 {'index': 1, 'codec_type': 'audio', 'time_base': sound[0], 'start_pts': sound[1]}]}
+        remux_document = {'streams': [{'index': 1, 'time_base': '1/44100', 'start_pts': remux[0]}]}
+        documents = {'in.mp4': document, 'out.mp4': document, 'remux.mp4': remux_document}
         remuxed = {'streams': [{'kind': 'video', 'stream_index': 0}, {'kind': 'audio', 'stream_index': 1}]}
         args = SimpleNamespace(ffprobe='ffprobe', coreav='coreav', decode_oracle=None)
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(tc, 'jrun', side_effect=jrun), \
                 mock.patch.object(tc, 'run', return_value=SimpleNamespace(returncode=0, stderr=b'')), \
                 mock.patch.object(tc, 'video_bytes_and_rate', return_value=(1, 1)), \
+                mock.patch.object(tc.track_boxes, 'read_movie', side_effect=source_movie), \
                 mock.patch.object(tc, 'frames', side_effect=lambda _, path, select:
                                   ('1/12800', videos[os.path.basename(path)])), \
                 mock.patch.object(tc, 'packets', side_effect=lambda _, path, select, data_hash=False:
@@ -209,7 +223,7 @@ class Timestamps(unittest.TestCase):
         self.assertEqual(self.judge([809, 1321, 1833], 0), (False, True))
         self.assertEqual(self.judge([297, 809, 1321], 0, duration=1023), (True, False))
         # The picture's nearest tick is the one after its time: 301.86 ticks.
-        later = dict(printed='0.476417', sound=('1/44100', 21010, 21010), remux_first=21010)
+        later = dict(printed='0.476417', sound=('1/44100', 21010, 21010), remux=(21010, 21010))
         self.assertEqual(self.judge([302, 814, 1326], 0, **later), (True, True))
         self.assertEqual(self.judge([301, 813, 1325], 0, **later), (False, True))
         # A movie clock of milliseconds holds 23 ms of the 23.22 ms: tick 294, not 297.
@@ -218,17 +232,28 @@ class Timestamps(unittest.TestCase):
         self.assertEqual(self.judge([294, 806, 1318], 0), (False, True))
         for unreadable in (None, 0):
             self.assertEqual(self.judge([297, 809, 1321], 0, movie=unreadable), (False, True))
+        # The source's edit list states 75339/90000 s, which ffprobe prints as tick 10715: 4419 ticks after the start.
+        stated = dict(printed='0.788000', video=10715, sound=('1/1000', 788, 788), remux=(34751, 34751))
+        delayed = [(75339, -1, 65536), (90000, 0, 65536)]
+        self.assertEqual(self.judge([628, 1140, 1652], 0, edits=delayed, **stated), (True, True))
+        self.assertEqual(self.judge([629, 1141, 1653], 0, edits=delayed, **stated), (False, True))
+        self.assertEqual(self.judge([629, 1141, 1653], 0, edits=[(75339, 0, 65536)], **stated), (True, True))
         # A file that starts before 0 keeps its times.
-        early = dict(printed='-0.023220', sound=('1/44100', -1024, -1024), remux_first=-1024)
+        early = dict(printed='-0.023220', sound=('1/44100', -1024, -1024), remux=(-1024, -1024))
         self.assertEqual(self.judge([6400, 6912, 7424], -1024, **early), (True, True))
         self.assertEqual(self.judge([6697, 7209, 7721], 0, **early), (False, False))
         # Matroska's milliseconds: 477 is tick 21036 of the remux, and the output still starts at 0.
-        matroska = dict(printed='0.477000', sound=('1/1000', 477, 454), remux_first=20012)
+        matroska = dict(printed='0.477000', sound=('1/1000', 477, 454), remux=(21036, 20012))
         self.assertEqual(self.judge([294, 806, 1318], -1024, **matroska), (True, True))
         for wrong in (-1025, -1023):
             self.assertEqual(self.judge([294, 806, 1318], wrong, **matroska), (True, False))
         for wrong in (0, 20012):
             self.assertEqual(self.judge([294, 806, 1318], wrong, **matroska), (False, False))
+        # 5 ms lies halfway between two ticks, and the remux still says how many samples were cut.
+        half = dict(printed='0.005000', video=11482, sound=('1/1000', 5, -18), remux=(221, -803))
+        self.assertEqual(self.judge([11418, 11930, 12442], -1024, **half), (True, True))
+        self.assertEqual(self.judge([11418, 11930, 12442], -1023, **half), (True, False))
+        self.assertEqual(self.judge([11418, 11930, 12442], -1024, **dict(half, remux=(None, -803))), (True, False))
         # A start that no stream has is not judged as 0.
         self.assertEqual(self.judge([297, 809, 1321], 0, printed='0.4'), (False, False))
         self.assertEqual(self.judge([6400, 6912, 7424], 21026, printed=None), (False, False))

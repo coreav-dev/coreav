@@ -2787,7 +2787,9 @@ information command once).
    less that start, as the output's clocks hold it. The edit list states
    that delay at the nearest tick of the movie clock (ISO/IEC 14496-12
    8.6.6), and the frame is at the tick of the video's time base nearest to
-   that; a time halfway between two ticks may be at either.
+   that; a time halfway between two ticks may be at either. The source's
+   time counts from the delay that an MP4 source's own edit list states,
+   which `ffprobe` prints on the stream's clock.
    Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source
