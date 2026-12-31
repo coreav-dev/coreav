@@ -15,12 +15,12 @@ mod avc;
 mod flac;
 
 use crate::audio;
-use crate::boxes::Node;
 use crate::clip::{
     Scaled, Timeline, VisualLabels, movie_timescale, select_audio, select_video,
     video_sample_entry, visual_sample_entry,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
+use crate::item_list::{item, write_item_list};
 use crate::m4a::{audio_sample_entry, audio_sample_entry_with_config, unsupported};
 use crate::moov::{
     CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE,
@@ -425,10 +425,7 @@ pub fn join_mp4<S: Source, W: Write>(
     } else {
         ftyp(b"isom", &brands)
     };
-    let extra = compatibility
-        .map(|options| encoder_item(&options.muxer_encoder))
-        .transpose()
-        .map_err(JoinError::Output)?;
+    let extra = compatibility.map(|options| encoder_item(&options.muxer_encoder));
     let (data_start, data_bytes) = write_readable_head(
         &mut out,
         file_type,
@@ -714,25 +711,10 @@ fn output(error: ExtractError) -> JoinError {
     }
 }
 
-fn encoder_item(value: &str) -> Result<Vec<u8>, Error> {
-    let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
-    data.extend_from_slice(value.as_bytes());
-    let item = Node::parent(b"\xa9too", vec![Node::leaf(b"data", data)]);
-    let mut body = vec![0; 4];
-    let mut handler = vec![0; 8];
-    handler.extend_from_slice(b"mdirappl");
-    handler.extend_from_slice(&[0; 9]);
-    Node::leaf(b"hdlr", handler)
-        .write(&mut body)
-        .map_err(|_| overflow())?;
-    Node::parent(b"ilst", vec![item])
-        .write(&mut body)
-        .map_err(|_| overflow())?;
+fn encoder_item(value: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    Node::leaf(b"meta", body)
-        .write(&mut out)
-        .map_err(|_| overflow())?;
-    Ok(out)
+    write_item_list(&mut out, vec![item(b"\xa9too", 1, value.as_bytes().into())]);
+    out
 }
 
 fn primed_aac(movie: &Movie, track: &Track) -> bool {

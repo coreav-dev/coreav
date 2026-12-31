@@ -12,6 +12,7 @@ use crate::audio;
 use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::covers::{self, Covers, LARGE_BOX};
+use crate::item_list;
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale, rescale_up};
 use crate::mux::{
@@ -321,6 +322,9 @@ fn remux<S: Source, R: Source, W: Write>(
                 reason: "a replacement with a frame rate in an MP4 source",
             }
             .into());
+        }
+        Some(r) if r.origin_ns < 0 => {
+            return Err(unsupported("an origin that is not a positive time").into());
         }
         Some(r) => Some(validate(r, limits)?),
         None => None,
@@ -699,7 +703,37 @@ fn remux<S: Source, R: Source, W: Write>(
         None => Ok(&movie),
         Some(rest) => other_movies.get(rest).ok_or_else(overflow),
     };
-    let origin_of = |k: &Kept<'_>| origins.get(k.input).copied().filter(|o| o.num != 0);
+    // Beside a replaced video a copied stream that can't move keeps them all on
+    // the source's timeline.
+    let replaced_origin = replacement
+        .as_ref()
+        .filter(|r| r.origin_ns != 0)
+        .and_then(|r| Rational::new(r.origin_ns, 1_000_000_000))
+        .filter(|origin| {
+            kept.iter()
+                .filter(|k| k.replaced.is_none())
+                .all(|k| !movie.has_fragments() && delay(&movie, k, *origin).is_ok())
+        });
+    if replaced_origin.is_none()
+        && audio.is_some()
+        && replacement.as_ref().is_some_and(|r| r.origin_ns != 0)
+    {
+        return Err(
+            unsupported("an origin that a copied stream beside new audio cannot take").into(),
+        );
+    }
+    if replaced_origin.is_some() {
+        for (index, k) in kept.iter_mut().enumerate() {
+            if k.replaced.is_none() {
+                k.declared = None;
+                muxer.set_duration(index, None)?;
+            }
+        }
+    }
+    let origin_of = |k: &Kept<'_>| {
+        let origin = replaced_origin.or_else(|| origins.get(k.input).copied());
+        origin.filter(|o| o.num != 0 && k.replaced.is_none())
+    };
     for k in &kept {
         let Some(origin) = origin_of(k) else {
             continue;
@@ -778,7 +812,12 @@ fn remux<S: Source, R: Source, W: Write>(
                 };
                 Some(ReplacedEdits::own(k.first_dts, p_min, end, source)?)
             }
-            None => ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)?,
+            None => match ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)? {
+                None if replaced_origin.is_some() => {
+                    Some(ReplacedEdits::own(k.first_dts, p_min, end, None)?)
+                }
+                planned => planned,
+            },
         };
         // A switch would move the computed values of a fragmented source's
         // other tracks that round in the movie timescale (the plain remux
@@ -857,7 +896,19 @@ fn remux<S: Source, R: Source, W: Write>(
         if k.replaced.is_some() {
             let edits = match &replaced_edits {
                 Some((i, Some(planned))) if *i == index => {
-                    planned.edits(factor, movie_timescale, k.track.timescale)?
+                    let mut edits = planned.edits(factor, movie_timescale, k.track.timescale)?;
+                    if let (Some(origin), Some(first)) = (replaced_origin, edits.first_mut())
+                        && first.media_time == -1
+                    {
+                        let ticks = origin.num.checked_mul(i128::from(movie_timescale));
+                        let origin = ticks
+                            .and_then(|ticks| Rational::new(ticks, origin.den))
+                            .and_then(|ticks| u64::try_from(ticks.round()).ok())
+                            .ok_or_else(overflow)?;
+                        first.duration = first.duration.saturating_sub(origin);
+                        edits.retain(|edit| edit.duration > 0);
+                    }
+                    edits
                 }
                 _ => Vec::new(),
             };
@@ -1726,13 +1777,17 @@ pub(crate) fn tags_without<S: Source>(
             if marked {
                 covers.marked.push(boxes.len());
             }
-            boxes.push(match edited {
+            let mut tag = match edited {
                 Edited::Changed(payload) => RawBox {
                     kind: tag.kind,
                     payload,
                 },
                 Edited::Same | Edited::Removed(_) => tag,
-            });
+            };
+            if tag.kind.0 == *b"udta" && !marked {
+                make_names_readable(&mut tag.payload);
+            }
+            boxes.push(tag);
         }
     }
     retained.cut |= left.tails;
@@ -1751,6 +1806,33 @@ pub(crate) fn tags_without<S: Source>(
         }
     }
     Ok(boxes)
+}
+
+/// Writes the names of a user data box as [`item_list::readable_name`] does.
+fn make_names_readable(user_data: &mut Vec<u8>) {
+    let mut out = Vec::new();
+    let (mut copied, mut pos) = (0, 0);
+    while let Some(rest) = user_data.get(pos..)
+        && let Ok(Parsed::Done(child)) = parse_box_header(rest, 0, rest.len() as u64)
+        && let Ok(size) = usize::try_from(child.size)
+        && let Some(stored) = rest.get(..size).filter(|stored| !stored.is_empty())
+    {
+        let end = pos.saturating_add(size);
+        let name = stored.get(usize::from(child.header_len)..);
+        let name = name.filter(|_| child.kind.0 == *b"name");
+        if let Some(name) = name.and_then(item_list::readable_name) {
+            out.extend_from_slice(user_data.get(copied..pos).unwrap_or_default());
+            out.extend((name.len() as u32 + 8).to_be_bytes());
+            out.extend(child.kind.0);
+            out.extend(name);
+            copied = end;
+        }
+        pos = end;
+    }
+    if copied > 0 {
+        out.extend_from_slice(user_data.get(copied..).unwrap_or_default());
+        *user_data = out;
+    }
 }
 
 /// Boxes as stored; a box larger than what `max_retained_bytes` leaves is
@@ -3343,4 +3425,24 @@ fn report(
 
 fn unsupported(reason: &'static str) -> Error {
     Error::Unsupported { reason }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::make_names_readable;
+
+    #[test]
+    fn the_boxes_around_a_filled_name_stay() {
+        let boxed = |kind: &[u8; 4], payload: &[u8]| {
+            let size = (payload.len() as u32 + 8).to_be_bytes();
+            [&size[..], kind, payload].concat()
+        };
+        let (before, after) = (boxed(b"titl", b"T"), boxed(b"cprt", b"\0\0\0\0\x55\xc4C\0"));
+        let around = |name: &[u8]| [&before[..], &boxed(b"name", name), &after].concat();
+        for (name, wanted) in [("日", "日\0\0"), ("日本", "日本"), ("abc", "abc")] {
+            let mut user_data = around(name.as_bytes());
+            make_names_readable(&mut user_data);
+            assert_eq!(user_data, around(wanted.as_bytes()), "{name}");
+        }
+    }
 }

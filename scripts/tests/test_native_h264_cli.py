@@ -681,6 +681,24 @@ class NativeCli(unittest.TestCase):
                     cli.native_pair('candidate', 'base', [output], env={}, group='metadata', label='rate25', groups=groups)
             self.assertEqual(groups, {})
 
+    def test_a_late_source_is_compared_with_the_base_of_the_same_video_on_time(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = pathlib.Path(directory) / 'out.mp4'
+            command = ['-i', 'late', '-an', output]
+            for base, passes in ((b'from 0', True), (b'from 2', False)):
+                ran = []
+
+                def execute(argv, *, env):
+                    ran.append(argv[:-1])
+                    pathlib.Path(argv[-1]).write_bytes(base if argv[0] == 'base' else b'from 0')
+
+                with self.subTest(base=base), mock.patch.object(cli, 'run', side_effect=execute):
+                    with contextlib.nullcontext() if passes else self.assertRaisesRegex(ValueError, 'whole MP4 bytes'):
+                        cli.native_pair('candidate', 'base', command, env={}, group='axis', label='origin',
+                                        groups={}, base_input='on time')
+                self.assertEqual(ran, [['candidate', '--native-h264-encoder', 'ffmpeg', '-i', 'late', '-an'],
+                                       ['base', '--native-h264-encoder', 'ffmpeg', '-i', 'on time', '-an']])
+
     def test_the_base_is_compared_with_the_brands_of_ffmpeg_and_nothing_else_changed(self):
         def box(kind, body):
             return struct.pack('>I4s', len(body) + 8, kind) + body

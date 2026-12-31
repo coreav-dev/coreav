@@ -512,7 +512,7 @@ fn encode_and_copy(
         let encoded = audio::encode(
             open(job.audio.input)?,
             &encode,
-            start.map_or(AudioPlacement::Source, AudioPlacement::At),
+            start.map_or(AudioPlacement::Source { origin_ns: 0 }, AudioPlacement::At),
             audio::Timing {
                 gaps: coreav_audio::Gaps::Report,
                 ..Default::default()

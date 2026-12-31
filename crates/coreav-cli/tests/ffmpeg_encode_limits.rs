@@ -559,8 +559,8 @@ fn muxed(dir: &Path, stream: &[u8], to: &str) {
     ffmpeg(&["-r", "25", "-i", "joined.h264", "-c", "copy", to], dir);
 }
 
-/// FFmpeg scales the later pictures to the first one's size. Without a scaler,
-/// all are cut to the container's.
+/// FFmpeg scales the later pictures to the first one's size, and so do image
+/// files. Encodes have no scaler: all are cut to the container's.
 #[test]
 fn pictures_of_several_sizes_are_cut_to_the_container_size() {
     let fixture = Fixture::new("encode-several-sizes");
@@ -582,7 +582,9 @@ fn pictures_of_several_sizes_are_cut_to_the_container_size() {
             let entries = ["-show_entries", "stream=width,height", "-of", "csv=p=0"];
             let size = probe(dir, &[&entries[..], &[&output]].concat());
             let size = size.lines().next().unwrap();
-            assert_eq!(size, "192,144", "{sizes:?} {codec} {output}");
+            let first = sizes[0].replace('x', ",");
+            let expected = if codec == "png" { &first } else { "192,144" };
+            assert_eq!(size, expected, "{sizes:?} {codec} {output}");
         }
     }
 }

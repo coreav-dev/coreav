@@ -9,11 +9,13 @@
 #![no_main]
 
 use coreav_isobmff::{Budget, Packet, SliceSource, Source, probe};
+use coreav_isobmff_write::mkv_output::{SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     Chapter, Chapters, MatroskaRemuxOptions, OnUnsupported, remux_matroska,
 };
 use coreav_mkv::{Allowlist, BufferedSource, Codec, Encoding, TrackKind};
 use libfuzzer_sys::fuzz_target;
+use std::sync::Arc;
 
 /// An element with a 1- or 2-octet size.
 fn el(id: &[u8], payload: &[u8]) -> Vec<u8> {
@@ -163,6 +165,19 @@ fuzz_target!(|data: &[u8]| {
         },
         ffmpeg_brands: choice & 0x20 != 0,
         enable_default_tracks: choice & 0x20 != 0,
+        metadata: (choice & 8 != 0).then(|| {
+            let text = String::from_utf8_lossy(rest.get(..64).unwrap_or(rest));
+            let tags = ["title", "handler_name", "encoder", "track", "tmpo", "location"];
+            let tags = tags.map(|name| (name.to_owned(), text.to_string())).to_vec();
+            Arc::new(SourceMetadata {
+                streams: vec![SourceStream {
+                    tags: tags.clone(),
+                    ..SourceStream::default()
+                }],
+                tags,
+                chapters: Vec::new(),
+            })
+        }),
     };
     let mut out = Vec::new();
     let source = BufferedSource::new(SliceSource::new(&input));

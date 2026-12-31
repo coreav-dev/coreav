@@ -314,6 +314,8 @@ pub(crate) struct Plan {
     pub warnings: Vec<String>,
     pub stream_index: usize,
     pub stream: StreamConfig,
+    /// As [`VideoStream::container_matrix`].
+    pub container_matrix: Option<u8>,
     /// As [`VideoStream::orientation`].
     pub orientation: Option<Orientation>,
     /// The width and height of a pixel, when pixels are not square.
@@ -467,6 +469,7 @@ fn plan_with_planning<S: Source>(
     // The colour a decoder applies: the coded data's or the container's,
     // per codec, as FFmpeg's decoders do.
     let header = first_keyframe_header(source, &plan, planning)?;
+    plan.container_matrix = plan.stream.color.matrix;
     plan.stream.color = color::applied_with_planning(
         plan.stream.codec,
         plan.stream.config.as_ref(),
@@ -617,6 +620,8 @@ pub struct VideoStream {
     /// decoder applies (the coded data's or the container's, per codec),
     /// as thumbnails apply it.
     pub stream: StreamConfig,
+    /// The matrix that the container states.
+    container_matrix: Option<u8>,
     /// The width and height of a pixel, when the container states one.
     pub pixel_aspect: Option<(u64, u64)>,
     /// How the container asks to show the pictures: the track and movie
@@ -758,6 +763,7 @@ pub fn video_stream<S: Source>(
         container: plan.container,
         stream_index: plan.stream_index,
         stream: plan.stream,
+        container_matrix: plan.container_matrix,
         pixel_aspect: plan.pixel_aspect,
         orientation: plan.orientation,
         time_base: plan.time_base,
@@ -1775,6 +1781,7 @@ mod skip_tests {
 
     fn preparation_plan() -> Plan {
         Plan {
+            container_matrix: None,
             warnings: vec!["retained warning".into()],
             stream_index: 3,
             stream: StreamConfig::new(Codec::H264),
@@ -2088,6 +2095,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = (1 << 3) | 3;
         let plan = Plan {
+            container_matrix: None,
             warnings: Vec::new(),
             stream_index: 0,
             stream: StreamConfig {
@@ -2141,6 +2149,7 @@ mod skip_tests {
             low_file.extend_from_slice(p);
         }
         let low_plan = Plan {
+            container_matrix: None,
             packets: low_refs,
             stated: vec![true; 3],
             window: None,
@@ -2252,6 +2261,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = (1 << 3) | 3;
         let hevc = Plan {
+            container_matrix: None,
             stream: StreamConfig {
                 config: Some(CodecConfig {
                     kind: ConfigKind::Hvcc,
@@ -2267,6 +2277,7 @@ mod skip_tests {
             ..preparation_plan()
         };
         let h264 = Plan {
+            container_matrix: None,
             stream: StreamConfig::new(Codec::H264),
             ..preparation_plan()
         };
@@ -2403,6 +2414,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = 3;
         let plan = Plan {
+            container_matrix: None,
             warnings: Vec::new(),
             stream_index: 0,
             stream: StreamConfig {

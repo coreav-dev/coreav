@@ -897,6 +897,192 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
     }
 }
 
+/// `-fps_mode passthrough` keeps the times of the frames, counted from the
+/// start of the whole file: the same streams give the same output wherever
+/// they start.
+#[test]
+fn passthrough_encodes_count_from_the_files_start() {
+    let fixture = fixture("passthrough");
+    let dir = &fixture.0;
+    ffmpeg(dir, &["-i", "both.mp4", "-c", "copy", "both.mkv"]);
+    let packets = |file: &str, stream: &str| {
+        let shown = [
+            "-select_streams",
+            stream,
+            "-show_entries",
+            "packet=pts_time",
+        ];
+        let ffprobe = test_oracle::require().ffprobe();
+        probe(&mut Command::new(ffprobe), dir, &shown, file)
+    };
+    let times = |file: &str| packets(file, "v");
+    let passthrough = ["-c:v", "libx264", "-fps_mode", "passthrough"];
+    let audio: [&[&str]; 3] = [&["-an"], &["-c:a", "copy"], &["-c:a", "aac"]];
+    for (video, sound) in [("0", "0"), ("0.52", "0"), ("0", "0.52")] {
+        for source in ["mp4", "mkv"] {
+            for (file, start) in [("now", "0"), ("late", "1")] {
+                let shift = ["-output_ts_offset", start];
+                let inputs = ["-itsoffset", video, "-i", "both.mkv"];
+                let sounds = ["-itsoffset", sound, "-i", "both.mkv"];
+                let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+                let file = format!("{file}.{source}");
+                ffmpeg(
+                    dir,
+                    &[&inputs[..], &sounds, &maps, &shift, &[&file]].concat(),
+                );
+            }
+            for audio in audio {
+                for output in ["mkv", "mp4"] {
+                    // The MP4 writer copies no FLAC beside new video.
+                    if audio.contains(&"copy") && output == "mp4" {
+                        continue;
+                    }
+                    let name = format!("{video} {sound} {source} {audio:?} {output}");
+                    let [now, late, theirs] =
+                        ["mine-now", "mine-late", "theirs"].map(|file| format!("{file}.{output}"));
+                    for (file, mine) in [("now", &now), ("late", &late)] {
+                        let input = format!("{file}.{source}");
+                        let args = [&["-i", &input][..], &passthrough, audio, &[mine]].concat();
+                        let result = native(dir, &args);
+                        assert!(result.status.success(), "{name}: {result:?}");
+                    }
+                    let input = format!("late.{source}");
+                    ffmpeg(
+                        dir,
+                        &[&["-i", &input][..], &passthrough, audio, &[&theirs]].concat(),
+                    );
+                    assert_eq!(times(&late), times(&theirs), "{name}");
+                    if audio.contains(&"copy") {
+                        // The copied track has the source's tags, which can
+                        // state where it ends.
+                        assert_eq!(times(&now), times(&late), "{name}");
+                        assert_eq!(packets(&now, "a"), packets(&late, "a"), "{name}");
+                    } else {
+                        let bytes = |file: &str| std::fs::read(dir.join(file)).unwrap();
+                        assert!(bytes(&now) == bytes(&late), "{name}");
+                    }
+                }
+            }
+        }
+    }
+    // Copied AAC, whose priming comes before the first frame.
+    let aac = ["-c:v", "copy", "-c:a", "aac", "-output_ts_offset", "1"];
+    ffmpeg(dir, &[&["-i", "both.mkv"][..], &aac, &["aac.mp4"]].concat());
+    let first = |file: &str| {
+        let time = |stream| -> f64 {
+            let shown = packets(file, stream);
+            shown
+                .lines()
+                .next()
+                .unwrap()
+                .trim_matches(',')
+                .parse()
+                .unwrap()
+        };
+        (time("v"), time("a"))
+    };
+    let (video, sound) = first("aac.mp4");
+    for output in ["aac-out.mp4", "aac-out.mkv"] {
+        let copy = ["-c:a", "copy", output];
+        success(native(
+            dir,
+            &[&["-i", "aac.mp4"][..], &passthrough, &copy].concat(),
+        ));
+        let (new_video, new_sound) = first(output);
+        assert!(new_sound.abs() < 0.001, "{output}: {new_sound}");
+        let moved = (new_video - new_sound) - (video - sound);
+        assert!(moved.abs() < 0.0015, "{output}: {moved}");
+    }
+    // A video without an edit list, whose first frame comes after the sound.
+    let reordered = ["-c:v", "libx264", "-bf", "2", "-c:a", "aac"];
+    let input = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=25:d=1"];
+    let tone = ["-f", "lavfi", "-i", "sine=r=48000:d=1"];
+    ffmpeg(dir, &[&input[..], &tone, &reordered, &["b.mp4"]].concat());
+    let delayed = [(50, None), (1000, Some(1024.0 / 48_000.0))];
+    edited(dir, "b.mp4", 1, &delayed, "plain.mp4");
+    let mut bytes = std::fs::read(dir.join("plain.mp4")).unwrap();
+    let list = bytes.windows(4).position(|name| name == b"edts").unwrap();
+    bytes[list..list + 4].copy_from_slice(b"free");
+    std::fs::write(dir.join("plain.mp4"), bytes).unwrap();
+    // Sound copied out of fragments, whose samples aren't in the movie box.
+    let late = ["-itsoffset", "0.7", "-i", "b.mp4", "-c", "copy", "-copyts"];
+    let flags = ["-movflags", "frag_keyframe+empty_moov+delay_moov"];
+    ffmpeg(dir, &[&late[..], &flags, &["parts.mp4"]].concat());
+    for (file, video) in [("plain.mp4", 0.03), ("parts.mp4", 0.7)] {
+        let copy = ["-c:a", "copy", "mine.mp4"];
+        let encode = [&["-i", file][..], &passthrough, &copy].concat();
+        success(native(dir, &encode));
+        let count = |file: &str| packets(file, "a").lines().count();
+        assert_eq!(count("mine.mp4"), count(file), "{file}");
+        let (new_video, new_sound) = first("mine.mp4");
+        assert!((new_video - video).abs() < 0.0015, "{file}: {new_video}");
+        let (video, sound) = first(file);
+        let moved = (new_video - new_sound) - (video - sound);
+        assert!(moved.abs() < 0.0015, "{file}: {moved}");
+    }
+    // A subtitle a second or more ahead doesn't set the file's start.
+    std::fs::write(dir.join("s.srt"), "1\n00:00:00,000 --> 00:00:00,500\na\n").unwrap();
+    for (file, start, output) in [("early.mkv", "0", "0"), ("near.mkv", "0.8", "0.7")] {
+        let video = ["-itsoffset", "1.5", "-i", "both.mkv", "-itsoffset", start];
+        let maps = ["-i", "s.srt", "-map", "0:v", "-map", "1", "-c", "copy"];
+        ffmpeg(dir, &[&video[..], &maps, &["-copyts", file]].concat());
+        let encode = [&["-i", file, "-an"][..], &passthrough, &["mine.mp4"]].concat();
+        success(native(dir, &encode));
+        let first: f64 = times("mine.mp4").lines().next().unwrap().parse().unwrap();
+        assert!(
+            (first - output.parse::<f64>().unwrap()).abs() < 0.001,
+            "{file}: {first}"
+        );
+    }
+    // Starts at both sides of 2^63 nanoseconds, and past 2^64.
+    for start in ["9223372036", "9223372037", "18446744074"] {
+        let shift = ["-c", "copy", "-an", "-output_ts_offset", start, "far.mp4"];
+        ffmpeg(dir, &[&["-i", "both.mkv"][..], &shift].concat());
+        for (file, output) in [("far.mp4", "far-out.mp4"), ("now.mp4", "now-out.mp4")] {
+            let encode = [&["-i", file, "-an"][..], &passthrough, &[output]].concat();
+            success(native(dir, &encode));
+        }
+        assert_eq!(times("far-out.mp4"), times("now-out.mp4"), "{start}");
+    }
+    // Encoded sound counts from a start of up to 2^64 nanoseconds.
+    for (start, code) in [("18446744073", 0), ("18446744074", 4)] {
+        for (offset, output) in [("1", "now-out.mp4"), (start, "far-out.mp4")] {
+            let shift = ["-c", "copy", "-output_ts_offset", offset, "far.mp4"];
+            ffmpeg(dir, &[&["-i", "b.mp4"][..], &shift].concat());
+            let encode = [&["-i", "far.mp4"][..], &passthrough, &["-c:a", "aac"]].concat();
+            std::fs::remove_file(dir.join(output)).unwrap();
+            let result = native(dir, &[&encode[..], &[output]].concat());
+            let expected = if offset == "1" { 0 } else { code };
+            assert_eq!(result.status.code(), Some(expected), "{start}: {result:?}");
+        }
+        let output = |file: &str| std::fs::read(dir.join(file)).ok();
+        let far = output("far-out.mp4");
+        assert!(
+            far == output("now-out.mp4").filter(|_| code == 0),
+            "{start}"
+        );
+    }
+    // The track's clock can't hold the start that its edit list states.
+    let coarse = [
+        "-video_track_timescale",
+        "600",
+        "-output_ts_offset",
+        "0.112",
+    ];
+    ffmpeg(
+        dir,
+        &[
+            &["-i", "both.mkv", "-an", "-c", "copy"][..],
+            &coarse,
+            &["coarse.mp4"],
+        ]
+        .concat(),
+    );
+    let args = [&["-i", "coarse.mp4"][..], &passthrough, &["coarse.mkv"]].concat();
+    success(native(dir, &args));
+    assert!(times("coarse.mkv").starts_with("0.000000"));
+}
+
 /// The packets of the audio show another start than its edit list.
 #[test]
 fn a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters() {

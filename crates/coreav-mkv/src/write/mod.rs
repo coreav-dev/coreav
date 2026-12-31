@@ -187,6 +187,22 @@ pub struct Metadata {
     pub duration_ns: Option<u64>,
 }
 
+impl Metadata {
+    /// How many titles, names and tags of the file and its `tracks` have the
+    /// character U+FFFD, which stands for bytes of the source that are not
+    /// UTF-8.
+    pub fn replaced_texts(&self, tracks: &[Track]) -> usize {
+        let is_replaced = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+        let chapters = self.chapters.iter().map(|chapter| &chapter.title);
+        let titles = std::iter::once(&self.title).chain(chapters);
+        let titles = titles.chain(tracks.iter().map(|track| &track.name));
+        let titles = titles.flatten().filter(|title| is_replaced(title));
+        let tags = self.tags.iter();
+        let tags = tags.filter(|tag| is_replaced(&tag.name) || is_replaced(&tag.value));
+        titles.count() + tags.count()
+    }
+}
+
 /// One chapter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chapter {

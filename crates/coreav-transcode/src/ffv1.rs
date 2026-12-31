@@ -154,6 +154,9 @@ pub struct Summary {
     pub frames: u64,
     /// Complete Matroska file size.
     pub bytes_written: u64,
+    /// Texts written with the character U+FFFD, which stands for bytes of the
+    /// source that are not UTF-8.
+    pub replaced_texts: usize,
 }
 
 fn checked<T>(value: Option<T>) -> Result<T, Error> {
@@ -762,15 +765,16 @@ pub fn transcode<S: Source, W: Write>(
         flags,
         ..track
     }];
+    let metadata = Metadata {
+        title,
+        tags,
+        ..Metadata::default()
+    };
     let plan = coreav_mkv::write::plan_with_metadata(
         &tracks,
         &run.packets,
         WriteOptions::default(),
-        &Metadata {
-            title,
-            tags,
-            ..Metadata::default()
-        },
+        &metadata,
         &writer_limits,
     )
     .map_err(Error::Matroska)?;
@@ -808,6 +812,7 @@ pub fn transcode<S: Source, W: Write>(
     Ok(Summary {
         frames: count as u64,
         bytes_written,
+        replaced_texts: metadata.replaced_texts(&tracks),
     })
 }
 

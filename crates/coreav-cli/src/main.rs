@@ -1222,7 +1222,7 @@ fn run_transcode(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: None,
         matroska_output: None,
-        matroska_metadata: None,
+        source_metadata: None,
         flv_output: None,
         crf: args.crf,
         bitrate: args.bitrate,
@@ -1254,6 +1254,7 @@ fn run_transcode(
         start: None,
         limit: None,
         numbered: None,
+        origin_us: 0,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,
@@ -1588,6 +1589,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         channels: args.channels,
         unscaled_mix: false,
         skip_leading_silence: false,
+        origin_ns: 0,
         trim_last_packet: false,
         strict: false,
         gaps: coreav_audio::Gaps::Join,
@@ -1728,6 +1730,7 @@ fn run_remux(args: &RemuxArgs, metadata: Metadata) -> ExitCode {
         chapters: coreav_isobmff_write::Chapters::default(),
         ffmpeg_brands: false,
         enable_default_tracks: false,
+        metadata: None,
     };
     write_output(&args.input, &args.output, args.force, |out| {
         match (remote.as_mut(), detected) {

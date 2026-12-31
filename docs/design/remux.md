@@ -413,6 +413,9 @@ AC-3 decoder, so these entries are in the default build.
   not exist does. `coreav ffmpeg` leaves out the cover pictures a
   selection does not name (`compat-cli.md`, "Cover pictures");
   `coreav remux` and the library default leave out none.
+- A `name` box of up to four bytes in a copied `udta` is filled with zeros to
+  five where its text is UTF-8 and not ASCII, so that readers take it for UTF-8
+  ([`mkv-remux.md`](mkv-remux.md), "Tags").
 - Apple's gapless item (`iTunSMPB`) is left out where the output's audio
   isn't the first input's own, copied: encoded audio, or audio of another
   input. The item describes the source's packets, and players and FFmpeg

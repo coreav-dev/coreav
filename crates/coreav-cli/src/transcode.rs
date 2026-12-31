@@ -83,8 +83,9 @@ pub struct Request {
     pub native_h264: Option<coreav_transcode::native_h264::NativeH264>,
     /// Matroska output profile, or the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
-    /// What Matroska output keeps of the source; only `coreav ffmpeg` asks.
-    pub matroska_metadata: Option<Arc<SourceMetadata>>,
+    /// What Matroska output, or MP4 output of a Matroska source, keeps of the
+    /// source; only `coreav ffmpeg` asks.
+    pub source_metadata: Option<Arc<SourceMetadata>>,
     /// FLV output with these tags of the source; only `coreav ffmpeg` asks.
     pub flv_output: Option<Vec<(String, String)>>,
     /// `--crf`.
@@ -138,6 +139,9 @@ pub struct Request {
     /// The rate and places of the frames of a Matroska source, instead of
     /// their own times; only `coreav ffmpeg` asks.
     pub numbered: Option<coreav_transcode::Numbered>,
+    /// The source's time at which the output starts where the frames keep
+    /// their own times, in whole microseconds; only `coreav ffmpeg` asks.
+    pub origin_us: i64,
     /// Optional metadata bitrate for MP4-sourced copied AAC, MP3 and Opus.
     /// `None` preserves metadata rather than normalizing from the source clock.
     pub copied_audio_bit_rate: Option<coreav_isobmff_write::CopiedAudioBitRate>,
@@ -238,7 +242,7 @@ pub fn run<S: Source>(
         #[cfg(feature = "native-h264-encoder")]
         native_h264: request.native_h264,
         matroska_output: request.matroska_output,
-        matroska_metadata: request.matroska_metadata.clone(),
+        source_metadata: request.source_metadata.clone(),
         flv_output: request.flv_output.clone(),
         rate: match (request.bitrate, request.crf) {
             (Some(kbps), _) => RateControl::Bitrate(kbps),
@@ -289,6 +293,7 @@ pub fn run<S: Source>(
         start: request.start,
         limit: request.limit,
         numbered: request.numbered.clone(),
+        origin_us: request.origin_us,
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
         x264: request.x264.clone(),
@@ -309,7 +314,8 @@ pub fn run<S: Source>(
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
     let clock = request.time.clock().cloned();
-    let decoders = crate::thumbnail::backends(Some(this), 0, true, clock, request.strict_safe);
+    let decoders =
+        crate::thumbnail::backends(Some(this), 0, true, false, clock, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));
@@ -893,6 +899,7 @@ mod tests {
             audio: None,
             remux: Remuxed::OutputMatroska(OutputSummary {
                 left_out: 0,
+                replaced_texts: 0,
                 bytes_written: 1,
                 tracks: vec![
                     OutputTrack {

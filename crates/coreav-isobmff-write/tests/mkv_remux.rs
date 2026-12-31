@@ -17,6 +17,7 @@
 mod mkv;
 
 use coreav_isobmff::{Budget, EditList, FourCc, Movie, Packet};
+use coreav_isobmff_write::mkv_output::{SourceMetadata, SourceStream};
 use coreav_isobmff_write::{
     Chapter, MatroskaRemuxError, MatroskaRemuxOptions, MatroskaRemuxSummary, OnUnsupported,
     TrackDropReason, remux_matroska,
@@ -460,6 +461,79 @@ fn chapters_become_a_text_track_after_the_streams() {
     let least = (0..20_000).find(|bytes| copy(&[], *bytes).is_ok()).unwrap();
     let many: Vec<_> = (0..1_000).map(|n| (n, n + 1, "x")).collect();
     assert_eq!(copy(&many, least).unwrap(), plain);
+}
+
+/// The tags given go where MP4 has a place for them, each stream's with it, and
+/// change nothing else.
+#[test]
+fn tags_go_with_the_file_and_the_streams_they_name() {
+    let source = mkv::small_webm();
+    let pairs = |tags: &[(&str, &str)]| -> Vec<(String, String)> {
+        let own = |(name, text): &(&str, &str)| ((*name).to_owned(), (*text).to_owned());
+        tags.iter().map(own).collect()
+    };
+    let stream = |tags| SourceStream {
+        tags: pairs(tags),
+        ..SourceStream::default()
+    };
+    let metadata = SourceMetadata {
+        tags: pairs(&[
+            ("title", "File"),
+            ("MOOD", "none"),
+            ("compilation", "1"),
+            ("ENCODER", "old"),
+        ]),
+        streams: vec![
+            stream(&[("title", "Picture"), ("ENCODER", "an encoder")]),
+            stream(&[("HANDLER_NAME", "Handler"), ("ENCODER", "another")]),
+        ],
+        ..SourceMetadata::default()
+    };
+    let copy = |metadata: Option<SourceMetadata>| {
+        let options = MatroskaRemuxOptions {
+            streams: Some(vec![1, 0]),
+            chapters: [Chapter {
+                start_ns: 0,
+                end_ns: 1_000_000,
+                title: Some("Chapter".to_owned()),
+            }]
+            .into_iter()
+            .collect(),
+            metadata: metadata.map(std::sync::Arc::new),
+            ..MatroskaRemuxOptions::default()
+        };
+        remux_with(&source, &Allowlist::default(), &options).unwrap()
+    };
+    let (summary, output) = copy(Some(metadata));
+    let movie = assert_round_trip(&source, &output, &summary);
+    assert_eq!(summary.left_out_tags, 0);
+    let names: Vec<_> = movie
+        .tracks
+        .iter()
+        .map(|t| t.handler_name.as_deref())
+        .collect();
+    assert_eq!(names[..2], [Some("Handler"), Some("VideoHandler")]);
+    let count = |data: &[u8], text: &[u8]| data.windows(text.len()).filter(|w| *w == text).count();
+    for (text, wanted) in [
+        (&b"\xa9nam\0\0\0\x14data\0\0\0\x01\0\0\0\0File"[..], 1),
+        (b"cpil\0\0\0\x11data\0\0\0\x15\0\0\0\0\x01", 1),
+        (b"\0\0\0\x17udta\0\0\0\x0fnamePicture", 1),
+        (b"\x0aan encoder\0", 1),
+        (b"another", 0),
+        (b"old", 0),
+        (b"none", 0),
+    ] {
+        assert_eq!(count(&output, text), wanted, "{}", text.escape_ascii());
+    }
+    let (summary, plain) = copy(None);
+    let before = assert_round_trip(&source, &plain, &summary);
+    for text in [&b"meta"[..], b"name", b"udta"] {
+        assert_eq!(count(&plain, text), 0);
+    }
+    for (track, before) in movie.tracks.iter().zip(&before.tracks) {
+        assert_eq!(track.edits, before.edits);
+        assert_eq!(track.language, before.language);
+    }
 }
 
 /// Named streams are written in the order named, a stream named twice as

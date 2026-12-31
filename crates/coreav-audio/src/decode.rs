@@ -146,6 +146,10 @@ pub struct Options {
     /// the output begins with the first presented media sample, for a
     /// caller that places the stream itself. Default `false`.
     pub skip_leading_silence: bool,
+    /// The time of an MP4 stream's presentation at which the output begins,
+    /// in nanoseconds: the silence of the leading empty edits before it is
+    /// left out, and never a media sample. Default 0.
+    pub origin_ns: u64,
     /// Ends an MP4 stream's last packet after the samples its duration
     /// declares (ISO/IEC 14496-12 8.6.1.2), when it decodes to more. A last
     /// packet of several MP3 frames is ended only when it starts where its
@@ -188,6 +192,7 @@ impl Default for Options {
             channels: None,
             unscaled_mix: false,
             skip_leading_silence: false,
+            origin_ns: 0,
             trim_last_packet: false,
             strict: false,
             gaps: Gaps::Join,
@@ -513,6 +518,20 @@ fn decode_mp4<'scope, 'env, S: Source>(
                 timescale,
                 u64::from(movie.timescale),
             );
+            let mut ahead = samples(
+                u128::from(options.origin_ns),
+                u128::from(rate),
+                1_000_000_000,
+            );
+            while let Some(Piece::Silence(silence)) = stream.out.plan.front_mut() {
+                let left_out = ahead.min(*silence);
+                ahead -= left_out;
+                *silence -= left_out;
+                if *silence > 0 || ahead == 0 {
+                    break;
+                }
+                stream.out.plan.pop_front();
+            }
             if options.skip_leading_silence {
                 let mut skipped = 0u64;
                 while let Some(Piece::Silence(samples)) = stream.out.plan.front() {

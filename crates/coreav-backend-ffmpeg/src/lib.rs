@@ -43,6 +43,9 @@ pub struct FfmpegOptions {
     pub program: PathBuf,
     /// Decoder threads (`-threads`); `None` leaves FFmpeg's default.
     pub threads: Option<u32>,
+    /// Keep the samples as they are coded where the stream changes its matrix
+    /// or range. FFmpeg otherwise converts them to those of the first frame.
+    pub as_coded: bool,
 }
 
 /// FFmpeg's address space while it decodes a stream whose frames take
@@ -250,7 +253,15 @@ pub fn arguments(options: &FfmpegOptions, codec: Codec, limits: &Limits) -> Vec<
         // default FFmpeg scales every frame to the first one's.
         "-noautoscale",
         "-vf",
-        "showinfo=checksum=0",
+        if options.as_coded {
+            // FFmpeg converts a frame whose colours differ from the first
+            // one's at the end of the filters, and here they never do. With
+            // `range=tv` it still converts later frames of 8-bit full-range
+            // H.264 and HEVC.
+            "showinfo=checksum=0,setparams=colorspace=bt709:range=pc"
+        } else {
+            "showinfo=checksum=0"
+        },
         "-flush_packets",
         "1",
         "-f",
@@ -1041,11 +1052,15 @@ mod tests {
         let options = FfmpegOptions {
             program: "/usr/bin/ffmpeg".into(),
             threads: Some(2),
+            as_coded: false,
         };
         let args = arguments(&options, Codec::Hevc, &Limits::default());
         let joined = args.join(" ");
         assert!(joined.contains("-f matroska -c:v hevc -i pipe:0"));
         assert!(joined.contains("-threads 2"));
         assert!(joined.ends_with("-f rawvideo pipe:1"));
+        // Raw video and encodes count on FFmpeg's conversion to the colours of
+        // the first frame.
+        assert!(!joined.contains("setparams"));
     }
 }

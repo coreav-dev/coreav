@@ -508,6 +508,42 @@ fn the_leading_silence_can_be_left_out() {
     }
 }
 
+/// `origin_ns` leaves out the part of the leading empty edits before it, and
+/// no other sample.
+#[test]
+fn the_output_can_begin_inside_the_leading_silence() {
+    for edits in [
+        &[(100, -1), (227, 0)][..],
+        &[(60, -1), (40, -1), (50, 0), (30, -1), (50, 4410)],
+        &[(50, 0), (30, -1), (50, 4410)],
+    ] {
+        let file = mp4(10, Some(edits), 1000);
+        let (whole, all) = run(&file, 1, &Limits::default()).unwrap();
+        for (origin_ns, left_out) in [
+            (0, 0),
+            (30_000_000, 1323),
+            (60_000_000, 2646),
+            (80_000_000, 3528),
+            (100_000_000, 4410),
+            (u64::MAX, 4410),
+        ] {
+            let mut sink = Keep::default();
+            let options = Options {
+                origin_ns,
+                ..Options::default()
+            };
+            let source = SliceSource::new(&file);
+            let summary = decode(source, &options, &Limits::default(), &mut sink).unwrap();
+            let left_out = whole.timeline.start.min(left_out);
+            let start = usize::try_from(left_out).unwrap();
+            let kept: Vec<u8> = all[start..].iter().flat_map(|s| s.to_le_bytes()).collect();
+            assert!(sink.0 == kept, "{edits:?} from {origin_ns}");
+            assert_eq!(summary.samples, whole.samples - left_out);
+            assert_eq!(summary.timeline.start, whole.timeline.start - left_out);
+        }
+    }
+}
+
 /// The samples per channel `file` decodes to with `trim_last_packet`.
 fn trimmed(file: &[u8], threads: usize) -> u64 {
     let options = Options {

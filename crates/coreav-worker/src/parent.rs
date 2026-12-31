@@ -113,6 +113,10 @@ pub struct WorkerOptions {
     pub open_files: Option<u64>,
     /// Decoder threads; 0 for the backend's default.
     pub threads: u32,
+    /// Whether FFmpeg as the decoder keeps the samples as they are coded where
+    /// the stream changes its matrix or range, instead of converting them to
+    /// those of the first frame. The other backends always keep them.
+    pub as_coded: bool,
     /// The `ffmpeg` binary, for the fallback.
     pub ffmpeg: Option<PathBuf>,
     /// Ends the calls that wait for the worker in place of the deadline of
@@ -136,6 +140,7 @@ impl WorkerOptions {
             address_space: Some(16 << 30),
             open_files: Some(256),
             threads: 0,
+            as_coded: false,
             ffmpeg: find_ffmpeg(),
             clock: None,
         }
@@ -487,6 +492,7 @@ fn opening(
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
         threads: options.threads,
+        as_coded: options.as_coded,
     }
 }
 

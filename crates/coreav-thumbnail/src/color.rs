@@ -74,21 +74,41 @@ pub(crate) fn applied_with_planning(
     Ok(applied_record(codec, described, keyframe, container))
 }
 
-/// The colour that decoding applies from a later sync sample on, which
-/// starts with `head` and holds the parameter set of `described`; `None`
-/// when it states none. `applied` is the stream's.
+/// The colour that a sync sample states, which starts with `head` and holds the
+/// parameter set of `described`.
 pub(crate) fn keyframe_color(
     codec: Codec,
     described: Option<coreav_isobmff::Color>,
     head: &[u8],
-    applied: ColorInfo,
 ) -> Option<ColorInfo> {
-    let stated = match codec {
-        Codec::Vp9 => vp9(head).is_some(),
-        Codec::ProRes => prores(head).is_some(),
-        _ => described.is_some(),
-    };
-    stated.then(|| applied_record(codec, described.map(record_color), head, applied))
+    match codec {
+        Codec::Vp9 => vp9(head),
+        Codec::ProRes => prores(head),
+        _ => described.map(record_color),
+    }
+}
+
+/// The colour that FFmpeg's decoders apply after a sync sample that states
+/// `own`, in a stream of colour `stream` that had `before` until then. H.264 and
+/// AV1 without a colour description keep the matrix they had; HEVC without one
+/// and VP9 that leaves the matrix open have none, also where the container
+/// states one.
+pub(crate) fn following(
+    codec: Codec,
+    own: ColorInfo,
+    stream: ColorInfo,
+    before: ColorInfo,
+) -> ColorInfo {
+    match codec {
+        Codec::Vp9 => ColorInfo {
+            matrix: own.matrix,
+            full_range: own.full_range,
+            ..before
+        },
+        Codec::Av1 => own.or(before),
+        Codec::ProRes => own.or(stream),
+        _ => applied_record(codec, Some(own), &[], before),
+    }
 }
 
 fn applied_record(
@@ -287,6 +307,23 @@ mod tests {
         }
         let color = vp9(&bytes).expect("header");
         assert_eq!((color.matrix, color.full_range), (Some(1), Some(false)));
+        let container = ColorInfo {
+            primaries: Some(9),
+            matrix: Some(7),
+            full_range: Some(true),
+            ..ColorInfo::default()
+        };
+        let applied = |head: &[u8]| {
+            let own = keyframe_color(Codec::Vp9, None, head)?;
+            Some(following(Codec::Vp9, own, container, container))
+        };
+        let own = applied(&bytes).expect("header");
+        assert_eq!((own.matrix, own.full_range), (Some(1), Some(false)));
+        assert_eq!(own.primaries, Some(9));
+        // color_space 0 leaves the matrix open.
+        bytes[4] &= !0x40;
+        let open = applied(&bytes).expect("header");
+        assert_eq!((open.matrix, open.full_range), (None, Some(false)));
         assert_eq!(vp9(&[0xFF; 8]), None);
         assert_eq!(vp9(&[]), None);
     }

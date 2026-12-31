@@ -891,6 +891,24 @@ fn a_dub_from_matroska_is_encoded() {
     assert!(!dir.join("refused.webm").exists());
 }
 
+/// `ffprobe` prints 48 kHz for every Opus stream, but encodes are planned with
+/// the input rate that the track states.
+#[test]
+fn a_low_rate_opus_track_is_encoded_with_the_rate_it_states() {
+    let fixture = fixture("low-rate");
+    let dir = &fixture.0;
+    let encode = ["-c:a", "libopus", "-ar", "16000", "low.webm"];
+    oracle(dir, &[&["-i", "in.mkv"], &encode[..]].concat());
+    let aac = ["-map_metadata", "-1", "-c:a", "aac", "-ar", "16000"];
+    let args = [&["-i", "low.webm"], &aac[..], &["out.m4a"]].concat();
+    success(coreav_encoding(dir, &args));
+    let args = ["-i", "low.webm", "-c:a", "libopus", "out.opus"];
+    success(coreav(dir, &args));
+    let ogg = std::fs::read(dir.join("out.opus")).unwrap();
+    let head = ogg.windows(8).position(|at| at == b"OpusHead").unwrap();
+    assert_eq!(ogg[head + 12..][..4], 16_000u32.to_le_bytes());
+}
+
 /// The oracle cannot go back to write the encoded duration into a pipe.
 #[test]
 fn webm_goes_to_standard_output_whole() {

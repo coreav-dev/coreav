@@ -293,6 +293,10 @@ including further audio frames of one PES packet and the EOF flush.
 ISO base media packets keep the decode durations in `stts` and `trun`,
 even when the stream has composition offsets.
 
+A Matroska or WebM Opus track plays at 48 kHz, which `sample_rate` states
+whatever the track's `SamplingFrequency`: that is the rate of the encoder's
+input (RFC 7845 5.1).
+
 Matroska and WebM list the samples a decoder discards as Skip Samples
 packet side data (RFC 9559): a track's `CodecDelay` on its first packet,
 a block's `DiscardPadding` from its last frames, or from its first when

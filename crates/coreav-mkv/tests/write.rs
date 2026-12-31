@@ -1069,3 +1069,32 @@ fn chapters_and_flags_are_read_back() {
         );
     }
 }
+
+#[test]
+fn texts_with_the_replacement_character_are_counted() {
+    let tag = |name: &str, value: &str| Tag {
+        target: Target::File,
+        name: name.to_owned(),
+        language: None,
+        value: value.to_owned(),
+    };
+    let bad = "Caf\u{fffd}";
+    let mut metadata = Metadata {
+        title: Some("Café".to_owned()),
+        tags: vec![tag("ARTIST", "Café"), tag("MOOD", bad), tag(bad, bad)],
+        ..Metadata::default()
+    };
+    let mut tracks = [video(CodecId::H264), opus()];
+    assert_eq!(metadata.replaced_texts(&tracks), 2);
+    metadata.title = Some(bad.to_owned());
+    assert_eq!(metadata.replaced_texts(&tracks), 3);
+    tracks[0].name = Some(bad.to_owned());
+    assert_eq!(metadata.replaced_texts(&tracks), 4);
+    metadata.chapters = vec![Chapter {
+        uid: 1,
+        start_ns: 0,
+        end_ns: 1,
+        title: Some(bad.to_owned()),
+    }];
+    assert_eq!(metadata.replaced_texts(&tracks), 5);
+}
