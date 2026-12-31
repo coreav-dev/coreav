@@ -8,8 +8,7 @@
 
 use crate::audio;
 use crate::chapters::{self, ChapterTrack};
-use crate::item_list;
-use crate::mkv_output::SourceMetadata;
+use crate::item_list::{self, SourceTags};
 use crate::mux::{
     CopyWindow, Edit, FileType, MovieHeader, Muxer, RawBox, Sample, TrackHeader, TrackMedia,
     audio_sample_entry, esds, visual_sample_entry,
@@ -23,7 +22,6 @@ use core::fmt;
 use coreav_isobmff::{FourCc, Profile};
 use coreav_mkv::{Allowlist, Codec, Encoding, Segment, SliceSource, Source, Track, TrackKind};
 use std::io::Write;
-use std::sync::Arc;
 
 mod aac_copy;
 use aac_copy::AacCopyClock;
@@ -226,7 +224,7 @@ pub struct MatroskaRemuxOptions {
     /// The tags to write where MP4 has a place for them, each stream's by its
     /// position in the source. A replaced stream does not keep the encoder of
     /// the source's. The source's own tags are not read.
-    pub metadata: Option<Arc<SourceMetadata>>,
+    pub metadata: Option<SourceTags>,
 }
 
 /// Most dropped `BlockAdditions` elements listed in a summary.
@@ -901,8 +899,8 @@ fn remux<S: Source, R: Source, W: Write>(
         .iter()
         .filter_map(|k| Some(segment.tracks.get(kept.get(*k)?.track)?.stream_index))
         .collect();
-    let tags = options.metadata.as_deref();
-    let tags = tags.map(|tags| item_list::kept(tags, &streams, mux.max_retained_bytes));
+    let tags = options.metadata.as_ref();
+    let tags = tags.map(|tags| tags.kept(&streams, mux.max_retained_bytes));
     let tags = tags.unwrap_or_default();
     muxer.set_movie_boxes(tags.movie)?;
     let mut names = tags.tracks.into_iter();

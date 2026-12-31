@@ -1467,7 +1467,7 @@ fn encode_and_mux<S: Source, W: Write>(
                         chapters: options.chapters.clone(),
                         ffmpeg_brands: options.ffmpeg_brands,
                         enable_default_tracks: options.enable_first_tracks,
-                        metadata: options.source_metadata.clone(),
+                        metadata: options.source_metadata.clone().map(Into::into),
                     },
                     replacements,
                     out,

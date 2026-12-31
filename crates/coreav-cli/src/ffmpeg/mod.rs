@@ -4683,7 +4683,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 chapters: chapters.clone(),
                 ffmpeg_brands: true,
                 enable_default_tracks: true,
-                metadata: tags.as_ref().map(|tags| tags.metadata.clone()),
+                metadata: tags.as_ref().map(|tags| tags.metadata.clone().into()),
             };
             coreav_isobmff_write::remux_matroska_compatible(
                 coreav_mkv::BufferedSource::new(

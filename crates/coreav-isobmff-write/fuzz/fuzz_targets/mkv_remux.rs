@@ -177,6 +177,7 @@ fuzz_target!(|data: &[u8]| {
                 tags,
                 chapters: Vec::new(),
             })
+            .into()
         }),
     };
     let mut out = Vec::new();
