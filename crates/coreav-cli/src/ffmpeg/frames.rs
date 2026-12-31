@@ -942,11 +942,8 @@ fn decode(
     // doesn't know a matrix or range that only the container states.
     let first = video.read_start(&mut file, 0).unwrap_or_default();
     let applied = video.color_after(&first, video.initial_color());
-    let unstated = |color: ColorInfo| matches!(color.matrix, None | Some(2));
-    let from_container = first.color.is_some_and(|own| {
-        let ranged = own.full_range.is_none() && applied.full_range.is_some();
-        ranged || unstated(own) && !unstated(applied)
-    });
+    let codec = video.stream.codec;
+    let from_container = (first.color).is_some_and(|own| container_states(codec, own, applied));
     let as_coded = to_rgb || from.first > 0 || from_container;
     let backends = crate::thumbnail::backends(
         this.as_deref(),
@@ -2644,6 +2641,15 @@ fn limits_of_larger_pictures<S: Source>(
     Ok((raised.max_decoded_bytes > limits.max_decoded_bytes).then_some(raised))
 }
 
+/// Whether only the container states the matrix or range in `applied`, where the
+/// video itself states `own`. HEVC without a range is limited whatever the
+/// container says (ITU-T H.265, E.3.1).
+fn container_states(codec: Codec, own: ColorInfo, applied: ColorInfo) -> bool {
+    let unstated = |color: ColorInfo| matches!(color.matrix, None | Some(2));
+    let ranged = own.full_range.is_none() && applied.full_range.is_some();
+    codec != Codec::Hevc && ranged || unstated(own) && !unstated(applied)
+}
+
 /// Whether a decoder states with each picture what its parameter sets do. FFmpeg
 /// names the colours of the first picture for all of them.
 fn states_colors(codec: Codec, decoder: &coreav_decode::DecoderInfo) -> bool {
@@ -3200,6 +3206,27 @@ mod tests {
             stretch: (1, 1),
         };
         work(&mut run)
+    }
+
+    #[test]
+    fn only_a_container_states_what_the_decoder_cannot_know() {
+        let color = |matrix, full_range| ColorInfo {
+            matrix,
+            full_range,
+            ..ColorInfo::default()
+        };
+        let limited = color(None, Some(false));
+        let stated = color(Some(1), Some(false));
+        for (codec, own, applied, expected) in [
+            (Codec::H264, color(None, None), limited, true),
+            (Codec::Hevc, color(None, None), limited, false),
+            (Codec::Hevc, color(Some(1), None), stated, false),
+            (Codec::H264, limited, limited, false),
+            (Codec::H264, limited, stated, true),
+        ] {
+            let states = super::container_states(codec, own, applied);
+            assert_eq!(states, expected, "{codec:?} {own:?} {applied:?}");
+        }
     }
 
     #[allow(clippy::unwrap_used)]

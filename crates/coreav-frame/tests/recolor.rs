@@ -144,6 +144,44 @@ fn new_matrices_and_ranges_follow_the_equations() {
 }
 
 #[test]
+fn a_new_range_alone_gives_the_nearest_sample() {
+    for depth in [8, 10, 12] {
+        let (width, most) = (1u32 << depth, (1i64 << depth) - 1);
+        let format = PixelFormat::Yuv {
+            chroma: Chroma::Cs444,
+            depth,
+        };
+        let mut all = Picture::zeroed(width, 1, format).unwrap();
+        for plane in 0..3 {
+            let row = all.row_mut(plane, 0).unwrap();
+            let bytes = if depth == 8 { 1 } else { 2 };
+            for (value, sample) in (0u16..).zip(row.chunks_mut(bytes)) {
+                sample.copy_from_slice(&value.to_le_bytes()[..bytes]);
+            }
+        }
+        for full in [false, true] {
+            let (from, to) = (color(Some(1), full), color(Some(1), !full));
+            let new = all.recolored(&from, &to).unwrap();
+            for plane in 0..3 {
+                let kind = plane.min(1);
+                let [old_levels, new_levels] = [full, !full]
+                    .map(|full| levels(depth, full)[kind])
+                    .map(|(offset, span)| (offset as i64, span as i64));
+                for x in 0..width as usize {
+                    let got = sample(&new, depth, plane, x, 0) as i64;
+                    // Twice the exact result, times the old span.
+                    let exact = 2 * (x as i64 - old_levels.0) * new_levels.1
+                        + 2 * new_levels.0 * old_levels.1;
+                    let [below, above] = [2 * got - 1, 2 * got + 1].map(|v| v * old_levels.1);
+                    let fits = (below <= exact || got == 0) && (exact < above || got == most);
+                    assert!(fits, "{depth} {full} {plane}: {x} gives {got}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn colours_that_mean_the_same_or_have_no_luma_weights_stay() {
     let yuv = |chroma| PixelFormat::Yuv { chroma, depth: 8 };
     let (format, one) = (yuv(Chroma::Cs420), color(Some(1), false));
@@ -165,11 +203,11 @@ fn colours_that_mean_the_same_or_have_no_luma_weights_stay() {
         assert!(!Picture::recolors(format, &other, &one), "{matrix}");
         assert!(random(4, 4, format, 8).recolored(&other, &one).is_err());
     }
-    assert!(!Picture::recolors(
-        yuv(Chroma::Mono),
-        &one,
-        &color(Some(6), true)
-    ));
+    let grey = yuv(Chroma::Mono);
+    for other in [color(Some(1), true), color(Some(6), true)] {
+        assert!(!Picture::recolors(grey, &one, &other));
+        assert!(random(4, 4, grey, 8).recolored(&one, &other).is_err());
+    }
     assert!(!Picture::recolors(
         PixelFormat::Rgb24,
         &one,

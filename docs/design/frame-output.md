@@ -7,7 +7,7 @@
 These bars are committed before the comparisons that judge this change. No speed or compression-size advantage is claimed.
 
 - A PNG or BMP decoded by the pinned oracle must reproduce every input image sample bit for bit. For video converted to RGB, the reference samples are CoreAV's existing frame conversion, not the compressed source's YUV samples.
-- Native raw video must match the pinned FFmpeg output byte for byte when both decoders produce the requested format. Padding in a decoder's planes must never enter the output.
+- Native raw video must match the pinned FFmpeg output byte for byte when both decoders produce the requested format. Frames converted because the matrix or range changes within the video may differ from FFmpeg's as "A change of matrix or range", below, says. Padding in a decoder's planes must never enter the output.
 - Raw `rgb24` must hold the pixels of the PNG files that the same command writes, and `bgr24` the same pixels with blue first. Frame count, size, row layout, matrix, range and chroma placement must match the pinned FFmpeg. Values may differ only by its rounding ("RGB values", below).
 - For the same command and input, compare the output's codec, dimensions and pixel format with the pinned FFmpeg's `ffprobe`. Compare sequence names, frame count and frame selection too. An unsupported command is a refusal, not a passing comparison.
 - YUV4MPEG2 must decode to the same packed samples as raw output and report the source frame rate, aspect ratio and chroma layout. A format or timing the header cannot describe is refused.
@@ -19,7 +19,7 @@ The thumbnail crate owns the image encoders. The existing PNG writer remains the
 
 BMP follows Microsoft's [BITMAPINFOHEADER documentation](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapinfoheader): one plane, 24 bits per pixel, BI_RGB, positive height for bottom-up rows and DWORD row alignment. PNG retains the existing ISO/IEC 15948 writer, with channel-aware filter distances, big-endian 16-bit samples and an optional `pHYs` aspect ratio.
 
-Raw output accepts the decoded pixel format, or `rgb24` and `bgr24` from 8-bit video. `-s` is accepted with raw video when it names the decoded picture's size after autorotation; any other size is refused, because it needs a scaler. There is no new colour conversion or resampler: images and raw RGB share one conversion. Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
+Raw output accepts the decoded pixel format, or `rgb24` and `bgr24` from 8-bit video. `-s` is accepted with raw video when it names the decoded picture's size after autorotation; any other size is refused, because it needs a scaler. Images and raw RGB share one conversion to RGB. In the decoded format, frames are converted only when the matrix or range changes ("A change of matrix or range", below). Image output accepts `%d` and `%0Nd` names with one to nine padding digits; numbering starts at one. `-update 1` replaces one image after each selected frame.
 
 `-f image2pipe` writes the same images one after another to `-`, `pipe:` or `pipe:1`, and needs `-c:v png` or `-c:v bmp`. FFmpeg's default codec there is JPEG, which CoreAV doesn't write, and its named files and every form of `-update` stay unsupported. Bytes already in the pipe can't be taken back, so FFmpeg gets the command only before anything is written. CoreAV therefore keeps the first images in memory, up to 64 MiB of them (`HELD_IMAGES`), and writes them once the next one doesn't fit or the command ends. When a command fails before that, on damaged video for example, FFmpeg runs it, unless a time limit was reached. A later failure ends with exit 1, as for raw video. Everything that can be known before the first image is checked first:
 
@@ -168,13 +168,13 @@ Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg inter
 
 A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpeg converts every frame to the first ones, and so does CoreAV (`Run::follow_tags`, `Picture::recolored`). A file whose matrix and range never change isn't converted.
 
-- The target is the matrix and range of the first frame decoded. If that states no matrix, its frames stay as they are and the first matrix stated after it is the target. Without a stated matrix a frame counts as BT.601. What a missing description means is under "RGB values" above.
+- The target is the matrix and range of the first frame decoded. The two are found independently: if that frame states no matrix, the first matrix stated after it is the target, and until then frames keep theirs, but a new range is still converted to the first one. Without a stated matrix a frame counts as BT.601. What a missing description means is under "RGB values" above.
 - `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
-- FFmpeg doesn't notice when 8-bit H.264 goes from full to limited range under the same matrix, and leaves those samples. CoreAV does the same here, because its output must hold what FFmpeg's holds. HEVC, VP9, AV1 and 10-bit H.264 are converted.
+- FFmpeg doesn't notice when 8-bit H.264 goes from full to limited range under the same matrix, and treats those samples as full range. CoreAV does the same here, because its output must hold what FFmpeg's holds, but only where the full-range part already had the target's matrix and range, so that neither part is converted. After BT.709 limited, BT.601 full and BT.601 limited, the last part is converted from limited range. HEVC, VP9, AV1 and 10-bit H.264 are converted.
 - Grey HEVC is never converted. Monochrome H.264 is decoded as 4:2:0, and follows the rules for that.
 - YCgCo, constant luminance and ICtCp have no conversion here, and FFmpeg fails on such a change. The frames stay as stored.
 
-A new range alone maps each sample. A new matrix goes through R'G'B' limited to its nominal range (ITU-T H.273, 8.3): a chroma sample counts for all its pixels, and the new one is the mean of theirs. Each sample is rounded once, to the nearest integer.
+A new range alone maps each sample. A new matrix goes through R'G'B' limited to its nominal range (ITU-T H.273, 8.3): a chroma sample counts for all its pixels, and the new one is the mean of theirs. Each sample is rounded once, to the nearest integer. A new range is worked out in whole numbers and a new matrix in single precision, at most 0.51 from the equations.
 
 FFmpeg as the decoder converts the frames itself, and those bytes are kept. It gets the samples as they are coded instead, and CoreAV converts them, where the decoder can't know the first colours: after `-ss` before `-i`, and when only the container states the first matrix or, for H.264, the first range.
 

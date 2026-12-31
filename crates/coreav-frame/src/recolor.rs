@@ -65,6 +65,44 @@ fn write(samples: impl Iterator<Item = f32>, depth: u8, row: &mut [u8]) {
     }
 }
 
+/// What every sample of one depth becomes in the other range, rounded to the
+/// nearest integer, halves up. In whole numbers, because some results are
+/// halves.
+fn ranged(depth: u8, luma: bool, from_full: bool) -> Vec<u16> {
+    let unit = 1i64 << depth.saturating_sub(8);
+    let most = 256 * unit - 1;
+    let levels = |full| match (luma, full) {
+        (true, true) => (0, most),
+        (true, false) => (16 * unit, 219 * unit),
+        (false, true) => (128 * unit, most),
+        (false, false) => (128 * unit, 224 * unit),
+    };
+    let ((offset, span), (new_offset, new_span)) = (levels(from_full), levels(!from_full));
+    (0..=most)
+        .map(|sample| {
+            let twice = 2 * (sample - offset) * new_span + span;
+            (twice.div_euclid(2 * span) + new_offset).clamp(0, most) as u16
+        })
+        .collect()
+}
+
+/// Replaces each sample of a row by its entry in `table`.
+fn replace(from: &[u8], depth: u8, table: &[u16], to: &mut [u8]) {
+    let last = table.last().copied().unwrap_or_default();
+    let new = |sample: u16| table.get(usize::from(sample)).copied().unwrap_or(last);
+    if depth == 8 {
+        for (to, from) in to.iter_mut().zip(from) {
+            *to = new((*from).into()) as u8;
+        }
+    } else {
+        for (to, from) in to.chunks_exact_mut(2).zip(from.chunks_exact(2)) {
+            if let [low, high] = *from {
+                to.copy_from_slice(&new(u16::from_le_bytes([low, high])).to_le_bytes());
+            }
+        }
+    }
+}
+
 /// What a row of chroma adds to the luma of each pixel.
 struct Added {
     red: Vec<f32>,
@@ -74,8 +112,8 @@ struct Added {
 
 impl Picture {
     /// Whether [`Picture::recolored`] changes samples of this format between
-    /// the two descriptions. It does not know matrices other than those built
-    /// from luma weights, and leaves grey samples alone.
+    /// the two descriptions. It has no conversion for grey pictures, nor for
+    /// matrices other than those built from luma weights.
     pub fn recolors(format: PixelFormat, from: &ColorInfo, to: &ColorInfo) -> bool {
         let colours = matches!(format, PixelFormat::Yuv { chroma, .. } if chroma != Chroma::Mono);
         let range = |color: &ColorInfo| color.full_range == Some(true);
@@ -87,34 +125,36 @@ impl Picture {
     /// `from` (ITU-T H.273, 8.3). A new range alone maps each sample. A new
     /// matrix goes through R'G'B' limited to its nominal range, where each
     /// chroma sample counts for all its pixels and the new one is their mean.
-    /// Every sample is rounded to the nearest integer.
+    /// Every sample is rounded once, to the nearest integer. The arithmetic of
+    /// a new matrix is in single precision, so a result is at most 0.51 away
+    /// from the equations.
     pub fn recolored(&self, from: &ColorInfo, to: &ColorInfo) -> Result<Picture, FrameError> {
-        let PixelFormat::Yuv { chroma, depth } = self.format() else {
-            return Err(FrameError::Unsupported("new colours of other than Y'CbCr"));
+        let (chroma, depth) = match self.format() {
+            PixelFormat::Yuv { chroma, depth } if chroma != Chroma::Mono => (chroma, depth),
+            _ => return Err(FrameError::Unsupported("new colours of other than Y'CbCr")),
         };
         let ((kr, kb), (new_kr, new_kb)) = (weights(from.matrix).zip(weights(to.matrix)))
             .ok_or(FrameError::Unsupported("new colours of this matrix"))?;
-        let (old, new) = (Scale::new(depth, from), Scale::new(depth, to));
         let mut out = Self::zeroed(self.width(), self.height(), self.format())?;
         let fit = |_| FrameError::InvalidGeometry("size does not fit");
         let width = usize::try_from(self.width()).map_err(fit)?;
         let height = usize::try_from(self.height()).map_err(fit)?;
-        let mut values = vec![0.0; width];
-        if chroma == Chroma::Mono || (kr, kb) == (new_kr, new_kb) {
+        if (kr, kb) == (new_kr, new_kb) {
+            let full = |color: &ColorInfo| color.full_range == Some(true);
+            if full(from) == full(to) {
+                return Ok(self.clone());
+            }
             for plane in 0..self.format().plane_count() {
-                let (from, to) = if plane == 0 {
-                    (old.luma, new.luma)
-                } else {
-                    (old.chroma, new.chroma)
-                };
+                let table = ranged(depth, plane == 0, full(from));
                 for (y, row) in self.rows(plane).enumerate() {
-                    read(row, depth, from, &mut values);
-                    let row = out.row_mut(plane, y).ok_or(FrameError::OutOfMemory)?;
-                    write(values.iter().map(|v| new.sample(*v, to)), depth, row);
+                    let to = out.row_mut(plane, y).ok_or(FrameError::OutOfMemory)?;
+                    replace(row, depth, &table, to);
                 }
             }
             return Ok(out);
         }
+        let (old, new) = (Scale::new(depth, from), Scale::new(depth, to));
+        let mut values = vec![0.0; width];
         let across = if chroma == Chroma::Cs444 { 1 } else { 2 };
         let down = if chroma == Chroma::Cs420 { 2 } else { 1 };
         let kg = 1.0 - kr - kb;
