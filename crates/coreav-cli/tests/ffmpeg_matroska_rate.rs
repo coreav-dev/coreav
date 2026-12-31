@@ -605,7 +605,7 @@ fn uneven_mp4_frames_around_a_long_pause_match_or_go_to_ffmpeg() {
         }
     }
     source(dir, "slow.mp4", "30", 110, &[], &FINE);
-    let slow = "N*900000+mod(N*7919\\,9000)";
+    let slow = "N*900000+mod(N*7919\\,90000)";
     retimed(dir, "slow.mp4", slow, "", "far.mp4");
     refused(dir, "far.mp4", &["-an"], "out.mp4");
 }

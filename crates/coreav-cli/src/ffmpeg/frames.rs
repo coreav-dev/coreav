@@ -649,6 +649,22 @@ pub(super) fn numbered(
     filled.or_else(|| open().filter(|_| matroska))
 }
 
+/// Whether frames that are shown before a keyframe and stored behind it could
+/// start an output: those of the first keyframe, and with `seek` of any. FFmpeg
+/// leaves such frames of H.265 out where it starts to decode at the keyframe.
+#[cfg(feature = "transcode")]
+pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) -> bool {
+    let first = packets.iter().skip(1).position(|packet| packet.keyframe);
+    let end = first.filter(|_| !seek).map_or(packets.len(), |at| at + 1);
+    let mut keyframe = i64::MIN;
+    packets.iter().take(end).any(|packet| {
+        if packet.keyframe {
+            keyframe = packet.pts;
+        }
+        packet.presented && packet.pts < keyframe
+    })
+}
+
 /// Whether `rate` is not far from what the times of `video` show, however it was
 /// found. Around a long pause FFmpeg's rate is hard to tell, and a wrong one can
 /// leave out nearly all the frames or spread them over many numbers. So at least
@@ -3043,6 +3059,33 @@ mod tests {
 
     /// Frames before the packet that decoding starts at, by place or by
     /// time, give nothing and count for nothing.
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn frames_shown_before_the_keyframe_that_starts_an_output_are_found() {
+        let packets = |times: &[(i64, bool)]| -> Vec<_> {
+            let packet = |&(pts, keyframe)| StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: None,
+                duration: None,
+                keyframe,
+                presented: pts >= 0,
+            };
+            times.iter().map(packet).collect()
+        };
+        let found = |times: &[(i64, bool)]| {
+            [false, true].map(|seek| may_start_before_a_keyframe(&packets(times), seek))
+        };
+        let closed = [(0, true), (2, false), (1, false), (3, true), (4, false)];
+        assert_eq!(found(&closed), [false, false]);
+        let open = [(0, true), (1, false), (4, true), (3, false)];
+        assert_eq!(found(&open), [false, true]);
+        assert_eq!(found(&[(4, true), (3, false), (5, true)]), [true, true]);
+        assert_eq!(found(&[(0, true), (-1, false)]), [false, false]);
+    }
+
     #[test]
     fn decode_times_count_from_where_decoding_starts() {
         let times = [(9, 0), (2, 1), (6, 2), (5, 3), (9, 4), (8, 5)];

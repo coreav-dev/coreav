@@ -922,6 +922,19 @@ pub(super) fn check_source(
             )
             .into());
         }
+        if !matroska
+            && stream.stream.codec == coreav_decode::Codec::Hevc
+            && super::frames::may_start_before_a_keyframe(
+                &stream.packets,
+                command.input_seek.is_some(),
+            )
+        {
+            return Err(Refusal::not_native(
+                "H.265 frames that are shown before the keyframe they need \
+                 (ffmpeg leaves some of them out)",
+            )
+            .into());
+        }
         let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
         let clear =
             matroska || crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false);
