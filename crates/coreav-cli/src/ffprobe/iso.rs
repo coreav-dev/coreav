@@ -5949,7 +5949,7 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_pictures_before_the_last_track_end_at_each_limit() {
-        use crate::test_movie::{TrackSpec, movie};
+        use super::summary_test_movie::{TrackSpec, movie};
         use coreav_isobmff::SliceSource;
 
         let steps = |n: usize| (0..n).map(|i| 1 + (i % 2) as u32).collect::<Vec<_>>();
