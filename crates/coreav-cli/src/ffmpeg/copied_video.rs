@@ -399,6 +399,7 @@ fn encode_and_copy(
         timecodes: Vec::new(),
         chapters: job.chapters.clone(),
         movie_timescale: Some(movie.timescale),
+        encoded_sound: true,
     };
     let request = if let Some(VideoEncode { command, job }) = &job.encode {
         if movie.has_fragments() {
@@ -522,7 +523,9 @@ fn encode_and_copy(
         let clock = options.movie_timescale.unwrap_or(movie.timescale);
         // The file's tags are those of the first input, which the remux copies.
         let tags = reports.get(job.audio.input).map(|report| {
-            super::audio::mp4_tags(report, job.audio.stream, &[], limits.max_retained_bytes)
+            let room = limits.max_retained_bytes;
+            let (tags, language) = super::audio::mp4_tags(report, job.audio.stream, &[], room);
+            coreav_transcode::audio::Mp4Tags { tags, language }
         });
         let tags = tags.unwrap_or_default();
         let left_out = tags.tags.left_out;

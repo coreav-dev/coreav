@@ -1581,6 +1581,7 @@ fn chapters_become_a_text_track_before_the_timecodes() {
                     start_ns: start * 1_000,
                     end_ns: end.saturating_mul(1_000),
                     title: Some((*title).to_owned()),
+                    replaced: false,
                 })
                 .collect(),
             timecodes: vec![timecode; timecodes],
@@ -1735,6 +1736,7 @@ fn a_nero_list_of_the_chapters_replaces_the_source_s() {
         start_ns: n * 1_000 + 99,
         end_ns: (n + 1) * 1_000,
         title: title.map(str::to_owned),
+        replaced: false,
     };
     let copy = |source: &[u8], list: Vec<Chapter>, nero_list: bool, max_tracks: u32| {
         let options = RemuxOptions {
@@ -1802,6 +1804,7 @@ fn a_chapter_clock_of_zero_is_none() {
             start_ns: 0,
             end_ns: 1_000_000_000,
             title: Some("one".to_owned()),
+            replaced: false,
         }];
         let options = RemuxOptions {
             chapters: Chapters {

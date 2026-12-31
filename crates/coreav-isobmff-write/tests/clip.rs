@@ -924,6 +924,7 @@ fn chapters(listed: &[(u64, u64, &str)]) -> Vec<Chapter> {
         start_ns: start * 1_000_000,
         end_ns: end * 1_000_000,
         title: Some((*title).to_owned()),
+        replaced: false,
     };
     listed.iter().map(chapter).collect()
 }

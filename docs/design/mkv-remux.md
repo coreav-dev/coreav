@@ -256,7 +256,9 @@ of a source that are not UTF-8 become U+FFFD, where FFmpeg copies them.
 character, `OutputSummary::replaced_texts` those of Matroska output, and
 `coreav ffmpeg` prints one line with the count per command, the highest of its
 outputs. They count what stands in the output, titles of chapters included, and
-not what a limit cuts off. A source that has U+FFFD itself is counted too.
+not what a limit cuts off. A source text that has U+FFFD itself is valid and does
+not count, unless a text of the same file that was changed reads the same: the
+readers note each changed text by its hash (`coreav_mkv::ReplacedTexts`).
 
 Differences from FFmpeg's file:
 

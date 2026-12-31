@@ -585,8 +585,8 @@ fn the_last_of_several_mp4_track_names_is_kept() {
     }
 }
 
-/// FFmpeg joins the values of an item with several, and of a tag set twice,
-/// where the MP4 reader does neither.
+/// FFmpeg joins the values of a tag set twice in one track, where the MP4
+/// reader keeps the last. Those of one item it joins as FFmpeg does.
 #[test]
 fn mp4_tags_read_unlike_the_oracle_are_refused_before_any_output() {
     let fixture = fixture("mp4-tags");
@@ -602,17 +602,17 @@ fn mp4_tags_read_unlike_the_oracle_are_refused_before_any_output() {
     std::fs::write(dir.join("one.mp4"), grown(&file, movie, &list(&["one"]))).unwrap();
     let read = compare(dir, &["-i", "one.mp4", "-vn"], "webm");
     assert_eq!(read["format"]["tags"]["COMPOSER"], "one");
-    for (case, path, added, in_format, in_stream) in [
-        ("two values", movie, list(&["one", "two"]), "one;two", ""),
-        (
-            "two values in a track",
-            track,
-            list(&["one", "two"]),
-            "",
-            "one;two",
-        ),
-        ("twice in a track", track, twice, "", "one;two"),
-    ] {
+    for (path, section) in [(movie, "format"), (track, "streams")] {
+        let several = grown(&file, path, &list(&["one", "two"]));
+        std::fs::write(dir.join("several.mp4"), several).unwrap();
+        let read = compare(dir, &["-i", "several.mp4", "-vn"], "webm");
+        let read = &read[section];
+        let read = read.get(0).unwrap_or(read);
+        assert_eq!(read["tags"]["COMPOSER"], "one;two");
+    }
+    for (case, path, added, in_format, in_stream) in
+        [("twice in a track", track, twice, "", "one;two")]
+    {
         std::fs::write(dir.join("x.mp4"), grown(&file, path, &added)).unwrap();
         oracle(
             dir,

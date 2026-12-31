@@ -21,6 +21,8 @@ pub struct Chapter {
     /// The sample's text, decoded (UTF-8, or UTF-16 after a byte order
     /// mark) up to its first NUL character. May be empty.
     pub title: String,
+    /// Whether U+FFFD replaces anything in the title.
+    pub invalid_text: bool,
 }
 
 /// The chapter list of a file.
@@ -198,6 +200,7 @@ fn track_chapters<S: Source>(
                 start: *start,
                 end: *end,
                 title: title.clone(),
+                invalid_text: sample.invalid_text,
             });
         }
     }

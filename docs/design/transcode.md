@@ -1069,6 +1069,11 @@ encoding, `iTunSMPB` among them, have no item there. Differences from FFmpeg:
   is written as it is stored, or as `und` when it is not three letters.
 - The file does not name FFmpeg as its writer.
 
+The warning about tags that are not in the output speaks only of what MP4 has a
+place for. The reader lists the items it left unread for their size
+(`coreav_isobmff::Metadata::unread`), and Adobe's `XMP_` box, a free-form item or
+the name of another track raises no warning.
+
 A source in MP4 whose handler name has 256 bytes or more is refused: the reader
 cuts it there, so the rest would be lost without a word.
 
@@ -1229,8 +1234,6 @@ the readers leave a tag out or place it unlike FFmpeg:
 
 - tags past the limits in "Source tags over 1 MiB" below, or tags that need
   more than 16 MiB once each nested Matroska tag repeats its parents' names;
-- an MP4 item with several values, which FFmpeg joins with `;` and of which
-  the reader keeps the first;
 - a text tag set twice in one MP4 track, which FFmpeg joins too and of which
   the reader keeps the last.
 

@@ -121,12 +121,12 @@ pub(crate) struct Retained {
 pub(crate) const ELEMENT_CHARGE: u64 = 128;
 
 impl Retained {
-    fn string(&mut self, data: &[u8]) -> String {
-        let text = ebml::string(data);
+    fn string(&mut self, data: &[u8], counter: &Counter) -> Result<String, Error> {
+        let text = counter.text(data, 0)?;
         self.bytes = self.bytes.saturating_add(data.len() as u64);
         let growth = text.len().saturating_sub(data.len());
         self.growth = self.growth.saturating_add(growth as u64);
-        text
+        Ok(text)
     }
 
     fn element(&mut self) {
@@ -153,7 +153,7 @@ pub(crate) fn parse_tag(
                         ids::TARGET_TYPE_VALUE => {
                             tag.target_type_value = Some(ebml::uint(d, &h)?);
                         }
-                        ids::TARGET_TYPE => tag.target_type = Some(retained.string(d)),
+                        ids::TARGET_TYPE => tag.target_type = Some(retained.string(d, counter)?),
                         ids::TAG_TRACK_UID => tag.track_uids.push(ebml::uint(d, &h)?),
                         ids::TAG_EDITION_UID => tag.edition_uids.push(ebml::uint(d, &h)?),
                         ids::TAG_CHAPTER_UID => tag.chapter_uids.push(ebml::uint(d, &h)?),
@@ -194,14 +194,14 @@ fn parse_simple_tag(
     for child in Children::new(data, header.data_offset(), max_size_len, counter) {
         let (h, d) = child?;
         match h.id {
-            ids::TAG_NAME => tag.name = retained.string(d),
-            ids::TAG_LANGUAGE => tag.language = Some(retained.string(d)),
-            ids::TAG_LANGUAGE_BCP47 => tag.language_bcp47 = Some(retained.string(d)),
+            ids::TAG_NAME => tag.name = retained.string(d, counter)?,
+            ids::TAG_LANGUAGE => tag.language = Some(retained.string(d, counter)?),
+            ids::TAG_LANGUAGE_BCP47 => tag.language_bcp47 = Some(retained.string(d, counter)?),
             ids::TAG_DEFAULT => {
                 tag.default = ebml::uint(d, &h)? != 0;
                 tag.default_stored = true;
             }
-            ids::TAG_STRING => tag.string = Some(retained.string(d)),
+            ids::TAG_STRING => tag.string = Some(retained.string(d, counter)?),
             ids::TAG_BINARY => tag.binary_size = h.size,
             ids::SIMPLE_TAG => {
                 if let Some(nested) =
@@ -263,7 +263,7 @@ fn parse_chapter(
         let (h, d) = child?;
         match h.id {
             ids::CHAPTER_UID => chapter.uid = Some(ebml::uint(d, &h)?),
-            ids::CHAPTER_STRING_UID => chapter.string_uid = Some(retained.string(d)),
+            ids::CHAPTER_STRING_UID => chapter.string_uid = Some(retained.string(d, counter)?),
             ids::CHAPTER_TIME_START => chapter.start = Some(ebml::uint(d, &h)?),
             ids::CHAPTER_TIME_END => chapter.end = Some(ebml::uint(d, &h)?),
             ids::CHAPTER_FLAG_HIDDEN => chapter.hidden = ebml::uint(d, &h)? != 0,
@@ -273,8 +273,8 @@ fn parse_chapter(
                 for child in Children::new(d, h.data_offset(), max_size_len, counter) {
                     let (h, d) = child?;
                     match h.id {
-                        ids::CHAP_STRING => string = retained.string(d),
-                        ids::CHAP_LANGUAGE => languages.push(retained.string(d)),
+                        ids::CHAP_STRING => string = retained.string(d, counter)?,
+                        ids::CHAP_LANGUAGE => languages.push(retained.string(d, counter)?),
                         _ => {}
                     }
                 }

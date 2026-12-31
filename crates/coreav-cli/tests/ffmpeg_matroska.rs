@@ -597,8 +597,9 @@ fn an_encode_of_the_sound_alone_counts_the_texts_of_its_output() {
     };
     let dir = scratch("sound-texts");
     let (metadata, input) = (dir.join("tags.txt"), dir.join("in.mkv"));
-    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=C \u{fffd}\n";
-    std::fs::write(&metadata, format!(";FFMETADATA1\n{chapter}")).unwrap();
+    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=Caf~\n";
+    let literal = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=900\ntitle=C \u{fffd}\n";
+    std::fs::write(&metadata, format!(";FFMETADATA1\n{chapter}{literal}")).unwrap();
     run(Command::new(&ffmpeg)
         .args(["-v", "error", "-f", "lavfi", "-i", "sine=r=48000:d=1", "-i"])
         .arg(&metadata)
@@ -607,9 +608,10 @@ fn an_encode_of_the_sound_alone_counts_the_texts_of_its_output() {
         .arg(&input));
     let mut bytes = std::fs::read(&input).unwrap();
     while let Some(at) = bytes.windows(4).position(|text| text == b"Lavf") {
-        bytes[at..at + 4].copy_from_slice("x\u{fffd}".as_bytes());
+        bytes[at..at + 4].copy_from_slice(b"Caf\xfe");
     }
     std::fs::write(&input, bytes).unwrap();
+    break_utf8(&input);
     for (codec, extension) in [("libmp3lame", "mp3"), ("aac", "m4a")] {
         let output = dir.join("out").with_extension(extension);
         let result = core(&input, &output, &["-c:a", codec], &ffmpeg, false);
@@ -632,7 +634,7 @@ fn an_encode_of_the_sound_alone_warns_of_tags_it_changes_or_leaves_out() {
     let name = "n".repeat(28_270);
     std::fs::write(
         &metadata,
-        format!(";FFMETADATA1\ntitle=A\nartist=B \u{fffd}\n[STREAM]\ntitle={name}\n"),
+        format!(";FFMETADATA1\ntitle=A \u{fffd}\nartist=Caf~\n[STREAM]\ntitle={name}\n"),
     )
     .unwrap();
     run(Command::new(&ffmpeg)
@@ -641,6 +643,7 @@ fn an_encode_of_the_sound_alone_warns_of_tags_it_changes_or_leaves_out() {
         .args(["-map", "0", "-map_metadata", "1"])
         .args(["-map_metadata:s:a", "1:s:0", "-c:a", "flac"])
         .arg(&input));
+    break_utf8(&input);
     let replaced = "1 text has the character U+FFFD";
     let missing = "some tags are not in the output";
     for (codec, extension, warnings) in [
@@ -663,6 +666,57 @@ fn an_encode_of_the_sound_alone_warns_of_tags_it_changes_or_leaves_out() {
             assert_eq!(said.lines().count(), warnings.len(), "{extension}: {said}");
             assert!(warnings.iter().all(|text| said.contains(text)), "{said}");
         }
+    }
+}
+
+/// Tags of every kind of source count when bytes of them were replaced.
+#[cfg(feature = "native-h264")]
+#[test]
+fn an_encode_of_the_sound_alone_counts_the_replaced_tags_of_its_source() {
+    let Some((ffmpeg, _)) = tools() else {
+        return;
+    };
+    let dir = scratch("sound-replaced");
+    let metadata = dir.join("tags.txt");
+    let long = format!("artist=Caf~\nlyrics={}", "x".repeat(5 << 18));
+    for (extension, tags, count) in [
+        ("mp4", "title=Caf~", 1),
+        ("mp4", "title=C \u{fffd}", 0),
+        ("mkv", "mood=Caf~", 1),
+        // Matroska stores the name in upper case, and the language by itself.
+        ("mkv", "caf~-eng=x", 1),
+        ("mkv", "caf\u{fffd}-eng=x", 0),
+        ("mkv", &long, 1),
+    ] {
+        std::fs::write(&metadata, format!(";FFMETADATA1\n{tags}\n")).unwrap();
+        let input = dir.join("in").with_extension(extension);
+        run(Command::new(&ffmpeg)
+            .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+            .args(["sine=r=48000:d=1", "-i"])
+            .arg(&metadata)
+            .args(["-map", "0", "-map_metadata", "1", "-c:a", "flac"])
+            .args(["-strict", "-2"])
+            .arg(&input));
+        let mut bytes = std::fs::read(&input).unwrap();
+        for place in 0..bytes.len() - 4 {
+            if bytes[place..place + 4].eq_ignore_ascii_case(b"caf~") {
+                bytes[place + 3] = 0xe9;
+            }
+        }
+        std::fs::write(&input, bytes).unwrap();
+        let output = dir.join("out.mp3");
+        let result = core(
+            &input,
+            &output,
+            &["-y", "-c:a", "libmp3lame"],
+            &ffmpeg,
+            false,
+        );
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{tags:.20}: {said}");
+        assert_eq!(said.lines().count(), count, "{tags:.20}: {said}");
+        let counted = said.matches("1 text has the character U+FFFD").count();
+        assert_eq!(counted, count, "{tags:.20}: {said}");
     }
 }
 
@@ -3510,7 +3564,16 @@ fn a_name_that_is_too_long_to_read_back_is_left_out_with_a_warning() {
     }
 }
 
-/// U+FFFD in a source counts like bytes that are not UTF-8.
+/// Makes the last letter of each `Caf~` in `file` a byte that is not UTF-8.
+fn break_utf8(file: &Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    while let Some(place) = bytes.windows(4).position(|text| text == b"Caf~") {
+        bytes[place + 3] = 0xe9;
+    }
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The character U+FFFD itself is UTF-8 and doesn't count.
 #[test]
 fn a_warning_counts_the_texts_that_stand_in_the_output() {
     let Some((ffmpeg, _)) = tools() else {
@@ -3522,35 +3585,40 @@ fn a_warning_counts_the_texts_that_stand_in_the_output() {
         let end = start + 500;
         format!("[CHAPTER]\nTIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle={title}\n")
     };
-    let both = chapter(0, "Clip \u{fffd}") + &chapter(500, "Clip");
+    let literal = "encoder=C \u{fffd}";
+    let both = chapter(0, "Caf~") + &chapter(500, "Clip");
     std::fs::write(&chapters, format!(";FFMETADATA1\n{both}")).unwrap();
-    let encoder = |length| format!("encoder={}\u{fffd}", "e".repeat(length));
+    let encoder = |length: usize| format!("encoder={}Caf~", "e".repeat(length - 3));
     let (fits, cut) = (encoder(28), encoder(29));
     let copy = ["-an", "-c", "copy"];
     let sound = ["-vn", "-c:a", "libopus"];
     for (n, (tag, chaptered, args, output, warns)) in [
         (["-metadata:s:v", &fits], false, &copy[..], "mp4", true),
         (["-metadata:s:v", &cut], false, &copy, "mp4", false),
+        (["-metadata:s:v", literal], false, &copy, "mp4", false),
         (["-metadata:s:v", "title=V"], true, &copy, "mp4", true),
         (["-metadata:s:v", "title=V"], true, &copy, "mkv", true),
+        (["-metadata", "title=Caf~"], false, &sound, "mkv", true),
+        (["-metadata:s:a", "title=Caf~"], false, &sound, "webm", true),
+        (["-metadata:s:v", "title=Caf~"], false, &sound, "mkv", false),
         (
-            ["-metadata", "title=File \u{fffd}"],
+            ["-metadata", "title=C \u{fffd}"],
             false,
             &sound,
             "mkv",
-            true,
+            false,
         ),
         (
-            ["-metadata:s:a", "title=A \u{fffd}"],
+            ["-metadata:s:v", "title=C \u{fffd}"],
             false,
-            &sound,
-            "webm",
-            true,
+            &copy,
+            "mp4",
+            false,
         ),
         (
-            ["-metadata:s:v", "title=V \u{fffd}"],
+            ["-metadata:s:v", "title=C \u{fffd}"],
             false,
-            &sound,
+            &copy,
             "mkv",
             false,
         ),
@@ -3572,6 +3640,7 @@ fn a_warning_counts_the_texts_that_stand_in_the_output() {
             "-map", "0", "-map", "1", "-c:v", "libx264", "-c:a", "libopus",
         ]);
         run(source.args(["-fflags", "+bitexact"]).args(tag).arg(&input));
+        break_utf8(&input);
         let output = dir.join(format!("{n}-out.{output}"));
         let result = core(&input, &output, args, &ffmpeg, false);
         let said = String::from_utf8_lossy(&result.stderr);

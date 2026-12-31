@@ -16,7 +16,7 @@ pub use codec::CodecId;
 pub use plan::{Plan, plan, plan_with_metadata};
 pub use tags::{describes_encoding, describes_extent, describes_sound, duration_tag, source_tags};
 
-use crate::{DocType, Limits};
+use crate::{DocType, Limits, ReplacedTexts};
 
 /// The size or the shape at which a picture is shown (RFC 9559
 /// 5.1.4.1.28.12 to 5.1.4.1.28.14).
@@ -188,17 +188,15 @@ pub struct Metadata {
 }
 
 impl Metadata {
-    /// How many titles, names and tags of the file and its `tracks` have the
-    /// character U+FFFD, which stands for bytes of the source that are not
-    /// UTF-8.
-    pub fn replaced_texts(&self, tracks: &[Track]) -> usize {
-        let is_replaced = |text: &str| text.contains(char::REPLACEMENT_CHARACTER);
+    /// How many titles, names and tags of the file and its `tracks` are among
+    /// the `replaced` texts of the source.
+    pub fn replaced_texts(&self, tracks: &[Track], replaced: &ReplacedTexts) -> usize {
         let chapters = self.chapters.iter().map(|chapter| &chapter.title);
         let titles = std::iter::once(&self.title).chain(chapters);
         let titles = titles.chain(tracks.iter().map(|track| &track.name));
-        let titles = titles.flatten().filter(|title| is_replaced(title));
+        let titles = titles.flatten().filter(|title| replaced.contains(title));
         let tags = self.tags.iter();
-        let tags = tags.filter(|tag| is_replaced(&tag.name) || is_replaced(&tag.value));
+        let tags = tags.filter(|tag| replaced.contains(&tag.name) || replaced.contains(&tag.value));
         titles.count() + tags.count()
     }
 }

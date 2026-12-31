@@ -78,6 +78,7 @@ fuzz_target!(|data: &[u8]| {
                     start_ns: 0,
                     end_ns: 1_500_000_000,
                     title: Some("chapter".into()),
+                    replaced: false,
                 })
                 .into_iter()
                 .collect()

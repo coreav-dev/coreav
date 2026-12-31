@@ -31,6 +31,7 @@ use coreav_isobmff_write::mkv_output::SourceChapter;
 use coreav_isobmff_write::mux::{
     RawBox, audio_sample_entry, esds, mpeg_audio_esds, pcm_s16_sample_entry,
 };
+use coreav_mkv::ReplacedTexts;
 pub use coreav_worker::opus::{Application, Bandwidth, Vbr};
 use coreav_worker::opus::{
     FRAME_SAMPLES, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, Settings, max_bitrate,
@@ -322,13 +323,21 @@ pub struct Mp4Tags {
     pub language: [u8; 3],
 }
 
-/// Whether an ID3 tag, whose texts end at their first NUL, has the character
-/// U+FFFD.
-fn is_replaced((name, value): &&(String, String)) -> bool {
-    [name, value].iter().any(|text| {
-        let text = text.split('\0').next().unwrap_or_default();
-        text.contains(char::REPLACEMENT_CHARACTER)
-    })
+/// The tags of the source for an output of its one encoded stream.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceTags<'a> {
+    /// Those of the stream.
+    pub stream: &'a [(String, String)],
+    /// Those of the file.
+    pub file: &'a [(String, String)],
+    /// Which texts of the source replace bytes that are not UTF-8.
+    pub replaced: &'a ReplacedTexts,
+}
+
+impl SourceTags<'_> {
+    pub(crate) fn is_replaced(&self, name: &str, value: &str) -> bool {
+        self.replaced.contains(name) || self.replaced.contains(value)
+    }
 }
 
 /// The checked encoded audio, ready for a container writer.
@@ -491,11 +500,11 @@ impl EncodedAudio {
     }
 
     /// Writes ID3v2.4 metadata, a gapless Xing/Info frame and the checked
-    /// Layer III frames. Returns how many tags have the character U+FFFD.
+    /// Layer III frames. Returns how many tags are [`SourceTags::replaced`].
     /// Discard the output if writing fails.
     pub fn write_mp3<W: Write + ?Sized>(
         &self,
-        tags: &[(String, String)],
+        tags: SourceTags<'_>,
         chapters: &[SourceChapter],
         limit: impl Into<TimeLimit>,
         out: &mut W,
@@ -506,15 +515,19 @@ impl EncodedAudio {
         };
         let sizes: Vec<_> = self.samples.iter().map(|sample| sample.size).collect();
         let metadata =
-            mp3::metadata(info, tags, chapters).map_err(|e| encoder_error(e.to_string()))?;
+            mp3::metadata(info, tags.file, chapters).map_err(|e| encoder_error(e.to_string()))?;
         let chaptered = chapters.iter().flat_map(|chapter| {
             let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
             chapter.tags.iter().chain(shared)
         });
         let kept = tags
+            .file
             .iter()
             .filter(|(key, _)| !key.eq_ignore_ascii_case("encoder"));
-        let replaced = kept.chain(chaptered).filter(is_replaced).count();
+        let replaced = kept.chain(chaptered);
+        let replaced = replaced
+            .filter(|(name, value)| tags.is_replaced(name, value))
+            .count();
         let frame = mp3::info_frame(info, &sizes).map_err(|e| encoder_error(e.to_string()))?;
         out.write_all(&metadata)
             .and_then(|()| out.write_all(&frame))
@@ -529,12 +542,11 @@ impl EncodedAudio {
     /// at the last submitted sample. Encode for it with [`Gaps::Fill`],
     /// since a page's position can only grow by the samples of its packets
     /// (RFC 7845 section 4.1), and
-    /// [`Timing::two_packets_if_late`]. Returns how many comments have the
-    /// character U+FFFD. A partial output must be discarded if writing fails.
+    /// [`Timing::two_packets_if_late`]. Returns how many comments are
+    /// [`SourceTags::replaced`]. A partial output must be discarded if writing fails.
     pub fn write_ogg<W: Write + ?Sized>(
         &self,
-        stream_tags: &[(String, String)],
-        file_tags: &[(String, String)],
+        tags: SourceTags<'_>,
         limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<usize, Error> {
@@ -553,8 +565,8 @@ impl EncodedAudio {
             self.summary.pre_skip,
             self.input_rate,
         );
-        let (tags, replaced) = ogg::tags(&self.encoder_tag(), stream_tags, file_tags)
-            .map_err(|e| Error::Unsupported(e.to_string()))?;
+        let (tags, replaced) =
+            ogg::tags(&self.encoder_tag(), tags).map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
         let mut granule = self.start;
         let mut left = self.samples.len();
@@ -570,7 +582,7 @@ impl EncodedAudio {
     /// the source again. `file_type` selects the brands. The edit list
     /// presents exactly the submitted samples after any leading silence.
     /// `chapters`, on the output's timeline, become a track of their own.
-    /// Returns how many texts have the character U+FFFD. A partial output
+    /// Returns how many texts replace bytes of the source. A partial output
     /// must be discarded if writing fails.
     pub fn write_mp4<W: Write + ?Sized>(
         &self,
@@ -2498,8 +2510,17 @@ mod tests {
     #[test]
     fn an_id3_text_counts_up_to_its_first_nul() {
         for (value, counts) in [("a\u{fffd}", true), ("a\0\u{fffd}", false), ("a", false)] {
-            let tag = ("title".to_owned(), value.to_owned());
-            assert_eq!(is_replaced(&&tag), counts, "{value:?}");
+            let mut replaced = ReplacedTexts::default();
+            for literal in [true, false] {
+                let tags = SourceTags {
+                    stream: &[],
+                    file: &[],
+                    replaced: &replaced,
+                };
+                let counted = tags.is_replaced("title", value);
+                assert_eq!(counted, counts && !literal, "{value:?}");
+                replaced.insert(value);
+            }
         }
     }
 

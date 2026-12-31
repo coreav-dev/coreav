@@ -392,6 +392,7 @@ fn chapters_become_a_text_track_after_the_streams() {
             start_ns: start * 1_000_000,
             end_ns: end * 1_000_000,
             title: Some((*title).to_owned()),
+            replaced: false,
         };
         let options = MatroskaRemuxOptions {
             chapters: listed.iter().map(chapter).collect(),
@@ -496,6 +497,7 @@ fn tags_go_with_the_file_and_the_streams_they_name() {
                 start_ns: 0,
                 end_ns: 1_000_000,
                 title: Some("Chapter".to_owned()),
+                replaced: false,
             }]
             .into_iter()
             .collect(),

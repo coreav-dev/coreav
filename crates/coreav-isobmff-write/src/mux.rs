@@ -2159,6 +2159,7 @@ mod tests {
             start_ns: 0,
             end_ns: 1_000_000_000,
             title: Some("one".to_owned()),
+            replaced: false,
         };
         let (data, _) = muxer
             .add_chapters(&[chapter].into_iter().collect())

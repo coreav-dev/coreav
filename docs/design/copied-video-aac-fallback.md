@@ -14,6 +14,8 @@ The output keeps the first input's movie timescale when that holds the start and
 
 The video therefore keeps what a plain `-c copy` keeps: packets, times, edit list, rotation, language and timecode, with the movie's tags from the first input, the name, handler name and language of the encoded audio's source, and the packet order of the pinned FFmpeg. Replacing the source's audio track instead would need an audio track in the video's file, and that writer has neither FFmpeg's packet order nor a moved origin.
 
+Tags that measure the source are false once its sound is encoded again, so the output has none of `iTunSMPB`, `BPS`, `DURATION`, `NUMBER_OF_FRAMES`, `NUMBER_OF_BYTES` and the `_STATISTICS_` tags, with or without a language (`RemuxInputsOptions::encoded_sound`). The copied video's own track loses only `iTunSMPB`, which can describe nothing but sound. FFmpeg writes none of them to MP4.
+
 A first input whose tags take more than 16 MiB leaves none of them in the output, as in a plain copy. The command then prints a warning, as it does for an audio name that is too long to be read back.
 
 The video copy is checked before the audio is encoded, so a file the copy refuses costs no encode.

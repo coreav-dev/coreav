@@ -7,6 +7,7 @@ use crate::chapters::cut_title;
 use crate::mkv_output::SourceMetadata;
 use crate::mux::RawBox;
 use coreav_isobmff::{FourCc, MAX_HANDLER_NAME};
+use coreav_mkv::ReplacedTexts;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -103,7 +104,7 @@ pub(crate) struct Kept<'a> {
     pub(crate) tracks: Vec<Names<'a>>,
     /// How many tags have no room.
     pub(crate) left_out: usize,
-    /// How many texts were not UTF-8 in the source.
+    /// How many texts replace bytes of the source that are not UTF-8.
     pub(crate) replaced: usize,
 }
 
@@ -113,6 +114,8 @@ pub(crate) struct Names<'a> {
     pub(crate) handler: Option<&'a str>,
     /// What encoded the stream.
     pub(crate) encoder: Option<&'a str>,
+    /// Whether that replaces bytes of the source that are not UTF-8.
+    pub(crate) replaced_encoder: bool,
 }
 
 /// The tags of a source that an MP4 file of one encoded audio stream keeps
@@ -127,17 +130,22 @@ pub struct AudioTags {
     pub handler: Option<String>,
     /// How many tags have no room.
     pub left_out: usize,
-    /// How many texts have the character U+FFFD, which stands for bytes of the
-    /// source that are not UTF-8.
+    /// How many texts replace bytes of the source that are not UTF-8.
     pub replaced_texts: usize,
 }
 
 impl AudioTags {
     /// Those of the tags of the `file` and its `stream` that MP4 has a place for
     /// and that fit in `room` bytes together. The stream's `title` is the name
-    /// of its track.
-    pub fn new(file: &[(String, String)], stream: &[(String, String)], room: u64) -> Self {
-        let kept = kept_of(file, &[stream], room);
+    /// of its track. `replaced` tells the texts that replace bytes of the
+    /// source.
+    pub fn new(
+        file: &[(String, String)],
+        stream: &[(String, String)],
+        replaced: &ReplacedTexts,
+        room: u64,
+    ) -> Self {
+        let kept = kept_of(file, &[stream], replaced, room);
         let names = kept.tracks.into_iter().next().unwrap_or_default();
         Self {
             movie: kept.movie,
@@ -168,12 +176,13 @@ fn kept<'a>(source: &'a SourceMetadata, streams: &[usize], room: u64) -> Kept<'a
         .iter()
         .map(|s| tags(s).unwrap_or_default())
         .collect();
-    kept_of(&source.tags, &streams, room)
+    kept_of(&source.tags, &streams, &source.replaced_texts, room)
 }
 
 fn kept_of<'a>(
     file: &'a [(String, String)],
     streams: &[&'a [(String, String)]],
+    replaced: &ReplacedTexts,
     room: u64,
 ) -> Kept<'a> {
     let mut found = items(file);
@@ -217,7 +226,8 @@ fn kept_of<'a>(
             place,
             Place::Item(_, TEXT) | Place::Title(_) | Place::Handler(_)
         ) {
-            out.replaced += usize::from(core::str::from_utf8(&value).is_ok_and(is_replaced));
+            let text = core::str::from_utf8(&value);
+            out.replaced += usize::from(text.is_ok_and(|text| replaced.contains(text)));
         }
         match place {
             Place::Item(kind, form) => list.push(item(&kind, form, value)),
@@ -236,6 +246,7 @@ fn kept_of<'a>(
     }
     for (names, stream) in out.tracks.iter_mut().zip(streams) {
         names.encoder = tag(stream, "encoder");
+        names.replaced_encoder = names.encoder.is_some_and(|name| replaced.contains(name));
     }
     let mut payload = Vec::new();
     if !list.is_empty() {
@@ -255,11 +266,6 @@ fn borrowed(value: Cow<'_, [u8]>) -> Option<&str> {
         Cow::Borrowed(value) => core::str::from_utf8(value).ok(),
         Cow::Owned(_) => None,
     }
-}
-
-/// Whether `text` has the character that stands for bytes that are not UTF-8.
-pub(crate) fn is_replaced(text: &str) -> bool {
-    text.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// The longest compressor name in bytes.
@@ -340,6 +346,16 @@ pub(crate) fn item<'a>(kind: &[u8; 4], form: u8, value: Cow<'a, [u8]>) -> Node<'
         body: Body::Bytes(value),
     };
     Node::parent(kind, vec![data])
+}
+
+/// Whether an MP4 output holds a tag of the file with this name.
+pub fn mp4_holds_tag(name: &str) -> bool {
+    let texts = TEXTS.iter().map(|(name, _)| *name);
+    let bytes = BYTES.iter().map(|(name, ..)| *name);
+    let counts = COUNTS.iter().map(|(name, _)| *name);
+    let others = ["tmpo", "location"].into_iter();
+    let mut names = texts.chain(bytes).chain(counts).chain(others);
+    names.any(|held| held.eq_ignore_ascii_case(name))
 }
 
 /// What the movie holds of the file's `tags`, in FFmpeg's order.
@@ -648,7 +664,7 @@ mod tests {
             tags: pairs(tags),
             ..SourceStream::default()
         };
-        let source = SourceMetadata {
+        let mut source = SourceMetadata {
             tags: pairs(&[("title", "\u{fffd}"), ("artist", "A"), ("mood", "\u{fffd}")]),
             streams: vec![
                 own(&[("title", "T"), ("handler_name", "a\u{fffd}")]),
@@ -656,6 +672,10 @@ mod tests {
             ],
             ..SourceMetadata::default()
         };
+        assert_eq!(kept(&source, &[0, 1], 1 << 20).replaced, 0);
+        source.replaced_texts.insert("a\u{fffd}");
+        assert_eq!(kept(&source, &[0, 1], 1 << 20).replaced, 1);
+        source.replaced_texts.insert("\u{fffd}");
         assert_eq!(kept(&source, &[0], 1 << 20).replaced, 2);
         assert_eq!(kept(&source, &[0, 1], 1 << 20).replaced, 3);
         assert_eq!(kept(&source, &[0, 1], 0).replaced, 0);

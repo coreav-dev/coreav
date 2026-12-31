@@ -159,6 +159,7 @@ fuzz_target!(|data: &[u8]| {
                     start_ns: 0,
                     end_ns: 1_500_000_000,
                     title: Some("chapter".into()),
+                    replaced: false,
                 })
                 .into_iter()
                 .collect()
@@ -169,6 +170,8 @@ fuzz_target!(|data: &[u8]| {
             let text = String::from_utf8_lossy(rest.get(..64).unwrap_or(rest));
             let tags = ["title", "handler_name", "encoder", "track", "tmpo", "location"];
             let tags = tags.map(|name| (name.to_owned(), text.to_string())).to_vec();
+            let mut replaced_texts = coreav_mkv::ReplacedTexts::default();
+            replaced_texts.insert(&text);
             Arc::new(SourceMetadata {
                 streams: vec![SourceStream {
                     tags: tags.clone(),
@@ -176,6 +179,7 @@ fuzz_target!(|data: &[u8]| {
                 }],
                 tags,
                 chapters: Vec::new(),
+                replaced_texts,
             })
             .into()
         }),

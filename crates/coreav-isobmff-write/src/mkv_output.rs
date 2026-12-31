@@ -13,7 +13,7 @@ use coreav_mkv::write::{
     Chapter, CodecId, Display, Flags, Media, Metadata, Options, PACKET_CHARGE, Packet, Tag, Target,
     Track, describes_encoding, describes_sound, duration_tag, source_tags,
 };
-use coreav_mkv::{DocType, Error, samples};
+use coreav_mkv::{DocType, Error, ReplacedTexts, samples};
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::sync::Arc;
@@ -66,6 +66,8 @@ pub struct SourceMetadata {
     pub streams: Vec<SourceStream>,
     /// The chapters.
     pub chapters: Vec<SourceChapter>,
+    /// Which of the texts here replace bytes that are not UTF-8.
+    pub replaced_texts: ReplacedTexts,
 }
 
 /// What a source says about one of its streams.
@@ -165,8 +167,8 @@ pub struct OutputSummary {
     pub tracks: Vec<OutputTrack>,
     /// Tags and chapters of the source left out for a limit.
     pub left_out: usize,
-    /// Texts written with the character U+FFFD, which stands for bytes of the
-    /// source that are not UTF-8.
+    /// Texts written with the character U+FFFD in place of bytes of the source
+    /// that are not UTF-8.
     pub replaced_texts: usize,
 }
 
@@ -765,7 +767,9 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
         bytes_written,
         tracks: summaries,
         left_out,
-        replaced_texts: metadata.replaced_texts(&headers),
+        replaced_texts: options.metadata.map_or(0, |source| {
+            metadata.replaced_texts(&headers, &source.replaced_texts)
+        }),
     })
 }
 
@@ -908,7 +912,7 @@ fn describe(
     let sound_copied = sounds.peek().is_some() && sounds.all(|copied| copied);
     let mut file = kept.next().unwrap_or_default();
     file.retain(|(key, _)| {
-        !(encoded && describes_encoding(key)) || describes_sound(key) && sound_copied
+        !(encoded && describes_encoding(key)) || describes_sound(key.as_bytes()) && sound_copied
     });
     let (mut title, mut out) = source_tags(Target::File, file, &left_out);
     let mut lasts = vec![None; headers.len()];

@@ -43,6 +43,8 @@ pub struct Options {
     pub whole_frames: bool,
     /// The tags of the source's file, then those of its stream.
     pub tags: [Vec<(String, String)>; 2],
+    /// Which of them replace bytes that are not UTF-8.
+    pub replaced_texts: coreav_mkv::ReplacedTexts,
     /// Whether the source selects its stream by default.
     pub default: bool,
     /// Limits for sample coding and its returned packet.
@@ -65,6 +67,7 @@ impl Default for Options {
             frame_rate: None,
             whole_frames: false,
             tags: Default::default(),
+            replaced_texts: Default::default(),
             default: true,
             encoder: coreav_ffv1::Limits::default(),
             max_spool_bytes: crate::pipeline::MAX_SPOOL_BYTES,
@@ -154,8 +157,8 @@ pub struct Summary {
     pub frames: u64,
     /// Complete Matroska file size.
     pub bytes_written: u64,
-    /// Texts written with the character U+FFFD, which stands for bytes of the
-    /// source that are not UTF-8.
+    /// Texts written with the character U+FFFD in place of bytes of the source
+    /// that are not UTF-8.
     pub replaced_texts: usize,
 }
 
@@ -812,7 +815,7 @@ pub fn transcode<S: Source, W: Write>(
     Ok(Summary {
         frames: count as u64,
         bytes_written,
-        replaced_texts: metadata.replaced_texts(&tracks),
+        replaced_texts: metadata.replaced_texts(&tracks, &options.replaced_texts),
     })
 }
 

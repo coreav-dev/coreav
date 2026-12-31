@@ -137,6 +137,7 @@ pub(super) fn write(
             options.whole_frames = names_handler(video);
         }
         options.tags = [report.format_tags.clone(), video.tags.clone()];
+        options.replaced_texts = report.replaced_texts.clone();
         options.default = super::is_default(video);
         let stated = (video.entries.iter())
             .any(|(key, value)| *key == "sample_aspect_ratio" && matches!(value, Value::Str(_)));

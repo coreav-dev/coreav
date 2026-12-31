@@ -10,7 +10,7 @@ use coreav_mkv::write::{
     plan_with_metadata, source_tags,
 };
 
-use crate::audio::{EncodedAudio, MAX_TAG_BYTES};
+use crate::audio::{EncodedAudio, MAX_TAG_BYTES, SourceTags};
 use crate::ogg;
 use crate::pipeline::Error;
 use crate::progress::TimeLimit;
@@ -107,8 +107,7 @@ impl EncodedAudio {
         &self,
         doc_type: DocType,
         default: bool,
-        stream_tags: &[(String, String)],
-        file_tags: &[(String, String)],
+        source: SourceTags<'_>,
         limit: impl Into<TimeLimit>,
         out: &mut W,
     ) -> Result<usize, Error> {
@@ -118,11 +117,12 @@ impl EncodedAudio {
         }
         let overflow = || Error::Matroska(coreav_mkv::Error::Overflow { offset: 0 });
         let (packets, end) = times(self).ok_or_else(overflow)?;
-        let language = stream_tags
+        let language = source
+            .stream
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("language"));
         let (title, name, tags) =
-            tags_of_one(file_tags, stream_tags, self.encoder_tag(), Some(end));
+            tags_of_one(source.file, source.stream, self.encoder_tag(), Some(end));
         let delay = u64::try_from(ns(i64::from(self.summary.pre_skip))).map_err(|_| overflow())?;
         let tracks = [Track {
             codec: CodecId::Opus,
@@ -169,10 +169,10 @@ impl EncodedAudio {
             },
         )
         .map_err(failed)?;
-        let mut source = self.packets(&limit)?;
+        let mut sound = self.packets(&limit)?;
         let mut stopped = None;
         plan.write(out, |_, out| {
-            match source.read() {
+            match sound.read() {
                 Ok(Some((_, packet))) => out.write_all(packet).map_err(|e| e.kind()),
                 Ok(None) => Err(std::io::ErrorKind::UnexpectedEof),
                 Err(error) => {
@@ -183,6 +183,6 @@ impl EncodedAudio {
             .map_err(coreav_mkv::Error::Io)
         })
         .map_err(|error| stopped.take().unwrap_or_else(|| failed(error)))?;
-        Ok(metadata.replaced_texts(&tracks))
+        Ok(metadata.replaced_texts(&tracks, source.replaced))
     }
 }

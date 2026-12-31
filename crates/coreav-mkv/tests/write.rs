@@ -1085,16 +1085,19 @@ fn texts_with_the_replacement_character_are_counted() {
         ..Metadata::default()
     };
     let mut tracks = [video(CodecId::H264), opus()];
-    assert_eq!(metadata.replaced_texts(&tracks), 2);
+    let mut replaced = coreav_mkv::ReplacedTexts::default();
+    assert_eq!(metadata.replaced_texts(&tracks, &replaced), 0);
+    replaced.insert(bad);
+    assert_eq!(metadata.replaced_texts(&tracks, &replaced), 2);
     metadata.title = Some(bad.to_owned());
-    assert_eq!(metadata.replaced_texts(&tracks), 3);
+    assert_eq!(metadata.replaced_texts(&tracks, &replaced), 3);
     tracks[0].name = Some(bad.to_owned());
-    assert_eq!(metadata.replaced_texts(&tracks), 4);
+    assert_eq!(metadata.replaced_texts(&tracks, &replaced), 4);
     metadata.chapters = vec![Chapter {
         uid: 1,
         start_ns: 0,
         end_ns: 1,
         title: Some(bad.to_owned()),
     }];
-    assert_eq!(metadata.replaced_texts(&tracks), 5);
+    assert_eq!(metadata.replaced_texts(&tracks, &replaced), 5);
 }

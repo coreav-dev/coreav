@@ -1470,6 +1470,7 @@ fn source_tags(report: &Report) -> SourceMetadata {
         streams: streams.collect(),
         tags: report.format_tags.clone(),
         chapters: Vec::new(),
+        replaced_texts: report.replaced_texts.clone(),
     }
 }
 
@@ -1902,7 +1903,7 @@ fn warn_of_covers(covers: &[LeftOutCover], written: &serde_json::Value) {
 /// The chapters of an MP4 or M4A copy that starts at `origin`.
 fn mp4_chapters(report: &Report, origin: Rational) -> Vec<Chapter> {
     source_chapters(report, origin)
-        .map(|chapter| mp4_chapter(&chapter))
+        .map(|chapter| mp4_chapter(&chapter, &report.replaced_texts))
         .collect()
 }
 
@@ -1912,8 +1913,8 @@ fn source_chapters(report: &Report, origin: Rational) -> impl Iterator<Item = So
     chapters.filter_map(move |chapter| source_chapter(chapter, origin))
 }
 
-/// A chapter for MP4 or M4A output.
-fn mp4_chapter(chapter: &SourceChapter) -> Chapter {
+/// A chapter for MP4 or M4A output of a source with these `replaced` texts.
+fn mp4_chapter(chapter: &SourceChapter, replaced: &coreav_mkv::ReplacedTexts) -> Chapter {
     let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
     let mut tags = chapter.tags.iter().chain(shared);
     let title = tags.find(|(key, _)| key.eq_ignore_ascii_case("title"));
@@ -1921,6 +1922,7 @@ fn mp4_chapter(chapter: &SourceChapter) -> Chapter {
         start_ns: chapter.start_ns,
         end_ns: chapter.end_ns,
         title: title.map(|(_, title)| title.clone()),
+        replaced: title.is_some_and(|(_, title)| replaced.contains(title)),
     }
 }
 
@@ -4230,6 +4232,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
             chapters,
+            encoded_sound: false,
         },
     })
 }
@@ -4998,7 +5001,10 @@ mod tests {
                 tags: vec![(name.to_owned(), "a".to_owned())],
                 shared_tags: Default::default(),
             };
-            assert_eq!(mp4_chapter(&chapter).title.as_deref(), Some("a"));
+            assert_eq!(
+                mp4_chapter(&chapter, &Default::default()).title.as_deref(),
+                Some("a")
+            );
         }
     }
 
@@ -5243,6 +5249,7 @@ mod tests {
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             ..Report::default()
         };
         let command = args::parse(
@@ -5547,6 +5554,7 @@ mod tests {
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
@@ -5618,6 +5626,7 @@ mod tests {
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),

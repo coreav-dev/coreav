@@ -63,8 +63,8 @@ pub fn describes_extent(key: &[u8]) -> bool {
 
 /// Whether a tag of the name `key`, of a stream or the file, counts the
 /// samples of the source's encoded sound that a player leaves out (iTunes).
-pub fn describes_sound(key: &str) -> bool {
-    named(key.as_bytes(), &[GAPLESS])
+pub fn describes_sound(key: &[u8]) -> bool {
+    named(key, &[GAPLESS])
 }
 
 const GAPLESS: &str = "iTunSMPB";

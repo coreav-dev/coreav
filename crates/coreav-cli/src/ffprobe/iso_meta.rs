@@ -58,6 +58,8 @@ use coreav_isobmff::metadata::{
     Timestamp, TrackMetadata,
 };
 use coreav_isobmff::{Error, FourCc, Limits, Movie, Source};
+use coreav_mkv::ReplacedTexts;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::ControlFlow;
 
@@ -123,6 +125,9 @@ pub struct IsoMeta {
     pub track_names: Vec<Option<String>>,
     /// As `tags_unread`, for each track.
     pub track_tags_unread: Vec<bool>,
+    /// Which texts of the tags, track names and chapters replace bytes that
+    /// are not UTF-8.
+    pub replaced_texts: ReplacedTexts,
     /// Where a tag was over [`Limits::max_box_bytes`] and read, whether each
     /// tag was set once, by an item that `ffprobe` reads alike.
     pub long_tags_plain: Option<bool>,
@@ -294,11 +299,18 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
     let mut repeated = false;
     let mut set_once = true;
     let mut all_streams = Vec::with_capacity(meta.tracks.len());
+    let mut replaced_texts = ReplacedTexts::default();
     for (index, track) in meta.tracks.iter().enumerate() {
         let kept = movie.tracks.iter().find(|t| t.stream_index == index);
+        let stored = handler_name(&track.handler_name, quicktime);
         let handler_name = match kept {
-            Some(t) => t.handler_name.clone(),
-            None => handler_name(&track.handler_name, quicktime),
+            // The movie's reader can cut a name inside a character.
+            Some(t) => t.handler_name.clone().map(|value| Text {
+                replaced: stored
+                    .is_none_or(|stored| stored.replaced || !stored.value.starts_with(&value)),
+                value,
+            }),
+            None => stored,
         };
         let own = timecodes.get(index).and_then(Option::as_ref);
         let timecode = own_or_referenced_timecode(track, own, &by_id);
@@ -311,6 +323,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
             items,
             &mut names_supported,
         );
+        replaced_texts.append(tags.replaced);
         summary_complete &= !tags.incomplete;
         set_once &= !tags.incomplete;
         repeated |= tags.incomplete && items.iter().any(|(_, item)| sets_text(item));
@@ -350,15 +363,25 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         limits,
         &mut summary_complete,
     )?;
+    replaced_texts.append(format.replaced);
+    for chapter in listed.iter().filter(|chapter| chapter.replaced) {
+        replaced_texts.insert(&chapter.title);
+    }
+    let names = items.iter().map(|items| {
+        let name = track_name(items)?;
+        if name.replaced {
+            replaced_texts.insert(&name.value);
+        }
+        Some(name.value)
+    });
+    let track_names = names.collect();
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
-        track_names: items.iter().map(|items| track_name(items)).collect(),
-        tags_unread: meta.over_bound,
-        track_tags_unread: meta.tracks.iter().map(|t| t.over_bound).collect(),
-        tags_complete: meta.complete_but_covers
-            && names_supported
-            && !repeated
-            && !meta.items.iter().any(joined),
+        track_names,
+        replaced_texts,
+        tags_unread: meta.over_bound || meta.unread.iter().any(is_held_of_file),
+        track_tags_unread: track_tags_unread(&meta),
+        tags_complete: meta.complete_but_covers && names_supported && !repeated,
         long_tags_plain: has_long
             .then(|| set_once && meta.complete_but_covers && meta.items.iter().all(is_plain)),
         stream_group_count: stream_group_count(&meta),
@@ -430,20 +453,26 @@ struct Dict {
     /// freed alike in every run, and so a command counts the same instructions.
     positions: BTreeMap<String, usize>,
     incomplete: bool,
+    /// The keys and values that replace bytes that are not UTF-8.
+    replaced: ReplacedTexts,
 }
 
 impl Dict {
-    fn set(&mut self, key: &str, value: String) {
+    fn set(&mut self, key: &str, value: impl Into<Text>) {
         self.take(key);
         self.push(key, value);
     }
 
     /// Adds `value` after a semicolon to the one `key` has, if any.
-    fn join(&mut self, key: &str, value: String) {
+    fn join(&mut self, key: &str, value: Text) {
         let joined = match self.take(key) {
-            Some(mut joined) => {
-                joined.push(';');
-                joined.push_str(&value);
+            Some(joined) => {
+                let replaced = self.replaced.contains(&joined);
+                let mut joined = Text {
+                    value: joined,
+                    replaced,
+                };
+                joined.join(&value);
                 joined
             }
             None => value,
@@ -461,9 +490,22 @@ impl Dict {
         taken
     }
 
-    fn push(&mut self, key: &str, value: String) {
+    fn push(&mut self, key: &str, value: impl Into<Text>) {
+        let Text { value, replaced } = value.into();
+        if replaced {
+            self.replaced.insert(&value);
+        }
         self.positions.insert(key.to_owned(), self.entries.len());
         self.entries.push((key.to_owned(), value));
+    }
+
+    /// The key that the file states as `name`.
+    fn key(&mut self, name: &[u8]) -> String {
+        let key = utf8(name);
+        if key.replaced {
+            self.replaced.insert(&key.value);
+        }
+        key.value
     }
 }
 
@@ -569,12 +611,46 @@ fn c_str(bytes: &[u8]) -> &[u8] {
     bytes.split(|b| *b == 0).next().unwrap_or_default()
 }
 
-fn utf8(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(c_str(bytes)).into_owned()
+/// A text of the file.
+#[derive(Clone, Debug)]
+struct Text {
+    value: String,
+    /// Whether U+FFFD replaces bytes in it that are not UTF-8.
+    replaced: bool,
+}
+
+impl Text {
+    /// Adds `other` after a semicolon.
+    fn join(&mut self, other: &Self) {
+        self.value.push(';');
+        self.value.push_str(&other.value);
+        self.replaced |= other.replaced;
+    }
+}
+
+impl From<String> for Text {
+    fn from(value: String) -> Self {
+        Self {
+            value,
+            replaced: false,
+        }
+    }
+}
+
+fn utf8(bytes: &[u8]) -> Text {
+    lossy(c_str(bytes))
+}
+
+fn lossy(bytes: &[u8]) -> Text {
+    let text = String::from_utf8_lossy(bytes);
+    Text {
+        replaced: matches!(text, Cow::Owned(_)),
+        value: text.into_owned(),
+    }
 }
 
 /// The last name of a track, read as UTF-8 where it is.
-fn track_name(items: &[(usize, &Item)]) -> Option<String> {
+fn track_name(items: &[(usize, &Item)]) -> Option<Text> {
     let name = items.iter().rev().find_map(|(_, item)| match &item.value {
         ItemValue::UserData { kind, payload } if kind.0 == *b"name" => Some(payload),
         _ => None,
@@ -583,17 +659,17 @@ fn track_name(items: &[(usize, &Item)]) -> Option<String> {
     let text = match atom_text(name) {
         (Some(code), text) if name.first().is_some_and(u8::is_ascii_control) => {
             if mac_text(code) {
-                mac_roman(text)
+                mac_roman(text).into()
             } else {
                 utf8(text)
             }
         }
         _ => match std::str::from_utf8(c_str(name)) {
-            Ok(text) => text.to_owned(),
-            Err(_) => user_data_name(name).unwrap_or_else(|| utf8(name)),
+            Ok(text) => text.to_owned().into(),
+            Err(_) => user_data_name(name).map_or_else(|| utf8(name), Text::from),
         },
     };
-    Some(text).filter(|text| !text.is_empty())
+    Some(text).filter(|text| !text.value.is_empty())
 }
 
 fn user_data_name(bytes: &[u8]) -> Option<String> {
@@ -748,7 +824,7 @@ fn numbers(parse: Parse, v: &[u8]) -> Option<String> {
 /// The values of an item, joined with semicolons. `ffprobe` reads no further
 /// than a number that its box is not filled by, or anything but a whole
 /// `data` box.
-fn joined_values(data: &[ItemData]) -> Option<String> {
+fn joined_values(data: &[ItemData]) -> Option<Text> {
     let mut joined = typed_value(data.first()?)?;
     for pair in data.windows(2) {
         let [last, item] = pair else { break };
@@ -764,17 +840,16 @@ fn joined_values(data: &[ItemData]) -> Option<String> {
         let Some(value) = typed_value(item) else {
             break;
         };
-        joined.push(';');
-        joined.push_str(&value);
+        joined.join(&value);
     }
     Some(joined)
 }
 
 /// A `data` box's value by its type indicator.
-fn typed_value(data: &ItemData) -> Option<String> {
+fn typed_value(data: &ItemData) -> Option<Text> {
     let v = &data.value;
-    match data.type_indicator {
-        0 | 1 | 3 | 4 => Some(utf8(v)),
+    let number = match data.type_indicator {
+        0 | 1 | 3 | 4 => return Some(utf8(v)),
         21 => Some(match v.len() {
             1..=4 => {
                 let mut n: i64 = if v.first().is_some_and(|b| b & 0x80 != 0) {
@@ -801,7 +876,8 @@ fn typed_value(data: &ItemData) -> Option<String> {
             Some(format!("{:.6}", f64::from(f32::from_be_bytes(bytes))))
         }
         _ => None,
-    }
+    };
+    number.map(Text::from)
 }
 
 /// The text of a QuickTime user data atom and its language: with a 16-bit
@@ -882,10 +958,41 @@ fn is_plain(item: &Item) -> bool {
     whole && (data.adjacent || !adjacent)
 }
 
-/// Whether `item` sets a tag of several values, joined as `ffprobe` does.
-fn joined(item: &Item) -> bool {
-    matches!(&item.value, ItemValue::ListItem { key, data, .. }
-        if data.len() > 1 && !matches!(key, ListKey::Atom(kind) if atom(*kind).is_none()))
+/// Whether `item` sets a tag of the file that MP4 output holds.
+fn is_held_of_file(item: &Item) -> bool {
+    if stream_key(item).is_some() {
+        return false;
+    }
+    let name = match &item.value {
+        ItemValue::UserData { kind, .. } if kind.0 == *b"loci" => return true,
+        ItemValue::UserData { kind, .. }
+        | ItemValue::ListItem {
+            key: ListKey::Atom(kind),
+            ..
+        } => atom(*kind).map(|(name, _)| Cow::Borrowed(name)),
+        ItemValue::ListItem { key, .. } => match key {
+            ListKey::Key { name, .. }
+            | ListKey::Free {
+                name: Some(name), ..
+            } => Some(Cow::Owned(utf8(name).value)),
+            _ => None,
+        },
+    };
+    name.is_some_and(|name| coreav_isobmff_write::mp4_holds_tag(&name))
+}
+
+/// Whether each track has a name that was not read. MP4 output holds no other
+/// text of a track.
+fn track_tags_unread(meta: &Metadata) -> Vec<bool> {
+    let mut unread = vec![meta.over_bound; meta.tracks.len()];
+    for item in &meta.unread {
+        if matches!(stream_key(item), Some("name" | "title"))
+            && let Some(unread) = item.track.and_then(|track| unread.get_mut(track))
+        {
+            *unread = true;
+        }
+    }
+    unread
 }
 
 /// Sets the tags of one metadata item.
@@ -926,7 +1033,7 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
             }
             let value = match lang {
                 Some(code) if !mac_text(code) => utf8(text),
-                Some(_) => mac_roman(text),
+                Some(_) => mac_roman(text).into(),
                 None => utf8(text),
             };
             dict.set(name, value.clone());
@@ -962,7 +1069,7 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
                     None => {}
                 },
                 ListKey::Key { name, .. } => {
-                    let name = utf8(name);
+                    let name = dict.key(name);
                     if item.track.is_some() || name == "com.apple.quicktime.artwork" {
                         return;
                     }
@@ -975,7 +1082,8 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
                         return;
                     };
                     if !first.value.is_empty() {
-                        dict.set(&utf8(name), utf8(&first.value));
+                        let name = dict.key(name);
+                        dict.set(&name, utf8(&first.value));
                     }
                 }
             }
@@ -987,7 +1095,7 @@ fn item_tags(dict: &mut Dict, item: &Item, names_supported: &mut bool) {
 /// language, a NUL-terminated name, a role byte, then longitude, latitude
 /// and altitude in 16.16 fixed point. Printed as ISO 6709 latitude and
 /// longitude, the altitude when not 0, and the name after a slash.
-fn location(payload: &[u8]) -> Option<(u16, String)> {
+fn location(payload: &[u8]) -> Option<(u16, Text)> {
     let lang = match payload.get(4..6)? {
         &[a, b] => u16::from_be_bytes([a, b]),
         _ => return None,
@@ -1005,8 +1113,10 @@ fn location(payload: &[u8]) -> Option<(u16, String)> {
         value.push_str(&format!("{altitude:+.6}"));
     }
     value.push('/');
-    value.push_str(&String::from_utf8_lossy(name));
-    Some((lang, value))
+    let name = lossy(name);
+    value.push_str(&name.value);
+    let replaced = name.replaced;
+    Some((lang, Text { value, replaced }))
 }
 
 fn format_tags(meta: &Metadata, timecodes: &[Option<String>], names_supported: &mut bool) -> Dict {
@@ -1067,12 +1177,12 @@ fn quicktime(meta: &Metadata) -> bool {
 
 /// A handler name: QuickTime stores a counted string (a length byte equal
 /// to the rest of the field), ISO/IEC 14496-12 a null-terminated one.
-fn handler_name(raw: &[u8], quicktime: bool) -> Option<String> {
+fn handler_name(raw: &[u8], quicktime: bool) -> Option<Text> {
     let text = match raw.split_first() {
         Some((&len, tail)) if quicktime && usize::from(len) == tail.len() && len > 0 => tail,
         _ => c_str(raw),
     };
-    (!text.is_empty()).then(|| String::from_utf8_lossy(text).into_owned())
+    (!text.is_empty()).then(|| lossy(text))
 }
 
 /// A four-character code as `ffprobe` prints a vendor: printable bytes as
@@ -1100,7 +1210,7 @@ fn compressor(field: &[u8; 32]) -> Option<String> {
 
 fn stream_tags(
     track: &TrackMetadata,
-    handler: Option<String>,
+    handler: Option<Text>,
     timecode: Option<String>,
     quicktime: bool,
     items: &[(usize, &Item)],
@@ -1112,22 +1222,22 @@ fn stream_tags(
     for (_, item) in before {
         item_tags(&mut tags, item, names_supported);
     }
-    let mut push = |key: &str, value: String| tags.set(key, value);
+    let mut push = |key: &str, value: Text| tags.set(key, value);
     if let Some(time) = creation_time(track.media_created) {
-        push("creation_time", time);
+        push("creation_time", time.into());
     }
     if let Some(lang) = track.language.and_then(language) {
-        push("language", lang);
+        push("language", lang.into());
     }
     if let Some(name) = handler {
         push("handler_name", name);
     }
     if let Some(entry) = &track.sample_entry {
         if let Some(code) = entry.vendor.filter(|_| quicktime) {
-            push("vendor_id", vendor(code));
+            push("vendor_id", vendor(code).into());
         }
         if let Some(name) = entry.compressor_name.as_ref().and_then(compressor) {
-            push("encoder", name);
+            push("encoder", name.into());
         }
         if let Some(name) = entry
             .timecode
@@ -1136,7 +1246,7 @@ fn stream_tags(
             let (lang, text) = atom_text(&name.payload);
             let value = match lang {
                 Some(code) if !mac_text(code) => utf8(text),
-                _ => mac_roman(text),
+                _ => mac_roman(text).into(),
             };
             push("reel_name", value);
         }
@@ -1392,11 +1502,15 @@ fn chapters<S: Source>(
         .nero_chapters
         .iter()
         .flatten()
-        .map(|c| Listed {
-            den: NERO_DEN,
-            start: i64::try_from(c.start).unwrap_or(i64::MAX),
-            end: None,
-            title: utf8(&c.title),
+        .map(|c| {
+            let title = utf8(&c.title);
+            Listed {
+                den: NERO_DEN,
+                start: i64::try_from(c.start).unwrap_or(i64::MAX),
+                end: None,
+                title: title.value,
+                replaced: title.replaced,
+            }
         })
         .collect();
     let mut nero = meta.nero_chapters.iter().flatten();
@@ -1431,6 +1545,7 @@ fn chapters<S: Source>(
                             start,
                             end: Some(crate::time::rounded(c.end).unwrap_or(start)),
                             title: c.title.clone(),
+                            replaced: c.invalid_text,
                         };
                         let merged = (title_bytes - replaced).saturating_add(size(&one));
                         if !all_fit && merged > text_limits.max_title_bytes {
@@ -1479,6 +1594,8 @@ pub struct Listed {
     start: i64,
     end: Option<i64>,
     title: String,
+    /// Whether U+FFFD replaces anything in the title.
+    replaced: bool,
 }
 
 /// These chapters of a file with this start and duration in microseconds, those
@@ -1589,8 +1706,36 @@ mod tests {
             named(b"titl", "Other"),
         ];
         let items: Vec<_> = all.iter().enumerate().collect();
-        assert_eq!(track_name(&items).as_deref(), Some("\u{65e5}"));
-        assert_eq!(track_name(&items[2..]), None);
+        assert_eq!(
+            track_name(&items).map(|name| name.value).as_deref(),
+            Some("\u{65e5}")
+        );
+        assert!(track_name(&items[2..]).is_none());
+    }
+
+    #[test]
+    fn a_joined_text_counts_when_any_part_was_replaced() {
+        let data = |value: &[u8]| ItemData {
+            type_indicator: 1,
+            locale: 0,
+            value: value.to_vec(),
+            offset: 0,
+            adjacent: true,
+        };
+        for (values, joined, replaced) in [
+            ([&b"a"[..], b"b\xff"], "a;b\u{fffd}", true),
+            ([b"a\xff", b"b"], "a\u{fffd};b", true),
+            ([b"a", "\u{fffd}".as_bytes()], "a;\u{fffd}", false),
+        ] {
+            let text = joined_values(&values.map(data)).unwrap();
+            assert_eq!((text.value.as_str(), text.replaced), (joined, replaced));
+            let mut dict = Dict::default();
+            for value in values {
+                dict.join("artist", utf8(value));
+            }
+            assert_eq!(dict.entries, [("artist".to_owned(), joined.to_owned())]);
+            assert_eq!(dict.replaced.contains(joined), replaced, "{joined}");
+        }
     }
 
     #[test]
@@ -1599,6 +1744,7 @@ mod tests {
         for (payload, name) in [
             (&b"Caf\xc3\xa9"[..], Some("Caf\u{e9}")),
             (b"Caf\xe9 mix", Some("Caf\u{fffd} mix")),
+            ("Caf\u{fffd} mix".as_bytes(), Some("Caf\u{fffd} mix")),
             (b"\x8e", Some("\u{e9}")),
             (b"\0\x05\x55\xc4Caf\xc3\xa9", Some("Caf\u{e9}")),
             (b"\0\x04\0\0Caf\x8e", Some("Caf\u{e9}")),
@@ -1611,7 +1757,10 @@ mod tests {
                 track: Some(0),
                 value,
             };
-            assert_eq!(track_name(&[(0, &item)]).as_deref(), name, "{payload:?}");
+            let read = track_name(&[(0, &item)]);
+            let replaced = read.as_ref().is_some_and(|name| name.replaced);
+            assert_eq!(read.map(|name| name.value).as_deref(), name, "{payload:?}");
+            assert_eq!(replaced, payload == b"Caf\xe9 mix", "{payload:?}");
         }
     }
 

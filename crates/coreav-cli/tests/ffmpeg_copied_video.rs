@@ -245,23 +245,30 @@ impl Files {
 
 /// `file` with the tag `kind` as QuickTime text in its last track, whose media
 /// data comes before `moov`.
-fn track_text(mut file: Vec<u8>, kind: &[u8; 4], text: &str) -> Vec<u8> {
-    let bx = |kind: &[u8], body: &[u8]| {
-        let size = u32::try_from(8 + body.len()).unwrap().to_be_bytes();
-        [&size, kind, body].concat()
-    };
+fn track_text(file: Vec<u8>, kind: &[u8; 4], text: &str) -> Vec<u8> {
     let length = u16::try_from(text.len()).unwrap().to_be_bytes();
     let text = [&length[..], &[0x55, 0xC4], text.as_bytes()].concat();
-    let added = bx(b"udta", &bx(kind, &text));
+    let added = boxed(b"udta", &boxed(kind, &text));
+    in_last(file, &[b"moov", b"trak"], &added)
+}
+
+fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let size = u32::try_from(8 + body.len()).unwrap().to_be_bytes();
+    [&size, &kind[..], body].concat()
+}
+
+/// `file` with the box `added` at the end of the last of its boxes `parents`,
+/// each in the one before it.
+fn in_last(mut file: Vec<u8>, parents: &[&[u8; 4]], added: &[u8]) -> Vec<u8> {
     let mut end = 0;
-    for parent in [b"moov", b"trak"] {
-        let at = file.windows(4).rposition(|kind| kind == parent).unwrap() - 4;
+    for parent in parents {
+        let at = file.windows(4).rposition(|kind| kind == *parent).unwrap() - 4;
         let size = u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
         end = at + size as usize;
         let grown = size + u32::try_from(added.len()).unwrap();
         file[at..at + 4].copy_from_slice(&grown.to_be_bytes());
     }
-    file.splice(end..end, added);
+    file.splice(end..end, added.iter().copied());
     file
 }
 
@@ -978,17 +985,54 @@ fn copied_video_beside_encoded_audio_warns_of_tags_it_leaves_out() {
         assert_eq!(audio["tags"].get("name"), None, "{inputs:?}");
     }
     // A chapter title counts as well.
-    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=C \u{fffd}\n";
+    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=Caf~\n";
     std::fs::write(&tags, format!(";FFMETADATA1\n{chapter}")).unwrap();
     let output = files.path("changed.mp4");
     let mut args = vec!["-i", &source, "-i", &tags, "-map", "0"];
-    args.extend(["-map_chapters", "1", "-metadata:s:a", "title=A \u{fffd}"]);
-    args.extend(["-c", "copy", "-strict", "-2", &output]);
+    args.extend(["-map_chapters", "1", "-metadata:s:a", "title=My Caf~"]);
+    args.extend([
+        "-metadata:s:v",
+        "title=My other Caf~",
+        "-c",
+        "copy",
+        "-strict",
+        "-2",
+        &output,
+    ]);
     oracle(&args);
+    let mut bytes = std::fs::read(&output).unwrap();
+    while let Some(at) = bytes.windows(4).position(|text| text == b"Caf~") {
+        bytes[at + 3] = 0xe9;
+    }
+    std::fs::write(&output, bytes).unwrap();
     let result = files.native(&["changed.mp4"], &SHAPE, "out.mp4");
     let said = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{said}");
     assert!(said.contains("2 texts have the character U+FFFD"), "{said}");
+    // The character itself is UTF-8.
+    let output = files.path("literal.mp4");
+    let mut args = vec!["-i", &source, "-map", "0", "-metadata:s:a"];
+    args.extend(["title=A \u{fffd}", "-c", "copy", "-strict", "-2", &output]);
+    oracle(&args);
+    let result = files.native(&["literal.mp4"], &SHAPE, "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    assert!(result.stderr.is_empty(), "{result:?}");
+    // MP4 output has no place for Adobe's XMP, or for what another track says.
+    let plain = std::fs::read(&source).unwrap();
+    let xmp = boxed(b"udta", &boxed(b"XMP_", &vec![b' '; 3 << 19]));
+    std::fs::write(files.path("xmp.mp4"), in_last(plain, &[b"moov"], &xmp)).unwrap();
+    let name = format!(";FFMETADATA1\n[STREAM]\ntitle={}\n", "n".repeat(5 << 18));
+    std::fs::write(&tags, name).unwrap();
+    let output = files.path("picture.mp4");
+    let mut args = vec!["-i", &source, "-i", &tags, "-map", "0"];
+    args.extend(["-map_metadata:s:v", "1:s:0", "-c", "copy", "-strict", "-2"]);
+    args.push(&output);
+    oracle(&args);
+    for input in ["xmp.mp4", "picture.mp4"] {
+        let result = files.native(&[input], &["-vn", "-c:a", "aac"], "out.mp4");
+        assert!(result.status.success(), "{input}: {result:?}");
+        assert!(result.stderr.is_empty(), "{input}: {result:?}");
+    }
     // QuickTime text has its length and language before it.
     let named = std::fs::read(&source).unwrap();
     let named = track_text(named, b"name", "Caf\u{e9}");
@@ -1000,6 +1044,78 @@ fn copied_video_beside_encoded_audio_warns_of_tags_it_leaves_out() {
         let audio = listing.streams.last().unwrap();
         assert_eq!(audio["tags"]["name"], "Caf\u{e9}", "{options:?}");
     }
+}
+
+/// Tags that measure the source's sound are false for the new one.
+#[test]
+fn copied_video_beside_encoded_audio_drops_what_measures_the_old_sound() {
+    let files = Files::new("measured");
+    let measures = [
+        "iTunSMPB= 00000000 00000840 000001F4 0000000000083340",
+        "iTunSMPB-eng=1",
+        "BPS=123",
+        "BPS-eng=123",
+        "DURATION=00:01:12.345",
+        "DURATION-eng=00:01:12.345",
+        "NUMBER_OF_FRAMES=5",
+        "NUMBER_OF_FRAMES-eng=5",
+        "NUMBER_OF_BYTES=42",
+        "NUMBER_OF_BYTES-eng=42",
+        "_STATISTICS_WRITING_APP=Old",
+        "_STATISTICS_WRITING_APP-eng=Old",
+    ];
+    let mut tags = vec!["-movflags", "use_metadata_tags", "-metadata", "title=Film"];
+    tags.extend(["-metadata", "mood=Calm"]);
+    tags.extend(measures.iter().flat_map(|tag| ["-metadata", *tag]));
+    files.make("sound.mp4", "64x48", "48000", ["0", "0"], &tags);
+    tags.extend(["-metadata:s:a", "handler_name=Studio"]);
+    files.make("studio.mp4", "64x48", "48000", ["0", "0"], &tags);
+    for input in ["sound.mp4", "studio.mp4"] {
+        let read = files.listing(input);
+        let read = read.format["tags"].as_object().unwrap();
+        for tag in measures {
+            assert!(read.contains_key(tag.split_once('=').unwrap().0), "{tag}");
+        }
+        let result = files.native(&[input], &SHAPE, "out.mp4");
+        assert!(result.status.success(), "{input}: {result:?}");
+        assert!(result.stderr.is_empty(), "{input}: {result:?}");
+        let written = files.listing("out.mp4");
+        let written = written.format["tags"].as_object().unwrap();
+        for tag in measures {
+            let name = tag.split_once('=').unwrap().0;
+            assert!(!written.contains_key(name), "{input}: {name}");
+        }
+        assert_eq!(written["title"], "Film", "{input}");
+        assert_eq!(written["mood"], "Calm", "{input}");
+    }
+    // As iTunes writes them. What measures the copied video stays.
+    let item = |name: &str| {
+        let full = |kind, text: &str| boxed(kind, &[&[0; 4], text.as_bytes()].concat());
+        let data = boxed(b"data", b"\0\0\0\x01\0\0\0\x00123");
+        let mean = full(b"mean", "com.apple.iTunes");
+        boxed(b"----", &[mean, full(b"name", name), data].concat())
+    };
+    let tags = |names: &[&str]| {
+        let items: Vec<u8> = names.iter().flat_map(|name| item(name)).collect();
+        let handler = boxed(b"hdlr", b"\0\0\0\0\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+        let list = [vec![0; 4], handler, boxed(b"ilst", &items)].concat();
+        boxed(b"udta", &boxed(b"meta", &list))
+    };
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    let (source, output) = (files.path("plain.mp4"), files.path("late.mp4"));
+    let mut args = vec!["-i", &source, "-map", "0:a", "-map", "0:v"];
+    args.extend(["-c", "copy", "-strict", "-2", &output]);
+    oracle(&args);
+    let file = std::fs::read(output).unwrap();
+    let file = in_last(file, &[b"moov", b"trak"], &tags(&["iTunSMPB", "BPS-vid"]));
+    let file = in_last(file, &[b"moov"], &tags(&["iTunSMPB", "BPS", "MOOD"]));
+    std::fs::write(files.path("items.mp4"), file).unwrap();
+    let result = files.native(&["items.mp4"], &SHAPE, "out.mp4");
+    assert!(result.status.success(), "{result:?}");
+    let written = std::fs::read(files.path("out.mp4")).unwrap();
+    let count = |name: &[u8]| written.windows(name.len()).filter(|w| *w == name).count();
+    let found = [&b"iTunSMPB"[..], b"BPS", b"BPS-vid", b"MOOD"].map(count);
+    assert_eq!(found, [0, 1, 1, 1]);
 }
 
 #[test]

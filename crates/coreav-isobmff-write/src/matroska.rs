@@ -249,8 +249,8 @@ pub struct MatroskaRemuxSummary {
     /// How many of the tags of `MatroskaRemuxOptions::metadata` are left out
     /// because they do not fit `max_retained_bytes` of the output's limits.
     pub left_out_tags: usize,
-    /// Texts written with the character U+FFFD, which stands for bytes of the
-    /// source that are not UTF-8.
+    /// Texts written with the character U+FFFD in place of bytes of the source
+    /// that are not UTF-8.
     pub replaced_texts: usize,
     /// Bytes written to the output.
     pub bytes_written: u64,
@@ -931,7 +931,8 @@ fn remux<S: Source, R: Source, W: Write>(
         let encoder = names.encoder.filter(|_| plan.replaced.is_none());
         if let Some(encoder) = encoder.filter(|_| plan.media == Media::Video) {
             let name = item_list::set_compressor(&mut sample_entry, encoder);
-            replaced_texts += usize::from(item_list::is_replaced(name));
+            replaced_texts +=
+                usize::from(names.replaced_encoder && name.contains(char::REPLACEMENT_CHARACTER));
         }
         let header = TrackHeader {
             media: match (plan.media, replaced) {
