@@ -336,14 +336,15 @@ impl Muxer {
 
     /// Adds the track of these chapters after all others, for which 1,000
     /// ticks per second is the default, unless it does not fit the limits.
-    /// Returns its samples, the first bytes to write after the head.
-    pub fn add_chapters(&mut self, chapters: &Chapters) -> Result<Vec<u8>, Error> {
+    /// Returns its samples, the first bytes to write after the head, and how
+    /// many of its titles have the character U+FFFD.
+    pub fn add_chapters(&mut self, chapters: &Chapters) -> Result<(Vec<u8>, usize), Error> {
         let timescale = self.movie.timescale;
         self.one_chunk = true;
         let track = ChapterTrack::add_that_fits(chapters, self, 1_000, timescale);
         self.one_chunk = false;
         let track = track?;
-        Ok(track.map_or(Vec::new(), |track| track.data))
+        Ok(track.map_or((Vec::new(), 0), |track| (track.data, track.replaced_titles)))
     }
 
     /// Sets the file type box of an MP4 with the tracks added so far: major
@@ -2158,8 +2159,9 @@ mod tests {
             start_ns: 0,
             end_ns: 1_000_000_000,
             title: Some("one".to_owned()),
+            replaced: false,
         };
-        let data = muxer
+        let (data, _) = muxer
             .add_chapters(&[chapter].into_iter().collect())
             .unwrap();
         assert!(data.is_empty());

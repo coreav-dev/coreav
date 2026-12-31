@@ -37,7 +37,7 @@ use coreav_isobmff::{
     Packets, Parsed, Rational, SliceSource, Source, Track, TrackKind, metadata, multiplied,
     parse_box_header, probe,
 };
-use coreav_mkv::write::describes_extent;
+use coreav_mkv::write::{describes_extent, describes_sound};
 use std::collections::BTreeSet;
 use std::io::Write;
 
@@ -105,6 +105,7 @@ pub fn remux_mp4<S: Source, W: Write>(
         options,
         &origins,
         None,
+        false,
         none,
         out,
     )
@@ -148,6 +149,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
 ) -> Result<RemuxSummary, ExtractError> {
     let origins = options.origins.clone();
     let movie_timescale = options.movie_timescale;
+    let encoded_sound = options.encoded_sound;
     let options = RemuxOptions {
         timecodes: options.timecodes.clone(),
         chapters: options.chapters.clone(),
@@ -172,6 +174,7 @@ pub fn remux_mp4_inputs_with_options<S: Source, W: Write>(
         &options,
         &origins,
         movie_timescale,
+        encoded_sound,
         none,
         out,
     )
@@ -251,6 +254,7 @@ pub fn remux_mp4_replacing<S: Source, R: Source, W: Write>(
         options,
         &origins,
         None,
+        false,
         replacements,
         out,
     )
@@ -265,7 +269,7 @@ enum Replaced {
 
 /// The full-file remux, with or without replaced streams. `origins` are
 /// the sources' origins ([`RemuxOptions::origin`]), in input order, and
-/// `movie_timescale` is [`RemuxInputsOptions::movie_timescale`].
+/// `movie_timescale` and `encoded_sound` are those of [`RemuxInputsOptions`].
 #[allow(clippy::too_many_arguments)]
 fn remux<S: Source, R: Source, W: Write>(
     inputs: Vec<S>,
@@ -275,6 +279,7 @@ fn remux<S: Source, R: Source, W: Write>(
     options: &RemuxOptions,
     origins: &[Rational],
     movie_timescale: Option<u32>,
+    encoded_sound: bool,
     replacements: Replacements<'_, R>,
     mut out: W,
 ) -> Result<RemuxSummary, ExtractError> {
@@ -949,10 +954,16 @@ fn remux<S: Source, R: Source, W: Write>(
     let mut described = file.boxes;
     // Apple's gapless item describes the packets of the first input. Readers
     // would cut any other audio by it, beside its own edit list.
-    let gapless = kept
-        .iter()
-        .filter(|k| k.track.kind == TrackKind::Audio)
-        .all(|k| k.input == 0 && k.replaced.is_none());
+    let mut sounds = kept.iter().filter(|k| k.track.kind == TrackKind::Audio);
+    let encoded_sound =
+        encoded_sound || sounds.clone().any(|k| k.replaced == Some(Replaced::Audio));
+    let false_tags = if encoded_sound {
+        FalseTags::Extent
+    } else if sounds.any(|k| k.input != 0 || k.replaced.is_some()) {
+        FalseTags::Gapless
+    } else {
+        FalseTags::None
+    };
     for (index, k) in kept.iter_mut().enumerate() {
         retained.report = k.input == 0;
         let source = if k.input == 0 {
@@ -981,7 +992,11 @@ fn remux<S: Source, R: Source, W: Write>(
                 &k.trak.tags,
                 Exclude::Values {
                     values: &BTreeSet::new(),
-                    gapless: !matches!(k.replaced, Some(Replaced::Audio)),
+                    false_tags: match k.replaced {
+                        Some(Replaced::Audio) => FalseTags::Extent,
+                        _ if encoded_sound => FalseTags::Gapless,
+                        _ => FalseTags::None,
+                    },
                 },
                 &mut *source,
                 &mut retained,
@@ -1045,7 +1060,7 @@ fn remux<S: Source, R: Source, W: Write>(
             &file.tags,
             Exclude::Values {
                 values: &left_out.collect(),
-                gapless,
+                false_tags,
             },
             &mut source,
             &mut retained,
@@ -1119,6 +1134,7 @@ fn remux<S: Source, R: Source, W: Write>(
     let clock = chapters::clock(kept.iter().map(|k| k.track.timescale));
     let chapters =
         ChapterTrack::add_that_fits(&options.chapters, &mut muxer, clock, movie_timescale)?;
+    let replaced_titles = chapters.as_ref().map_or(0, |track| track.replaced_titles);
     let first_timecode = muxer.track_count();
     let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
@@ -1274,6 +1290,7 @@ fn remux<S: Source, R: Source, W: Write>(
         dropped_boxes,
         dropped_boxes_not_listed: not_listed,
         uncopied_metadata,
+        replaced_titles,
         cleared,
         source_moov_first: file.moov_first,
         bytes_written: head.total(),
@@ -1653,15 +1670,27 @@ impl Retained {
     }
 }
 
+/// Which items a remux leaves out as they are false for its sound.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FalseTags {
+    None,
+    /// Every `iTunSMPB` item ([`describes_sound`]), which counts the samples of
+    /// other sound.
+    Gapless,
+    /// Those that measure the source ([`describes_extent`]), for sound that
+    /// was encoded.
+    Extent,
+}
+
 /// Which item list entries [`tags_without`] leaves out.
 #[derive(Clone, Copy)]
 pub(crate) enum Exclude<'a> {
     /// The `data` values that start at the offsets `values` (the cover
     /// pictures of streams a remux does not carry), each of which must be
-    /// found, and without `gapless` every `iTunSMPB` item.
+    /// found, and the `false_tags`.
     Values {
         values: &'a BTreeSet<u64>,
-        gapless: bool,
+        false_tags: FalseTags,
     },
     /// Every cover entry ([`metadata::is_cover_entry`]: `covr`, or keyed
     /// artwork), whole, and the item box that starts at `item`. A `meta`
@@ -1747,8 +1776,10 @@ pub(crate) fn tags_without<S: Source>(
             let at = header.payload_offset();
             let inside = |offset: &u64| at < *offset && *offset < header.end();
             let edited = match exclude {
-                Exclude::Values { values, gapless }
-                    if gapless && !marked && values.range(at..header.end()).next().is_none() =>
+                Exclude::Values { values, false_tags }
+                    if false_tags == FalseTags::None
+                        && !marked
+                        && values.range(at..header.end()).next().is_none() =>
                 {
                     Edited::Same
                 }
@@ -2004,16 +2035,21 @@ fn without_covers(
         pos = end;
     }
     let extraction = !matches!(exclude, Exclude::Values { .. });
+    let by_name = match exclude {
+        Exclude::Values { false_tags, .. } => false_tags != FalseTags::None,
+        _ => true,
+    };
     let meta_keys = match children.iter().find(|(c, _)| c.kind.0 == *b"keys") {
-        Some((child, bytes)) if extraction && level == Level::Meta => {
+        Some((child, bytes)) if by_name && level == Level::Meta => {
             let body = bytes
                 .get(usize::from(child.header_len)..)
                 .ok_or_else(overflow)?;
-            // Without every key, a keyed cover could not be told apart.
-            let Some(keys) = covers::listed_keys(body) else {
-                return Ok(Edited::Removed(BoxDropReason::NotCarried));
-            };
-            keys
+            match covers::listed_keys(body) {
+                Some(keys) => keys,
+                // Without every key, a keyed cover could not be told apart.
+                None if extraction => return Ok(Edited::Removed(BoxDropReason::NotCarried)),
+                None => Vec::new(),
+            }
         }
         _ => Vec::new(),
     };
@@ -2036,12 +2072,18 @@ fn without_covers(
             Exclude::Cut if !level.holds_for_a_part(child.kind) => {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
-            Exclude::Values { gapless: false, .. }
-                if level == Level::List && is_gapless_item(&child, bytes) =>
+            Exclude::Values { false_tags, .. }
+                if match false_tags {
+                    FalseTags::None => false,
+                    FalseTags::Gapless => is_named(level, &child, bytes, keys, describes_sound),
+                    FalseTags::Extent => is_named(level, &child, bytes, keys, describes_extent),
+                } =>
             {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
-            Exclude::Cut if cover_item() || measures_source(level, &child, bytes, keys) => {
+            Exclude::Cut
+                if cover_item() || is_named(level, &child, bytes, keys, describes_extent) =>
+            {
                 Edited::Removed(BoxDropReason::NotCarried)
             }
             Exclude::Extraction { item, .. }
@@ -2135,21 +2177,21 @@ fn without_covers(
     Ok(Edited::Changed(out))
 }
 
-/// Whether the item list entry `item`, stored in `bytes`, is a free-form
-/// item with the name `iTunSMPB`, whatever its value.
-fn is_gapless_item(item: &BoxHeader, bytes: &[u8]) -> bool {
-    is_free_form(item, bytes, |name| name == b"iTunSMPB")
-}
-
-/// Whether the item list entry `item`, stored in `bytes`, has a name, its own
-/// or its key's in `keys`, that [`describes_extent`] knows.
-fn measures_source(level: Level, item: &BoxHeader, bytes: &[u8], keys: &[(FourCc, &[u8])]) -> bool {
+/// Whether `item`, stored in `bytes`, is an item list entry with a name, its
+/// own or its key's in `keys`, that `wanted` takes.
+fn is_named(
+    level: Level,
+    item: &BoxHeader,
+    bytes: &[u8],
+    keys: &[(FourCc, &[u8])],
+    wanted: fn(&[u8]) -> bool,
+) -> bool {
     if level != Level::List {
         return false;
     }
     match metadata::keyed(item.kind, keys) {
-        Some((_, name)) => describes_extent(name),
-        None => is_free_form(item, bytes, describes_extent),
+        Some((_, name)) => wanted(name),
+        None => is_free_form(item, bytes, wanted),
     }
 }
 

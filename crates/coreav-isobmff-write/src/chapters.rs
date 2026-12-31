@@ -2,7 +2,6 @@
 //! text sample per chapter, written from the text media of the QuickTime File
 //! Format, which the other tracks name with a `chap` reference.
 
-use crate::item_list::is_replaced;
 use crate::m4a::remove_chapters;
 use crate::moov::{Media, TrackBox, TrackFlags, overflow};
 use crate::mux::{Edit, Muxer, RawBox, Sample, TrackHeader, TrackMedia};
@@ -41,6 +40,7 @@ pub fn chapters_within(
         start_ns: c.start_ns.saturating_sub(from),
         end_ns: c.end_ns.min(to).saturating_sub(from),
         title: c.title.clone(),
+        replaced: c.replaced,
     });
     moved.collect()
 }
@@ -127,7 +127,7 @@ pub(crate) struct ChapterTrack {
     pub(crate) data: Vec<u8>,
     /// In ticks of the movie.
     pub(crate) duration: u64,
-    /// How many titles have the character U+FFFD.
+    /// How many titles replace bytes of the source that are not UTF-8.
     pub(crate) replaced_titles: usize,
 }
 
@@ -184,10 +184,11 @@ impl ChapterTrack {
         }
         let (mut samples, mut data, mut at) = (Vec::new(), Vec::new(), 0);
         let mut replaced_titles = 0;
-        for ((_, title), end) in titled.iter().zip(&ends) {
+        for ((chapter, title), end) in titled.iter().zip(&ends) {
             let end = ticks(*end, timescale)?;
             let title = cut_title(title, usize::from(u16::MAX));
-            replaced_titles += usize::from(is_replaced(title));
+            replaced_titles +=
+                usize::from(chapter.replaced && title.contains(char::REPLACEMENT_CHARACTER));
             let length = u16::try_from(title.len()).map_err(|_| overflow())?;
             data.extend(length.to_be_bytes());
             data.extend(title.as_bytes());

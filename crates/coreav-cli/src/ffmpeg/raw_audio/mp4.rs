@@ -29,6 +29,15 @@ pub(super) fn write(
         )
     })?;
     let bytes = u64::from(frames) * 2;
+    let (tags, language) = &plan.mp4_tags;
+    let mut boxes = tags.movie.clone();
+    if boxes.is_empty() {
+        boxes.push(encoder_metadata());
+    }
+    boxes.push(RawBox {
+        kind: FourCc(*b"free"),
+        payload: Vec::new(),
+    });
     let mut muxer = Muxer::new(
         FileType {
             major: FourCc(*b"isom"),
@@ -38,13 +47,7 @@ pub(super) fn write(
         MovieHeader {
             timescale: 48_000,
             creation_time: 0,
-            boxes: vec![
-                encoder_metadata(),
-                RawBox {
-                    kind: FourCc(*b"free"),
-                    payload: Vec::new(),
-                },
-            ],
+            boxes,
         },
         &Limits::default(),
     )
@@ -57,7 +60,7 @@ pub(super) fn write(
         .add_track(TrackHeader {
             media: TrackMedia::Audio { volume: 0x0100 },
             timescale: 48_000,
-            language: *b"und",
+            language: *language,
             creation_time: 0,
             media_creation_time: 0,
             flags: 3,
@@ -72,9 +75,14 @@ pub(super) fn write(
             media_duration: None,
             sample_entry: entry,
             sample_table_boxes: Vec::new(),
-            boxes: Vec::new(),
+            boxes: tags.track.clone(),
         })
         .map_err(WriteFailure::from)?;
+    if let Some(name) = &tags.handler {
+        muxer
+            .set_handler_name(track, name.clone())
+            .map_err(WriteFailure::from)?;
+    }
     for _ in 0..frames {
         muxer
             .push_sample(
@@ -108,6 +116,8 @@ pub(super) fn write(
                 "PCM in MP4 changed between preflight and execution",
             )));
         }
+        command.replaced_texts.set(tags.replaced_texts);
+        super::super::warn_of_missing_tags(command, plan.mp4_tags_unread, tags.left_out);
         Ok(serde_json::Value::Null)
     })
     .map_err(Stop::Failed)

@@ -6,6 +6,8 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::sync::LazyLock;
 
+use crate::audio::SourceTags;
+
 /// Samples at 48 kHz after which a page ends, as the pinned FFmpeg ends it:
 /// one second.
 const PAGE_SAMPLES: u64 = 48_000;
@@ -58,25 +60,28 @@ pub(crate) fn mapping(channels: u8) -> Vec<u8> {
 
 /// The comment header (RFC 7845 section 5.2) with `encoder` as its tag of
 /// that name and the source's tags as the pinned FFmpeg carries them: the stream's before the file's, a name given
-/// twice taken once, and four names in their Vorbis comment spelling.
-pub(crate) fn tags(
-    encoder: &str,
-    stream: &[(String, String)],
-    file: &[(String, String)],
-) -> Result<Vec<u8>> {
+/// twice taken once, and four names in their Vorbis comment spelling. With it,
+/// how many of the comments are [`SourceTags::replaced`].
+pub(crate) fn tags(encoder: &str, source: SourceTags<'_>) -> Result<(Vec<u8>, usize)> {
     const VENDOR: &[u8] = b"CoreAV";
-    let mut file: Vec<_> = file.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let mut file: Vec<_> = source
+        .file
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
     for own in ["creation_time", "encoder"] {
         if let Some(at) = file.iter().position(|(k, _)| k.eq_ignore_ascii_case(own)) {
             file.swap_remove(at);
         }
     }
     let mut seen = HashSet::new();
+    let mut replaced = 0;
     let comments: Vec<String> = std::iter::once(("encoder", encoder))
-        .chain(stream.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .chain(source.stream.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .chain(file)
         .filter(|(key, _)| seen.insert(key.to_ascii_lowercase()))
         .map(|(key, value)| {
+            replaced += usize::from(source.is_replaced(key, value));
             let name = match key.to_ascii_lowercase().as_str() {
                 "album_artist" => "ALBUMARTIST",
                 "track" => "TRACKNUMBER",
@@ -102,7 +107,7 @@ pub(crate) fn tags(
         out.extend_from_slice(&(comment.len() as u32).to_le_bytes());
         out.extend_from_slice(comment.as_bytes());
     }
-    Ok(out)
+    Ok((out, replaced))
 }
 
 /// One logical stream's pages, written as they fill.
@@ -365,20 +370,24 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect()
         };
-        let header = tags(
+        let (header, replaced) = tags(
             "CoreAV libopus",
-            &pairs(&[("title", "a"), ("ENCODER", "x"), ("creation_time", "t")]),
-            &pairs(&[
-                ("creation_time", "u"),
-                ("TITLE", "b"),
-                ("track", "1/2"),
-                ("Album_Artist", "c"),
-                ("encoder", "y"),
-                ("disc", "3"),
-                ("COMMENT", "d=e"),
-            ]),
+            SourceTags {
+                stream: &pairs(&[("title", "a"), ("ENCODER", "x"), ("creation_time", "t")]),
+                file: &pairs(&[
+                    ("creation_time", "u"),
+                    ("TITLE", "b"),
+                    ("track", "1/2"),
+                    ("Album_Artist", "c"),
+                    ("encoder", "y"),
+                    ("disc", "3"),
+                    ("COMMENT", "d=e"),
+                ]),
+                replaced: &Default::default(),
+            },
         )
         .unwrap();
+        assert_eq!(replaced, 0);
         let mut rest = header.strip_prefix(b"OpusTags").unwrap();
         let word = |rest: &mut &[u8]| {
             let (n, after) = rest.split_at(4);

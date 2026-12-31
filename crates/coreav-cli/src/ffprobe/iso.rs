@@ -484,6 +484,12 @@ pub(super) fn probe<S: Source>(
     let meta = super::iso_meta::read(movie, &mut *source, limits)?;
     report.iso_names_supported = Some(meta.names_supported);
     report.tags_incomplete = !meta.tags_complete;
+    report.iso_track_names.clone_from(&meta.track_names);
+    report.iso_tags_unread = meta.tags_unread;
+    report.replaced_texts.clone_from(&meta.replaced_texts);
+    report
+        .iso_track_tags_unread
+        .clone_from(&meta.track_tags_unread);
     report.chapters_incomplete = meta.chapters_incomplete;
     report.chapters_converted = meta.chapters_converted;
     // `ffprobe` reads an edit's duration as signed and does not open a file

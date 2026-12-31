@@ -71,6 +71,7 @@ fn copied_times(
     track: &[(&str, &str)],
 ) -> coreav_mkv::Segment {
     let metadata = SourceMetadata {
+        replaced_texts: Default::default(),
         tags: owned(file),
         streams: vec![SourceStream {
             tags: owned(track),
@@ -521,6 +522,7 @@ fn an_encode_leaves_out_names_that_its_reader_does_not_take() {
     for (length, left_out) in [(limit - 2048, 0), (limit, 2)] {
         let title = [("title".to_owned(), "t".repeat(length))];
         let metadata = SourceMetadata {
+            replaced_texts: Default::default(),
             tags: title.to_vec(),
             streams: vec![SourceStream {
                 tags: title.to_vec(),
@@ -541,6 +543,7 @@ fn an_encode_leaves_out_names_that_its_reader_does_not_take() {
 #[test]
 fn a_replaced_track_keeps_its_tags_and_names_its_own_encoder() {
     let metadata = SourceMetadata {
+        replaced_texts: Default::default(),
         tags: owned(&[("title", "T"), ("iTunSMPB", "0")]),
         streams: vec![SourceStream {
             tags: owned(&[
@@ -1327,6 +1330,7 @@ fn a_copy_into_webm_leaves_out_what_webm_has_no_element_for() {
         ..SourceChapter::default()
     };
     let metadata = SourceMetadata {
+        replaced_texts: Default::default(),
         tags: owned(&[("album", "A")]),
         streams: vec![SourceStream {
             flags: Flags {

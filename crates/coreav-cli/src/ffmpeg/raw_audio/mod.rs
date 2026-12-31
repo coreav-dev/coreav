@@ -59,6 +59,11 @@ pub struct Plan {
     output_rate: u32,
     output_format: SampleFormat,
     wav_metadata: bool,
+    /// What MP4 output of the sound alone keeps of the source's tags, and the
+    /// language of its track.
+    mp4_tags: (coreav_isobmff_write::AudioTags, [u8; 3]),
+    /// Whether the source may have more such tags, which were not read.
+    mp4_tags_unread: bool,
 }
 
 #[cfg(feature = "transcode")]
@@ -271,7 +276,7 @@ fn admit(
             || !report.chapters.is_empty()
             || super::has_disposition(report, stream)
             || command.map_metadata == MapMetadata::Default
-                && super::audio::has_unpreserved_metadata(report, stream))
+                && super::audio::cut_handler_name(report, stream))
     {
         return Err(Refusal::not_native(
             "PCM in MP4 requires a regular output, unchanged mono 48 kHz audio and supported metadata",
@@ -405,6 +410,17 @@ fn admit(
         wav_metadata: report.chapters.is_empty()
             && (command.map_metadata != MapMetadata::Default
                 || !super::pcm::has_unpreserved_format_metadata(report)),
+        mp4_tags_unread: command.map_metadata == MapMetadata::Default
+            && super::audio::tags_unread(report, index),
+        mp4_tags: if command.muxer == Muxer::Mp4
+            && !beside_video
+            && command.map_metadata == MapMetadata::Default
+        {
+            let room = coreav_isobmff::Limits::default().max_retained_bytes;
+            super::audio::mp4_tags(report, index, &report.format_tags, room)
+        } else {
+            (Default::default(), *b"und")
+        },
     })
 }
 

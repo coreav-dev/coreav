@@ -11,7 +11,7 @@ use crate::packets::Packet;
 use crate::planning;
 use crate::reader::{Children, Counter, read_data, read_header};
 use crate::track::{Allowlist, Codec, DroppedTrack, Encoding, Track, parse_track_entry};
-use crate::{Error, Limits, Source};
+use crate::{Error, Limits, ReplacedTexts, Source};
 use coreav_isobmff::{FourCc, PlanningBudget, Profile, Rational};
 
 /// The `DocType` of the EBML header.
@@ -101,6 +101,8 @@ pub struct Segment {
     /// `Info`, which holds the title, was read only because
     /// `max_large_tag_bytes` had room for it.
     pub large_info: bool,
+    /// The texts here whose bytes are not all UTF-8.
+    pub replaced_texts: ReplacedTexts,
     /// Recoverable problems in the segment.
     pub warnings: Vec<Warning>,
     /// Where the segment's elements end: the declared end, or the end of the
@@ -903,15 +905,9 @@ impl<S: Source> Walk<'_, S> {
                     info.duration = Some(ebml::float(d, &c)?).filter(|v| v.is_finite() && *v > 0.0);
                 }
                 ids::DATE_UTC if d.len() == 8 => info.date_utc = Some(ebml::int(d, &c)?),
-                ids::TITLE => {
-                    info.title = Some(planning::string(self.planning.as_ref(), d, c.offset)?)
-                }
-                ids::MUXING_APP => {
-                    info.muxing_app = Some(planning::string(self.planning.as_ref(), d, c.offset)?)
-                }
-                ids::WRITING_APP => {
-                    info.writing_app = Some(planning::string(self.planning.as_ref(), d, c.offset)?)
-                }
+                ids::TITLE => info.title = Some(self.counter.text(d, c.offset)?),
+                ids::MUXING_APP => info.muxing_app = Some(self.counter.text(d, c.offset)?),
+                ids::WRITING_APP => info.writing_app = Some(self.counter.text(d, c.offset)?),
                 _ => {}
             }
         }
@@ -936,7 +932,7 @@ impl<S: Source> Walk<'_, S> {
 
     fn retain_string(&mut self, data: &[u8], h: &ElementHeader) -> Result<String, Error> {
         self.retain(data.len(), h.offset)?;
-        planning::string(self.planning.as_ref(), data, h.offset)
+        self.counter.text(data, h.offset)
     }
 
     /// Visits the children of a known-sized master element through the
@@ -1043,7 +1039,7 @@ impl<S: Source> Walk<'_, S> {
             &counter,
             &mut retained,
         );
-        self.counter.add(&counter);
+        self.counter.add(counter);
         let Ok(value) = value else {
             return Ok(None);
         };
@@ -1258,6 +1254,7 @@ impl<S: Source> Walk<'_, S> {
             metadata_complete: self.metadata && !found.metadata_omitted,
             large_tag_bytes: self.large_tags,
             large_info: info.large,
+            replaced_texts: self.counter.replaced(),
             warnings: self.warnings,
             end: self.end,
             max_size_len: self.max_size_len,

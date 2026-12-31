@@ -459,7 +459,7 @@ pub(crate) mod tests {
                 },
                 Exclude::Values {
                     values: &offsets,
-                    gapless: false,
+                    false_tags: crate::remux::FalseTags::Gapless,
                 },
             ] {
                 STEPS.set(0);

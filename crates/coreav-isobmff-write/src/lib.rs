@@ -62,13 +62,13 @@ pub mod ts_output;
 
 pub use chapters::chapters_within;
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range};
-pub use item_list::SourceTags;
+pub use item_list::{AudioTags, SourceTags, mp4_holds_tag};
 pub use join::join_mp4;
 pub use m4a::{KeptCovers, extract_audio, extract_audio_from};
 pub use matroska::{
     DroppedAdditions, MAX_LISTED_ADDITIONS, MatroskaDroppedTrack, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, MatroskaRemuxTrack, check_matroska_aac_copy,
-    remux_matroska, remux_matroska_compatible, remux_matroska_replacing,
+    language as mp4_language, remux_matroska, remux_matroska_compatible, remux_matroska_replacing,
 };
 pub use remux::{
     remux_mp4, remux_mp4_inputs, remux_mp4_inputs_with_options, remux_mp4_replacing, sanitize_mp4,
@@ -410,6 +410,8 @@ pub struct Chapter {
     /// The title, which can be empty. What does not fit 65,535 bytes is cut
     /// off. The track has only chapters with a title, a Nero list all.
     pub title: Option<String>,
+    /// Whether the character U+FFFD replaces bytes of the source in the title.
+    pub replaced: bool,
 }
 
 /// A timecode track to write for one video stream.
@@ -458,6 +460,9 @@ pub struct RemuxInputsOptions {
     /// need a multiple of it. One above 2^31 - 1, which FFmpeg reads as
     /// negative, is refused when this is set or the inputs' clocks differ.
     pub movie_timescale: Option<u32>,
+    /// Whether the sound was encoded from input zero's: the tags that measure
+    /// that sound or count its samples are then left out.
+    pub encoded_sound: bool,
 }
 
 /// The most source files accepted by [`remux_mp4_inputs`].
@@ -682,6 +687,8 @@ pub struct RemuxSummary {
     /// Where the movie's `udta` and `meta` boxes that are too large to copy
     /// are in the source, with every cover picture in them.
     pub uncopied_metadata: Vec<core::ops::Range<u64>>,
+    /// How many of the chapter titles in the output are [`Chapter::replaced`].
+    pub replaced_titles: usize,
     /// Header fields that sanitization cleared, in source order.
     pub cleared: Vec<Cleared>,
     /// Whether the source's movie box already came before its media data.

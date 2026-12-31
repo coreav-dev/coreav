@@ -3535,7 +3535,9 @@ fn ffmpeg_audio_only_refuses_unpreserved_source_properties() {
         command.args(["-nostdin", "-v", "error", "-i"]).arg(&clean);
         match name {
             "handler.mp4" => {
-                command.args(["-metadata:s:a", "handler_name=Dialogue"]);
+                // The reader cuts it at 256 bytes.
+                command.arg("-metadata:s:a");
+                command.arg(format!("handler_name={}", "n".repeat(257)));
             }
             _ => {
                 command.args(["-disposition:a", "forced"]);

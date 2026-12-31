@@ -31,6 +31,7 @@ use coreav_isobmff_write::mkv_output::SourceChapter;
 use coreav_isobmff_write::mux::{
     RawBox, audio_sample_entry, esds, mpeg_audio_esds, pcm_s16_sample_entry,
 };
+use coreav_mkv::ReplacedTexts;
 pub use coreav_worker::opus::{Application, Bandwidth, Vbr};
 use coreav_worker::opus::{
     FRAME_SAMPLES, MAX_PRE_SKIP, MIN_BITRATE, PacketReader, ReadError, Settings, max_bitrate,
@@ -313,6 +314,32 @@ pub struct EncoderInput {
     pub open_files: Option<u64>,
 }
 
+/// What an MP4 file says about the source of its one encoded stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Mp4Tags {
+    /// The tags to write.
+    pub tags: coreav_isobmff_write::AudioTags,
+    /// The track's ISO 639-2/T code.
+    pub language: [u8; 3],
+}
+
+/// The tags of the source for an output of its one encoded stream.
+#[derive(Clone, Copy, Debug)]
+pub struct SourceTags<'a> {
+    /// Those of the stream.
+    pub stream: &'a [(String, String)],
+    /// Those of the file.
+    pub file: &'a [(String, String)],
+    /// Which texts of the source replace bytes that are not UTF-8.
+    pub replaced: &'a ReplacedTexts,
+}
+
+impl SourceTags<'_> {
+    pub(crate) fn is_replaced(&self, name: &str, value: &str) -> bool {
+        self.replaced.contains(name) || self.replaced.contains(value)
+    }
+}
+
 /// The checked encoded audio, ready for a container writer.
 pub struct EncodedAudio {
     pub(crate) summary: AudioSummary,
@@ -473,26 +500,40 @@ impl EncodedAudio {
     }
 
     /// Writes ID3v2.4 metadata, a gapless Xing/Info frame and the checked
-    /// Layer III frames. Discard the output if writing fails.
+    /// Layer III frames. Returns how many tags are [`SourceTags::replaced`].
+    /// Discard the output if writing fails.
     pub fn write_mp3<W: Write + ?Sized>(
         &self,
-        tags: &[(String, String)],
+        tags: SourceTags<'_>,
         chapters: &[SourceChapter],
         limit: impl Into<TimeLimit>,
         out: &mut W,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let limit = limit.into();
         let Description::Mp3(info) = &self.description else {
             return Err(Error::Unsupported("non-MP3 audio in MP3 output".into()));
         };
         let sizes: Vec<_> = self.samples.iter().map(|sample| sample.size).collect();
         let metadata =
-            mp3::metadata(info, tags, chapters).map_err(|e| encoder_error(e.to_string()))?;
+            mp3::metadata(info, tags.file, chapters).map_err(|e| encoder_error(e.to_string()))?;
+        let chaptered = chapters.iter().flat_map(|chapter| {
+            let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
+            chapter.tags.iter().chain(shared)
+        });
+        let kept = tags
+            .file
+            .iter()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("encoder"));
+        let replaced = kept.chain(chaptered);
+        let replaced = replaced
+            .filter(|(name, value)| tags.is_replaced(name, value))
+            .count();
         let frame = mp3::info_frame(info, &sizes).map_err(|e| encoder_error(e.to_string()))?;
         out.write_all(&metadata)
             .and_then(|()| out.write_all(&frame))
             .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))?;
-        self.write_packets(&limit, out)
+        self.write_packets(&limit, out)?;
+        Ok(replaced)
     }
 
     /// Writes this checked Opus stream alone as Ogg (RFC 7845), with the
@@ -501,15 +542,14 @@ impl EncodedAudio {
     /// at the last submitted sample. Encode for it with [`Gaps::Fill`],
     /// since a page's position can only grow by the samples of its packets
     /// (RFC 7845 section 4.1), and
-    /// [`Timing::two_packets_if_late`]. A partial output must be discarded if
-    /// writing fails.
+    /// [`Timing::two_packets_if_late`]. Returns how many comments are
+    /// [`SourceTags::replaced`]. A partial output must be discarded if writing fails.
     pub fn write_ogg<W: Write + ?Sized>(
         &self,
-        stream_tags: &[(String, String)],
-        file_tags: &[(String, String)],
+        tags: SourceTags<'_>,
         limit: impl Into<TimeLimit>,
         out: &mut W,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let limit = limit.into();
         if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in Ogg output".into()));
@@ -525,8 +565,8 @@ impl EncodedAudio {
             self.summary.pre_skip,
             self.input_rate,
         );
-        let tags = ogg::tags(&self.encoder_tag(), stream_tags, file_tags)
-            .map_err(|e| Error::Unsupported(e.to_string()))?;
+        let (tags, replaced) =
+            ogg::tags(&self.encoder_tag(), tags).map_err(|e| Error::Unsupported(e.to_string()))?;
         let mut pages = ogg::Pages::new(out, self.start, &head, &tags).map_err(failed)?;
         let mut granule = self.start;
         let mut left = self.samples.len();
@@ -534,27 +574,32 @@ impl EncodedAudio {
             left = left.saturating_sub(1);
             granule = granule.saturating_add(u64::from(sample.duration)).min(end);
             pages.packet(packet, granule, left == 0).map_err(failed)
-        })
+        })?;
+        Ok(replaced)
     }
 
     /// Writes this checked stream alone as MP4 or M4A, without opening
     /// the source again. `file_type` selects the brands. The edit list
     /// presents exactly the submitted samples after any leading silence.
     /// `chapters`, on the output's timeline, become a track of their own.
-    /// A partial output must be discarded if writing fails.
+    /// Returns how many texts replace bytes of the source. A partial output
+    /// must be discarded if writing fails.
     pub fn write_mp4<W: Write + ?Sized>(
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
         chapters: Vec<coreav_isobmff_write::Chapter>,
+        tags: Mp4Tags,
         limits: &coreav_isobmff::Limits,
         limit: impl Into<TimeLimit>,
         out: &mut W,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let limit = limit.into();
         let chapters = coreav_isobmff_write::Chapters::beside(chapters, [self.timescale]);
-        let (clock, language) = (self.timescale, *b"und");
-        self.write_mp4_head(file_type, clock, language, &chapters, limits, &limit, out)?;
-        self.write_packets(&limit, out)
+        let clock = self.timescale;
+        let replaced = tags.tags.replaced_texts
+            + self.write_mp4_head(file_type, clock, tags, &chapters, limits, &limit, out)?;
+        self.write_packets(&limit, out)?;
+        Ok(replaced)
     }
 
     /// The movie timescale of [`Self::into_mp4`]: `movie_timescale`, or the
@@ -580,11 +625,11 @@ impl EncodedAudio {
 
     /// This checked stream alone as an MP4 file to read, for a remux that
     /// copies it beside other streams, with the movie timescale of
-    /// [`Self::mp4_timescale`]. `language` is its track's.
+    /// [`Self::mp4_timescale`].
     pub fn into_mp4(
         self,
         movie_timescale: u32,
-        language: [u8; 3],
+        tags: Mp4Tags,
         limits: &coreav_isobmff::Limits,
         limit: impl Into<TimeLimit>,
     ) -> Result<EncodedMp4, Error> {
@@ -599,7 +644,7 @@ impl EncodedAudio {
         self.write_mp4_head(
             file_type,
             movie_timescale,
-            language,
+            tags,
             &coreav_isobmff_write::Chapters::default(),
             limits,
             &limit,
@@ -622,12 +667,12 @@ impl EncodedAudio {
         &self,
         file_type: coreav_isobmff_write::mux::FileType,
         movie_timescale: u32,
-        language: [u8; 3],
+        tags: Mp4Tags,
         chapters: &coreav_isobmff_write::Chapters,
         limits: &coreav_isobmff::Limits,
         limit: &TimeLimit,
         mut out: &mut W,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         use coreav_isobmff_write::mux::{
             Edit, MovieHeader, Muxer, Sample, TrackHeader, TrackMedia,
         };
@@ -638,7 +683,7 @@ impl EncodedAudio {
             MovieHeader {
                 timescale: movie_timescale,
                 creation_time: 0,
-                boxes: Vec::new(),
+                boxes: tags.tags.movie,
             },
             limits,
         )
@@ -670,7 +715,7 @@ impl EncodedAudio {
             .add_track(TrackHeader {
                 media: TrackMedia::Audio { volume: 0x100 },
                 timescale: self.timescale,
-                language,
+                language: tags.language,
                 creation_time: 0,
                 media_creation_time: 0,
                 flags: 3,
@@ -681,9 +726,12 @@ impl EncodedAudio {
                 media_duration: None,
                 sample_entry: entry.to_vec(),
                 sample_table_boxes: coreav_isobmff_write::roll_boxes(count, roll),
-                boxes: Vec::new(),
+                boxes: tags.tags.track,
             })
             .map_err(writer)?;
+        if let Some(name) = tags.tags.handler {
+            muxer.set_handler_name(track, name).map_err(writer)?;
+        }
         let mp4a_end = (entry.get(4..8) == Some(b"mp4a"))
             .then(|| u64::from(self.summary.pre_skip) + self.summary.samples);
         for sample in coreav_isobmff_write::mp4_audio_samples(&self.samples, mp4a_end) {
@@ -705,10 +753,11 @@ impl EncodedAudio {
                 )
                 .map_err(writer)?;
         }
-        let chapters = muxer.add_chapters(chapters).map_err(writer)?;
+        let (chapters, replaced) = muxer.add_chapters(chapters).map_err(writer)?;
         muxer.write_head(&mut out).map_err(Error::Remux)?;
         out.write_all(&chapters)
-            .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))
+            .map_err(|e| Error::Remux(coreav_isobmff_write::ExtractError::Write(e.kind())))?;
+        Ok(replaced)
     }
 
     fn write_packets<W: Write + ?Sized>(
@@ -2457,6 +2506,23 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::time::Duration;
+
+    #[test]
+    fn an_id3_text_counts_up_to_its_first_nul() {
+        for (value, counts) in [("a\u{fffd}", true), ("a\0\u{fffd}", false), ("a", false)] {
+            let mut replaced = ReplacedTexts::default();
+            for literal in [true, false] {
+                let tags = SourceTags {
+                    stream: &[],
+                    file: &[],
+                    replaced: &replaced,
+                };
+                let counted = tags.is_replaced("title", value);
+                assert_eq!(counted, counts && !literal, "{value:?}");
+                replaced.insert(value);
+            }
+        }
+    }
 
     /// Counts the reads from offset `from` on; the first of them lasts until
     /// `until`.

@@ -72,6 +72,11 @@ pub struct Metadata {
     pub complete: bool,
     /// The same, except that cover pictures over a bound may be left out.
     pub complete_but_covers: bool,
+    /// A bound, not damage, ended the walk where tags could follow.
+    pub over_bound: bool,
+    /// The items, without their values, that a bound kept from being read,
+    /// other than cover pictures and those with a name of over 64 bytes.
+    pub unread: Vec<Item>,
     /// The movie's cover pictures that `items` leaves out for a bound, in
     /// file order.
     pub large_covers: Vec<LargeCover>,
@@ -374,6 +379,8 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
         retained: 0,
         large_tags: 0,
         complete: true,
+        over_bound: false,
+        unread: Vec::new(),
         cover_left_out: false,
         large_covers: Vec::new(),
         inflated: false,
@@ -408,6 +415,8 @@ pub fn read<S: Source>(source: S, limits: &Limits) -> Result<Metadata, Error> {
     }
     out.complete = reader.complete && !reader.cover_left_out;
     out.complete_but_covers = reader.complete;
+    out.over_bound = reader.over_bound;
+    out.unread = reader.unread;
     out.large_covers = reader.large_covers;
     Ok(out)
 }
@@ -430,6 +439,8 @@ struct Reader<'a, S> {
     /// Bytes charged to `max_large_tag_bytes`.
     large_tags: u64,
     complete: bool,
+    over_bound: bool,
+    unread: Vec<Item>,
     cover_left_out: bool,
     large_covers: Vec<LargeCover>,
     /// The walk is in the movie box a compressed movie box held, which may
@@ -438,12 +449,18 @@ struct Reader<'a, S> {
 }
 
 impl<S: Source> Reader<'_, S> {
+    /// Marks the walk incomplete where a bound, not damage, ends it.
+    fn stop_at_bound(&mut self) {
+        self.complete = false;
+        self.over_bound = true;
+    }
+
     /// The box header at `at` within `end`; `None` (and the walk marked
     /// incomplete) when it is malformed or the box budget is spent.
     fn header(&mut self, at: u64, end: u64) -> Result<Option<BoxHeader>, Error> {
         self.boxes = self.boxes.saturating_add(1);
         if self.boxes > MAX_METADATA_BOXES.min(self.limits.max_total_boxes) {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         }
         match read_header(&mut self.source, at, end) {
@@ -477,7 +494,7 @@ impl<S: Source> Reader<'_, S> {
     fn charge(&mut self, len: usize) -> bool {
         let retained = self.retained.saturating_add(len as u64);
         if retained > self.limits.max_retained_bytes {
-            self.complete = false;
+            self.stop_at_bound();
             return false;
         }
         self.retained = retained;
@@ -489,7 +506,7 @@ impl<S: Source> Reader<'_, S> {
     fn bytes(&mut self, at: u64, len: u64) -> Result<Option<Vec<u8>>, Error> {
         let retained = self.retained.saturating_add(len);
         if len > self.limits.max_box_bytes || retained > self.limits.max_retained_bytes {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         }
         let data = self.read(at, len)?;
@@ -503,12 +520,12 @@ impl<S: Source> Reader<'_, S> {
     /// do not fit in memory or run past the source's end.
     fn read(&mut self, at: u64, len: u64) -> Result<Option<Vec<u8>>, Error> {
         let Ok(size) = usize::try_from(len) else {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         };
         let mut data = Vec::new();
         if data.try_reserve_exact(size).is_err() {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         }
         match self.source.read_append(at, size, &mut data) {
@@ -519,6 +536,18 @@ impl<S: Source> Reader<'_, S> {
                 Ok(None)
             }
         }
+    }
+
+    /// What `read` gives, and whether that was over a bound, which does not end
+    /// the walk.
+    fn bounded<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<(T, bool), Error> {
+        let before = std::mem::take(&mut self.over_bound);
+        let payload = read(self)?;
+        let over = std::mem::replace(&mut self.over_bound, before);
+        Ok((payload, over))
     }
 
     fn payload(&mut self, header: &BoxHeader) -> Result<Option<Vec<u8>>, Error> {
@@ -536,7 +565,7 @@ impl<S: Source> Reader<'_, S> {
         }
         let large = self.large_tags.saturating_add(len);
         if large > self.limits.max_large_tag_bytes {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         }
         let Some(data) = self.read(header.payload_offset(), len)? else {
@@ -544,7 +573,7 @@ impl<S: Source> Reader<'_, S> {
         };
         let large = self.large_tags.saturating_add(text_len(&data));
         if large > self.limits.max_large_tag_bytes {
-            self.complete = false;
+            self.stop_at_bound();
             return Ok(None);
         }
         self.large_tags = large;
@@ -633,6 +662,8 @@ impl<S: Source> Reader<'_, S> {
             retained: self.retained,
             large_tags: self.large_tags,
             complete: self.complete,
+            over_bound: self.over_bound,
+            unread: std::mem::take(&mut self.unread),
             cover_left_out: self.cover_left_out,
             large_covers: std::mem::take(&mut self.large_covers),
             inflated: true,
@@ -650,6 +681,8 @@ impl<S: Source> Reader<'_, S> {
         self.retained = inner.retained;
         self.large_tags = inner.large_tags;
         self.complete = inner.complete;
+        self.over_bound = inner.over_bound;
+        self.unread = inner.unread;
         self.cover_left_out = inner.cover_left_out;
         self.large_covers = inner.large_covers;
         Ok(())
@@ -782,14 +815,14 @@ impl<S: Source> Reader<'_, S> {
                 b"meta" => self.meta(&child, track, items)?,
                 b"ilst" => self.list(&child, track, ListPlace::UserData, &[], items)?,
                 b"chpl" => {
-                    if let Some(payload) = self.payload(&child)? {
+                    if let (Some(payload), _) = self.bounded(|reader| reader.payload(&child))? {
                         if chapters.is_none() {
                             chapters = nero_chapters(&payload);
                         }
                     }
                 }
                 b"kind" => {
-                    if let Some(payload) = self.payload(&child)? {
+                    if let (Some(payload), _) = self.bounded(|reader| reader.payload(&child))? {
                         let mut strings = payload.get(4..).unwrap_or_default().split(|b| *b == 0);
                         let scheme = strings.next().unwrap_or_default().to_vec();
                         let value = strings.next().unwrap_or_default().to_vec();
@@ -797,15 +830,18 @@ impl<S: Source> Reader<'_, S> {
                     }
                 }
                 _ => {
-                    if let Some(payload) = self.payload(&child)? {
-                        items.push(Item {
-                            track,
-                            value: ItemValue::UserData {
-                                kind: child.kind,
-                                payload,
-                            },
-                        });
+                    let (payload, over) = self.bounded(|reader| reader.payload(&child))?;
+                    let item = |payload| Item {
+                        track,
+                        value: ItemValue::UserData {
+                            kind: child.kind,
+                            payload,
+                        },
+                    };
+                    if over {
+                        self.unread.push(item(Vec::new()));
                     }
+                    items.extend(payload.map(item));
                 }
             }
         }
@@ -867,16 +903,20 @@ impl<S: Source> Reader<'_, S> {
             let keyed = keyed(entry.kind, keys);
             let (mut mean, mut name, mut data) = (None, None, Vec::new());
             let mut next = entry.payload_offset();
+            let mut unread = false;
             for part in self.children(entry.payload_offset(), entry.end())? {
                 match &part.kind.0 {
                     b"data" => {
                         let cover = is_cover_entry(entry.kind, keys);
                         let complete = self.complete;
-                        let payload = if cover {
-                            self.payload(&part)?
-                        } else {
-                            self.tag(&part)?
-                        };
+                        let (payload, over) = self.bounded(|reader| {
+                            if cover {
+                                reader.payload(&part)
+                            } else {
+                                reader.tag(&part)
+                            }
+                        })?;
+                        unread |= over && !cover;
                         if let Some(payload) = payload {
                             let value = part.payload_offset().saturating_add(8);
                             if let Some(mut read) = item_data(payload, value) {
@@ -920,6 +960,23 @@ impl<S: Source> Reader<'_, S> {
                 None if entry.kind == FourCc(*b"----") => ListKey::Free { mean, name },
                 None => ListKey::Atom(entry.kind),
             };
+            let long = match &key {
+                ListKey::Key { name, .. }
+                | ListKey::Free {
+                    name: Some(name), ..
+                } => name.len() > 64,
+                _ => false,
+            };
+            if unread && !long {
+                self.unread.push(Item {
+                    track,
+                    value: ItemValue::ListItem {
+                        list: place,
+                        key: key.clone(),
+                        data: Vec::new(),
+                    },
+                });
+            }
             items.push(Item {
                 track,
                 value: ItemValue::ListItem {
@@ -1500,7 +1557,8 @@ mod tests {
             for value in [0u8, 0xff, 7] {
                 let mut bad = file.clone();
                 bad[at] = value;
-                read(SliceSource::new(&bad), &Limits::default()).unwrap();
+                let meta = read(SliceSource::new(&bad), &Limits::default()).unwrap();
+                assert!(!meta.over_bound && meta.unread.is_empty(), "{at}: {value}");
             }
         }
     }
@@ -1512,12 +1570,28 @@ mod tests {
             max_retained_bytes: 64,
             ..Limits::default()
         };
-        assert!(!read(SliceSource::new(&file), &limits).unwrap().complete);
+        let meta = read(SliceSource::new(&file), &limits).unwrap();
+        assert!(!meta.complete && (meta.over_bound || !meta.unread.is_empty()));
         let limits = Limits {
             max_total_boxes: 5,
             ..Limits::default()
         };
-        assert!(!read(SliceSource::new(&file), &limits).unwrap().complete);
+        let meta = read(SliceSource::new(&file), &limits).unwrap();
+        assert!(!meta.complete && meta.over_bound);
+    }
+
+    #[test]
+    fn a_name_over_a_bound_is_its_tracks_own() {
+        let trak = |len: usize| boxed(b"trak", &boxed(b"udta", &boxed(b"name", &vec![b'n'; len])));
+        let file = boxed(b"moov", &[trak(9), trak(65), trak(9)].concat());
+        let limits = Limits {
+            max_box_bytes: 64,
+            ..Limits::default()
+        };
+        let meta = read(SliceSource::new(&file), &limits).unwrap();
+        let unread: Vec<_> = meta.unread.iter().map(|item| item.track).collect();
+        assert_eq!(unread, [Some(1)]);
+        assert!(!meta.complete && !meta.over_bound);
     }
 
     #[test]
@@ -1557,6 +1631,8 @@ mod tests {
             assert_eq!(found, lengths, "{large}");
             assert!(!read.complete, "{large}");
             assert_eq!(read.complete_but_covers, large == 616, "{large}");
+            assert_eq!(read.unread.is_empty(), large == 616, "{large}");
+            assert!(!read.over_bound, "{large}");
         }
     }
 
@@ -1579,6 +1655,7 @@ mod tests {
         let found = read(SliceSource::new(&file), &limits).unwrap();
         assert_eq!(found.covers().count(), 1);
         assert!(found.complete_but_covers && !found.complete);
+        assert!(!found.over_bound && found.unread.is_empty());
         let kinds: Vec<_> = found
             .large_covers
             .iter()
@@ -1625,7 +1702,7 @@ mod tests {
             ..Limits::default()
         };
         let meta = read(SliceSource::new(&file), &limits).unwrap();
-        assert!(!meta.complete);
+        assert!(!meta.complete && meta.over_bound);
         assert!(meta.items.len() < 20, "{}", meta.items.len());
     }
 

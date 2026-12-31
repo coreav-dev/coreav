@@ -420,7 +420,8 @@ AC-3 decoder, so these entries are in the default build.
   isn't the first input's own, copied: encoded audio, or audio of another
   input. The item describes the source's packets, and players and FFmpeg
   apply it to whatever audio they find, on top of its edit list. A copied
-  track keeps an item in its own `udta`.
+  track keeps an item in its own `udta`, except a video beside encoded audio
+  ([`copied-video-aac-fallback.md`](copied-video-aac-fallback.md)).
 - Copied from the track header: flags (enabled, in movie, in preview),
   layer, alternate group, volume and presentation size;
   the language, as ISO 639-2/T, with QuickTime Macintosh language codes

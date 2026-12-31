@@ -322,6 +322,92 @@ fn lossless_sources_match_complete_records_payload_and_terminal_packet() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// FFmpeg loses the name of an MP4 file's track.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn the_tags_of_the_source_are_kept() {
+    let oracle = test_oracle::require();
+    let dir = scratch("tags");
+    let wav = dir.join("plain.wav");
+    wave(&wav, 4800);
+    let tags = |file: &Path| {
+        let output = Command::new(oracle.ffprobe())
+            .args(["-v", "error", "-show_entries", "format_tags:stream_tags"])
+            .args(["-of", "json"])
+            .arg(file)
+            .output()
+            .unwrap();
+        let read: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let [mut format, mut stream] =
+            [&read["format"], &read["streams"][0]].map(|part| part["tags"].clone());
+        format.as_object_mut().unwrap().remove("encoder");
+        let name = stream.as_object_mut().unwrap().remove("name");
+        (format, stream, name)
+    };
+    let run = |source: &Path, args: &[&str], output: &Path| {
+        let mut command = Command::new(oracle.ffmpeg());
+        command
+            .args(["-nostdin", "-v", "error", "-y", "-i"])
+            .arg(source);
+        success(command.args(args).arg(output).output().unwrap());
+    };
+    for (file, codec, name) in [
+        ("in.wav", "pcm_s16le", None),
+        ("in.mp4", "flac", Some("Track")),
+        ("in.mkv", "flac", Some("Track")),
+    ] {
+        let source = dir.join(file);
+        let mut args = vec!["-c:a", codec, "-strict", "-2", "-metadata", "title=Song"];
+        args.extend(["-metadata", "artist=Name", "-metadata:s:a", "title=Track"]);
+        args.extend(["-metadata:s:a", "handler_name=Studio"]);
+        args.extend(["-metadata:s:a", "language=kor"]);
+        run(&wav, &args, &source);
+        let [reference, output] = ["pin.mp4", "out.mp4"].map(|name| dir.join(name));
+        run(&source, &["-vn", "-c:a", "pcm_s16le"], &reference);
+        success(native(&source, &output, true, &[]));
+        let (expected, actual) = (tags(&reference), tags(&output));
+        assert_eq!((&actual.0, &actual.1), (&expected.0, &expected.1), "{file}");
+        assert_eq!(actual.0["title"], "Song", "{file}");
+        assert_eq!(actual.2.as_ref().and_then(Value::as_str), name, "{file}");
+    }
+    // Long tags are read up to 16 MiB together.
+    let (source, output) = (dir.join("long.mp4"), dir.join("out.mp4"));
+    let list = dir.join("tags.txt");
+    for (length, kept) in [(5 << 18, true), (17 << 20, false)] {
+        let comment = "x".repeat(length);
+        let text = format!(";FFMETADATA1\ntitle=Song\ncomment={comment}\n");
+        std::fs::write(&list, text).unwrap();
+        let mut args = vec!["-i", list.to_str().unwrap(), "-map_metadata", "1"];
+        args.extend(["-c:a", "flac", "-strict", "-2"]);
+        run(&wav, &args, &source);
+        let result = native(&source, &output, true, &[]);
+        assert!(result.status.success(), "{length}: {result:?}");
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(said.lines().count(), usize::from(!kept), "{length}: {said}");
+        let missing = said.contains("some tags are not in the output");
+        assert_eq!(missing, !kept, "{length}: {said}");
+        let written = tags(&output).0;
+        assert_eq!(written["title"], "Song", "{length}");
+        let read = written.get("comment").and_then(Value::as_str);
+        assert_eq!(read, kept.then_some(comment.as_str()), "{length}");
+    }
+    let source = dir.join("warned.mkv");
+    let name = format!("title={}", "n".repeat(28_270));
+    let args = ["-c:a", "flac", "-metadata", "title=Caf~", "-metadata:s:a"];
+    run(&wav, &[&args[..], &[&name]].concat(), &source);
+    let mut bytes = std::fs::read(&source).unwrap();
+    let at = bytes.windows(4).position(|text| text == b"Caf~").unwrap();
+    bytes[at + 3] = 0xe9;
+    std::fs::write(&source, bytes).unwrap();
+    let result = native(&source, &output, false, &[]);
+    assert!(result.status.success(), "{result:?}");
+    let said = String::from_utf8_lossy(&result.stderr);
+    assert_eq!(said.lines().count(), 2, "{said}");
+    assert!(said.contains("1 text has the character U+FFFD"), "{said}");
+    assert!(said.contains("some tags are not in the output"), "{said}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
@@ -330,15 +416,10 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
     let input = dir.join("source.wav");
     wave(&input, 4800);
     let standalone = dir.join("source.flac");
-    let tagged = dir.join("tagged.wav");
     let stereo = dir.join("stereo.wav");
     let rate = dir.join("rate.wav");
     for (destination, options) in [
         (&standalone, vec!["-c:a", "flac"]),
-        (
-            &tagged,
-            vec!["-c:a", "pcm_s16le", "-metadata", "title=keep"],
-        ),
         (&stereo, vec!["-c:a", "pcm_s16le", "-ac", "2"]),
         (&rate, vec!["-c:a", "pcm_s16le", "-ar", "44100"]),
     ] {
@@ -355,7 +436,7 @@ fn excluded_shapes_preserve_destinations_and_original_command_fallback() {
         );
     }
     let output = dir.join("output.mp4");
-    for source in [&standalone, &tagged, &stereo, &rate] {
+    for source in [&standalone, &stereo, &rate] {
         std::fs::write(&output, b"preserve destination").unwrap();
         let before = std::fs::read_dir(&dir).unwrap().count();
         let rejected = native(source, &output, true, &[]);

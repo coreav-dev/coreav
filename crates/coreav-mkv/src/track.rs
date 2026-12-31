@@ -760,11 +760,9 @@ pub(crate) fn parse_track_entry(
                 // An empty element means the default, 1.0 (RFC 8794 6.1).
                 track.timestamp_scale_one = d.is_empty() || scale == 1.0;
             }
-            ids::NAME => {
-                track.name = Some(planning::string(counter.planning.as_ref(), d, h.offset)?)
-            }
+            ids::NAME => track.name = Some(counter.text(d, h.offset)?),
             ids::LANGUAGE => {
-                track.language = planning::string(counter.planning.as_ref(), d, h.offset)?;
+                track.language = counter.text(d, h.offset)?;
                 track.language_iso639 = Some(planning::string(
                     counter.planning.as_ref(),
                     track.language.as_bytes(),

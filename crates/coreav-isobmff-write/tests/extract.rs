@@ -635,6 +635,7 @@ fn chapters_become_a_text_track_beside_the_audio() {
             start_ns: start * 1_000_000,
             end_ns: end.saturating_mul(1_000_000),
             title: Some((*title).to_owned()),
+            replaced: false,
         };
         let chapters: Vec<_> = chapters.iter().map(chapter).collect();
         let mut out = Vec::new();
@@ -1485,6 +1486,7 @@ fn a_cut_keeps_the_tags_of_its_source() {
             start_ns: 0,
             end_ns: 300_000_000,
             title: Some("b".to_owned()),
+            replaced: false,
         };
         for chapters in [&[][..], &[chapter]] {
             let mut out = Vec::new();

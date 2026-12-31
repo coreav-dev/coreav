@@ -81,8 +81,10 @@ use crate::compat::{bounded_ratio, gcd, narrows, ratio, wide};
 use crate::error::Failure;
 use crate::names as cnames;
 use coreav_isobmff::{Profile, Source};
-use coreav_mkv::{Allowlist, Codec, Encoding, Limits, Segment, SimpleTag, Track, TrackKind};
-use std::cell::Cell;
+use coreav_mkv::{
+    Allowlist, Codec, Encoding, Limits, ReplacedTexts, Segment, SimpleTag, Track, TrackKind,
+};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -754,6 +756,8 @@ struct Budget {
     large_left: Cell<u64>,
     /// Metadata was left out because it did not fit.
     exceeded: Cell<bool>,
+    /// The texts of the report whose bytes are not all UTF-8.
+    replaced: RefCell<ReplacedTexts>,
 }
 
 impl Budget {
@@ -762,6 +766,19 @@ impl Budget {
             left: Cell::new(METADATA_BYTES),
             large_left: Cell::new(large_tag_bytes.saturating_mul(2)),
             exceeded: Cell::new(false),
+            replaced: RefCell::default(),
+        }
+    }
+
+    /// Notes that `key` is made of these `parts`, any of which can be replaced.
+    fn joined(&self, key: &str, parts: &[&str]) {
+        let mut replaced = self.replaced.borrow_mut();
+        if parts.iter().any(|part| replaced.contains(part)) {
+            replaced.insert(key);
+            // Matroska output states the language at the end by itself.
+            if let Some((name, _)) = key.rsplit_once('-') {
+                replaced.insert(name);
+            }
         }
     }
 }
@@ -888,7 +905,10 @@ impl<'s> Meta<'s> {
             by_track: HashMap::new(),
             by_chapter: HashMap::new(),
             by_attachment: HashMap::new(),
-            budget: Budget::new(segment.large_tag_bytes),
+            budget: Budget {
+                replaced: RefCell::new(segment.replaced_texts.clone()),
+                ..Budget::new(segment.large_tag_bytes)
+            },
         };
         for (i, tag) in segment.tags.iter().enumerate() {
             for (uids, map) in [
@@ -985,6 +1005,7 @@ fn add_simple_tags(dict: &mut Dict<'_>, tags: &[SimpleTag], prefix: &str) {
             return;
         }
         let mut key = format!("{prefix}{}", tag.name);
+        dict.budget.joined(&key, &[prefix, &tag.name]);
         let lang = tag
             .language
             .as_deref()
@@ -997,12 +1018,15 @@ fn add_simple_tags(dict: &mut Dict<'_>, tags: &[SimpleTag], prefix: &str) {
             }
             key.push('-');
             key.push_str(lang);
+            dict.budget.joined(&key, &[prefix, &tag.name, lang]);
         }
         if let Some(value) = &tag.string {
             dict.set(&key, value);
         }
         if !tag.children.is_empty() {
-            add_simple_tags(dict, &tag.children, &format!("{prefix}{}/", tag.name));
+            let nested = format!("{prefix}{}/", tag.name);
+            dict.budget.joined(&nested, &[prefix, &tag.name]);
+            add_simple_tags(dict, &tag.children, &nested);
         }
     }
 }
@@ -1169,6 +1193,7 @@ fn report(
     report.format_tags = format_tags(segment, &meta);
     report.chapters = chapters(segment, &meta);
     report.tags_incomplete = meta.budget.exceeded.get();
+    report.replaced_texts = meta.budget.replaced.take();
     report.summary = super::SummaryEvidence::Complete {
         start: format_start,
         duration: duration_us,
@@ -1335,6 +1360,8 @@ fn format_tags(segment: &Segment, meta: &Meta<'_>) -> Vec<(String, String)> {
             .target_type
             .as_deref()
             .map_or(String::new(), |t| format!("{t}/"));
+        let target = tag.target_type.as_deref().unwrap_or_default();
+        dict.budget.joined(&prefix, &[target]);
         dict.add(tag, &prefix);
     }
     dict.into_entries()

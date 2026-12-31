@@ -1072,7 +1072,9 @@ fn write_planned(
     // The tags of a Matroska output. A long tag can hide the one that a map
     // selects by.
     let mut long_tags = None;
-    if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
+    let first_alone = command.more_inputs.is_empty()
+        || matches!(&probed, Ok(report) if encodes_audio_alone(&command, report));
+    if first_alone && needs_large_tags(&command, &probed) {
         let copy = probed
             .as_mut()
             .ok()
@@ -1359,9 +1361,9 @@ fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
     }
 }
 
-/// Warns where an MP4 output of a Matroska source lacks tags for their size.
-fn warn_of_missing_tags(command: &Command, tags: Option<&SourceTags>, left_out: usize) {
-    if command.warnings && (left_out > 0 || tags.is_some_and(|tags| tags.incomplete)) {
+/// Warns where an MP4 output lacks tags of its source for their size.
+fn warn_of_missing_tags(command: &Command, incomplete: bool, left_out: usize) {
+    if command.warnings && (left_out > 0 || incomplete) {
         let _ = writeln!(std::io::stderr(), "{NO_TAGS}");
     }
 }
@@ -1390,11 +1392,13 @@ fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
 /// output is in a container whose writer takes tags of any size.
 fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
     let muxer = command.muxer;
-    if muxer == Muxer::Mp4 {
+    if matches!(muxer, Muxer::Mp4 | Muxer::Ipod) {
         return probed.as_ref().is_ok_and(|report| {
-            report.tags_incomplete
+            let copied = muxer == Muxer::Mp4
                 && !command.without_tags
-                && format_name(report) == Some("matroska,webm")
+                && format_name(report) == Some("matroska,webm");
+            let encoded = command.map_metadata == args::MapMetadata::Default;
+            report.tags_incomplete && (copied || encoded && encodes_audio_alone(command, report))
         });
     }
     if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
@@ -1413,9 +1417,10 @@ fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool
 /// Whether the output is encoded audio and nothing else. Other encodes plan
 /// without the large tags, as tags they cannot keep would refuse the command.
 fn encodes_audio_alone(command: &Command, report: &Report) -> bool {
+    let pcm = |codec: &_| matches!(codec, Some(Codec::AviAudio(AviAudio::PcmS16)));
     every_codec(command, report, |codec| {
         matches!(codec, Some(Codec::Audio(_)))
-    })
+    }) || command.muxer == Muxer::Mp4 && every_codec(command, report, pcm)
 }
 
 /// Whether the output is a copy whose writer keeps every tag.
@@ -1466,6 +1471,7 @@ fn source_tags(report: &Report) -> SourceMetadata {
         streams: streams.collect(),
         tags: report.format_tags.clone(),
         chapters: Vec::new(),
+        replaced_texts: report.replaced_texts.clone(),
     }
 }
 
@@ -1898,7 +1904,7 @@ fn warn_of_covers(covers: &[LeftOutCover], written: &serde_json::Value) {
 /// The chapters of an MP4 or M4A copy that starts at `origin`.
 fn mp4_chapters(report: &Report, origin: Rational) -> Vec<Chapter> {
     source_chapters(report, origin)
-        .map(|chapter| mp4_chapter(&chapter))
+        .map(|chapter| mp4_chapter(&chapter, &report.replaced_texts))
         .collect()
 }
 
@@ -1908,8 +1914,8 @@ fn source_chapters(report: &Report, origin: Rational) -> impl Iterator<Item = So
     chapters.filter_map(move |chapter| source_chapter(chapter, origin))
 }
 
-/// A chapter for MP4 or M4A output.
-fn mp4_chapter(chapter: &SourceChapter) -> Chapter {
+/// A chapter for MP4 or M4A output of a source with these `replaced` texts.
+fn mp4_chapter(chapter: &SourceChapter, replaced: &coreav_mkv::ReplacedTexts) -> Chapter {
     let shared = chapter.shared_tags.iter().flat_map(|tags| tags.iter());
     let mut tags = chapter.tags.iter().chain(shared);
     let title = tags.find(|(key, _)| key.eq_ignore_ascii_case("title"));
@@ -1917,6 +1923,7 @@ fn mp4_chapter(chapter: &SourceChapter) -> Chapter {
         start_ns: chapter.start_ns,
         end_ns: chapter.end_ns,
         title: title.map(|(_, title)| title.clone()),
+        replaced: title.is_some_and(|(_, title)| replaced.contains(title)),
     }
 }
 
@@ -4226,6 +4233,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             origins: reports.iter().map(copy_origin).collect(),
             timecodes,
             chapters,
+            encoded_sound: false,
         },
     })
 }
@@ -4697,7 +4705,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             )
             .map_err(WriteFailure::from)
             .map(|summary| {
-                warn_of_missing_tags(command, tags.as_ref(), summary.left_out_tags);
+                let incomplete = tags.as_ref().is_some_and(|tags| tags.incomplete);
+                warn_of_missing_tags(command, incomplete, summary.left_out_tags);
                 command.replaced_texts.set(summary.replaced_texts);
                 crate::remux::matroska_document(&summary)
             })
@@ -4993,7 +5002,10 @@ mod tests {
                 tags: vec![(name.to_owned(), "a".to_owned())],
                 shared_tags: Default::default(),
             };
-            assert_eq!(mp4_chapter(&chapter).title.as_deref(), Some("a"));
+            assert_eq!(
+                mp4_chapter(&chapter, &Default::default()).title.as_deref(),
+                Some("a")
+            );
         }
     }
 
@@ -5235,6 +5247,10 @@ mod tests {
                 ("start_time", Value::Time(0.0)),
             ],
             iso_names_supported: Some(true),
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             ..Report::default()
         };
         let command = args::parse(
@@ -5536,6 +5552,10 @@ mod tests {
             chapters_converted: false,
             long_tags_differ: false,
             iso_names_supported: None,
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
@@ -5604,6 +5624,10 @@ mod tests {
             chapters_converted: false,
             long_tags_differ: false,
             iso_names_supported: None,
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
+            replaced_texts: Default::default(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),

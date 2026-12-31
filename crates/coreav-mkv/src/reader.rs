@@ -3,8 +3,8 @@
 
 use crate::ebml::{ElementHeader, MAX_HEADER_LEN, Parsed, parse_element_header};
 use crate::error::LimitKind;
-use crate::{Error, Source};
-use core::cell::Cell;
+use crate::{Error, ReplacedTexts, Source, planning};
+use core::cell::{Cell, RefCell};
 use coreav_isobmff::PlanningBudget;
 
 /// Reads the element header at `at`; `end` bounds the enclosing element or
@@ -78,6 +78,7 @@ pub(crate) struct Counter {
     used: Cell<u32>,
     max: u32,
     pub(crate) planning: Option<PlanningBudget>,
+    replaced: RefCell<ReplacedTexts>,
 }
 
 impl Counter {
@@ -86,7 +87,22 @@ impl Counter {
             used: Cell::new(0),
             max,
             planning: None,
+            replaced: RefCell::default(),
         }
+    }
+
+    /// The text of a String or UTF-8 element, noted where bytes of it are
+    /// not UTF-8.
+    pub(crate) fn text(&self, data: &[u8], offset: u64) -> Result<String, Error> {
+        let text = planning::string(self.planning.as_ref(), data, offset)?;
+        if text.contains(char::REPLACEMENT_CHARACTER) && !data.starts_with(text.as_bytes()) {
+            self.replaced.borrow_mut().insert(&text);
+        }
+        Ok(text)
+    }
+
+    pub(crate) fn replaced(self) -> ReplacedTexts {
+        self.replaced.into_inner()
     }
 
     pub(crate) fn count(&self, offset: u64) -> Result<(), Error> {
@@ -108,9 +124,10 @@ impl Counter {
     }
 
     /// Counts what `part` counted.
-    pub(crate) fn add(&self, part: &Self) {
+    pub(crate) fn add(&self, part: Self) {
         let used = self.used.get().saturating_add(part.used.get());
         self.used.set(used);
+        self.replaced.borrow_mut().append(part.replaced());
     }
 }
 

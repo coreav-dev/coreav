@@ -218,8 +218,9 @@ time and all together):
   `compilation`, of which FFmpeg stores the low byte, and `tmpo` of two bytes.
   `track` and `disc` are a number and a total, and are left out when the number
   is 0. The number is the one that the text starts with, and the total the one
-  after the first slash. `location` becomes a `loci` box beside the list, with
-  FFmpeg's language code 0, so that a reader prints the same tags for both files.
+  after the first slash. `location` becomes a `loci` box beside the list, so that
+  a reader prints the same tags for both files. Its language is that of a second
+  tag such as `location-eng`, or FFmpeg's code 0.
 - **A stream's** `title` is a `name` box in the track's `udta`, and its
   `handler_name` the name in the track's handler box. The `encoder` of a copied
   video is the compressor name of its sample entry, cut at 31 bytes and a whole
@@ -255,7 +256,9 @@ of a source that are not UTF-8 become U+FFFD, where FFmpeg copies them.
 character, `OutputSummary::replaced_texts` those of Matroska output, and
 `coreav ffmpeg` prints one line with the count per command, the highest of its
 outputs. They count what stands in the output, titles of chapters included, and
-not what a limit cuts off. A source that has U+FFFD itself is counted too.
+not what a limit cuts off. A source text that has U+FFFD itself is valid and does
+not count, unless a text of the same file that was changed reads the same: the
+readers note each changed text by its hash (`coreav_mkv::ReplacedTexts`).
 
 Differences from FFmpeg's file:
 

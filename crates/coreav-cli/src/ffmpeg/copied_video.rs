@@ -18,8 +18,6 @@ pub(super) struct CopiedVideo {
     audio: InputStream,
     /// The audio is mapped before the video.
     audio_first: bool,
-    /// The audio's language, `und` for none.
-    language: [u8; 3],
     pub(super) left_out_covers: Vec<u64>,
     timecodes: Vec<StreamTimecode>,
     chapters: Chapters,
@@ -163,12 +161,12 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
             .ok_or_else(|| Refusal::Usage("Invalid selected input stream".to_owned()))
     };
     let (video, audio_source) = (mapped(video_index)?, mapped(audio_index)?);
-    let mp4 = reports
+    if reports
         .get(audio_source.input)
-        .is_some_and(|report| report.iso_names_supported.is_some());
-    let Some(language) = language(audio, mp4) else {
+        .is_some_and(|report| super::audio::cut_handler_name(report, audio))
+    {
         return refuse("source metadata on encoded audio");
-    };
+    }
     if let Some(report) = reports.get(audio_source.input)
         && delay(report, audio).is_some()
         && !super::start_known(report)
@@ -198,7 +196,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
         video,
         audio: audio_source,
         audio_first,
-        language,
         left_out_covers: reports
             .first()
             .map(|report| super::left_out_covers(report, &first_input))
@@ -207,22 +204,6 @@ pub(super) fn plan(command: &Command, reports: &[Report]) -> Result<Option<Copie
         chapters,
         encode,
     }))
-}
-
-/// Whether an MP4 stream has the tag `key` from its track's item list or user
-/// data, not from the track's headers.
-fn is_track_text(key: &str) -> bool {
-    !matches!(
-        key,
-        "creation_time"
-            | "language"
-            | "handler_name"
-            | "vendor_id"
-            | "encoder"
-            | "reel_name"
-            | "name"
-            | "timecode"
-    )
 }
 
 /// The encode of `video` as a command of its own reads it.
@@ -285,26 +266,6 @@ fn common_timescale(a: u32, b: u32) -> Result<u32, crate::output::WriteFailure> 
                 "a movie timescale above 31 bits".into(),
             ))
         })
-}
-
-/// The language of a stream without other metadata than an MP4 track
-/// carries, or `None`. The text tags of an MP4 track are left out.
-fn language(stream: &Stream, mp4: bool) -> Option<[u8; 3]> {
-    let mut language = *b"und";
-    for (key, value) in &stream.tags {
-        match key.as_str() {
-            "language" => {
-                language = <[u8; 3]>::try_from(value.as_bytes())
-                    .ok()
-                    .filter(|code| code.iter().all(u8::is_ascii_lowercase))?;
-            }
-            "handler_name" if value == "SoundHandler" => {}
-            "vendor_id" | "encoder" => {}
-            key if mp4 && is_track_text(key) => {}
-            _ => return None,
-        }
-    }
-    Some(language)
 }
 
 /// [`encode_and_copy`], refused where [`refuse_damage`] says so.
@@ -438,6 +399,7 @@ fn encode_and_copy(
         timecodes: Vec::new(),
         chapters: job.chapters.clone(),
         movie_timescale: Some(movie.timescale),
+        encoded_sound: true,
     };
     let request = if let Some(VideoEncode { command, job }) = &job.encode {
         if movie.has_fragments() {
@@ -559,8 +521,17 @@ fn encode_and_copy(
             };
         }
         let clock = options.movie_timescale.unwrap_or(movie.timescale);
+        // The file's tags are those of the first input, which the remux copies.
+        let tags = reports.get(job.audio.input).map(|report| {
+            let room = limits.max_retained_bytes;
+            let (tags, language) = super::audio::mp4_tags(report, job.audio.stream, &[], room);
+            coreav_transcode::audio::Mp4Tags { tags, language }
+        });
+        let tags = tags.unwrap_or_default();
+        let left_out = tags.tags.left_out;
+        let replaced = tags.tags.replaced_texts;
         let mut encoded = encoded
-            .into_mp4(clock, job.language, &limits, &time)
+            .into_mp4(clock, tags, &limits, &time)
             .map_err(crate::transcode::failure)?;
         let audio = InputStream {
             input: files.len(),
@@ -594,6 +565,18 @@ fn encode_and_copy(
             },
             |late| WriteFailure::Rejected(crate::error::Failure::Encode(late)),
         )?;
+        command
+            .replaced_texts
+            .set(replaced + written.replaced_titles);
+        let uncopied = !written.uncopied_metadata.is_empty()
+            && reports.first().is_some_and(|report| {
+                report.iso_tags_unread || super::audio::has_file_tags(report)
+            });
+        let unread = reports
+            .get(job.audio.input)
+            .and_then(|report| report.iso_track_tags_unread.get(job.audio.stream));
+        let incomplete = uncopied || unread.is_some_and(|unread| *unread);
+        super::warn_of_missing_tags(command, incomplete, left_out);
         Ok(super::with_uncopied(
             serde_json::Value::Null,
             &written.uncopied_metadata,

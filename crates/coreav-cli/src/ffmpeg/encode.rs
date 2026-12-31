@@ -1045,7 +1045,8 @@ pub(super) fn write_inner(
         Ok(match &summary.remux {
             coreav_transcode::Remuxed::Matroska(written) => {
                 let tags = job.source_tags.as_ref();
-                super::warn_of_missing_tags(command, tags, written.left_out_tags);
+                let incomplete = tags.is_some_and(|tags| tags.incomplete);
+                super::warn_of_missing_tags(command, incomplete, written.left_out_tags);
                 command.replaced_texts.set(written.replaced_texts);
                 document
             }
