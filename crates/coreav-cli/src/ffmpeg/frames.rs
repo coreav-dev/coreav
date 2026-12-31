@@ -688,7 +688,11 @@ fn placed(
         num: u32::try_from(rate.num).ok()?,
         den: u32::try_from(rate.den).ok()?,
     };
-    let start = decoded_start(report, video);
+    // A chapter, subtitle or data track can start the file earlier.
+    let start = match report.decoded_start {
+        None if !matroska => super::copy_origin(report),
+        _ => decoded_start(report, video),
+    };
     let start_pts = stream.and_then(Stream::start_pts);
     let first = Start::default();
     let times = frame_times(video, start, start_pts, source_rate, stated, false, &first)??;

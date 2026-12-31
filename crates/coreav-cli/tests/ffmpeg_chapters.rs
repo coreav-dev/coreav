@@ -416,7 +416,7 @@ fn chapters_change_neither_the_program_nor_the_media() {
     }
     for reason in [
         "an origin of a fragmented source",
-        "does not start at time 0",
+        "whose edit list starts inside a frame",
     ] {
         assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
     }

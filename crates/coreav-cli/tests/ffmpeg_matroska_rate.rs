@@ -602,6 +602,73 @@ fn an_mp4_video_that_starts_late_keeps_its_start() {
     compare_mp4(dir, "late.mp4");
 }
 
+/// FFmpeg leaves out a frame that starts before the edit list does.
+#[test]
+fn a_late_or_uneven_mp4_video_cut_inside_a_frame_goes_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-cut-frame");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "25", 40, &[], &FINE);
+    let jitter = "N*3600+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "uneven.mp4");
+    let late = ["-itsoffset", "0.31", "-i", "even.mp4", "-map", "0:v"];
+    let copy = ["-c", "copy", "-copyts", "late.mp4"];
+    ffmpeg(&[&late[..], &copy].concat(), dir);
+    for (file, native_before) in [
+        ("even.mp4", true),
+        ("uneven.mp4", false),
+        ("late.mp4", false),
+    ] {
+        let mut bytes = std::fs::read(dir.join(file)).unwrap();
+        let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
+        let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let media_time = at + 12 + 12 * (word(at + 8) as usize - 1) + 4;
+        let moved = word(media_time) + 700;
+        bytes[media_time..media_time + 4].copy_from_slice(&moved.to_be_bytes());
+        std::fs::write(dir.join("cut.mp4"), bytes).unwrap();
+        if native_before {
+            let options = ["-c:v", "libx264", "-an"];
+            let even = native(dir, &[], "cut.mp4", &options, "out.mp4");
+            assert!(even.status.success(), "{even:?}");
+            std::fs::remove_file(dir.join("out.mp4")).unwrap();
+        } else {
+            refused(dir, "cut.mp4", &["-an"], "out.mp4");
+        }
+    }
+}
+
+/// A subtitle or chapter track can start the file before its sound and video,
+/// which then keep their distance to it. FFmpeg starts encoded sound earlier
+/// there, by the encoder's priming.
+#[test]
+fn an_mp4_video_that_starts_after_a_text_track_keeps_its_distance() {
+    let fixture = Fixture::new("mp4-after-text");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "25", 40, &[], &FINE);
+    let jitter = "N*3600+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "uneven.mp4");
+    let subtitles = "1\n00:00:00,000 --> 00:00:02,000\ntext\n";
+    std::fs::write(dir.join("text.srt"), subtitles).unwrap();
+    let list = ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=600\ntitle=one\n";
+    std::fs::write(dir.join("list.txt"), list).unwrap();
+    let subtitles = ["-i", "text.srt", "-map", "1", "-c:s", "mov_text"];
+    let chapters = ["-i", "list.txt", "-map_chapters", "1"];
+    for file in ["even.mp4", "uneven.mp4"] {
+        for text in [&subtitles[..], &chapters] {
+            let late = ["-itsoffset", "0.7", "-i", file];
+            let (input, options) = text.split_at(2);
+            let copy = ["-map", "0", "-c:v", "copy", "-c:a", "copy", "-copyts"];
+            ffmpeg(
+                &[&late, input, &copy[..], options, &["-y", "late.mp4"]].concat(),
+                dir,
+            );
+            for audio in [&["-an"][..], &["-c:a", "copy"]] {
+                compare_in(dir, &[], "late.mp4", audio, "mp4");
+            }
+            refused(dir, "late.mp4", &["-c:a", "aac"], "out.mp4");
+        }
+    }
+}
+
 /// How FFmpeg rounds the length of a frame that lasts half a frame more than
 /// a whole number of them depends on the clock.
 #[test]

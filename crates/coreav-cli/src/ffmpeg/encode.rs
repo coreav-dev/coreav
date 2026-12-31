@@ -910,6 +910,15 @@ pub(super) fn check_source(
     }
     let numbered = super::frames::numbered(command, report, &stream);
     if numbered.is_some() {
+        let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
+        let shown_from = stream.presentation.map(|window| window.start);
+        if !matroska && first.min() < shown_from {
+            return Err(Refusal::not_native(
+                "a late or unevenly timed video whose edit list starts inside a frame \
+                 (ffmpeg leaves that frame out)",
+            )
+            .into());
+        }
         let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
         let clear =
             matroska || crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false);
@@ -1039,6 +1048,15 @@ pub(super) fn write_inner(
         return Err(Refusal::not_native(
             "-frames:v with encoded sound beside video whose frames are not evenly spaced \
              (ffmpeg can end the sound earlier)",
+        )
+        .into());
+    }
+    if numbered.is_some()
+        && (job.audio_encoder.is_some() || job.pcm.is_some())
+        && super::input_start(report) != super::copy_origin(report)
+    {
+        return Err(Refusal::not_native(
+            "encoded sound of an input that starts later than its chapter, subtitle or data track",
         )
         .into());
     }

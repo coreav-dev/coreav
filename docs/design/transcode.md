@@ -2423,7 +2423,13 @@ output, before the encoder starts:
   and 0.08 in place of 0.04, 0.014 in place of 0.01, "`r_frame_rate`" in
   [compat-cli.md](compat-cli.md)) or when three packets more or fewer come
   before the last track (`rate_is_clear` in `ffprobe/iso.rs`). This also
-  refuses some sources whose rate is right. An encode of numbered
+  refuses some sources whose rate is right. Two more kinds are refused. The
+  first is a source whose edit list starts inside a frame: FFmpeg leaves that
+  frame out and starts the next one at the edit's start. The second is encoded
+  sound of a source that a chapter, subtitle or data track starts before its
+  sound and video: FFmpeg starts that sound earlier, by the encoder's
+  priming. Copied sound and the video keep their distance to such a track. An
+  encode of numbered
   frames that fails goes to the fallback: the x264 program works out one time
   base for all the times, and stops where it is past 32 bits.
 - **Passthrough.** With `-fps_mode passthrough` the output counts from the

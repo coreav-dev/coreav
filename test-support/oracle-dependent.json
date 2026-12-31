@@ -774,7 +774,9 @@
   "crates/coreav-cli/tests/ffmpeg_matroska_rate.rs": [
     "a_frame_limit_behind_a_pause_in_mp4_ends_the_sound_as_ffmpeg_does",
     "a_frame_limit_ends_the_sound_at_a_whole_frame_behind_a_pause",
+    "a_late_or_uneven_mp4_video_cut_inside_a_frame_goes_to_ffmpeg",
     "a_sound_track_without_packets_does_not_set_the_start",
+    "an_mp4_video_that_starts_after_a_text_track_keeps_its_distance",
     "an_mp4_video_that_starts_late_keeps_its_start",
     "constant_rates_keep_the_rate_and_times_of_ffmpeg",
     "copied_sound_comes_back_to_its_times_as_in_ffmpeg",
