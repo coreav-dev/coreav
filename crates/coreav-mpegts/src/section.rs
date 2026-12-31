@@ -148,7 +148,8 @@ fn section_total(data: &[u8]) -> Option<usize> {
 /// value all ones, no reflection, no final XOR). Over a whole section with
 /// its `CRC_32` field, the result is 0.
 pub fn crc32(data: &[u8]) -> u32 {
-    let [t0, t1, t2, t3, t4, t5, t6, t7] = &CRC_STEPS;
+    let steps: &[[u32; 256]; 8] = &CRC_STEPS;
+    let [t0, t1, t2, t3, t4, t5, t6, t7] = steps;
     let step =
         |table: &[u32; 256], byte: u8| table.get(usize::from(byte)).copied().unwrap_or_default();
     let chunks = data.chunks_exact(8);
@@ -176,33 +177,43 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// polynomial division leaves in the register for a top byte `i`
 /// followed by `k` zero bytes, so the rows of eight bytes added together
 /// step the register over all eight.
-const CRC_STEPS: [[u32; 256]; 8] = {
-    let mut steps = [[0u32; 256]; 8];
+#[cfg(not(target_family = "wasm"))]
+const CRC_STEPS: [[u32; 256]; 8] = crc_steps();
+/// Made at the first use: the rows do not compress, and a WebAssembly module
+/// is downloaded.
+#[cfg(target_family = "wasm")]
+static CRC_STEPS: std::sync::LazyLock<[[u32; 256]; 8]> = std::sync::LazyLock::new(crc_steps);
+
+const fn crc_steps() -> [[u32; 256]; 8] {
+    let mut row = [0; 256];
+    let mut cells: &mut [u32] = &mut row;
+    let mut top = 0;
+    while let [cell, rest @ ..] = cells {
+        *cell = top << 24;
+        cells = rest;
+        top += 1;
+    }
+    let mut steps = [[0; 256]; 8];
     let mut rows: &mut [[u32; 256]] = &mut steps;
-    let mut zeros = 0;
-    while let [row, later @ ..] = rows {
-        let mut cells: &mut [u32] = row;
-        let mut top = 0u32;
+    while let [first, later @ ..] = rows {
+        let mut cells: &mut [u32] = &mut row;
         while let [cell, rest @ ..] = cells {
-            let mut crc = top << 24;
             let mut bit = 0;
-            while bit < 8 * (zeros + 1) {
-                crc = if crc & 0x8000_0000 != 0 {
-                    (crc << 1) ^ 0x04C1_1DB7
+            while bit < 8 {
+                *cell = if *cell & 0x8000_0000 != 0 {
+                    (*cell << 1) ^ 0x04C1_1DB7
                 } else {
-                    crc << 1
+                    *cell << 1
                 };
                 bit += 1;
             }
-            *cell = crc;
             cells = rest;
-            top += 1;
         }
+        *first = row;
         rows = later;
-        zeros += 1;
     }
     steps
-};
+}
 
 /// The fields every long-form section shares (2.4.4.4 and 2.4.4.9).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
