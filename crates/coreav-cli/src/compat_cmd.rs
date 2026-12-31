@@ -621,7 +621,7 @@ fn summary_source<S: Source>(
 }
 
 fn summarize(
-    probed: ffprobe::Probed<'_>,
+    mut probed: ffprobe::Probed<'_>,
     name: &str,
     index: usize,
 ) -> Result<SummaryOutput, Failure> {
@@ -636,6 +636,7 @@ fn summarize(
             ));
         }
     }
+    probed.report.state_opus_rate();
     let rendered = ffprobe::summary::render(&probed.report, index, name)?;
     let warnings = ffprobe::summary::warnings(&probed.report)?;
     Ok(SummaryOutput {
