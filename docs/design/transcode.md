@@ -2778,12 +2778,17 @@ information command once).
    expected otherwise ("Which frames"; for the rounds after round 2);
    the
    first video frame's time minus the first audio packet's equals the
-   source's within 1 ms. Fixtures 100%; corpus at least 99% of files.
+   source's within 1 ms. In B9, a command with `-fps_mode passthrough`
+   counts from the start of the source file ("Passthrough"), which
+   `ffprobe` gives for the source: its first frame is at the tick of the
+   output's time base nearest to the source's time less that start. Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source
    stream's in count and data, and the same stream of `coreav remux` of
-   the same input in timestamps and durations. Fixtures 100%; corpus at
-   least 99% of files with audio.
+   the same input in timestamps and durations. In B9, a command with
+   `-fps_mode passthrough` has every timestamp earlier by exactly the
+   start of the source file, and the same durations. Fixtures 100%; corpus
+   at least 99% of files with audio.
 4. **B4, quality.** PSNR is the `average` of FFmpeg's `psnr` filter, over
    all planes, pairing the `n`-th presented frame of each input: both
    inputs read with `-noautorotate` and `-reinit_filter 0`, each through
