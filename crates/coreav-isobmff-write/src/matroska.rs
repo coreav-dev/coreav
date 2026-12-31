@@ -2337,7 +2337,7 @@ fn track_language(language_tag: &str, legacy: Option<&str>) -> [u8; 3] {
 
 /// An ISO 639-2/T code: Matroska's 639-2 bibliographic codes mapped to
 /// their terminologic forms; `und` for anything that is not three letters.
-fn language(language: &str) -> [u8; 3] {
+pub fn language(language: &str) -> [u8; 3] {
     let code = match language {
         "alb" => "sqi",
         "arm" => "hye",

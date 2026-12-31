@@ -116,6 +116,13 @@ pub struct IsoMeta {
     pub names_supported: bool,
     /// Every tag was read, whether or not every cover picture was.
     pub tags_complete: bool,
+    /// A limit kept a metadata item other than a cover picture from being read.
+    pub tags_unread: bool,
+    /// The name of each track, also where `ffprobe` takes its UTF-8 for another
+    /// encoding.
+    pub track_names: Vec<Option<String>>,
+    /// As `tags_unread`, for each track.
+    pub track_tags_unread: Vec<bool>,
     /// Where a tag was over [`Limits::max_box_bytes`] and read, whether each
     /// tag was set once, by an item that `ffprobe` reads alike.
     pub long_tags_plain: Option<bool>,
@@ -345,6 +352,9 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
     )?;
     let mut out = IsoMeta {
         names_supported: meta.complete && names_supported,
+        track_names: items.iter().map(|items| track_name(items)).collect(),
+        tags_unread: meta.over_bound,
+        track_tags_unread: meta.tracks.iter().map(|t| t.over_bound).collect(),
         tags_complete: meta.complete_but_covers
             && names_supported
             && !repeated
@@ -561,6 +571,29 @@ fn c_str(bytes: &[u8]) -> &[u8] {
 
 fn utf8(bytes: &[u8]) -> String {
     String::from_utf8_lossy(c_str(bytes)).into_owned()
+}
+
+/// The last name of a track, read as UTF-8 where it is.
+fn track_name(items: &[(usize, &Item)]) -> Option<String> {
+    let name = items.iter().rev().find_map(|(_, item)| match &item.value {
+        ItemValue::UserData { kind, payload } if kind.0 == *b"name" => Some(payload),
+        _ => None,
+    })?;
+    // The length of a QuickTime text, not the first letter of a name.
+    let text = match atom_text(name) {
+        (Some(code), text) if name.first().is_some_and(u8::is_ascii_control) => {
+            if mac_text(code) {
+                mac_roman(text)
+            } else {
+                utf8(text)
+            }
+        }
+        _ => match std::str::from_utf8(c_str(name)) {
+            Ok(text) => text.to_owned(),
+            Err(_) => user_data_name(name).unwrap_or_else(|| utf8(name)),
+        },
+    };
+    Some(text).filter(|text| !text.is_empty())
 }
 
 fn user_data_name(bytes: &[u8]) -> Option<String> {
@@ -1541,6 +1574,44 @@ mod tests {
             major_brand: FourCc(*brand),
             minor_version: 0,
             compatible_brands: brand.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_last_name_of_a_track_counts() {
+        let named = |kind: &[u8; 4], name: &str| Item {
+            track: Some(0),
+            value: atom_item(kind, name.as_bytes()),
+        };
+        let all = [
+            named(b"name", "First"),
+            named(b"name", "\u{65e5}\0"),
+            named(b"titl", "Other"),
+        ];
+        let items: Vec<_> = all.iter().enumerate().collect();
+        assert_eq!(track_name(&items).as_deref(), Some("\u{65e5}"));
+        assert_eq!(track_name(&items[2..]), None);
+    }
+
+    #[test]
+    fn a_track_name_is_read_in_every_form() {
+        let long = [&b"\x01\x2c\0\0"[..], &[b'n'; 300]].concat();
+        for (payload, name) in [
+            (&b"Caf\xc3\xa9"[..], Some("Caf\u{e9}")),
+            (b"Caf\xe9 mix", Some("Caf\u{fffd} mix")),
+            (b"\x8e", Some("\u{e9}")),
+            (b"\0\x05\x55\xc4Caf\xc3\xa9", Some("Caf\u{e9}")),
+            (b"\0\x04\0\0Caf\x8e", Some("Caf\u{e9}")),
+            (&long, Some(&"n".repeat(300))),
+            (b"\0\0\x55\xc4", None),
+            (b"", None),
+        ] {
+            let value = atom_item(b"name", payload);
+            let item = Item {
+                track: Some(0),
+                value,
+            };
+            assert_eq!(track_name(&[(0, &item)]).as_deref(), name, "{payload:?}");
         }
     }
 

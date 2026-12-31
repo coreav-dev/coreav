@@ -477,6 +477,13 @@ pub struct Report {
     pub chapters_converted: bool,
     /// Whether complete ISO metadata establishes supported names, absent otherwise.
     pub iso_names_supported: Option<bool>,
+    /// The name of each track of an ISO file, also where `ffprobe` takes its
+    /// UTF-8 for another encoding.
+    pub iso_track_names: Vec<Option<String>>,
+    /// An ISO file has tags that were not read, for their size.
+    pub iso_tags_unread: bool,
+    /// The same for each track's own.
+    pub iso_track_tags_unread: Vec<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the
     /// file's tags may not be the ones `ffprobe` shows.
     pub long_tags_differ: bool,

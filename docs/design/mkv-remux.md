@@ -218,8 +218,9 @@ time and all together):
   `compilation`, of which FFmpeg stores the low byte, and `tmpo` of two bytes.
   `track` and `disc` are a number and a total, and are left out when the number
   is 0. The number is the one that the text starts with, and the total the one
-  after the first slash. `location` becomes a `loci` box beside the list, with
-  FFmpeg's language code 0, so that a reader prints the same tags for both files.
+  after the first slash. `location` becomes a `loci` box beside the list, so that
+  a reader prints the same tags for both files. Its language is that of a second
+  tag such as `location-eng`, or FFmpeg's code 0.
 - **A stream's** `title` is a `name` box in the track's `udta`, and its
   `handler_name` the name in the track's handler box. The `encoder` of a copied
   video is the compressor name of its sample entry, cut at 31 bytes and a whole

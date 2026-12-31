@@ -1119,6 +1119,7 @@ fn remux<S: Source, R: Source, W: Write>(
     let clock = chapters::clock(kept.iter().map(|k| k.track.timescale));
     let chapters =
         ChapterTrack::add_that_fits(&options.chapters, &mut muxer, clock, movie_timescale)?;
+    let replaced_titles = chapters.as_ref().map_or(0, |track| track.replaced_titles);
     let first_timecode = muxer.track_count();
     let mut timecodes = Vec::new();
     for (n, t) in options.timecodes.iter().enumerate() {
@@ -1274,6 +1275,7 @@ fn remux<S: Source, R: Source, W: Write>(
         dropped_boxes,
         dropped_boxes_not_listed: not_listed,
         uncopied_metadata,
+        replaced_titles,
         cleared,
         source_moov_first: file.moov_first,
         bytes_written: head.total(),

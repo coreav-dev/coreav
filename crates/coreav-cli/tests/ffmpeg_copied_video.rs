@@ -301,6 +301,9 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
     audio.extend(["-movflags", "empty_moov+default_base_moof"]);
     audio.extend(["-frag_duration", "170000", "-f", "mp4", &fragments]);
     oracle(&audio);
+    let named = ["-metadata:s:a", "handler_name=Commentary"];
+    let named = [&named[..], &["-metadata", "title=Film"]].concat();
+    files.make("named.mp4", "64x48", "48000", ["0", "0"], &named);
     let one = ["-map", "0:v:0", "-map", "0:a:0"];
     for (inputs, options) in [
         (&["first.mp4"][..], with(&[], &[])),
@@ -311,6 +314,11 @@ fn copied_video_beside_encoded_audio_matches_the_oracle() {
             with(&one, &["-b:a", "96k", "-movflags", "+faststart"]),
         ),
         (&["first.mp4"], with(&["-map", "0:a", "-map", "0:v"], &[])),
+        (&["named.mp4"], with(&[], &[])),
+        (
+            &["first.mp4", "named.mp4"],
+            with(&["-map", "0:v", "-map", "1:a"], &[]),
+        ),
         // MP4 has no place for the album of one track.
         (&["album.mp4"], with(&[], &[])),
         (&["second.mp4"], with(&[], &["-ar", "44100", "-ac", "1"])),
@@ -913,17 +921,95 @@ fn copied_video_beside_encoded_audio_keeps_the_chapters() {
     }
 }
 
+/// The tags of a file over 16 MiB, and a track name that `ffprobe` can't read
+/// back, are left out with a warning.
+#[test]
+fn copied_video_beside_encoded_audio_warns_of_tags_it_leaves_out() {
+    let files = Files::new("left-out");
+    let name = format!("title={}", "n".repeat(28_270));
+    let name = ["-metadata:s:a", &name, "-metadata", "title=Film"];
+    files.make("name.mp4", "64x48", "48000", ["0", "0"], &name);
+    files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
+    for (output, lyrics) in [("long.mp4", 2 << 20), ("huge.mp4", 17 << 20)] {
+        let tags = files.path("tags.txt");
+        let text = format!(";FFMETADATA1\ntitle=Film\nlyrics={}\n", "l".repeat(lyrics));
+        std::fs::write(&tags, text).unwrap();
+        let (source, output) = (files.path("plain.mp4"), files.path(output));
+        let mut args = vec!["-i", &source, "-i", &tags, "-map", "0"];
+        args.extend(["-map_metadata", "1", "-c", "copy", "-strict", "-2", &output]);
+        oracle(&args);
+    }
+    let other = with(&["-map", "0:v", "-map", "1:a"], &[]);
+    let alone = vec!["-vn", "-c:a", "aac"];
+    let first = vec!["-map", "0:a", "-c:a", "aac"];
+    // A name in a box that the reader leaves out for its size.
+    let tags = files.path("tags.txt");
+    let text = format!(";FFMETADATA1\n[STREAM]\ntitle={}\n", "n".repeat(5 << 18));
+    std::fs::write(&tags, text).unwrap();
+    let (source, output) = (files.path("plain.mp4"), files.path("unread.mp4"));
+    let mut args = vec!["-i", &source, "-i", &tags, "-map", "0"];
+    args.extend(["-map_metadata:s:a", "1:s:0", "-metadata", "title=Film"]);
+    args.extend(["-c", "copy", "-strict", "-2", &output]);
+    oracle(&args);
+    for (inputs, options, title, warned) in [
+        (&["huge.mp4"][..], alone, Some("Film"), true),
+        (&["long.mp4", "plain.mp4"], first, Some("Film"), false),
+        (&["unread.mp4"], with(&[], &[]), Some("Film"), true),
+        (&["plain.mp4", "unread.mp4"], other.clone(), None, true),
+        (&["long.mp4"], with(&[], &[]), Some("Film"), false),
+        (&["huge.mp4"], with(&[], &[]), None, true),
+        (&["name.mp4"], with(&[], &[]), Some("Film"), true),
+        // The file's tags are those of the first input.
+        (&["plain.mp4", "huge.mp4"], other.clone(), None, false),
+        (&["plain.mp4", "name.mp4"], other, None, true),
+    ] {
+        let result = files.native(inputs, &options, "out.mp4");
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{inputs:?}: {said}");
+        let found = said.matches("some tags are not in the output").count();
+        assert_eq!(found, usize::from(warned), "{inputs:?}: {said}");
+        let listing = files.listing("out.mp4");
+        assert_eq!(
+            listing.format["tags"]["title"].as_str(),
+            title,
+            "{inputs:?}"
+        );
+        let audio = listing.streams.last().unwrap();
+        assert_eq!(audio["tags"].get("name"), None, "{inputs:?}");
+    }
+    // A chapter title counts as well.
+    let chapter = "[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=300\ntitle=C \u{fffd}\n";
+    std::fs::write(&tags, format!(";FFMETADATA1\n{chapter}")).unwrap();
+    let output = files.path("changed.mp4");
+    let mut args = vec!["-i", &source, "-i", &tags, "-map", "0"];
+    args.extend(["-map_chapters", "1", "-metadata:s:a", "title=A \u{fffd}"]);
+    args.extend(["-c", "copy", "-strict", "-2", &output]);
+    oracle(&args);
+    let result = files.native(&["changed.mp4"], &SHAPE, "out.mp4");
+    let said = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{said}");
+    assert!(said.contains("2 texts have the character U+FFFD"), "{said}");
+    // QuickTime text has its length and language before it.
+    let named = std::fs::read(&source).unwrap();
+    let named = track_text(named, b"name", "Caf\u{e9}");
+    std::fs::write(files.path("quicktime.mp4"), named).unwrap();
+    for options in [&SHAPE[..], &["-vn", "-c:a", "aac"]] {
+        let result = files.native(&["quicktime.mp4"], options, "out.mp4");
+        assert!(result.status.success(), "{result:?}");
+        let listing = files.listing("out.mp4");
+        let audio = listing.streams.last().unwrap();
+        assert_eq!(audio["tags"]["name"], "Caf\u{e9}", "{options:?}");
+    }
+}
+
 #[test]
 fn copied_video_beside_encoded_audio_refuses_what_would_differ() {
     let files = Files::new("refusals");
     files.make("plain.mp4", "64x48", "48000", ["0", "0"], &[]);
-    files.make(
-        "named.mp4",
-        "64x48",
-        "48000",
-        ["0", "0"],
-        &["-metadata:s:a", "handler_name=Commentary"],
-    );
+    // The reader cuts it at 256 bytes.
+    let long = format!("handler_name={}", "n".repeat(257));
+    let long = ["-metadata:s:a", &long];
+    files.make("named.mp4", "64x48", "48000", ["0", "0"], &long);
     files.make(
         "forced.mp4",
         "64x48",

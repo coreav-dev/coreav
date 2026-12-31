@@ -58,12 +58,13 @@ pub(crate) fn mapping(channels: u8) -> Vec<u8> {
 
 /// The comment header (RFC 7845 section 5.2) with `encoder` as its tag of
 /// that name and the source's tags as the pinned FFmpeg carries them: the stream's before the file's, a name given
-/// twice taken once, and four names in their Vorbis comment spelling.
+/// twice taken once, and four names in their Vorbis comment spelling. With it,
+/// how many of the comments have the character U+FFFD.
 pub(crate) fn tags(
     encoder: &str,
     stream: &[(String, String)],
     file: &[(String, String)],
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, usize)> {
     const VENDOR: &[u8] = b"CoreAV";
     let mut file: Vec<_> = file.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     for own in ["creation_time", "encoder"] {
@@ -102,7 +103,8 @@ pub(crate) fn tags(
         out.extend_from_slice(&(comment.len() as u32).to_le_bytes());
         out.extend_from_slice(comment.as_bytes());
     }
-    Ok(out)
+    let replaced = |comment: &&String| comment.contains(char::REPLACEMENT_CHARACTER);
+    Ok((out, comments.iter().filter(replaced).count()))
 }
 
 /// One logical stream's pages, written as they fill.
@@ -365,7 +367,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect()
         };
-        let header = tags(
+        let (header, replaced) = tags(
             "CoreAV libopus",
             &pairs(&[("title", "a"), ("ENCODER", "x"), ("creation_time", "t")]),
             &pairs(&[
@@ -379,6 +381,7 @@ mod tests {
             ]),
         )
         .unwrap();
+        assert_eq!(replaced, 0);
         let mut rest = header.strip_prefix(b"OpusTags").unwrap();
         let word = |rest: &mut &[u8]| {
             let (n, after) = rest.split_at(4);

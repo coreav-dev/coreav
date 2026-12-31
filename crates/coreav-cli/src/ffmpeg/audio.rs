@@ -2,6 +2,8 @@ use super::args::{AudioEncoder, Command, Encoding, MapMetadata, Muxer};
 use super::{Job, Refusal};
 use crate::ffprobe::{Report, Stream, StreamKind};
 use coreav_isobmff_write::mkv_output::SourceChapter;
+#[cfg(feature = "transcode")]
+use coreav_transcode::audio::Mp4Tags;
 
 pub(super) fn plan(
     command: &Command,
@@ -90,7 +92,7 @@ pub(super) fn plan(
         _ if command.muxer.matroska().is_some() => {
             report.tags_incomplete || has_tag_languages(report, stream)
         }
-        _ => has_unpreserved_metadata(report, stream),
+        _ => cut_handler_name(report, stream),
     };
     if command.map_metadata == MapMetadata::Default && unpreserved {
         return Err(Refusal::not_native(
@@ -134,20 +136,66 @@ fn has_tag_languages(report: &Report, stream: &Stream) -> bool {
         })
 }
 
-/// Whether the source has other tags than those that every MP4 file and
-/// encoder states. In Matroska their names are in upper case.
-pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool {
+/// What the MP4 output of an encode of `stream` says of the source: the tags
+/// of the file given, those of the stream, and its language.
+#[cfg(feature = "transcode")]
+pub(super) fn mp4_tags(
+    report: &Report,
+    stream: usize,
+    file: &[(String, String)],
+    room: u64,
+) -> Mp4Tags {
+    let own = report.streams.get(stream).map(|stream| &stream.tags);
+    let mut own = own.cloned().unwrap_or_default();
+    let iso = report.iso_names_supported.is_some();
+    // FFmpeg reads the name of an MP4 track as `name`, writes that of a
+    // `title`, and so loses it.
+    if iso && !own.iter().any(|(key, _)| key.eq_ignore_ascii_case("title")) {
+        let name = report.iso_track_names.get(stream).cloned().flatten();
+        own.extend(name.map(|name| ("title".to_owned(), name)));
+    }
+    let language = own
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("language"))
+        .map_or("und", |(_, language)| language);
+    let stated = <[u8; 3]>::try_from(language.as_bytes()).ok();
+    Mp4Tags {
+        language: stated
+            .filter(|code| iso && code.iter().all(u8::is_ascii_lowercase))
+            .unwrap_or_else(|| coreav_isobmff_write::mp4_language(language)),
+        tags: coreav_isobmff_write::AudioTags::new(file, &own, room),
+    }
+}
+
+/// Whether the reader may have cut the name of an MP4 track's handler.
+pub(super) fn cut_handler_name(report: &Report, stream: &Stream) -> bool {
+    report.iso_names_supported.is_some()
+        && stream.tags.iter().any(|(key, name)| {
+            key == "handler_name" && name.len() >= coreav_isobmff::MAX_HANDLER_NAME
+        })
+}
+
+/// Whether the file has other tags than those that every MP4 file states. In
+/// Matroska their names are in upper case.
+pub(super) fn has_file_tags(report: &Report) -> bool {
     report.format_tags.iter().any(|(key, _)| {
         !matches!(
             key.to_ascii_lowercase().as_str(),
             "major_brand" | "minor_version" | "compatible_brands" | "encoder"
         )
-    }) || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
-        "language" => value != "und",
-        "handler_name" => value != "SoundHandler",
-        "vendor_id" | "encoder" | "duration" => false,
-        _ => true,
     })
+}
+
+/// Whether the source has other tags than those that every MP4 file and
+/// encoder states.
+pub(super) fn has_unpreserved_metadata(report: &Report, stream: &Stream) -> bool {
+    has_file_tags(report)
+        || (stream.tags.iter()).any(|(key, value)| match key.to_ascii_lowercase().as_str() {
+            "language" => value != "und",
+            "handler_name" => value != "SoundHandler",
+            "vendor_id" | "encoder" | "duration" => false,
+            _ => true,
+        })
 }
 
 /// The `-b:a` of the command, in bits a second.
@@ -309,6 +357,7 @@ pub(super) fn write(
         if command.muxer == Muxer::Mp3 {
             encoded
                 .write_mp3(&file_tags, chapters, &time, out)
+                .map(|replaced| command.replaced_texts.set(replaced))
                 .map_err(crate::transcode::failure)?;
             return Ok(serde_json::Value::Null);
         }
@@ -316,18 +365,17 @@ pub(super) fn write(
         if matroska.is_some() || command.muxer.ogg() {
             let source = report.streams.get(stream);
             match matroska {
-                Some(doc_type) => encoded
-                    .write_matroska(
-                        doc_type,
-                        source.is_some_and(super::is_default),
-                        &stream_tags,
-                        &file_tags,
-                        &time,
-                        out,
-                    )
-                    .map(|replaced| command.replaced_texts.set(replaced)),
+                Some(doc_type) => encoded.write_matroska(
+                    doc_type,
+                    source.is_some_and(super::is_default),
+                    &stream_tags,
+                    &file_tags,
+                    &time,
+                    out,
+                ),
                 None => encoded.write_ogg(&stream_tags, &file_tags, &time, out),
             }
+            .map(|replaced| command.replaced_texts.set(replaced))
             .map_err(|error| match error {
                 coreav_transcode::Error::Remux(ExtractError::Write(kind)) if pipe => {
                     WriteFailure::Rejected(Failure::Io(kind))
@@ -349,15 +397,36 @@ pub(super) fn write(
                 compatible: vec![FourCc(*b"isom"), FourCc(*b"iso2"), FourCc(*b"mp41")],
             }
         };
+        let tags = match command.map_metadata {
+            MapMetadata::Strip => Mp4Tags {
+                language: *b"und",
+                ..Mp4Tags::default()
+            },
+            _ => mp4_tags(
+                report,
+                stream,
+                &file_tags,
+                limits.isobmff.max_retained_bytes,
+            ),
+        };
+        let incomplete = match report.iso_names_supported {
+            Some(_) => report.iso_tags_unread,
+            None => report.tags_incomplete,
+        };
+        let incomplete = incomplete && command.map_metadata == MapMetadata::Default;
+        let left_out = tags.tags.left_out;
         encoded
             .write_mp4(
                 file_type,
                 chapters.iter().map(super::mp4_chapter).collect(),
+                tags,
                 &limits.isobmff,
                 &time,
                 out,
             )
+            .map(|replaced| command.replaced_texts.set(replaced))
             .map_err(crate::transcode::failure)?;
+        super::warn_of_missing_tags(command, incomplete, left_out);
         Ok(serde_json::Value::Null)
     };
     if pipe {

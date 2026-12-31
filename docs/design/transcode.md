@@ -1047,13 +1047,30 @@ of the first 64 packets, or begin inside one: their silence is the whole
 output.
 
 Commands selecting other streams beside the encoded audio, multiple audio
-streams, video encoder settings, trim options or source metadata
-that this writer does not preserve are refused before encoding, and so are
+streams, video encoder settings, trim options or source dispositions
+are refused before encoding, and so are
 chapters in another output than MP4, M4A or MP3. M4A accepts
 AAC only. `-map_metadata -1` on M4A discards source tags. Encoder-generated
 container tags, file sizes and compressed bit rates need not be identical
 to FFmpeg's, since CoreAV writes the container and decodes the source.
 Missing encoder programs and unsupported sources leave no published output.
+
+MP4 and M4A output keeps the tags of the file and the stream as a copy of a
+Matroska file does, with the same limits and warnings
+([`mkv-remux.md`](mkv-remux.md), "Tags"). `EncodedAudio::write_mp4` takes them as
+`Mp4Tags`, and so does the audio encoded beside a copied video, whose file tags
+are those of the first input instead. The tags that describe the source's
+encoding, `iTunSMPB` among them, have no item there. Differences from FFmpeg:
+
+- The track keeps its name. FFmpeg writes a stream's `title` as the name of an
+  MP4 track and reads it back as `name`, so it loses the name of an MP4 source,
+  and it writes none in M4A.
+- The language of a Matroska source is an ISO 639-2/T code. That of an MP4 source
+  is written as it is stored, or as `und` when it is not three letters.
+- The file does not name FFmpeg as its writer.
+
+A source in MP4 whose handler name has 256 bytes or more is refused: the reader
+cuts it there, so the rest would be lost without a word.
 
 ### Ogg Opus output
 

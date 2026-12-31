@@ -1072,7 +1072,9 @@ fn write_planned(
     // The tags of a Matroska output. A long tag can hide the one that a map
     // selects by.
     let mut long_tags = None;
-    if command.more_inputs.is_empty() && needs_large_tags(&command, &probed) {
+    let first_alone = command.more_inputs.is_empty()
+        || matches!(&probed, Ok(report) if encodes_audio_alone(&command, report));
+    if first_alone && needs_large_tags(&command, &probed) {
         let copy = probed
             .as_mut()
             .ok()
@@ -1359,9 +1361,9 @@ fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
     }
 }
 
-/// Warns where an MP4 output of a Matroska source lacks tags for their size.
-fn warn_of_missing_tags(command: &Command, tags: Option<&SourceTags>, left_out: usize) {
-    if command.warnings && (left_out > 0 || tags.is_some_and(|tags| tags.incomplete)) {
+/// Warns where an MP4 output lacks tags of its source for their size.
+fn warn_of_missing_tags(command: &Command, incomplete: bool, left_out: usize) {
+    if command.warnings && (left_out > 0 || incomplete) {
         let _ = writeln!(std::io::stderr(), "{NO_TAGS}");
     }
 }
@@ -1390,11 +1392,13 @@ fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
 /// output is in a container whose writer takes tags of any size.
 fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
     let muxer = command.muxer;
-    if muxer == Muxer::Mp4 {
+    if matches!(muxer, Muxer::Mp4 | Muxer::Ipod) {
         return probed.as_ref().is_ok_and(|report| {
-            report.tags_incomplete
+            let copied = muxer == Muxer::Mp4
                 && !command.without_tags
-                && format_name(report) == Some("matroska,webm")
+                && format_name(report) == Some("matroska,webm");
+            let encoded = command.map_metadata == args::MapMetadata::Default;
+            report.tags_incomplete && (copied || encoded && encodes_audio_alone(command, report))
         });
     }
     if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
@@ -4697,7 +4701,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             )
             .map_err(WriteFailure::from)
             .map(|summary| {
-                warn_of_missing_tags(command, tags.as_ref(), summary.left_out_tags);
+                let incomplete = tags.as_ref().is_some_and(|tags| tags.incomplete);
+                warn_of_missing_tags(command, incomplete, summary.left_out_tags);
                 command.replaced_texts.set(summary.replaced_texts);
                 crate::remux::matroska_document(&summary)
             })
@@ -5235,6 +5240,9 @@ mod tests {
                 ("start_time", Value::Time(0.0)),
             ],
             iso_names_supported: Some(true),
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
             ..Report::default()
         };
         let command = args::parse(
@@ -5536,6 +5544,9 @@ mod tests {
             chapters_converted: false,
             long_tags_differ: false,
             iso_names_supported: None,
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),
@@ -5604,6 +5615,9 @@ mod tests {
             chapters_converted: false,
             long_tags_differ: false,
             iso_names_supported: None,
+            iso_track_names: Vec::new(),
+            iso_tags_unread: false,
+            iso_track_tags_unread: Vec::new(),
             summary: Default::default(),
             summary_aspects: Vec::new(),
             other_sizes: Vec::new(),

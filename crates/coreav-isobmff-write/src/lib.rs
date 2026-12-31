@@ -62,13 +62,13 @@ pub mod ts_output;
 
 pub use chapters::chapters_within;
 pub use clip::{clip_audio_mp4, clip_mp4, clip_mp4_input_seek, clip_mp4_range};
-pub use item_list::SourceTags;
+pub use item_list::{AudioTags, SourceTags};
 pub use join::join_mp4;
 pub use m4a::{KeptCovers, extract_audio, extract_audio_from};
 pub use matroska::{
     DroppedAdditions, MAX_LISTED_ADDITIONS, MatroskaDroppedTrack, MatroskaRemuxError,
     MatroskaRemuxOptions, MatroskaRemuxSummary, MatroskaRemuxTrack, check_matroska_aac_copy,
-    remux_matroska, remux_matroska_compatible, remux_matroska_replacing,
+    language as mp4_language, remux_matroska, remux_matroska_compatible, remux_matroska_replacing,
 };
 pub use remux::{
     remux_mp4, remux_mp4_inputs, remux_mp4_inputs_with_options, remux_mp4_replacing, sanitize_mp4,
@@ -682,6 +682,9 @@ pub struct RemuxSummary {
     /// Where the movie's `udta` and `meta` boxes that are too large to copy
     /// are in the source, with every cover picture in them.
     pub uncopied_metadata: Vec<core::ops::Range<u64>>,
+    /// How many of the chapter titles given to the remux have the character
+    /// U+FFFD in the output.
+    pub replaced_titles: usize,
     /// Header fields that sanitization cleared, in source order.
     pub cleared: Vec<Cleared>,
     /// Whether the source's movie box already came before its media data.
