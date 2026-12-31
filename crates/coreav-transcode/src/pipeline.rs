@@ -1060,7 +1060,12 @@ fn encode_and_mux<S: Source, W: Write>(
         })
     } else {
         AudioPlacement::Source {
-            origin_ns: u64::try_from(origin_ns.max(0)).unwrap_or(u64::MAX),
+            origin_ns: match u64::try_from(origin_ns.max(0)) {
+                Err(_) if encode.is_some() => {
+                    return Err(unsupported("encoded audio in a file that starts this late"));
+                }
+                origin => origin.unwrap_or(0),
+            },
         }
     };
     let mut audio = match (encode, &options.audio) {

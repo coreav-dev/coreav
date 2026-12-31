@@ -1044,6 +1044,24 @@ fn passthrough_encodes_count_from_the_files_start() {
         }
         assert_eq!(times("far-out.mp4"), times("now-out.mp4"), "{start}");
     }
+    // Encoded sound counts from a start of up to 2^64 nanoseconds.
+    for (start, code) in [("18446744073", 0), ("18446744074", 4)] {
+        for (offset, output) in [("1", "now-out.mp4"), (start, "far-out.mp4")] {
+            let shift = ["-c", "copy", "-output_ts_offset", offset, "far.mp4"];
+            ffmpeg(dir, &[&["-i", "b.mp4"][..], &shift].concat());
+            let encode = [&["-i", "far.mp4"][..], &passthrough, &["-c:a", "aac"]].concat();
+            std::fs::remove_file(dir.join(output)).unwrap();
+            let result = native(dir, &[&encode[..], &[output]].concat());
+            let expected = if offset == "1" { 0 } else { code };
+            assert_eq!(result.status.code(), Some(expected), "{start}: {result:?}");
+        }
+        let output = |file: &str| std::fs::read(dir.join(file)).ok();
+        let far = output("far-out.mp4");
+        assert!(
+            far == output("now-out.mp4").filter(|_| code == 0),
+            "{start}"
+        );
+    }
     // The track's clock can't hold the start that its edit list states.
     let coarse = [
         "-video_track_timescale",
