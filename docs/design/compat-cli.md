@@ -294,8 +294,9 @@ ISO base media packets keep the decode durations in `stts` and `trun`,
 even when the stream has composition offsets.
 
 A Matroska or WebM Opus track plays at 48 kHz, which `sample_rate` states
-whatever the track's `SamplingFrequency`: that is the rate of the encoder's
-input (RFC 7845 5.1).
+whatever the track's `SamplingFrequency`. FFmpeg writes the rate of the
+encoder's input there, which `OpusHead` states too (RFC 7845 5.1); CoreAV
+writes 48,000 ([mkv-write.md](mkv-write.md)).
 
 Matroska and WebM list the samples a decoder discards as Skip Samples
 packet side data (RFC 9559): a track's `CodecDelay` on its first packet,

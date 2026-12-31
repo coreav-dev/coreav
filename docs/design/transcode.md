@@ -203,11 +203,14 @@ reading of the programs' help:
 - The sample aspect ratio through `-vf setsar=N/D`, not `-aspect` or
   `-x264-params sar=N/D`: `-aspect` takes a display aspect ratio as a number,
   and 4095:4096 at 720x480 came back as 8:9. `-x264-params` gives the encoder
-  a ratio that the frames do not state, and then `-crf 0` and `-qp 0` are not
-  lossless: 79 dB, with `trellis=1 fast_pskip=1` in the stream's settings
-  where a lossless encode has 0. With `setsar` the frames state the ratio, the
-  stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and lossless
-  8-bit encodes are exact. Over 224 encodes (5 pixel formats, 12 sets of options, 4
+  a ratio that the frames do not state, and then 8-bit encodes with `-crf 0`
+  or `-qp 0` can lose samples: 78 to 79 dB on three fixtures, with
+  `trellis=1 fast_pskip=1` in the stream's settings where a lossless encode
+  has 0. `-qp 0` was measured on the FFmpeg program itself, because
+  `coreav ffmpeg` hands it over. With `setsar` the frames state the ratio, the
+  stream's VUI has it (10:11, 64:45 and 4095:4096 checked), and 8-bit encodes
+  with either option are exact. At 10 bits `-crf 0` is not lossless with
+  either way of stating the ratio (60 to 61 dB); `-qp 0` with `setsar` is. Over 224 encodes (5 pixel formats, 12 sets of options, 4
   ratios) only lossless ones differ between the two. `coreav transcode` passes
   no ratio to FFmpeg: the Matroska stream makes FFmpeg take square pixels, so
   the H.264 stream says 1:1 and only the output file states the ratio. For
@@ -2780,15 +2783,28 @@ information command once).
    first video frame's time minus the first audio packet's equals the
    source's within 1 ms. In B9, a command with `-fps_mode passthrough`
    counts from the start of the source file ("Passthrough"), which
-   `ffprobe` gives for the source: its first frame is at the tick of the
-   output's time base nearest to the source's time less that start. Fixtures 100%; corpus at least 99% of files.
+   `ffprobe` gives for the source: its first frame is at the source's time
+   less that start, as the output's clocks hold it. An empty edit states
+   that delay at the nearest tick of the movie clock (ISO/IEC 14496-12
+   8.6.6), and the frame is at the tick of the video's time base nearest to
+   that. An output without an empty edit has only the video's time base. A
+   time halfway between two ticks may be at either. The source's
+   time counts from the delay that an MP4 source's own edit list states,
+   which `ffprobe` prints on the stream's clock.
+   Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source
    stream's in count and data, and the same stream of `coreav remux` of
    the same input in timestamps and durations. In B9, a command with
-   `-fps_mode passthrough` has every timestamp earlier by exactly the
-   start of the source file, and the same durations. Fixtures 100%; corpus
-   at least 99% of files with audio.
+   `-fps_mode passthrough` has every timestamp earlier by one amount, the
+   start of the source file, and the same durations. The amount is the one
+   the clocks of the source and the output hold: a Matroska source that
+   counts in milliseconds starts its sound at 477 ms, which a clock of
+   44,100 Hz has no tick for, and the output still starts at 0. A distance
+   halfway between two ticks of either clock may be at either: Opus with
+   its usual 312 samples (6.5 ms) before the start, copied from a source in
+   milliseconds, has two such places 1 ms apart where it starts after the
+   file. Fixtures 100%; corpus at least 99% of files with audio.
 4. **B4, quality.** PSNR is the `average` of FFmpeg's `psnr` filter, over
    all planes, pairing the `n`-th presented frame of each input: both
    inputs read with `-noautorotate` and `-reinit_filter 0`, each through
