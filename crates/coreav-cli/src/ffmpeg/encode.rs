@@ -899,12 +899,31 @@ pub(super) fn check_source(
         )
         .into());
     }
+    let late = report.streams.get(video).and_then(Stream::start_pts);
+    let even = || {
+        let presented = stream.packets.iter().filter(|p| p.presented);
+        late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
+    };
+    let matroska = stream.container == coreav_thumbnail::Container::Matroska;
+    if !matroska && even() {
+        return Ok(None);
+    }
     let numbered = super::frames::numbered(command, report, &stream);
     if numbered.is_some() {
+        let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
+        let clear =
+            matroska || crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false);
+        if !clear {
+            return Err(Refusal::not_native(
+                "a source whose frames are not evenly spaced and fit no rate clearly \
+                 (ffmpeg could take another one)",
+            )
+            .into());
+        }
         return Ok(numbered);
     }
     let placed = [command.input_until, command.until, command.frames.rate];
-    if stream.container == coreav_thumbnail::Container::Matroska
+    if matroska
         && (placed.iter().any(Option::is_some)
             || command.input_seek.or(command.seek).is_some()
             || command.input_duration.or(command.duration).is_some()
@@ -915,7 +934,6 @@ pub(super) fn check_source(
         )
         .into());
     }
-    let late = report.streams.get(video).and_then(Stream::start_pts);
     if !command.encoding.passthrough && late.is_some_and(|start| start != 0) {
         return Err(Refusal::not_native(
             "a video of unknown rate that does not start at time 0, without -fps_mode passthrough",
@@ -931,7 +949,7 @@ pub(super) fn check_source(
     if !command.encoding.passthrough && !evenly_spaced(presented) {
         return Err(Refusal::not_native(
             "a source whose frames are not evenly spaced, without -fps_mode passthrough \
-             (ffmpeg would duplicate or drop frames)",
+             (ffmpeg would move them to times that are not known here)",
         )
         .into());
     }
@@ -1013,6 +1031,17 @@ pub(super) fn write_inner(
     if numbered.is_some() && job.audio.iter().any(|a| report.unstarted.contains(a)) {
         return Err(Refusal::not_native("a sound track without packets").into());
     }
+    if numbered.is_some()
+        && command.frames.limit.is_some()
+        && job.audio_encoder.is_some()
+        && super::format_name(report).is_some_and(|name| name.contains("mp4"))
+    {
+        return Err(Refusal::not_native(
+            "-frames:v with encoded sound beside video whose frames are not evenly spaced \
+             (ffmpeg can end the sound earlier)",
+        )
+        .into());
+    }
     let this = std::env::current_exe()
         .map_err(|_| Refusal::not_native("encoding without the path of the running program"))?;
     let path = PathBuf::from(&command.output);
@@ -1068,6 +1097,15 @@ pub(super) fn write_inner(
             super::handed_over(
                 "a seek or limit in a source the transcode pipeline fails on",
                 "a seek or limit",
+                failure,
+            )
+        }
+        // x264 refuses the times of some rates, which FFmpeg gives it as
+        // numbers of a rate.
+        Stop::Failed(failure) if request.numbered.is_some() && !failure.is_io() => {
+            super::handed_over(
+                "unevenly spaced video the transcode pipeline fails on",
+                "video whose frames are not evenly spaced",
                 failure,
             )
         }

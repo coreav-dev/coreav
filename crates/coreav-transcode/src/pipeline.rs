@@ -845,17 +845,16 @@ fn encode_and_mux<S: Source, W: Write>(
         times.collect::<Vec<_>>()
     });
     let repeats = match &options.numbered {
-        Some(_) if kind != SourceKind::Matroska || !matches!(mode, VideoMode::H264) => {
-            return Err(unsupported(
-                "frame numbers other than for H.264 video from a Matroska source",
-            ));
+        Some(_) if !matches!(mode, VideoMode::H264) => {
+            return Err(unsupported("frame numbers other than for H.264 video"));
         }
         Some(numbered) => place(&mut video, numbered)?,
         None => Default::default(),
     };
-    let flv_rate = match &options.flv_output {
-        None => None,
-        Some(_) => Some(
+    let flv_rate = match (&options.flv_output, &options.numbered) {
+        (None, _) => None,
+        (Some(_), Some(numbered)) => Some(numbered.rate),
+        (Some(_), None) => Some(
             options
                 .frame_rates
                 .iter()
@@ -863,7 +862,10 @@ fn encode_and_mux<S: Source, W: Write>(
                 .ok_or_else(|| unsupported("FLV output of a video without a known frame rate"))?,
         ),
     };
-    if options.flv_output.is_some() && !starts_with_a_whole_frame(&video) {
+    if options.flv_output.is_some()
+        && options.numbered.is_none()
+        && !starts_with_a_whole_frame(&video)
+    {
         return Err(unsupported(
             "FLV output of a video whose edit list does not start with a whole frame at time 0",
         ));
@@ -1003,11 +1005,14 @@ fn encode_and_mux<S: Source, W: Write>(
         .matroska_output
         .and(native_rate.or(options.numbered.as_ref().map(|numbered| numbered.rate)))
         .map(|rate| {
-            coreav_isobmff_write::mkv_output::VideoCadence::new(
-                video.stream_index,
-                rate.num,
-                rate.den,
-            )
+            use coreav_isobmff_write::mkv_output::VideoCadence;
+            let as_ffmpeg = native_rate.is_none() && kind != SourceKind::Matroska;
+            let cadence = if as_ffmpeg {
+                VideoCadence::rounded_down
+            } else {
+                VideoCadence::new
+            };
+            cadence(video.stream_index, rate.num, rate.den)
         })
         .transpose()
         .map_err(cadence_error)?;
@@ -2438,7 +2443,9 @@ impl Run<'_> {
         }
         let start = self.video.presentation.map_or(0, |window| window.start);
         // A seek or a limit has moved the times, and takes no such source.
-        let early = self.keep.is_none() && self.presented.times.first() < Some(&start);
+        let early = self.keep.is_none()
+            && self.options.numbered.is_none()
+            && self.presented.times.first() < Some(&start);
         let averaged = above(rate, 210) && !above(self.frame_rate, 70);
         !(x264 && (early || averaged))
     }
@@ -2615,7 +2622,13 @@ impl Run<'_> {
         }
         if self.encoder.is_none() {
             let settings = self.settings(&decoded)?;
-            let sink = SpoolSink::new(self.spool, Arc::clone(&self.sent), self.options)?;
+            let mut sink = SpoolSink::new(self.spool, Arc::clone(&self.sent), self.options)?;
+            if let Some(numbered) = &self.options.numbered
+                && self.video.container != coreav_thumbnail::Container::Matroska
+            {
+                let FrameRate { num, den } = numbered.rate;
+                sink.reader.state_rate(num, den);
+            }
             let encoder = match &self.program {
                 H264Program::External(program) => {
                     let limits = EncoderLimits::new(encoder_memory(

@@ -1,5 +1,6 @@
-//! An H.264 encode of a Matroska file gives every frame the time the pinned
-//! FFmpeg gives it, at the rate FFmpeg works out for the file.
+//! An H.264 encode of a Matroska file, or of an MP4 or MOV file whose frames are
+//! not evenly spaced, gives every frame the time the pinned FFmpeg gives it, at
+//! the rate FFmpeg works out for the file.
 #![cfg(all(
     feature = "native-h264",
     feature = "aac",
@@ -430,4 +431,262 @@ fn seeks_limits_and_rates_match_ffmpeg() {
     }
     compare(dir, &["-ss", "0.35"], "film.mkv", &["-c:a", "aac"]);
     compare(dir, &[], "film.mkv", &["-t", "0.7", "-c:a", "aac"]);
+}
+
+/// No reordered frames, and times in ticks of 1/90000 s.
+const FINE: [&str; 4] = ["-bf", "0", "-video_track_timescale", "90000"];
+
+/// Encodes an MP4 or MOV `file` with both programs to every container that
+/// takes such a source, without its sound, and with it encoded and copied.
+fn compare_mp4(dir: &Path, file: &str) {
+    for kind in ["mp4", "mkv", "m3u8", "flv"] {
+        for audio in [&["-an"][..], &["-c:a", "aac"]] {
+            compare_in(dir, &[], file, audio, kind);
+        }
+    }
+    compare(dir, &[], file, &["-c:a", "copy"]);
+}
+
+/// Copies `file` with the video packets at the times that `times` gives them,
+/// in ticks of 1/90000 s, as `output`. `file` counts in them.
+fn retimed(dir: &Path, file: &str, times: &str, filters: &str, output: &str) {
+    let filters = format!("setts=ts='{times}'{filters}");
+    let copy = ["-i", file, "-c", "copy", "-bsf:v", &filters];
+    let clock = ["-video_track_timescale", "90000", output];
+    ffmpeg(&[&copy[..], &clock].concat(), dir);
+}
+
+#[test]
+fn uneven_mp4_frames_get_the_numbers_of_ffmpeg() {
+    let fixture = Fixture::new("mp4-uneven");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    for file in ["jitter.mp4", "jitter.mov"] {
+        retimed(dir, "even.mp4", jitter, "", file);
+        compare_mp4(dir, file);
+    }
+    // Some frames last 60 ticks, 0.02 frames.
+    let short = "N*3000-floor(N/5)*2940";
+    retimed(dir, "even.mp4", short, "", "short.mp4");
+    compare_mp4(dir, "short.mp4");
+    let dropped = "select=not(between(n\\,9\\,14)+eq(n\\,42))";
+    let dropped = ["-vf", dropped, "-fps_mode", "vfr", "-bf", "3"];
+    source(dir, "gaps.mp4", "50", 40, &[], &dropped);
+    compare_mp4(dir, "gaps.mp4");
+}
+
+/// FFmpeg takes the average rate where the listed one is above 210 frames a
+/// second and the average below 70.
+#[test]
+fn uneven_mp4_frames_of_a_fast_clock_get_the_average_rate() {
+    let fixture = Fixture::new("mp4-average");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let clock = ",h264_metadata=tick_rate=180000";
+    let jitter = "N*3011+mod(N*N*37+N\\,997)*2+mod(N\\,2)";
+    retimed(dir, "even.mp4", jitter, clock, "phone.mp4");
+    let listed = [
+        "-select_streams",
+        "v",
+        "-show_entries",
+        "stream=r_frame_rate",
+    ];
+    let listed = probe(
+        dir,
+        &[&listed[..], &["-of", "csv=p=0", "phone.mp4"]].concat(),
+    );
+    assert_eq!(listed.trim(), "90000/1");
+    compare_mp4(dir, "phone.mp4");
+}
+
+/// At a listed rate above the 90,000 ticks a second of MPEG-TS, HLS output has
+/// no time for each frame.
+#[test]
+fn uneven_mp4_frames_of_a_faster_clock_than_mpegts_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-too-fast");
+    let dir = &fixture.0;
+    let clock = ["-video_track_timescale", "1000000"];
+    let coded = [&clock[..], &["-bf", "0"]].concat();
+    source(dir, "even.mp4", "100", 40, &[], &coded);
+    let jitter = "N*10007+mod(N*N*37+N\\,997)*2+mod(N\\,2)";
+    let filters = format!("setts=ts='{jitter}',h264_metadata=tick_rate=2000000");
+    let copy = ["-i", "even.mp4", "-c", "copy", "-bsf:v", &filters];
+    ffmpeg(&[&copy[..], &clock, &["fast.mp4"]].concat(), dir);
+    refused(dir, "fast.mp4", &["-an"], "out.m3u8");
+    compare_in(dir, &[], "fast.mp4", &["-an"], "mp4");
+}
+
+/// Until a late sound starts, FFmpeg reads more frames for the rate it lists,
+/// and numbers the frames at that one.
+#[test]
+fn uneven_mp4_frames_before_a_late_sound_get_the_listed_rate() {
+    let fixture = Fixture::new("mp4-late-sound");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 90, &[], &FINE);
+    let jitter = "N*3000+if(lt(N\\,20)\\,mod(N*7919\\,2200))";
+    retimed(dir, "even.mp4", jitter, "", "uneven.mp4");
+    let inputs = ["-i", "uneven.mp4", "-itsoffset", "1.4", "-i", "even.mp4"];
+    let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy"];
+    let clock = ["-video_track_timescale", "90000", "late.mp4"];
+    ffmpeg(&[&inputs[..], &maps, &clock].concat(), dir);
+    let listed = ["-select_streams", "v", "-show_entries"];
+    let format = ["stream=r_frame_rate", "-of", "csv=p=0", "late.mp4"];
+    let listed = probe(dir, &[&listed[..], &format].concat());
+    assert_eq!(listed.trim(), "60/1");
+    for output in ["mp4", "mkv"] {
+        compare_in(dir, &[], "late.mp4", &["-an"], output);
+    }
+}
+
+/// Frames up to half a frame late are near the edge of what fits a rate, and a
+/// second video changes what FFmpeg reads for it.
+#[test]
+fn uneven_mp4_frames_of_an_unclear_rate_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-unclear");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    retimed(dir, "even.mp4", "N*3000+mod(N*7919\\,900)", "", "clear.mp4");
+    compare_in(dir, &[], "clear.mp4", &["-an"], "mp4");
+    let unclear = "N*3000+mod(N*7919\\,1400)";
+    retimed(dir, "even.mp4", unclear, "", "unclear.mp4");
+    let inputs = ["-i", "clear.mp4", "-itsoffset", "0.5", "-i", "even.mp4"];
+    let maps = ["-map", "0:v", "-map", "1:v", "-c", "copy", "two.mp4"];
+    ffmpeg(&[&inputs[..], &maps].concat(), dir);
+    for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+        refused(dir, "unclear.mp4", &["-an"], output);
+    }
+    refused(dir, "two.mp4", &["-map", "0:v:0"], "out.mp4");
+    let even = ["-i", "even.mp4", "-map", "0:v", "-map", "1:v"];
+    ffmpeg(
+        &[&["-i", "even.mp4"], &even[..], &["-c", "copy", "same.mp4"]].concat(),
+        dir,
+    );
+    let options = ["-c:v", "libx264", "-map", "0:v:0"];
+    let same = native(dir, &[], "same.mp4", &options, "out.mp4");
+    assert!(same.status.success(), "{same:?}");
+}
+
+/// The x264 program finds one time base for all the times, and stops where
+/// that is past 32 bits.
+#[test]
+fn uneven_mp4_frames_that_the_encoder_refuses_go_to_ffmpeg() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("mp4-refused");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 40, &[], &FINE);
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "jitter.mp4");
+    // What `native` names as the x264 program.
+    let program = dir.join("no-x264-program");
+    let refuse = "#!/bin/sh\necho 'x264 [error]: x264_encoder_open failed' >&2\nexit 255\n";
+    std::fs::write(&program, refuse).unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+        refused(dir, "jitter.mp4", &["-an"], output);
+    }
+    let options = ["-c:v", "libx264", "-an"];
+    let even = native(dir, &[], "even.mp4", &options, "out.mp4");
+    assert_eq!(even.status.code(), Some(1), "{even:?}");
+}
+
+#[test]
+fn an_mp4_video_that_starts_late_keeps_its_start() {
+    let fixture = Fixture::new("mp4-late");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "25", 40, &[], &[]);
+    let late = ["-itsoffset", "0.31", "-i", "even.mp4", "-i", "even.mp4"];
+    let maps = ["-map", "0:v", "-map", "1:a", "-c", "copy", "late.mp4"];
+    ffmpeg(&[&late[..], &maps].concat(), dir);
+    compare_mp4(dir, "late.mp4");
+}
+
+/// How FFmpeg rounds the length of a frame that lasts half a frame more than
+/// a whole number of them depends on the clock.
+#[test]
+fn half_frames_round_as_in_ffmpeg() {
+    let fixture = Fixture::new("mp4-halves");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 40, &[], &FINE);
+    // Every eighth frame lasts 2.5 frames, and the fourth after it 4.5.
+    let halves = "3000*(N+floor((N+7)/8)*1.5+floor((N+3)/8)*3.5)";
+    for clock in ["90000", "600"] {
+        let filters = format!("setts=ts='{halves}'");
+        let copy = ["-i", "even.mp4", "-an", "-c", "copy", "-bsf:v", &filters];
+        let clock = ["-video_track_timescale", clock, "halves.mp4"];
+        ffmpeg(&[&copy[..], &clock].concat(), dir);
+        compare_in(dir, &[], "halves.mp4", &["-an"], "mkv");
+    }
+}
+
+#[test]
+fn uneven_mp4_frames_take_seeks_limits_and_several_outputs() {
+    let fixture = Fixture::new("mp4-uneven-window");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "jitter.mp4");
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["-ss", "0.35"], &[]),
+        (&[], &["-ss", "0.35"]),
+        (&[], &["-t", "0.7"]),
+        (&["-ss", "0.35", "-t", "0.5"], &[]),
+        (&["-ss", "0.35"], &["-t", "0.5"]),
+    ];
+    for (input, output) in cases {
+        for audio in [&["-an"][..], &["-c:a", "aac"]] {
+            let options = [*output, audio].concat();
+            compare_in(dir, input, "jitter.mp4", &options, "mp4");
+        }
+    }
+    compare_in(dir, &[], "jitter.mp4", &["-an", "-frames:v", "3"], "mp4");
+    refused(
+        dir,
+        "jitter.mp4",
+        &["-c:a", "aac", "-frames:v", "3"],
+        "limited.mp4",
+    );
+    let first = ["-c:v", "libx264", "-an", "first.mp4"];
+    let both = [&first[..], &["-c:v", "libx264", "-an"]].concat();
+    let result = native(dir, &[], "jitter.mp4", &both, "second.mkv");
+    assert!(result.status.success(), "{result:?}");
+    for (output, kind) in [("first.mp4", "mp4"), ("second.mkv", "mkv")] {
+        compare_in(dir, &[], "jitter.mp4", &["-an"], kind);
+        assert_eq!(
+            observed(dir, output),
+            observed(dir, &format!("oracle.{kind}"))
+        );
+    }
+}
+
+/// The video of a second input is encoded at its own times, so one that needs
+/// others goes to FFmpeg.
+#[test]
+fn uneven_mp4_frames_beside_another_input_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-uneven-inputs");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "jitter.mp4");
+    for (first, second, code) in [
+        ("even.mp4", "even.mp4", 0),
+        ("jitter.mp4", "even.mp4", 4),
+        ("even.mp4", "jitter.mp4", 4),
+    ] {
+        let video = if code == 4 && second == "jitter.mp4" {
+            "1:v"
+        } else {
+            "0:v"
+        };
+        let sound = if video == "1:v" { "0:a" } else { "1:a" };
+        let maps = ["-i", second, "-map", video, "-map", sound];
+        let options = [&maps[..], &["-c:v", "libx264", "-c:a", "aac"]].concat();
+        let result = native(dir, &[], first, &options, "out.mp4");
+        assert_eq!(
+            result.status.code(),
+            Some(code),
+            "{first} {second}: {result:?}"
+        );
+    }
 }

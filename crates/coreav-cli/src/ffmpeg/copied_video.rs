@@ -449,7 +449,15 @@ fn encode_and_copy(
         let report = reports
             .get(video.input)
             .ok_or_else(|| Refusal::not_native("an input that was not read"))?;
-        super::encode::check_source(command, report, job.video, &[], job.reordered, input)?;
+        let reordered = job.reordered;
+        if super::encode::check_source(command, report, job.video, &[], reordered, input)?.is_some()
+        {
+            return Err(Refusal::not_native(
+                "several inputs with encoded video whose frames do not start at time 0 \
+                 or are not evenly spaced",
+            )
+            .into());
+        }
         // The encode keeps the clock of its source, or a multiple of it.
         let other = probe(open(video.input)?)?;
         options.movie_timescale = Some(common_timescale(movie.timescale, other.timescale)?);

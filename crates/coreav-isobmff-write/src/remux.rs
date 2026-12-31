@@ -13,6 +13,7 @@ use crate::chapters::{self, ChapterTrack};
 use crate::copy::Shared;
 use crate::covers::{self, Covers, LARGE_BOX};
 use crate::item_list;
+use crate::matroska::{clock_edits, movie_timescale_beside, rate_timescale};
 use crate::moov::UNITY;
 use crate::moov::{TRACK_ENABLED, TrackFlags, fine, language, overflow, rescale, rescale_up};
 use crate::mux::{
@@ -20,8 +21,8 @@ use crate::mux::{
     audio_sample_entry, visual_sample_entry,
 };
 use crate::replace::{
-    OwnEnd, ReplacementSample, Replacements, Rotation, audio_edits, audio_edits_exact, durations,
-    list_audio, roll_boxes, validate, validate_audio,
+    OwnEnd, Replacement, ReplacementSample, Replacements, Rotation, audio_edits, audio_edits_exact,
+    durations, list_audio, roll_boxes, validate, validate_audio,
 };
 use crate::sanitize::{AUDIO_KEPT, EntryBox, Removed, VISUAL_KEPT, describe, entry_box, rewrite};
 use crate::scan::{FileScan, MAX_PATH, Path, Skipped, TrakScan, read_elst, scan};
@@ -256,6 +257,45 @@ pub fn remux_mp4_replacing<S: Source, R: Source, W: Write>(
     )
 }
 
+/// The samples of a [`Replacement::clock`] in ticks of the timescale that FFmpeg
+/// gives such a track.
+struct OnRateClock {
+    samples: Vec<ReplacementSample>,
+    last_duration: u32,
+    timescale: u32,
+    /// The movie timescale that FFmpeg gives the output, and the edits in it.
+    movie_timescale: u32,
+    edits: Vec<Edit>,
+}
+
+fn on_rate_clock<R>(
+    replacement: &Replacement<'_, R>,
+    audio: impl Iterator<Item = u32>,
+) -> Result<Option<OnRateClock>, Error> {
+    let Some(clock) = replacement.clock else {
+        return Ok(None);
+    };
+    let timescale = rate_timescale(clock.num);
+    let factor = timescale / clock.num.max(1);
+    let scaled = |time: i64| time.checked_mul(i64::from(factor)).ok_or_else(overflow);
+    let samples = replacement.samples.iter().map(|sample| {
+        Ok(ReplacementSample {
+            decode_time: scaled(sample.decode_time)?,
+            presentation_time: scaled(sample.presentation_time)?,
+            ..*sample
+        })
+    });
+    let last = clock.durations.last().unwrap_or(&replacement.last_duration);
+    let movie_timescale = movie_timescale_beside(clock.num, audio);
+    Ok(Some(OnRateClock {
+        samples: samples.collect::<Result<_, Error>>()?,
+        last_duration: last.checked_mul(factor).ok_or_else(overflow)?,
+        timescale,
+        movie_timescale,
+        edits: clock_edits(replacement, movie_timescale)?,
+    }))
+}
+
 /// Which replacement a stream's samples are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Replaced {
@@ -317,12 +357,6 @@ fn remux<S: Source, R: Source, W: Write>(
         mut audio,
     } = replacements;
     let replaced_codec = match replacement.as_mut() {
-        Some(r) if r.clock.is_some() => {
-            return Err(Error::Unsupported {
-                reason: "a replacement with a frame rate in an MP4 source",
-            }
-            .into());
-        }
         Some(r) if r.origin_ns < 0 => {
             return Err(unsupported("an origin that is not a positive time").into());
         }
@@ -338,7 +372,7 @@ fn remux<S: Source, R: Source, W: Write>(
         .next()
         .ok_or_else(|| unsupported("no input source"))?;
     let mut other_sources: Vec<S> = inputs.collect();
-    let movie = probe(&mut source, limits, allowlist)?;
+    let mut movie = probe(&mut source, limits, allowlist)?;
     // The boxes this copies are read from the file's movie box, which in a
     // compressed movie holds only the compressed data
     // (docs/design/compressed-movie.md).
@@ -429,6 +463,28 @@ fn remux<S: Source, R: Source, W: Write>(
             .is_some_and(|r| r.stream_index == a.stream_index)
         {
             return Err(unsupported("one stream replaced twice").into());
+        }
+    }
+    let numbered = match &replacement {
+        Some(r) => {
+            let written = |t: &&Track| match &selected {
+                Some(wanted) => wanted.iter().any(|w| w.stream == t.stream_index),
+                None => true,
+            };
+            let tracks = movie.tracks.iter().filter(written);
+            let copied = tracks.filter(|t| t.kind == TrackKind::Audio && audio.is_none());
+            let encoded = audio.iter().map(|a| a.timescale);
+            on_rate_clock(r, copied.map(|t| t.timescale).chain(encoded))?
+        }
+        None => None,
+    };
+    if let (Some(r), Some(numbered)) = (&mut replacement, &numbered) {
+        r.samples = &numbered.samples;
+        r.last_duration = numbered.last_duration;
+        let index = r.stream_index;
+        if let Some(track) = movie.tracks.iter_mut().find(|t| t.stream_index == index) {
+            track.timescale = numbered.timescale;
+            track.edit_list = EditList::None;
         }
     }
     let mut retained = Retained::new(limits);
@@ -699,6 +755,15 @@ fn remux<S: Source, R: Source, W: Write>(
     // becomes a common multiple of it and that stream's media timescale,
     // when one fits 32 bits. Most files keep theirs (and 32-bit headers).
     let mut movie_timescale = clock;
+    if let Some(numbered) = &numbered {
+        // Copied streams keep edits that count in the source's.
+        let copied = kept.iter().any(|k| k.replaced.is_none());
+        movie_timescale = match lcm(clock, numbered.movie_timescale) {
+            _ if !copied => numbered.movie_timescale,
+            Some(both) if i32::try_from(both).is_ok() => both,
+            _ => clock,
+        };
+    }
     let movie_of = |k: &Kept<'_>| match k.input.checked_sub(1) {
         None => Ok(&movie),
         Some(rest) => other_movies.get(rest).ok_or_else(overflow),
@@ -777,7 +842,7 @@ fn remux<S: Source, R: Source, W: Write>(
     for (index, k) in kept
         .iter()
         .enumerate()
-        .filter(|(_, k)| k.replaced == Some(Replaced::Video))
+        .filter(|(_, k)| k.replaced == Some(Replaced::Video) && numbered.is_none())
     {
         let Some(r) = replacement.as_ref() else {
             continue;
@@ -835,7 +900,8 @@ fn remux<S: Source, R: Source, W: Write>(
     }
     // The audio replacement's edits, the same way.
     if let Some(a) = &audio {
-        if !audio_edits_exact(a, movie_timescale)
+        if numbered.is_none()
+            && !audio_edits_exact(a, movie_timescale)
             && !others_round(&movie, &kept, &muxer, movie_timescale)
         {
             movie_timescale = lcm(movie_timescale, a.timescale).unwrap_or(movie_timescale);
@@ -894,8 +960,17 @@ fn remux<S: Source, R: Source, W: Write>(
             continue;
         }
         if k.replaced.is_some() {
-            let edits = match &replaced_edits {
-                Some((i, Some(planned))) if *i == index => {
+            let edits = match (&numbered, &replaced_edits) {
+                (Some(n), _) => {
+                    let scaled = n.edits.iter().map(|edit| {
+                        Ok(Edit {
+                            duration: rescale(edit.duration, n.movie_timescale, movie_timescale)?,
+                            ..*edit
+                        })
+                    });
+                    scaled.collect::<Result<_, Error>>()?
+                }
+                (_, Some((i, Some(planned)))) if *i == index => {
                     let mut edits = planned.edits(factor, movie_timescale, k.track.timescale)?;
                     if let (Some(origin), Some(first)) = (replaced_origin, edits.first_mut())
                         && first.media_time == -1

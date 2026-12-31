@@ -1235,6 +1235,31 @@ fn only_the_fixed_frame_rate_flag_is_cleared() {
     assert!(without_fixed_frame_rate(&plain[..4]).is_err());
 }
 
+#[test]
+fn a_stated_rate_replaces_the_clock_alone() {
+    let with = |timing| {
+        sps(&SpsSpec {
+            sar: Some((1, 1, 1)),
+            timing,
+            ..SpsSpec::default()
+        })
+    };
+    // Zero bytes in the old and the new clock take prevention bytes.
+    for clock in [(1, 1940), (0x0001_0000, 3), (u32::MAX, u32::MAX)] {
+        for fixed in [false, true] {
+            let old = with(Some((clock.0, clock.1, fixed)));
+            for (num, den) in [(97, 4), (30_000, 1_001), (90_000, 1), (8_000_000, 62_693)] {
+                let new = with(Some((den, 2 * num, fixed)));
+                assert_eq!(with_rate(&old, (num, den)).unwrap(), new);
+            }
+            for rate in [(0, 1), (1, 0), (1 << 31, 1)] {
+                assert_eq!(with_rate(&old, rate).unwrap(), old);
+            }
+        }
+    }
+    assert_eq!(with_rate(&with(None), (30, 1)).unwrap(), with(None));
+}
+
 /// The `avcC` record and the samples, with 4-byte lengths, of a stream of
 /// these pictures: an IDR picture, or the frame number, the picture order
 /// count and whether it is a reference.

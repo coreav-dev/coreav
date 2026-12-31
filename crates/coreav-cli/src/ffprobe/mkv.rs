@@ -1635,20 +1635,21 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// is under 0.01;
 /// else the base rate of the intervals.
 pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
-    estimate_rate_on(times, tb, 0.75, &[0.0], f64::INFINITY)
+    estimate_rate_on(times, tb, 0.75, &[0.0], f64::INFINITY, 0.01)
 }
 
 /// [`estimate_rate`] among the standard rates whose frames cover at least
 /// `cover` of the intervals, on the best of the grids `shifts` of a frame
 /// from the first time. A grid from which the first 11, 21, 31 and so on times
 /// stray by a variance above `most` is given up, however well the later ones
-/// fit it.
+/// fit it. A rate fits when the variance of all the times is under `fits`.
 pub(super) fn estimate_rate_on(
     times: &[i64],
     (num, den): (i64, i64),
     cover: f64,
     shifts: &[f64],
     most: f64,
+    fits: f64,
 ) -> Option<Estimate> {
     let first = *times.first()?;
     let last = *times.last()?;
@@ -1711,7 +1712,7 @@ pub(super) fn estimate_rate_on(
         }
     }
     if let Some(((n, d), error)) = best {
-        if error < 0.01 {
+        if error < fits {
             let g = gcd(n, d);
             return Some(Estimate::Standard(n / g, d / g));
         }

@@ -211,6 +211,8 @@ pub struct AnnexBReader {
     sps: Vec<Option<Sps>>,
     pps: Vec<Option<Pps>>,
     config: Option<Config>,
+    /// The frame rate that [`Config::avcc`] states in place of the stream's.
+    rate: Option<(u32, u32)>,
     /// The sequence parameter set id of the first slice.
     active_sps: Option<u32>,
     au: AccessUnit,
@@ -253,6 +255,7 @@ impl AnnexBReader {
             sps: vec![None; 32],
             pps: vec![None; 256],
             config: None,
+            rate: None,
             active_sps: None,
             au: AccessUnit::default(),
             poc: PocState::default(),
@@ -262,6 +265,12 @@ impl AnnexBReader {
             pictures: 0,
             ready: VecDeque::new(),
         }
+    }
+
+    /// Makes [`Config::avcc`] state `num / den` frames a second where the
+    /// stream states a rate.
+    pub fn state_rate(&mut self, num: u32, den: u32) {
+        self.rate = Some((num, den));
     }
 
     /// Sets [`Limits::max_pictures`], for example to the frames sent so
@@ -768,7 +777,10 @@ impl AnnexBReader {
             0xE0 | sps_count,
         ];
         for set in &all_sps {
-            push_parameter_set(&mut avcc, &set.raw)?;
+            match self.rate {
+                Some(rate) => push_parameter_set(&mut avcc, &with_rate(&set.raw, rate)?)?,
+                None => push_parameter_set(&mut avcc, &set.raw)?,
+            }
         }
         avcc.push(pps_count);
         for set in &all_pps {
@@ -863,8 +875,9 @@ struct Sps {
     height: u32,
     sample_aspect_ratio: Option<(u16, u16)>,
     aspect_flag_bit: Option<u64>,
-    /// Where `fixed_frame_rate_flag` stands in the RBSP, when it is 1.
-    fixed_rate_bit: Option<u64>,
+    /// Where `num_units_in_tick` starts in the RBSP, and whether
+    /// `fixed_frame_rate_flag` is 1.
+    timing: Option<(u64, bool)>,
     max_num_reorder_frames: Option<u32>,
 }
 
@@ -893,16 +906,41 @@ pub fn sps_aspect_ratio_info(nal: &[u8]) -> Result<Option<SpsAspect>, Error> {
 /// The SPS NAL unit with `fixed_frame_rate_flag` (E.2.1) 0. Every other bit
 /// stays, and so do the bytes of an SPS that states no 1 there.
 pub(crate) fn without_fixed_frame_rate(nal: &[u8]) -> Result<Vec<u8>, Error> {
-    let Some(bit) = parse_sps(nal)?.fixed_rate_bit else {
-        return Ok(nal.to_vec());
-    };
+    match parse_sps(nal)?.timing {
+        Some((start, true)) => with_bits(nal, start + 64, 1, 0),
+        _ => Ok(nal.to_vec()),
+    }
+}
+
+/// The SPS NAL unit with the clock (E.2.1) of `num / den` frames a second, two
+/// ticks a frame. An SPS without a clock stays as it is, and so does one whose
+/// clock can't have that rate.
+fn with_rate(nal: &[u8], (num, den): (u32, u32)) -> Result<Vec<u8>, Error> {
+    match (parse_sps(nal)?.timing, num.checked_mul(2)) {
+        (Some((start, _)), Some(scale)) if num > 0 && den > 0 => {
+            let clock = u64::from(den) << 32 | u64::from(scale);
+            with_bits(nal, start, 64, clock)
+        }
+        _ => Ok(nal.to_vec()),
+    }
+}
+
+/// The NAL unit with the `count` bits from `first` on in its RBSP, at most 64,
+/// set to `value`.
+fn with_bits(nal: &[u8], first: u64, count: u64, value: u64) -> Result<Vec<u8>, Error> {
     let mut reader = Bits::new(nal.get(1..).unwrap_or_default());
     let mut out: Vec<u8> = nal.first().copied().into_iter().collect();
     let mut zeros = 0;
     for start in (0u64..).step_by(8) {
         let Ok(mut byte) = reader.byte() else { break };
-        if bit / 8 == start / 8 {
-            byte &= !(0x80 >> (bit % 8));
+        for (bit, mask) in (start..).zip([128, 64, 32, 16, 8, 4, 2, 1]) {
+            if let Some(left) = (first + count)
+                .checked_sub(bit + 1)
+                .filter(|_| bit >= first)
+            {
+                let set = value >> left & 1 == 1;
+                byte = if set { byte | mask } else { byte & !mask };
+            }
         }
         if zeros >= 2 && byte <= 3 {
             out.push(3);
@@ -1215,7 +1253,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
     let width = u32::try_from(width).map_err(|_| Error::Unsupported("frame width"))?;
     let height = u32::try_from(height).map_err(|_| Error::Unsupported("frame height"))?;
     let mut sample_aspect_ratio = None;
-    let (mut fixed_rate_bit, mut max_num_reorder_frames) = (None, None);
+    let (mut timing, mut max_num_reorder_frames) = (None, None);
     let aspect_flag_bit = if r.flag()? { Some(r.position()) } else { None };
     if aspect_flag_bit.is_some() {
         // vui_parameters (E.1.1).
@@ -1236,7 +1274,7 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         }
         // The rest of the VUI only informs the decode times; a stream
         // whose VUI ends early keeps the configuration it had without it.
-        max_num_reorder_frames = vui_reorder(&mut r, &mut fixed_rate_bit).ok().flatten();
+        max_num_reorder_frames = vui_reorder(&mut r, &mut timing).ok().flatten();
     }
     Ok(Sps {
         raw: nal.to_vec(),
@@ -1256,15 +1294,15 @@ fn parse_sps(nal: &[u8]) -> Result<Sps, Error> {
         height,
         sample_aspect_ratio,
         aspect_flag_bit,
-        fixed_rate_bit,
+        timing,
         max_num_reorder_frames,
     })
 }
 
 /// Reads `vui_parameters` (E.1.1) after `aspect_ratio_info` through
 /// `bitstream_restriction`: its `max_num_reorder_frames`, when stated. Sets
-/// `fixed_rate_bit` to the position of a `fixed_frame_rate_flag` of 1.
-fn vui_reorder(r: &mut Bits<'_>, fixed_rate_bit: &mut Option<u64>) -> Result<Option<u32>, Error> {
+/// `timing` as [`Sps::timing`] has it.
+fn vui_reorder(r: &mut Bits<'_>, timing: &mut Option<(u64, bool)>) -> Result<Option<u32>, Error> {
     if r.flag()? {
         r.flag()?;
     }
@@ -1279,10 +1317,10 @@ fn vui_reorder(r: &mut Bits<'_>, fixed_rate_bit: &mut Option<u64>) -> Result<Opt
         r.ue()?;
     }
     if r.flag()? {
+        let start = r.position();
         r.bits(32)?;
         r.bits(32)?;
-        let bit = r.position();
-        *fixed_rate_bit = r.flag()?.then_some(bit);
+        *timing = Some((start, r.flag()?));
     }
     let nal_hrd = r.flag()?;
     if nal_hrd {

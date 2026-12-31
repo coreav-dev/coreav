@@ -105,9 +105,14 @@ impl Stream {
 
     /// The rate the pinned `ffmpeg` decodes the stream at, and so its default
     /// output rate (`docs/design/frame-output.md`, "Constant output rate").
-    /// `stated` is the rate an H.264 stream's own clock gives.
-    pub fn decoded_rate(&self, stated: Option<(u64, u64)>) -> Option<(u64, u64)> {
-        let real = self.r_frame_rate()?;
+    /// `real` is its `r_frame_rate`, and `stated` the rate an H.264 stream's own
+    /// clock gives.
+    pub fn decoded_rate(
+        &self,
+        real: Option<(u64, u64)>,
+        stated: Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        let real = real?;
         let Some(average) = self.rate("avg_frame_rate") else {
             return Some(real);
         };
@@ -172,6 +177,19 @@ pub(crate) fn source_frame_rates<S: Source>(
     } else {
         iso::frame_rates(&mut source)
     }
+}
+
+/// Whether the rate that `ffprobe` lists for this video of an MP4 or MOV file is
+/// sure to be the one listed here ([`iso::rate_is_clear`]).
+#[cfg(feature = "transcode")]
+pub(crate) fn listed_rate_is_clear<S: Source>(
+    source: &mut S,
+    stream_index: usize,
+) -> Result<bool, Failure> {
+    iso::rate_is_clear(
+        &mut coreav_isobmff::BufferedSource::new(source),
+        stream_index,
+    )
 }
 
 /// One chapter.
@@ -323,6 +341,16 @@ pub struct PrintedTiming {
 }
 
 impl Report {
+    /// The `r_frame_rate` that `ffprobe` prints for the stream at `index`.
+    #[cfg(feature = "transcode")]
+    pub(crate) fn listed_rate(&self, index: usize) -> Option<(u64, u64)> {
+        let printed = self.printed_rates.iter().find(|(i, _)| *i == index);
+        match printed {
+            Some((_, rate)) => parse_rate(rate),
+            None => self.streams.get(index)?.r_frame_rate(),
+        }
+    }
+
     /// The cover picture that the stream at `index` is.
     pub(crate) fn cover(&self, index: usize) -> Option<&CoverPlace> {
         let at = self.covers.binary_search_by_key(&index, |(i, _)| *i).ok()?;

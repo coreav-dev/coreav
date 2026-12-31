@@ -2939,17 +2939,6 @@ fn transcode_job(
             "-strict on a video with side data (ffmpeg would then write a stereo or spherical layout)",
         ));
     }
-    if !command.encoding.passthrough
-        && !matroska
-        && output
-            .iter()
-            .any(|(i, s)| i == video && int(s, "start_pts") != 0)
-    {
-        return Err(Refusal::not_native(
-            "a video that does not start at time 0, without -fps_mode passthrough \
-             (ffmpeg would repeat its first frame to fill the start)",
-        ));
-    }
     let others: Vec<(usize, &Stream)> = output
         .iter()
         .filter(|(i, _)| i != video && !cover(*i))

@@ -98,8 +98,7 @@ pub struct Replacement<'a, R> {
     /// be negative.
     pub own_timeline: Option<OwnEnd>,
     /// `Some` when the sample times and [`Self::last_duration`] are counted
-    /// in frames of a constant rate instead of the source's units (Matroska
-    /// sources only).
+    /// in frames of a constant rate instead of the source's units.
     pub clock: Option<FrameClock<'a>>,
     /// The source's time at which the output starts, in nanoseconds: 0 for
     /// the source's own timeline. The sample times stay the source's, unless

@@ -531,6 +531,10 @@ fn frame_times(
 #[cfg(feature = "transcode")]
 const MAX_REPEATED: u64 = 1_000_000;
 
+/// The ticks a second in which MPEG-TS counts.
+#[cfg(feature = "transcode")]
+const MPEGTS_CLOCK: u64 = 90_000;
+
 /// The places of a video's frames in an encode.
 #[cfg(feature = "transcode")]
 struct Places {
@@ -631,9 +635,18 @@ pub(super) fn numbered(
     if command.frames.rate.is_some() {
         return filled();
     }
-    // An output that would need more leaves its gaps open.
-    let filled = command.encoding.exact_rate.then(filled).flatten();
-    filled.or_else(|| placed(command, report, video, None))
+    let open = || placed(command, report, video, None);
+    if !command.encoding.exact_rate {
+        return open();
+    }
+    let matroska = video.container == Container::Matroska;
+    // MPEG-TS cannot keep the times of more frames a second apart.
+    let kept = |numbered: &coreav_transcode::Numbered| {
+        u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
+    };
+    let filled = filled().filter(|numbered| matroska || kept(numbered));
+    // A Matroska source whose output would need more leaves its gaps open.
+    filled.or_else(|| open().filter(|_| matroska))
 }
 
 /// [`numbered`], with up to `repeats` frames written again where the source
@@ -645,19 +658,24 @@ fn placed(
     video: &VideoStream,
     repeats: Option<u64>,
 ) -> Option<coreav_transcode::Numbered> {
-    if video.container != Container::Matroska
-        || command.encoding.passthrough
+    let matroska = video.container == Container::Matroska;
+    if command.encoding.passthrough
         || !video.warnings.is_empty()
         // FFmpeg loses the times of such frames and works out others.
-        || video.packets.iter().any(|packet| packet.pts < 0)
+        || matroska && video.packets.iter().any(|packet| packet.pts < 0)
+        || times_lost(video)?
     {
         return None;
     }
     let stream = report.streams.get(video.stream_index);
     let stated = stated_rate(video);
+    let real = report.listed_rate(video.stream_index);
     let listed = stream
         .filter(|_| !report.guessed_rates.contains(&video.stream_index))
-        .and_then(|stream| stream.decoded_rate(stated));
+        .and_then(|stream| stream.decoded_rate(real, stated))
+        // How long FFmpeg takes a split frame to last changes within the stream
+        // when its rate isn't the listed one.
+        .filter(|rate| !split_into_frames(video) || Some(*rate) == real);
     let source_rate = match listed {
         Some((num, den)) => Rational::new(i128::from(num), den)?,
         // Where the stated rate is another one, FFmpeg's guess can be either.
@@ -678,7 +696,9 @@ fn placed(
     let span = output_span(command)?;
     let alone = report.streams.len() == 1;
     let mut pacer = Pacer::new(video.time_base, rate, input, output, span, alone)?;
-    pacer.keep_early();
+    if matroska {
+        pacer.keep_early();
+    }
     let mut shown: Vec<_> = (video.packets.iter().enumerate())
         .filter(|(_, packet)| packet.presented)
         .map(|(index, packet)| (packet.pts, index))
@@ -810,11 +830,11 @@ fn decode(
     let stated = stated_rate(&video);
     let guessed_rate = report.guessed_rates.contains(&stream);
     let listed = report.streams.get(stream);
-    let decoded_rate = listed.and_then(|s| s.decoded_rate(stated));
+    let real = listed.and_then(Stream::r_frame_rate);
+    let decoded_rate = listed.and_then(|s| s.decoded_rate(real, stated));
     // How long FFmpeg takes a split frame to last changes within the stream
     // when its rate isn't the listed one.
-    let unknown_rate = guessed_rate
-        || (split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate));
+    let unknown_rate = guessed_rate || (split_into_frames(&video) && decoded_rate != real);
     // Even times then show the rate.
     let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
     let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
