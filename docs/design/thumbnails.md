@@ -368,9 +368,8 @@ odd: then chroma is interpolated between rows, and with an odd width also
 between columns (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights). On
 the development set this lifted the files that agreed worst with FFmpeg's
 images (the results are in `docs/spikes/thumbnail-bench/`).
-Chroma at every output pixel, `Full` included, is resampled in an upper and a
-lower half, one after the other, so that its samples take no more room at a
-time than those of chroma at every second one.
+Scaled full-width chroma, `Full` included, is resampled in bands of at most
+half the output rows, rounded up, to limit intermediate memory.
 A scaled JPEG thumbnail uses `FfmpegShared`: each chroma sample is shown on
 two by two output pixels, which the encoder's 4:2:0 keeps. FFmpeg also scales
 chroma to a JPEG's own chroma size at once. Resampling it to every pixel first
