@@ -68,6 +68,10 @@ pub mod transcode;
 #[allow(clippy::indexing_slicing)]
 mod test_isobmff;
 
+#[cfg(test)]
+#[path = "../../coreav-isobmff/tests/common/text_movie.rs"]
+mod test_movie;
+
 /// Whether an input names a URL rather than a file (`remote::is_url`);
 /// always false without the `net` feature.
 pub fn remote_url(input: &str) -> bool {

@@ -2103,22 +2103,24 @@ stream oracle checks. The other fields include:
   size, else the stream's VUI: an unknown display unit (RFC 9559
   5.1.4.1.28.14) states no ratio, and a missing size is the picture's only
   in pixels.
-- `r_frame_rate`: an estimate from the decode times of the first 21
-  packets, as for Matroska (`mkv::estimate_rate`): among the standard
-  rates (twelfths of a frame per second, whole rates, NTSC rates) whose
-  frames cover at least three quarters of the intervals, the one on whose
-  grid the times fall most evenly, when the variance of their distance to
-  it is under 0.01 frames squared; else the rate every interval is a
-  whole number of frames of. Equal intervals give their own rate. The rate
-  the stream's own timing states plays no part (taking it where there is
-  one agreed less often on the development set), unless no standard rate
-  fits: then it is the rate of an H.264 or H.265 stream's own clock, else
-  of the timescale. Where a sound or another video starts late or is stored
-  late, more than 21 packets of the video come before it, and the estimate
-  takes those of the first 4.75 seconds. Encodes keep the estimate from the
-  first 21, because FFmpeg encodes many of these files at the rate of the
-  video's own clock. In a fragmented movie the estimate takes the first 20
-  packets, or 40 in a time base coarser than 1/2,000 s.
+- `r_frame_rate`: an estimate from the decode times of the first 21 packets, as
+  for Matroska (`mkv::estimate_rate`): among the standard rates (twelfths of a
+  frame per second, whole rates, NTSC rates) whose frames cover at least three
+  quarters of the intervals, the one on whose grid the times fall most evenly,
+  when the variance of their distance to it is under 0.01 frames squared. In
+  MP4, a rate is given up when that variance is above 0.04 over the first 11
+  packets, or 21, 31 and so on, however well the later packets fit. Without a
+  fitting rate it is the rate every interval is a whole number of frames of.
+  Equal intervals give their own rate. The rate the stream's own timing states
+  plays no part (taking it where there is one agreed less often on the
+  development set), unless no standard rate fits: then it is the rate of an
+  H.264 or H.265 stream's own clock, else of the timescale. Where a sound or
+  another video starts late or is stored late, more than 21 packets of the
+  video come before it, and the estimate takes those of the first 4.75 seconds.
+  Encodes keep the estimate from the first 21 without giving up a rate, because
+  FFmpeg encodes many of these files at the rate of the video's own clock. In a
+  fragmented movie the estimate takes the first 20 packets, or 40 in a time
+  base coarser than 1/2,000 s.
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
 - `start_pts`: with an edit list, the end of its leading empty edits in the

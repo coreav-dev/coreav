@@ -353,7 +353,7 @@ fn undecoded_avc<S: Source>(
         ..VideoInfo::default()
     };
     let parsed = video_info(track, head, source).unwrap_or_default();
-    let rates = |info| video_rates(movie, track, head, info, &[]);
+    let rates = |info| video_rates(movie, track, head, info, None);
     require(rates(&parsed) == rates(&info))?;
     Ok(info)
 }

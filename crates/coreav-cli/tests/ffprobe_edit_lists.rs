@@ -514,6 +514,18 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
         assert_eq!(native.stdout, reference.stdout, "{name}");
         seconds.push(native.stdout);
     }
+    // Pictures that start badly on a grid leave it for good, though the later
+    // ones are on it.
+    for (count, spread, rate) in [(8, 1500, "30/1"), (12, 2200, "60/1")] {
+        let times = format!("setts=ts='N*3000+if(lt(N,{count}),mod(N*7919,{spread}))'");
+        let name = format!("opening-{count}.mp4");
+        let copy = ["-i", even, "-c", "copy", "-bsf:v", &times];
+        files.make(&name, &[&copy[..], &clock].concat());
+        let shown = ["-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"];
+        let (native, reference) = both(&shown, Some(&files.0.join(&name)), &[]);
+        assert_eq!(native.stdout, reference.stdout, "{name}");
+        assert_eq!(native.stdout, format!("{rate}\n").as_bytes(), "{name}");
+    }
     for rates in [&mut rates, &mut seconds] {
         rates.sort();
         rates.dedup();
