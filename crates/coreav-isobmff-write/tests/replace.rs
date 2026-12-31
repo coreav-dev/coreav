@@ -97,6 +97,7 @@ impl Own {
                 rotation: self.rotation,
                 own_timeline: None,
                 clock: None,
+                origin_ns: 0,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,

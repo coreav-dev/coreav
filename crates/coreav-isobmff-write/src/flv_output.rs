@@ -485,6 +485,7 @@ mod tests {
                 rotation: crate::Rotation::Follow,
                 own_timeline: None,
                 clock: None,
+                origin_ns: 0,
                 data: Sevens(bytes),
             }),
             audio: None,

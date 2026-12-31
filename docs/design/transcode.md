@@ -2356,7 +2356,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-f mp4`, an output named `.mp4` | the output container |
 | `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
 | `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::rotation`) |
-| `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps |
+| `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps, counted from the start of the file ("Passthrough", below) |
 
 FFmpeg's defaults, where the command leaves them, are this pipeline's:
 CRF 23 and `medium`. Where FFmpeg's behaviour differs from this
@@ -2394,6 +2394,20 @@ output, before the encoder starts:
   command, and fails when the counts differ). Frames of a Matroska source
   are numbered at FFmpeg's rate instead ("Matroska sources at FFmpeg's
   rate", below).
+- **Passthrough.** With `-fps_mode passthrough` the output counts from the
+  start of the file, as FFmpeg's does: the start time `coreav ffprobe`
+  prints, which streams that are not selected set as well. A file whose
+  streams all start at 0.7 s gives an output that starts at 0, and a video
+  that starts after its sound stays that much later. Copied and encoded
+  sound moves with the video. The silence that is encoded for a leading
+  empty edit gets shorter by the start, so that what is left of it is the
+  distance to the first stream. FFmpeg also moves each frame to the nearest
+  place at the stream's `r_frame_rate`, where two can share a time; this
+  pipeline keeps the distances between the frames. Two kinds of source keep
+  their times: one that starts before 0, and one in fragments whose sound is
+  copied to MP4, because the writer moves copied streams of unfragmented
+  files only. `coreav transcode` has no start to count from and keeps the
+  source's times.
 - **Times in decode order.** A source whose frames are reordered
   (`has_b_frames` above 0) but whose container gives no composition
   offsets: FFmpeg derives other times for its frames ("Times in decode
@@ -2417,8 +2431,7 @@ output, before the encoder starts:
   copied stream. A source with chapters is refused for other outputs, and so
   is one whose chapters `coreav ffprobe` lists only in part. With
   `-fps_mode passthrough` a source with chapters that does not start at 0 is
-  refused too: FFmpeg moves its start to 0, and the encoded video keeps the
-  source's.
+  refused too: FFmpeg moves them with the start, and this pipeline does not.
 - **Timecodes.** FFmpeg writes a source's timecode as a `tmcd` track; this
   pipeline does not. A stream with a `timecode` tag is refused.
 - **Stream order.** FFmpeg writes the selected video first, then the

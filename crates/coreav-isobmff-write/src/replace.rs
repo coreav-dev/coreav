@@ -101,6 +101,13 @@ pub struct Replacement<'a, R> {
     /// in frames of a constant rate instead of the source's units (Matroska
     /// sources only).
     pub clock: Option<FrameClock<'a>>,
+    /// The source's time at which the output starts, in nanoseconds: 0 for
+    /// the source's own timeline. The sample times stay the source's, unless
+    /// they are counted on a [`Self::clock`], whose 0 this is, and the copied
+    /// streams move with them. An [`AudioReplacement`] counts from it already.
+    /// In MP4 output from an MP4 source a time above 0 is left out where a
+    /// copied stream can't move, and one below 0 is not accepted.
+    pub origin_ns: i64,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,
@@ -116,9 +123,6 @@ pub struct FrameClock<'a> {
     pub den: u32,
     /// How long the frame of each of [`Replacement::samples`] lasts, above 0.
     pub durations: &'a [u32],
-    /// The source's time at the clock's 0, in nanoseconds. The output starts
-    /// there: the times of its copied streams count from it.
-    pub origin_ns: i64,
 }
 
 /// Where the presentation of a [`Replacement::own_timeline`] ends.

@@ -1254,6 +1254,7 @@ fn run_transcode(
         start: None,
         limit: None,
         numbered: None,
+        origin_us: 0,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,
@@ -1588,6 +1589,7 @@ fn run_decode_audio(args: &DecodeAudioArgs) -> ExitCode {
         channels: args.channels,
         unscaled_mix: false,
         skip_leading_silence: false,
+        origin_ns: 0,
         trim_last_packet: false,
         strict: false,
         gaps: coreav_audio::Gaps::Join,

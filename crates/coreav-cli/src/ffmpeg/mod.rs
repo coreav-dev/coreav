@@ -3479,6 +3479,17 @@ fn copy_origin(report: &Report) -> Rational {
         .unwrap_or(start)
 }
 
+/// [`copy_origin`] in whole microseconds, for an input whose earliest stream
+/// starts after time 0; else 0.
+#[cfg(feature = "transcode")]
+fn late_start(report: &Report) -> i64 {
+    let origin = copy_origin(report);
+    Rational::new(origin.num.saturating_mul(1_000_000), origin.den)
+        .filter(|_| input_start(report).num > 0 && !starts_at_zero(report))
+        .and_then(|us| i64::try_from(us.round()).ok())
+        .map_or(0, |us| us.max(0))
+}
+
 /// A time of the format as `ffprobe` prints it, in whole microseconds.
 fn micros(report: &Report, key: &str) -> Option<i128> {
     entry_micros(&report.format, key)

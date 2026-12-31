@@ -727,8 +727,8 @@ fn remux<S: Source, R: Source, W: Write>(
         }
     }
     let origin_ns = (replacement.as_ref())
-        .and_then(|r| r.clock)
-        .map(|clock| i128::from(clock.origin_ns));
+        .filter(|r| r.clock.is_some() || r.origin_ns != 0)
+        .map(|r| i128::from(r.origin_ns));
     // A stream that turned out to have a problem, no samples or no
     // parameter sets cannot be written.
     let mut kept = Vec::new();
@@ -1401,9 +1401,15 @@ fn replaced_timing<R>(
     let first_pts = times.iter().map(|(_, p)| *p).min().unwrap_or(0);
     let last_pts = times.iter().map(|(_, p)| *p).max().unwrap_or(0);
     let first_dts = times.first().map_or(0, |(d, _)| *d);
+    let start_ns = round_div(first_pts * 1_000_000_000, i128::from(timescale));
+    let start_ns = match (replacement.clock, i128::from(replacement.origin_ns)) {
+        (None, origin @ 1..) => (start_ns - origin).max(0),
+        (None, origin) => start_ns - origin,
+        (Some(_), _) => start_ns,
+    };
     let timing = Timing {
         samples: out,
-        start_ns: round_div(first_pts * 1_000_000_000, i128::from(timescale)),
+        start_ns,
         media_time: i64::try_from(first_pts - first_dts).map_err(|_| bad("media time overflow"))?,
         end: last_pts - first_dts + last_duration,
     };

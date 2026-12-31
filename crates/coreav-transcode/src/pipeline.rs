@@ -335,6 +335,10 @@ pub struct TranscodeOptions {
     /// times, for H.264 output from a Matroska source. It then says which
     /// frames [`Self::start`] and [`Self::limit`] keep.
     pub numbered: Option<Numbered>,
+    /// The source's time at which the output starts where the frames keep
+    /// their own times, in whole microseconds and not below 0: 0 for the
+    /// source's own timeline.
+    pub origin_us: i64,
     /// Wall clock for the whole transcode, without [`Self::time`].
     pub timeout: Duration,
     /// When the transcode ends, in place of [`Self::timeout`]: it may share a
@@ -418,6 +422,7 @@ impl Default for TranscodeOptions {
             threads: None,
             frame_rates: Vec::new(),
             numbered: None,
+            origin_us: 0,
             timeout: DEFAULT_TIMEOUT,
             time: None,
             policy: Policy::default(),
@@ -1028,21 +1033,19 @@ fn encode_and_mux<S: Source, W: Write>(
         }
         _ => None,
     };
-    let clock = match &options.numbered {
-        Some(numbered) => Some(FrameClock {
-            num: numbered.rate.num,
-            den: numbered.rate.den,
-            durations: &[],
-            origin_ns: numbered
-                .origin_us
-                .checked_mul(1_000)
-                .ok_or_else(|| unsupported("an output start whose time overflows"))?,
-        }),
-        None => None,
-    };
+    let numbered = options.numbered.as_ref();
+    let clock = numbered.map(|numbered| FrameClock {
+        num: numbered.rate.num,
+        den: numbered.rate.den,
+        durations: &[],
+    });
+    let origin_ns = numbered
+        .map_or(options.origin_us, |numbered| numbered.origin_us)
+        .checked_mul(1_000)
+        .ok_or_else(|| unsupported("an output start whose time overflows"))?;
     let placement = if part {
         AudioPlacement::Range(AudioRange {
-            origin_ns: u64::try_from(clock.map_or(0, |clock| clock.origin_ns))
+            origin_ns: u64::try_from(origin_ns)
                 .map_err(|_| unsupported("a seek or an output limit in a source before time 0"))?,
             start: start.seconds(),
             end: match options.limit {
@@ -1057,7 +1060,9 @@ fn encode_and_mux<S: Source, W: Write>(
             },
         })
     } else {
-        AudioPlacement::Source
+        AudioPlacement::Source {
+            origin_ns: u64::try_from(origin_ns).unwrap_or(0),
+        }
     };
     let mut audio = match (encode, &options.audio) {
         (_, AudioMode::Pcm(pcm)) => Some(EncodedAudio::pcm(pcm)?),
@@ -1086,8 +1091,8 @@ fn encode_and_mux<S: Source, W: Write>(
         },
         (None, _) => None,
     };
-    if let (Some(clock), Some(encoded)) = (clock, &mut audio) {
-        encoded.start_from(clock.origin_ns);
+    if let Some(encoded) = audio.as_mut().filter(|_| kind == SourceKind::Matroska) {
+        encoded.start_from(origin_ns);
     }
     if let (Some(doc_type), PreparedVideo::H264 { presented, .. }) =
         (options.matroska_output, &prepared)
@@ -1302,6 +1307,7 @@ fn encode_and_mux<S: Source, W: Write>(
             durations: &completed.durations,
             ..clock
         }),
+        origin_ns,
         data,
     };
     let audio_description = audio
@@ -1386,7 +1392,7 @@ fn encode_and_mux<S: Source, W: Write>(
             streams,
             metadata: options.matroska_metadata.as_deref(),
             encoders: &encoders,
-            origin: Rational::new(i128::from(clock.map_or(0, |c| c.origin_ns)), 1_000_000_000)
+            origin: Rational::new(i128::from(origin_ns), 1_000_000_000)
                 .unwrap_or(Rational::from_int(0)),
             unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
             frame_rate: (options.rate_of(video.stream_index)).map(|rate| (rate.num, rate.den)),

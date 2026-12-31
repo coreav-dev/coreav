@@ -322,6 +322,9 @@ fn remux<S: Source, R: Source, W: Write>(
             }
             .into());
         }
+        Some(r) if r.origin_ns < 0 => {
+            return Err(unsupported("an origin that is not a positive time").into());
+        }
         Some(r) => Some(validate(r, limits)?),
         None => None,
     };
@@ -699,7 +702,37 @@ fn remux<S: Source, R: Source, W: Write>(
         None => Ok(&movie),
         Some(rest) => other_movies.get(rest).ok_or_else(overflow),
     };
-    let origin_of = |k: &Kept<'_>| origins.get(k.input).copied().filter(|o| o.num != 0);
+    // Beside a replaced video a copied stream that can't move keeps them all on
+    // the source's timeline.
+    let replaced_origin = replacement
+        .as_ref()
+        .filter(|r| r.origin_ns != 0)
+        .and_then(|r| Rational::new(i128::from(r.origin_ns), 1_000_000_000))
+        .filter(|origin| {
+            kept.iter()
+                .filter(|k| k.replaced.is_none())
+                .all(|k| !movie.has_fragments() && delay(&movie, k, *origin).is_ok())
+        });
+    if replaced_origin.is_none()
+        && audio.is_some()
+        && replacement.as_ref().is_some_and(|r| r.origin_ns != 0)
+    {
+        return Err(
+            unsupported("an origin that a copied stream beside new audio cannot take").into(),
+        );
+    }
+    if replaced_origin.is_some() {
+        for (index, k) in kept.iter_mut().enumerate() {
+            if k.replaced.is_none() {
+                k.declared = None;
+                muxer.set_duration(index, None)?;
+            }
+        }
+    }
+    let origin_of = |k: &Kept<'_>| {
+        let origin = replaced_origin.or_else(|| origins.get(k.input).copied());
+        origin.filter(|o| o.num != 0 && k.replaced.is_none())
+    };
     for k in &kept {
         let Some(origin) = origin_of(k) else {
             continue;
@@ -778,7 +811,12 @@ fn remux<S: Source, R: Source, W: Write>(
                 };
                 Some(ReplacedEdits::own(k.first_dts, p_min, end, source)?)
             }
-            None => ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)?,
+            None => match ReplacedEdits::plan(k.track, k.first_dts, p_min, source_first, end)? {
+                None if replaced_origin.is_some() => {
+                    Some(ReplacedEdits::own(k.first_dts, p_min, end, None)?)
+                }
+                planned => planned,
+            },
         };
         // A switch would move the computed values of a fragmented source's
         // other tracks that round in the movie timescale (the plain remux
@@ -857,7 +895,19 @@ fn remux<S: Source, R: Source, W: Write>(
         if k.replaced.is_some() {
             let edits = match &replaced_edits {
                 Some((i, Some(planned))) if *i == index => {
-                    planned.edits(factor, movie_timescale, k.track.timescale)?
+                    let mut edits = planned.edits(factor, movie_timescale, k.track.timescale)?;
+                    if let (Some(origin), Some(first)) = (replaced_origin, edits.first_mut())
+                        && first.media_time == -1
+                    {
+                        let ticks = origin.num.checked_mul(i128::from(movie_timescale));
+                        let origin = ticks
+                            .and_then(|ticks| Rational::new(ticks, origin.den))
+                            .and_then(|ticks| u64::try_from(ticks.round()).ok())
+                            .ok_or_else(overflow)?;
+                        first.duration = first.duration.saturating_sub(origin);
+                        edits.retain(|edit| edit.duration > 0);
+                    }
+                    edits
                 }
                 _ => Vec::new(),
             };
