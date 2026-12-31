@@ -507,28 +507,29 @@ def compare_audio(src, out, remux, start=Fraction(0), sound=None, remux_start=No
     return dict(res, ok=True)
 
 
-def movie_clock(path):
-    """Of an MP4 file, one tick of the movie clock, on which edit lists state a delay (ISO/IEC 14496-12 8.6.6), and
-    each track's delay: its empty edits at the start. (None, []) for another file."""
+def stated_delay(path, index):
+    """The delay that the edit list of stream `index` of an MP4 file states, its empty edits at the start, and one
+    tick of the movie clock that counts them (ISO/IEC 14496-12 8.6.6). (0, None) for another file."""
     try:
         movie = track_boxes.read_movie(path)
         tick = Fraction(1, movie['movie_timescale'])
-        return tick, [tick * sum(duration for duration, _, _ in itertools.takewhile(
-            lambda edit: edit[1] == -1, track['edits'] or [])) for track in movie['tracks']]
+        edits = movie['tracks'][index]['edits'] or []
+        return tick * sum(duration for duration, _, _ in itertools.takewhile(lambda edit: edit[1] == -1, edits)), tick
     except (track_boxes.Unreadable, OSError, struct.error, IndexError, ValueError, ZeroDivisionError):
-        return None, []
+        return Fraction(0), None
 
 
-def compare_first_frame(src_tb, src, out_tb, out, start, movie, delay=Fraction(0)):
+def compare_first_frame(src_tb, src, out_tb, out, start, clock, delay=Fraction(0)):
     """The first video frame of an output that counts from `start`: the source's time less that start, on the output's
-    clocks. The edit list holds that delay in ticks of `movie`, and the frame is at the nearest tick of its time
-    base. `delay` is the source stream's own delay: `ffprobe` prints the frame's time with it on the stream's clock,
-    and the writer counts from the time that the edit list states."""
+    clocks. `clock` is one tick of the clock that holds it: the movie clock where an empty edit delays the stream,
+    else the stream's own time base. The frame is at the nearest tick of that time base. `delay` is the source
+    stream's own delay: `ffprobe` prints the frame's time with it on the stream's clock, and the writer counts from
+    the time that the edit list states."""
     source, output = first_time(src_tb, src), first_time(out_tb, out)
-    if None in (source, output, start, movie):
+    if None in (source, output, start, clock):
         return {'ok': False, 'reason': 'a first time, the start of the source or the movie clock is missing'}
     expected = [t for printed in nearest(delay, Fraction(str(src_tb)))
-                for held in nearest(source - printed + delay - start, movie)
+                for held in nearest(source - printed + delay - start, clock)
                 for t in nearest(held, Fraction(str(out_tb)))]
     res = {'ok': output in expected, 'output': fstr(output), 'expected': [fstr(t) for t in expected]}
     return res if res['ok'] else dict(res, reason='the first frame is not moved by the start of the source')
@@ -944,9 +945,11 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
         if offsets and not offsets[0]['ok']:
             b2 = dict(b2, ok=False, reason=(b2.get('reason') or 'A/V offset differs'))
         if passthrough:
-            delays = dict(enumerate(movie_clock(src.path)[1]))
-            moved = compare_first_frame(stb, sframes, otb, oframes, start, movie_clock(out)[0],
-                                        delays.get(video_index, Fraction(0)))
+            out_delay, clock = stated_delay(out, vi)
+            if clock and not out_delay:
+                clock = Fraction(str(otb))
+            moved = compare_first_frame(stb, sframes, otb, oframes, start, clock,
+                                        stated_delay(src.path, video_index)[0])
             b2.update(source_start=fstr(start), first_frame=moved)
             if not moved['ok']:
                 b2 = dict(b2, ok=False, reason=(b2.get('reason') or moved['reason']))

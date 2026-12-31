@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import pathlib
-import struct
 import sys
 import tarfile
 import tempfile
@@ -160,12 +159,20 @@ class Timestamps(unittest.TestCase):
         # The start lies between the first packet and the sound that is played: 9 ms, less 1024 samples.
         self.assertEqual(ticks('1/1000', f(690, 1000), f(681, 1000), 1024), [-627])
 
+    def test_an_edit_list_states_the_delay_of_its_own_stream(self):
+        movie = {'movie_timescale': 1000, 'tracks': [{'edits': None}, {'edits': [(20, -1, 1), (3, -1, 1), (9, 0, 1)]}]}
+        with mock.patch.object(tc.track_boxes, 'read_movie', return_value=movie):
+            self.assertEqual(tc.stated_delay('a.mp4', 0), (0, Fraction(1, 1000)))
+            self.assertEqual(tc.stated_delay('a.mp4', 1), (Fraction(23, 1000), Fraction(1, 1000)))
+            self.assertEqual(tc.stated_delay('a.mp4', 2), (0, None))
+
     def judge(self, frames, pts, printed='0.476780', passthrough=True, duration=1024, video=6400,
               sound=('1/44100', 21026, 21026), remux=(21026, 21026), movie=90000,
-              edits=None):
+              edits=None, out_edits=((1, -1, 65536),)):
         """B2 and B3 of an output of a source whose video starts at tick `video` of 1/12800 s and whose `sound` has a
         time base, a start and a first packet; `remux`: the last two in the remux. `movie`: the ticks in a second of
-        the output's movie clock. `edits`: the edit list of the source's video, in ticks of 1/90000 s."""
+        the output's movie clock. `edits`: the edit list of the source's video, in ticks of 1/90000 s, and
+        `out_edits` that of the output's."""
         def packets(first, tick='1/44100', length=1024):
             return tick, [{'pts': first + 1024 * i, 'dts': first + 1024 * i, 'duration': length,
                            'data_hash': f'MD5:{i}'} for i in range(3)]
@@ -175,12 +182,11 @@ class Timestamps(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stderr=b''), remuxed
             return SimpleNamespace(returncode=0, stderr=b''), documents[os.path.basename(cmd[-1])]
 
-        read_movie = tc.track_boxes.read_movie
-
-        def source_movie(path):
-            if path != 'in.mp4':
-                return read_movie(path)
-            return {'movie_timescale': 90000, 'tracks': [{'edits': edits}, {'edits': None}]}
+        def read_movie(path):
+            timescale, video_edits = (90000, edits) if path == 'in.mp4' else (movie, out_edits)
+            if timescale is None:
+                raise tc.track_boxes.Unreadable('no moov')
+            return {'movie_timescale': timescale, 'tracks': [{'edits': video_edits}, {'edits': None}]}
 
         videos = {'in.mp4': [video + 512 * i for i in range(3)], 'out.mp4': frames}
         sounds = {'in.mp4': packets(sound[2], sound[0]), 'out.mp4': packets(pts, length=duration),
@@ -195,17 +201,12 @@ class Timestamps(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(tc, 'jrun', side_effect=jrun), \
                 mock.patch.object(tc, 'run', return_value=SimpleNamespace(returncode=0, stderr=b'')), \
                 mock.patch.object(tc, 'video_bytes_and_rate', return_value=(1, 1)), \
-                mock.patch.object(tc.track_boxes, 'read_movie', side_effect=source_movie), \
-                mock.patch.object(tc, 'frames', side_effect=lambda _, path, select:
-                                  ('1/12800', videos[os.path.basename(path)])), \
+                mock.patch.object(tc.track_boxes, 'read_movie', side_effect=read_movie), \
+                mock.patch.object(tc, 'frames', side_effect=lambda _, path, select: ('1/12800', videos[path])), \
                 mock.patch.object(tc, 'packets', side_effect=lambda _, path, select, data_hash=False:
                                   sounds[os.path.basename(path)]):
-            out = os.path.join(temp, 'out.mp4')
-            if movie is not None:
-                mvhd = struct.pack('>I4sIIIII', 28, b'mvhd', 0, 0, 0, movie, 0)
-                pathlib.Path(out).write_bytes(struct.pack('>I4s', 8 + len(mvhd), b'moov') + mvhd)
             layout = {'video': 0, 'audio': [1], 'videos': 1, 'streams': 2}
-            res = tc.judge_output(args, tc.Source(args, 'in.mp4'), out, layout, 0, [1], pathlib.Path(temp),
+            res = tc.judge_output(args, tc.Source(args, 'in.mp4'), 'out.mp4', layout, 0, [1], pathlib.Path(temp),
                                   passthrough=passthrough)
         return res['B2']['ok'], res['B3']['ok']
 
@@ -228,8 +229,15 @@ class Timestamps(unittest.TestCase):
         self.assertEqual(self.judge([301, 813, 1325], 0, **later), (False, True))
         # A movie clock of milliseconds holds 23 ms of the 23.22 ms: tick 294, not 297.
         self.assertEqual(self.judge([294, 806, 1318], 0, movie=1000), (True, True))
-        self.assertEqual(self.judge([297, 809, 1321], 0, movie=1000), (False, True))
+        for wrong in (293, 295, 297):
+            self.assertEqual(self.judge([wrong, wrong + 512, wrong + 1024], 0, movie=1000), (False, True))
         self.assertEqual(self.judge([294, 806, 1318], 0), (False, True))
+        # Without an empty edit the movie clock holds nothing: the frame's own clock does.
+        for unedited in (None, ((90000, 0, 65536),)):
+            self.assertEqual(self.judge([297, 809, 1321], 0, movie=1000, out_edits=unedited), (True, True))
+            for wrong in (294, 296, 298):
+                self.assertEqual(self.judge([wrong, wrong + 512, wrong + 1024], 0, movie=1000, out_edits=unedited),
+                                 (False, True))
         for unreadable in (None, 0):
             self.assertEqual(self.judge([297, 809, 1321], 0, movie=unreadable), (False, True))
         # The source's edit list states 75339/90000 s, which ffprobe prints as tick 10715: 4419 ticks after the start.

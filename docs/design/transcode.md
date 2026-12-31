@@ -2784,10 +2784,11 @@ information command once).
    source's within 1 ms. In B9, a command with `-fps_mode passthrough`
    counts from the start of the source file ("Passthrough"), which
    `ffprobe` gives for the source: its first frame is at the source's time
-   less that start, as the output's clocks hold it. The edit list states
+   less that start, as the output's clocks hold it. An empty edit states
    that delay at the nearest tick of the movie clock (ISO/IEC 14496-12
    8.6.6), and the frame is at the tick of the video's time base nearest to
-   that; a time halfway between two ticks may be at either. The source's
+   that. An output without an empty edit has only the video's time base. A
+   time halfway between two ticks may be at either. The source's
    time counts from the delay that an MP4 source's own edit list states,
    which `ffprobe` prints on the stream's clock.
    Fixtures 100%; corpus at least 99% of files.
