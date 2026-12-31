@@ -416,9 +416,11 @@ fn chapters_change_neither_the_program_nor_the_media() {
             }
         }
     }
-    for reason in ["an origin of a fragmented source"] {
-        assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
-    }
+    let fragmented = "an origin of a fragmented source";
+    assert!(
+        refused.iter().any(|r| r.contains(fragmented)),
+        "{refused:#?}"
+    );
     assert!(kept_late > 0);
 
     // A copy that keeps the late start goes to FFmpeg where FFmpeg's chapters
