@@ -232,6 +232,50 @@ fn encoded_flv_matches_the_oracle() {
     files.check(&tagged, &["-c:v", "libx264", "-c:a", "aac"]);
 }
 
+/// `ffprobe` lists 60 frames a second for these even pictures, because their
+/// decode times are uneven and the sound is late. FFmpeg encodes them at 30.
+#[test]
+fn an_encode_takes_the_clock_rate_where_ffprobe_lists_another() {
+    let files = Files::new("listed");
+    let clock = ["-video_track_timescale", "90000"];
+    let even = files.make(
+        "even.mp4",
+        "30",
+        ["8", "8"],
+        &[&["-bf", "0"][..], &clock].concat(),
+    );
+    let late = files.path("late.mp4");
+    let times =
+        "setts=pts=N*3000:dts=N*3000-3000+if(lt(N\\,26)\\,mod(N*7\\,90)\\,mod(N*7919\\,2600))";
+    let inputs = ["-i", &even, "-itsoffset", "1.4", "-i", &even];
+    let maps = [
+        "-map", "0:v", "-map", "1:a", "-c", "copy", "-t", "8", "-bsf:v", times,
+    ];
+    oracle(&[&inputs[..], &maps, &clock, &[&late]].concat());
+    let listed = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffprobe", "-v", "error", "-select_streams", "v", "-of"])
+        .args(["csv=p=0", "-show_entries", "stream=r_frame_rate", &late])
+        .env("COREAV_FALLBACK", NONE)
+        .output()
+        .unwrap();
+    assert_eq!(listed.stdout, b"60/1\n", "{listed:?}");
+    files.check(&late, &["-c:v", "libx264", "-an", "-b:v", "200k"]);
+
+    let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|name| files.path(name));
+    native(&["-i", &late, "-an", "-c:v", "ffv1", &ours]);
+    oracle(&["-i", &late, "-an", "-c:v", "ffv1", &theirs]);
+    let [ours, theirs] = [&ours, &theirs].map(|path| {
+        let output = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .args(["stream=r_frame_rate,avg_frame_rate", path])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    });
+    assert_eq!(ours, theirs);
+    assert!(!ours.is_empty());
+}
+
 #[test]
 fn other_flv_and_realtime_commands_are_refused() {
     let files = Files::new("refused");

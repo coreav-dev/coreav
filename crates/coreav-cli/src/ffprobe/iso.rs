@@ -303,6 +303,10 @@ fn pcm_packet(
 const FORMAT_NAME: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 const FORMAT_LONG_NAME: &str = "QuickTime / MOV";
 
+/// The most packets of a video that are read to count those before the start of
+/// the last track, 4.75 seconds at 240 frames a second.
+const BEFORE_LAST: usize = 1_140;
+
 /// How many packets of each track are read for its start time: enough for
 /// any reordering depth a stream declares.
 const START_PACKETS: usize = 64;
@@ -425,7 +429,7 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
         .map(|track| {
             let head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
             let info = video_info(track, &head, &mut *source).unwrap_or_default();
-            let (real, _) = video_rates(&movie, track, &head, &info);
+            let (real, _) = video_rates(&movie, track, &head, &info, None);
             Ok((track.stream_index, real))
         })
         .collect()
@@ -493,6 +497,7 @@ pub(super) fn probe<S: Source>(
     let mut copy_starts = Vec::new();
     let mut shown_starts = Vec::new();
     let mut first_starts = Vec::new();
+    let mut last = None;
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -532,6 +537,7 @@ pub(super) fn probe<S: Source>(
                 .is_some_and(coreav_isobmff::aac_has_explicit_no_sbr);
         }
         let mut head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
+        let before = times_before_last(movie, track, &head, &mut last, source, limits);
         let skip = if track.kind != TrackKind::Audio {
             0
         } else if let Some(first) = head.first_pts.filter(|p| *p < 0) {
@@ -693,6 +699,10 @@ pub(super) fn probe<S: Source>(
         }
         let frame_bit_rate = eac3_frame_bit_rate(track, &audio_header);
         let described = undecoded.as_ref().unwrap_or(track);
+        let printed = info
+            .as_ref()
+            .zip(before.as_deref())
+            .map(|(info, before)| video_rates(movie, described, &head, info, Some(before)).0);
         let mut stream = stream(movie, described, &head, info, frame_bit_rate);
         if track.kind == TrackKind::Video {
             let get =
@@ -742,6 +752,9 @@ pub(super) fn probe<S: Source>(
             && head.decode_times.len() < RATE_SKIP_FROM
         {
             report.guessed_rates.push(report.streams.len());
+        }
+        if let Some(rate) = printed {
+            report.printed_rates.push((report.streams.len(), rate));
         }
         report.streams.push(stream);
     }
@@ -1416,6 +1429,77 @@ fn start_lost<S: Source>(
         }
     }
     Ok(false)
+}
+
+/// When the first packet of a track is due, in microseconds, and where it is
+/// stored.
+type Due = (i128, u64);
+
+/// The first packet of the video or sound track that comes last. A movie with
+/// fragments is read otherwise ([`fragment_rate_times`]).
+fn last_start<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Option<Due> {
+    let mut last = None;
+    if movie.has_fragments() {
+        return last;
+    }
+    for track in &movie.tracks {
+        if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) {
+            continue;
+        }
+        let mut budget = Budget::new(limits);
+        let packets = movie.packets(track.index, &mut *source, limits, &mut budget);
+        let Some(Ok(packet)) = packets.ok().and_then(|mut packets| packets.next()) else {
+            continue;
+        };
+        let due = (listed_micros(Some(track), &packet, 0), packet.offset);
+        if last.is_none_or(|last| listed_first(last, due)) {
+            last = Some(due);
+        }
+    }
+    last
+}
+
+/// The decode times of the packets of a video that `ffprobe` reads before it
+/// has one of every video and sound track. There are none for evenly spaced
+/// packets, as the first ones in `head` can be: they give the rate alone
+/// ([`real_rate`]). `last` is what [`last_start`] gave for an earlier track of
+/// the same movie. An error ends the reading and no more, because these packets
+/// only serve the printed rate.
+fn times_before_last<S: Source>(
+    movie: &Movie,
+    track: &Track,
+    head: &Head,
+    last: &mut Option<Option<Due>>,
+    source: &mut S,
+    limits: &Limits,
+) -> Option<Vec<i64>> {
+    let mut gaps = head.decode_times.windows(2).map(|w| match w {
+        [a, b] => b.checked_sub(*a),
+        _ => None,
+    });
+    let first = gaps.next();
+    if track.kind != TrackKind::Video || gaps.all(|gap| Some(gap) == first) {
+        return None;
+    }
+    let mut times = Vec::new();
+    let Some(last) = *last.get_or_insert_with(|| last_start(movie, &mut *source, limits)) else {
+        return Some(times);
+    };
+    let mut budget = Budget::new(limits);
+    let Ok(packets) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
+        return Some(times);
+    };
+    for packet in packets.take(BEFORE_LAST).map_while(Result::ok) {
+        let from = times.first().copied().unwrap_or(packet.dts);
+        let early =
+            i128::from(packet.dts.saturating_sub(from)) * 4 < i128::from(track.timescale) * 19;
+        let due = (listed_micros(Some(track), &packet, 0), packet.offset);
+        if !early || !listed_first(due, last) {
+            break;
+        }
+        times.push(packet.dts);
+    }
+    Some(times)
 }
 
 pub(super) fn head<S: Source>(
@@ -2275,7 +2359,7 @@ pub(super) fn stream(
     let duration_ts = stream_duration(movie, track);
     let timescale = i64::from(track.timescale.max(1));
     if video {
-        let (real, avg) = video_rates(movie, track, head, &info);
+        let (real, avg) = video_rates(movie, track, head, &info, None);
         e.push(("r_frame_rate", s(real)));
         e.push(("avg_frame_rate", s(avg)));
     } else {
@@ -2698,11 +2782,14 @@ fn fragment_rate_times(timescale: u32) -> usize {
 const STEP_RATES: u64 = 500;
 
 /// The real and average rates shared by full reports and rate-only probing.
+/// `before` is what [`times_before_last`] gives for the printed rate, and none
+/// for the rate of encodes.
 pub(super) fn video_rates(
     movie: &Movie,
     track: &Track,
     head: &Head,
     info: &VideoInfo,
+    before: Option<&[i64]>,
 ) -> (String, String) {
     let frames = u64::from(track.sample_count).saturating_add(track.fragment_samples);
     let avg = Some(track.sample_duration)
@@ -2745,8 +2832,8 @@ pub(super) fn video_rates(
         } else {
             None
         };
-        real_rate(read.unwrap_or(&head.decode_times), track.timescale, tick)
-            .unwrap_or_else(|| "0/0".to_owned())
+        let times = read.unwrap_or(&head.decode_times);
+        real_rate(times, track.timescale, tick, before).unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
@@ -2766,7 +2853,18 @@ pub(super) fn video_rates(
 /// its tick (`50/1` for 1 in 50, `60000/1001` for 1,001 in 60,000),
 /// unless that is above the timescale (1 in 12,801 on a 12,800 Hz clock
 /// reports `12800/1`).
-fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<String> {
+///
+/// Where [`RATE_TIMES`] fit no standard rate, `ffprobe` tries the packets it
+/// has read, and it reads on until it has a packet of every video and sound
+/// track: `before` of this one. On made clips it took packets up to 4.68
+/// seconds after the first and none from 4.82 on. It gives up a standard rate
+/// that the first packets fit badly.
+fn real_rate(
+    times: &[i64],
+    timescale: u32,
+    tick: Option<(u64, u64)>,
+    before: Option<&[i64]>,
+) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
             .get(RATE_TIMES.start..RATE_TIMES.end.min(times.len()))
@@ -2788,14 +2886,16 @@ fn real_rate(times: &[i64], timescale: u32, tick: Option<(u64, u64)>) -> Option<
         return rate(u64::from(timescale), step);
     }
     let tb = (1, i64::from(timescale.max(1)));
-    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5]);
+    let most = before.map_or(f64::INFINITY, |_| 0.04);
+    let estimate = |times| super::mkv::estimate_rate_on(times, tb, 0.8, &[0.0, 0.5], most);
     let all = times.get(..RATE_TIMES.end).unwrap_or(times);
     let guess = match estimate(all)? {
-        super::mkv::Estimate::Base(_, _, false) => estimate(
-            times
+        super::mkv::Estimate::Base(_, _, false) => {
+            let usual = times
                 .get(..super::mkv::rate_window(times, tb))
-                .unwrap_or(times),
-        )?,
+                .unwrap_or(times);
+            estimate(before.filter(|b| b.len() > usual.len()).unwrap_or(usual))?
+        }
         guess => guess,
     };
     match guess {
@@ -5846,10 +5946,60 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_pictures_before_the_last_track_end_at_each_limit() {
+        use super::summary_test_movie::{TrackSpec, movie};
+        use coreav_isobmff::SliceSource;
+
+        let steps = |n: usize| (0..n).map(|i| 1 + (i % 2) as u32).collect::<Vec<_>>();
+        let video = |durations: &[u32]| TrackSpec::video(1, durations);
+        let second = |wait: u32| TrackSpec {
+            elst: Some(vec![(wait, -1), (1000, 0)]),
+            ..TrackSpec::video(2, &[1000])
+        };
+        let counted = |tracks: &[TrackSpec], video: usize| {
+            let bytes = movie(tracks);
+            let mut source = SliceSource::new(&bytes);
+            let limits = Limits::default();
+            let movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+            let track = &movie.tracks[video];
+            let head = head(&movie, track, &mut source, &limits).unwrap();
+            times_before_last(&movie, track, &head, &mut None, &mut source, &limits)
+        };
+        let late = |durations: &[u32]| counted(&[video(durations), second(10_000)], 0);
+
+        // Under 4.75 seconds after the first, and at most 1,140.
+        assert_eq!(late(&[10, 4739, 1, 9]).unwrap(), [0, 10, 4749]);
+        assert_eq!(late(&steps(1_139)).unwrap().len(), 1_139);
+        assert_eq!(late(&steps(1_140)).unwrap().len(), 1_140);
+        assert_eq!(late(&steps(1_141)).unwrap().len(), 1_140);
+        assert_eq!(late(&[40; 200]), None);
+
+        // Those stored first, up to a second after the start of the last track.
+        let durations = [300, 301, 399, 1, 300];
+        let tracks = [video(&durations), second(0)];
+        assert_eq!(counted(&tracks, 0).unwrap(), [0, 300, 601, 1000]);
+        let tracks = [second(0), video(&durations)];
+        assert_eq!(counted(&tracks, 1).unwrap(), [0; 0]);
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_movie_with_fragments_has_no_last_start() {
+        let bytes = crate::test_isobmff::two_track_fragmented_movie(b"mp4a", false);
+        let mut source = coreav_isobmff::SliceSource::new(&bytes);
+        let limits = Limits::default();
+        let movie = coreav_isobmff::probe(&mut source, &limits, &Allowlist::listing()).unwrap();
+        assert_eq!(movie.tracks.len(), 2);
+        assert_eq!(last_start(&movie, &mut source, &limits), None);
+    }
+
     /// The rates the pinned `ffprobe` printed for crafted tracks.
     #[test]
     fn the_base_rate_follows_the_estimate_window() {
-        let rate = |steps: &[i64], tick| real_rate(&times(steps), 90_000, tick);
+        let rate = |steps: &[i64], tick| real_rate(&times(steps), 90_000, tick, None);
         // 362 ticks a frame with one of 363: left out when it is among the
         // first three intervals of a long track, not of a short one.
         let mut long = vec![362; 30];
@@ -5868,9 +6018,15 @@ mod tests {
         assert_eq!(rate(&uneven, Some((90_001, 1))).as_deref(), Some("90000/1"));
         // Equal intervals are their own rate.
         assert_eq!(rate(&[150; 40], Some((50, 1))).as_deref(), Some("600/1"));
+        // An uneven opening rules a rate out for `ffprobe`; encodes keep it.
+        let opening = |i: i64| i * 3000 + if i < 8 { i * 7919 % 1500 } else { 0 };
+        let opening: Vec<_> = (0..99).map(opening).collect();
+        let rate_of = |before| real_rate(&opening, 90_000, Some((60, 1)), before);
+        assert_eq!(rate_of(Some(&[][..])).as_deref(), Some("30/1"));
+        assert_eq!(rate_of(None).as_deref(), Some("120/1"));
         // Slow steps are the rate of a long track; a short one has the
         // standard rate near it.
-        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None);
+        let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None, None);
         assert_eq!(rate(&[640, 3840]).as_deref(), Some("25/3"));
         assert_eq!(rate(&[1216, 1520]).as_deref(), Some("21/2"));
         let mut gap = vec![656; 15];

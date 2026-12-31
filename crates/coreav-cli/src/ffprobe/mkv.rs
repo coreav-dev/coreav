@@ -1635,17 +1635,20 @@ fn standard_rates() -> impl Iterator<Item = (u64, u64)> {
 /// is under 0.01;
 /// else the base rate of the intervals.
 pub(super) fn estimate_rate(times: &[i64], tb: (i64, i64)) -> Option<Estimate> {
-    estimate_rate_on(times, tb, 0.75, &[0.0])
+    estimate_rate_on(times, tb, 0.75, &[0.0], f64::INFINITY)
 }
 
 /// [`estimate_rate`] among the standard rates whose frames cover at least
 /// `cover` of the intervals, on the best of the grids `shifts` of a frame
-/// from the first time.
+/// from the first time. A grid from which the first 11, 21, 31 and so on times
+/// stray by a variance above `most` is given up, however well the later ones
+/// fit it.
 pub(super) fn estimate_rate_on(
     times: &[i64],
     (num, den): (i64, i64),
     cover: f64,
     shifts: &[f64],
+    most: f64,
 ) -> Option<Estimate> {
     let first = *times.first()?;
     let last = *times.last()?;
@@ -1683,13 +1686,23 @@ pub(super) fn estimate_rate_on(
         #[allow(clippy::cast_precision_loss)]
         let frames = |ticks: i64| ticks as f64 * tick * fps;
         let error = shifts.iter().fold(f64::INFINITY, |best, shift| {
-            let (sum, squares) = rest.iter().fold((0.0, 0.0), |(s, q), &t| {
-                let x = frames(t.saturating_sub(first)) + shift;
-                let e = x - x.round();
-                (s + e, q + e * e)
-            });
-            let mean = sum / count;
-            best.min(squares / count - mean * mean)
+            let (mut seen, mut sum, mut squares) = (0.0, 0.0, 0.0);
+            let mut variance = f64::INFINITY;
+            for ten in rest.chunks(10) {
+                for &t in ten {
+                    let x = frames(t.saturating_sub(first)) + shift;
+                    let e = x - x.round();
+                    seen += 1.0;
+                    sum += e;
+                    squares += e * e;
+                }
+                let mean = sum / seen;
+                variance = squares / seen - mean * mean;
+                if ten.len() == 10 && variance > most {
+                    return best;
+                }
+            }
+            best.min(variance)
         });
         // A tie (the exact grids of a rate and of its multiples) keeps the
         // lower rate.

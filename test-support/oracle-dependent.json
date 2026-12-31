@@ -402,6 +402,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_flv.rs": [
     "a_named_pipe_is_left_to_the_fallback",
+    "an_encode_takes_the_clock_rate_where_ffprobe_lists_another",
     "encoded_flv_matches_the_oracle",
     "every_other_input_is_encoded_by_the_fallback",
     "other_flv_and_realtime_commands_are_refused",
@@ -565,6 +566,7 @@
     "edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32",
     "a_damaged_sample_size_leaves_the_answer_to_the_other_tables",
     "edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says",
+    "the_frame_rate_counts_the_pictures_before_a_late_sound",
     "a_zero_length_edit_list_has_no_format_duration",
     "an_edit_list_that_presents_nothing_leaves_the_stream_undecoded",
     "the_reordering_depth_follows_the_packets_an_edit_list_repeats",
