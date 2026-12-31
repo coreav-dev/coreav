@@ -97,6 +97,7 @@ impl Own {
                 rotation: self.rotation,
                 own_timeline: None,
                 clock: None,
+                origin_ns: 0,
                 data: SliceSource::new(&self.data),
             }),
             audio: None,
@@ -836,6 +837,76 @@ fn invalid_replacements_are_refused_before_writing() {
         },
         "nothing of the replacement is presented",
     );
+}
+
+/// 2^63 - 1 microseconds is the last origin that is taken, in both directions.
+#[test]
+fn an_origin_out_of_range_is_refused_in_every_output() {
+    use coreav_isobmff_write::mkv_output::{OutputOptions, write_output};
+    let (mp4, mkv) = (av_movie(), mkv_source("V_VP8"));
+    let (mp4_own, mkv_own) = (own_samples(&mp4, 0), mkv_own(&mkv));
+    let last = i128::from(i64::MAX) * 1_000;
+    let origins = [last, last + 1, i128::MAX / 1_000, i128::MAX];
+    for origin in origins
+        .into_iter()
+        .chain(origins.map(|origin| -origin))
+        .chain([i128::MIN])
+    {
+        let replacement = |own| {
+            let mut replacement = Own::replacement(own);
+            replacement.video.as_mut().unwrap().origin_ns = origin;
+            replacement
+        };
+        let mut results = Vec::new();
+        let mut out = Vec::new();
+        let result = remux_mp4_replacing(
+            SliceSource::new(&mp4),
+            &Limits::default(),
+            &Allowlist::default(),
+            &RemuxOptions::default(),
+            replacement(&mp4_own),
+            &mut out,
+        );
+        results.push(("MP4 to MP4", result.is_err(), out));
+        let mut out = Vec::new();
+        let result = remux_matroska_replacing(
+            SliceSource::new(&mkv),
+            &coreav_mkv::Limits::default(),
+            &Limits::default(),
+            &coreav_mkv::Allowlist::default(),
+            &MatroskaRemuxOptions::default(),
+            replacement(&mkv_own),
+            &mut out,
+        );
+        results.push(("Matroska to MP4", result.is_err(), out));
+        for (source, own, matroska_source) in [(&mp4, &mp4_own, false), (&mkv, &mkv_own, true)] {
+            let options = OutputOptions {
+                matroska_source,
+                doc_type: coreav_mkv::DocType::Matroska,
+                streams: None,
+                metadata: None,
+                encoders: &[],
+                origin: Rational::from_int(0),
+                unknown_shape: false,
+                frame_rate: None,
+            };
+            let mut out = Vec::new();
+            let result = write_output(
+                SliceSource::new(source),
+                &options,
+                &Limits::default(),
+                &coreav_mkv::Limits::default(),
+                replacement(own),
+                &mut out,
+            );
+            results.push(("to Matroska", result.is_err(), out));
+        }
+        for (output, refused, out) in results {
+            if origin.unsigned_abs() > last.unsigned_abs() {
+                assert!(refused && out.is_empty(), "{output}: {origin}");
+            }
+        }
+    }
 }
 
 #[test]

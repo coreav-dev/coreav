@@ -470,6 +470,26 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                 }
                 t.time_base = Rational::new(1, u64::from(clock.num)).ok_or_else(overflow)?;
             }
+            if v.clock.is_none() {
+                let second = u64::try_from(t.time_base.num)
+                    .ok()
+                    .and_then(|num| num.checked_mul(1_000_000_000))
+                    .ok_or_else(overflow)?;
+                let origin = v.origin_ns * i128::from(t.time_base.den);
+                let from = Rational::new(-origin, second)
+                    .and_then(|origin| t.offset.checked_add(origin))
+                    .ok_or_else(overflow)?;
+                // The origin is rounded, which can put it past the first frame.
+                let first = v.samples.iter().map(|sample| sample.presentation_time);
+                let first = i128::from(first.min().unwrap_or(0));
+                let starts = Rational::from_int(first).checked_add(from);
+                let early = origin > 0 && starts.ok_or_else(overflow)?.num < 0;
+                t.offset = if early {
+                    Rational::from_int(-first)
+                } else {
+                    from
+                };
+            }
             let mut offset = 0u64;
             for (sample, duration) in replace::durations(v.samples, v.last_duration) {
                 let pts = t.presentation_ns(sample.presentation_time)?;

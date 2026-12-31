@@ -101,6 +101,14 @@ pub struct Replacement<'a, R> {
     /// in frames of a constant rate instead of the source's units (Matroska
     /// sources only).
     pub clock: Option<FrameClock<'a>>,
+    /// The source's time at which the output starts, in nanoseconds: 0 for
+    /// the source's own timeline. The sample times stay the source's, unless
+    /// they are counted on a [`Self::clock`], whose 0 this is, and the copied
+    /// streams move with them. An [`AudioReplacement`] counts from it already.
+    /// In MP4 output from an MP4 source a time above 0 is left out where a
+    /// copied stream can't move, and one below 0 is not accepted. No output
+    /// takes one of more than 2^63 - 1 microseconds in either direction.
+    pub origin_ns: i128,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,
@@ -116,9 +124,6 @@ pub struct FrameClock<'a> {
     pub den: u32,
     /// How long the frame of each of [`Replacement::samples`] lasts, above 0.
     pub durations: &'a [u32],
-    /// The source's time at the clock's 0, in nanoseconds. The output starts
-    /// there: the times of its copied streams count from it.
-    pub origin_ns: i64,
 }
 
 /// Where the presentation of a [`Replacement::own_timeline`] ends.
@@ -169,9 +174,14 @@ impl EntryCodec {
     }
 }
 
+/// The largest [`Replacement::origin_ns`] in either direction: 2^63 - 1
+/// microseconds. Times this far apart still fit an `i128` in the units of
+/// every 32-bit timescale.
+const MAX_ORIGIN_NS: u128 = i64::MAX.unsigned_abs() as u128 * 1_000;
+
 /// Checks a replacement against itself, its data and `limits`, before
 /// anything is written: a sample entry of a known type that is one box,
-/// at least one sample, decode times strictly increasing with differences
+/// an origin in range, at least one sample, decode times strictly increasing with differences
 /// that fit a 32-bit duration, presentation times at or after their decode
 /// times, a last duration of at least 1, and every sample's bytes within
 /// the data. Returns the codec of the sample entry.
@@ -192,6 +202,9 @@ pub(crate) fn validate<R: Source>(
             limit: LimitKind::BoxBytes,
             offset: 0,
         });
+    }
+    if replacement.origin_ns.unsigned_abs() > MAX_ORIGIN_NS {
+        return Err(unsupported("a replacement whose origin is out of range"));
     }
     if replacement
         .clock

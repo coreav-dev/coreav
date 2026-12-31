@@ -52,6 +52,7 @@ fuzz_target!(|data: &[u8]| {
         channels,
         unscaled_mix: false,
         skip_leading_silence: data.get(2).copied().unwrap_or(0) % 2 == 1,
+        origin_ns: u64::from(data.get(3).copied().unwrap_or(0)) << (data.get(4).copied().unwrap_or(0) % 57),
         trim_last_packet: data.get(2).copied().unwrap_or(0) % 4 > 1,
         strict: data.get(2).copied().unwrap_or(0) % 8 > 3,
         gaps: match data.last().copied().unwrap_or(0) / 4 % 3 {

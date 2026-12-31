@@ -198,6 +198,7 @@ fuzz_target!(|data: &[u8]| {
             rotation: coreav_isobmff_write::Rotation::Follow,
             own_timeline: None,
             clock: None,
+            origin_ns: 0,
             data: SliceSource::new(&spool),
         }),
         audio: None,

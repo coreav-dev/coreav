@@ -287,7 +287,7 @@ pub(super) fn write(
         let encoded = audio::encode(
             source,
             &encode,
-            start.map_or(AudioPlacement::Source, AudioPlacement::At),
+            start.map_or(AudioPlacement::Source { origin_ns: 0 }, AudioPlacement::At),
             audio::Timing {
                 gaps: if command.muxer.ogg() {
                     coreav_audio::Gaps::Fill

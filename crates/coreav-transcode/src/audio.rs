@@ -204,7 +204,11 @@ pub struct AudioRange {
 pub enum AudioPlacement {
     /// All of them, where the source has them. An MP4 source's leading empty
     /// edits are encoded as silence.
-    Source,
+    Source {
+        /// The source's time, in nanoseconds, before which no silence is
+        /// encoded.
+        origin_ns: u64,
+    },
     /// All of them, from this time on, wherever the source has them. An MP4
     /// source's leading empty edits are not encoded as silence. Where they
     /// are all there is, they are refused, or encoded as silence if they are
@@ -341,9 +345,10 @@ enum Description {
 }
 
 impl EncodedAudio {
-    /// Counts the start from the source's time `origin_ns` instead of 0.
-    pub(crate) fn start_from(&mut self, origin_ns: i64) {
-        let ticks = i128::from(origin_ns) * i128::from(self.timescale);
+    /// Counts the start of a Matroska source's stream from the source's time
+    /// `origin_ns` instead of 0.
+    pub(crate) fn start_from(&mut self, origin_ns: i128) {
+        let ticks = origin_ns * i128::from(self.timescale);
         let start = i128::from(self.start) - (ticks + 500_000_000).div_euclid(1_000_000_000);
         self.start = u64::try_from(start).unwrap_or(0);
     }
@@ -927,7 +932,7 @@ fn encode_after<S: Source>(
     };
     let range = match placement {
         AudioPlacement::Range(range) => Some(range),
-        AudioPlacement::Source | AudioPlacement::At(_) => None,
+        AudioPlacement::Source { .. } | AudioPlacement::At(_) => None,
     };
     let mut encoded = encode_with(
         |requested, feed| {
@@ -950,6 +955,10 @@ fn encode_after<S: Source>(
                 },
                 unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
                 skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
+                origin_ns: match placement {
+                    AudioPlacement::Source { origin_ns } => origin_ns,
+                    AudioPlacement::At(_) | AudioPlacement::Range(_) => 0,
+                },
                 trim_last_packet: true,
                 strict: false,
                 gaps,
@@ -2600,7 +2609,7 @@ mod tests {
             let result = encode(
                 coreav_isobmff::SliceSource::new(&file),
                 &Encode::Aac(&settings, script.clone()),
-                AudioPlacement::Source,
+                AudioPlacement::Source { origin_ns: 0 },
                 Timing {
                     gaps: Gaps::Fill,
                     ..Timing::default()

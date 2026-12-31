@@ -566,6 +566,7 @@ pub fn request(
         },
         limit: limit(command).ok_or(Refusal::not_native("a time CoreAV cannot represent"))?,
         numbered: None,
+        origin_us: 0,
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
                 .as_deref()
@@ -1022,6 +1023,10 @@ pub(super) fn write_inner(
             .as_ref()
             .map(|plan| super::raw_audio::spool(command, plan, &path))
             .transpose()?,
+        origin_us: match numbered {
+            None if command.encoding.passthrough => super::late_start(report),
+            _ => 0,
+        },
         numbered,
         ..request
     };
