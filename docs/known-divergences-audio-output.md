@@ -81,6 +81,12 @@ Version 2 derives the presentation independently from source bytes and complete 
 
 [`scripts/tests/test_composed_audio.py`](../scripts/tests/test_composed_audio.py) checks these boundaries in `test_source_window_uses_declared_edits_and_packet_work_not_candidate_length`, `test_source_count_rate_channels_and_origin_cannot_be_chosen_by_the_capture`, and `test_interior_durations_cannot_hide_behind_unchanged_endpoints`. `test_normal_aac_baseline_does_not_own_duration_or_priming` preserves the baseline's limited role. Unlike the fixed two-pair exception above, this source-derived rule does not require FFmpeg to keep disagreeing. A future agreeing baseline still has to pass the independent source and replay checks.
 
+## Opus MP4 to MP4 copy preserves the edit end
+
+CoreAV gives the last packet of an Opus track that it encodes to MP4 its whole duration, and the edit list states where the sound ends. For such a file of 2.5 seconds at 48 kHz, compare `coreav ffmpeg -i own.mp4 -c copy output.mp4` with `ffmpeg -i own.mp4 -c copy reference.mp4`. The source and CoreAV's copy decode to 120,000 samples. FFmpeg's copy decodes to 120,648: its edit list ends with the last packet, so the 648 samples of padding are played. Decoded to 32-bit float, the first 120,000 samples are the same.
+
+[Opus in ISOBMFF section 4.4](https://opus-codec.org/docs/opus_in_isobmff.html#4.4) assigns the trimming of the padding to the edit list, so CoreAV copies the edit as stated. `a_copy_of_encoded_opus_ends_where_its_edit_list_does` in [`ffmpeg_ogg.rs`](../crates/coreav-cli/tests/ffmpeg_ogg.rs) checks the copy's packets and samples against the source, alone and beside video, and requires FFmpeg's 648 more samples. Oracle agreement fails the assertion.
+
 ## Opus MP4 to Matroska copy preserves the edit end
 
 For the generated 0.24-second H.264/Opus MP4, compare `coreav ffmpeg -i input.mp4 -c copy output.mkv` with `ffmpeg -i input.mp4 -c copy reference.mkv`. The source edit presents 11,520 mono samples at 48 kHz. CoreAV's Matroska output decodes to 11,520 samples. FFmpeg's copy decodes to 12,168 because it does not carry the final 648 padded samples as `DiscardPadding`.

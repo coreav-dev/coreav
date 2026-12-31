@@ -2771,6 +2771,85 @@ fn rebuilt_durations_clamp_exact_extended_aac_edits_without_changing_samples() {
     );
 }
 
+/// An Opus encoder pads its last packet, whose sample keeps the whole length:
+/// the edit states where the sound ends.
+#[test]
+fn rebuilt_durations_keep_an_opus_edit_that_ends_inside_the_last_packet() {
+    let opus = |clock: u32, packets: usize, segment: u32| {
+        let mut config = vec![0, 2];
+        config.extend(312u16.to_be_bytes());
+        config.extend(48_000u32.to_be_bytes());
+        config.extend([0, 0, 0]);
+        let mut track = aac(50, false);
+        track.kind = Kind::Sound(*b"Opus", bx(b"dOps", &config));
+        track.samples = (0..packets)
+            .map(|n| S {
+                size: 20 + n as u32 % 5,
+                duration: 960,
+                offset: 0,
+                sync: true,
+            })
+            .collect();
+        track.edits = vec![(segment, 312, 0x10000)];
+        let mut source = build(&file(vec![track]));
+        let mvhd = source.windows(4).position(|b| b == b"mvhd").unwrap();
+        source[mvhd + 16..mvhd + 20].copy_from_slice(&clock.to_be_bytes());
+        source
+    };
+    let options = RemuxOptions {
+        rebuild_durations: true,
+        ..RemuxOptions::default()
+    };
+    // The last of 50 packets is shown from 973.5 to 993.5 ms, which is from
+    // sample 46,728 to 47,688, and a single one up to 13.5 ms.
+    for (clock, packets_in, segment) in [
+        (1000, 50, 974),
+        (1000, 50, 994),
+        (1000, 1, 1),
+        (1000, 1, 14),
+        (48_000, 50, 46_729),
+        (48_000, 50, 47_688),
+        (48_000, 1, 1),
+        (48_000, 1, 648),
+    ] {
+        let source = opus(clock, packets_in, segment);
+        let (_, output) = remux(&source, &options).unwrap();
+        let limits = Limits::default();
+        let written = probe(SliceSource::new(&output), &limits, &Allowlist::default()).unwrap();
+        assert_eq!(
+            written.tracks[0].edit_list,
+            EditList::Simple {
+                empty: 0,
+                media_time: 312,
+                segment: segment.into(),
+            }
+        );
+        let copied = packets(&output, &written, 0);
+        assert_eq!(copied.len(), packets_in);
+        assert!(copied.iter().all(|packet| packet.duration == 960));
+        assert_eq!(
+            written.tracks[0].mdhd_duration,
+            960 * u64::try_from(packets_in).unwrap()
+        );
+    }
+    for (clock, packets, segment) in [
+        (1000, 50, 973),
+        (1000, 50, 995),
+        (1000, 1, 15),
+        (48_000, 50, 46_728),
+        (48_000, 50, 47_689),
+        (48_000, 1, 649),
+    ] {
+        assert!(
+            matches!(
+                remux(&opus(clock, packets, segment), &options),
+                Err(ExtractError::Source(Error::Unsupported { .. }))
+            ),
+            "{clock} {packets} {segment}"
+        );
+    }
+}
+
 #[test]
 fn fragmented_sources_are_flattened() {
     for edit in [None, Some((0, 1024)), Some((80, 1024))] {

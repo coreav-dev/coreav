@@ -472,6 +472,7 @@
   "crates/coreav-cli/tests/ffmpeg_ogg.rs": [
     "a_32_khz_source_beside_an_encoded_video_is_encoded_at_24_khz",
     "a_closed_reader_of_ogg_output_ends_it_quietly",
+    "a_copy_of_encoded_opus_ends_where_its_edit_list_does",
     "a_lower_rate_keeps_the_time_in_mp4",
     "a_short_last_packet_ends_ogg_output_where_it_declares",
     "downmixes_have_the_oracles_level",
