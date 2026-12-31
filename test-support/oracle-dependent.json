@@ -551,6 +551,7 @@
     "edits_are_measured_in_seconds_where_the_movie_timescale_is_past_i32",
     "a_damaged_sample_size_leaves_the_answer_to_the_other_tables",
     "edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says",
+    "the_frame_rate_counts_the_pictures_before_a_late_sound",
     "a_zero_length_edit_list_has_no_format_duration",
     "an_edit_list_that_presents_nothing_leaves_the_stream_undecoded",
     "the_reordering_depth_follows_the_packets_an_edit_list_repeats",

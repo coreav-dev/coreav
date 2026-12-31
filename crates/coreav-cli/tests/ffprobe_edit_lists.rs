@@ -441,6 +441,68 @@ fn edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says
     assert!(text.contains("has_b_frames=16"), "{text}");
 }
 
+/// The first pictures are near a grid of 30 a second and the later ones near
+/// none, so the rate depends on how many come before the sound.
+#[test]
+fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
+    let files = Fixtures::new("late-sound");
+    files.make(
+        "even.mp4",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=64x48:r=30:d=8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-bf",
+            "0",
+            "-video_track_timescale",
+            "90000",
+        ],
+    );
+    let even = files.0.join("even.mp4");
+    let even = even.to_str().unwrap();
+    let times = "setts=ts='N*3000+if(lt(N,26),mod(N*7,90),mod(N*7919,2600))'";
+    let clock = ["-video_track_timescale", "90000"];
+    let uneven = [&["-i", even, "-c", "copy", "-bsf:v", times][..], &clock].concat();
+    files.make("uneven.mp4", &uneven);
+    let uneven = files.0.join("uneven.mp4");
+    let uneven = uneven.to_str().unwrap();
+    let mut rates = Vec::new();
+    for (codec, starts) in [
+        ("aac", &["0", "0.3", "0.8", "1.4", "3", "6"][..]),
+        ("libmp3lame", &["1.4"]),
+        ("ac3", &["1.4"]),
+        ("libopus", &["1.4"]),
+    ] {
+        for start in starts {
+            let tone = "sine=sample_rate=48000:duration=8";
+            let first = ["-i", uneven, "-f", "lavfi", "-i", tone];
+            let late = ["-itsoffset", start, "-f", "lavfi", "-i", tone];
+            for maps in [
+                &["-map", "0", "-map", "2"][..],
+                &["-map", "0", "-map", "1", "-map", "2"],
+            ] {
+                let name = format!("{codec}-{start}-{}.mp4", maps.len());
+                let coded = ["-c:v", "copy", "-c:a", codec, "-t", "8"];
+                files.make(&name, &[&first[..], &late, maps, &coded, &clock].concat());
+                let shown = ["-show_entries", "stream=r_frame_rate", "-of", "csv=p=0"];
+                let (native, reference) = both(&shown, Some(&files.0.join(&name)), &[]);
+                let print = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+                assert!(native.status.success(), "{name}: {native:?}");
+                assert_eq!(print(&native), print(&reference), "{name}");
+                rates.push(print(&native));
+            }
+        }
+    }
+    rates.sort();
+    rates.dedup();
+    assert!(rates.len() > 1, "{rates:?}");
+}
+
 #[test]
 fn a_zero_length_edit_list_has_no_format_duration() {
     let fixtures = Fixtures::new("zero");
