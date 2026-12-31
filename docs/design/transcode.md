@@ -2428,9 +2428,10 @@ output, before the encoder starts:
   before the last track (`rate_is_clear` in `ffprobe/iso.rs`). It also counts
   as one where the listed rate is below one frame a second, where two rates
   fit equally badly, and in every file with fragments: no rule that is known
-  gives FFmpeg's rate for all of those, above all with a pause. A file that
-  announces fragments (`mvex`) and has none counts as one with fragments,
-  because FFmpeg can start it at another time.
+  gives FFmpeg's rate for all of those, above all with a pause. That holds for
+  evenly spaced frames that start later than time 0 too. A file that announces
+  fragments (`mvex`) and has none counts as one with fragments, because FFmpeg
+  can start it at another time.
   This also refuses some sources whose rate is right. A rate that is far off
   can stay the same through all of that. So a source is also refused where
   fewer than a fifth of its frames would have a number of their own, or where
@@ -2443,10 +2444,11 @@ output, before the encoder starts:
   often takes another rate there (23 of 51 made files below that rate, and 2 of
   about 300 with that distance). Where the average is taken because the clock is
   listed, the limit is a quarter of a second: FFmpeg can find a standard rate for
-  a few slow frames that this estimate does not find. The largest such distance
-  in a recording is 0.11 seconds. Three more kinds are refused. The first is a video that starts later than its
-  file and whose edit list starts inside a frame: FFmpeg leaves that frame
-  out and starts the next one at the edit's start. The second is encoded
+  a few slow frames that this estimate does not find. In the 68 recordings that
+  are encoded, that distance is at most 0.05 seconds. Three more kinds are
+  refused. The first is a video that starts later than its file and whose edit
+  list starts inside a frame: FFmpeg leaves that frame out and starts the next
+  one at the edit's start. The second is encoded
   sound of a source that a chapter, subtitle or data track starts before its
   sound and video: FFmpeg starts that sound earlier, by the encoder's
   priming. Copied sound and the video keep their distance to such a track.
