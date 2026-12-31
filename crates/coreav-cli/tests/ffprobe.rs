@@ -2358,6 +2358,14 @@ fn an_opus_track_plays_at_48_khz_whatever_rate_it_states() {
         ]);
         assert_eq!(r.code, 0, "{codec} {stated}: {}", r.stderr);
         assert_eq!(r.stdout.trim_end(), printed, "{codec} {stated}");
+        let r = ffprobe(&["-hide_banner", &path.to_string_lossy()]);
+        assert_eq!(r.code, 0, "{codec} {stated}: {}", r.stderr);
+        let summary = format!(", {printed} Hz, ");
+        assert!(
+            r.stderr.contains(&summary),
+            "{codec} {stated}: {}",
+            r.stderr
+        );
     }
 }
 

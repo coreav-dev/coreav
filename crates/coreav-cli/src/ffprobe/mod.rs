@@ -329,9 +329,29 @@ impl Report {
         self.covers.get(at).map(|(_, place)| place)
     }
 
+    /// States the 48 kHz that `ffprobe` prints for every Opus stream (RFC 7845
+    /// 5.1) in place of the encoder's input rate, which its Matroska track can
+    /// state and copies and encodes are planned with.
+    pub fn state_opus_rate(&mut self) {
+        for stream in &mut self.streams {
+            let opus = |(key, value): &(_, Value)| {
+                *key == "codec_name" && matches!(value, Value::Str(name) if name == "opus")
+            };
+            if !stream.entries.iter().any(opus) {
+                continue;
+            }
+            for (key, value) in &mut stream.entries {
+                if *key == "sample_rate" {
+                    *value = Value::Unit(48_000, model::Unit::Hertz);
+                }
+            }
+        }
+    }
+
     /// States the times to print in place of those for planning, `listed` once
     /// every packet is read.
     fn state_printed(&mut self, listed: bool) {
+        self.state_opus_rate();
         let Some(printed) = self.printed.take() else {
             return;
         };

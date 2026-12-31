@@ -2818,13 +2818,10 @@ fn audio_entries(e: &mut Entries, track: &Track, info: &Info, name: Option<&str>
         _ => name.and_then(|n| names::sample_fmt(n, bits)),
     };
     e.push(("sample_fmt", sample_fmt.map_or(Value::Unset("unknown"), s)));
-    let rate = match track.codec {
-        Codec::Opus => info.output_rate,
-        _ => a.output_sample_rate(),
-    };
     e.push((
         "sample_rate",
-        rate.map_or(Value::Na, |r| Value::Unit(i64::from(r), Unit::Hertz)),
+        a.output_sample_rate()
+            .map_or(Value::Na, |r| Value::Unit(i64::from(r), Unit::Hertz)),
     ));
     e.push(("channels", int(a.channels)));
     let layout = channel_layout(track, info, a.channels);
