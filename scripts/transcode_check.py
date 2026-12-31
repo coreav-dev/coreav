@@ -68,7 +68,7 @@ Then, for each arm's output (and the baseline's, for information):
   keeps its times.
 - With --compat, a source whose video starts after 0 also counts from the start
   of the file in every other command, and its frames get the numbers that
-  FFmpeg gives them at the source's `r_frame_rate`: B2 expects the first video
+  FFmpeg gives them at the source's rate (frame_length): B2 expects the first video
   frame at the whole number of frames nearest to its source time less that
   start (a half goes up), and B2's A/V offset follows from that time.
 - B4: PSNR, the `average` of FFmpeg's `psnr` filter, pairing the n-th
@@ -759,13 +759,19 @@ class Source:
         return max(Fraction(printed), Fraction(0)), streams
 
     def frame_length(self, index):
-        """The time between two numbers that FFmpeg gives the frames of a video stream: 1 / `r_frame_rate`."""
+        """The time between two numbers that FFmpeg gives the frames of a video stream: 1 / `r_frame_rate`, or
+        1 / `avg_frame_rate` where the first is above 210 and the second below 70 (docs/design/transcode.md, "Sources
+        at FFmpeg's rate")."""
         r, d = jrun([self.args.ffprobe, '-v', 'error', '-select_streams', str(index), '-show_entries',
-                     'stream=r_frame_rate', '-of', 'json', self.path])
-        streams = (d or {}).get('streams') or [{}]
-        num, _, den = str(streams[0].get('r_frame_rate')).partition('/')
-        ok = r.returncode == 0 and num.isdigit() and den.isdigit() and int(num) and int(den)
-        return Fraction(int(den), int(num)) if ok else None
+                     'stream=r_frame_rate,avg_frame_rate', '-of', 'json', self.path])
+        stream = ((d or {}).get('streams') or [{}])[0]
+
+        def rate(key):
+            num, _, den = str(stream.get(key)).partition('/')
+            return Fraction(int(num), int(den)) if num.isdigit() and den.isdigit() and int(den) else Fraction(0)
+        listed, average = rate('r_frame_rate'), rate('avg_frame_rate')
+        frame_rate = average if listed > 210 and 0 < average < 70 else listed
+        return 1 / frame_rate if r.returncode == 0 and frame_rate else None
 
     def has_audio(self):
         """Whether the file counts as one "with audio" for B3: `coreav remux IN` keeps an audio stream (or, when

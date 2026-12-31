@@ -2831,8 +2831,8 @@ information command once).
    which `ffprobe` prints on the stream's clock.
    Every other command of B9 counts from the start of the source file too
    where the video starts after 0 ("Sources at FFmpeg's rate"): the first
-   frame is at the whole number of frames of the source's `r_frame_rate`
-   nearest to its time less that start, and the distance to the audio follows
+   frame is at the whole number of frames of the rate named there nearest to
+   its time less that start, and the distance to the audio follows
    from it. Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source

@@ -168,11 +168,13 @@ class Timestamps(unittest.TestCase):
 
     def judge(self, frames, pts, printed='0.476780', passthrough=True, duration=1024, video=6400,
               sound=('1/44100', 21026, 21026), remux=(21026, 21026), movie=90000,
-              edits=None, out_edits=((1, -1, 65536),), numbered=False, rate='25/1'):
+              edits=None, out_edits=((1, -1, 65536),), numbered=False, rate='25/1',
+              average='25/1'):
         """B2 and B3 of an output of a source whose video starts at tick `video` of 1/12800 s and whose `sound` has a
         time base, a start and a first packet; `remux`: the last two in the remux. `movie`: the ticks in a second of
         the output's movie clock. `edits`: the edit list of the source's video, in ticks of 1/90000 s, and
-        `out_edits` that of the output's. `rate`: the source's `r_frame_rate`."""
+        `out_edits` that of the output's. `rate` and `average`: the source's `r_frame_rate` and
+        `avg_frame_rate`."""
         def packets(first, tick='1/44100', length=1024):
             return tick, [{'pts': first + 1024 * i, 'dts': first + 1024 * i, 'duration': length,
                            'data_hash': f'MD5:{i}'} for i in range(3)]
@@ -193,7 +195,7 @@ class Timestamps(unittest.TestCase):
                   'remux.mp4': packets(remux[1])}
         document = {'format': {'start_time': printed},
                     'streams': [{'index': 0, 'codec_type': 'video', 'time_base': '1/12800', 'start_pts': video,
-                                 'r_frame_rate': rate},
+                                 'r_frame_rate': rate, 'avg_frame_rate': average},
                                 {'index': 1, 'codec_type': 'audio', 'time_base': sound[0], 'start_pts': sound[1]}]}
         remux_document = {'streams': [{'index': 1, 'time_base': '1/44100', 'start_pts': remux[0]}]}
         documents = {'in.mp4': document, 'out.mp4': document, 'remux.mp4': remux_document}
@@ -284,6 +286,16 @@ class Timestamps(unittest.TestCase):
         # The number depends on the rate.
         self.assertEqual(judge([0, 512, 1024], 0, rate='20/1'), (True, True))
         self.assertEqual(judge([512, 1024, 1536], 0, rate='0/0'), (False, True))
+        # Above 210 listed frames a second and below 70 on average, it is the average: 5.57 frames of 1/240 s.
+        fast = dict(rate='240/1', average='50/1')
+        self.assertEqual(judge([256, 768, 1280], 0, **fast), (True, True))
+        self.assertEqual(judge([320, 832, 1344], 0, **fast), (False, True))
+        for shifted in (0, 512):
+            self.assertEqual(judge([shifted, shifted + 512, shifted + 1024], 0, **fast), (False, True))
+        for near in (dict(fast, average='70/1'), dict(fast, average='0/0')):
+            self.assertEqual(judge([320, 832, 1344], 0, **near), (True, True))
+            self.assertEqual(judge([256, 768, 1280], 0, **near), (False, True))
+        self.assertEqual(judge([320, 832, 1344], 0, rate='200/1', average='50/1'), (True, True))
         self.assertEqual(judge([512, 1024, 1536], 0, printed='0.4'), (False, False))
         # A video that starts at 0 keeps its times.
         self.assertEqual(judge([0, 512, 1024], 21026, video=0), (True, True))
