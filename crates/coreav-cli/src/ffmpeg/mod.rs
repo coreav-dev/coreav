@@ -3485,7 +3485,7 @@ fn copy_origin(report: &Report) -> Rational {
 fn late_start(report: &Report) -> i64 {
     let origin = copy_origin(report);
     Rational::new(origin.num.saturating_mul(1_000_000), origin.den)
-        .filter(|_| input_start(report).num > 0 && !starts_at_zero(report))
+        .filter(|_| input_start(report).num > 0)
         .and_then(|us| i64::try_from(us.round()).ok())
         .map_or(0, |us| us.max(0))
 }

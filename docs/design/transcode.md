@@ -2396,8 +2396,9 @@ output, before the encoder starts:
   rate", below).
 - **Passthrough.** With `-fps_mode passthrough` the output counts from the
   start of the file, as FFmpeg's does: the start time `coreav ffprobe`
-  prints, which streams that are not selected set as well. A file whose
-  streams all start at 0.7 s gives an output that starts at 0, and a video
+  prints, which streams that are not selected set as well. A subtitle sets
+  it only where it starts less than a second before the audio and video. A
+  file whose streams all start at 0.7 s gives an output that starts at 0, and a video
   that starts after its sound stays that much later. Copied and encoded
   sound moves with the video. The silence that is encoded for a leading
   empty edit gets shorter by the start, so that what is left of it is the

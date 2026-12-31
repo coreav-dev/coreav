@@ -993,6 +993,30 @@ fn passthrough_encodes_count_from_the_files_start() {
         let moved = (new_video - new_sound) - (video - sound);
         assert!(moved.abs() < 0.0015, "{output}: {moved}");
     }
+    // A subtitle a second or more ahead doesn't set the file's start.
+    std::fs::write(dir.join("s.srt"), "1\n00:00:00,000 --> 00:00:00,500\na\n").unwrap();
+    for (file, start, output) in [("early.mkv", "0", "0"), ("near.mkv", "0.8", "0.7")] {
+        let video = ["-itsoffset", "1.5", "-i", "both.mkv", "-itsoffset", start];
+        let maps = ["-i", "s.srt", "-map", "0:v", "-map", "1", "-c", "copy"];
+        ffmpeg(dir, &[&video[..], &maps, &["-copyts", file]].concat());
+        let encode = [&["-i", file, "-an"][..], &passthrough, &["mine.mp4"]].concat();
+        success(native(dir, &encode));
+        let first: f64 = times("mine.mp4").lines().next().unwrap().parse().unwrap();
+        assert!(
+            (first - output.parse::<f64>().unwrap()).abs() < 0.001,
+            "{file}: {first}"
+        );
+    }
+    // Starts at both sides of 2^63 nanoseconds, and past 2^64.
+    for start in ["9223372036", "9223372037", "18446744074"] {
+        let shift = ["-c", "copy", "-an", "-output_ts_offset", start, "far.mp4"];
+        ffmpeg(dir, &[&["-i", "both.mkv"][..], &shift].concat());
+        for (file, output) in [("far.mp4", "far-out.mp4"), ("now.mp4", "now-out.mp4")] {
+            let encode = [&["-i", file, "-an"][..], &passthrough, &[output]].concat();
+            success(native(dir, &encode));
+        }
+        assert_eq!(times("far-out.mp4"), times("now-out.mp4"), "{start}");
+    }
     // The track's clock can't hold the start that its edit list states.
     let coarse = [
         "-video_track_timescale",

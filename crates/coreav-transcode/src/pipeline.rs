@@ -1039,10 +1039,8 @@ fn encode_and_mux<S: Source, W: Write>(
         den: numbered.rate.den,
         durations: &[],
     });
-    let origin_ns = numbered
-        .map_or(options.origin_us, |numbered| numbered.origin_us)
-        .checked_mul(1_000)
-        .ok_or_else(|| unsupported("an output start whose time overflows"))?;
+    let origin_us = numbered.map_or(options.origin_us, |numbered| numbered.origin_us);
+    let origin_ns = i128::from(origin_us) * 1_000;
     let placement = if part {
         AudioPlacement::Range(AudioRange {
             origin_ns: u64::try_from(origin_ns)
@@ -1061,7 +1059,7 @@ fn encode_and_mux<S: Source, W: Write>(
         })
     } else {
         AudioPlacement::Source {
-            origin_ns: u64::try_from(origin_ns).unwrap_or(0),
+            origin_ns: u64::try_from(origin_ns.max(0)).unwrap_or(u64::MAX),
         }
     };
     let mut audio = match (encode, &options.audio) {
@@ -1392,8 +1390,7 @@ fn encode_and_mux<S: Source, W: Write>(
             streams,
             metadata: options.matroska_metadata.as_deref(),
             encoders: &encoders,
-            origin: Rational::new(i128::from(origin_ns), 1_000_000_000)
-                .unwrap_or(Rational::from_int(0)),
+            origin: Rational::new(origin_ns, 1_000_000_000).unwrap_or(Rational::from_int(0)),
             unknown_shape: options.constraints.shape != crate::encoder::PixelShape::File,
             frame_rate: (options.rate_of(video.stream_index)).map(|rate| (rate.num, rate.den)),
         };

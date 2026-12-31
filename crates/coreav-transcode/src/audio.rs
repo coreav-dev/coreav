@@ -347,8 +347,8 @@ enum Description {
 impl EncodedAudio {
     /// Counts the start of a Matroska source's stream from the source's time
     /// `origin_ns` instead of 0.
-    pub(crate) fn start_from(&mut self, origin_ns: i64) {
-        let ticks = i128::from(origin_ns) * i128::from(self.timescale);
+    pub(crate) fn start_from(&mut self, origin_ns: i128) {
+        let ticks = origin_ns * i128::from(self.timescale);
         let start = i128::from(self.start) - (ticks + 500_000_000).div_euclid(1_000_000_000);
         self.start = u64::try_from(start).unwrap_or(0);
     }

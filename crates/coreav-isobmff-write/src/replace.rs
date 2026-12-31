@@ -107,7 +107,7 @@ pub struct Replacement<'a, R> {
     /// streams move with them. An [`AudioReplacement`] counts from it already.
     /// In MP4 output from an MP4 source a time above 0 is left out where a
     /// copied stream can't move, and one below 0 is not accepted.
-    pub origin_ns: i64,
+    pub origin_ns: i128,
     /// The samples' bytes back to back from offset 0, in decode order (the
     /// transcoder's spool file). Bytes after the last sample are ignored.
     pub data: R,

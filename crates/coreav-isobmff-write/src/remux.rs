@@ -707,7 +707,7 @@ fn remux<S: Source, R: Source, W: Write>(
     let replaced_origin = replacement
         .as_ref()
         .filter(|r| r.origin_ns != 0)
-        .and_then(|r| Rational::new(i128::from(r.origin_ns), 1_000_000_000))
+        .and_then(|r| Rational::new(r.origin_ns, 1_000_000_000))
         .filter(|origin| {
             kept.iter()
                 .filter(|k| k.replaced.is_none())

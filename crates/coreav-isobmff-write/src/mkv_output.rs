@@ -472,7 +472,7 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
                     .ok()
                     .and_then(|num| num.checked_mul(1_000_000_000))
                     .ok_or_else(overflow)?;
-                let origin = i128::from(v.origin_ns) * i128::from(t.time_base.den);
+                let origin = v.origin_ns * i128::from(t.time_base.den);
                 let from = Rational::new(-origin, second)
                     .and_then(|origin| t.offset.checked_add(origin))
                     .ok_or_else(overflow)?;
