@@ -655,12 +655,13 @@ fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {
 fn a_late_mp4_video_with_damaged_sizes_goes_to_ffmpeg() {
     let fixture = Fixture::new("mp4-late-damaged");
     let dir = &fixture.0;
-    source(dir, "even.mp4", "30", 40, &[], &FINE);
+    source(dir, "even.mp4", "30", 120, &[], &FINE);
     retimed(dir, "even.mp4", "N*3000+45000", "", "late.mp4");
     let mut bytes = std::fs::read(dir.join("late.mp4")).unwrap();
     let sizes = bytes.windows(4).position(|name| name == b"stsz").unwrap();
-    // The size of the sixth picture.
-    bytes[sizes + 36..sizes + 40].copy_from_slice(&0x6200_0000_u32.to_be_bytes());
+    // The size of the hundredth picture, which a look at the first ones misses.
+    let size = sizes + 16 + 4 * 99;
+    bytes[size..size + 4].copy_from_slice(&0x6200_0000_u32.to_be_bytes());
     std::fs::write(dir.join("late.mp4"), bytes).unwrap();
     for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
         refused(dir, "late.mp4", &["-an"], output);
