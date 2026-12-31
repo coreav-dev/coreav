@@ -2322,6 +2322,45 @@ fn an_unlaced_audio_block_lasts_its_block_duration() {
     }
 }
 
+/// A track states the rate of the encoder's input, which is not the one Opus
+/// plays at (RFC 7845 5.1).
+#[test]
+fn an_opus_track_plays_at_48_khz_whatever_rate_it_states() {
+    use mkv::{TRACKS, audio_track, cat, cluster, el, info, simple_block, uint};
+    let mut head = b"OpusHead\x01\x02\x38\x01".to_vec();
+    head.extend(16_000u32.to_le_bytes());
+    head.extend([0, 0, 0]);
+    let extra = cat(&[el(0x63A2, &head), uint(0x56AA, 6_500_000)]);
+    for (codec, stated, printed) in [
+        ("A_OPUS", 8_000.0, "48000"),
+        ("A_OPUS", 16_000.0, "48000"),
+        ("A_OPUS", 44_100.5, "48000"),
+        ("A_OPUS", 48_000.0, "48000"),
+        ("A_AC3", 32_000.0, "32000"),
+    ] {
+        let data = mkv::file(
+            "matroska",
+            &[
+                info(Some(20.0)),
+                el(TRACKS, &audio_track(1, codec, stated, 2, &extra)),
+                cluster(0, &[simple_block(1, 0, true, &[0xFC, 1, 2])]),
+            ],
+        );
+        let path = file(&format!("stated-rate-{codec}-{stated}.mkv"), &data);
+        let r = ffprobe(&[
+            "-v",
+            "error",
+            "-of",
+            "csv=p=0",
+            "-show_entries",
+            "stream=sample_rate",
+            &path.to_string_lossy(),
+        ]);
+        assert_eq!(r.code, 0, "{codec} {stated}: {}", r.stderr);
+        assert_eq!(r.stdout.trim_end(), printed, "{codec} {stated}");
+    }
+}
+
 /// Opus packets whose two frames are named by a first byte that the track
 /// strips: 40 ms and 60 ms, by the count in the byte that is stored.
 fn stripped_opus(name: &str) -> String {
