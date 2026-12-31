@@ -4864,14 +4864,21 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                         }
                     }
                     if order == 0 && same_size {
-                        // The first frame written has another range than the target.
-                        let late = ["-ss", "0.6", "-f", "yuv4mpegpipe"];
-                        convert(&mut own(), "0", &late, "ours.y4m");
-                        convert(&mut pinned(), "0", &late, "theirs.y4m");
-                        for name in ["ours.y4m", "theirs.y4m"] {
-                            let file = std::fs::read(f.dir.join(name)).unwrap();
-                            let line = file.split(|byte| *byte == b'\n').next().unwrap();
-                            assert!(line.ends_with(b"XCOLORRANGE=LIMITED"), "{label} {name}");
+                        // The first frame written has another range than the target,
+                        // and so has the only one when it is too short to be written.
+                        for (length, frames) in [("1", 3), ("0.03", 0)] {
+                            let start = if frames == 0 { "0.75" } else { "0.6" };
+                            let late = ["-ss", start, "-t", length, "-f", "yuv4mpegpipe"];
+                            convert(&mut own(), "0", &late, "ours.y4m");
+                            convert(&mut pinned(), "0", &late, "theirs.y4m");
+                            for name in ["ours.y4m", "theirs.y4m"] {
+                                let file = std::fs::read(f.dir.join(name)).unwrap();
+                                let end = file.iter().position(|byte| *byte == b'\n').unwrap();
+                                let (line, rest) = file.split_at(end + 1);
+                                assert!(line.ends_with(b"XCOLORRANGE=LIMITED\n"), "{label} {name}");
+                                let frame = 64 * 48 * 3 / 2 + 6;
+                                assert_eq!(rest.len(), frames * frame, "{label} {name}");
+                            }
                         }
                     }
                     let image = 64 * 48 * 3;
@@ -4963,6 +4970,172 @@ fn raw_frames_start_from_the_range_of_the_container_whichever_decoder_runs() {
             .map(|(a, b)| u64::from(a.abs_diff(*b)))
             .sum();
         assert!(sum < frame as u64, "{index}: {sum} in {frame}");
+    }
+}
+
+/// FFmpeg decodes the first seven packets of H.264 without reordered pictures
+/// when it opens a file that doesn't index them, and pictures without a matrix
+/// then have the last one found there. It misses a change from full to limited
+/// range under one matrix, but not if the shape of a pixel changes too.
+#[test]
+fn raw_frames_follow_the_matrix_that_ffmpeg_opens_h264_with() {
+    let Some(f) = fixture("opening-matrix") else {
+        return;
+    };
+    let part = |name: &str, frames: &str, matrix: &str, range: &str, more: &[&str]| {
+        let source =
+            format!("testsrc2=size=64x48:rate=10,setparams=range={range}:colorspace={matrix}");
+        let mut encode = Command::new(f.oracle.ffmpeg());
+        encode.args(["-v", "error", "-y", "-f", "lavfi", "-i", &source]);
+        encode.args(["-frames:v", frames, "-pix_fmt"]);
+        if !more.contains(&"gray") {
+            encode.args(["yuv420p", "-colorspace", matrix]);
+        }
+        encode.args(more).args(["-color_range", range]);
+        encode.args(["-c:v", "libx264", "-g", "4", "-threads", "1"]);
+        checked(encode.arg(f.dir.join(name)));
+    };
+    let in_order = ["-bf", "0"];
+    for frames in ["1", "6", "7"] {
+        let name = format!("first-{frames}.mkv");
+        part(&name, frames, "unknown", "pc", &in_order);
+    }
+    part("reordered.mkv", "6", "unknown", "pc", &["-bf", "2"]);
+    part("bt601.mkv", "2", "smpte170m", "pc", &in_order);
+    part("bt709.mkv", "8", "bt709", "tv", &in_order);
+    let wide = ["-bf", "0", "-vf", "setsar=4/3"];
+    part("wide.mkv", "8", "bt709", "tv", &wide);
+    part("grey.mkv", "8", "unknown", "pc", &["gray", "-bf", "0"]);
+    // States a description without a matrix.
+    let described = ["gray", "-bf", "0", "-color_primaries", "bt709"];
+    part("grey-limited.mkv", "8", "unknown", "tv", &described);
+    let fragments = ["-movflags", "frag_keyframe+empty_moov"];
+    let container = ["-colorspace", "smpte240m"];
+    let cases: [(&[&str], &str, &[&str], bool); 11] = [
+        (&["first-1", "bt709"], "mkv", &[], false),
+        (&["first-6", "bt709"], "mkv", &[], false),
+        (&["first-7", "bt709"], "mkv", &[], true),
+        (&["first-6", "bt709"], "mp4", &[], true),
+        (&["first-6", "bt709"], "mp4", &fragments, false),
+        (&["reordered", "bt709"], "mkv", &[], true),
+        (&["first-6", "bt709"], "mkv", &container, true),
+        (&["first-6", "wide"], "mkv", &[], true),
+        (&["first-1", "bt601", "bt709"], "mkv", &[], true),
+        (&["bt601", "bt601", "bt709"], "mkv", &[], true),
+        (&["grey", "grey-limited"], "mkv", &[], false),
+    ];
+    for (case, (parts, extension, options, converts)) in cases.into_iter().enumerate() {
+        let label = format!("{case} {parts:?} {extension}");
+        let list: String = (parts.iter())
+            .map(|part| format!("file '{part}.mkv'\n"))
+            .collect();
+        std::fs::write(f.dir.join("list"), list).unwrap();
+        let input = f.dir.join(format!("{case}.{extension}"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "concat", "-i"])
+                .arg(f.dir.join("list"))
+                .args(["-c", "copy"])
+                .args(options)
+                .arg(&input),
+        );
+        let raw = |program: &mut Command, input: &Path, output: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(input)
+                    .args(["-f", "rawvideo"])
+                    .arg(f.dir.join(output))
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+            std::fs::read(f.dir.join(output)).unwrap()
+        };
+        let pinned = || Command::new(f.oracle.ffmpeg());
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        let ours = raw(own.arg("ffmpeg"), &input, "ours.yuv");
+        let theirs = raw(&mut pinned(), &input, "theirs.yuv");
+        let last = f.dir.join(format!("{}.mkv", parts.last().unwrap()));
+        let stored = raw(&mut pinned(), &last, "stored.yuv");
+        let kept = theirs.ends_with(&stored);
+        assert_eq!(kept, !converts, "{label}: FFmpeg");
+        let frame = 64 * 48 * 3 / 2;
+        assert_eq!(ours.len(), theirs.len(), "{label}");
+        let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
+        for (index, (ours, theirs)) in pairs.enumerate() {
+            let sum: u64 = (ours.iter().zip(theirs))
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            assert!(2 * sum < 3 * frame as u64, "{label} {index}: {sum}");
+        }
+    }
+}
+
+/// x265 can repeat its parameter sets at every keyframe. After a copy to
+/// MPEG-TS its message about the encoder comes twice, before the picture.
+#[cfg(any(feature = "native-hevc", feature = "ffmpeg-fallback"))]
+#[test]
+fn raw_frames_follow_colours_stated_far_before_the_picture_whichever_decoder_runs() {
+    let Some(f) = fixture("far-colours") else {
+        return;
+    };
+    for (part, matrix) in ["bt709", "smpte170m"].into_iter().enumerate() {
+        let source = "testsrc2=size=64x48:rate=10:duration=1";
+        let filter = format!("setparams=range=tv:colorspace={matrix}");
+        let encoded = f.dir.join(format!("{part}.mp4"));
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", source])
+                .args(["-vf", &filter, "-colorspace", matrix])
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libx265", "-threads", "1"])
+                .args(["-x265-params", "log-level=0:repeat-headers=1:keyint=5"])
+                .arg(&encoded),
+        );
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&encoded)
+                .args(["-c", "copy"])
+                .arg(f.dir.join(format!("{part}.ts"))),
+        );
+    }
+    let [first, second] = ["0.ts", "1.ts"].map(|name| f.dir.join(name));
+    let input = f.dir.join("input.mkv");
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(format!("concat:{}|{}", first.display(), second.display()))
+            .args(["-c", "copy"])
+            .arg(&input),
+    );
+    for seek in ["0", "0.7", "1.2"] {
+        let raw = |program: &mut Command, output: &str| {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-ss", seek, "-i"])
+                    .arg(&input)
+                    .args(["-f", "rawvideo"])
+                    .arg(f.dir.join(output))
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+            std::fs::read(f.dir.join(output)).unwrap()
+        };
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        let ours = raw(own.arg("ffmpeg"), "ours.yuv");
+        let theirs = raw(&mut Command::new(f.oracle.ffmpeg()), "theirs.yuv");
+        let frame = 64 * 48 * 3 / 2;
+        assert_eq!(ours.len(), theirs.len(), "{seek}");
+        assert!(ours.len() > 7 * frame, "{seek}");
+        let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
+        for (index, (ours, theirs)) in pairs.enumerate() {
+            let sum: u64 = (ours.iter().zip(theirs))
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            assert!(2 * sum < 3 * frame as u64, "{seek} {index}: {sum}");
+        }
     }
 }
 

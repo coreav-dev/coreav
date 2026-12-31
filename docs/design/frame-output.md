@@ -170,7 +170,8 @@ A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpe
 
 - The target is the matrix and range of the first frame decoded. The two are found independently: if that frame states no matrix, the first matrix stated after it is the target, and until then frames keep theirs, but a new range is still converted to the first one. Without a stated matrix a frame counts as BT.601. What a missing description means is under "RGB values" above.
 - `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
-- FFmpeg doesn't notice when 8-bit H.264 goes from full to limited range under the same matrix, and treats those samples as full range. CoreAV does the same here, because its output must hold what FFmpeg's holds, but only where the full-range part already had the target's matrix and range, so that neither part is converted. After BT.709 limited, BT.601 full and BT.601 limited, the last part is converted from limited range. HEVC, VP9, AV1 and 10-bit H.264 are converted.
+- H.264 that starts without a matrix can still get a later one (`VideoStream::opening_color`). FFmpeg decodes the first packets when it opens a file, and its decoder then starts with the last matrix stated among them. This was measured with `ffprobe`, which lists that matrix, for first parts of 1 to 60 frames: the first 7 packets count, up to 5 seconds and 5 MB after the second one. It applies to Matroska and to MP4 whose packets are all in fragments, not to MP4 with sample tables, to a stream that reorders pictures, or where the container states a matrix.
+- FFmpeg doesn't notice when 8-bit H.264 goes from full to limited range under the same matrix, and treats those samples as full range. It does notice when the stated shape of a pixel changes too, also from 1:1 to none. CoreAV does the same here, because its output must hold what FFmpeg's holds, but only where the full-range part already had the target's matrix and range, so that neither part is converted. After BT.709 limited, BT.601 full and BT.601 limited, the last part is converted from limited range. HEVC, VP9, AV1 and 10-bit H.264 are converted.
 - Grey HEVC is never converted. Monochrome H.264 is decoded as 4:2:0, and follows the rules for that.
 - YCgCo, constant luminance and ICtCp have no conversion here, and FFmpeg fails on such a change. The frames stay as stored.
 
@@ -189,7 +190,9 @@ Differences from FFmpeg on a test pattern of 96x64, over all pairs and some trip
 
 The large ones are at edges between colours, where FFmpeg also mixes the chroma of neighbouring rows.
 
-Two cases have other differences. In a Matroska file whose H.264 starts with only a few frames without a description, FFmpeg takes the description that follows for them too. Grey full-range frames followed by limited range then stay unconverted in FFmpeg, 6.9 of 255 apart on average; after 30 such frames the two agree. And after limited, full and again limited range with a new matrix in between, FFmpeg reads the last part as full range. CoreAV converts it as limited.
+These figures hold for that pattern only. On noise and on fully saturated colours, frames of 10-bit 4:2:0 are up to 6.7 off on average, those of 8-bit 4:2:0 up to 3.5, and single samples of 4:4:4 up to 129, where sums in FFmpeg wrap around. At an odd height the last chroma row is 9 to 35 off on average. At an odd width the last column is off by up to 219, because the pinned FFmpeg for macOS arm64 leaves it black.
+
+Four cases have other differences. After limited, full and again limited range with a new matrix in between, FFmpeg reads the last part as full range. CoreAV converts it as limited. After `-ss` before `-i` into H.264 whose keyframe states no description, FFmpeg starts with the range that it found when it opened the file, and CoreAV with the container's. In H.264 with a frame rate under 1.5 per second, FFmpeg looks at the first packets for more than 5 seconds when Matroska states no frame duration or MP4 is fragmented. And in MP4 with sample tables whose frame rate changes exactly after the sixth frame, FFmpeg looks at the first 7 packets too.
 
 ## Local correctness comparison
 

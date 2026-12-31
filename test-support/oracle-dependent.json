@@ -235,6 +235,8 @@
     "raw_colours_leave_other_matrices_to_the_fallback",
     "raw_colours_of_disagreeing_parameter_sets_are_left_to_the_fallback",
     "raw_file_pipe_and_y4m_keep_every_decoded_sample",
+    "raw_frames_follow_colours_stated_far_before_the_picture_whichever_decoder_runs",
+    "raw_frames_follow_the_matrix_that_ffmpeg_opens_h264_with",
     "raw_frames_start_from_the_range_of_the_container_whichever_decoder_runs",
     "raw_stdout_keeps_the_closed_pipe_exit_status",
     "raw_stdout_reports_a_final_flush_failure",

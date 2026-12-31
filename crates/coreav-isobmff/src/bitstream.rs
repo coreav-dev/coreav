@@ -49,6 +49,8 @@ pub(crate) struct Signal {
     /// `colour_primaries`, `transfer_characteristics`, `matrix_coeffs`
     /// when the colour description is present.
     pub(crate) colour: Option<(u8, u8, u8)>,
+    /// The width and height of a pixel in an H.264 set.
+    pub(crate) pixel_aspect: Option<(u16, u16)>,
 }
 
 /// How the pictures of a sequence are stored.
@@ -255,6 +257,7 @@ fn video_signal_type(bits: &mut Bits<'_>) -> Option<Signal> {
     Some(Signal {
         full_range: Some(full_range),
         colour,
+        pixel_aspect: None,
     })
 }
 
@@ -290,13 +293,51 @@ fn to_avc_signal(bits: &mut Bits<'_>) -> Option<Signal> {
         return Some(Signal::default());
     }
     // vui_parameters (E.1.1): aspect ratio, overscan, then the signal type.
-    if bits.flag()? && bits.bits(8)? == 255 {
-        bits.skip(32)?;
-    }
+    let pixel_aspect = if bits.flag()? {
+        pixel_aspect(bits)?
+    } else {
+        None
+    };
     if bits.flag()? {
         bits.skip(1)?;
     }
-    video_signal_type(bits)
+    Some(Signal {
+        pixel_aspect,
+        ..video_signal_type(bits)?
+    })
+}
+
+/// `aspect_ratio_idc` and what follows it (ITU-T H.264 table E-1); `None`
+/// inside for a shape that isn't specified.
+fn pixel_aspect(bits: &mut Bits<'_>) -> Option<Option<(u16, u16)>> {
+    const SHAPES: [(u8, u8); 16] = [
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    ];
+    let shape = match usize::try_from(bits.bits(8)?).ok()? {
+        255 => {
+            let width = u16::try_from(bits.bits(16)?).ok()?;
+            Some((width, u16::try_from(bits.bits(16)?).ok()?))
+        }
+        index => (index.checked_sub(1))
+            .and_then(|index| SHAPES.get(index))
+            .map(|&(width, height)| (width.into(), height.into())),
+    };
+    Some(shape.filter(|&(width, height)| width > 0 && height > 0))
 }
 
 /// The clock of a sequence parameter set (ITU-T H.264 E.2.1).
@@ -876,6 +917,7 @@ pub(crate) fn av1_sequence_signal(payload: &[u8]) -> Option<(Signal, Option<Samp
     let signal = Signal {
         full_range: Some(full_range),
         colour,
+        pixel_aspect: None,
     };
     Some((
         signal,

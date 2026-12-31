@@ -941,7 +941,8 @@ fn decode(
     // the start of the file and not from the keyframe of an input seek, and it
     // doesn't know a matrix or range that only the container states.
     let first = video.read_start(&mut file, 0).unwrap_or_default();
-    let applied = video.color_after(&first, video.initial_color());
+    let initial = video.opening_color(&mut file, delay == 0);
+    let applied = video.color_after(&first, initial);
     let codec = video.stream.codec;
     let from_container = (first.color).is_some_and(|own| container_states(codec, own, applied));
     let as_coded = to_rgb || from.first > 0 || from_container;
@@ -1015,7 +1016,7 @@ fn decode(
     let mut decoder = Decoding::new(decoder, video.packets.len(), one_thumbnail);
     let converted = decoder.inner.info().fell_back() && !as_coded;
     if !converted {
-        decoder.follow_colors(&video, from.first);
+        decoder.follow_colors(&video, from.first, initial);
     }
     #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
     let mut output = Output::new(command, started);
@@ -1032,7 +1033,8 @@ fn decode(
         stream: &video.stream,
         recolors: !to_rgb,
         converted,
-        tags: ColorInfo::default(),
+        tags: Tags::default(),
+        pixels: None,
         target: None,
         encoder,
         pixel_aspect: video.pixel_aspect,
@@ -1576,6 +1578,9 @@ fn raw_rgb(command: &Command) -> Option<Rgb> {
     }
 }
 
+/// The colours of a picture, and the width and height of a pixel in H.264.
+type Tags = (ColorInfo, Option<(u16, u16)>);
+
 struct Run<'a> {
     command: &'a Command,
     stream: &'a coreav_decode::StreamConfig,
@@ -1583,8 +1588,10 @@ struct Run<'a> {
     recolors: bool,
     /// Whether the decoder has converted them.
     converted: bool,
-    /// The colours of the frame decoded last.
-    tags: ColorInfo,
+    /// The colours of the frame decoded last, and the shape of its pixels.
+    tags: Tags,
+    /// The shape of the pixels of the frame that is taken next.
+    pixels: Option<(u16, u16)>,
     /// The matrix and range that FFmpeg converts every frame to: those of the
     /// first decoded frame, or the first ones stated after it.
     target: Option<ColorInfo>,
@@ -1721,23 +1728,25 @@ impl Run<'_> {
         if !self.recolors {
             return None;
         }
-        let (codec, before) = (self.stream.codec, self.tags);
+        let (codec, (before, shape)) = (self.stream.codec, self.tags);
         let mut now = frame.color;
         let target = self.target.get_or_insert(now);
         if matches!(target.matrix, None | Some(2)) {
             target.matrix = now.matrix;
         }
         target.full_range = target.full_range.or(now.full_range);
-        // FFmpeg misses this change of 8-bit H.264.
+        // FFmpeg misses this change of 8-bit H.264 if nothing else changes.
+        let matrix = |color: ColorInfo| color.matrix.filter(|matrix| *matrix != 2);
         let missed = codec == coreav_decode::Codec::H264
             && frame.format().depth() == 8
-            && before.matrix == now.matrix
+            && matrix(before) == matrix(now)
+            && shape == self.pixels
             && (before.full_range, now.full_range) == (Some(true), Some(false))
             && !Picture::recolors(frame.format(), &before, target);
         if missed {
             now = before;
         }
-        self.tags = now;
+        self.tags = (now, self.pixels);
         Some([if self.converted { *target } else { now }, *target])
     }
 
@@ -2669,9 +2678,11 @@ struct Decoding {
     unconditional: u64,
     format: Option<PixelFormat>,
     /// The colours that FFmpeg applies to the pictures shown at these times.
-    colors: Option<BTreeMap<i64, ColorInfo>>,
+    colors: Option<BTreeMap<i64, Tags>>,
+    /// The colours before the first sync sample states any.
+    initial: ColorInfo,
     /// The colours until a sync sample states others.
-    color: ColorInfo,
+    tags: Tags,
     /// The packet that FFmpeg starts to decode at, where no other has stated any.
     first: usize,
     /// As [`states_colors`] says.
@@ -2689,17 +2700,19 @@ impl Decoding {
             unconditional,
             format: None,
             colors: None,
-            color: ColorInfo::default(),
+            initial: ColorInfo::default(),
+            tags: Tags::default(),
             first: 0,
             states: false,
         }
     }
 
     /// Gives every frame the matrix and range that FFmpeg applies to it, which
-    /// decodes from packet `first` on.
-    fn follow_colors(&mut self, video: &VideoStream, first: usize) {
+    /// decodes from packet `first` on and starts with the colours `initial`.
+    fn follow_colors(&mut self, video: &VideoStream, first: usize, initial: ColorInfo) {
         self.colors = Some(BTreeMap::new());
-        self.color = video.initial_color();
+        self.initial = initial;
+        self.tags = (initial, None);
         self.first = first;
         self.states = states_colors(video.stream.codec, self.inner.info());
     }
@@ -2711,16 +2724,25 @@ impl Decoding {
             return;
         };
         if index == self.first {
-            self.color = video.initial_color();
+            self.tags = (self.initial, None);
         }
         if packet.keyframe {
             // Decoding reports a sample that can't be read.
             let start = video.read_start(source, index).unwrap_or_default();
-            self.color = video.color_after(&start, self.color);
+            self.tags.0 = video.color_after(&start, self.tags.0);
+            if start.color.is_some() {
+                self.tags.1 = start.pixel_aspect;
+            }
         }
         if packet.presented {
-            colors.insert(packet.pts, self.color);
+            colors.insert(packet.pts, self.tags);
         }
+    }
+
+    /// What the coded data states for `frame`.
+    fn stated(&self, frame: &Frame) -> Option<Tags> {
+        let (all, pts) = self.colors.as_ref().zip(frame.pts)?;
+        all.get(&pts).copied()
     }
 
     fn queue(&self, budget: u64) -> Option<PacketQueue> {
@@ -2734,6 +2756,7 @@ impl Decoding {
     /// Gives `run` a frame. The time in which nobody reads a pipe doesn't
     /// count toward the decoder's deadline.
     fn give(&mut self, run: &mut Run<'_>, frame: Frame) -> Result<(), Stop> {
+        run.pixels = self.stated(&frame).and_then(|(_, pixels)| pixels);
         let (mut frame, mut taken) = (Some(frame), Ok(()));
         self.inner.hold(&mut || {
             let before = run.output.waited();
@@ -2755,8 +2778,7 @@ impl Decoding {
         let Some(mut frame) = self.inner.receive_frame().map_err(decode_error)? else {
             return Ok(None);
         };
-        let stated = (self.colors.as_ref().zip(frame.pts)).and_then(|(all, pts)| all.get(&pts));
-        if let Some(color) = stated {
+        if let Some((color, _)) = self.stated(&frame) {
             if !self.states || frame.color.matrix.is_none() {
                 frame.color.matrix = color.matrix;
             }
@@ -3113,7 +3135,8 @@ mod tests {
             stream: &stream,
             recolors: false,
             converted: false,
-            tags: ColorInfo::default(),
+            tags: Tags::default(),
+            pixels: None,
             target: None,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
@@ -3176,7 +3199,8 @@ mod tests {
             stream: &stream,
             recolors: false,
             converted: false,
-            tags: ColorInfo::default(),
+            tags: Tags::default(),
+            pixels: None,
             target: None,
             encoder,
             pixel_aspect: None,
@@ -3276,9 +3300,9 @@ mod tests {
             ]
         );
         // FFmpeg misses only this change of 8-bit H.264.
-        let limited = [(one, pc), (one, tv)];
-        let missed = [[(one, pc), (one, pc)]; 2];
-        let seen = [missed[0], [(one, tv), (one, pc)]];
+        let limited = [(one, pc), (one, tv), (one, tv)];
+        let missed = [[(one, pc), (one, pc)]; 3];
+        let seen = [missed[0], [(one, tv), (one, pc)], [(one, tv), (one, pc)]];
         assert_eq!(followed(Codec::H264, 8, &limited), missed);
         assert_eq!(followed(Codec::H264, 10, &limited), seen);
         assert_eq!(followed(Codec::Hevc, 8, &limited), seen);
@@ -3286,6 +3310,11 @@ mod tests {
         assert_eq!(
             followed(Codec::H264, 8, &back),
             back.map(|own| [own, (one, tv)])
+        );
+        // Neither part names a matrix.
+        assert_eq!(
+            followed(Codec::H264, 8, &[(None, pc), (open, tv)]),
+            [[(None, pc), (None, pc)], [(None, pc), (open, pc)]]
         );
         let both = [(one, pc), (six, tv)];
         assert_eq!(
@@ -3859,7 +3888,7 @@ mod tests {
                 backend,
                 ..decoder.inner.info().clone()
             };
-            decoder.colors = Some(BTreeMap::from([(0, of(6, true))]));
+            decoder.colors = Some(BTreeMap::from([(0, (of(6, true), None))]));
             decoder.states = states_colors(codec, &info);
             let frame = decoder.receive().ok().unwrap().unwrap();
             assert_eq!(frame.color, of(matrix, true));
@@ -3938,7 +3967,8 @@ mod tests {
             stream: &stream,
             recolors: false,
             converted: false,
-            tags: ColorInfo::default(),
+            tags: Tags::default(),
+            pixels: None,
             target: None,
             encoder,
             pixel_aspect: None,
