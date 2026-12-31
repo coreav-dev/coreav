@@ -2847,7 +2847,11 @@ information command once).
    where the video starts after 0 ("Sources at FFmpeg's rate"): the first
    frame is at the whole number of frames of the rate named there nearest to
    its time less that start, and the distance to the audio follows
-   from it. Fixtures 100%; corpus at least 99% of files.
+   from it. In that case, and where the source's times are not at whole
+   numbers of frames after the first, FFmpeg moves the frames, so the times
+   are not compared with the source's: every frame is at the number that it
+   has in the output of FFmpeg's same command.
+   Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source
    stream's in count and data, and the same stream of `coreav remux` of
