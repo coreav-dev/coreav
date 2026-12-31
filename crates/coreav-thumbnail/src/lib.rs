@@ -1565,7 +1565,9 @@ fn render_profile(
     let (tw, th) = (side(tw)?, side(th)?);
     // A JPEG is stored in 4:2:0.
     let upsampling = match (options.chroma, options.format) {
-        (ChromaUpsampling::FfmpegCompatible, ImageFormat::Jpeg) => ChromaUpsampling::FfmpegShared,
+        (ChromaUpsampling::FfmpegCompatible, ImageFormat::Jpeg) => {
+            ChromaUpsampling::FfmpegShared(Orientation::UPRIGHT)
+        }
         (chroma, _) => chroma,
     };
     let mut color = frame.color;
@@ -1596,9 +1598,9 @@ fn render_profile(
             let (rw, rh) = if turned { (th, tw) } else { (tw, th) };
             let mut chroma = upsampling;
             // FFmpeg turns 4:2:2 first. Its chroma then has the full width.
-            // Pixels that share chroma still do after the turn if the sides are even.
-            let shared = chroma == ChromaUpsampling::FfmpegShared && rw % 2 == 0 && rh % 2 == 0;
-            if turn_first && !shared && (rw, rh) != (picture.width(), picture.height()) {
+            if let ChromaUpsampling::FfmpegShared(turn) = &mut chroma {
+                *turn = display.orientation;
+            } else if turn_first && (rw, rh) != (picture.width(), picture.height()) {
                 color.chroma_location = Some(ChromaLocation::Center);
                 chroma = ChromaUpsampling::Full;
             }
@@ -1987,14 +1989,14 @@ mod skip_tests {
             (
                 compatible,
                 ImageFormat::Jpeg,
-                ChromaUpsampling::FfmpegShared,
+                ChromaUpsampling::FfmpegShared(Orientation::clockwise(1)),
                 left,
             ),
             (full, ImageFormat::Png, full, left),
             (full, ImageFormat::Jpeg, full, left),
         ] {
-            // One side of the stored picture, and none.
-            for (width, height) in [(8, 6), (6, 4), (6, 6)] {
+            // One side of the stored picture, and none; then odd ones.
+            for (width, height) in [(8, 6), (6, 4), (6, 6), (7, 5)] {
                 let options = ThumbnailOptions {
                     width: Some(height),
                     height: Some(width),
