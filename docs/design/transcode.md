@@ -2439,8 +2439,12 @@ output, before the encoder starts:
   that loses the most keeps a quarter and the largest distance is 6 frames,
   while a wrong rate for a clip with a long pause left 4 of 60 frames. And it
   is refused where the rate it would be encoded at is below one frame a second,
-  whichever rate is listed: FFmpeg often takes another one there (23 of 74 made
-  files). Three more kinds are refused. The first is a video that starts later than its
+  whichever rate is listed, or where that distance is more than a second: FFmpeg
+  often takes another rate there (23 of 51 made files below that rate, and 2 of
+  about 300 with that distance). Where the average is taken because the clock is
+  listed, the limit is a quarter of a second: FFmpeg can find a standard rate for
+  a few slow frames that this estimate does not find. The largest such distance
+  in a recording is 0.11 seconds. Three more kinds are refused. The first is a video that starts later than its
   file and whose edit list starts inside a frame: FFmpeg leaves that frame
   out and starts the next one at the edit's start. The second is encoded
   sound of a source that a chapter, subtitle or data track starts before its

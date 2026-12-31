@@ -955,7 +955,12 @@ pub(super) fn check_source(
             .into());
         }
         if !matroska
-            && !super::frames::rate_is_likely(&stream.packets, stream.time_base, numbered.rate)
+            && !super::frames::rate_is_likely(
+                &stream.packets,
+                stream.time_base,
+                numbered.rate,
+                report.listed_rate(video),
+            )
         {
             return Err(Refusal::not_native(
                 "a source whose rate is far from the distance of its frames \

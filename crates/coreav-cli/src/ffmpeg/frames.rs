@@ -673,12 +673,17 @@ pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) 
 /// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
 /// numbers between them. Where no standard rate fits, FFmpeg can count in the
 /// ticks of the video's clock, hundreds to a frame. A rate below one frame a
-/// second is left to FFmpeg, which often takes another one there.
+/// second, and frames that are usually more than a second apart, are left to
+/// FFmpeg, which often takes another rate there. So are those more than a
+/// quarter of a second apart where `rate` is not `listed`: the listed one is
+/// then the clock's, because no standard rate fits, and with few frames FFmpeg
+/// can find one that does.
 #[cfg(feature = "transcode")]
 pub(super) fn rate_is_likely(
     packets: &[StreamPacket],
     time_base: Rational,
     rate: coreav_transcode::encoder::FrameRate,
+    listed: Option<(u64, u64)>,
 ) -> bool {
     const FASTEST: u64 = 240;
     let shown = packets.iter().filter(|packet| packet.presented);
@@ -696,8 +701,13 @@ pub(super) fn rate_is_likely(
         .collect();
     gaps.sort_unstable();
     let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
-    let standard = u64::from(rate.num) <= FASTEST * u64::from(rate.den);
-    let slow = rate.num < rate.den;
+    let (frames, seconds) = (u64::from(rate.num), u64::from(rate.den));
+    let same = |(n, d): (u64, u64)| {
+        u128::from(n) * u128::from(seconds) == u128::from(d) * u128::from(frames)
+    };
+    let most = if listed.is_some_and(same) { 1 } else { 4 };
+    let standard = frames <= FASTEST * seconds;
+    let slow = frames < seconds || most * usual * time_base.num > i128::from(time_base.den);
     5 * numbers.len() >= times.len() && !slow && !(standard && usual * num > 20 * den)
 }
 
@@ -3092,7 +3102,8 @@ mod tests {
     #[cfg(feature = "transcode")]
     #[test]
     fn a_rate_is_likely_at_the_largest_denominator() {
-        let likely = |distance: i64, num| {
+        let clock = Some((90_000, 1));
+        let judge = |distance: i64, num, listed: Option<_>| {
             let packets: Vec<_> = (0..6)
                 .map(|i| StreamPacket {
                     offset: 0,
@@ -3108,12 +3119,16 @@ mod tests {
             let time_base = Rational { num: 1, den: 1000 };
             let den = u32::MAX;
             let rate = coreav_transcode::encoder::FrameRate { num, den };
-            rate_is_likely(&packets, time_base, rate)
+            let same = Some((u64::from(num), u64::from(den)));
+            rate_is_likely(&packets, time_base, rate, listed.or(same))
         };
-        assert!(likely(20_000, u32::MAX));
-        assert!(!likely(20_001, u32::MAX), "more than 20 numbers apart");
+        let likely = |distance, num| judge(distance, num, None);
+        assert!(likely(1000, u32::MAX));
+        assert!(!likely(1001, u32::MAX), "more than a second apart");
         assert!(!likely(50, u32::MAX), "one number for all the frames");
         assert!(!likely(1000, u32::MAX - 1), "below one frame a second");
+        assert!(judge(250, u32::MAX, clock));
+        assert!(!judge(251, u32::MAX, clock), "beside a clock's rate");
     }
 
     #[test]
