@@ -650,6 +650,23 @@ fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {
     refused(dir, "held.mp4", &["-an"], "out.mp4");
 }
 
+/// FFmpeg conceals what it cannot read of such a file.
+#[test]
+fn a_late_mp4_video_with_damaged_sizes_goes_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-late-damaged");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 40, &[], &FINE);
+    retimed(dir, "even.mp4", "N*3000+45000", "", "late.mp4");
+    let mut bytes = std::fs::read(dir.join("late.mp4")).unwrap();
+    let sizes = bytes.windows(4).position(|name| name == b"stsz").unwrap();
+    // The size of the sixth picture.
+    bytes[sizes + 36..sizes + 40].copy_from_slice(&0x6200_0000_u32.to_be_bytes());
+    std::fs::write(dir.join("late.mp4"), bytes).unwrap();
+    for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+        refused(dir, "late.mp4", &["-an"], output);
+    }
+}
+
 /// FFmpeg reads the sound that a cut hides from a second before it on.
 #[test]
 fn copied_sound_hidden_by_a_cut_starts_a_second_before_it() {

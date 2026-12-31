@@ -767,7 +767,7 @@ pub(super) fn probe<S: Source>(
         let printed = info.as_ref().zip(before.as_deref()).map(|(info, before)| {
             let usual = Listing::new(before);
             let slowest = if movie.has_fragments() {
-                0.0
+                &[0.0][..]
             } else {
                 usual.slowest
             };
@@ -2861,7 +2861,9 @@ pub(super) struct Listing<'a> {
     most: f64,
     fits: f64,
     faster: bool,
-    slowest: f64,
+    /// The slowest standard rate to look for, and to look for again where none
+    /// from it on fits.
+    slowest: &'a [f64],
 }
 
 impl<'a> Listing<'a> {
@@ -2871,7 +2873,7 @@ impl<'a> Listing<'a> {
             most: 0.04,
             fits: 0.01,
             faster: false,
-            slowest: 1.0,
+            slowest: &[1.0, 0.75],
         }
     }
 }
@@ -2982,25 +2984,36 @@ fn real_rate(
     let tb = (1, i64::from(timescale.max(1)));
     let fit = super::mkv::Fit {
         cover: 0.8,
-        slowest: listing.map_or(0.0, |listing| listing.slowest),
+        slowest: 0.0,
         shifts: &[0.0, 0.5],
         most: listing.map_or(f64::INFINITY, |listing| listing.most),
         fits: listing.map_or(0.01, |listing| listing.fits),
         faster: listing.is_some_and(|listing| listing.faster),
     };
-    let estimate = |times| super::mkv::estimate_rate_on(times, tb, fit);
     let before = listing.map(|listing| listing.before);
     let all = times.get(..RATE_TIMES.end).unwrap_or(times);
-    let guess = match estimate(all)? {
-        super::mkv::Estimate::Base(_, _, false) => {
-            let usual = times
-                .get(..super::mkv::rate_window(times, tb))
-                .unwrap_or(times);
-            estimate(before.filter(|b| b.len() > usual.len()).unwrap_or(usual))?
-        }
-        guess => guess,
+    let guess = |slowest| {
+        let fit = super::mkv::Fit { slowest, ..fit };
+        let estimate = |times| super::mkv::estimate_rate_on(times, tb, fit);
+        Some(match estimate(all)? {
+            super::mkv::Estimate::Base(_, _, false) => {
+                let usual = times
+                    .get(..super::mkv::rate_window(times, tb))
+                    .unwrap_or(times);
+                estimate(before.filter(|b| b.len() > usual.len()).unwrap_or(usual))?
+            }
+            guess => guess,
+        })
     };
-    match guess {
+    let slowest = listing.map_or(&[0.0][..], |listing| listing.slowest);
+    let mut found = None;
+    for &slowest in slowest {
+        found = Some(guess(slowest)?);
+        if !matches!(found, Some(super::mkv::Estimate::Base(_, _, false))) {
+            break;
+        }
+    }
+    match found? {
         super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => rate(n, d),
         super::mkv::Estimate::Base(_, _, false) => {
             let ticks = (u64::from(timescale), 1);
@@ -6178,6 +6191,12 @@ mod tests {
         };
         assert_eq!(rate_of(Some(&[][..])).as_deref(), Some("30/1"));
         assert_eq!(rate_of(None).as_deref(), Some("120/1"));
+        // Three quarters of a frame a second is listed where no faster rate
+        // fits, and a quarter is not.
+        let slow = [121, 956, 1782, 2634, 3400, 4125, 5028, 5705];
+        let listed = |times: &[i64]| real_rate(times, 600, None, Some(Listing::new(&[])));
+        assert_eq!(listed(&slow).as_deref(), Some("3/4"));
+        assert_eq!(listed(&slow.map(|t| 3 * t)).as_deref(), Some("600/1"));
         // Slow steps are the rate of a long track; a short one has the
         // standard rate near it.
         let rate = |steps: &[i64]| real_rate(&times(steps), 16_000, None, None);

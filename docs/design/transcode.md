@@ -2438,9 +2438,9 @@ output, before the encoder starts:
   (`rate_is_likely` in `ffmpeg/frames.rs`): of 80 uneven recordings, the one
   that loses the most keeps a quarter and the largest distance is 6 frames,
   while a wrong rate for a clip with a long pause left 4 of 60 frames. And it
-  is refused where the usual distance is more than a second: 23 of 113 made
-  files of less than one frame a second had another rate than FFmpeg's. Three
-  more kinds are refused. The first is a video that starts later than its
+  is refused where the rate it would be encoded at is below one frame a second,
+  whichever rate is listed: FFmpeg often takes another one there (23 of 74 made
+  files). Three more kinds are refused. The first is a video that starts later than its
   file and whose edit list starts inside a frame: FFmpeg leaves that frame
   out and starts the next one at the edit's start. The second is encoded
   sound of a source that a chapter, subtitle or data track starts before its

@@ -672,9 +672,8 @@ pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) 
 /// usual distance between two may be at most 20 numbers. Of the recordings
 /// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
 /// numbers between them. Where no standard rate fits, FFmpeg can count in the
-/// ticks of the video's clock, hundreds to a frame. Frames that are usually more
-/// than a second apart are left to FFmpeg: its rate for a fifth of such made
-/// files is another one.
+/// ticks of the video's clock, hundreds to a frame. A rate below one frame a
+/// second is left to FFmpeg, which often takes another one there.
 #[cfg(feature = "transcode")]
 pub(super) fn rate_is_likely(
     packets: &[StreamPacket],
@@ -698,7 +697,7 @@ pub(super) fn rate_is_likely(
     gaps.sort_unstable();
     let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
     let standard = u64::from(rate.num) <= FASTEST * u64::from(rate.den);
-    let slow = usual * time_base.num > i128::from(time_base.den);
+    let slow = rate.num < rate.den;
     5 * numbers.len() >= times.len() && !slow && !(standard && usual * num > 20 * den)
 }
 
@@ -3111,9 +3110,10 @@ mod tests {
             let rate = coreav_transcode::encoder::FrameRate { num, den };
             rate_is_likely(&packets, time_base, rate)
         };
-        assert!(likely(1000, u32::MAX));
-        assert!(!likely(1001, u32::MAX), "more than a second apart");
-        assert!(!likely(1000, 1), "every frame at the same number");
+        assert!(likely(20_000, u32::MAX));
+        assert!(!likely(20_001, u32::MAX), "more than 20 numbers apart");
+        assert!(!likely(50, u32::MAX), "one number for all the frames");
+        assert!(!likely(1000, u32::MAX - 1), "below one frame a second");
     }
 
     #[test]

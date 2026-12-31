@@ -854,6 +854,14 @@ pub(super) fn check_source(
         BufferedSource::new(file),
         &ThumbnailOptions::at(Rational::from_int(0)),
     ) else {
+        let start = report.streams.get(video).and_then(Stream::start_pts);
+        if !command.encoding.passthrough && start.is_some_and(|start| start != 0) {
+            return Err(Refusal::not_native(
+                "a video that does not start at time 0 and whose frames cannot be read, \
+                 without -fps_mode passthrough",
+            )
+            .into());
+        }
         // The pipeline reads the stream the same way, and reports its error.
         return Ok(None);
     };
