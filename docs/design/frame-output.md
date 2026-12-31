@@ -117,7 +117,7 @@ Some differences from FFmpeg remain:
 - In a cut MP4 or MOV track of keyframes only, `ffprobe` guesses the rate of uneven times from the packets it lists, and CoreAV from the whole track.
 - When every frame of a file is in fragments, FFmpeg also shows the frames that lie wholly before the start of the edit list, for example the 5 frames before a copy that was cut 5 frames after a keyframe. The edit list leaves them out (ISO/IEC 14496-12 8.6.6), as FFmpeg does itself in a file without fragments, and CoreAV doesn't write them.
 - In a damaged file the two decoders can recover different frames.
-- When the matrix or the range changes within the video, raw video in the decoded format keeps each frame's samples. FFmpeg converts later frames to the first matrix and range.
+- When the matrix or the range changes within the video, the converted samples of raw video in the decoded format differ from FFmpeg's, and in a few cases FFmpeg converts other frames ("A change of matrix or range" below).
 - Images and raw video in the decoded format aren't turned where the file asks for an angle other than a quarter turn. FFmpeg turns them with its `rotate` filter. Raw RGB goes to the fallback there, and so does YUV4MPEG2 when the track header alone states a quarter turn. Raw YUV of such a track goes there when the video is 4:2:2 or when `-s` names another size than that turn gives. They aren't turned either where an H.264 or HEVC message for a turn comes after the first picture, or another one follows it; raw RGB then goes to the fallback if a keyframe has the message.
 - FFmpeg counts a `-t` before `-i` anew when an H.264 picture with an orientation message is followed by one without, or an HEVC message is cancelled, and can write a few more frames. CoreAV doesn't. Raw RGB of such a command goes to the fallback.
 - FFmpeg fails on a file that has an orientation message and a matrix other than the identity, also one that only scales or moves the picture. CoreAV follows the matrix, and the message where the matrix leaves the picture upright.
@@ -163,6 +163,33 @@ Where H.264 or HEVC pictures state no matrix and are reordered, FFmpeg gives the
 Monochrome AV1 keeps its samples in all three channels, whatever range it states, as in its PNG files and in FFmpeg: limited-range grey isn't stretched. Monochrome H.264 is decoded as 4:2:0 and gives FFmpeg's bytes too.
 
 Only VP8, VP9 and AV1 can have odd sizes in 4:2:0. At an odd height FFmpeg interpolates chroma instead of repeating it, and so does CoreAV ("Chroma" in `docs/design/thumbnails.md`); the largest difference there is 4, at every size from 1 by 1 to 13 by 13 too. At an odd width and an even height, the pinned FFmpeg for macOS arm64 leaves the last column of 4:2:0 and 4:2:2 pictures black. CoreAV writes that column, as FFmpeg does on Linux.
+
+## A change of matrix or range
+
+A raw or YUV4MPEG2 file has one matrix and range, so in the decoded format FFmpeg converts every frame to the first ones, and so does CoreAV (`Run::follow_tags`, `Picture::recolored`). A file whose matrix and range never change isn't converted.
+
+- The target is the matrix and range of the first frame decoded. If that states no matrix, its frames stay as they are and the first matrix stated after it is the target. Without a stated matrix a frame counts as BT.601. What a missing description means is under "RGB values" above.
+- `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
+- FFmpeg doesn't notice when 8-bit H.264 goes from full to limited range under the same matrix, and leaves those samples. CoreAV does the same here, because its output must hold what FFmpeg's holds. HEVC, VP9, AV1 and 10-bit H.264 are converted.
+- Grey HEVC is never converted. Monochrome H.264 is decoded as 4:2:0, and follows the rules for that.
+- YCgCo, constant luminance and ICtCp have no conversion here, and FFmpeg fails on such a change. The frames stay as stored.
+
+A new range alone maps each sample. A new matrix goes through R'G'B' limited to its nominal range (ITU-T H.273, 8.3): a chroma sample counts for all its pixels, and the new one is the mean of theirs. Each sample is rounded once, to the nearest integer.
+
+FFmpeg as the decoder converts the frames itself, and those bytes are kept. It gets the samples as they are coded instead, and CoreAV converts them, where the decoder can't know the first colours: after `-ss` before `-i`, and when only the container states the first matrix or, for H.264, the first range.
+
+Differences from FFmpeg on a test pattern of 96x64, over all pairs and some triples of the common descriptions, as the mean of the worst frame and the worst sample, of 255:
+
+| Video | Mean | Worst sample |
+|---|---|---|
+| 4:4:4 and 4:2:2, 8 bits | 0.39 | 2 |
+| 4:2:0, 8 bits, to limited range | 0.71 | 2 |
+| 4:2:0, 8 bits, to full range | 0.89 | 22 |
+| 4:2:0, 10 bits | 1.64 | 34 |
+
+The large ones are at edges between colours, where FFmpeg also mixes the chroma of neighbouring rows.
+
+Two cases have other differences. In a Matroska file whose H.264 starts with only a few frames without a description, FFmpeg takes the description that follows for them too. Grey full-range frames followed by limited range then stay unconverted in FFmpeg, 6.9 of 255 apart on average; after 30 such frames the two agree. And after limited, full and again limited range with a new matrix in between, FFmpeg reads the last part as full range. CoreAV converts it as limited.
 
 ## Local correctness comparison
 

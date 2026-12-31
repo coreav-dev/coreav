@@ -4749,6 +4749,8 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
         vec![Some((6, 0)), Some((1, 0)), None],
         vec![None, Some((1, 0)), None],
         vec![Some((1, 0)), None, Some((6, 0))],
+        // Only the container states the first range of H.264.
+        vec![None, Some((1, 1)), None],
         // Only the container has the parameter sets of H.264 and HEVC.
         vec![Some((1, 0))],
     ];
@@ -4828,7 +4830,7 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                     if seek != "0" && (single || !same_size) {
                         continue;
                     }
-                    let names = format!("{count}-%03d.png");
+                    let names = format!("{label}-{count}-%03d.png");
                     convert(&mut own(), seek, &[], &names);
                     let mut all = vec![("images", f.decode(&names, "rgb24"))];
                     // Raw video of several sizes isn't native.
@@ -4838,6 +4840,40 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                     }
                     convert(&mut pinned(), seek, &rgb, "theirs.rgb");
                     let theirs = std::fs::read(f.dir.join("theirs.rgb")).unwrap();
+                    // Raw frames all get the first matrix and range.
+                    for (muxer, header) in [("rawvideo", 0), ("yuv4mpegpipe", 6)] {
+                        if !same_size {
+                            break;
+                        }
+                        let raw = ["-f", muxer];
+                        convert(&mut own(), seek, &raw, "ours.yuv");
+                        convert(&mut pinned(), seek, &raw, "theirs.yuv");
+                        let [ours, theirs] = ["ours.yuv", "theirs.yuv"]
+                            .map(|name| std::fs::read(f.dir.join(name)).unwrap());
+                        let frame = 64 * 48 * 3 / 2 + header;
+                        // Only FFmpeg's header repeats the chroma place in `XYSCSS`.
+                        let frames = [&ours, &theirs].map(|file| file.len() / frame);
+                        assert_eq!(frames, [count; 2], "{label} {seek} {muxer}");
+                        let pairs = ours.rchunks(frame).zip(theirs.rchunks(frame));
+                        for (index, (ours, theirs)) in pairs.take(count).enumerate() {
+                            let sum: u64 = (ours.iter().zip(theirs))
+                                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                                .sum();
+                            let near = 2 * sum < 3 * frame as u64;
+                            assert!(near, "{label} {seek} {muxer} -{index}: {sum} in {frame}");
+                        }
+                    }
+                    if order == 0 && same_size {
+                        // The first frame written has another range than the target.
+                        let late = ["-ss", "0.6", "-f", "yuv4mpegpipe"];
+                        convert(&mut own(), "0", &late, "ours.y4m");
+                        convert(&mut pinned(), "0", &late, "theirs.y4m");
+                        for name in ["ours.y4m", "theirs.y4m"] {
+                            let file = std::fs::read(f.dir.join(name)).unwrap();
+                            let line = file.split(|byte| *byte == b'\n').next().unwrap();
+                            assert!(line.ends_with(b"XCOLORRANGE=LIMITED"), "{label} {name}");
+                        }
+                    }
                     let image = 64 * 48 * 3;
                     assert_eq!(theirs.len(), count * image, "{label} {seek}");
                     for (kind, ours) in all {
@@ -4852,8 +4888,10 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                         }
                     }
                 }
-                let decodes = cfg!(any(feature = "native-vp9", feature = "libvpx"));
-                if same_size && encoder == "libvpx-vp9" && !decodes {
+                let native_vp9 = cfg!(any(feature = "native-vp9", feature = "libvpx"));
+                let by_ffmpeg = encoder == "libvpx-vp9" && !native_vp9
+                    || encoder == "libx265" && !cfg!(feature = "native-hevc");
+                if same_size && by_ffmpeg {
                     // FFmpeg as the decoder converts raw frames to the first colours.
                     let raw = ["-f", "rawvideo"];
                     convert(&mut own(), "0", &raw, "ours.yuv");
@@ -4864,6 +4902,67 @@ fn images_follow_the_colours_of_each_picture_whichever_decoder_runs() {
                 }
             }
         }
+    }
+}
+
+/// H.264 of 4:2:2 goes to FFmpeg as the decoder, which doesn't know the range
+/// that only the container states.
+#[cfg(feature = "ffmpeg-fallback")]
+#[test]
+fn raw_frames_start_from_the_range_of_the_container_whichever_decoder_runs() {
+    let Some(f) = fixture("container-range") else {
+        return;
+    };
+    let mut list = String::new();
+    for (part, stated) in [
+        "null",
+        "h264_metadata=matrix_coefficients=1:video_full_range_flag=1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=64x48:rate=10:duration=1")
+                .args(["-pix_fmt", "yuv422p", "-c:v", "libx264", "-bf", "0"])
+                .args(["-threads", "1", "-bsf:v", stated])
+                .arg(f.dir.join(format!("{part}.mkv"))),
+        );
+        list += &format!("file '{part}.mkv'\n");
+    }
+    std::fs::write(f.dir.join("list"), list).unwrap();
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "concat", "-i"])
+            .arg(f.dir.join("list"))
+            .args(["-c", "copy", "-color_range", "tv"])
+            .arg(f.dir.join("input.mkv")),
+    );
+    let raw = |program: &mut Command, output: &str| {
+        checked(
+            program
+                .args(["-v", "error", "-y", "-i"])
+                .arg(f.dir.join("input.mkv"))
+                .args(["-f", "rawvideo"])
+                .arg(f.dir.join(output))
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        std::fs::read(f.dir.join(output)).unwrap()
+    };
+    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    let ours = raw(own.arg("ffmpeg"), "ours.yuv");
+    let theirs = raw(&mut Command::new(f.oracle.ffmpeg()), "theirs.yuv");
+    let frame = 64 * 48 * 2;
+    assert_eq!([ours.len(), theirs.len()], [20 * frame; 2]);
+    let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
+    for (index, (ours, theirs)) in pairs.enumerate() {
+        let sum: u64 = (ours.iter().zip(theirs))
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        assert!(sum < frame as u64, "{index}: {sum} in {frame}");
     }
 }
 

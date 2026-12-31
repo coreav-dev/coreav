@@ -101,14 +101,12 @@ impl Matrix {
     /// converts them; BT.2020 constant luminance (10) is converted as
     /// non-constant luminance.
     pub(crate) fn from_code(code: Option<u8>) -> Self {
-        let (kr, kb) = match code {
-            Some(0) => return Self::Identity,
-            Some(8) => return Self::YCgCo,
-            Some(1) => (0.2126, 0.0722),
-            Some(4) => (0.30, 0.11),
-            Some(7) => (0.212, 0.087),
-            Some(9 | 10) => (0.2627, 0.0593),
-            _ => (0.299, 0.114),
+        let Some((kr, kb)) = Self::weights(code) else {
+            return if code == Some(8) {
+                Self::YCgCo
+            } else {
+                Self::Identity
+            };
         };
         let kg = 1.0 - kr - kb;
         Self::Kr {
@@ -117,6 +115,18 @@ impl Matrix {
             cr_g: 2.0 * kr * (1.0 - kr) / kg,
             cb_b: 2.0 * (1.0 - kb),
         }
+    }
+
+    /// The weights of red and blue in luma, for the matrices that have them.
+    pub(crate) fn weights(code: Option<u8>) -> Option<(f64, f64)> {
+        Some(match code {
+            Some(0 | 8) => return None,
+            Some(1) => (0.2126, 0.0722),
+            Some(4) => (0.30, 0.11),
+            Some(7) => (0.212, 0.087),
+            Some(9 | 10) => (0.2627, 0.0593),
+            _ => (0.299, 0.114),
+        })
     }
 }
 

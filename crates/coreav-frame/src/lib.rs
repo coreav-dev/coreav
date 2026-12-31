@@ -6,7 +6,8 @@
 //! ([`CudaPicture`]). A [`Picture`] is checked against its format and size
 //! when it is built, so the operations ([`Picture::crop`],
 //! [`Picture::oriented`], [`Picture::resize`], [`Picture::resize_with`],
-//! [`Picture::to_rgb`], [`Picture::resize_to_rgb`]) never read or write
+//! [`Picture::to_rgb`], [`Picture::resize_to_rgb`],
+//! [`Picture::recolored`]) never read or write
 //! outside a plane; bad arguments give a [`FrameError`], never a panic.
 //!
 //! ```
@@ -34,6 +35,7 @@ mod frame;
 mod ops;
 mod orientation;
 mod picture;
+mod recolor;
 mod resample;
 mod rgb;
 
