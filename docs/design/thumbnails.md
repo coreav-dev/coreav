@@ -355,28 +355,27 @@ as a black box (its impulse response, in 16-bit grey at several scale
 factors) matches it within its fixed-point rounding, where Catmull-Rom
 (a = −0.5) was visibly softer on screen recordings.
 
-**Chroma** (`ChromaUpsampling`). Thumbnails use `FfmpegCompatible`, what
-FFmpeg's default scaler does when it converts to RGB, measured as a black
-box with chroma impulses: chroma is taken as centred whatever the stream
-signals, resampled to half the output width (rounded up) at the full
-output height, and each chroma sample shown on two output pixels; at the
-source size each chroma sample is repeated over its pixels, unless the
-height is odd: then chroma is interpolated between rows, and with an odd
-width also between columns, on its own grid as in "Y'CbCr to Y'CbCr"
-below (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights); on the
-development set this lifted the files that agreed worst with FFmpeg's
-images (the results are in `docs/spikes/thumbnail-bench/`). FFmpeg does
-this only at an even output width, from 4:2:0 and 4:2:2. At an odd output
-width, and from 4:4:4, it resamples chroma to every output pixel, and it
-always places chroma on the plane's own grid, as in "Y'CbCr to Y'CbCr"
-below, which tells at odd sizes. `FfmpegScaled` follows that. The image
-files of `coreav ffmpeg` use it (frame-output.md), and thumbnails don't yet.
+**Chroma** (`ChromaUpsampling`). Thumbnails and the image files of
+`coreav ffmpeg` use `FfmpegCompatible`, what FFmpeg's default scaler does
+when it converts to RGB, measured as a black box with chroma impulses.
+Chroma is taken as centred whatever the stream signals, and placed on its
+plane's own grid, as in "Y'CbCr to Y'CbCr" below. From 4:2:0 and 4:2:2 at
+an even output width it is resampled to half that width at the full output
+height, and each chroma sample shown on two output pixels. At an odd output
+width, and from 4:4:4, it is resampled to every output pixel. At the source
+size each chroma sample is repeated over its pixels, unless the height is
+odd: then chroma is interpolated between rows, and with an odd width also
+between columns (4:2:0, 4:2:2 and 4:4:4, nine widths by seven heights). On
+the development set this lifted the files that agreed worst with FFmpeg's
+images (the results are in `docs/spikes/thumbnail-bench/`).
 `Full` (each chroma plane from its own siting
 to every output pixel) keeps more chroma detail and stays available; for a
 JPEG, which is 4:2:0 anyway, the difference is lost in the encoding.
 Rotation is applied to the decoded picture before resampling, as FFmpeg's
 autorotation does, so that chroma pairs follow the image's orientation; a
 quarter turn of 4:2:2, which has no Y'CbCr format, turns the RGB result.
+FFmpeg turns such a picture as 4:4:4, so when it is scaled its chroma is
+resampled to every output pixel.
 So does `Full`, since the chroma siting it honours describes the picture
 as decoded, not turned.
 

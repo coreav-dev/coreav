@@ -255,6 +255,82 @@ mod with_ffmpeg {
         }
     }
 
+    /// Noise tells where each chroma sample lands: a wrong place costs 10 to
+    /// 30 levels on average.
+    #[test]
+    #[ignore = "needs ffmpeg (libx264, libvpx) on PATH and the ffmpeg-fallback feature"]
+    fn thumbnails_are_scaled_as_the_pinned_ffmpeg_does() {
+        let noise = |size: &str, format: &str| {
+            format!(
+                "nullsrc=size={size}:rate=1,format=yuv444p,geq=lum=16+random(1)*219:\
+                 cb=16+random(2)*224:cr=16+random(3)*224,scale=in_range=tv:out_range=tv,\
+                 format={format}"
+            )
+        };
+        let x264 = ["-c:v", "libx264", "-crf", "8"];
+        let vp9 = ["-c:v", "libvpx-vp9", "-crf", "8"];
+        for (format, size, encoder, turned) in [
+            ("yuv420p", "640x360", x264, false),
+            ("yuv420p", "640x360", x264, true),
+            ("yuv420p", "321x181", vp9, false),
+            ("yuv422p", "640x360", x264, false),
+            ("yuv422p", "640x360", x264, true),
+            ("yuv444p", "640x360", x264, false),
+        ] {
+            let name = format!("thumb-scale-{format}-{size}-{turned}");
+            let [mut src, turn] = ["", "-turn"].map(|end| tmp(&format!("{name}{end}.mp4")));
+            let source = noise(size, format);
+            let mut args = vec!["-f", "lavfi", "-i", &source, "-frames:v", "1"];
+            args.extend(encoder);
+            args.push(src.to_str().unwrap());
+            ffmpeg(&args);
+            if turned {
+                let input = ["-display_rotation", "90", "-i", src.to_str().unwrap()];
+                ffmpeg(&[&input[..], &["-c", "copy", turn.to_str().unwrap()]].concat());
+                src = turn;
+            }
+            for width in ["320", "321", "160"] {
+                let label = format!("{name} {width}");
+                let [out, reference] =
+                    ["", "-ref"].map(|end| tmp(&format!("{name}-{width}{end}.png")));
+                let (src, out) = (src.to_str().unwrap(), out.to_str().unwrap());
+                let (code, stdout, stderr) =
+                    thumbnail(&[src, "--width", width, "-o", out, "--force"]);
+                assert_eq!(code, 0, "{label}: {stderr}");
+                let summary: Value = serde_json::from_str(&stdout).unwrap();
+                let scale = format!("scale={width}:{}", summary["output"]["height"]);
+                let theirs = reference.to_str().unwrap();
+                ffmpeg(&[
+                    "-i",
+                    src,
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &scale,
+                    "-pix_fmt",
+                    "rgb24",
+                    theirs,
+                ]);
+                let (ours, theirs) = (rgb(Path::new(out)), rgb(&reference));
+                assert_eq!(ours.len(), theirs.len(), "{label}");
+                let sum: u64 = (ours.iter().zip(&theirs))
+                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                    .sum();
+                let mean = sum as f64 / ours.len() as f64;
+                // At an even width FFmpeg converts two pixels at once from 4:2:0
+                // and 4:2:2, less exactly.
+                let pairs = width != "321" && format != "yuv444p";
+                // It scales turned 4:2:2 in two steps.
+                let most = match (format, turned) {
+                    ("yuv422p", true) => 4.0,
+                    _ if pairs => 2.0,
+                    _ => 1.0,
+                };
+                assert!(mean < most, "{label}: {mean:.2}");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "needs ffmpeg (libx264) on PATH and the ffmpeg-fallback feature"]
     fn image_to_standard_output() {

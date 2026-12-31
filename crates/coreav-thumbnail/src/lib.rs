@@ -58,7 +58,9 @@ use coreav_decode::{
     Backend, Codec, CodecConfig, ConfigKind, Decoder, DecoderInfo, Packet, Policy, Skipped,
     StreamConfig,
 };
-use coreav_frame::{ChromaUpsampling, Filter, Frame, FrameError, Orientation, Picture};
+use coreav_frame::{
+    ChromaLocation, ChromaUpsampling, ColorInfo, Filter, Frame, FrameError, Orientation, Picture,
+};
 use coreav_isobmff::{PlanningBudget, Rational, Source};
 
 pub use bmp::encode as encode_bmp;
@@ -1561,21 +1563,16 @@ fn render_profile(
             .ok_or_else(|| Error::Unsupported(format!("image size {v} outside 1 to {MAX_SIDE}")))
     };
     let (tw, th) = (side(tw)?, side(th)?);
-    let resize = |picture: &Picture, width, height| {
+    let mut color = frame.color;
+    let resize = |picture: &Picture, width, height, color: &ColorInfo, chroma| {
         if bounded {
-            picture.resize_to_rgb_single_thread(
-                width,
-                height,
-                options.filter,
-                &frame.color,
-                options.chroma,
-            )
+            picture.resize_to_rgb_single_thread(width, height, options.filter, color, chroma)
         } else {
-            picture.resize_to_rgb(width, height, options.filter, &frame.color, options.chroma)
+            picture.resize_to_rgb(width, height, options.filter, color, chroma)
         }
     };
     if display.orientation.is_upright() {
-        return Ok(resize(&picture, tw, th)?);
+        return Ok(resize(&picture, tw, th, &color, options.chroma)?);
     }
     // Turn the decoded picture first, as FFmpeg's autorotation does, so
     // that chroma is resampled in the image's own orientation; a quarter
@@ -1589,10 +1586,16 @@ fn render_profile(
         Err(FrameError::Unsupported("convert first"))
     };
     match rotated {
-        Ok(turned_picture) => Ok(resize(&turned_picture, tw, th)?),
+        Ok(turned_picture) => Ok(resize(&turned_picture, tw, th, &color, options.chroma)?),
         Err(FrameError::Unsupported(_)) => {
             let (rw, rh) = if turned { (th, tw) } else { (tw, th) };
-            let rgb = resize(&picture, rw, rh)?;
+            let mut chroma = options.chroma;
+            // FFmpeg turns 4:2:2 first. Its chroma then has the full width.
+            if turn_first && (rw, rh) != (picture.width(), picture.height()) {
+                color.chroma_location = Some(ChromaLocation::Center);
+                chroma = ChromaUpsampling::Full;
+            }
+            let rgb = resize(&picture, rw, rh, &color, chroma)?;
             Ok(rgb.oriented(display.orientation)?)
         }
         Err(e) => Err(e.into()),

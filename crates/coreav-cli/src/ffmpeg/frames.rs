@@ -2277,7 +2277,7 @@ impl Image {
                 color.chroma_location = Some(ChromaLocation::Center);
                 ChromaUpsampling::Full
             } else {
-                ChromaUpsampling::FfmpegScaled
+                ChromaUpsampling::FfmpegCompatible
             };
             self.picture = self
                 .picture
