@@ -648,4 +648,22 @@ mod tests {
             assert_eq!(opened(&pictures), matrix, "{between}");
         }
     }
+
+    #[test]
+    fn h265_does_not_open_with_the_matrix_of_its_first_packets() {
+        // A sequence parameter set of 64x64 that states BT.709, from x265.
+        let set = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
+            0x00, 0x03, 0x00, 0x1E, 0xA0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x69, 0x24, 0xCA, 0xF0,
+            0x16, 0xA0, 0x40, 0x40, 0x20, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x03,
+            0x02, 0x84,
+        ];
+        let sample = [&[0, 0, 1][..], &set, &[0, 0, 1, 0x28, 1, 0xAF]].concat();
+        let mut video = h264(vec![packet(0, sample.len() as u64, 0, true)]);
+        video.stream = StreamConfig::new(Codec::Hevc);
+        let source = &mut SliceSource::new(&sample);
+        let stated = video.read_start(source, 0).unwrap().color;
+        assert_eq!(stated.and_then(|color| color.matrix), Some(1));
+        assert_eq!(video.opening_color(source, true).matrix, None);
+    }
 }
