@@ -329,9 +329,16 @@ impl Report {
         self.covers.get(at).map(|(_, place)| place)
     }
 
-    /// States the times to print in place of those for planning, `listed` once
-    /// every packet is read.
+    /// States the rates and times to print in place of those for planning,
+    /// `listed` once every packet is read.
     fn state_printed(&mut self, listed: bool) {
+        for (index, rate) in self.printed_rates.drain(..) {
+            let stream = self.streams.get_mut(index);
+            let mut entries = stream.into_iter().flat_map(|s| &mut s.entries);
+            if let Some((_, value)) = entries.find(|(key, _)| *key == "r_frame_rate") {
+                *value = Value::Str(rate);
+            }
+        }
         let Some(printed) = self.printed.take() else {
             return;
         };
@@ -433,6 +440,10 @@ pub struct Report {
     /// The times to print for an ISO file with fragments, absent where they
     /// are the timing above.
     pub printed: Option<PrintedTiming>,
+    /// The `r_frame_rate` to print for the ISO streams at these indices.
+    /// Encodes take the one in `streams`: FFmpeg encodes many of these files at
+    /// the rate that the video's own clock gives.
+    pub printed_rates: Vec<(usize, String)>,
     /// The format's tags.
     pub format_tags: Vec<(String, String)>,
     /// The file has metadata these tags leave out, such as a tag over the

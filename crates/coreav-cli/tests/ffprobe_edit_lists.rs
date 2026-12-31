@@ -442,7 +442,8 @@ fn edits_of_more_pictures_than_a_listing_holds_reorder_as_the_pinned_ffmpeg_says
 }
 
 /// The first pictures are near a grid of 30 a second and the later ones near
-/// none, so the rate depends on how many come before the sound.
+/// none, so the rate depends on how many come before the sound or before a
+/// second video.
 #[test]
 fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
     let files = Fixtures::new("late-sound");
@@ -471,7 +472,7 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
     files.make("uneven.mp4", &uneven);
     let uneven = files.0.join("uneven.mp4");
     let uneven = uneven.to_str().unwrap();
-    let mut rates = Vec::new();
+    let (mut rates, mut seconds) = (Vec::new(), Vec::new());
     for (codec, starts) in [
         ("aac", &["0", "0.3", "0.8", "1.4", "3", "6"][..]),
         ("libmp3lame", &["1.4"]),
@@ -496,16 +497,28 @@ fn the_frame_rate_counts_the_pictures_before_a_late_sound() {
                     "stream=r_frame_rate",
                 ];
                 let (native, reference) = both(&shown, Some(&files.0.join(&name)), &[]);
-                let print = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
                 assert!(native.status.success(), "{name}: {native:?}");
-                assert_eq!(print(&native), print(&reference), "{name}");
-                rates.push(print(&native));
+                assert_eq!(native.stdout, reference.stdout, "{name}");
+                rates.push(native.stdout);
             }
         }
     }
-    rates.sort();
-    rates.dedup();
-    assert!(rates.len() > 1, "{rates:?}");
+    for start in ["0", "0.8", "1.4", "3"] {
+        let name = format!("video-{start}.mp4");
+        let second = ["-i", uneven, "-itsoffset", start, "-i", even];
+        let maps = ["-map", "0", "-map", "1", "-c", "copy", "-t", "8"];
+        files.make(&name, &[&second[..], &maps, &clock].concat());
+        let shown = ["-show_entries", "stream=r_frame_rate"];
+        let (native, reference) = both(&shown, Some(&files.0.join(&name)), &[]);
+        assert!(native.status.success(), "{name}: {native:?}");
+        assert_eq!(native.stdout, reference.stdout, "{name}");
+        seconds.push(native.stdout);
+    }
+    for rates in [&mut rates, &mut seconds] {
+        rates.sort();
+        rates.dedup();
+        assert!(rates.len() > 1, "{rates:?}");
+    }
 
     // A picture too large to read, which only the rate reaches, ends the
     // estimate and fails nothing.

@@ -5472,6 +5472,7 @@ mod tests {
             iso_format_output: None,
             copy_timing: None,
             printed: None,
+            printed_rates: Vec::new(),
             streams: vec![
                 stream(StreamKind::Video, vec![]),
                 stream(
@@ -5539,6 +5540,7 @@ mod tests {
             iso_format_output: None,
             copy_timing: None,
             printed: None,
+            printed_rates: Vec::new(),
             streams: vec![
                 Stream {
                     kind: StreamKind::Video,

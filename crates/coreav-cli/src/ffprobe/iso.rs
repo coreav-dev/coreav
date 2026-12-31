@@ -303,9 +303,9 @@ fn pcm_packet(
 const FORMAT_NAME: &str = "mov,mp4,m4a,3gp,3g2,mj2";
 const FORMAT_LONG_NAME: &str = "QuickTime / MOV";
 
-/// The most packets of a video that are read to count those before the sound,
-/// 4.75 seconds at 240 frames a second.
-const BEFORE_SOUND: usize = 1_140;
+/// The most packets of a video that are read to count those before the start of
+/// the last track, 4.75 seconds at 240 frames a second.
+const BEFORE_LAST: usize = 1_140;
 
 /// How many packets of each track are read for its start time: enough for
 /// any reordering depth a stream declares.
@@ -422,16 +422,14 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
     let limits = Limits::default();
     let movie = coreav_isobmff::probe(&mut *source, &limits, &Allowlist::listing())
         .map_err(Failure::library)?;
-    let mut sound = None;
     movie
         .tracks
         .iter()
         .filter(|track| track.kind == TrackKind::Video)
         .map(|track| {
-            let mut head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
-            read_before_sound(&movie, track, &mut head, &mut sound, source, &limits);
+            let head = head(&movie, track, &mut *source, &limits).map_err(Failure::library)?;
             let info = video_info(track, &head, &mut *source).unwrap_or_default();
-            let (real, _) = video_rates(&movie, track, &head, &info);
+            let (real, _) = video_rates(&movie, track, &head, &info, &[]);
             Ok((track.stream_index, real))
         })
         .collect()
@@ -499,7 +497,7 @@ pub(super) fn probe<S: Source>(
     let mut copy_starts = Vec::new();
     let mut shown_starts = Vec::new();
     let mut first_starts = Vec::new();
-    let mut sound = None;
+    let mut last = None;
     for (i, original) in movie.tracks.iter().enumerate() {
         // A protected entry is described by the format it wraps, as
         // `ffprobe` reports it.
@@ -539,7 +537,7 @@ pub(super) fn probe<S: Source>(
                 .is_some_and(coreav_isobmff::aac_has_explicit_no_sbr);
         }
         let mut head = head(movie, track, &mut *source, limits).map_err(Failure::library)?;
-        read_before_sound(movie, track, &mut head, &mut sound, source, limits);
+        let before = times_before_last(movie, track, &head, &mut last, source, limits);
         let skip = if track.kind != TrackKind::Audio {
             0
         } else if let Some(first) = head.first_pts.filter(|p| *p < 0) {
@@ -701,6 +699,10 @@ pub(super) fn probe<S: Source>(
         }
         let frame_bit_rate = eac3_frame_bit_rate(track, &audio_header);
         let described = undecoded.as_ref().unwrap_or(track);
+        let printed = info
+            .as_ref()
+            .filter(|_| !before.is_empty())
+            .map(|info| video_rates(movie, described, &head, info, &before).0);
         let mut stream = stream(movie, described, &head, info, frame_bit_rate);
         if track.kind == TrackKind::Video {
             let get =
@@ -714,6 +716,7 @@ pub(super) fn probe<S: Source>(
                 };
             let real = get("r_frame_rate");
             summary_complete &= real.is_some()
+                && printed.as_deref().or(real) == real
                 && real == get("avg_frame_rate")
                 && !matches!(real, Some("0/0" | "1/0"));
         }
@@ -750,6 +753,9 @@ pub(super) fn probe<S: Source>(
             && head.decode_times.len() < RATE_SKIP_FROM
         {
             report.guessed_rates.push(report.streams.len());
+        }
+        if let Some(rate) = printed {
+            report.printed_rates.push((report.streams.len(), rate));
         }
         report.streams.push(stream);
     }
@@ -1355,10 +1361,6 @@ pub(super) struct Head {
     first_pts: Option<i64>,
     /// The decode times of the first packets, in ticks.
     decode_times: Vec<i64>,
-    /// Those of the packets that `ffprobe` reads before it has a packet of
-    /// every sound track, where they can decide the rate
-    /// ([`read_before_sound`]).
-    before_sound: Vec<i64>,
     first_duration: Option<u32>,
     /// One of the first packets has a negative composition offset.
     moved: bool,
@@ -1434,14 +1436,17 @@ fn start_lost<S: Source>(
 /// stored.
 type Due = (i128, u64);
 
-/// The first packet of the sound track that comes last beside a video. A movie
-/// with fragments is read otherwise ([`fragment_rate_times`]).
-fn last_sound<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Option<Due> {
+/// The first packet of the video or sound track that comes last. A movie with
+/// fragments is read otherwise ([`fragment_rate_times`]).
+fn last_start<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Option<Due> {
     let mut last = None;
     if movie.has_fragments() {
         return last;
     }
-    for track in movie.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+    for track in &movie.tracks {
+        if !matches!(track.kind, TrackKind::Video | TrackKind::Audio) {
+            continue;
+        }
         let mut budget = Budget::new(limits);
         let packets = movie.packets(track.index, &mut *source, limits, &mut budget);
         let Some(Ok(packet)) = packets.ok().and_then(|mut packets| packets.next()) else {
@@ -1455,43 +1460,47 @@ fn last_sound<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Opti
     last
 }
 
-/// Fills [`Head::before_sound`] of a video whose first packets are not evenly
-/// spaced: evenly spaced ones give the rate alone ([`real_rate`]). `sound` is
-/// what [`last_sound`] gave for an earlier track of the same movie. An error
-/// ends the reading and no more: these packets only serve the printed rate.
-fn read_before_sound<S: Source>(
+/// The decode times of the packets of a video that `ffprobe` reads before it
+/// has one of every video and sound track, where they can decide the rate:
+/// evenly spaced packets, as the first ones in `head` can be, give it alone
+/// ([`real_rate`]). `last` is what [`last_start`] gave for an earlier track of
+/// the same movie. An error ends the reading and no more, because these packets
+/// only serve the printed rate.
+fn times_before_last<S: Source>(
     movie: &Movie,
     track: &Track,
-    head: &mut Head,
-    sound: &mut Option<Option<Due>>,
+    head: &Head,
+    last: &mut Option<Option<Due>>,
     source: &mut S,
     limits: &Limits,
-) {
+) -> Vec<i64> {
+    let mut times = Vec::new();
     let mut gaps = head.decode_times.windows(2).map(|w| match w {
         [a, b] => b.checked_sub(*a),
         _ => None,
     });
     let first = gaps.next();
     if track.kind != TrackKind::Video || gaps.all(|gap| Some(gap) == first) {
-        return;
+        return times;
     }
-    let Some(sound) = *sound.get_or_insert_with(|| last_sound(movie, &mut *source, limits)) else {
-        return;
+    let Some(last) = *last.get_or_insert_with(|| last_start(movie, &mut *source, limits)) else {
+        return times;
     };
     let mut budget = Budget::new(limits);
     let Ok(packets) = movie.packets(track.index, &mut *source, limits, &mut budget) else {
-        return;
+        return times;
     };
-    for packet in packets.take(BEFORE_SOUND).map_while(Result::ok) {
-        let from = head.before_sound.first().copied().unwrap_or(packet.dts);
+    for packet in packets.take(BEFORE_LAST).map_while(Result::ok) {
+        let from = times.first().copied().unwrap_or(packet.dts);
         let early =
             i128::from(packet.dts.saturating_sub(from)) * 4 < i128::from(track.timescale) * 19;
         let due = (listed_micros(Some(track), &packet, 0), packet.offset);
-        if !early || !listed_first(due, sound) {
+        if !early || !listed_first(due, last) {
             break;
         }
-        head.before_sound.push(packet.dts);
+        times.push(packet.dts);
     }
+    times
 }
 
 pub(super) fn head<S: Source>(
@@ -1545,7 +1554,6 @@ pub(super) fn head<S: Source>(
         first_duration: packets.first().map(|p| p.duration),
         moved: packets.iter().any(|p| p.cts < p.dts),
         decode_times,
-        before_sound: Vec::new(),
         first_pts: packets
             .first()
             .and_then(|p| p.pts)
@@ -2352,7 +2360,7 @@ pub(super) fn stream(
     let duration_ts = stream_duration(movie, track);
     let timescale = i64::from(track.timescale.max(1));
     if video {
-        let (real, avg) = video_rates(movie, track, head, &info);
+        let (real, avg) = video_rates(movie, track, head, &info, &[]);
         e.push(("r_frame_rate", s(real)));
         e.push(("avg_frame_rate", s(avg)));
     } else {
@@ -2775,11 +2783,13 @@ fn fragment_rate_times(timescale: u32) -> usize {
 const STEP_RATES: u64 = 500;
 
 /// The real and average rates shared by full reports and rate-only probing.
+/// `before` is what [`times_before_last`] gives for the printed rate.
 pub(super) fn video_rates(
     movie: &Movie,
     track: &Track,
     head: &Head,
     info: &VideoInfo,
+    before: &[i64],
 ) -> (String, String) {
     let frames = u64::from(track.sample_count).saturating_add(track.fragment_samples);
     let avg = Some(track.sample_duration)
@@ -2823,8 +2833,7 @@ pub(super) fn video_rates(
             None
         };
         let times = read.unwrap_or(&head.decode_times);
-        real_rate(times, track.timescale, tick, &head.before_sound)
-            .unwrap_or_else(|| "0/0".to_owned())
+        real_rate(times, track.timescale, tick, before).unwrap_or_else(|| "0/0".to_owned())
     };
     (real, avg)
 }
@@ -2846,14 +2855,14 @@ pub(super) fn video_rates(
 /// reports `12800/1`).
 ///
 /// Where [`RATE_TIMES`] fit no standard rate, `ffprobe` tries the packets it
-/// has read, and it reads on until it has a packet of every sound track:
-/// `before_sound` of this one. On made clips it took packets up to 4.68
+/// has read, and it reads on until it has a packet of every video and sound
+/// track: `before` of this one. On made clips it took packets up to 4.68
 /// seconds after the first and none from 4.82 on.
 fn real_rate(
     times: &[i64],
     timescale: u32,
     tick: Option<(u64, u64)>,
-    before_sound: &[i64],
+    before: &[i64],
 ) -> Option<String> {
     let window = if times.len() >= RATE_SKIP_FROM {
         times
@@ -2883,8 +2892,8 @@ fn real_rate(
             let usual = times
                 .get(..super::mkv::rate_window(times, tb))
                 .unwrap_or(times);
-            estimate(if before_sound.len() > usual.len() {
-                before_sound
+            estimate(if before.len() > usual.len() {
+                before
             } else {
                 usual
             })?

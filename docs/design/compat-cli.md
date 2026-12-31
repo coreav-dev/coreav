@@ -2113,9 +2113,11 @@ stream oracle checks. The other fields include:
   the stream's own timing states plays no part (taking it where there is
   one agreed less often on the development set), unless no standard rate
   fits: then it is the rate of an H.264 or H.265 stream's own clock, else
-  of the timescale. Where the sound starts late or is stored late, more than
-  21 packets of the video come before it, and the estimate takes those of the
-  first 4.75 seconds. In a fragmented movie the estimate takes the first 20
+  of the timescale. Where a sound or another video starts late or is stored
+  late, more than 21 packets of the video come before it, and the estimate
+  takes those of the first 4.75 seconds. Encodes keep the estimate from the
+  first 21, because FFmpeg encodes many of these files at the rate of the
+  video's own clock. In a fragmented movie the estimate takes the first 20
   packets, or 40 in a time base coarser than 1/2,000 s.
 - `avg_frame_rate`: frames over the decode durations of every sample, in
   lowest terms.
