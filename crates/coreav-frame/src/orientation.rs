@@ -4,7 +4,7 @@ use crate::{Chroma, Picture, Plane};
 
 /// Which way up decoded pictures are shown: one of the eight combinations of
 /// quarter turns and mirrors.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Orientation {
     /// Rows become columns, before the two mirrors below.
     transposed: bool,
@@ -37,6 +37,16 @@ impl Orientation {
             transposed: turns % 2 == 1,
             mirrored: turns == 1 || turns == 2,
             flipped: turns >= 2,
+        }
+    }
+
+    /// Whether the columns and the rows of a picture run backwards once it is
+    /// shown this way.
+    pub(crate) const fn reverses(self) -> (bool, bool) {
+        if self.transposed {
+            (self.flipped, self.mirrored)
+        } else {
+            (self.mirrored, self.flipped)
         }
     }
 

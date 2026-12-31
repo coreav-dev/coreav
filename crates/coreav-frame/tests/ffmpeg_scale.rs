@@ -311,7 +311,7 @@ fn rgb_pictures_match_ffmpeg_scale() {
         return;
     };
     let color = ColorInfo::default();
-    let chroma = ChromaUpsampling::FfmpegScaled;
+    let chroma = ChromaUpsampling::FfmpegCompatible;
     for name in ["yuv420p", "yuv422p", "yuv444p"] {
         for (w, h, ow, oh) in [
             (352, 288, 176, 144),

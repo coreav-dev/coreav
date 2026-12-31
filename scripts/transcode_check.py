@@ -60,9 +60,12 @@ Then, for each arm's output (and the baseline's, for information):
   that fail and arms that succeed alike.
 - With --compat, the output of a command with `-fps_mode passthrough` counts
   from the start of the source file, as `ffprobe` gives it for the source: B3
-  expects every audio timestamp at the remux's less exactly that start, and B2
-  the first video frame at the tick of the output nearest to its source time
-  less that start. A source that starts before 0 keeps its times.
+  expects every audio timestamp earlier than the remux's by one amount, the
+  start as the clocks of the source and the output hold it (moved_starts), and
+  B2 the first video frame at its source time less that start, as the movie
+  clock and the time base of the output hold it (compare_first_frame; an MP4
+  source's edit list gives its time exactly). A source that starts before 0
+  keeps its times.
 - With --compat, a source whose video starts after 0 also counts from the start
   of the file in every other command, and its frames get the numbers that
   FFmpeg gives them at the source's `r_frame_rate`: B2 expects the first video
@@ -135,6 +138,7 @@ import collections
 import concurrent.futures
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
@@ -143,6 +147,7 @@ import re
 import shlex
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tarfile
@@ -157,6 +162,7 @@ sys.path.insert(0, str(HERE))
 import test_oracle
 from oracle_audio import INPUT_ARGS as AUDIO_DECODE_INPUT
 import composed_audio
+import track_boxes
 
 ROOT = HERE.parent
 MANIFEST = ROOT / 'corpus' / 'v1' / 'manifest.json'
@@ -447,9 +453,29 @@ def compare_offset(src_video, src_audio, out_video, out_audio):
     return {'ok': abs(d) <= AV_OFFSET, 'difference': fstr(d), 'difference_seconds': float(d)}
 
 
-def compare_audio(src, out, remux, start=Fraction(0)):
+def nearest(time, tick):
+    """The multiples of `tick` that no other is nearer to `time` than: one, or two when it lies halfway."""
+    below = math.floor(time / tick) * tick
+    return [t for t in (below, below + tick) if 2 * abs(time - t) <= tick]
+
+
+def moved_starts(sound, start, out_tb, cut):
+    """Where the first packet of a copied sound stream may be in an output that counts from `start`. `sound` is the
+    stream's (time base, start) in the source and `cut` the time of the samples before that start, which
+    `coreav remux` states exactly. The output plays from the first packet, or from the stream's start where that packet
+    is before 0. The source's clock holds the distance to `start`, and the output's clock what the source's holds: a
+    clock of milliseconds has no tick at 21026/44100 s."""
+    plays_first_packet = sound[1] - cut > start
+    distance = sound[1] - start - (cut if plays_first_packet else 0)
+    return [t - (0 if plays_first_packet else cut)
+            for held in nearest(distance, Fraction(str(sound[0]))) for t in nearest(held, Fraction(str(out_tb)))]
+
+
+def compare_audio(src, out, remux, start=Fraction(0), sound=None, remux_start=None):
     """B3 for one stream: each argument is (time base, packets). Count and data against the source; pts, dts and
-    duration as exact rationals against `coreav remux`'s same stream, whose pts and dts count from `start`."""
+    duration as exact rationals against `coreav remux`'s same stream. An output that counts from a `start` after 0
+    has every pts and dts earlier by one amount, which puts its first packet where `moved_starts` says. `sound` is
+    the stream's (time base, start) in the source, and `remux_start` its start in the remux."""
     (_, sp), (otb, op) = src, out
     res = {'source_packets': len(sp), 'output_packets': len(op)}
     if len(sp) != len(op):
@@ -465,41 +491,64 @@ def compare_audio(src, out, remux, start=Fraction(0)):
     rtb, rp = remux
     if len(rp) != len(op):
         return dict(res, ok=False, reason='packet count differs from coreav remux', remux_packets=len(rp))
+    moved = Fraction(0)
+    if start and op:
+        first, remux_first = rational(op[0].get('pts'), otb), rational(rp[0].get('pts'), rtb)
+        if None in (first, remux_first, remux_start, sound[1]):
+            return dict(res, ok=False, reason='a first time is missing')
+        starts = moved_starts(sound, start, otb, remux_start - remux_first)
+        if first not in starts:
+            return dict(res, ok=False, reason='the sound is not moved by the start of the source', packet=0,
+                        output=fstr(first), expected=[fstr(t) for t in starts])
+        moved = first - remux_first
     for i, (a, b) in enumerate(zip(op, rp)):
         for key in ('pts', 'dts', 'duration'):
             expected = rational(b.get(key), rtb)
             if expected is not None and key != 'duration':
-                expected -= start
+                expected += moved
             if rational(a.get(key), otb) != expected:
                 return dict(res, ok=False, reason=f'{key} differs from coreav remux', packet=i,
                             output=fstr(rational(a.get(key), otb)), remux=fstr(rational(b.get(key), rtb)))
     return dict(res, ok=True)
 
 
-def compare_first_frame(src_tb, src, out_tb, out, start):
-    """The first video frame of an output that counts from `start`: at the tick of its time base nearest to the
-    source's time less that start."""
-    return compare_first(src_tb, src, out_tb, out, start, Fraction(str(out_tb)))
-
-
-def compare_first(src_tb, src, out_tb, out, start, step):
-    """The first video frame of an output that counts from `start`: at the multiple of `step` nearest to the
-    source's time less that start, a half up."""
+def compare_first_number(src_tb, src, out_tb, out, start, frame):
+    """The first video frame of an output that counts from `start` in frames of the length `frame`: at the whole
+    number of them nearest to the source's time less that start, a half up."""
     source, output = first_time(src_tb, src), first_time(out_tb, out)
-    if source is None or output is None or start is None or not step:
-        return {'ok': False, 'reason': 'a first time, or the start of the source, is missing'}
-    expected = math.floor((source - start) / step + Fraction(1, 2)) * step
-    res = {'ok': output == expected, 'output': fstr(output), 'expected': fstr(expected)}
+    if None in (source, output, start, frame):
+        return {'ok': False, 'reason': 'a first time, the start of the source or its frame rate is missing'}
+    expected = math.floor((source - start) / frame + Fraction(1, 2)) * frame
+    res = {'ok': output == expected, 'output': fstr(output), 'expected': [fstr(expected)]}
+    return res if res['ok'] else dict(res, reason='the first frame does not have the number that ffmpeg gives it')
+
+
+def stated_delay(path, index):
+    """The delay that the edit list of stream `index` of an MP4 file states, its empty edits at the start, and one
+    tick of the movie clock that counts them (ISO/IEC 14496-12 8.6.6). (0, None) for another file."""
+    try:
+        movie = track_boxes.read_movie(path)
+        tick = Fraction(1, movie['movie_timescale'])
+        edits = movie['tracks'][index]['edits'] or []
+        return tick * sum(duration for duration, _, _ in itertools.takewhile(lambda edit: edit[1] == -1, edits)), tick
+    except (track_boxes.Unreadable, OSError, struct.error, IndexError, ValueError, ZeroDivisionError):
+        return Fraction(0), None
+
+
+def compare_first_frame(src_tb, src, out_tb, out, start, clock, delay=Fraction(0)):
+    """The first video frame of an output that counts from `start`: the source's time less that start, on the output's
+    clocks. `clock` is one tick of the clock that holds it: the movie clock where an empty edit delays the stream,
+    else the stream's own time base. The frame is at the nearest tick of that time base. `delay` is the source
+    stream's own delay: `ffprobe` prints the frame's time with it on the stream's clock, and the writer counts from
+    the time that the edit list states."""
+    source, output = first_time(src_tb, src), first_time(out_tb, out)
+    if None in (source, output, start, clock):
+        return {'ok': False, 'reason': 'a first time, the start of the source or the movie clock is missing'}
+    expected = [t for printed in nearest(delay, Fraction(str(src_tb)))
+                for held in nearest(source - printed + delay - start, clock)
+                for t in nearest(held, Fraction(str(out_tb)))]
+    res = {'ok': output in expected, 'output': fstr(output), 'expected': [fstr(t) for t in expected]}
     return res if res['ok'] else dict(res, reason='the first frame is not moved by the start of the source')
-
-
-def exact_start(printed, starts):
-    """The start of a file as an exact Fraction: `ffprobe` prints it in microseconds, and it is the first of the
-    streams' exact `starts` that lies within one of them. None when no stream does."""
-    if printed in (None, 'N/A', ''):
-        return None
-    near = [s for s in starts if s is not None and abs(s - Fraction(printed)) < Fraction(1, 10 ** 6)]
-    return min(near, default=None)
 
 
 def first_time(tb, values):
@@ -665,6 +714,17 @@ def baseline_layout(audio):
     return {'video': 0, 'audio': list(range(1, 1 + len(audio))), 'videos': 1, 'streams': 1 + len(audio)}
 
 
+def printed_starts(ffprobe, path):
+    """The start of a file as `ffprobe` prints it, and each stream's (time base, start)."""
+    r, d = jrun([ffprobe, '-v', 'error', '-show_entries', 'format=start_time:stream=index,time_base,start_pts',
+                 '-of', 'json', path])
+    if d is None or r.returncode != 0:
+        return None, {}
+    return (d.get('format') or {}).get('start_time'), {
+        s['index']: (s.get('time_base'), rational(s.get('start_pts'), s.get('time_base')))
+        for s in d.get('streams', [])}
+
+
 class Source:
     """The source facts every output is compared with, read once per input.
     `kinds` are the stream kinds of `coreav remux IN` whose packets are read."""
@@ -677,6 +737,7 @@ class Source:
         self._frames, self._audio, self._remux = {}, {}, None
         self.remux_streams = None
         self.remux_audio = None
+        self.remux_starts = {}
 
     def video_frames(self, index):
         if index not in self._frames:
@@ -688,16 +749,14 @@ class Source:
             self._audio[index] = packets(self.args.ffprobe, self.path, str(index), data_hash=True)
         return self._audio[index]
 
-    def start(self):
-        """Where an output with `-fps_mode passthrough` counts from: the start of the file, or 0 when that is before
-        0 (docs/design/transcode.md, "Passthrough"). None when it is not known."""
-        r, d = jrun([self.args.ffprobe, '-v', 'error', '-show_entries', 'format=start_time:stream=time_base,start_pts',
-                     '-of', 'json', self.path])
-        if d is None or r.returncode != 0:
-            return None
-        start = exact_start((d.get('format') or {}).get('start_time'),
-                            [rational(s.get('start_pts'), s.get('time_base')) for s in d.get('streams', [])])
-        return None if start is None else max(start, Fraction(0))
+    def starts(self):
+        """Where an output with `-fps_mode passthrough` counts from, and each stream's (time base, start): the start
+        that `ffprobe` prints for the file, in microseconds, or 0 when that is before 0 (docs/design/transcode.md,
+        "Passthrough"). None when it is not known."""
+        printed, streams = printed_starts(self.args.ffprobe, self.path)
+        if printed in (None, 'N/A', ''):
+            return None, {}
+        return max(Fraction(printed), Fraction(0)), streams
 
     def frame_length(self, index):
         """The time between two numbers that FFmpeg gives the frames of a video stream: 1 / `r_frame_rate`."""
@@ -741,7 +800,7 @@ class Source:
                     if r.returncode == 0 and summary:
                         for i, s in enumerate(summary.get('streams', [])):
                             if s.get('kind') in self.kinds:
-                                self._remux[s['stream_index']] = packets(self.args.ffprobe, out, str(i))
+                                self._keep(s['stream_index'], out, i)
                     elif not carried_none(error_of(r)):
                         self._remux = f'coreav remux --streams {a} failed: {json.dumps(error_of(r))[:300]}'
                         break
@@ -753,11 +812,16 @@ class Source:
                 self._remux = {}
                 for i, s in enumerate(summary.get('streams', [])):
                     if s.get('kind') in self.kinds:
-                        self._remux[s['stream_index']] = packets(self.args.ffprobe, out, str(i))
+                        self._keep(s['stream_index'], out, i)
                 self.remux_audio = sorted(self._remux)
             if out.exists():
                 out.unlink()
         return self._remux
+
+    def _keep(self, index, out, i):
+        """Stream `index` of the source, which is stream `i` of the remux `out`: its packets and its start."""
+        self._remux[index] = packets(self.args.ffprobe, out, str(i))
+        self.remux_starts[index] = printed_starts(self.args.ffprobe, out)[1].get(i, (None, None))[1]
 
 
 # What `coreav remux` says when it does not copy an audio stream's codec to MP4 (coreav-isobmff-write's remux and
@@ -869,7 +933,7 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
     res = {'layout': layout}
     stb, sframes = src.video_frames(video_index)
     late = numbered and stb is not None and (first_time(stb, sframes) or 0) > 0
-    start = src.start() if passthrough or late else Fraction(0)
+    start, stream_starts = src.starts() if passthrough or late else (Fraction(0), {})
     vi = layout['video']
     # B1
     r = run([args.ffprobe, '-v', 'error', '-select_streams', str(vi), '-show_frames', out], stdout=subprocess.DEVNULL)
@@ -899,11 +963,15 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
         first = first_time(stb, sframes)
         moved = None
         if passthrough:
-            moved = compare_first_frame(stb, sframes, otb, oframes, start)
+            out_delay, clock = stated_delay(out, vi)
+            if clock and not out_delay:
+                clock = Fraction(str(otb))
+            moved = compare_first_frame(stb, sframes, otb, oframes, start, clock,
+                                        stated_delay(src.path, video_index)[0])
         elif late:
-            moved = compare_first(stb, sframes, otb, oframes, start, src.frame_length(video_index))
+            moved = compare_first_number(stb, sframes, otb, oframes, start, src.frame_length(video_index))
             if 'expected' in moved:
-                first = Fraction(moved['expected']) + start
+                first = Fraction(moved['expected'][0]) + start
         offsets = []
         for a, oa in zip(audio_indices, layout['audio']):
             satb, sap = src.audio(a)
@@ -932,7 +1000,8 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
                 per.append({'ok': False, 'reason': 'packets not read'})
                 continue
             rm = remux.get(a) if isinstance(remux, dict) else None
-            c = compare_audio(s, o, rm if rm and rm[0] is not None else None, start)
+            c = compare_audio(s, o, rm if rm and rm[0] is not None else None, start,
+                              stream_starts.get(a, (None, None)), src.remux_starts.get(a))
             if isinstance(remux, str):
                 c['remux_error'] = remux
             per.append(dict(c, stream_index=a))
