@@ -569,14 +569,12 @@ fn encode_and_copy(
             .replaced_texts
             .set(replaced + written.replaced_titles);
         let uncopied = !written.uncopied_metadata.is_empty()
-            && reports.first().is_some_and(|report| {
-                report.iso_tags_unread || super::audio::has_file_tags(report)
-            });
+            && reports.first().is_some_and(super::has_file_tags);
         let unread = reports
             .get(job.audio.input)
             .and_then(|report| report.iso_track_tags_unread.get(job.audio.stream));
         let incomplete = uncopied || unread.is_some_and(|unread| *unread);
-        super::warn_of_missing_tags(command, incomplete, left_out);
+        super::note_missing_tags(command, incomplete, left_out);
         Ok(super::with_uncopied(
             serde_json::Value::Null,
             &written.uncopied_metadata,

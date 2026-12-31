@@ -1126,6 +1126,7 @@ fn remux<S: Source, R: Source, W: Write>(
         .fold(not_listed.saturating_add(movie_more), |n, k| {
             n.saturating_add(k.gone_more)
         });
+    let metadata_too_large = retained.movie_too_large();
     let mut uncopied_metadata = retained.uncopied();
     uncopied_metadata.extend(file.more_tags.clone());
     drop(retained);
@@ -1290,6 +1291,7 @@ fn remux<S: Source, R: Source, W: Write>(
         dropped_boxes,
         dropped_boxes_not_listed: not_listed,
         uncopied_metadata,
+        metadata_too_large,
         replaced_titles,
         cleared,
         source_moov_first: file.moov_first,
@@ -1605,6 +1607,11 @@ impl Retained {
         movie
             .map(|(_, skipped)| skipped.header.offset..skipped.header.end())
             .collect()
+    }
+
+    /// Whether one of the movie's own boxes was left out for size.
+    pub(crate) fn movie_too_large(&self) -> bool {
+        self.too_large.iter().any(|(stream, _)| stream.is_none())
     }
 
     /// Whether no box was left out for size or cut.

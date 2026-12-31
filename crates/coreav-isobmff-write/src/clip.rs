@@ -229,6 +229,8 @@ pub(crate) struct Kept<'a> {
     pub(crate) movie: Vec<RawBox>,
     pub(crate) video: Named<'a>,
     pub(crate) audio: Named<'a>,
+    /// Whether a box of the movie is too large to keep.
+    pub(crate) too_large: bool,
 }
 
 impl<'a> Kept<'a> {
@@ -268,10 +270,12 @@ impl<'a> Kept<'a> {
                 },
             })
         };
+        let (video, audio) = (named(video)?, named(audio)?);
         Ok(Self {
             movie,
-            video: named(video)?,
-            audio: named(audio)?,
+            video,
+            audio,
+            too_large: retained.movie_too_large(),
         })
     }
 }
@@ -558,6 +562,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         bytes_written: head.data_start.saturating_add(head.data_bytes),
         left_out,
         boxes_left_out: video.description.other_boxes.clone(),
+        metadata_too_large: kept.too_large,
     })
 }
 
@@ -726,6 +731,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
         )?,
         bytes_written: data_start.saturating_add(data_bytes),
         left_out,
+        metadata_too_large: source_kept.too_large,
     })
 }
 

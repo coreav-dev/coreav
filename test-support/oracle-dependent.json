@@ -107,7 +107,8 @@
   "crates/coreav-cli/tests/ffmpeg_chapters.rs": [
     "chapters_change_neither_the_program_nor_the_media",
     "encodes_keep_the_chapters_as_the_pinned_ffmpeg_does",
-    "outputs_keep_the_tags_and_names_of_their_source"
+    "outputs_keep_the_tags_and_names_of_their_source",
+    "outputs_without_chapters_or_tags_past_the_limits_say_so"
   ],
   "crates/coreav-cli/tests/ffmpeg_concat.rs": [
     "concat_audio_gaps_are_refused_with_exact_pinned_fallback",

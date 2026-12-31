@@ -54,6 +54,7 @@ pub(super) fn run(
     if commands.iter().all(|command| command.errors) {
         crate::strict_safe::Reported::warn(commands.iter().map(|command| &command.reported));
     }
+    super::warn_of_what_lacks(&commands);
     super::warn_of_replaced_texts(&commands);
     Ok(serde_json::Value::Array(summaries))
 }

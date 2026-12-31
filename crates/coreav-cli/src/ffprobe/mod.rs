@@ -483,6 +483,9 @@ pub struct Report {
     /// An ISO file has tags of its own that MP4 output holds and that were not
     /// read, for their size.
     pub iso_tags_unread: bool,
+    /// A tag of any name in a box of the movie was not read, for its size. A copy
+    /// of the box would keep it.
+    pub iso_boxed_tags_unread: bool,
     /// The same for the name of each track.
     pub iso_track_tags_unread: Vec<bool>,
     /// A tag was read only because [`large_tags`] has room for it, and the

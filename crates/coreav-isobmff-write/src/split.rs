@@ -315,6 +315,7 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
         segments,
         left_out,
         boxes_left_out: video.description.other_boxes.clone(),
+        metadata_too_large: kept.too_large,
     })
 }
 

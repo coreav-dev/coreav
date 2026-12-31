@@ -409,6 +409,35 @@ impl ReplacedTexts {
     }
 }
 
+/// The warnings of what an output lacks. This is no part of what a command asks
+/// for, so any two are equal.
+#[derive(Clone, Debug, Default)]
+pub struct Lacks(Arc<Mutex<Vec<&'static str>>>);
+
+impl PartialEq for Lacks {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Lacks {}
+
+impl Lacks {
+    /// Keeps a warning to print after the command.
+    pub fn add(&self, warning: &'static str) {
+        self.lock().push(warning);
+    }
+
+    /// The warnings of every attempt.
+    pub fn get(&self) -> Vec<&'static str> {
+        self.lock().clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<&'static str>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// A command line `coreav ffmpeg` runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Command {
@@ -425,6 +454,8 @@ pub struct Command {
     pub reported: Reported,
     /// What the writer replaced while this ran.
     pub replaced_texts: ReplacedTexts,
+    /// What the output lacks of its source, for its size.
+    pub lacks: Lacks,
     /// The remaining input files, in command-line order.
     pub more_inputs: Vec<String>,
     /// `-f` before `-i`.
@@ -1343,6 +1374,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         #[cfg(feature = "thumbnail")]
         reported: Reported::default(),
         replaced_texts: ReplacedTexts::default(),
+        lacks: Lacks::default(),
         more_inputs,
         demuxer: None,
         input_seek: None,

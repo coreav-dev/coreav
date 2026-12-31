@@ -241,6 +241,7 @@ mod tests {
                 segments,
                 left_out: left_out_tracks,
                 boxes_left_out: boxes,
+                metadata_too_large: false,
             };
             let whole = document(&summary, &names);
             let mut out = Vec::new();

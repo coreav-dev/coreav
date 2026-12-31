@@ -183,18 +183,6 @@ pub(super) fn cut_handler_name(report: &Report, stream: &Stream) -> bool {
         })
 }
 
-/// Whether the file has other tags than those that every MP4 file states. In
-/// Matroska their names are in upper case.
-#[cfg(feature = "transcode")]
-pub(super) fn has_file_tags(report: &Report) -> bool {
-    report.format_tags.iter().any(|(key, _)| {
-        !matches!(
-            key.to_ascii_lowercase().as_str(),
-            "major_brand" | "minor_version" | "compatible_brands" | "encoder"
-        )
-    })
-}
-
 /// The `-b:a` of the command, in bits a second.
 #[cfg(feature = "transcode")]
 pub(super) fn bitrate(command: &Command) -> Result<Option<u32>, Refusal> {
@@ -426,7 +414,7 @@ pub(super) fn write(
             )
             .map(|replaced| command.replaced_texts.set(replaced))
             .map_err(crate::transcode::failure)?;
-        super::warn_of_missing_tags(command, incomplete, left_out);
+        super::note_missing_tags(command, incomplete, left_out);
         Ok(serde_json::Value::Null)
     };
     if pipe {

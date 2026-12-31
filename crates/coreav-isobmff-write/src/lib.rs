@@ -132,6 +132,8 @@ pub struct Summary {
     /// As [`RemuxSummary::uncopied_metadata`], and where the other boxes are
     /// that were left out with a cover picture to keep in them.
     pub uncopied_metadata: Vec<core::ops::Range<u64>>,
+    /// As [`RemuxSummary::metadata_too_large`].
+    pub metadata_too_large: bool,
 }
 
 /// Which video track a clip keeps.
@@ -239,6 +241,9 @@ pub struct AudioClipSummary {
     pub bytes_written: u64,
     /// Tracks of the source that are not in the clip.
     pub left_out: Vec<LeftOut>,
+    /// As [`RemuxSummary::metadata_too_large`], for what a part of the source
+    /// keeps.
+    pub metadata_too_large: bool,
 }
 
 /// What [`clip_mp4`] wrote. Times are exact, in seconds on the source's
@@ -267,6 +272,9 @@ pub struct ClipSummary {
     /// Child boxes of the video sample entry that the clip does not copy:
     /// all but the codec configuration, `pasp`, `clap`, `colr` and `btrt`.
     pub boxes_left_out: Vec<FourCc>,
+    /// As [`RemuxSummary::metadata_too_large`], for what a part of the source
+    /// keeps.
+    pub metadata_too_large: bool,
 }
 
 /// What [`remux_mp4`] does with a stream it cannot copy.
@@ -687,6 +695,10 @@ pub struct RemuxSummary {
     /// Where the movie's `udta` and `meta` boxes that are too large to copy
     /// are in the source, with every cover picture in them.
     pub uncopied_metadata: Vec<core::ops::Range<u64>>,
+    /// Whether one of those boxes is larger than what
+    /// [`Limits::max_retained_bytes`](coreav_isobmff::Limits::max_retained_bytes)
+    /// leaves. Not set for a box that is left out because there are too many.
+    pub metadata_too_large: bool,
     /// How many of the chapter titles in the output are [`Chapter::replaced`].
     pub replaced_titles: usize,
     /// Header fields that sanitization cleared, in source order.
@@ -756,6 +768,9 @@ pub struct SplitSummary {
     pub left_out: Vec<LeftOut>,
     /// Child boxes of the video sample entry that are not copied.
     pub boxes_left_out: Vec<FourCc>,
+    /// As [`RemuxSummary::metadata_too_large`], for what a part of the source
+    /// keeps.
+    pub metadata_too_large: bool,
 }
 
 /// Which audio [`join_mp4`] keeps.

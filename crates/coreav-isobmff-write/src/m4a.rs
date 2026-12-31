@@ -309,6 +309,7 @@ fn extract<S: Source, W: Write>(
         timescale: track.timescale,
         duration: tables.duration / u64::from(scale),
         uncopied_metadata: described.uncopied,
+        metadata_too_large: described.too_large,
     })
 }
 
@@ -502,6 +503,7 @@ struct Described<'m> {
     handler_name: Option<&'m str>,
     covers: Covers,
     uncopied: Vec<Range<u64>>,
+    too_large: bool,
 }
 
 /// The source's `udta` and `meta` boxes of the movie and of `track`, as
@@ -586,6 +588,7 @@ fn described<'m, S: Source>(
         handler_name,
         covers,
         uncopied: gone,
+        too_large: retained.movie_too_large(),
     })
 }
 

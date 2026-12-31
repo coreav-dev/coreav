@@ -204,9 +204,8 @@ pub(super) fn write(
         }
         stop => stop,
     })?;
-    if command.warnings && report.tags_incomplete {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+    if report.tags_incomplete {
+        command.lacks.add(super::LEFT_OUT);
     }
     Ok(result)
 }

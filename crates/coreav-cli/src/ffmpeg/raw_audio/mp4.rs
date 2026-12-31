@@ -117,7 +117,7 @@ pub(super) fn write(
             )));
         }
         command.replaced_texts.set(tags.replaced_texts);
-        super::super::warn_of_missing_tags(command, plan.mp4_tags_unread, tags.left_out);
+        super::super::note_missing_tags(command, plan.mp4_tags_unread, tags.left_out);
         Ok(serde_json::Value::Null)
     })
     .map_err(Stop::Failed)
