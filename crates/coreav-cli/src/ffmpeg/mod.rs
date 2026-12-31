@@ -211,6 +211,8 @@ pub enum Job {
         chapters: Chapters,
         /// The input is Matroska or WebM.
         matroska: bool,
+        /// Its tags, read once the job is planned.
+        tags: Option<SourceTags>,
     },
     /// One AAC stream as M4A.
     ExtractAudio {
@@ -301,15 +303,16 @@ pub struct TranscodeJob {
     pub chapters: Chapters,
     /// FLV output, with these tags of the source.
     pub flv_tags: Option<Vec<(String, String)>>,
-    /// What Matroska output keeps of the source.
-    pub matroska_tags: Option<MatroskaTags>,
+    /// What Matroska output, or MP4 output of a Matroska source, keeps of the
+    /// source.
+    pub source_tags: Option<SourceTags>,
     /// With `-re`, how long `ffmpeg` takes to read the input.
     pub pace: Option<std::time::Duration>,
 }
 
-/// The source's tags, and what its streams are for, for an encode to Matroska.
+/// The source's tags, and what its streams are for.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MatroskaTags {
+pub struct SourceTags {
     /// The tags and uses.
     pub metadata: std::sync::Arc<SourceMetadata>,
     /// Whether the source has more tags than were read.
@@ -318,6 +321,9 @@ pub struct MatroskaTags {
 
 /// Printed when a Matroska output lacks tags or chapters of its source.
 const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
+
+/// Printed when an MP4 output lacks tags of its Matroska source for their size.
+const NO_TAGS: &str = "coreav ffmpeg: warning: some tags are not in the output: it holds up to 16 MiB of them, and no track names that are too long to be read back";
 
 /// Printed when a copy into MP4 or M4A has none of its source's chapters.
 const NO_CHAPTERS: &str = "coreav ffmpeg: warning: the chapters are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
@@ -629,10 +635,13 @@ fn run_command(
             ))
             .into());
         }
-        #[cfg(feature = "thumbnail")]
         Ok(summary) => {
-            if command.errors && command.stage == Stage::Alone {
-                crate::strict_safe::Reported::warn([&command.reported]);
+            if command.stage == Stage::Alone {
+                #[cfg(feature = "thumbnail")]
+                if command.errors {
+                    crate::strict_safe::Reported::warn([&command.reported]);
+                }
+                warn_of_replaced_texts([&command]);
             }
             return Ok(summary);
         }
@@ -1145,11 +1154,23 @@ fn write_planned(
     if (command.realtime || command.muxer == Muxer::Flv) && !matches!(job, Job::Transcode(_)) {
         return Err(Refusal::not_native("-re or FLV output without a video encode").into());
     }
-    if let Job::Transcode(job) = &mut job
-        && command.muxer.matroska().is_some()
-    {
+    let from_matroska = format_name(report) == Some("matroska,webm");
+    if let Some(tags) = match &mut job {
+        Job::Transcode(job) if command.muxer.matroska().is_some() => Some(&mut job.source_tags),
+        Job::Transcode(job)
+            if from_matroska && command.muxer == Muxer::Mp4 && !command.without_tags =>
+        {
+            Some(&mut job.source_tags)
+        }
+        Job::Remux {
+            matroska: true,
+            tags,
+            ..
+        } => Some(tags),
+        _ => None,
+    } {
         let tagged = long_tags.as_ref().unwrap_or(report);
-        job.matroska_tags = Some(MatroskaTags {
+        *tags = Some(SourceTags {
             metadata: std::sync::Arc::new(source_tags(tagged)),
             incomplete: tagged.tags_incomplete,
         });
@@ -1338,6 +1359,27 @@ fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
     }
 }
 
+/// Warns where an MP4 output of a Matroska source lacks tags for their size.
+fn warn_of_missing_tags(command: &Command, tags: Option<&SourceTags>, left_out: usize) {
+    if command.warnings && (left_out > 0 || tags.is_some_and(|tags| tags.incomplete)) {
+        let _ = writeln!(std::io::stderr(), "{NO_TAGS}");
+    }
+}
+
+/// Warns once for the outputs of a finished command, which share their source, of
+/// the texts whose bytes FFmpeg keeps and CoreAV replaces.
+fn warn_of_replaced_texts<'a>(outputs: impl IntoIterator<Item = &'a Command>) {
+    let shown = outputs.into_iter().filter(|command| command.warnings);
+    let count = shown.map(|command| command.replaced_texts.get()).max();
+    if let Some(count) = count.filter(|count| *count > 0) {
+        let texts = if count == 1 { "text has" } else { "texts have" };
+        let _ = writeln!(
+            std::io::stderr(),
+            "coreav ffmpeg: warning: {count} {texts} the character U+FFFD in the output, in place of bytes that are not UTF-8"
+        );
+    }
+}
+
 fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
     if let Some(warning) = missing.filter(|_| command.warnings) {
         let _ = writeln!(std::io::stderr(), "{warning}");
@@ -1348,6 +1390,13 @@ fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
 /// output is in a container whose writer takes tags of any size.
 fn needs_large_tags(command: &Command, probed: &Result<Report, Failure>) -> bool {
     let muxer = command.muxer;
+    if muxer == Muxer::Mp4 {
+        return probed.as_ref().is_ok_and(|report| {
+            report.tags_incomplete
+                && !command.without_tags
+                && format_name(report) == Some("matroska,webm")
+        });
+    }
     if !(muxer == Muxer::Mp3 || muxer.ogg() || muxer.matroska().is_some()) {
         return false;
     }
@@ -2587,6 +2636,7 @@ pub fn plan(
         },
         streams: tracks,
         matroska,
+        tags: None,
     })
 }
 
@@ -3033,7 +3083,7 @@ fn transcode_job(
         left_out_covers: left_out_covers(report, &selected),
         chapters,
         flv_tags,
-        matroska_tags: None,
+        source_tags: None,
         pace: None,
     }))
 }
@@ -4140,6 +4190,7 @@ fn plan_inputs(command: &Command, reports: &[Report]) -> Result<Job, Refusal> {
             chapters,
             streams: first_streams,
             matroska: false,
+            tags: None,
             origin: Some(copy_origin(first)).filter(|start| start.num != 0),
         });
     }
@@ -4571,6 +4622,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 out,
             )
             .map(|summary| {
+                command.replaced_texts.set(summary.replaced_texts);
                 if command.warnings && (*incomplete || summary.left_out > 0) {
                     let _ = writeln!(std::io::stderr(), "{LEFT_OUT}");
                 }
@@ -4585,6 +4637,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             chapters,
             matroska: false,
             origin,
+            tags: _,
         } => {
             let options = RemuxOptions {
                 interleave_packets: true,
@@ -4609,6 +4662,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             streams,
             chapters,
             matroska: true,
+            tags,
             ..
         } => {
             let options = MatroskaRemuxOptions {
@@ -4618,6 +4672,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 chapters: chapters.clone(),
                 ffmpeg_brands: true,
                 enable_default_tracks: true,
+                metadata: tags.as_ref().map(|tags| tags.metadata.clone()),
             };
             coreav_isobmff_write::remux_matroska_compatible(
                 coreav_mkv::BufferedSource::new(
@@ -4630,7 +4685,11 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 out,
             )
             .map_err(WriteFailure::from)
-            .map(|summary| crate::remux::matroska_document(&summary))
+            .map(|summary| {
+                warn_of_missing_tags(command, tags.as_ref(), summary.left_out_tags);
+                command.replaced_texts.set(summary.replaced_texts);
+                crate::remux::matroska_document(&summary)
+            })
         }
         Job::ExtractAudio {
             stream,

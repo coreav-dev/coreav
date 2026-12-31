@@ -1325,9 +1325,10 @@ MP3 files, WAV, raw PCM and AVI join the packets, as FFmpeg does.
 The readers hold one box or element of at most 1 MiB, and skip a longer tag.
 An encode of audio alone to Ogg, MP3, WebM or Matroska reads the source again
 with `max_large_tag_bytes` at 16 MiB when a tag was left out, or when a
-Matroska title made the first read fail. A copy to WebM or Matroska and a video
-encode to Matroska do so for a tag, not for a title, which stays refused over
-1 MiB. Every other output plans without the long tags: it could not keep them,
+Matroska title made the first read fail. A copy to WebM or Matroska, a video
+encode to Matroska, and a copy or a video encode of a Matroska source to MP4 do
+so for a tag, not for a title, which stays refused over 1 MiB. Every other
+output plans without the long tags: it could not keep them,
 and would refuse the command for them.
 `coreav ffprobe` reads the sections it prints with this limit: see "Long tags" in
 [compat-cli.md](compat-cli.md).

@@ -178,7 +178,10 @@ pub(super) fn write(
     let result = output::to_file(path, placement, |out| {
         let source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         ffv1::transcode(source, &options, &backends.list(), path, out)
-            .map(|s| serde_json::json!({"frames": s.frames, "bytes_written": s.bytes_written}))
+            .map(|s| {
+                command.replaced_texts.set(s.replaced_texts);
+                serde_json::json!({"frames": s.frames, "bytes_written": s.bytes_written})
+            })
             .map_err(|error| {
                 let kind = error.kind();
                 let failure = match error {

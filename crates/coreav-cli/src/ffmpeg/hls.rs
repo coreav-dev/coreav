@@ -51,6 +51,7 @@ pub(super) fn run(
                 overwrite: Overwrite::No,
                 // The HLS output's own run prints them.
                 errors: false,
+                without_tags: true,
                 encoding: Encoding {
                     exact_rate: true,
                     ..command.encoding.clone()

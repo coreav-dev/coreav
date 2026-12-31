@@ -600,6 +600,7 @@ fn remux_document<S: Source, W: Write>(
             chapters: coreav_isobmff_write::Chapters::default(),
             ffmpeg_brands: false,
             enable_default_tracks: false,
+            metadata: None,
         };
         let summary = remux_matroska(
             source,

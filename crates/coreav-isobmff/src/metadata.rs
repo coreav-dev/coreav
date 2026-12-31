@@ -30,7 +30,7 @@
 //! probe's bounds and read from memory.
 
 use crate::header::{BoxHeader, read_header};
-use crate::{Error, FourCc, Limits, SliceSource, Source};
+use crate::{Error, FourCc, Limits, MAX_HANDLER_NAME, SliceSource, Source};
 
 /// Box headers read at most, across the whole walk.
 pub const MAX_METADATA_BOXES: u32 = 100_000;
@@ -154,7 +154,7 @@ pub struct TrackMetadata {
     /// The handler box's `pre_defined` field: the QuickTime component type
     /// (`mhlr`), 0 in ISO base media.
     pub handler_component: Option<FourCc>,
-    /// The handler box's name field as stored (at most 256 bytes).
+    /// The handler box's name field as stored (at most [`MAX_HANDLER_NAME`] bytes).
     pub handler_name: Vec<u8>,
     /// The track references (`tref`), in order.
     pub references: Vec<TrackReference>,
@@ -711,7 +711,7 @@ impl<S: Source> Reader<'_, S> {
                     }
                 }
                 b"hdlr" if track.handler.is_none() => {
-                    if let Some(head) = self.head(&child, 24 + 256)? {
+                    if let Some(head) = self.head(&child, 24 + MAX_HANDLER_NAME as u64)? {
                         track.handler_component = fourcc(&head, 4);
                         track.handler = fourcc(&head, 8);
                         track.handler_name = head.get(24..).unwrap_or_default().to_vec();

@@ -100,7 +100,8 @@ impl EncodedAudio {
     /// Writes this checked Opus stream alone as Matroska or WebM, with the
     /// source's stream and file tags. The stream's `language` tag, in
     /// any case, must be three lowercase letters. The audio keeps its start, and its last
-    /// packet is trimmed to the last submitted sample. A partial output must
+    /// packet is trimmed to the last submitted sample. Returns
+    /// [`Metadata::replaced_texts`] of the output. A partial output must
     /// be discarded if writing fails.
     pub fn write_matroska<W: Write + ?Sized>(
         &self,
@@ -110,7 +111,7 @@ impl EncodedAudio {
         file_tags: &[(String, String)],
         limit: impl Into<TimeLimit>,
         out: &mut W,
-    ) -> Result<(), Error> {
+    ) -> Result<usize, Error> {
         let limit = limit.into();
         if !self.is_opus() {
             return Err(Error::Unsupported("non-Opus audio in this output".into()));
@@ -145,6 +146,12 @@ impl EncodedAudio {
                 ..Flags::default()
             },
         }];
+        let metadata = Metadata {
+            title,
+            tags,
+            chapters: Vec::new(),
+            duration_ns: Some(end.checked_mul(1_000_000).ok_or_else(overflow)?),
+        };
         let plan = plan_with_metadata(
             &tracks,
             &packets,
@@ -152,12 +159,7 @@ impl EncodedAudio {
                 doc_type,
                 ..Options::default()
             },
-            &Metadata {
-                title,
-                tags,
-                chapters: Vec::new(),
-                duration_ns: Some(end.checked_mul(1_000_000).ok_or_else(overflow)?),
-            },
+            &metadata,
             // The encode has bounded the packets it keeps.
             &coreav_mkv::Limits {
                 max_element_bytes: MAX_TAG_BYTES as u64,
@@ -181,6 +183,6 @@ impl EncodedAudio {
             .map_err(coreav_mkv::Error::Io)
         })
         .map_err(|error| stopped.take().unwrap_or_else(|| failed(error)))?;
-        Ok(())
+        Ok(metadata.replaced_texts(&tracks))
     }
 }

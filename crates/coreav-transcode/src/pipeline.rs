@@ -250,9 +250,9 @@ pub struct TranscodeOptions {
     pub native_h264: Option<crate::native_h264::NativeH264>,
     /// Matroska/WebM output instead of the default MP4 output.
     pub matroska_output: Option<coreav_mkv::DocType>,
-    /// What Matroska/WebM output keeps of the source beside its streams, or
-    /// nothing.
-    pub matroska_metadata: Option<Arc<SourceMetadata>>,
+    /// What Matroska/WebM output, or MP4 output of a Matroska source, keeps of
+    /// the source beside its streams, or nothing.
+    pub source_metadata: Option<Arc<SourceMetadata>>,
     /// FLV output with these tags of the source, instead of the default MP4
     /// output. Only from an MP4 source without a start or limit, with H.264
     /// video from an encoder program and no audio or AAC audio.
@@ -392,7 +392,7 @@ impl Default for TranscodeOptions {
             #[cfg(feature = "h264-native")]
             native_h264: None,
             matroska_output: None,
-            matroska_metadata: None,
+            source_metadata: None,
             flv_output: None,
             rate: RateControl::Crf(23.0),
             preset: "medium".into(),
@@ -1384,7 +1384,7 @@ fn encode_and_mux<S: Source, W: Write>(
             matroska_source: kind == SourceKind::Matroska,
             doc_type,
             streams,
-            metadata: options.matroska_metadata.as_deref(),
+            metadata: options.source_metadata.as_deref(),
             encoders: &encoders,
             origin: Rational::new(i128::from(clock.map_or(0, |c| c.origin_ns)), 1_000_000_000)
                 .unwrap_or(Rational::from_int(0)),
@@ -1458,6 +1458,7 @@ fn encode_and_mux<S: Source, W: Write>(
                         chapters: options.chapters.clone(),
                         ffmpeg_brands: options.ffmpeg_brands,
                         enable_default_tracks: options.enable_first_tracks,
+                        metadata: options.source_metadata.clone(),
                     },
                     replacements,
                     out,

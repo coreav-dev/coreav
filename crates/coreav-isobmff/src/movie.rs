@@ -329,7 +329,7 @@ pub struct Track {
     /// Whether the media handler (`hdlr`) names the QuickTime component
     /// type `mhlr`.
     pub(crate) quicktime_handler: bool,
-    /// The handler name's bytes (at most 256), decoded into `handler_name`
+    /// The handler name's bytes (at most [`MAX_HANDLER_NAME`]), decoded into `handler_name`
     /// once the file is known to be QuickTime or not.
     pub(crate) handler_name_bytes: Vec<u8>,
     /// The track box's `udta` and `meta` boxes, located but never read by
@@ -1530,6 +1530,11 @@ impl<S: Source> Walker<'_, S> {
 /// The most entries of [`Movie::tag_boxes`] and [`Track::tag_boxes`].
 pub const MAX_TAG_ROOTS: usize = 64;
 
+/// The most bytes of a handler's name (ISO/IEC 14496-12 8.4.3) that
+/// [`probe`] and [`read_metadata`](crate::read_metadata) keep; they cut a longer
+/// one there.
+pub const MAX_HANDLER_NAME: usize = 256;
+
 /// Most `track_ID`s kept in [`Movie::chapter_tracks`]; later ones are
 /// ignored.
 pub const MAX_CHAPTER_REFERENCES: usize = 64;
@@ -2618,7 +2623,8 @@ fn parse_mdia<S: Source>(
                 let name = b.rest();
                 let name = crate::planning::copy(
                     w.planning,
-                    name.get(..name.len().min(256)).unwrap_or_default(),
+                    name.get(..name.len().min(MAX_HANDLER_NAME))
+                        .unwrap_or_default(),
                     child.offset,
                 )?;
                 w.retain(name.len(), child.offset)?;

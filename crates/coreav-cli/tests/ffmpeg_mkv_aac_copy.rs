@@ -299,6 +299,11 @@ fn unselected_aac_and_iso_copy_keep_their_native_paths() {
                 "4",
                 "-c:a",
                 "copy",
+                // Without tags, which only `coreav ffmpeg` writes into MP4.
+                "-map_metadata",
+                "-1",
+                "-metadata:s:v",
+                "encoder=",
             ])
             .arg(&av)
             .output()
