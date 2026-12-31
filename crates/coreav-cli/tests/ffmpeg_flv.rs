@@ -260,6 +260,20 @@ fn an_encode_takes_the_clock_rate_where_ffprobe_lists_another() {
         .unwrap();
     assert_eq!(listed.stdout, b"60/1\n", "{listed:?}");
     files.check(&late, &["-c:v", "libx264", "-an", "-b:v", "200k"]);
+
+    let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|name| files.path(name));
+    native(&["-i", &late, "-an", "-c:v", "ffv1", &ours]);
+    oracle(&["-i", &late, "-an", "-c:v", "ffv1", &theirs]);
+    let [ours, theirs] = [&ours, &theirs].map(|path| {
+        let output = Command::new(test_oracle::require().ffprobe())
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries"])
+            .args(["stream=r_frame_rate,avg_frame_rate", path])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    });
+    assert_eq!(ours, theirs);
+    assert!(!ours.is_empty());
 }
 
 #[test]
