@@ -602,35 +602,39 @@ fn an_mp4_video_that_starts_late_keeps_its_start() {
     compare_mp4(dir, "late.mp4");
 }
 
-/// FFmpeg leaves out a frame that starts before the edit list does.
+/// FFmpeg leaves out a frame that starts before the edit list does, and starts
+/// the next one where the edit does.
 #[test]
-fn a_late_or_uneven_mp4_video_cut_inside_a_frame_goes_to_ffmpeg() {
+fn an_mp4_video_cut_inside_a_frame_starts_with_the_next() {
     let fixture = Fixture::new("mp4-cut-frame");
     let dir = &fixture.0;
     source(dir, "even.mp4", "25", 40, &[], &FINE);
     let jitter = "N*3600+mod(N*7919\\,900)";
     retimed(dir, "even.mp4", jitter, "", "uneven.mp4");
-    let late = ["-itsoffset", "0.31", "-i", "even.mp4", "-map", "0:v"];
-    let copy = ["-c", "copy", "-copyts", "late.mp4"];
-    ffmpeg(&[&late[..], &copy].concat(), dir);
-    for (file, native_before) in [
-        ("even.mp4", true),
-        ("uneven.mp4", false),
-        ("late.mp4", false),
-    ] {
-        let mut bytes = std::fs::read(dir.join(file)).unwrap();
+    let cut = |input: &[&str], maps: &[&str]| {
+        let copy = ["-c", "copy", "-copyts", "-y", "cut.mp4"];
+        ffmpeg(&[input, maps, &copy].concat(), dir);
+        let mut bytes = std::fs::read(dir.join("cut.mp4")).unwrap();
         let at = bytes.windows(4).position(|w| w == b"elst").unwrap();
         let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
         let media_time = at + 12 + 12 * (word(at + 8) as usize - 1) + 4;
         let moved = word(media_time) + 700;
         bytes[media_time..media_time + 4].copy_from_slice(&moved.to_be_bytes());
         std::fs::write(dir.join("cut.mp4"), bytes).unwrap();
-        if native_before {
-            let options = ["-c:v", "libx264", "-an"];
-            let even = native(dir, &[], "cut.mp4", &options, "out.mp4");
-            assert!(even.status.success(), "{even:?}");
-            std::fs::remove_file(dir.join("out.mp4")).unwrap();
-        } else {
+    };
+    let late = ["-itsoffset", "0.31", "-i"];
+    for input in [
+        &["-i", "uneven.mp4"][..],
+        &[&late[..], &["even.mp4"]].concat(),
+        &[&late[..], &["uneven.mp4"]].concat(),
+    ] {
+        cut(input, &["-map", "0:v"]);
+        for output in ["mp4", "mkv"] {
+            compare_in(dir, &[], "cut.mp4", &[], output);
+        }
+        if input.len() > 2 {
+            let sound = ["-i", "even.mp4", "-map", "0:v", "-map", "1:a"];
+            cut(&[input, &sound[..2]].concat(), &sound[2..]);
             refused(dir, "cut.mp4", &["-an"], "out.mp4");
         }
     }

@@ -2424,8 +2424,9 @@ output, before the encoder starts:
   [compat-cli.md](compat-cli.md)) or when three packets more or fewer come
   before the last track (`rate_is_clear` in `ffprobe/iso.rs`). This also
   refuses some sources whose rate is right. Two more kinds are refused. The
-  first is a source whose edit list starts inside a frame: FFmpeg leaves that
-  frame out and starts the next one at the edit's start. The second is encoded
+  first is a video that starts later than its file and whose edit list starts
+  inside a frame: FFmpeg leaves that frame out and starts the next one at the
+  edit's start. The second is encoded
   sound of a source that a chapter, subtitle or data track starts before its
   sound and video: FFmpeg starts that sound earlier, by the encoder's
   priming. Copied sound and the video keep their distance to such a track. An

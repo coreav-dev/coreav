@@ -912,9 +912,12 @@ pub(super) fn check_source(
     if numbered.is_some() {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
         let shown_from = stream.presentation.map(|window| window.start);
-        if !matroska && first.min() < shown_from {
+        let start = report.streams.get(video);
+        let start = start.and_then(|s| super::entry_micros(&s.entries, "start_time"));
+        let start = start.and_then(|us| Rational::new(us, 1_000_000));
+        if !matroska && first.min() < shown_from && start != Some(super::copy_origin(report)) {
             return Err(Refusal::not_native(
-                "a late or unevenly timed video whose edit list starts inside a frame \
+                "a video that starts later than its file and inside a frame \
                  (ffmpeg leaves that frame out)",
             )
             .into());

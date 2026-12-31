@@ -393,6 +393,8 @@ fn chapters_change_neither_the_program_nor_the_media() {
                         refused.push(reason);
                     } else if late && sound {
                         assert!(with.unwrap().contains("than its chapter track"), "{case}");
+                    } else if late && layout.contains("inside") && command.contains("libx264") {
+                        assert!(with.unwrap().contains("inside a frame"), "{case}");
                     } else if late && to != "mp3" {
                         assert_eq!(with, None, "{case}");
                         if !command.starts_with("-t") && !command.starts_with("-ss") {
@@ -414,10 +416,7 @@ fn chapters_change_neither_the_program_nor_the_media() {
             }
         }
     }
-    for reason in [
-        "an origin of a fragmented source",
-        "whose edit list starts inside a frame",
-    ] {
+    for reason in ["an origin of a fragmented source"] {
         assert!(refused.iter().any(|r| r.contains(reason)), "{refused:#?}");
     }
     assert!(kept_late > 0);
