@@ -6164,6 +6164,7 @@ mod tests {
         assert!(!clear(&[few]), "45 fits as well as 55");
     }
 
+    #[cfg(feature = "transcode")]
     #[test]
     #[allow(clippy::unwrap_used)]
     fn the_last_start_counts_the_tracks_of_a_movie_with_fragments() {
