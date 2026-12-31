@@ -716,7 +716,6 @@ pub(super) fn probe<S: Source>(
                 };
             let real = get("r_frame_rate");
             summary_complete &= real.is_some()
-                && printed.as_deref().or(real) == real
                 && real == get("avg_frame_rate")
                 && !matches!(real, Some("0/0" | "1/0"));
         }

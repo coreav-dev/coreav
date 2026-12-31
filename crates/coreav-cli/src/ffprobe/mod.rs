@@ -329,10 +329,18 @@ impl Report {
         self.covers.get(at).map(|(_, place)| place)
     }
 
-    /// States the 48 kHz that `ffprobe` prints for every Opus stream (RFC 7845
-    /// 5.1) in place of the encoder's input rate, which its Matroska track can
-    /// state and copies and encodes are planned with.
-    pub fn state_opus_rate(&mut self) {
+    /// States the rates that `ffprobe` prints in place of those copies and
+    /// encodes are planned with: [`Self::printed_rates`], and for every Opus
+    /// stream 48 kHz (RFC 7845 5.1) in place of the encoder's input rate, which
+    /// its Matroska track can state.
+    pub fn state_rates(&mut self) {
+        for (index, rate) in self.printed_rates.drain(..) {
+            let stream = self.streams.get_mut(index);
+            let mut entries = stream.into_iter().flat_map(|s| &mut s.entries);
+            if let Some((_, value)) = entries.find(|(key, _)| *key == "r_frame_rate") {
+                *value = Value::Str(rate);
+            }
+        }
         for stream in &mut self.streams {
             let opus = |(key, value): &(_, Value)| {
                 *key == "codec_name" && matches!(value, Value::Str(name) if name == "opus")
@@ -351,14 +359,7 @@ impl Report {
     /// States the rates and times to print in place of those for planning,
     /// `listed` once every packet is read.
     fn state_printed(&mut self, listed: bool) {
-        self.state_opus_rate();
-        for (index, rate) in self.printed_rates.drain(..) {
-            let stream = self.streams.get_mut(index);
-            let mut entries = stream.into_iter().flat_map(|s| &mut s.entries);
-            if let Some((_, value)) = entries.find(|(key, _)| *key == "r_frame_rate") {
-                *value = Value::Str(rate);
-            }
-        }
+        self.state_rates();
         let Some(printed) = self.printed.take() else {
             return;
         };

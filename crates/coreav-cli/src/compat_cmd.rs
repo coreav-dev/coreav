@@ -636,7 +636,7 @@ fn summarize(
             ));
         }
     }
-    probed.report.state_opus_rate();
+    probed.report.state_rates();
     let rendered = ffprobe::summary::render(&probed.report, index, name)?;
     let warnings = ffprobe::summary::warnings(&probed.report)?;
     Ok(SummaryOutput {
