@@ -6198,7 +6198,10 @@ mod tests {
         assert!(!judge(21, 130, 30), "1.9 seconds");
         assert!(judge(5, 250, 30), "no standard rate, 3.1 seconds read");
         assert!(!judge(5, 270, 30), "3.3 seconds");
-        assert!(!judge(18, 0, 30), "three packets fewer fit 30 a second");
+        assert!(
+            !judge(17, 0, 30),
+            "only three packets fewer fit 30 a second"
+        );
         assert!(judge(10, 0, 30), "twelve fit it");
         assert!(!judge(10, 0, 10), "and the average merges frames");
         assert!(judge(4, 0, 10), "fewer than eight fit it");
