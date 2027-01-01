@@ -281,6 +281,7 @@
     "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
     "a_cut_past_the_arithmetic_is_refused_before_it_writes",
     "a_delay_without_audio_after_it_stays_silence",
+    "a_given_rate_beside_sound_that_is_read_late_goes_to_ffmpeg",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_limit_before_the_input_counts_from_the_first_sample",

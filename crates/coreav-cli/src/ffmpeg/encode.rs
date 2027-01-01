@@ -978,6 +978,18 @@ pub(super) fn check_source(
             )
             .into());
         }
+        if given
+            && !matroska
+            && start
+                .is_some_and(|start| super::input_start(report).checked_lt(start).unwrap_or(true))
+            && crate::ffprobe::sound_is_read_late(&mut file, video).unwrap_or(true)
+        {
+            return Err(Refusal::not_native(
+                "-r on a video that starts later than sound without an edit list, \
+                 beside a long pause (ffmpeg takes another start)",
+            )
+            .into());
+        }
         if !matroska
             && !given
             && !super::frames::rate_is_likely(

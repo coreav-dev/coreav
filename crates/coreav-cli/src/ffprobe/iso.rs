@@ -443,6 +443,61 @@ pub(super) fn is_fragmented<S: Source>(source: &mut S) -> Result<bool, Failure> 
     Ok(movie.map_err(Failure::library)?.fragmented)
 }
 
+/// Whether FFmpeg stops looking for the starts of the tracks before it has read
+/// any sound of one that states its start by its first packet alone, without an
+/// edit list. It stops once three or more packets of a video span five seconds,
+/// each counted with the average duration of the whole track. A long pause makes
+/// a few packets enough, wherever it is.
+#[cfg(feature = "transcode")]
+pub(super) fn sound_is_read_late<S: Source>(
+    source: &mut S,
+    stream_index: usize,
+) -> Result<bool, Failure> {
+    let limits = Limits::default();
+    let movie = coreav_isobmff::probe(&mut *source, &limits, &Allowlist::listing())
+        .map_err(Failure::library)?;
+    let mut sounds = Vec::new();
+    for track in &movie.tracks {
+        if track.kind != TrackKind::Audio || track.edit_list != coreav_isobmff::EditList::None {
+            continue;
+        }
+        // The start of AC-3 is known from the second packet on.
+        let known = usize::from(matches!(track.description.codec, Codec::Ac3 | Codec::Eac3));
+        let mut budget = Budget::new(&limits);
+        let packets = movie.packets(track.index, &mut *source, &limits, &mut budget);
+        if let Some(Ok(packet)) = packets.ok().and_then(|mut packets| packets.nth(known)) {
+            sounds.push((listed_micros(Some(track), &packet, 0), packet.offset));
+        }
+    }
+    let mut videos = movie.tracks.iter();
+    let video = videos.find(|track| track.stream_index == stream_index);
+    let (Some(video), false) = (video, sounds.is_empty()) else {
+        return Ok(false);
+    };
+    let mut budget = Budget::new(&limits);
+    let packets = movie.packets(video.index, &mut *source, &limits, &mut budget);
+    let mut count = 0_i128;
+    let mut before = vec![0_i128; sounds.len()];
+    let mut span: Option<(i64, i64)> = None;
+    for packet in packets.map_err(Failure::library)?.map_while(Result::ok) {
+        count += 1;
+        let due = (listed_micros(Some(video), &packet, 0), packet.offset);
+        for (sound, before) in sounds.iter().zip(&mut before) {
+            if *before + 1 == count && listed_first(due, *sound) {
+                *before = count;
+            }
+        }
+        let end = packet.dts.saturating_add(packet.duration.into());
+        let (_, last) = span.get_or_insert((packet.dts, end));
+        *last = (*last).max(end);
+    }
+    let lasts = span.map_or(0, |(first, end)| i128::from(end) - i128::from(first));
+    let enough = 5 * i128::from(video.timescale) * count;
+    Ok(before
+        .iter()
+        .any(|read| *read > 2 && (read - 1) * lasts >= enough))
+}
+
 /// Whether the rate that `ffprobe` lists for the video at `stream_index` is
 /// clear: it stays the same with the limits of [`Listing`], which are fitted to
 /// FFmpeg's answers, moved to either side, and with a few packets more or fewer
