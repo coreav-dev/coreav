@@ -16,7 +16,7 @@ use coreav_frame::{
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{
-    Container, FirstColors, StatedColors, StreamPacket, ThumbnailOptions, VideoStream,
+    Container, FirstColors, StatedColors, StreamPacket, Tags, ThumbnailOptions, VideoStream,
 };
 
 use super::args::{Command, Muxer, VideoEncoder};
@@ -1029,7 +1029,9 @@ fn decode(
     // the start of the file and not from the keyframe of an input seek, and it
     // doesn't know a matrix or range that only the container states.
     let initial = video.opening_color(&mut file, delay == 0);
-    let as_coded = to_rgb || video.needs_own_colors(&mut file, initial, &[from.first], false);
+    let first = from.unsure.unwrap_or(from.first);
+    let given = video.first_given(&mut file, first, delay);
+    let as_coded = to_rgb || video.needs_own_colors(&mut file, initial, &[given.packet], false);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
     #[cfg(feature = "transcode")]
@@ -1099,7 +1101,14 @@ fn decode(
     let converted = decoder.inner.info().fell_back() && !as_coded;
     if !converted {
         let info = decoder.inner.info();
-        decoder.colors = Some(StatedColors::new(&video, info, from.first, initial));
+        decoder.colors = Some(StatedColors::new(
+            &video,
+            &mut source,
+            info,
+            first,
+            given,
+            initial,
+        ));
     }
     #[cfg_attr(not(feature = "input-capture"), allow(unused_mut))]
     let mut output = Output::new(command, started);
@@ -1115,7 +1124,9 @@ fn decode(
         command,
         stream: &video.stream,
         colors: (!to_rgb).then(|| FirstColors::new(video.stream.codec, converted)),
+        later: (decoder.colors.as_ref()).and_then(StatedColors::later),
         pixels: None,
+        early: false,
         encoder,
         pixel_aspect: video.pixel_aspect,
         orientation: if command.noautorotate {
@@ -1354,7 +1365,7 @@ fn sought<S: Source>(
     if let Some(indexed) = indexed {
         let first = decoded(&indexed)?;
         let start = video.read_start(source, first);
-        if first == 0 || start.is_ok_and(|start| !start.gradual) {
+        if first == 0 || start.is_ok_and(|start| start.refresh == 0) {
             return Some(Start {
                 first,
                 ..Start::default()
@@ -1680,8 +1691,12 @@ struct Run<'a> {
     stream: &'a coreav_decode::StreamConfig,
     /// The matrix and range of the first frame, where every frame gets them.
     colors: Option<FirstColors>,
+    /// Those that count instead of the first frame's.
+    later: Option<[Tags; 2]>,
     /// The shape of the pixels of the frame that is taken next, in H.264.
     pixels: Option<(u16, u16)>,
+    /// FFmpeg starts to give pictures only after that frame.
+    early: bool,
     encoder: VideoEncoder,
     pixel_aspect: Option<(u64, u64)>,
     orientation: Orientation,
@@ -1800,15 +1815,28 @@ impl Run<'_> {
             } else {
                 (width, height)
             });
-            let tags = (frame.color, self.pixels);
-            colors = (self.colors.as_mut()).map(|first| first.follow(tags, frame.format()));
+            if !self.early {
+                colors = self.follow(&frame);
+            }
         }
         let Some(writes) = self.choice.place(pts)? else {
             return Ok(());
         };
         self.write_last(writes.previous)?;
+        // One that FFmpeg doesn't give counts only where it is written.
+        let colors = colors.or_else(|| self.follow(&frame));
         self.last = Some(Last::Decoded(frame, colors));
         self.write_last(writes.current)
+    }
+
+    /// The colours of `frame` and those to convert it to.
+    fn follow(&mut self, frame: &Frame) -> Option<[ColorInfo; 2]> {
+        let tags = (frame.color, self.pixels);
+        let first = self.colors.as_mut()?;
+        if let Some(later) = self.later.take() {
+            first.start(later, frame.format());
+        }
+        Some(first.follow(tags, frame.format()))
     }
 
     /// Repeats the last frame where FFmpeg does at the end of the input.
@@ -2727,6 +2755,8 @@ struct Decoding {
     colors: Option<StatedColors>,
     /// The shape of the pixels of the frame received last, in H.264.
     pixels: Option<(u16, u16)>,
+    /// FFmpeg starts to give pictures only after that frame.
+    early: bool,
 }
 
 impl Decoding {
@@ -2741,6 +2771,7 @@ impl Decoding {
             format: None,
             colors: None,
             pixels: None,
+            early: false,
         }
     }
 
@@ -2756,6 +2787,7 @@ impl Decoding {
     /// count toward the decoder's deadline.
     fn give(&mut self, run: &mut Run<'_>, frame: Frame) -> Result<(), Stop> {
         run.pixels = self.pixels;
+        run.early = self.early;
         let (mut frame, mut taken) = (Some(frame), Ok(()));
         self.inner.hold(&mut || {
             let before = run.output.waited();
@@ -2777,7 +2809,9 @@ impl Decoding {
         let Some(mut frame) = self.inner.receive_frame().map_err(decode_error)? else {
             return Ok(None);
         };
-        self.pixels = (self.colors.as_mut()).and_then(|colors| colors.apply(&mut frame)?.1);
+        let applied = (self.colors.as_mut()).and_then(|colors| colors.apply(&mut frame));
+        self.pixels = applied.and_then(|((_, pixels), _)| pixels);
+        self.early = applied.is_some_and(|(_, early)| early);
         let (width, height, format) = (frame.width(), frame.height(), frame.format());
         // FFmpeg as the decoder names the new format but keeps writing the first.
         let changed = self.format.replace(format).is_some_and(|old| old != format);
@@ -3186,6 +3220,8 @@ mod tests {
             stream: &stream,
             colors: None,
             pixels: None,
+            early: false,
+            later: None,
             encoder: VideoEncoder::Rawvideo,
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,
@@ -3247,6 +3283,8 @@ mod tests {
             stream: &stream,
             colors: None,
             pixels: None,
+            early: false,
+            later: None,
             encoder,
             pixel_aspect: None,
             orientation: Orientation::clockwise(quarter_turns),
@@ -3893,6 +3931,8 @@ mod tests {
             stream: &stream,
             colors: None,
             pixels: None,
+            early: false,
+            later: None,
             encoder,
             pixel_aspect: None,
             orientation: Orientation::UPRIGHT,

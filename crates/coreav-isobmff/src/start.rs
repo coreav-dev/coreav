@@ -4,6 +4,7 @@
 
 use crate::access::sei_value;
 use crate::bitstream::{Samples, leb128, with_parameter_set_rbsp};
+use crate::bytes::Bits;
 use crate::codec::Color;
 use crate::frames::FrameFormat;
 use crate::size::{
@@ -42,8 +43,11 @@ pub struct SampleStart {
     pub orientation: Option<DisplayOrientation>,
     /// An H.264 or HEVC message says that decoding from here gives right
     /// pictures only some pictures later (ITU-T H.264 D.2.8, ITU-T H.265
-    /// D.3.8, a recovery point).
-    pub gradual: bool,
+    /// D.3.8, a recovery point): in H.264 after so many reference pictures. 0
+    /// if they are right at once.
+    pub refresh: u32,
+    /// No later picture references the first one, in H.264.
+    pub unreferenced: bool,
     /// Several parameter sets state different things, so that `size`,
     /// `samples` and `color` are unknown.
     pub disagrees: bool,
@@ -125,14 +129,16 @@ const CUT: SampleStart = SampleStart {
     color: None,
     pixel_aspect: None,
     orientation: None,
-    gradual: false,
+    refresh: 0,
+    unreferenced: false,
     disagrees: false,
     cut: true,
 };
 
 /// What [`nal_start`] does with a NAL unit.
 enum Unit {
-    Picture,
+    /// Whether no other picture references it, as far as its header tells.
+    Picture(bool),
     Sequence(fn(&[u8]) -> Sequence),
     /// Supplemental enhancement information after so many header bytes.
     Messages(usize),
@@ -141,7 +147,7 @@ enum Unit {
 
 fn avc_unit(header: u8) -> Unit {
     match header & 0x1f {
-        1..=5 => Unit::Picture,
+        1..=5 => Unit::Picture(header & 0x60 == 0),
         6 => Unit::Messages(1),
         7 => Unit::Sequence(avc_sequence),
         _ => Unit::Other,
@@ -150,7 +156,7 @@ fn avc_unit(header: u8) -> Unit {
 
 fn hevc_unit(header: u8) -> Unit {
     match (header >> 1) & 0x3f {
-        0..=31 => Unit::Picture,
+        0..=31 => Unit::Picture(false),
         33 => Unit::Sequence(hevc_sequence),
         39 => Unit::Messages(2),
         _ => Unit::Other,
@@ -165,7 +171,8 @@ fn nal_start(head: &[u8], length_size: Option<u8>, kind: fn(u8) -> Unit) -> Samp
     while let Some((unit, after)) = next_unit(rest, length_size) {
         match unit.first().map(|header| kind(*header)) {
             None | Some(Unit::Other) => {}
-            Some(Unit::Picture) => {
+            Some(Unit::Picture(unreferenced)) => {
+                start.unreferenced = unreferenced;
                 return start.with(sequences.as_ref().map_or(&[], |both| both));
             }
             // A unit that ends with the bytes given may go on after them.
@@ -216,7 +223,7 @@ fn next_unit(data: &[u8], length_size: Option<u8>) -> Option<(&[u8], Option<&[u8
 /// Reads the display orientation messages (type 47) and the recovery point
 /// messages (type 6) of supplemental enhancement information into `start`. A
 /// recovery point starts with an Exp-Golomb code of how many pictures come
-/// before the first right one, whose first bit is 1 only for 0.
+/// before the first right one.
 fn asked(messages: &[u8], start: &mut SampleStart) {
     let mut at = 0usize;
     while messages.get(at).is_some_and(|b| *b != 0x80) {
@@ -235,7 +242,10 @@ fn asked(messages: &[u8], start: &mut SampleStart) {
         let payload = messages.get(at..end).unwrap_or_default();
         match kind {
             47 => start.orientation = orientation(payload),
-            6 => start.gradual |= payload.first().is_some_and(|byte| byte & 0x80 == 0),
+            6 if !payload.is_empty() => {
+                let pictures = Bits::new(payload).ue().unwrap_or(u32::MAX);
+                start.refresh = start.refresh.max(pictures);
+            }
             _ => {}
         }
         at = next;
@@ -545,7 +555,7 @@ mod tests {
     fn a_recovery_point_counts_the_pictures_up_to_the_first_right_one() {
         let gradual = |format, header: &[u8], message: &[u8], picture: &[u8]| {
             let unit = [header, &[5, 2, 0xAA, 0xBB], message, &[0x80]].concat();
-            sample_start(format, &sized(&[&unit, picture])).gradual
+            sample_start(format, &sized(&[&unit, picture])).refresh > 0
         };
         let avc = FrameFormat::H264 { length_size: 4 };
         let hevc = FrameFormat::Hevc { length_size: 4 };

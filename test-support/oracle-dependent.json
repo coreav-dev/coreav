@@ -245,6 +245,7 @@
     "raw_video_that_changes_its_matrix_or_format_is_left_to_the_fallback",
     "raw_video_that_changes_size_is_left_to_the_fallback",
     "seeking_counts_leading_empty_edits_on_the_input_timeline",
+    "seeks_start_in_the_colours_that_ffmpeg_starts_in_whichever_decoder_runs",
     "several_frames_in_each_packet_end_at_the_first_limit",
     "the_oracle_recovers_every_sample_of_the_image_encoders",
     "turned_yuv4mpeg_files_are_those_of_the_pinned_ffmpeg",

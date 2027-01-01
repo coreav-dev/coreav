@@ -5134,42 +5134,6 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
     // Its parameter set allows B-frames, but the two pictures leave no room.
     let reordering = ["-frames:v", "2", "-g", "2", "-bf", "2"];
     part("reordering.mkv", unknown, &reordering);
-    let run = |program: &mut Command, input: &Path, before: &[&str], after: &[&str], out: &str| {
-        checked(
-            program
-                .args(["-v", "error", "-y"])
-                .args(before)
-                .arg("-i")
-                .arg(input)
-                .args(after)
-                .args(["-c:v", "libx264", "-crf", "1"])
-                .arg(f.dir.join(out))
-                .env_remove("COREAV_STRICT_SAFE")
-                .env("COREAV_FFMPEG", f.oracle.ffmpeg())
-                .env("COREAV_X264", f.dir.join("no-x264-program"))
-                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
-        );
-    };
-    let colours = |name: &str| {
-        let entries = "stream=color_range,color_space,color_primaries,color_transfer";
-        let listed = checked(
-            Command::new(f.oracle.ffprobe())
-                .args(["-v", "error", "-of", "default=nk=1:nw=1"])
-                .args(["-show_entries", entries])
-                .arg(f.dir.join(name)),
-        );
-        String::from_utf8(listed).unwrap().replace('\n', " ")
-    };
-    // The samples as the output holds them, whatever it states.
-    let samples = |name: &str| {
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-i"])
-                .arg(f.dir.join(name))
-                .args(["-vf", "setparams=range=tv:colorspace=bt709"])
-                .args(["-f", "rawvideo", "-"]),
-        )
-    };
     let (early, late) = (["-ss", "0.5"], ["-ss", "1.3"]);
     let unstated = "unknown unknown unknown unknown";
     // FFmpeg opens a file that isn't indexed with a matrix from its first
@@ -5201,19 +5165,6 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         (&["plain-cut"], &[], &[], unstated),
         (&["a", "b", "a"], &[], &late, "tv bt709 smpte170m smpte170m"),
     ];
-    let join = |parts: &[&str], input: &Path| {
-        let list: String = (parts.iter())
-            .map(|part| format!("file '{part}.mkv'\n"))
-            .collect();
-        std::fs::write(f.dir.join("list"), list).unwrap();
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-y", "-f", "concat", "-i"])
-                .arg(f.dir.join("list"))
-                .args(["-c", "copy"])
-                .arg(input),
-        );
-    };
     // Files whose configuration record states the colours of a part that was cut
     // off. The container of the second one doesn't.
     let open = ["-colorspace", "unknown"];
@@ -5221,7 +5172,7 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         (&["a", "b"][..], "whole.mkv", &[][..], "cut.mkv"),
         (&["a", "d", "b"], "whole.mp4", &open, "plain-cut.mp4"),
     ] {
-        join(parts, &f.dir.join(whole));
+        join_parts(f, parts, &f.dir.join(whole));
         checked(
             Command::new(f.oracle.ffmpeg())
                 .args(["-v", "error", "-y", "-ss", "1", "-i"])
@@ -5237,27 +5188,199 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         let extension = if indexed { "mp4" } else { "mkv" };
         let input = f.dir.join(format!("{}.{extension}", parts.concat()));
         if parts != ["plain-cut"] {
-            join(parts, &input);
+            join_parts(f, parts, &input);
         }
-        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
-        run(own.arg("ffmpeg"), &input, before, after, "ours.mp4");
-        let mut pinned = Command::new(f.oracle.ffmpeg());
-        run(&mut pinned, &input, before, after, "theirs.mp4");
-        assert_eq!(colours("theirs.mp4").trim(), expected, "{label}: FFmpeg");
-        assert_eq!(colours("ours.mp4").trim(), expected, "{label}");
-        let (ours, theirs) = (samples("ours.mp4"), samples("theirs.mp4"));
-        assert_eq!(ours.len(), theirs.len(), "{label}");
-        let frame = 64 * 48 * if format == "yuv444p" { 6 } else { 3 } / 2;
+        let [ours, theirs] = encodes_in_one_matrix(f, &input, [before, after], expected, &label);
         // FFmpeg as the decoder converts these frames itself.
         if format == "yuv444p" && (parts, after) == (&["a", "b"], &early) {
             assert!(ours == theirs, "{label}");
         }
-        let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
-        for (index, (ours, theirs)) in pairs.enumerate() {
-            let sum: u64 = (ours.iter().zip(theirs))
-                .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                .sum();
-            assert!(2 * sum < 3 * frame as u64, "{label} {index}: {sum}");
+        let frame = 64 * 48 * if format == "yuv444p" { 6 } else { 3 } / 2;
+        differ_by_rounding(&ours, &theirs, frame, &label);
+    }
+}
+
+/// Writes the Matroska files `parts` one after the other, as they are coded.
+fn join_parts(f: &Fixture, parts: &[&str], output: &Path) {
+    let list: String = (parts.iter())
+        .map(|part| format!("file '{part}.mkv'\n"))
+        .collect();
+    std::fs::write(f.dir.join("list"), list).unwrap();
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "concat", "-i"])
+            .arg(f.dir.join("list"))
+            .args(["-c", "copy"])
+            .arg(output),
+    );
+}
+
+/// The samples of CoreAV's and the pinned FFmpeg's encode of `input`, whatever
+/// colours they state, which have to be the `expected` ones.
+fn encodes_in_one_matrix(
+    f: &Fixture,
+    input: &Path,
+    [before, after]: [&[&str]; 2],
+    expected: &str,
+    label: &str,
+) -> [Vec<u8>; 2] {
+    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    own.arg("ffmpeg");
+    let pinned = Command::new(f.oracle.ffmpeg());
+    [(own, "ours.mp4"), (pinned, "theirs.mp4")].map(|(mut program, name)| {
+        let output = f.dir.join(name);
+        checked(
+            program
+                .args(["-v", "error", "-y"])
+                .args(before)
+                .arg("-i")
+                .arg(input)
+                .args(after)
+                .args(["-c:v", "libx264", "-crf", "1"])
+                .arg(&output)
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                .env("COREAV_X264", f.dir.join("no-x264-program"))
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        let entries = "stream=color_range,color_space,color_primaries,color_transfer";
+        let listed = checked(
+            Command::new(f.oracle.ffprobe())
+                .args(["-v", "error", "-of", "default=nk=1:nw=1"])
+                .args(["-show_entries", entries])
+                .arg(&output),
+        );
+        let listed = String::from_utf8(listed).unwrap().replace('\n', " ");
+        assert_eq!(listed.trim(), expected, "{label}: {name}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(&output)
+                .args(["-vf", "setparams=range=tv:colorspace=bt709"])
+                .args(["-f", "rawvideo", "-"]),
+        )
+    })
+}
+
+/// Every frame differs by less than 1.5 on average.
+fn differ_by_rounding(ours: &[u8], theirs: &[u8], frame: usize, label: &str) {
+    assert_eq!(ours.len(), theirs.len(), "{label}");
+    let pairs = ours.chunks(frame).zip(theirs.chunks(frame));
+    for (index, (ours, theirs)) in pairs.enumerate() {
+        let sum: u64 = (ours.iter().zip(theirs))
+            .map(|(a, b)| u64::from(a.abs_diff(*b)))
+            .sum();
+        assert!(2 * sum < 3 * frame as u64, "{label} {index}: {sum}");
+    }
+}
+
+/// `-ss` before `-i` can start at a keyframe without a parameter set of its
+/// own, as one that starts an open group of pictures. FFmpeg then goes by the
+/// configuration record, also where that states other colours than the file's
+/// first keyframe, and by the shape of a pixel in it. At one whose parameter set
+/// states no colours it goes by those of the file's first keyframe. After a
+/// keyframe of an intra refresh it gives no picture before they are right, which
+/// here is where the second part starts.
+#[test]
+fn seeks_start_in_the_colours_that_ffmpeg_starts_in_whichever_decoder_runs() {
+    let Some(f) = fixture("seek-colours") else {
+        return;
+    };
+    let stated = |name: &str, [matrix, other]: [&str; 2], range: &str, x264: &str| {
+        let source = "testsrc2=size=64x48:rate=10:duration=3";
+        let of = format!("colorspace={matrix}:color_primaries={other}:color_trc={other}");
+        let source = format!("{source},setparams=range={range}:{of}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-color_range", range])
+                .args(["-c:v", "libx264", "-bf", "2", "-g", "10"])
+                .args(["-threads", "1", "-x264-params", x264])
+                .arg(f.dir.join(name)),
+        );
+    };
+    let part = |name: &str, matrix: &str, range: &str, x264: &str| {
+        stated(name, [matrix; 2], range, x264);
+    };
+    let open = "open-gop=1:scenecut=0";
+    // FFmpeg writes no `colr` box for these.
+    stated("a-matrix.mkv", ["bt709", "unknown"], "tv", open);
+    stated("b-matrix.mkv", ["smpte170m", "unknown"], "tv", open);
+    part("a.mkv", "bt709", "tv", open);
+    part("b.mkv", "smpte170m", "tv", open);
+    part("d.mkv", "unknown", "unknown", open);
+    part("full.mkv", "bt709", "pc", open);
+    part("refresh-d.mkv", "unknown", "unknown", "intra-refresh=1");
+    part("refresh-c.mkv", "smpte170m", "pc", "intra-refresh=1");
+    // A refresh takes longer than the rest of the part after its last keyframe.
+    let late = "intra-refresh=1:keyint=14";
+    part("late-d.mkv", "unknown", "unknown", late);
+    part("late-c.mkv", "smpte170m", "pc", late);
+    part("late-full.mkv", "bt709", "pc", late);
+    part("late-a.mkv", "bt709", "tv", late);
+    let whole = f.dir.join("whole.mp4");
+    join_parts(&f, &["a", "d", "b"], &whole);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "3.05", "-i"])
+            .arg(&whole)
+            .args(["-c", "copy"])
+            .arg(f.dir.join("cut.mp4")),
+    );
+    join_parts(&f, &["a", "b"], &whole);
+    checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("clip")
+            .arg(&whole)
+            .arg(f.dir.join("clip.mp4"))
+            .args(["--start", "3.05", "--audio", "none"]),
+    );
+    join_parts(&f, &["a-matrix", "b-matrix", "d"], &whole);
+    checked(
+        Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .arg("clip")
+            .arg(&whole)
+            .arg(f.dir.join("silent.mp4"))
+            .args(["--start", "3.05", "--audio", "none"]),
+    );
+    join_parts(&f, &["full", "a"], &f.dir.join("range.mp4"));
+    let refresh = ["refresh-d", "refresh-c"];
+    join_parts(&f, &refresh, &f.dir.join("refresh.mkv"));
+    // FFmpeg misses the change of range here too.
+    let late = [["late-d", "late-c"], ["late-full", "late-a"]];
+    join_parts(&f, &late[0], &f.dir.join("late.mkv"));
+    join_parts(&f, &late[1], &f.dir.join("late-range.mkv"));
+    // Whether an encode of the file is native, and what it states.
+    for (name, seek, stated) in [
+        ("cut.mp4", "1.5", None),
+        ("clip.mp4", "0.5", Some("tv smpte170m smpte170m smpte170m")),
+        ("clip.mp4", "1.5", Some("tv bt709 bt709 bt709")),
+        ("silent.mp4", "3.5", Some("tv smpte170m unknown unknown")),
+        ("silent.mp4", "4.5", Some("tv bt709 unknown unknown")),
+        ("range.mp4", "1.5", Some("pc bt709 bt709 bt709")),
+        ("refresh.mkv", "3", Some("tv smpte170m smpte170m smpte170m")),
+        ("late.mkv", "3.05", Some("pc smpte170m smpte170m smpte170m")),
+        ("late-range.mkv", "3.05", Some("pc bt709 bt709 bt709")),
+    ] {
+        let label = format!("{name} {seek}");
+        let (input, before) = (f.dir.join(name), ["-ss", seek]);
+        let raw = |program: &mut Command| {
+            checked(
+                program
+                    .args(["-v", "error", "-ss", seek, "-i"])
+                    .arg(&input)
+                    .args(["-f", "rawvideo", "-"])
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            )
+        };
+        let ours = raw(Command::new(env!("CARGO_BIN_EXE_coreav")).arg("ffmpeg"));
+        let theirs = raw(&mut Command::new(f.oracle.ffmpeg()));
+        differ_by_rounding(&ours, &theirs, 64 * 48 * 3 / 2, &label);
+        if let Some(stated) = stated {
+            let [ours, theirs] = encodes_in_one_matrix(&f, &input, [&before, &[]], stated, &label);
+            differ_by_rounding(&ours, &theirs, 64 * 48 * 3 / 2, &label);
         }
     }
 }

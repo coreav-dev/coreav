@@ -43,7 +43,9 @@ use coreav_isobmff_write::{
     MatroskaRemuxSummary, Metadata, OnUnsupported, OwnEnd, RemuxOptions, RemuxSummary, Replacement,
     ReplacementSample, Replacements, Rotation, remux_matroska_replacing, remux_mp4_replacing,
 };
-use coreav_thumbnail::{Container, FirstColors, StatedColors, Tags, ThumbnailOptions, VideoStream};
+use coreav_thumbnail::{
+    Container, FirstColors, Given, StatedColors, Tags, ThumbnailOptions, VideoStream,
+};
 use coreav_worker::ExecLauncher;
 
 use crate::aac::AacAudio;
@@ -1152,7 +1154,17 @@ fn encode_and_mux<S: Source, W: Write>(
             .zip(video.stream.height)
             .filter(|&(w, h)| w > 0 && h > 0),
     );
-    let from = options.first_decoded;
+    let delay = if in_order {
+        0
+    } else {
+        let config = video.stream.config.as_ref();
+        let most = config.and_then(|config| annexb::most_reordered(&config.data));
+        most.and_then(|most| usize::try_from(most).ok())
+            .unwrap_or(0)
+    };
+    let start = options.first_decoded;
+    let given = video.first_given(&mut source, start, delay);
+    let from = given.packet;
     let as_coded = matches!(prepared, PreparedVideo::H264 { .. })
         && video.needs_own_colors(&mut source, initial, &[from, first], true);
     let open = if as_coded {
@@ -1211,7 +1223,14 @@ fn encode_and_mux<S: Source, W: Write>(
             colors: {
                 let info = decoder.info();
                 let converted = info.fell_back() && !as_coded;
-                let mut colors = Colors::new(&video, info, converted, from, initial);
+                let mut colors = Colors::new(
+                    &video,
+                    &mut source,
+                    info,
+                    converted,
+                    (start, given),
+                    initial,
+                );
                 for index in from..first {
                     if video.packets.get(index).is_some_and(|p| p.keyframe) {
                         time.go_on(true).map_err(Error::Decode)?;
@@ -2400,7 +2419,7 @@ impl H264Encoder {
 struct Colors {
     stated: StatedColors,
     first: FirstColors,
-    /// The packet that FFmpeg starts to decode at.
+    /// The packet that FFmpeg gives pictures from.
     from: usize,
     /// The colours of the pictures decoded before the first one shown.
     hidden: Vec<Tags>,
@@ -2413,18 +2432,20 @@ struct Colors {
 }
 
 impl Colors {
-    fn new(
+    fn new<S: Source>(
         video: &VideoStream,
+        source: &mut S,
         decoder: &DecoderInfo,
         converted: bool,
-        from: usize,
+        (start, given): (usize, Given),
         initial: ColorInfo,
     ) -> Self {
+        let stated = StatedColors::new(video, source, decoder, start, given, initial);
         Self {
-            stated: StatedColors::new(video, decoder, from, initial),
             first: FirstColors::new(video.stream.codec, converted),
-            from,
+            from: given.packet,
             hidden: Vec::new(),
+            stated,
             shown: false,
             source: video.initial_color(),
             opened: None,
@@ -2450,10 +2471,14 @@ impl Colors {
             full_range: color.full_range.or(Some(false)),
             ..color
         };
-        let stated = self.stated.apply(frame);
+        let stated = self.stated.apply(frame).map(|(tags, _)| tags);
         let pixels = stated.and_then(|(_, pixels)| pixels);
         if let Some((color, _)) = stated.filter(|_| !self.stated.by_decoder()) {
             frame.color.full_range = color.full_range;
+        }
+        if let Some(later) = self.stated.later().filter(|_| self.opened.is_none()) {
+            let later = later.map(|(color, pixels)| (ranged(color), pixels));
+            self.first.start(later, frame.format());
         }
         for (color, pixels) in self.hidden.drain(..) {
             self.first.follow((ranged(color), pixels), frame.format());

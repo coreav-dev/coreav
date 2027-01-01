@@ -158,7 +158,7 @@ A later part can state its matrix as unspecified, or leave its colour descriptio
 
 `-ss` before `-i` starts anew at the keyframe where FFmpeg starts to decode.
 
-A configuration record can state other colours than the first keyframe, as in a file cut from a joined one. In H.264 those of the record then don't count (`VideoStream::opening_color`).
+A configuration record can state other colours than the first keyframe, as in a file cut from a joined one. H.264 starts with the container's colours or, where it states no matrix, with those that the first keyframe states; the record's count only if that keyframe has no parameter set (`VideoStream::opening_color`). A seek can start at a later keyframe without a parameter set, as one of an open group of pictures. FFmpeg then goes by the record, and so does CoreAV (`VideoStream::configured_tags`). After an H.264 keyframe with a recovery point, FFmpeg gives no picture until as many reference pictures have passed as it says, or until a full keyframe with its own parameter set. Where that keyframe comes first, its colours are the first ones (`VideoStream::first_given`).
 
 Where H.264 or HEVC pictures state no matrix and are reordered, FFmpeg gives the last ones before a change the matrix of the part that follows, about 6 of 255 off on average between BT.601 and BT.709. It does the same with H.264 in a Matroska file whose first few pictures have no description. CoreAV gives all pictures of such a part one matrix: the one in the table, or BT.601 where the matrix is stated as unspecified. After a change from full to limited range, FFmpeg's frames differ from that by up to 20 of 255 on a test pattern; after the other changes measured, by 1.
 

@@ -8,7 +8,7 @@ use coreav_decode::{Codec, DecoderInfo};
 use coreav_frame::{ColorInfo, Frame, Picture, PixelFormat};
 use coreav_isobmff::Source;
 
-use crate::VideoStream;
+use crate::{Given, VideoStream};
 
 /// The colours of a picture, and the width and height of a pixel in H.264.
 pub type Tags = (ColorInfo, Option<(u16, u16)>);
@@ -48,7 +48,10 @@ impl VideoStream {
             Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::ProRes
         );
         let first = self.read_start(source, 0).unwrap_or_default();
-        let applied = self.color_after(&first, initial);
+        let applied = match first.color {
+            Some(_) => self.color_after(&first, initial),
+            None => self.configured_tags(initial).0,
+        };
         let container = |own| container_states(codec, own, applied);
         let open = encodes && applied.full_range.is_none();
         let late = starts.iter().filter(|&&index| index > 0).any(|&index| {
@@ -68,10 +71,15 @@ pub struct StatedColors {
     all: BTreeMap<(i64, usize), (Tags, bool)>,
     /// Those before the first sync sample states any.
     initial: ColorInfo,
+    /// Those where decoding starts at a sync sample that states none.
+    configured: Tags,
     /// Those until a sync sample states others.
     tags: Tags,
     /// The packet that FFmpeg starts to decode at, where no other has stated any.
     first: usize,
+    /// [`VideoStream::first_given`] after it, and the colours here and there.
+    given: usize,
+    later: Option<[Tags; 2]>,
     /// As [`states_colors`] says.
     by_decoder: bool,
     /// The decoder got a parameter set that FFmpeg, starting at a later packet,
@@ -80,19 +88,47 @@ pub struct StatedColors {
 }
 
 impl StatedColors {
-    /// For the frames of `decoder`, where FFmpeg decodes `video` from packet
-    /// `first` on and starts with the colours `initial`.
-    pub fn new(
+    /// For the frames of `decoder`, where FFmpeg decodes `video` from
+    /// packet `first` on, gives pictures as `given` says, and starts with the
+    /// colours `initial`.
+    pub fn new<S: Source>(
         video: &VideoStream,
+        source: &mut S,
         decoder: &DecoderInfo,
         first: usize,
+        given: Given,
         initial: ColorInfo,
     ) -> Self {
+        let configured = video.configured_tags(initial);
+        let later = (given.packet > first).then(|| {
+            let start = video.read_start(source, given.packet).unwrap_or_default();
+            let color = video.color_after(&start, initial);
+            let own = video.read_start(source, first).unwrap_or_default();
+            let (before, pixels) = match own.color {
+                Some(_) => (video.color_after(&own, initial), own.pixel_aspect),
+                None => configured,
+            };
+            let full_range = before.full_range;
+            let there = match given.early {
+                true => (
+                    ColorInfo {
+                        full_range,
+                        ..color
+                    },
+                    pixels,
+                ),
+                false => (color, start.pixel_aspect),
+            };
+            [(before, pixels), there]
+        });
         Self {
             all: BTreeMap::new(),
             initial,
-            tags: (initial, None),
+            configured,
+            tags: configured,
             first,
+            given: given.packet,
+            later,
             by_decoder: states_colors(video.stream.codec, decoder),
             ahead: false,
         }
@@ -104,6 +140,12 @@ impl StatedColors {
         self.by_decoder
     }
 
+    /// The colours where decoding starts, and those of the first picture that
+    /// FFmpeg gives, where that is a later one.
+    pub fn later(&self) -> Option<[Tags; 2]> {
+        self.later
+    }
+
     /// Notes the colours of the picture of packet `index`, which is about to be
     /// decoded, and returns them.
     pub fn note<S: Source>(&mut self, video: &VideoStream, source: &mut S, index: usize) -> Tags {
@@ -111,29 +153,36 @@ impl StatedColors {
             return self.tags;
         };
         if index == self.first {
-            self.tags = (self.initial, None);
+            self.tags = self.configured;
             self.ahead = index > 0;
         }
         if packet.keyframe {
             // Decoding reports a sample that can't be read.
             let start = video.read_start(source, index).unwrap_or_default();
+            if index == self.first && start.color.is_some() {
+                self.tags = (self.initial, None);
+            }
             self.tags.0 = video.color_after(&start, self.tags.0);
             if start.color.is_some() {
                 self.tags.1 = start.pixel_aspect;
                 self.ahead = false;
             }
         }
+        let open = matches!(self.tags.0.matrix, None | Some(2));
+        let before = open && (self.first..self.given).contains(&index);
+        let later = self.later.filter(|_| before).map(|[_, later]| later);
+        let tags = later.unwrap_or(self.tags);
         if packet.presented {
-            self.all
-                .insert((packet.pts, index), (self.tags, !self.ahead));
+            let counts = !self.ahead && later.is_none();
+            self.all.insert((packet.pts, index), (tags, counts));
         }
-        self.tags
+        tags
     }
 
     /// Gives `frame` the matrix and range of its picture, and returns what the
-    /// file states for it. Pictures of one time come in the order of their
-    /// packets.
-    pub fn apply(&mut self, frame: &mut Frame) -> Option<Tags> {
+    /// file states for it, and whether its packet comes before the one that
+    /// FFmpeg gives pictures from. Pictures of one time come in the order of their packets.
+    pub fn apply(&mut self, frame: &mut Frame) -> Option<(Tags, bool)> {
         let pts = frame.pts?;
         let mut same = self.all.range((pts, 0)..=(pts, usize::MAX));
         let (&key, &(tags, counts)) = same.next()?;
@@ -151,7 +200,7 @@ impl StatedColors {
         if !self.by_decoder || frame.color.full_range.is_none() {
             frame.color.full_range = color.full_range.or(frame.color.full_range);
         }
-        Some(tags)
+        Some((tags, key.1 < self.given))
     }
 }
 
@@ -175,6 +224,15 @@ impl FirstColors {
             before: Tags::default(),
             target: None,
         }
+    }
+
+    /// Starts with the frame of the second colours, which comes after undecoded
+    /// ones of the first, as [`StatedColors::later`] says.
+    pub fn start(&mut self, [before, first]: [Tags; 2], format: PixelFormat) {
+        self.before = before;
+        self.target = Some(before.0);
+        self.follow(first, format);
+        self.target = Some(self.before.0);
     }
 
     /// The colours of the next decoded frame, which states `tags`, and those that
@@ -310,8 +368,11 @@ mod tests {
             let mut colors = StatedColors {
                 all: BTreeMap::from([((0, 0), ((of(6, true), Some((4, 3))), true))]),
                 initial: ColorInfo::default(),
+                configured: Tags::default(),
                 tags: Tags::default(),
                 first: 0,
+                given: 0,
+                later: None,
                 by_decoder: states_colors(codec, &info),
                 ahead: false,
             };
@@ -322,7 +383,8 @@ mod tests {
                     .unwrap()
                     .into(),
             };
-            assert_eq!(colors.apply(&mut frame), Some((of(6, true), Some((4, 3)))));
+            let tags = (of(6, true), Some((4, 3)));
+            assert_eq!(colors.apply(&mut frame), Some((tags, false)));
             assert_eq!(frame.color, of(matrix, true));
         }
     }
