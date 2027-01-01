@@ -464,9 +464,11 @@ pub(super) fn rate_is_clear<S: Source>(
     };
     let mut budget = Budget::new(&limits);
     let packets = movie.packets(track.index, &mut *source, &limits, &mut budget);
-    let times: Vec<i64> = (packets.map_err(Failure::library)?.map_while(Result::ok))
-        .map(|packet| packet.dts)
-        .collect();
+    let (times, mut shown): (Vec<i64>, Vec<i64>) =
+        (packets.map_err(Failure::library)?.map_while(Result::ok))
+            .map(|packet| (packet.dts, packet.cts))
+            .unzip();
+    shown.sort_unstable();
     let more = times.get(..before.len() + MORE).unwrap_or(&times);
     let fewer = before.get(..before.len().saturating_sub(MORE));
     let usual = Listing::new(&before);
@@ -475,7 +477,7 @@ pub(super) fn rate_is_clear<S: Source>(
     // FFmpeg lists the timescale for some videos whose common step gives this.
     let average = super::parse_rate(&video_rates(&movie, track, &head, &info, None).1);
     if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds)
-        || !pauses_leave_rate(&times, track.timescale, average, usual)
+        || !pauses_leave_rate(&times, &shown, track.timescale, average, usual)
     {
         return Ok(false);
     }
@@ -518,17 +520,19 @@ pub(super) fn rate_is_clear<S: Source>(
 /// slower standard rate may then fit the first eight or more packets: FFmpeg
 /// could have stopped there and would encode at that rate. In the two recordings
 /// with such an average none fits more than six. Packets without a pause between
-/// them are all read: a change to or from slow motion is not one.
+/// the frames they show, at the times `shown` in order, are all read: a change to
+/// or from slow motion is not one, nor is a decode time moved by reordering.
 #[cfg(feature = "transcode")]
 fn pauses_leave_rate(
     times: &[i64],
+    shown: &[i64],
     timescale: u32,
     average: Option<(u64, u64)>,
     listing: Listing<'_>,
 ) -> bool {
     const FEWEST: usize = 8;
-    // A pause is longer than one part in this many of a second: 99 packets that far apart
-    // reach 4.9 seconds.
+    // A pause is longer than one part in this many of a second: 99 frames that far
+    // apart reach 4.9 seconds.
     const PAUSE: i128 = 20;
     let tb = (1, i64::from(timescale.max(1)));
     let slowest = listing.slowest.first().copied().unwrap_or(0.0);
@@ -558,7 +562,8 @@ fn pauses_leave_rate(
         })
     };
     let all = times.get(..RATE_TIMES.end).unwrap_or(times);
-    let paused = all.windows(2).any(|w| match w {
+    let shown = shown.get(..RATE_TIMES.end).unwrap_or(shown);
+    let paused = shown.windows(2).any(|w| match w {
         [a, b] => i128::from(b.saturating_sub(*a)) * PAUSE > i128::from(tb.1),
         _ => false,
     });
@@ -6217,7 +6222,7 @@ mod tests {
             (0..120).map(time).collect()
         };
         let clear = |times: &[i64], average| {
-            pauses_leave_rate(times, 90_000, Some((average, 1)), Listing::new(&[]))
+            pauses_leave_rate(times, times, 90_000, Some((average, 1)), Listing::new(&[]))
         };
         let judge = |close, pause, average| clear(&times(close, pause), average);
         assert!(judge(21, 110, 30), "a standard rate, 1.7 seconds read");
@@ -6248,6 +6253,12 @@ mod tests {
         assert!(clear(&faster(60, 4502), 70), "the listed rate is encoded");
         assert!(clear(&faster(60, 4501), 69), "no pause, as in slow motion");
         assert!(clear(&faster(100, 90_000), 69), "a pause after the rate");
+        let shown = |shown: &[i64]| {
+            let (times, average) = (faster(60, 4502), Some((69, 1)));
+            pauses_leave_rate(&times, shown, 90_000, average, Listing::new(&[]))
+        };
+        assert!(shown(&faster(60, 4501)), "only the decode times have one");
+        assert!(!shown(&faster(60, 4502)), "the frames shown have one");
         let grid: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 4 * 375).collect();
         assert!(clear(&grid, 10), "no slower rate fits");
         let sixty: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 100).collect();

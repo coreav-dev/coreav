@@ -673,7 +673,8 @@ fn uneven_mp4_frames_of_a_slower_rate_at_the_start_go_to_ffmpeg() {
 }
 
 /// A phone writes slow motion at 240 frames a second between parts at 30. That
-/// lists 240, and FFmpeg encodes at the average rate.
+/// lists 240, and FFmpeg encodes at the average rate. Apple's encoder moves
+/// decode times of reordered frames up to 1/15 second apart.
 #[test]
 fn uneven_mp4_frames_of_slow_motion_match_ffmpeg() {
     let fixture = Fixture::new("mp4-slow-motion");
@@ -696,6 +697,21 @@ fn uneven_mp4_frames_of_slow_motion_match_ffmpeg() {
         assert_eq!(listed_alike(dir, file), "240/1");
         compare_mp4(dir, file);
     }
+    let moved = "setts=pts=PTS:dts='DTS-mod(N\\,2)*if(lt(N\\,90)\\,2999\\,374)'";
+    let copy = ["-i", "end.mov", "-c", "copy", "-bsf:v", moved];
+    let clock = ["-video_track_timescale", "90000", "moved.mov"];
+    ffmpeg(&[&copy[..], &clock].concat(), dir);
+    let shown = ["-select_streams", "v", "-show_entries", "packet=dts"];
+    let times = probe(
+        dir,
+        &[&shown[..], &["-of", "csv=p=0", "moved.mov"]].concat(),
+    );
+    let times: Vec<i64> = (times.lines())
+        .map(|l| l.trim_matches(',').parse().unwrap())
+        .collect();
+    assert!(times.windows(2).take(90).any(|w| w[1] - w[0] > 4500));
+    assert_eq!(listed_alike(dir, "moved.mov"), "240/1");
+    compare_mp4(dir, "moved.mov");
 }
 
 /// No rule that is known gives FFmpeg's rate for every fragmented video.
