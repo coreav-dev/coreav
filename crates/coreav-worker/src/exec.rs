@@ -297,10 +297,10 @@ pub fn kill_group(child: &Child) {
 #[cfg(not(unix))]
 pub fn kill_group(_: &Child) {}
 
-/// The last argument of a worker that the parent started in a process group
-/// made for it.
+/// Set in the environment of a worker that the parent started in a process
+/// group made for it. A backend's own processes start with an empty one.
 #[cfg(unix)]
-pub(crate) const OWN_GROUP_ARG: &str = "--own-group";
+pub(crate) const OWN_GROUP_ENV: &str = "COREAV_WORKER_OWN_GROUP";
 
 /// Ends this process and the rest of its process group, if the parent made
 /// the group for it and it leads the group (Unix). Otherwise it returns: the
@@ -309,9 +309,7 @@ pub(crate) fn end_own_group() {
     #[cfg(unix)]
     {
         use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group};
-        let made_for_it = std::env::args_os()
-            .next_back()
-            .is_some_and(|a| a == OWN_GROUP_ARG);
+        let made_for_it = std::env::var_os(OWN_GROUP_ENV).is_some();
         if made_for_it && getpgrp() == getpid() {
             let _ = kill_current_process_group(Signal::KILL);
         }

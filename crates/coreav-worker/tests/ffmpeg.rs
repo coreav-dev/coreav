@@ -593,7 +593,10 @@ impl Started {
         // Written by a child, because a program that this process holds open
         // for writing while another test forks fails to start with ETXTBSY.
         let idle = dir.join("ffmpeg");
-        let script = r#"printf '#!/bin/sh\nexec /bin/sleep 120\n' > "$1" && chmod 755 "$1""#;
+        // It ends at once if it inherits what the worker is told.
+        let script = r#"
+            printf '#!/bin/sh\n[ -z "$COREAV_WORKER_OWN_GROUP" ] && exec /bin/sleep 120\n' > "$1"
+            chmod 755 "$1""#;
         let written = Command::new("/bin/sh")
             .args(["-c", script, "sh"])
             .arg(&idle)
@@ -610,7 +613,7 @@ impl Started {
         };
         let first = (!worker_leads).then(|| sibling(None));
         let mut worker = Command::new(env!("CARGO_BIN_EXE_coreav-worker"))
-            .args(marked.then_some("--own-group"))
+            .envs(marked.then_some(("COREAV_WORKER_OWN_GROUP", "1")))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .process_group(group(first.as_ref()))
@@ -732,6 +735,10 @@ fn a_worker_whose_parent_is_gone_ends_only_its_own_ffmpeg() {
 #[ignore = "runs with the other FFmpeg tests"]
 fn a_worker_whose_parent_is_gone_ends_the_group_made_for_it() {
     use std::os::unix::process::ExitStatusExt;
+    // The sibling stands for a process that the worker's FFmpeg started. Only
+    // `SandboxedDecoder` tells a worker that a group was made for it, right
+    // when it makes the group, and it kills the same group itself when it is
+    // done with the worker. So a stranger is in it only if it joined on purpose.
     for waits in [false, true] {
         let mut started = Started::new("group", true, true);
         if waits {

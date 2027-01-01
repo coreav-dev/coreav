@@ -476,8 +476,9 @@ parent has gone, killed or not, or has dropped the decoder. The worker's main
 thread may then be waiting for an FFmpeg that writes no frame, and no deadline
 ends that wait where the parent keeps the clock. So the thread that reads the
 input ends the worker. Where the parent made a process group for the worker, it
-says so in the worker's last argument (`--own-group`), and a worker that has the
-argument and leads its group kills that group, as the keeper would. Any other
+sets `COREAV_WORKER_OWN_GROUP` for the worker, and a worker that has the
+variable and leads its group kills that group, as the keeper would. FFmpeg
+starts with an empty environment, so it doesn't inherit the variable. Any other
 worker kills and reaps the FFmpeg it started, and no other process, and exits:
 its group can hold processes that it did not start, and leading a group does not
 show that the group was made for it. A `Close` ends the session in order, without

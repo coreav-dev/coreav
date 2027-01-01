@@ -23,7 +23,7 @@ use coreav_frame::{ColorInfo, Frame, Pixels, SharedMemory, SharedPicture};
 
 use crate::descriptor::{Checked, SlotMemory, Slots, accept, check};
 #[cfg(unix)]
-use crate::exec::OWN_GROUP_ARG;
+use crate::exec::OWN_GROUP_ENV;
 use crate::exec::{has_exited, kill_group};
 use crate::protocol::{
     INLINE, Incoming, Open, ParentMessage, SandboxLimits, Transfer, WorkerBackend, WorkerMessage,
@@ -574,7 +574,7 @@ impl SandboxedDecoder {
         // backend's children too, also when the worker does it because this
         // process is gone.
         #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0).arg(OWN_GROUP_ARG);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0).env(OWN_GROUP_ENV, "1");
         let mut child = command.spawn().map_err(|e| {
             Error::new(
                 ErrorKind::Backend,
