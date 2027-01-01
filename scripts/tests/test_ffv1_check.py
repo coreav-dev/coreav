@@ -271,14 +271,10 @@ class CliCoverage(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 4 if mutation == 'late-fallback' else 1,
                                                        b'', b'I/O error' if mutation == 'late-unrelated' else
                                                        b'video geometry, format or colour changes')
-                if Path(argv[-1]).name.startswith('terminal-colour-change-'):
-                    if mutation == 'colour-destination':
-                        Path(argv[-1]).write_text('replaced')
+                if Path(argv[-1]).name.startswith('colour-change-'):
                     if mutation == 'colour-fallback':
-                        (work / 'fallback.jsonl').write_text('{"not_run":"absent"}\n')
-                    return subprocess.CompletedProcess(argv, 0 if mutation == 'colour-success' else 1,
-                                                       b'', b'I/O error' if mutation == 'colour-unrelated' else
-                                                       b'conflicting stream and frame colour')
+                        (work / 'fallback.jsonl').write_text('{"ran":"external"}\n')
+                    return subprocess.CompletedProcess(argv, 0, b'', b'')
                 if '-y' in argv:
                     if mutation == 'destination' and argv[-1] != '-':
                         Path(argv[-1]).write_text('replaced')
@@ -289,6 +285,17 @@ class CliCoverage(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 4, b'', b'unsupported')
                 if mutation == 'fallback':
                     (work / 'fallback.jsonl').write_text('{"ran":"external"}\n')
+            source = Path(argv[argv.index('-i') + 1]).name if '-i' in argv else ''
+            if source.startswith('colour-chang') and argv[-1] == '-':
+                first, second = {'colour-changing.mkv': (10, 20), 'colour-change-oracle.mkv': (10, 31)}.get(
+                    source, (10, 30))
+                if 'oracle' not in source and 'changing' not in source:
+                    first += mutation == 'colour-first-part'
+                    second = {'colour-unconverted': 20, 'colour-far': 40}.get(mutation, second)
+                    second += mutation == 'colour-strict' and 'strict' in source
+                frames = 2 if mutation == 'colour-short' else 3
+                return subprocess.CompletedProcess(argv, 0, bytes([first]) * 3456 + bytes([second]) * 1152 * frames,
+                                                   b'')
             return subprocess.CompletedProcess(argv, 0, b'', b'')
 
         def probe(_ffprobe, path):
@@ -304,6 +311,8 @@ class CliCoverage(unittest.TestCase):
                 observed['frames'] = [{'width': 32, 'height': 24}, {'width': 64, 'height': 24}]
             if path.name == 'centered.mkv':
                 observed['frames'] = [{'chroma_location': 'left' if mutation == 'chroma-source' else 'center'}] * 3
+            if path.name.startswith('colour-change-') and mutation == 'colour-stated':
+                observed['streams'][0]['color_space'] = 'smpte170m'
             if path.name == 'colour-changing.mkv':
                 matrices = ['bt709'] * 3 + ['smpte170m'] * 3
                 if mutation == 'colour-source':
@@ -346,9 +355,10 @@ class CliCoverage(unittest.TestCase):
         self.assertNotIn('-an', argv)
         self.assertIn({'case': 'terminal-frame-change',
                        'result': 'failed, destination preserved, no fallback'}, records)
-        for strict in (0, 1):
-            self.assertIn({'case': f'terminal-colour-change-{strict}',
-                           'result': 'failed, destination preserved, no fallback'}, records)
+        self.assertIn({'case': 'colour-change', 'result': 'one matrix and range, as the oracle writes'}, records)
+        outputs = {Path(argv[-1]).name: argv for argv, _ in commands if 'ffv1' in argv}
+        self.assertNotIn('--strict-safe', outputs['colour-change-coreav.mkv'])
+        self.assertIn('--strict-safe', outputs['colour-change-strict.mkv'])
 
     def test_encoder_execution_fallback_and_destination_replacement_fail(self):
         for mutation in ('encoder', 'fallback', 'destination', 'late-fallback', 'late-fallback-log', 'late-destination'):
@@ -367,9 +377,9 @@ class CliCoverage(unittest.TestCase):
                 with self.assertRaises(gate.GateError):
                     self.exercise(Path(directory), mutation)
 
-    def test_midstream_colour_change_requires_the_actual_source_and_terminal_failure(self):
-        for mutation in ('colour-success', 'colour-unrelated', 'colour-source', 'colour-geometry',
-                         'colour-fallback', 'colour-destination'):
+    def test_midstream_colour_change_requires_the_actual_source_and_the_oracles_colours(self):
+        for mutation in ('colour-source', 'colour-geometry', 'colour-fallback', 'colour-stated', 'colour-short',
+                         'colour-first-part', 'colour-strict', 'colour-unconverted', 'colour-far'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaises(gate.GateError):
                     self.exercise(Path(directory), mutation)
