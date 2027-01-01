@@ -1956,18 +1956,24 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "it is not supported on this output",
         ));
     }
+    // Beside a rate alone, sound can be copied.
+    let limited = command.frames.limit.is_some();
+    let video = Spec::Kind(Kind2::Video, None);
     let copied = command
         .codecs
         .iter()
         .enumerate()
         .any(|(at, (spec, codec))| {
-            *codec == Codec::Copy && !command.codecs.iter().skip(at + 1).any(|(later, _)| {
+            let counts = limited || !matches!(spec, Spec::Kind(Kind2::Audio, _));
+            *codec == Codec::Copy && counts && !command.codecs.iter().skip(at + 1).any(|(later, _)| {
                 later == spec
                     || *later == Spec::All
+                    || !limited && *spec == Spec::All && *later == video
                     || matches!((later, spec), (Spec::Kind(a, None), Spec::Kind(b, _)) if a == b)
             })
         });
-    let encoded_limit = matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
+    let encoded_limit = (matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
+        || !limited && command.muxer == Muxer::Flv)
         && !copied
         && command.frames
             == (FrameOptions {

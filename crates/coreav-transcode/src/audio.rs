@@ -1056,6 +1056,7 @@ fn encode_after<S: Source>(
                     ));
                 }
                 options.skip_leading_silence = false;
+                feed.leading = 0;
             }
             let summary =
                 coreav_audio::decode(&mut source, &options, limits, feed).map_err(audio_error)?;

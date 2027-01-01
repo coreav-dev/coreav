@@ -296,6 +296,7 @@
     "lossless_outputs_have_no_silence_before_late_audio",
     "opus_without_an_edit_list_keeps_its_time",
     "passthrough_encodes_count_from_the_files_start",
+    "silence_of_edits_in_gaps_starts_with_the_file",
     "text_behind_many_bytes_in_fragments_does_not_set_the_start",
     "text_behind_two_videos_in_fragments_can_set_the_start",
     "text_in_fragments_sets_the_start_only_where_ffprobe_reads_it"
@@ -793,6 +794,8 @@
   "crates/coreav-cli/tests/ffmpeg_matroska_rate.rs": [
     "a_frame_limit_behind_a_pause_in_mp4_ends_the_sound_as_ffmpeg_does",
     "a_frame_limit_ends_the_sound_at_a_whole_frame_behind_a_pause",
+    "a_given_rate_places_mp4_frames_as_ffmpeg_does",
+    "a_given_rate_that_cannot_be_kept_goes_to_ffmpeg",
     "a_late_mp4_video_with_damaged_sizes_goes_to_ffmpeg",
     "a_sound_track_without_packets_does_not_set_the_start",
     "an_mp4_video_cut_inside_a_frame_starts_with_the_next",

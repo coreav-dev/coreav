@@ -435,6 +435,14 @@ pub(super) fn frame_rates<S: Source>(source: &mut S) -> Result<Vec<(usize, Strin
         .collect()
 }
 
+/// Whether the movie has fragments or announces them.
+#[cfg(feature = "transcode")]
+pub(super) fn is_fragmented<S: Source>(source: &mut S) -> Result<bool, Failure> {
+    let limits = Limits::default();
+    let movie = coreav_isobmff::probe(source, &limits, &Allowlist::listing());
+    Ok(movie.map_err(Failure::library)?.fragmented)
+}
+
 /// Whether the rate that `ffprobe` lists for the video at `stream_index` is
 /// clear: it stays the same with the limits of [`Listing`], which are fitted to
 /// FFmpeg's answers, moved to either side, and with a few packets more or fewer

@@ -633,19 +633,19 @@ pub(super) fn numbered(
     report: &Report,
     video: &VideoStream,
 ) -> Option<coreav_transcode::Numbered> {
+    // MPEG-TS cannot keep the times of more frames a second apart.
+    let kept = |numbered: &coreav_transcode::Numbered| {
+        u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
+    };
     let filled = || placed(command, report, video, Some(MAX_REPEATED));
     if command.frames.rate.is_some() {
-        return filled();
+        return filled().filter(|numbered| !command.encoding.exact_rate || kept(numbered));
     }
     let open = || placed(command, report, video, None);
     if !command.encoding.exact_rate {
         return open();
     }
     let matroska = video.container == Container::Matroska;
-    // MPEG-TS cannot keep the times of more frames a second apart.
-    let kept = |numbered: &coreav_transcode::Numbered| {
-        u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
-    };
     let filled = filled().filter(|numbered| matroska || kept(numbered));
     // A Matroska source whose output would need more leaves its gaps open.
     filled.or_else(|| open().filter(|_| matroska))

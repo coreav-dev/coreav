@@ -986,6 +986,27 @@ fn a_delay_without_audio_after_it_stays_silence() {
     }
 }
 
+/// Where such edits fall into gaps between packets, the gaps do not move the
+/// silence.
+#[test]
+fn silence_of_edits_in_gaps_starts_with_the_file() {
+    let fixture = fixture("gaps");
+    let dir = &fixture.0;
+    let gap = "setts=ts=if(gte(N\\,47)\\,TS+48000\\,TS)";
+    let aac = ["-i", "both.mp4", "-c:v", "copy", "-c:a", "aac", "aac.mp4"];
+    ffmpeg(dir, &aac);
+    let copy = ["-i", "aac.mp4", "-c", "copy", "-bsf:a", gap, "gap.mp4"];
+    ffmpeg(dir, &copy);
+    // The sound has no packets from 0.98 s to 1.98 s.
+    let edits = [(500, None), (400, Some(1.25)), (200, Some(60.0))];
+    edited(dir, "gap.mp4", 1, &edits, "in.mp4");
+    let encode = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "out.mp4"];
+    let result = native(dir, &encode);
+    assert!(result.status.success(), "{result:?}");
+    let first = packet_times(dir, "out.mp4")[0];
+    assert!(first <= 0.0, "{first}");
+}
+
 /// `-fps_mode passthrough` keeps the times of the frames, counted from the
 /// start of the whole file: the same streams give the same output wherever
 /// they start.

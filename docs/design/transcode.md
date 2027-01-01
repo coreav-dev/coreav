@@ -2004,7 +2004,11 @@ Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
 stream's rate and gives every frame of the output a number at that rate.
 `coreav ffmpeg` does the same for a libx264 encode of one Matroska or WebM
 file to MP4 or Matroska, with the rate of frame output ("Constant output
-rate" in [`frame-output.md`](frame-output.md)):
+rate" in [`frame-output.md`](frame-output.md)). With `-r` every MP4 or MOV
+source is numbered too, an evenly spaced one included. The rate is then known,
+so the source's own does not have to be clear ("Uneven times" above). Only
+fragmented files with uneven frames, or whose video starts later than 0, are
+left to FFmpeg, because their start is not always known:
 
 - The rate is `-r`, or the one the source's times, frame duration and H.264
   headers give.
@@ -2477,8 +2481,8 @@ output, before the encoder starts:
   that (B9's Q2 pairs every frame with FFmpeg's output of the same command, and
   fails when the counts differ). The others, and the frames of a Matroska
   source, are numbered as FFmpeg does ("Sources at FFmpeg's rate", below). A
-  source whose rate or times are not known is refused. So is an MP4 or MOV
-  source whose listed rate is a close call: a wrong rate would give every frame
+  source whose rate or times are not known is refused. So is, without `-r`, an
+  MP4 or MOV source whose listed rate is a close call: a wrong rate would give every frame
   another time. It counts as one where the file has a second video, or where
   the listed rate changes when the limits that choose it move a little (0.03
   and 0.08 in place of 0.04, 0.014 in place of 0.01, "`r_frame_rate`" in

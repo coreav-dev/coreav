@@ -405,7 +405,8 @@ For 16-bit PCM in MP4, use -c:a pcm_s16le, beside encoded video or, for
 mono 48 kHz audio, alone.
 From MP4 to MP4 without audio or with AAC or MP3 audio, an encode of the
 video also takes -ss before or after -i, with -t before or after it or,
-without MP3, -frames:v.
+without MP3, -frames:v. From MP4 or MOV, -r after -i sets the frame rate of
+the encode, to MP4, Matroska, HLS or FLV.
 Use -vn or -map a to select audio only. Audio encoding needs no video decoder.
 With -c:v copy they copy one MP4/MOV video stream to MP4 beside audio
 encoded to AAC, which may come from another MP4/MOV input.
@@ -2967,10 +2968,11 @@ fn transcode_job(
     if (command.input_until.is_some() || command.until.is_some()) && !matroska {
         return Err(Refusal::not_native("-to while encoding"));
     }
-    if command.frames.rate.is_some() && (!matroska || command.encoding.passthrough) {
-        return Err(Refusal::not_native(
-            "-r while encoding from another source than Matroska",
-        ));
+    if command.frames.rate.is_some() && command.encoding.passthrough {
+        return Err(Refusal::not_native("-r with -fps_mode passthrough"));
+    }
+    if command.frames.rate.is_some() && command.encoding.exact_rate && matroska {
+        return Err(Refusal::not_native("-r from Matroska to HLS"));
     }
     if command.input_seek.is_some() && command.seek.is_some() {
         return Err(Refusal::not_native(

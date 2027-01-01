@@ -196,6 +196,12 @@ pub(crate) fn listed_rate_is_clear<S: Source>(
     )
 }
 
+/// Whether an MP4 or MOV file has movie fragments or announces them.
+#[cfg(feature = "transcode")]
+pub(crate) fn is_fragmented<S: Source>(source: &mut S) -> Result<bool, Failure> {
+    iso::is_fragmented(&mut coreav_isobmff::BufferedSource::new(source))
+}
+
 /// One chapter.
 #[derive(Clone, Debug)]
 pub struct Chapter {

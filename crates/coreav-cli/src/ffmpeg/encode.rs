@@ -932,7 +932,7 @@ pub(super) fn check_source(
         late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
-    if !matroska && even() {
+    if !matroska && command.frames.rate.is_none() && even() {
         return Ok(checked(None));
     }
     let numbered = super::frames::numbered(command, report, &stream);
@@ -963,8 +963,13 @@ pub(super) fn check_source(
             .into());
         }
         let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
-        let clear =
-            matroska || crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false);
+        let given = command.frames.rate.is_some();
+        let clear = matroska
+            || if given {
+                even() || crate::ffprobe::is_fragmented(&mut file).is_ok_and(|is| !is)
+            } else {
+                crate::ffprobe::listed_rate_is_clear(&mut file, video).unwrap_or(false)
+            };
         if !clear {
             return Err(Refusal::not_native(
                 "a source whose frames are not evenly spaced and fit no rate clearly, \
@@ -974,6 +979,7 @@ pub(super) fn check_source(
             .into());
         }
         if !matroska
+            && !given
             && !super::frames::rate_is_likely(
                 &stream.packets,
                 stream.time_base,
@@ -989,7 +995,14 @@ pub(super) fn check_source(
         }
         return Ok(checked(Some(numbered.clone())));
     }
-    let placed = [command.input_until, command.until, command.frames.rate];
+    if command.frames.rate.is_some() {
+        return Err(Refusal::not_native(
+            "-r on a video whose frames ffmpeg may place at other times, \
+             or whose gaps it would fill with very many frames",
+        )
+        .into());
+    }
+    let placed = [command.input_until, command.until];
     if matroska
         && (placed.iter().any(Option::is_some)
             || command.input_seek.or(command.seek).is_some()
@@ -997,7 +1010,7 @@ pub(super) fn check_source(
             || command.frames.limit.is_some())
     {
         return Err(Refusal::not_native(
-            "a seek, a limit or -r on a Matroska video of unknown rate, or one that leaves no frame",
+            "a seek or a limit on a Matroska video of unknown rate, or one that leaves no frame",
         )
         .into());
     }
