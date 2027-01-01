@@ -175,6 +175,8 @@
     "a_late_seek_does_not_wait_for_the_frames_it_leaves_out",
     "a_later_start_among_keyframes_keeps_the_pinned_ffmpegs_durations",
     "a_long_image_pipe_is_whole_or_left_to_the_fallback",
+    "a_long_pause_keeps_all_images_as_in_the_pinned_ffmpeg",
+    "a_long_pause_leaves_the_listed_rate_as_in_the_pinned_ffmpeg",
     "a_low_stated_rate_limits_the_repeats_as_in_the_pinned_ffmpeg",
     "a_matrix_turns_an_encode_once_whichever_decoder_runs",
     "a_message_swaps_the_pixel_shape_whichever_decoder_runs",

@@ -185,7 +185,7 @@ pub(crate) fn source_frame_rates<S: Source>(
 
 /// Whether the rate that `ffprobe` lists for this video of an MP4 or MOV file is
 /// sure to be the one listed here ([`iso::rate_is_clear`]).
-#[cfg(feature = "transcode")]
+#[cfg(feature = "thumbnail")]
 pub(crate) fn listed_rate_is_clear<S: Source>(
     source: &mut S,
     stream_index: usize,
@@ -365,7 +365,7 @@ pub struct PrintedTiming {
 
 impl Report {
     /// The `r_frame_rate` that `ffprobe` prints for the stream at `index`.
-    #[cfg(feature = "transcode")]
+    #[cfg(feature = "thumbnail")]
     pub(crate) fn listed_rate(&self, index: usize) -> Option<(u64, u64)> {
         let printed = self.printed_rates.iter().find(|(i, _)| *i == index);
         match printed {
