@@ -5434,7 +5434,7 @@ fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
     let Some(f) = fixture("ffv1-vp9-colours") else {
         return;
     };
-    for (name, matrix) in [("none", "unknown"), ("b", "smpte170m")] {
+    for (name, matrix) in [("none", "unknown"), ("a", "bt709"), ("b", "smpte170m")] {
         checked(
             Command::new(f.oracle.ffmpeg())
                 .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
@@ -5445,22 +5445,42 @@ fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
                 .arg(f.dir.join(format!("{name}.mkv"))),
         );
     }
-    for (parts, stated) in [
-        (&["none"][..], "tv,bt709,unknown,unknown"),
-        (&["none", "b"], "tv,unknown,unknown,unknown"),
-    ] {
-        let (joined, input) = (f.dir.join("joined.mkv"), f.dir.join("input.mkv"));
+    let encoded = |parts: &[&str], container: &str, extension: &str| {
+        let joined = f.dir.join("joined.mkv");
+        let input = f.dir.join("input").with_extension(extension);
         join_parts(&f, parts, &joined);
         checked(
             Command::new(f.oracle.ffmpeg())
                 .args(["-v", "error", "-y", "-i"])
                 .arg(&joined)
-                .args(["-c", "copy", "-colorspace", "bt709"])
+                .args(["-c", "copy", "-colorspace", container])
                 .arg(&input),
         );
-        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
-        assert_eq!(colours, stated, "{parts:?}");
-        assert!(ours == theirs, "{parts:?}");
+        ffv1_of(&f, &input)
+    };
+    // The parts hold the same samples, so a part without a matrix has to give what
+    // the one that states the container's matrix gives.
+    for (container, parts, same) in [
+        ("bt709", &["none"][..], &["a"][..]),
+        ("bt709", &["none", "a"], &["a", "a"]),
+        ("bt709", &["none", "b"], &["a", "b"]),
+        ("bt709", &["a", "none"], &["a", "a"]),
+        ("bt709", &["b", "none", "a"], &["b", "a", "a"]),
+        ("smpte170m", &["a", "none"], &["a", "b"]),
+        ("unknown", &["a", "none"], &["a", "b"]),
+    ] {
+        for extension in ["mkv", "mp4"] {
+            let (colours, [ours, _]) = encoded(parts, container, extension);
+            let (mut stated, [all, theirs]) = encoded(same, container, extension);
+            if extension == "mp4" && parts == ["none"] {
+                stated = "tv,unknown,unknown,unknown".to_owned();
+            }
+            assert_eq!(colours, stated, "{container} {parts:?} {extension}");
+            assert!(ours == all, "{container} {parts:?} {extension}");
+            if same.iter().all(|part| *part == same[0]) {
+                assert!(ours == theirs, "{container} {parts:?} {extension}");
+            }
+        }
     }
 }
 

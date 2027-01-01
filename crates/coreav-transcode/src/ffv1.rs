@@ -410,7 +410,7 @@ struct Alike {
     by_container: bool,
     /// What the track states where the frames state nothing.
     container: ColorInfo,
-    /// Some frame stated a matrix.
+    /// Some frame states a matrix itself.
     named: bool,
     first: Option<First>,
     /// What the frames were converted to, where the first one doesn't state it.
@@ -424,8 +424,8 @@ impl Alike {
     fn take(&mut self, mut frame: Frame) -> Result<Frame, Error> {
         let (format, coded) = (frame.format(), frame.color);
         let [own, target] = self.colors.follow(&mut frame);
-        self.named |= own.matrix.is_some();
         let stated = std::mem::replace(&mut frame.color, coded);
+        self.named |= stated.matrix.is_some();
         let (colors, by_container) = (&self.colors, self.by_container);
         let container = &mut self.container;
         let first = *self.first.get_or_insert_with(|| {
@@ -774,8 +774,9 @@ pub fn transcode<S: Source, W: Write>(
     let (initial, given) = opening(&video, &mut source, 0);
     let info = decoder.info();
     let by_container = video.stream.codec == coreav_decode::Codec::Av1;
+    let colors = Colors::new(&video, &mut source, info, false, (0, given), initial);
     let mut alike = Alike {
-        colors: Colors::new(&video, &mut source, info, false, (0, given), initial),
+        colors: colors.with_unstated(video.unstated_matrix()),
         by_container,
         container: match by_container {
             true => ColorInfo::default(),
@@ -864,18 +865,10 @@ pub fn transcode<S: Source, W: Write>(
     } else if let Media::Video { colour, .. } = &mut track.media
         && video.stream.codec == coreav_decode::Codec::Vp9
         && !alike.named
-        && video.stream.color.matrix != Some(0)
     {
-        // VP9 leaves a matrix that it doesn't state to the container (clause 7.2.2).
-        let ColorInfo {
-            primaries,
-            transfer,
-            matrix,
-            ..
-        } = video.stream.color;
-        colour.primaries = colour.primaries.or(primaries.map(u16::from));
-        colour.transfer = colour.transfer.or(transfer.map(u16::from));
-        colour.matrix = colour.matrix.or(matrix.map(u16::from));
+        // The `vpcC` box of MP4 alone names none, as in FFmpeg: after a cut it
+        // can be that of a part that is gone.
+        colour.matrix = (colour.matrix).and(video.stream.color.matrix.map(u16::from));
     }
     if let Some(rate) = options.frame_rate {
         state_rate(&mut track, &mut run.packets, video.time_base, rate);

@@ -2448,6 +2448,8 @@ pub(crate) struct Colors {
     shown: bool,
     /// Those that the file states apart from its pictures.
     source: ColorInfo,
+    /// The matrix of the pictures that state none.
+    unstated: Option<u8>,
     /// The matrix and range that the first frame encoded is converted to, and
     /// its own primaries and transfer.
     opened: Option<ColorInfo>,
@@ -2470,7 +2472,16 @@ impl Colors {
             stated,
             shown: false,
             source: video.initial_color(),
+            unstated: None,
             opened: None,
+        }
+    }
+
+    /// Gives pictures that state no matrix this one.
+    pub(crate) fn with_unstated(self, matrix: Option<u8>) -> Self {
+        Self {
+            unstated: matrix,
+            ..self
         }
     }
 
@@ -2488,8 +2499,10 @@ impl Colors {
 
     /// The colours of `frame` and those to convert it to.
     pub(crate) fn follow(&mut self, frame: &mut Frame) -> [ColorInfo; 2] {
+        let unstated = self.unstated;
         // FFmpeg takes an unstated range for limited when it encodes.
         let ranged = |color: ColorInfo| ColorInfo {
+            matrix: color.matrix.or(unstated),
             full_range: color.full_range.or(Some(false)),
             ..color
         };

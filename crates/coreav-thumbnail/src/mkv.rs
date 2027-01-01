@@ -158,7 +158,11 @@ pub(crate) fn plan<S: Source>(
     crate::reserve(planning, &mut stated, packets.len())?;
     stated.resize(packets.len(), true);
     Ok(Plan {
-        container_color: Default::default(),
+        container_color: color_info(match codec {
+            // `color` has the matrix of the first frame where the track states none.
+            Codec::Vp9 => track.colour,
+            _ => track.color,
+        }),
         indexed: false,
         warnings: Vec::new(),
         stream_index: track.stream_index,
