@@ -2,7 +2,7 @@
 //! converts all its pictures to (`docs/design/frame-output.md`, "A change of
 //! matrix or range").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use coreav_decode::{Codec, DecoderInfo};
 use coreav_frame::{ColorInfo, Frame, Picture, PixelFormat};
@@ -61,6 +61,63 @@ impl VideoStream {
         });
         read && (late || open || first.color.is_some_and(container))
     }
+
+    /// The packets whose pictures FFmpeg gives in another matrix or range than
+    /// the pictures shown before them, where it starts as
+    /// [`StatedColors::new`] says. It then counts a limit of the input anew.
+    /// The last `delay` pictures before a change, as many as are reordered, have
+    /// the new matrix and range already where they state none.
+    /// Only those that can move the end of the pictures from `start` ticks
+    /// after the first one on that `length` ticks hold.
+    pub fn color_changes<S: Source>(
+        &self,
+        source: &mut S,
+        (first, given): (usize, Given),
+        initial: ColorInfo,
+        delay: usize,
+        (start, length): (i128, i128),
+    ) -> BTreeSet<usize> {
+        let shown = || self.packets.iter().filter(|packet| packet.presented);
+        let times = || shown().map(|packet| i128::from(packet.pts));
+        let from = times().min().unwrap_or(0).saturating_add(start);
+        let from = times().filter(|pts| *pts >= from).min().unwrap_or(from);
+        let mut end = from.saturating_add(length);
+        let mut colors = StatedColors::read(self, source, false, first, given, initial);
+        let mut before = colors.tags.0;
+        let mut past = false;
+        for (index, packet) in self.packets.iter().enumerate().skip(first) {
+            if packet.keyframe && past {
+                break;
+            }
+            let (now, _) = colors.note(self, source, index);
+            if packet.keyframe {
+                if now != std::mem::replace(&mut before, now) {
+                    end = end.max(i128::from(packet.pts).saturating_add(length));
+                }
+                past = i128::from(packet.pts) >= end;
+            }
+        }
+        let stated = |color: ColorInfo| color.matrix.filter(|matrix| *matrix != 2);
+        let given = |(key, (tags, _)): (&(i64, usize), &(Tags, bool))| {
+            (key.1, stated(tags.0), tags.0.full_range)
+        };
+        let shown: Vec<_> = colors.all.iter().map(given).collect();
+        let mut before = None;
+        let mut changes = BTreeSet::new();
+        for (place, &(index, matrix, range)) in shown.iter().enumerate() {
+            let next = || shown.iter().skip(place).take(delay.saturating_add(1));
+            let now = (
+                matrix.or_else(|| next().find_map(|next| next.1)),
+                range.or_else(|| next().find_map(|next| next.2)),
+                // FFmpeg names another pixel format for full range, by the picture's own.
+                range == Some(true),
+            );
+            if before.replace(now).is_some_and(|before| before != now) {
+                changes.insert(index);
+            }
+        }
+        changes
+    }
 }
 
 /// The matrix and range that FFmpeg applies to each picture, which the sync
@@ -102,6 +159,18 @@ impl StatedColors {
         given: Given,
         initial: ColorInfo,
     ) -> Self {
+        let by_decoder = states_colors(video.stream.codec, decoder);
+        Self::read(video, source, by_decoder, first, given, initial)
+    }
+
+    fn read<S: Source>(
+        video: &VideoStream,
+        source: &mut S,
+        by_decoder: bool,
+        first: usize,
+        given: Given,
+        initial: ColorInfo,
+    ) -> Self {
         let configured = video.configured_tags(initial);
         let later = (given.packet > first).then(|| {
             let start = video.read_start(source, given.packet).unwrap_or_default();
@@ -133,7 +202,7 @@ impl StatedColors {
             first,
             given: given.packet,
             later,
-            by_decoder: states_colors(video.stream.codec, decoder),
+            by_decoder,
             ahead: false,
         }
     }

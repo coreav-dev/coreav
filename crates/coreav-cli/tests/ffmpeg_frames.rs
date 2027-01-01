@@ -5200,6 +5200,111 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
     }
 }
 
+/// FFmpeg counts a `-t` or `-to` before `-i` anew from the first picture of
+/// another matrix or range on, unless it has ended before. Reordered pictures
+/// that state no matrix or range already have the next ones when the keyframe that
+/// states them is decoded.
+#[test]
+fn input_limits_count_anew_at_new_colours_whichever_decoder_runs() {
+    let Some(f) = fixture("limit-colours") else {
+        return;
+    };
+    for (name, matrix, primaries, range, reordered) in [
+        ("a", "bt709", "bt709", "tv", "0"),
+        ("b", "smpte170m", "smpte170m", "tv", "0"),
+        ("full", "bt709", "bt709", "pc", "0"),
+        ("primaries", "bt709", "smpte170m", "tv", "0"),
+        ("open", "unknown", "bt709", "tv", "2"),
+        ("nothing", "unknown", "unknown", "unknown", "2"),
+    ] {
+        let source = "testsrc2=size=64x48:rate=10:duration=1";
+        let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={primaries}");
+        let source = format!("{source},setparams=range={range}:{of}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-color_range", range])
+                .args(["-c:v", "libx264", "-bf", reordered, "-g", "5"])
+                .args(["-threads", "1"])
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    let counts = |input: &Path, before: &[&str], after: &[&str], name: &str| {
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        own.arg("ffmpeg");
+        [own, Command::new(f.oracle.ffmpeg())].map(|mut program| {
+            let dir = f.dir.join("frames");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            checked(
+                program
+                    .args(["-v", "error"])
+                    .args(before)
+                    .arg("-i")
+                    .arg(input)
+                    .args(after)
+                    .arg(dir.join(name))
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                    .env("COREAV_X264", f.dir.join("no-x264-program"))
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+            if name.contains('%') {
+                return std::fs::read_dir(&dir).unwrap().count();
+            }
+            let output = dir.join(name);
+            if name.ends_with("yuv") {
+                let bytes = std::fs::metadata(output).unwrap().len();
+                return usize::try_from(bytes).unwrap() / (64 * 48 * 3 / 2);
+            }
+            let listed = checked(
+                Command::new(f.oracle.ffprobe())
+                    .args(["-v", "error", "-count_packets", "-of", "csv=p=0"])
+                    .args(["-show_entries", "stream=nb_read_packets"])
+                    .arg(output),
+            );
+            String::from_utf8(listed).unwrap().trim().parse().unwrap()
+        })
+    };
+    for (parts, extension, before, frames) in [
+        (&["a", "b"][..], "mp4", &["-t", "1.3"][..], 20),
+        (&["a", "b"], "mkv", &["-to", "1.3"], 20),
+        (&["a", "b"], "mp4", &["-t", "0.7"], 7),
+        (&["a", "b"], "mkv", &["-ss", "0.3", "-t", "0.8"], 15),
+        (&["a", "b", "a"], "mp4", &["-t", "1.1"], 30),
+        (&["a", "b", "a"], "mkv", &["-t", "1.1"], 30),
+        (&["a", "b", "b"], "mp4", &["-t", "1.3"], 23),
+        (&["a", "full"], "mkv", &["-t", "1.3"], 20),
+        (&["full", "a"], "mp4", &["-t", "1.3"], 20),
+        (&["a", "primaries"], "mp4", &["-t", "1.3"], 13),
+        (&["open", "a"], "mkv", &["-t", "0.85"], 17),
+        // At a rate just above 10.
+        (&["nothing", "a"], "mp4", &["-t", "0.85"], 19),
+        (&["nothing", "full"], "mp4", &["-t", "0.85"], 21),
+    ] {
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, parts, &input);
+        let encode = &["-c:v", "libx264", "-preset", "ultrafast"][..];
+        let mut outputs = vec![
+            (&[][..], "frames.yuv"),
+            (&[], "%02d.png"),
+            (encode, "encode.mp4"),
+        ];
+        // From MP4, these go to the fallback.
+        if extension == "mkv" {
+            outputs.push((encode, "encode.mkv"));
+        }
+        for (after, name) in outputs {
+            let [ours, theirs] = counts(&input, before, after, name);
+            let label = format!("{parts:?} {extension} {before:?} {name}");
+            assert_eq!(ours, theirs, "{label}");
+            if name == "frames.yuv" {
+                assert_eq!(ours, frames, "{label}");
+            }
+        }
+    }
+}
+
 /// Writes the Matroska files `parts` one after the other, as they are coded.
 fn join_parts(f: &Fixture, parts: &[&str], output: &Path) {
     let list: String = (parts.iter())

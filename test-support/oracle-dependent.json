@@ -227,6 +227,7 @@
     "images_of_video_that_changes_size_are_scaled_as_the_pinned_ffmpeg_does",
     "images_repeat_held_frames_as_the_pinned_ffmpeg_does",
     "images_to_a_pipe_are_the_pinned_ffmpegs",
+    "input_limits_count_anew_at_new_colours_whichever_decoder_runs",
     "late_video_beside_opus_starts_as_in_the_pinned_ffmpeg",
     "matroska_frames_that_last_no_whole_tick_are_chosen_as_by_the_pinned_ffmpeg",
     "matroska_without_a_frame_duration_drops_the_pinned_ffmpegs_frames",

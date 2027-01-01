@@ -141,6 +141,9 @@ pub struct Request {
     pub numbered: Option<coreav_transcode::Numbered>,
     /// The packet that FFmpeg starts to decode at; only `coreav ffmpeg` asks.
     pub first_decoded: usize,
+    /// The packets from whose frames on the input's duration in `limit` counts
+    /// anew; only `coreav ffmpeg` asks.
+    pub limits_anew: std::collections::BTreeSet<usize>,
     /// The source's time at which the output starts where the frames keep
     /// their own times, in whole microseconds; only `coreav ffmpeg` asks.
     pub origin_us: i64,
@@ -299,6 +302,7 @@ pub fn run<S: Source>(
         limit: request.limit,
         numbered: request.numbered.clone(),
         first_decoded: request.first_decoded,
+        limits_anew: request.limits_anew.clone(),
         origin_us: request.origin_us,
         audio_start: request.audio_start,
         copied_audio_bit_rate: request.copied_audio_bit_rate,

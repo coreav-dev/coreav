@@ -236,6 +236,28 @@ fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
     ))
 }
 
+/// The packets from whose frames on FFmpeg counts a `-t` or `-to` before `-i`
+/// anew because the matrix or range changes there, when it starts to decode at
+/// packet `first`.
+pub(super) fn limits_anew<S: Source>(
+    command: &Command,
+    report: &Report,
+    video: &VideoStream,
+    source: &mut S,
+    first: usize,
+) -> BTreeSet<usize> {
+    let window = windows(command, video.time_base).map(|(input, _)| input);
+    let limited = window.and_then(|window| Some((window.start.unwrap_or(0), window.duration?)));
+    let Some(window) = limited else {
+        return BTreeSet::new();
+    };
+    let stream = report.streams.get(video.stream_index);
+    let delay = stream.and_then(reordering).unwrap_or(0);
+    let initial = video.opening_color(source, delay == 0);
+    let given = video.first_given(source, first, delay);
+    video.color_changes(source, (first, given), initial, delay, window)
+}
+
 /// How much earlier FFmpeg looks for a keyframe in a Matroska file whose
 /// video has reordered frames, in microseconds: three frames at 23 a second.
 const SEEK_EARLIER: i128 = 3_000_000 / 23;
@@ -550,9 +572,11 @@ struct Places {
 impl Places {
     /// The places of the frames `shown`, each a packet's index, its time and
     /// its duration, with up to `repeats` frames more where the source has
-    /// none, or with its gaps left open. `None` when they take more.
+    /// none, or with its gaps left open. `None` when they take more. The input's
+    /// limit counts anew from the frames of the packets `anew`.
     fn of(
         pacer: &mut Pacer,
+        anew: &BTreeSet<usize>,
         shown: impl ExactSizeIterator<Item = Option<(usize, i128, i128)>>,
         packets: usize,
         limit: Option<u64>,
@@ -570,6 +594,9 @@ impl Places {
                 break;
             }
             let (index, start, duration) = frame?;
+            if anew.contains(&index) {
+                pacer.restart_input();
+            }
             if repeats.is_none() {
                 if let Some((number, lasts)) = pacer.number(start, duration)? {
                     places.write(index, number, lasts, 1)?;
@@ -632,12 +659,13 @@ pub(super) fn numbered(
     command: &Command,
     report: &Report,
     video: &VideoStream,
+    anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
-    let filled = || placed(command, report, video, Some(MAX_REPEATED));
+    let filled = || placed(command, report, video, Some(MAX_REPEATED), anew);
     if command.frames.rate.is_some() {
         return filled();
     }
-    let open = || placed(command, report, video, None);
+    let open = || placed(command, report, video, None, anew);
     if !command.encoding.exact_rate {
         return open();
     }
@@ -721,6 +749,7 @@ fn placed(
     report: &Report,
     video: &VideoStream,
     repeats: Option<u64>,
+    anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
     let matroska = video.container == Container::Matroska;
     if command.encoding.passthrough
@@ -781,7 +810,14 @@ fn placed(
         Some((index, time.start, time.duration))
     });
     let packets = video.packets.len();
-    let places = Places::of(&mut pacer, shown, packets, command.frames.limit, repeats)?;
+    let places = Places::of(
+        &mut pacer,
+        anew,
+        shown,
+        packets,
+        command.frames.limit,
+        repeats,
+    )?;
     // FFmpeg leaves such a frame out, and `-r` does as it does.
     if pacer.skipped() && command.frames.rate.is_none() {
         return None;
@@ -993,8 +1029,16 @@ fn decode(
     for packet in unread.filter(|p| p.presented) {
         *left_out.entry(packet.pts).or_default() += 1;
     }
+    // Without the window, which would read far more than is looked at.
+    let mut file = source.into_inner();
+    let initial = video.opening_color(&mut file, delay == 0);
+    let first = from.unsure.unwrap_or(from.first);
+    let given = video.first_given(&mut file, first, delay);
+    let anew = limits_anew(command, report, &video, &mut file, first).into_iter();
+    let anew = anew.filter_map(|index| video.packets.get(index));
     let choice = Choice {
         times,
+        anew: anew.map(|packet| packet.pts).collect(),
         left_out,
         believed: Believed::new(video.container, &video.packets, &from, skipped, delay),
         pacer,
@@ -1002,8 +1046,6 @@ fn decode(
         count: 0,
         any: false,
     };
-    // Without the window, which would read far more than is looked at.
-    let mut file = source.into_inner();
     let coded = if video.orientation == Some(Orientation::UPRIGHT) && !command.noautorotate {
         coded_orientation(&video, &mut file, choice.clone(), &from)?
     } else {
@@ -1028,9 +1070,6 @@ fn decode(
     // For raw output FFmpeg as the decoder converts pictures itself, but from
     // the start of the file and not from the keyframe of an input seek, and it
     // doesn't know a matrix or range that only the container states.
-    let initial = video.opening_color(&mut file, delay == 0);
-    let first = from.unsure.unwrap_or(from.first);
-    let given = video.first_given(&mut file, first, delay);
     let as_coded = to_rgb || video.needs_own_colors(&mut file, initial, &[given.packet], false);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
@@ -1591,6 +1630,9 @@ struct Placed {
 #[derive(Clone)]
 struct Choice {
     times: FrameTimes,
+    /// The times of the frames from which on FFmpeg counts the input's limit
+    /// anew, because their matrix or range is another one.
+    anew: BTreeSet<i64>,
     /// How many frames of each timestamp come from before the keyframe that
     /// the seek starts at. A damaged offset can give one a later time.
     left_out: BTreeMap<i64, u64>,
@@ -1630,6 +1672,9 @@ impl Choice {
         let Some(mut time) = next else {
             return Ok(None);
         };
+        if self.anew.remove(&pts) {
+            self.pacer.restart_input();
+        }
         let believed = self.believed.take(pts);
         let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
         time.start = checked(time.start.checked_add(correction))?;
@@ -3004,7 +3049,14 @@ mod tests {
             Some((usize::try_from(n).unwrap(), start, 1))
         });
         let shown = shown.collect::<Vec<_>>().into_iter();
-        let places = Places::of(&mut pacer, shown, 10, limit, Some(MAX_REPEATED));
+        let places = Places::of(
+            &mut pacer,
+            &BTreeSet::new(),
+            shown,
+            10,
+            limit,
+            Some(MAX_REPEATED),
+        );
         let written = places.map(|places| {
             let places = places.frames.iter().flatten();
             places.map(|place| u64::from(place.times)).sum()
@@ -3230,6 +3282,7 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+                anew: BTreeSet::new(),
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer,
@@ -3293,6 +3346,7 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::new(),
+                anew: BTreeSet::new(),
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
@@ -3941,6 +3995,7 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
+                anew: BTreeSet::new(),
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
