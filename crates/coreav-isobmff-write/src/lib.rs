@@ -792,8 +792,10 @@ pub enum JoinAudio {
 /// Where [`join_mp4`] places each input on the output's timeline.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
-    /// Each input after the previous input's video (`docs/design/join.md`,
-    /// "Timing").
+    /// Each input after the ones before, as early as neither its video nor
+    /// its audio overlaps theirs, and at most 250 ms before all of them end,
+    /// by exact times: a video can play for less than a tick longer
+    /// (`docs/design/join.md`, "Timing").
     #[default]
     AfterVideo,
     /// The output time of each input's time 0, in seconds, from the first
@@ -846,6 +848,9 @@ pub struct JoinedInput {
     /// Output time of the input's time 0: a time `t` on the input's own
     /// presentation timeline is presented at `t + offset` in the output.
     pub offset: Rational,
+    /// The same for its audio: `offset`, or less than a video tick earlier
+    /// where its exact time lies between two video ticks.
+    pub audio_offset: Rational,
     /// Where its video starts and ends in the output; the next input's
     /// video starts at `video_end`.
     pub video_start: Rational,

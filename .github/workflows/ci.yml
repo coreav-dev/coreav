@@ -1285,10 +1285,11 @@ jobs:
             echo "stage=oracle_qualification: invalid retained oracle pair" >&2
             exit 1
           fi
-          python3 -I scripts/join_check.py --manifest "$COREAV_JOIN_OUT/manifest.json" \
+          python3 -I tools/compat-corpus/join_tracks_ci.py --manifest "$COREAV_JOIN_OUT/manifest.json" \
             --ffmpeg "$FFMPEG" --ffprobe "$FFPROBE" \
             --mediainfo "$RUNNER_TEMP/coreav-oracle-bin/mediainfo" --ffmpeg-concat \
             --report "$RUNNER_TEMP/coreav-join.json"
+          COREAV_CURRENT_CI_ORACLE=1 python3 -I -m unittest discover -s tools/compat-corpus/tests -p test_join_tracks_ci.py -v
       # docs/design/compat-cli.md, "coreav ffmpeg" (R3 on the fixtures):
       # every ffmpeg command of commands-0.1.0 on every fixture it can take,
       # through coreav ffmpeg. Each output must select the streams the pinned

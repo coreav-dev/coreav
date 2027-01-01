@@ -31,8 +31,8 @@ media ticks on the output's presentation timeline.
 |---|---|---|
 | `index` | integer | The input's position, from 0. |
 | `path` | string | The input file. |
-| `offset` | time | Where the input's time 0 lies in the output: a time `t` on the input's own presentation timeline is presented at `t + offset`. |
-| `video_start`, `video_end` | time | Where the input's video is presented in the output. The next input's video starts at `video_end`; when it starts later on its own timeline, this input's last frame is held until then. |
+| `offset` | time | Where the input's time 0 lies in the output: a time `t` on the input's own presentation timeline is presented at `t + offset`. The audio can lie less than a tick of the video earlier, at its exact time. |
+| `video_start`, `video_end` | time | Where the input's video is presented in the output. The next input's video starts at `video_end`: when its own audio starts first, or the audio so far ends later, this input's last frame is held until then. |
 | `extended` | integer | Ticks added to the decode duration of the input's last video sample, so that none of its frames is composed in the next input's media time. |
 | `streams` | array of stream | The input's video stream, then its audio stream if the join has audio; `first_sample` is 0 and `samples` every sample of the stream. |
 | `left_out` | array | Streams of the input that are not in the output: `stream_index`, `track_id`, `reason` (`not_selected`, `codec_not_allowed`). |
