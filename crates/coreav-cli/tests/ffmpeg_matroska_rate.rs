@@ -589,6 +589,12 @@ fn a_given_rate_places_mp4_frames_as_ffmpeg_does() {
         compare(dir, &[], file, &["-r", "30000/1001", "-c:a", "copy"]);
         compare(dir, &[], file, &["-r", "1/2", "-an"]);
     }
+    // FFmpeg takes each pause for a whole number of frames and a half.
+    for ticks in ["8011060", "8014814"] {
+        let pause = format!("N*3000+gte(N\\,58)*{ticks}");
+        retimed(dir, "even.mp4", &pause, "", "long.mp4");
+        compare(dir, &[], "long.mp4", &["-r", "23.976", "-an"]);
+    }
     let cases: &[(&[&str], &[&str])] = &[
         (&["-ss", "0.35"], &[]),
         (&[], &["-ss", "0.35"]),
