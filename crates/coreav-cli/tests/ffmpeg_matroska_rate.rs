@@ -678,7 +678,11 @@ fn a_named_frame_mode_places_frames_as_ffmpeg_does() {
             }
         }
     }
-    compare(dir, &[], "paused.mp4", &["-fps_mode", "auto", "-an"]);
+    for file in ["even.mp4", "paused.mp4"] {
+        for kind in ["mp4", "mkv", "flv", "m3u8"] {
+            compare_in(dir, &[], file, &["-fps_mode", "auto", "-an"], kind);
+        }
+    }
     // Without another stream the late first frame could start the output.
     ffmpeg(&["-i", "even.mp4", "-an", "-c", "copy", "alone.mp4"], dir);
     for mode in ["cfr", "vfr"] {
@@ -703,6 +707,108 @@ fn a_named_frame_mode_places_frames_as_ffmpeg_does() {
                 compare_in(dir, input, file, &options, "mp4");
             }
         }
+    }
+}
+
+/// The last of several modes counts. FFmpeg does not know `-vsync`, so a
+/// command with both goes to it and ends with its error.
+#[test]
+fn the_last_named_frame_mode_counts() {
+    let fixture = Fixture::new("mode-pairs");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 30, &[], &FINE);
+    let modes = ["auto", "cfr", "vfr", "passthrough"];
+    for first in modes {
+        for last in modes {
+            let options = ["-fps_mode", first, "-fps_mode", last, "-an"];
+            if last != "passthrough" {
+                compare_in(dir, &[], "even.mp4", &options, "mp4");
+                let clock = ["-select_streams", "v", "-show_entries", "stream=time_base"];
+                let clock = |file| probe(dir, &[&clock[..], &[file]].concat());
+                assert_eq!(clock("native.mp4"), clock("oracle.mp4"), "{options:?}");
+            } else if first != "passthrough" {
+                refused(dir, "even.mp4", &options, "out.mp4");
+            }
+        }
+    }
+    for old in [
+        "passthrough",
+        "0",
+        "auto",
+        "cfr",
+        "vfr",
+        "drop",
+        "1",
+        "2",
+        "-1",
+    ] {
+        for mode in ["auto", "cfr", "vfr"] {
+            let (old, mode) = (["-vsync", old], ["-fps_mode", mode]);
+            for options in [[old, mode], [mode, old]] {
+                let options = [options.as_flattened(), &["-an"]].concat();
+                refused(dir, "even.mp4", &options, "out.mp4");
+            }
+        }
+    }
+}
+
+/// FFmpeg's clock then counts for every output, and neither `passthrough` nor
+/// `-vsync` goes with a mode of another output.
+#[test]
+fn a_named_mode_of_one_output_counts_beside_the_others() {
+    let fixture = Fixture::new("mode-outputs");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 30, &[], &FINE);
+    let outputs = |first: &[&'static str], last: &[&'static str]| {
+        let between = ["-an", "first.mp4", "-c:v", "libx264", "-an"];
+        [first, &between, last].concat()
+    };
+    let cfr = ["-fps_mode", "cfr"];
+    for (first, last) in [
+        (&cfr[..], &[][..]),
+        (&[], &["-fps_mode", "auto"]),
+        (&cfr, &["-fps_mode", "vfr"]),
+    ] {
+        compare_in(dir, &[], "even.mp4", &outputs(first, last), "mp4");
+        let theirs = std::fs::read(dir.join("first.mp4")).unwrap();
+        let options = [&["-c:v", "libx264"], &outputs(first, last)[..]].concat();
+        let result = native(dir, &[], "even.mp4", &options, "last.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        assert!(std::fs::read(dir.join("first.mp4")).unwrap() != theirs);
+        let shown = "stream=time_base,nb_frames:packet=pts,dts,duration";
+        let shown = ["-show_entries", shown, "-of", "csv"];
+        let times = |file| probe(dir, &[&shown[..], &[file]].concat());
+        assert_eq!(times("first.mp4"), times("oracle.mp4"), "{options:?}");
+        assert_eq!(times("last.mp4"), times("oracle.mp4"), "{options:?}");
+        std::fs::remove_file(dir.join("first.mp4")).unwrap();
+    }
+    for kept in [["-fps_mode", "passthrough"], ["-vsync", "0"]] {
+        for (first, last) in [(&cfr, &kept), (&kept, &cfr)] {
+            refused(dir, "even.mp4", &outputs(first, last), "out.mp4");
+            assert!(!dir.join("first.mp4").exists());
+        }
+    }
+    let lossless = ["-c:v", "ffv1", "-vsync", "0"];
+    refused(dir, "even.mp4", &outputs(&cfr, &lossless), "out.mkv");
+}
+
+/// A pause of 9,000 seconds takes 1,080,000 frames at 120 frames a second.
+#[test]
+fn a_named_mode_never_leaves_a_gap_it_has_to_fill() {
+    let fixture = Fixture::new("mode-limit");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "120", 150, &[], &FINE);
+    let pause = "N*750+gte(N\\,70)*810000000";
+    retimed(dir, "even.mp4", pause, "", "long.mp4");
+    let pause = ["-vf", "setpts=PTS+gte(N\\,70)*9000/TB"];
+    let kept = ["-fps_mode", "passthrough"];
+    source(dir, "long.mkv", "120", 150, &[], &[pause, kept].concat());
+    for file in ["long.mp4", "long.mkv"] {
+        compare_in(dir, &[], file, &["-fps_mode", "vfr", "-an"], "mp4");
+        for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+            refused(dir, file, &["-fps_mode", "cfr", "-an"], output);
+        }
+        refused(dir, file, &["-fps_mode", "auto", "-an"], "out.m3u8");
     }
 }
 

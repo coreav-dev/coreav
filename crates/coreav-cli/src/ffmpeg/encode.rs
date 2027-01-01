@@ -19,7 +19,7 @@ use coreav_transcode::mp3;
 use coreav_transcode::{PixelFormat, Rotation};
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
-use super::args::{AudioEncoder, Codec, Command, Encoding, FrameMode, whole_micros};
+use super::args::{AudioEncoder, Codec, Command, Encoding, whole_micros};
 use super::{NotNative, Refusal, Stop, TranscodeJob};
 use crate::error::Failure;
 use crate::fallback::Reason;
@@ -933,8 +933,7 @@ pub(super) fn check_source(
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
     let given = command.frames.rate.is_some();
-    let mode = command.encoding.mode;
-    let chosen = matches!(mode, FrameMode::Constant | FrameMode::Variable);
+    let chosen = command.beside_mode || command.encoding.mode.numbers();
     if !matroska && !given && !chosen && even() {
         return Ok(checked(None));
     }
@@ -987,8 +986,8 @@ pub(super) fn check_source(
             && crate::ffprobe::sound_is_read_late(&mut file, video).unwrap_or(true)
         {
             return Err(Refusal::not_native(
-                "-fps_mode cfr or vfr, or -r on a video that starts later than sound without an edit list, \
-                 beside a long pause (ffmpeg takes another start)",
+                "-fps_mode auto, cfr or vfr, or -r on a video that starts later than sound \
+                 without an edit list, beside a long pause (ffmpeg takes another start)",
             )
             .into());
         }
@@ -1011,8 +1010,8 @@ pub(super) fn check_source(
     }
     if given || chosen {
         return Err(Refusal::not_native(
-            "-fps_mode cfr or vfr, or -r on a video whose frames ffmpeg may place at other times, \
-             or whose gaps it would fill with very many frames",
+            "-fps_mode auto, cfr or vfr, or -r on a video whose frames ffmpeg may place \
+             at other times, or whose gaps it would fill with very many frames",
         )
         .into());
     }

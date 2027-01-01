@@ -261,8 +261,11 @@ pub struct Encoding {
 /// How the output's frames get their times.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameMode {
-    /// At a constant rate with `-r` and in HLS, else as `Variable`.
+    /// Without the option. Evenly spaced frames of an MP4 keep the source's
+    /// clock, otherwise as `Auto`.
     #[default]
+    Unset,
+    /// At a constant rate with `-r` and in HLS, else as `Variable`.
     Auto,
     /// The source's times.
     Passthrough,
@@ -270,6 +273,13 @@ pub enum FrameMode {
     Constant,
     /// The numbers nearest the source's times, with gaps.
     Variable,
+}
+
+impl FrameMode {
+    /// Whether the output gets FFmpeg's clock with this mode.
+    pub fn numbers(self) -> bool {
+        matches!(self, Self::Auto | Self::Constant | Self::Variable)
+    }
 }
 
 impl Encoding {
@@ -526,6 +536,9 @@ pub struct Command {
     pub annexb_filter: bool,
     /// `-vn`.
     pub no_video: bool,
+    /// Not an option: whether another output of the command line names a
+    /// [`FrameMode`] that [numbers](FrameMode::numbers) its frames.
+    pub beside_mode: bool,
     /// `-an`.
     pub no_audio: bool,
     /// `-sn`.
@@ -1276,7 +1289,7 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
         null,
         level,
     } = grouped;
-    outputs
+    let mut commands = outputs
         .into_iter()
         .map(|output| {
             parse_grouped(Grouped {
@@ -1292,7 +1305,18 @@ pub fn parse_outputs(args: &[String]) -> Result<Vec<Command>, Refusal> {
                 refusal => refusal,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if commands.iter().any(|c| c.encoding.mode.numbers()) {
+        if commands.iter().any(|c| c.encoding.passthrough()) {
+            return Err(Refusal::not_native(
+                "-fps_mode passthrough or -vsync beside another -fps_mode",
+            ));
+        }
+        for command in &mut commands {
+            command.beside_mode = true;
+        }
+    }
+    Ok(commands)
 }
 
 /// The output's values of the options in [`NATIVE_H264`], the last of each.
@@ -1415,6 +1439,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
         frames: FrameOptions::default(),
         noautorotate: false,
         no_video: false,
+        beside_mode: false,
         no_audio: false,
         no_subtitle: false,
         no_data: false,
@@ -1521,6 +1546,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
     let mut encoders = Vec::new();
     let mut audio_encoders = Vec::new();
     let mut movflags = false;
+    let mut vsync = false;
     let update = output_options
         .iter()
         .any(|(option, _)| *option == "-update");
@@ -1586,7 +1612,7 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 encoding.audio_quality = value;
             }
             "-fps_mode" | "-vsync" => {
-                encoding.mode = match (option, text) {
+                let mode = match (option, text) {
                     (_, "passthrough") | ("-vsync", "0") => FrameMode::Passthrough,
                     ("-fps_mode", "cfr") => FrameMode::Constant,
                     ("-fps_mode", "vfr") => FrameMode::Variable,
@@ -1600,6 +1626,22 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                         ));
                     }
                 };
+                vsync |= option == "-vsync";
+                if vsync && (mode.numbers() || encoding.mode.numbers()) {
+                    return Err(not_native(
+                        "-vsync",
+                        None,
+                        "ffmpeg refuses it, also beside -fps_mode",
+                    ));
+                }
+                if mode == FrameMode::Passthrough && encoding.mode.numbers() {
+                    return Err(not_native(
+                        option,
+                        Some(text),
+                        "it is not native after another -fps_mode",
+                    ));
+                }
+                encoding.mode = mode;
             }
             _ => {}
         }

@@ -649,13 +649,15 @@ pub(super) fn numbered(
     let filled = match command.encoding.mode {
         FrameMode::Constant => true,
         FrameMode::Variable => false,
-        FrameMode::Auto | FrameMode::Passthrough => rate || hls,
+        FrameMode::Unset | FrameMode::Auto | FrameMode::Passthrough => rate || hls,
     };
     if !filled {
         return placed(None);
     }
-    // A Matroska source whose output would need more leaves its gaps open.
-    placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| hls && matroska))
+    // A Matroska source whose HLS output would need more leaves its gaps open,
+    // but not when the command names a mode.
+    let open = hls && matroska && !command.encoding.mode.numbers();
+    placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| open))
 }
 
 /// Whether frames that are shown before a keyframe and stored behind it could

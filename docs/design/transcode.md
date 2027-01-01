@@ -2031,7 +2031,13 @@ start at the video. Without `-r` such a file still starts at its sound:
   either, every MP4 or MOV source is numbered at its listed rate, so an evenly
   spaced one needs a clear rate too ("Uneven times" above). HLS output with `vfr` is left
   to FFmpeg, whose playlist then states other lengths, and so is `-r` with
-  `vfr`, which FFmpeg refuses.
+  `vfr`, which FFmpeg refuses. `-fps_mode auto` gives FFmpeg's clock in the same
+  way, where a command without the option keeps the clock of evenly spaced MP4
+  frames. More than 1,000,000 repeated frames go to FFmpeg, before anything is
+  written. Only HLS from Matroska without the option leaves such a gap open.
+- The last of several modes counts. `passthrough` after another mode goes to
+  FFmpeg, and so does `-vsync` beside `auto`, `cfr` or `vfr`: FFmpeg 9 does not
+  know that option and fails.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
