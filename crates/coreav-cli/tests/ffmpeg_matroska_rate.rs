@@ -697,7 +697,7 @@ fn uneven_mp4_frames_of_slow_motion_match_ffmpeg() {
         assert_eq!(listed_alike(dir, file), "240/1");
         compare_mp4(dir, file);
     }
-    let moved = "setts=pts=PTS:dts='DTS-mod(N\\,2)*if(lt(N\\,90)\\,2999\\,374)'";
+    let moved = "setts=pts=PTS:dts='DTS-eq(mod(N\\,4)\\,3)*lt(N\\,90)*2999'";
     let copy = ["-i", "end.mov", "-c", "copy", "-bsf:v", moved];
     let clock = ["-video_track_timescale", "90000", "moved.mov"];
     ffmpeg(&[&copy[..], &clock].concat(), dir);
