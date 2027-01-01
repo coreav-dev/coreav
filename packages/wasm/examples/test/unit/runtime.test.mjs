@@ -8,7 +8,7 @@ import { createRequire } from "node:module";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { WorkerdDiagnostics } from "../runtime.mjs";
+import { WorkerdDiagnostics, serve } from "../runtime.mjs";
 
 const platform = process.platform === "win32" ? "windows" : process.platform;
 const architecture = process.arch === "x64" ? "64" : process.arch;
@@ -95,4 +95,79 @@ test("a live process that never becomes ready still produces a deadline failure"
     await closed;
   }
   assert.equal(runtime.record().startupFailure.signalCode, null);
+});
+
+test("workerd listens on ports of its own choice and reports both", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "coreav-runtime-test-"));
+  const config = join(directory, "config.capnp");
+  writeFileSync(join(directory, "worker.js"), "export default { fetch: () => Response.json({ ok: true }) };\n");
+  writeFileSync(config, `using Workerd = import "/workerd/workerd.capnp";
+const config :Workerd.Config = (
+  services = [(name = "example", worker = (compatibilityDate = "2026-11-01", modules = [(name = "worker.js", esModule = embed "worker.js")]))],
+  sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "example")]
+);
+`);
+  const runtime = new WorkerdDiagnostics(serve(workerd, config), "ports");
+  try {
+    assert.deepEqual(await runtime.ready("/"), { ok: true });
+    const { http, inspector } = runtime.ports;
+    assert.ok(http > 0 && inspector > 0 && http !== inspector);
+    assert.ok((await (await fetch(`http://127.0.0.1:${inspector}/json/list`)).json()).length > 0);
+  } finally {
+    runtime.child.kill("SIGKILL");
+    await runtime.closed;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/** A process in the place of workerd: `script` can call `report(event)`. */
+function stand(script, label) {
+  const report = 'const report = event => require("node:fs").writeSync(3, JSON.stringify(event) + "\\n");';
+  return new WorkerdDiagnostics(spawn(process.execPath, ["-e", report + script], { stdio: ["ignore", "pipe", "pipe", "pipe"] }), label);
+}
+
+async function ended(runtime) {
+  runtime.child.kill("SIGKILL");
+  await runtime.closed;
+}
+
+test("a slow start is waited for", async () => {
+  const runtime = stand(`
+    let requests = 0;
+    const server = require("node:http").createServer((_, response) => {
+      requests += 1;
+      response.writeHead(requests === 1 ? 503 : 200).end(JSON.stringify({ requests }));
+    });
+    setTimeout(() => server.listen(0, "127.0.0.1", () => {
+      report({ event: "listen-inspector", port: 1 });
+      const line = JSON.stringify({ event: "listen", socket: "http", port: server.address().port }) + "\\n";
+      require("node:fs").writeSync(3, line.slice(0, 9));
+      setTimeout(() => require("node:fs").writeSync(3, line.slice(9)), 200);
+    }), 800);`, "slow");
+  try { assert.deepEqual(await runtime.ready("/"), { requests: 2 }); } finally { await ended(runtime); }
+});
+
+test("a start that never ends fails and says what was missing", async () => {
+  const silent = stand('report({ event: "listen-inspector", port: 1 }); setInterval(() => {}, 1000);', "silent");
+  try {
+    await assert.rejects(silent.ready("/", 1000), /stage=silent reason=deadline exit=none signal=none launch=ok after=\d+ms http=not_listening inspector=1 answer=none/);
+  } finally { await ended(silent); }
+  const hanging = stand(`
+    const server = require("node:net").createServer(() => {});
+    server.listen(0, "127.0.0.1", () => {
+      report({ event: "listen-inspector", port: 1 });
+      report({ event: "listen", socket: "http", port: server.address().port });
+    });`, "hanging");
+  try {
+    await assert.rejects(hanging.ready("/", 1000), /reason=deadline .* http=\d+ inspector=1 answer=TimeoutError/);
+  } finally { await ended(hanging); }
+});
+
+test("a process that ends while it starts fails at once, with its output", async () => {
+  const runtime = stand('console.error("no such address"); process.exitCode = 3;', "ended");
+  await assert.rejects(runtime.ready("/"), /stage=ended reason=exit exit=3 .* http=not_listening/);
+  assert.equal(await runtime.startupOutput(/SECRETTOK/), "no such address\n");
+  const marked = stand('console.error("SECRETTOK"); process.exitCode = 3;', "marked");
+  await assert.rejects(marked.ready("/"), /reason=exit/);
+  assert.doesNotMatch(await marked.startupOutput(/SECRETTOK/), /SECRETTOK/);
 });
