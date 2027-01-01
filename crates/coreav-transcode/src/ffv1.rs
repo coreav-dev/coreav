@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use coreav_decode::{Backend, Frame, Packet};
-use coreav_frame::{ColorInfo, Orientation, PixelFormat, Pixels};
+use coreav_frame::{ColorInfo, Orientation, Picture, PixelFormat, Pixels};
 use coreav_isobmff::{Color, Rational, Source};
 use coreav_mkv::write::{
     CodecId, Display, Flags, Media, Metadata, Options as WriteOptions, PACKET_CHARGE,
@@ -15,6 +15,7 @@ use coreav_mkv::write::{
 use coreav_thumbnail::{StreamPacket, ThumbnailOptions};
 
 use crate::encoder::PixelShape;
+use crate::pipeline::{Colors, opening};
 use crate::progress::{TimeLimit, followed};
 
 /// Source admission and independent resource limits for one encode.
@@ -392,6 +393,42 @@ fn display(width: u32, height: u32, aspect: Option<(u32, u32)>) -> Result<Displa
     ))
 }
 
+/// Gives all frames the colours of the first one.
+struct Alike {
+    colors: Colors,
+    first: Option<ColorInfo>,
+}
+
+impl Alike {
+    /// A later frame keeps the colours that it states where the first one's
+    /// matrix can't be reached from its own.
+    fn take(&mut self, mut frame: Frame) -> Result<Frame, Error> {
+        let (format, coded) = (frame.format(), frame.color);
+        let [own, target] = self.colors.follow(&mut frame);
+        frame.color = coded;
+        let first = *self.first.get_or_insert_with(|| self.colors.stated(coded));
+        let other_range = ColorInfo {
+            full_range: Some(own.full_range != Some(true)),
+            ..target
+        };
+        if own.matrix != target.matrix && !Picture::recolors(format, &own, &other_range) {
+            return Ok(frame);
+        }
+        frame.color = ColorInfo {
+            chroma_location: coded.chroma_location,
+            ..first
+        };
+        if let Pixels::Cpu(picture) = &frame.pixels
+            && Picture::recolors(format, &own, &target)
+        {
+            let picture = picture.recolored(&own, &target);
+            let refused = |_| Error::InvalidFrame("colours that can't be converted");
+            frame.pixels = Pixels::Cpu(picture.map_err(refused)?);
+        }
+        Ok(frame)
+    }
+}
+
 struct Run<'a> {
     options: &'a Options,
     expected: &'a [Expected],
@@ -672,6 +709,12 @@ pub fn transcode<S: Source, W: Write>(
     let opened = coreav_decode::open(&video.stream, &policy, &decode_limits, backends)
         .map_err(Error::Decode)?;
     let decoder = followed(opened.decoder, &time);
+    let (initial, given) = opening(&video, &mut source, 0);
+    let info = decoder.info();
+    let mut alike = Alike {
+        colors: Colors::new(&video, &mut source, info, false, (0, given), initial),
+        first: None,
+    };
     let mut decoder = video
         .cut(&mut source, decoder, None, |read| time.go_on(read))
         .map_err(|_| Error::Timeout)?;
@@ -710,18 +753,19 @@ pub fn transcode<S: Source, W: Write>(
                 discard: false,
             })
             .map_err(|error| run.decode_error(error))?;
+        alike.colors.note(&video, &mut source, index);
         while let Some(frame) = decoder
             .receive_frame()
             .map_err(|error| run.decode_error(error))?
         {
-            run.take(frame)?;
+            run.take(alike.take(frame)?)?;
         }
     }
     while let Some(frame) = decoder
         .settled_frame()
         .map_err(|error| run.decode_error(error))?
     {
-        run.take(frame)?;
+        run.take(alike.take(frame)?)?;
     }
     if let Some(error) = unread {
         return Err(Error::Source(error));
@@ -733,7 +777,7 @@ pub fn transcode<S: Source, W: Write>(
         .receive_frame()
         .map_err(|error| run.decode_error(error))?
     {
-        run.take(frame)?;
+        run.take(alike.take(frame)?)?;
     }
     drop(decoder);
     if run.packets.len() != count {

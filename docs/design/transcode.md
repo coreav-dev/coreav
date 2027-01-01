@@ -484,9 +484,7 @@ same rule (`decode.md`, "The FFmpeg fallback").
   frames itself, except after a seek to a keyframe that doesn't state
   the colours of the file's first one, or where only the container
   states the first colours or nothing states the first range. FFV1
-  output isn't converted: from H.264 whose colours change it ends with
-  an error, and from VP9 and AV1 that CoreAV decodes itself the later
-  frames keep their own samples.
+  output follows the same rules (`docs/design/ffv1-encode.md`).
 - **Orientation.** `coreav transcode` encodes frames as decoded and keeps
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav

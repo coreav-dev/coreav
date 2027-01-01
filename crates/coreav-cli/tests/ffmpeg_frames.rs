@@ -5200,6 +5200,104 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
     }
 }
 
+/// FFV1 output has one matrix and range too. FFmpeg makes it limited range, where
+/// CoreAV keeps the full range of the first part, as raw output does.
+#[test]
+fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-colours") else {
+        return;
+    };
+    for (name, matrix, range, frames) in [
+        ("a.mkv", "bt709", "tv", "10"),
+        ("b.mkv", "smpte170m", "tv", "10"),
+        ("c.mkv", "smpte170m", "pc", "10"),
+        ("d.mkv", "unknown", "unknown", "10"),
+        ("short.mkv", "unknown", "unknown", "2"),
+    ] {
+        let source = "testsrc2=size=64x48:rate=10:duration=1";
+        let of = format!("colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}");
+        let source = format!("{source},setparams=range={range}:{of}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-color_range", range])
+                .args(["-c:v", "libx264", "-bf", "0", "-g", "5", "-threads", "1"])
+                .args(["-frames:v", frames])
+                .arg(f.dir.join(name)),
+        );
+    }
+    let raw = |input: &Path| {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-i"])
+                .arg(input)
+                .args(["-f", "rawvideo", "-"]),
+        )
+    };
+    for (parts, extension, stated) in [
+        (&["a", "b"][..], "mp4", "tv,bt709,bt709,bt709"),
+        (&["a", "c", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["b", "d", "a"], "mp4", "tv,smpte170m,smpte170m,smpte170m"),
+        (&["d", "c"], "mkv", "tv,unknown,unknown,unknown"),
+        (&["short", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["c", "a"], "mkv", "pc,smpte170m,smpte170m,smpte170m"),
+    ] {
+        let label = format!("{parts:?}");
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, parts, &input);
+        let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|name| f.dir.join(name));
+        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+        own.arg("ffmpeg");
+        for (mut program, output) in [(own, &ours), (Command::new(f.oracle.ffmpeg()), &theirs)] {
+            checked(
+                program
+                    .args(["-v", "error", "-y", "-i"])
+                    .arg(&input)
+                    .args(["-c:v", "ffv1"])
+                    .arg(output)
+                    .env_remove("COREAV_STRICT_SAFE")
+                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+            );
+        }
+        let entries = "stream=color_range,color_space,color_transfer,color_primaries";
+        let listed = checked(
+            Command::new(f.oracle.ffprobe())
+                .args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries])
+                .arg(&ours),
+        );
+        assert_eq!(String::from_utf8(listed).unwrap().trim(), stated, "{label}");
+        let theirs = raw(if stated.starts_with("pc") {
+            &input
+        } else {
+            &theirs
+        });
+        differ_by_rounding(&raw(&ours), &theirs, 64 * 48 * 3 / 2, &label);
+    }
+    // FFmpeg fails too where a later matrix has no conversion.
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(f.dir.join("b.mkv"))
+            .args(["-c", "copy"])
+            .args(["-bsf:v", "h264_metadata=matrix_coefficients=8"])
+            .arg(f.dir.join("ycgco.mkv")),
+    );
+    let input = f.dir.join("input.mkv");
+    join_parts(&f, &["a", "ycgco"], &input);
+    let output = f.dir.join("refused.mkv");
+    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+        .args(["ffmpeg", "-v", "error", "-y", "-i"])
+        .arg(&input)
+        .args(["-c:v", "ffv1"])
+        .arg(&output)
+        .env_remove("COREAV_STRICT_SAFE")
+        .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(!output.exists());
+}
+
 /// Writes the Matroska files `parts` one after the other, as they are coded.
 fn join_parts(f: &Fixture, parts: &[&str], output: &Path) {
     let list: String = (parts.iter())

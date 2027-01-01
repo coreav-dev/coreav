@@ -376,22 +376,31 @@ def cli_cases(coreav, ffmpeg, ffprobe, work, records):
             ['bt709'] * 3 + ['smpte170m'] * 3, 'mid-stream fixture did not change decoded colour')
     require(all((frame.get('width'), frame.get('height'), frame.get('pix_fmt')) ==
                 (32, 24, 'yuv420p') for frame in observed), 'colour-change fixture changed geometry or format')
-    for strict in (False, True):
-        destination = work / f'terminal-colour-change-{int(strict)}.mkv'
-        destination.write_bytes(b'preserved destination')
-        before = fallback_log.stat().st_size if fallback_log.exists() else 0
-        result = run([coreav, *(['--strict-safe'] if strict else []), 'ffmpeg', '-y', '-i', changing,
-                      '-an', '-sn', '-dn', '-c:v', 'ffv1', destination], env=env, allow_failure=True,
-                     output_limit=65536)
-        require(result.returncode == 1 and not result.stdout and
-                (b'conflicting stream and frame colour' in result.stderr or
-                 b'video geometry, format or colour changes' in result.stderr),
-                f'mid-stream colour change must be terminal: {result.returncode}: {result.stderr!r}')
-        require(destination.read_bytes() == b'preserved destination', 'mid-stream colour change replaced the destination')
-        require((fallback_log.stat().st_size if fallback_log.exists() else 0) == before,
-                'mid-stream colour change attempted fallback')
-        records.append({'case': f'terminal-colour-change-{int(strict)}',
-                        'result': 'failed, destination preserved, no fallback'})
+    frame_bytes = 32 * 24 * 3 // 2
+    decoded = {}
+    for name, command in (('source', None), ('coreav', [coreav, 'ffmpeg']),
+                          ('strict', [coreav, '--strict-safe', 'ffmpeg']), ('oracle', [ffmpeg, '-nostdin'])):
+        path = changing
+        if command is not None:
+            path = work / f'colour-change-{name}.mkv'
+            run([*command, '-v', 'error', '-y', '-i', changing, '-an', '-sn', '-dn', '-c:v', 'ffv1', path],
+                env=os.environ if name == 'oracle' else env)
+            stream = probe(ffprobe, path)['streams'][0]
+            require((stream.get('color_space'), stream.get('color_range')) == ('bt709', 'tv'),
+                    f'colour-change {name}: stated colour')
+        decoded[name] = run([ffmpeg, '-nostdin', '-v', 'error', '-i', path, '-vf', 'setparams=colorspace=bt709',
+                             '-f', 'rawvideo', '-'], output_limit=frame_bytes * 6).stdout
+        require(len(decoded[name]) == frame_bytes * 6, f'colour-change {name}: complete raw byte count')
+    require(decoded['coreav'] == decoded['strict'], 'colour-change: strict-safe mode changes the output')
+    require(decoded['coreav'][:frame_bytes * 3] == decoded['source'][:frame_bytes * 3],
+            'colour-change: the first part changed')
+    for index in range(3, 6):
+        ours, theirs, source = (decoded[name][index * frame_bytes:(index + 1) * frame_bytes]
+                                for name in ('coreav', 'oracle', 'source'))
+        require(ours != source, f'colour-change: frame {index} was not converted')
+        distance = sum(abs(a - b) for a, b in zip(ours, theirs)) / frame_bytes
+        require(distance < 1.5, f'colour-change: frame {index} is {distance} off')
+    records.append({'case': 'colour-change', 'result': 'one matrix and range, as the oracle writes'})
     require(not marker.exists(), 'an external encoder was invoked')
     if fallback_log.exists():
         for line in bounded_bytes(fallback_log, 1024 * 1024).splitlines():
