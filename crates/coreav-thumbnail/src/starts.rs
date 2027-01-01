@@ -1,9 +1,9 @@
 //! What the start of a sync sample states about the pictures after it.
 
-use coreav_decode::{Codec, StreamConfig};
+use coreav_decode::{Codec, ConfigKind, StreamConfig};
 use std::ops::Range;
 
-use coreav_frame::{Chroma, ColorInfo, Orientation, PixelFormat};
+use coreav_frame::{Chroma, ColorInfo, Orientation, Picture, PixelFormat};
 use coreav_isobmff::frames::FrameFormat;
 use coreav_isobmff::{
     DisplayOrientation, SampleStart, Size, Source, configured_start, sample_start,
@@ -69,6 +69,22 @@ impl VideoStream {
             },
             ..stream
         }
+    }
+
+    /// The matrix that the container states for pictures that state none. Only VP9
+    /// leaves it to the container (clause 7.2.2), which is the Matroska track, or the
+    /// `colr` box of an MP4 file, else its `vpcC` box where that one has a conversion.
+    pub fn unstated_matrix(&self) -> Option<u8> {
+        if self.stream.codec != Codec::Vp9 {
+            return None;
+        }
+        let config = self.stream.config.as_ref();
+        let record = config.filter(|config| config.kind == ConfigKind::Vpcc);
+        (self.container_color.matrix)
+            .or(record
+                .and_then(|config| config.data.get(9).copied())
+                .filter(|matrix| converts(*matrix)))
+            .filter(|matrix| !matches!(matrix, 0 | 2))
     }
 
     /// [`Self::initial_color`] with the matrix, primaries and transfer that
@@ -382,6 +398,16 @@ fn of_message(message: DisplayOrientation) -> Option<Orientation> {
     Orientation::from_message(message.mirrored, message.flipped, message.anticlockwise)
 }
 
+/// Whether samples of this matrix can be converted to another one.
+fn converts(matrix: u8) -> bool {
+    let color = |full_range| ColorInfo {
+        matrix: Some(matrix),
+        full_range: Some(full_range),
+        ..ColorInfo::default()
+    };
+    Picture::recolors(PixelFormat::YUV420P, &color(false), &color(true))
+}
+
 fn start_format(stream: &StreamConfig) -> Option<FrameFormat> {
     let config = stream.config.as_ref();
     let record = config.and_then(|c| FrameFormat::from_record(&record_kind(c)?.0, &c.data));
@@ -405,7 +431,7 @@ fn start_format(stream: &StreamConfig) -> Option<FrameFormat> {
 mod tests {
     use std::cell::RefCell;
 
-    use coreav_decode::{Error, ErrorKind};
+    use coreav_decode::{CodecConfig, Error, ErrorKind};
     use coreav_isobmff::SliceSource;
 
     use super::*;
@@ -474,6 +500,54 @@ mod tests {
         let shown_at = |index: usize| pictures[index].1;
         let mut source = SliceSource::new(&file[..file.len() - missing]);
         video.coded_orientation(&mut source, 0..pictures.len(), shown_at, || true)
+    }
+
+    #[test]
+    fn only_vp9_leaves_a_matrix_to_the_container() {
+        let matrix = |codec, container, record: Option<u8>| {
+            let mut stream = StreamConfig::new(codec);
+            stream.config = record.map(|matrix| CodecConfig {
+                kind: ConfigKind::Vpcc,
+                data: vec![1, 0, 0, 0, 0, 10, 0x82, 2, 2, matrix, 0, 0],
+            });
+            let video = VideoStream {
+                container_color: ColorInfo {
+                    matrix: container,
+                    ..ColorInfo::default()
+                },
+                indexed: false,
+                container: crate::Container::Mp4,
+                stream_index: 0,
+                stream,
+                pixel_aspect: None,
+                orientation: Some(Orientation::UPRIGHT),
+                time_base: crate::Rational::from_int(1),
+                presentation: None,
+                packets: Vec::new(),
+                warnings: Vec::new(),
+                prefix: Vec::new(),
+                in_band: crate::InBand::default(),
+            };
+            video.unstated_matrix()
+        };
+        for (codec, container, record, expected) in [
+            (Codec::Vp9, Some(1), None, Some(1)),
+            (Codec::Vp9, Some(1), Some(9), Some(1)),
+            (Codec::Vp9, None, Some(9), Some(9)),
+            (Codec::Vp9, None, Some(2), None),
+            (Codec::Vp9, None, Some(8), None),
+            (Codec::Vp9, None, Some(10), None),
+            (Codec::Vp9, Some(8), None, Some(8)),
+            (Codec::Vp9, Some(0), None, None),
+            (Codec::H264, Some(1), None, None),
+            (Codec::Av1, Some(1), None, None),
+        ] {
+            assert_eq!(
+                matrix(codec, container, record),
+                expected,
+                "{codec:?} {container:?}"
+            );
+        }
     }
 
     #[test]
