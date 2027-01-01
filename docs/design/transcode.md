@@ -484,7 +484,10 @@ same rule (`decode.md`, "The FFmpeg fallback").
   frames itself, except after a seek to a keyframe that doesn't state
   the colours of the file's first one, or where only the container
   states the first colours or nothing states the first range. FFV1
-  output follows the same rules (`docs/design/ffv1-encode.md`).
+  output follows the same rules (`docs/design/ffv1-encode.md`), except
+  that a VP9 frame without a matrix has the container's there. So where the
+  container states BT.709 and the frames state none, then BT.601, FFV1
+  output names BT.709 and x264 output names none.
 - **Orientation.** `coreav transcode` encodes frames as decoded and keeps
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav

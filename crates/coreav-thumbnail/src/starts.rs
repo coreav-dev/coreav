@@ -3,7 +3,7 @@
 use coreav_decode::{Codec, ConfigKind, StreamConfig};
 use std::ops::Range;
 
-use coreav_frame::{Chroma, ColorInfo, Orientation, PixelFormat};
+use coreav_frame::{Chroma, ColorInfo, Orientation, Picture, PixelFormat};
 use coreav_isobmff::frames::FrameFormat;
 use coreav_isobmff::{
     DisplayOrientation, SampleStart, Size, Source, configured_start, sample_start,
@@ -73,7 +73,7 @@ impl VideoStream {
 
     /// The matrix that the container states for pictures that state none. Only VP9
     /// leaves it to the container (clause 7.2.2), which is the Matroska track, or the
-    /// `colr` box of an MP4 file, else its `vpcC` box.
+    /// `colr` box of an MP4 file, else its `vpcC` box where that one has a conversion.
     pub fn unstated_matrix(&self) -> Option<u8> {
         if self.stream.codec != Codec::Vp9 {
             return None;
@@ -81,7 +81,9 @@ impl VideoStream {
         let config = self.stream.config.as_ref();
         let record = config.filter(|config| config.kind == ConfigKind::Vpcc);
         (self.container_color.matrix)
-            .or(record.and_then(|config| config.data.get(9).copied()))
+            .or(record
+                .and_then(|config| config.data.get(9).copied())
+                .filter(|matrix| converts(*matrix)))
             .filter(|matrix| !matches!(matrix, 0 | 2))
     }
 
@@ -396,6 +398,16 @@ fn of_message(message: DisplayOrientation) -> Option<Orientation> {
     Orientation::from_message(message.mirrored, message.flipped, message.anticlockwise)
 }
 
+/// Whether samples of this matrix can be converted to another one.
+fn converts(matrix: u8) -> bool {
+    let color = |full_range| ColorInfo {
+        matrix: Some(matrix),
+        full_range: Some(full_range),
+        ..ColorInfo::default()
+    };
+    Picture::recolors(PixelFormat::YUV420P, &color(false), &color(true))
+}
+
 fn start_format(stream: &StreamConfig) -> Option<FrameFormat> {
     let config = stream.config.as_ref();
     let record = config.and_then(|c| FrameFormat::from_record(&record_kind(c)?.0, &c.data));
@@ -523,6 +535,9 @@ mod tests {
             (Codec::Vp9, Some(1), Some(9), Some(1)),
             (Codec::Vp9, None, Some(9), Some(9)),
             (Codec::Vp9, None, Some(2), None),
+            (Codec::Vp9, None, Some(8), None),
+            (Codec::Vp9, None, Some(10), None),
+            (Codec::Vp9, Some(8), None, Some(8)),
             (Codec::Vp9, Some(0), None, None),
             (Codec::H264, Some(1), None, None),
             (Codec::Av1, Some(1), None, None),

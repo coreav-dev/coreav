@@ -5482,6 +5482,12 @@ fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
             }
         }
     }
+    // A matrix that has no conversion counts for nothing in the `vpcC` box.
+    for container in ["ycgco", "bt2020c"] {
+        let ours = encoded(&["none", "b"], container, "mp4");
+        let without = encoded(&["none", "b"], "unknown", "mp4");
+        assert!(ours == without, "{container}: {} {}", ours.0, without.0);
+    }
 }
 
 /// Writes the Matroska files `parts` one after the other, as they are coded.
