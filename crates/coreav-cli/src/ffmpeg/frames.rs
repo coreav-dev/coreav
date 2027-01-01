@@ -898,7 +898,16 @@ fn decode(
     let stated = stated_rate(&video);
     let guessed_rate = report.guessed_rates.contains(&stream);
     let listed = report.streams.get(stream);
-    let real = listed.and_then(Stream::r_frame_rate);
+    let planned = listed.and_then(Stream::r_frame_rate);
+    let printed = report.listed_rate(stream);
+    // Where FFmpeg could list another rate, the step of the times is as likely.
+    let real = if printed != planned
+        && crate::ffprobe::listed_rate_is_clear(&mut source, stream).unwrap_or(false)
+    {
+        printed
+    } else {
+        planned
+    };
     let decoded_rate = listed.and_then(|s| s.decoded_rate(real, stated));
     // How long FFmpeg takes a split frame to last changes within the stream
     // when its rate isn't the listed one.
