@@ -31,6 +31,7 @@ mod bmp;
 mod bounded;
 mod color;
 mod cut;
+mod follow;
 mod image;
 mod jpeg;
 mod mkv;
@@ -71,12 +72,13 @@ pub use bmp::headers as bmp_headers;
 #[cfg(feature = "native-h264")]
 pub use bounded::{thumbnail_bounded, thumbnail_bounded_with_budgets};
 pub use color::frame_color;
+pub use follow::{FirstColors, StatedColors, Tags};
 pub use image::{BuiltinEncoder, ImageEncoder, ImageFormat};
 pub use png::encode as encode_png;
 pub use png::encode_with_aspect as encode_png_with_aspect;
 pub use png_read::{PngImage, decode_png};
 use select::{Choice, Sample};
-pub use starts::Start;
+pub use starts::{Given, Start};
 
 /// Largest side of a thumbnail.
 pub const MAX_SIDE: u32 = 16_384;
@@ -316,8 +318,8 @@ pub(crate) struct Plan {
     pub warnings: Vec<String>,
     pub stream_index: usize,
     pub stream: StreamConfig,
-    /// As [`VideoStream::container_matrix`].
-    pub container_matrix: Option<u8>,
+    /// As [`VideoStream::container_color`].
+    pub container_color: ColorInfo,
     /// As [`VideoStream::indexed`].
     pub indexed: bool,
     /// As [`VideoStream::orientation`].
@@ -473,7 +475,7 @@ fn plan_with_planning<S: Source>(
     // The colour a decoder applies: the coded data's or the container's,
     // per codec, as FFmpeg's decoders do.
     let header = first_keyframe_header(source, &plan, planning)?;
-    plan.container_matrix = plan.stream.color.matrix;
+    plan.container_color = plan.stream.color;
     plan.stream.color = color::applied_with_planning(
         plan.stream.codec,
         plan.stream.config.as_ref(),
@@ -624,8 +626,8 @@ pub struct VideoStream {
     /// decoder applies (the coded data's or the container's, per codec),
     /// as thumbnails apply it.
     pub stream: StreamConfig,
-    /// The matrix that the container states.
-    container_matrix: Option<u8>,
+    /// The colours that the container states.
+    container_color: ColorInfo,
     /// The sample tables of an MP4 file's movie box list the first packets.
     indexed: bool,
     /// The width and height of a pixel, when the container states one.
@@ -769,7 +771,7 @@ pub fn video_stream<S: Source>(
         container: plan.container,
         stream_index: plan.stream_index,
         stream: plan.stream,
-        container_matrix: plan.container_matrix,
+        container_color: plan.container_color,
         indexed: plan.indexed,
         pixel_aspect: plan.pixel_aspect,
         orientation: plan.orientation,
@@ -1798,7 +1800,7 @@ mod skip_tests {
 
     fn preparation_plan() -> Plan {
         Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             warnings: vec!["retained warning".into()],
             stream_index: 3,
@@ -2162,7 +2164,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = (1 << 3) | 3;
         let plan = Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             warnings: Vec::new(),
             stream_index: 0,
@@ -2217,7 +2219,7 @@ mod skip_tests {
             low_file.extend_from_slice(p);
         }
         let low_plan = Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             packets: low_refs,
             stated: vec![true; 3],
@@ -2330,7 +2332,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = (1 << 3) | 3;
         let hevc = Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             stream: StreamConfig {
                 config: Some(CodecConfig {
@@ -2347,7 +2349,7 @@ mod skip_tests {
             ..preparation_plan()
         };
         let h264 = Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             stream: StreamConfig::new(Codec::H264),
             ..preparation_plan()
@@ -2485,7 +2487,7 @@ mod skip_tests {
         let mut hvcc = vec![0u8; 23];
         hvcc[21] = 3;
         let plan = Plan {
-            container_matrix: None,
+            container_color: ColorInfo::default(),
             indexed: false,
             warnings: Vec::new(),
             stream_index: 0,

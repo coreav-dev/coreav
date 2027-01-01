@@ -344,6 +344,17 @@ pub trait Backend: Send + Sync {
 
     /// Opens a decoder for `stream`.
     fn open(&self, stream: &StreamConfig, limits: &Limits) -> Result<Box<dyn Decoder>, Error>;
+
+    /// [`Self::open`], for frames that keep their samples as they are coded where
+    /// the stream changes its matrix or range. FFmpeg otherwise converts them to
+    /// those of the first frame; the other backends always keep them.
+    fn open_as_coded(
+        &self,
+        stream: &StreamConfig,
+        limits: &Limits,
+    ) -> Result<Box<dyn Decoder>, Error> {
+        self.open(stream, limits)
+    }
 }
 
 /// Which codecs may be decoded and in which order backends are tried.
@@ -403,6 +414,30 @@ pub fn open(
     limits: &Limits,
     backends: &[&dyn Backend],
 ) -> Result<Opened, Error> {
+    open_with(stream, policy, limits, backends, |backend| {
+        backend.open(stream, limits)
+    })
+}
+
+/// [`open`], with [`Backend::open_as_coded`].
+pub fn open_as_coded(
+    stream: &StreamConfig,
+    policy: &Policy,
+    limits: &Limits,
+    backends: &[&dyn Backend],
+) -> Result<Opened, Error> {
+    open_with(stream, policy, limits, backends, |backend| {
+        backend.open_as_coded(stream, limits)
+    })
+}
+
+fn open_with(
+    stream: &StreamConfig,
+    policy: &Policy,
+    limits: &Limits,
+    backends: &[&dyn Backend],
+    open: impl Fn(&dyn Backend) -> Result<Box<dyn Decoder>, Error>,
+) -> Result<Opened, Error> {
     if !policy.allowlist.allows(stream.codec) {
         return Err(Error::new(
             ErrorKind::CodecNotAllowed,
@@ -433,7 +468,7 @@ pub fn open(
                     backend: *kind,
                     reason,
                 }),
-                Support::Yes => match backend.open(stream, limits) {
+                Support::Yes => match open(*backend) {
                     Ok(decoder) => {
                         let decoder = Box::new(Checked {
                             info: decoder.info().clone(),

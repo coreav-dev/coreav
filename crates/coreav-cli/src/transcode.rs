@@ -139,6 +139,8 @@ pub struct Request {
     /// The rate and places of the frames of a Matroska source, instead of
     /// their own times; only `coreav ffmpeg` asks.
     pub numbered: Option<coreav_transcode::Numbered>,
+    /// The packet that FFmpeg starts to decode at; only `coreav ffmpeg` asks.
+    pub first_decoded: usize,
     /// The source's time at which the output starts where the frames keep
     /// their own times, in whole microseconds; only `coreav ffmpeg` asks.
     pub origin_us: i64,
@@ -293,6 +295,7 @@ pub fn run<S: Source>(
         start: request.start,
         limit: request.limit,
         numbered: request.numbered.clone(),
+        first_decoded: request.first_decoded,
         origin_us: request.origin_us,
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
@@ -314,8 +317,7 @@ pub fn run<S: Source>(
     // `--exact`. Frames in the worker's shared memory are lent, not copied
     // out: the transcode passes each one on to the encoder and drops it.
     let clock = request.time.clock().cloned();
-    let decoders =
-        crate::thumbnail::backends(Some(this), 0, true, false, clock, request.strict_safe);
+    let decoders = crate::thumbnail::backends(Some(this), 0, true, clock, request.strict_safe);
     let direct = diagnostic_backends(host);
     let mut backends = decoders.list();
     backends.retain(|backend| !direct.iter().any(|other| other.kind() == backend.kind()));

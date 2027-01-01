@@ -462,6 +462,31 @@ same rule (`decode.md`, "The FFmpeg fallback").
   first frame's filling what it leaves unknown. The `colr` box (`nclx`)
   says the same: written when a code point is known, unknown ones as 2
   (unspecified), without primaries 22, which the VUI cannot carry either.
+- **A change of colour.** Where the matrix or range changes within the
+  video, every frame is converted to those of the first one, as FFmpeg
+  does, by the rules and with the conversion of raw output ("A change of
+  matrix or range" in `docs/design/frame-output.md`). The first frame is
+  the first one that FFmpeg decodes: with `-ss` after `-i` that of the
+  file, also when the seek leaves it out, and with `-ss` before `-i` that
+  of the keyframe that the seek starts at
+  (`TranscodeOptions::first_decoded`) or, where pictures become right only
+  gradually after it, of the next one if that comes before they are.
+  The output states that matrix and range, and the primaries and
+  transfer of the first frame it holds. Where H.264 starts with the
+  matrix of its first packets, it takes their primaries and transfer
+  too. What the first keyframe states comes before the configuration
+  record, which in a cut from a joined file still names the colours of
+  the first part. The record counts where decoding starts at an H.264
+  keyframe without a parameter set of its own. A start without a
+  stated range counts as limited here; in raw output FFmpeg leaves such
+  frames and later full-range ones as they are. Video whose colours
+  never change isn't converted. FFmpeg as the decoder converts the
+  frames itself, except after a seek to a keyframe that doesn't state
+  the colours of the file's first one, or where only the container
+  states the first colours or nothing states the first range. FFV1
+  output isn't converted: from H.264 whose colours change it ends with
+  an error, and from VP9 and AV1 that CoreAV decodes itself the later
+  frames keep their own samples.
 - **Orientation.** `coreav transcode` encodes frames as decoded and keeps
   the source's matrix, the track header's multiplied by the movie header's:
   the rotation stays metadata, as `ffmpeg -noautorotate` does. `coreav

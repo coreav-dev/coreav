@@ -158,7 +158,7 @@ pub(crate) fn plan<S: Source>(
     crate::reserve(planning, &mut stated, packets.len())?;
     stated.resize(packets.len(), true);
     Ok(Plan {
-        container_matrix: None,
+        container_color: Default::default(),
         indexed: false,
         warnings: Vec::new(),
         stream_index: track.stream_index,

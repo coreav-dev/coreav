@@ -976,10 +976,8 @@ const MAX_DPB_MBS: [(u8, u64); 20] = [
     (62, 696_320),
 ];
 
-/// The most frames before a frame in decode order and after it in output
-/// order, for an `avcC` record (ISO/IEC 14496-15 5.3.3.1) with one sequence
-/// parameter set: `max_num_reorder_frames`, or what E.2.1 infers without it.
-pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
+/// The sequence parameter set of an `avcC` record that holds one.
+fn only_sps(record: &[u8]) -> Option<Sps> {
     let (head, sets) = record.split_at_checked(8)?;
     let [1, _, _, _, _, count, high, low] = *head else {
         return None;
@@ -988,7 +986,21 @@ pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
         return None;
     }
     let nal = sets.get(..usize::from(u16::from_be_bytes([high, low])))?;
-    let sps = parse_sps(nal).ok()?;
+    parse_sps(nal).ok()
+}
+
+/// Whether the parameter set of an `avcC` record states that frames may be
+/// shown in another order than they are decoded in.
+pub(crate) fn states_reordering(record: &[u8]) -> bool {
+    let stated = only_sps(record).and_then(|sps| sps.max_num_reorder_frames);
+    stated.is_some_and(|frames| frames > 0)
+}
+
+/// The most frames before a frame in decode order and after it in output
+/// order, for an `avcC` record (ISO/IEC 14496-15 5.3.3.1) with one sequence
+/// parameter set: `max_num_reorder_frames`, or what E.2.1 infers without it.
+pub(crate) fn most_reordered(record: &[u8]) -> Option<u64> {
+    let sps = only_sps(record)?;
     if let Some(frames) = sps.max_num_reorder_frames {
         return Some(frames.into());
     }

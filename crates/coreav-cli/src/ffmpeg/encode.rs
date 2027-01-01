@@ -565,6 +565,7 @@ pub fn request(
         },
         limit: limit(command).ok_or(Refusal::not_native("a time CoreAV cannot represent"))?,
         numbered: None,
+        first_decoded: 0,
         origin_us: 0,
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
@@ -821,6 +822,14 @@ fn evenly_spaced(mut pts: Vec<i64>) -> bool {
     first.is_some_and(|g| g > 0) && gaps.all(|g| g == first)
 }
 
+/// What [`check_source`] finds out about the frames.
+#[derive(Default)]
+pub(super) struct Checked {
+    pub numbered: Option<coreav_transcode::Numbered>,
+    /// The packet that FFmpeg starts to decode at.
+    pub first_decoded: usize,
+}
+
 /// The refusals where `ffmpeg`'s defaults would change the output: a
 /// rotated source without `-noautorotate`, an H.264 picture cropped at its
 /// left or top edge (the pinned `ffmpeg` decodes a left crop that is not
@@ -836,7 +845,7 @@ pub(super) fn check_source(
     audio: &[usize],
     reordered: bool,
     input: &Path,
-) -> Result<Option<coreav_transcode::Numbered>, Stop> {
+) -> Result<Checked, Stop> {
     // The Matroska writer refuses an unmappable copied audio description
     // only while writing, which is after the video encoder has run. Ask it
     // first, and keep that refusal: the same error, before any encoder.
@@ -862,7 +871,7 @@ pub(super) fn check_source(
             .into());
         }
         // The pipeline reads the stream the same way, and reports its error.
-        return Ok(None);
+        return Ok(Checked::default());
     };
     if stream.stream_index != video {
         return Err(Refusal::not_native(
@@ -906,6 +915,16 @@ pub(super) fn check_source(
         )
         .into());
     }
+    let first_decoded = if command.input_seek.is_some() {
+        let mut source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
+        super::frames::encode_start(command, report, &stream, &mut source)
+    } else {
+        0
+    };
+    let checked = |numbered| Checked {
+        numbered,
+        first_decoded,
+    };
     let late = report.streams.get(video).and_then(Stream::start_pts);
     let even = || {
         let presented = stream.packets.iter().filter(|p| p.presented);
@@ -913,7 +932,7 @@ pub(super) fn check_source(
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
     if !matroska && even() {
-        return Ok(None);
+        return Ok(checked(None));
     }
     let numbered = super::frames::numbered(command, report, &stream);
     if let Some(numbered) = &numbered {
@@ -967,7 +986,7 @@ pub(super) fn check_source(
             )
             .into());
         }
-        return Ok(Some(numbered.clone()));
+        return Ok(checked(Some(numbered.clone())));
     }
     let placed = [command.input_until, command.until, command.frames.rate];
     if matroska
@@ -1000,7 +1019,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    Ok(None)
+    Ok(checked(None))
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or
@@ -1074,7 +1093,10 @@ pub(super) fn write_inner(
     } else {
         &job.audio[..]
     };
-    let numbered = check_source(command, report, job.video, copied, job.reordered, input)?;
+    let Checked {
+        numbered,
+        first_decoded,
+    } = check_source(command, report, job.video, copied, job.reordered, input)?;
     if numbered.is_some() && job.audio.iter().any(|a| report.unstarted.contains(a)) {
         return Err(Refusal::not_native("a sound track without packets").into());
     }
@@ -1113,6 +1135,7 @@ pub(super) fn write_inner(
             _ => 0,
         },
         numbered,
+        first_decoded,
         ..request
     };
     let write = |out: &mut dyn std::io::Write| {

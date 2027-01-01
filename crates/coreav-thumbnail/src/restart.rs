@@ -239,7 +239,7 @@ mod tests {
             data: [&[1, 0, 0, 0, 0xff, 0xe1, 0, 2], SPS].concat(),
         });
         let video = VideoStream {
-            container_matrix: None,
+            container_color: Default::default(),
             indexed: false,
             container: Container::Mp4,
             stream_index: 0,

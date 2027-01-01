@@ -209,6 +209,24 @@ impl Backend for SandboxedBackend {
             &self.errors,
         )?))
     }
+
+    fn open_as_coded(
+        &self,
+        stream: &StreamConfig,
+        limits: &Limits,
+    ) -> Result<Box<dyn Decoder>, Error> {
+        let options = WorkerOptions {
+            as_coded: true,
+            ..self.options.clone()
+        };
+        Ok(Box::new(SandboxedDecoder::open_reporting(
+            &options,
+            self.backend,
+            stream,
+            limits,
+            &self.errors,
+        )?))
+    }
 }
 
 enum Event {
