@@ -464,10 +464,10 @@ pub(super) fn rate_is_clear<S: Source>(
     };
     let mut budget = Budget::new(&limits);
     let packets = movie.packets(track.index, &mut *source, &limits, &mut budget);
-    let more: Vec<i64> = (packets.map_err(Failure::library)?.map_while(Result::ok))
-        .take(before.len() + MORE)
+    let times: Vec<i64> = (packets.map_err(Failure::library)?.map_while(Result::ok))
         .map(|packet| packet.dts)
         .collect();
+    let more = times.get(..before.len() + MORE).unwrap_or(&times);
     let fewer = before.get(..before.len().saturating_sub(MORE));
     let usual = Listing::new(&before);
     let rate = |listing| video_rates(&movie, track, &head, &info, Some(listing)).0;
@@ -475,7 +475,7 @@ pub(super) fn rate_is_clear<S: Source>(
     // FFmpeg lists the timescale for some videos whose common step gives this.
     let average = super::parse_rate(&video_rates(&movie, track, &head, &info, None).1);
     if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds)
-        || !pauses_leave_rate(&head.decode_times, track.timescale, average, usual)
+        || !pauses_leave_rate(&times, track.timescale, average, usual)
     {
         return Ok(false);
     }
@@ -496,26 +496,27 @@ pub(super) fn rate_is_clear<S: Source>(
             faster: true,
             ..usual
         },
-        Listing::new(&more),
+        Listing::new(more),
         Listing::new(fewer.unwrap_or_default()),
     ]
     .into_iter()
     .all(|listing| rate(listing) == listed))
 }
 
-/// Whether pauses between the packets of `times` leave no doubt about the rate
-/// that [`real_rate`] finds. FFmpeg seems to stop reading for the rate about 5
-/// seconds after the third packet, by no rule that is known in full. That
-/// matters only where [`RATE_TIMES`] fit no standard rate. The packets that
-/// count then may reach 1.8 seconds past the third, or 3.2 where they fit none
-/// either, and one to three fewer must give the same rate. The limits are chosen
-/// from recordings that match FFmpeg, whose packets reach 1.35 and 3.12 seconds.
+/// Whether pauses between the packets at `times`, those of the whole track,
+/// leave no doubt about the rate that [`real_rate`] finds. FFmpeg seems to stop
+/// reading for the rate about 5 seconds after the third packet, by no rule that
+/// is known in full. That matters only where [`RATE_TIMES`] fit no standard
+/// rate. The packets that count then may reach 1.8 seconds past the third, or
+/// 3.2 where they fit none either, and one to three fewer must give the same
+/// rate. The limits are chosen from recordings that match FFmpeg, whose packets
+/// reach 1.35 and 3.12 seconds.
 ///
 /// Where they fit none, an encode takes an `average` below 70 frames a second
 /// ([`super::Stream::decoded_rate`]). Pauses can pull that so low that packets at
 /// the usual distance share a frame. No standard rate may then fit the first
-/// eight or more packets either: FFmpeg could have stopped there. In the
-/// recordings none fits more than six.
+/// eight or more packets either: FFmpeg could have stopped there. In the two
+/// recordings with such an average none fits more than six.
 #[cfg(feature = "transcode")]
 fn pauses_leave_rate(
     times: &[i64],
@@ -6182,14 +6183,17 @@ mod tests {
     #[test]
     fn a_rate_with_pauses_is_not_clear_past_each_limit() {
         // The first `close` of the times are close to 30 a second.
-        let judge = |close: i64, pause: i64, average| {
+        let times = |close: i64, pause: i64| -> Vec<i64> {
             let time = |i: i64| {
                 let moved = i * 7919 % if i < close { 600 } else { 3000 };
                 i * 3000 + if i >= 10 { pause * 900 } else { 0 } + moved
             };
-            let times: Vec<_> = (0..120).map(time).collect();
-            pauses_leave_rate(&times, 90_000, Some((average, 1)), Listing::new(&[]))
+            (0..120).map(time).collect()
         };
+        let clear = |times: &[i64], average| {
+            pauses_leave_rate(times, 90_000, Some((average, 1)), Listing::new(&[]))
+        };
+        let judge = |close, pause, average| clear(&times(close, pause), average);
         assert!(judge(21, 110, 30), "a standard rate, 1.7 seconds read");
         assert!(!judge(21, 130, 30), "1.9 seconds");
         assert!(judge(5, 250, 30), "no standard rate, 3.1 seconds read");
@@ -6198,6 +6202,9 @@ mod tests {
         assert!(judge(10, 0, 30), "twelve fit it");
         assert!(!judge(10, 0, 10), "and the average merges frames");
         assert!(judge(4, 0, 10), "fewer than eight fit it");
+        let mut later = times(10, 0);
+        later.extend((120..400).map(|i| i * 9000));
+        assert!(clear(&later, 10), "most frames are farther apart");
     }
 
     #[cfg(feature = "transcode")]
