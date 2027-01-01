@@ -393,42 +393,85 @@ fn display(width: u32, height: u32, aspect: Option<(u32, u32)>) -> Result<Displa
     ))
 }
 
+/// What the first frame states, what the decoder names for it, and what every
+/// frame gets.
+#[derive(Clone, Copy)]
+struct First {
+    own: ColorInfo,
+    named: ColorInfo,
+    label: ColorInfo,
+}
+
 /// Gives all frames the colours of the first one.
 struct Alike {
     colors: Colors,
-    first: Option<ColorInfo>,
+    /// The decoder names the container's colours for every frame, whatever the
+    /// frames state, as those of AV1 do.
+    by_container: bool,
+    first: Option<First>,
+    /// What the frames were converted to, where the first one doesn't state it.
+    converted: Option<ColorInfo>,
 }
 
 impl Alike {
-    /// A later frame keeps the colours that it states where its matrix has no
-    /// conversion to those of the first one.
+    /// A later frame keeps the colours that the decoder names where its matrix
+    /// has no conversion to those of the first one, which ends the output unless
+    /// they are the same.
     fn take(&mut self, mut frame: Frame) -> Result<Frame, Error> {
         let (format, coded) = (frame.format(), frame.color);
         let [own, target] = self.colors.follow(&mut frame);
         let stated = std::mem::replace(&mut frame.color, coded);
-        let first = *self.first.get_or_insert_with(|| self.colors.stated(coded));
-        let full = |color: ColorInfo| color.full_range == Some(true);
-        let other_range = ColorInfo {
-            full_range: Some(!full(own)),
-            ..target
-        };
-        let differs = own.matrix != target.matrix || full(stated) != full(target);
-        if differs && !Picture::recolors(format, &own, &other_range) {
+        let (colors, by_container) = (&self.colors, self.by_container);
+        let first = *self.first.get_or_insert_with(|| {
+            let label = colors.stated(coded);
+            // The planes of RGB are stored as they are, which no label names.
+            let kept = label.matrix == Some(0) || alike(format, &label, &coded);
+            First {
+                own,
+                named: coded,
+                label: if by_container && kept { coded } else { label },
+            }
+        });
+        let differs = own.matrix != first.own.matrix || full(&stated) != full(&target);
+        let hidden = by_container && coded == first.named;
+        if differs && !hidden && !convertible(format, &own, &target) {
             return Ok(frame);
         }
         frame.color = ColorInfo {
             chroma_location: coded.chroma_location,
-            ..first
+            ..first.label
         };
         if let Pixels::Cpu(picture) = &frame.pixels
             && Picture::recolors(format, &own, &target)
         {
             let picture = picture.recolored(&own, &target);
             let refused = |_| Error::InvalidFrame("colours that can't be converted");
+            if !alike(format, &first.label, &target) {
+                self.converted = Some(target);
+            }
             frame.pixels = Pixels::Cpu(picture.map_err(refused)?);
         }
         Ok(frame)
     }
+}
+
+fn full(color: &ColorInfo) -> bool {
+    color.full_range == Some(true)
+}
+
+/// Whether the matrices of both have a conversion, needed or not.
+fn convertible(format: PixelFormat, from: &ColorInfo, to: &ColorInfo) -> bool {
+    let other_range = ColorInfo {
+        full_range: Some(!full(from)),
+        ..*to
+    };
+    Picture::recolors(format, from, &other_range)
+}
+
+/// Whether the same samples make the same picture under both.
+fn alike(format: PixelFormat, a: &ColorInfo, b: &ColorInfo) -> bool {
+    let matrix = a.matrix == b.matrix || convertible(format, a, b);
+    matrix && full(a) == full(b) && !Picture::recolors(format, a, b)
 }
 
 struct Run<'a> {
@@ -713,9 +756,12 @@ pub fn transcode<S: Source, W: Write>(
     let decoder = followed(opened.decoder, &time);
     let (initial, given) = opening(&video, &mut source, 0);
     let info = decoder.info();
+    let by_container = video.stream.codec == coreav_decode::Codec::Av1;
     let mut alike = Alike {
         colors: Colors::new(&video, &mut source, info, false, (0, given), initial),
+        by_container,
         first: None,
+        converted: None,
     };
     let mut decoder = video
         .cut(&mut source, decoder, None, |read| time.go_on(read))
@@ -729,7 +775,10 @@ pub fn transcode<S: Source, W: Write>(
         track: None,
         shape: None,
         aspect,
-        stream_colour: video.stream.color,
+        stream_colour: match by_container {
+            true => ColorInfo::default(),
+            false => video.stream.color,
+        },
         spool: spool.handle().map_err(Error::Storage)?,
         bytes: 0,
         time: time.clone(),
@@ -790,6 +839,10 @@ pub fn transcode<S: Source, W: Write>(
         .track
         .take()
         .ok_or(Error::Unsupported("decoder returned no frames"))?;
+    if let (Some(to), Media::Video { colour, .. }) = (alike.converted, &mut track.media) {
+        colour.matrix = to.matrix.map(u16::from);
+        colour.full_range = to.full_range;
+    }
     if let Some(rate) = options.frame_rate {
         state_rate(&mut track, &mut run.packets, video.time_base, rate);
     }
@@ -1157,6 +1210,28 @@ mod tests {
             ((24, 1), [0, 500, 1000, 1500]),
         ] {
             assert_eq!(stated(rate, times), (None, [42_000_000; 4]));
+        }
+    }
+
+    #[test]
+    fn colours_are_alike_where_the_same_samples_make_the_same_picture() {
+        let color = |(matrix, full): (Option<u8>, bool)| ColorInfo {
+            matrix,
+            full_range: Some(full),
+            ..ColorInfo::default()
+        };
+        for (a, b, expected) in [
+            ((Some(1), false), (Some(1), false), true),
+            ((Some(5), false), (Some(6), false), true),
+            ((None, true), (Some(6), true), true),
+            ((Some(1), false), (Some(6), false), false),
+            ((Some(1), false), (Some(1), true), false),
+            ((Some(8), true), (Some(8), true), true),
+            ((Some(8), false), (Some(8), true), false),
+            ((Some(8), false), (Some(1), false), false),
+        ] {
+            let format = PixelFormat::YUV420P;
+            assert_eq!(alike(format, &color(a), &color(b)), expected, "{a:?} {b:?}");
         }
     }
 

@@ -212,6 +212,7 @@
     "encodes_follow_the_first_matrix_and_range_whichever_decoder_runs",
     "encodes_of_4_2_2_on_its_side_are_those_of_the_pinned_ffmpeg",
     "ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs",
+    "ffv1_of_av1_states_the_colours_of_its_samples_whichever_decoder_runs",
     "fragments_repeat_held_frames_as_the_pinned_ffmpeg_does",
     "frames_are_turned_and_mirrored_as_the_pinned_ffmpeg_does",
     "frames_follow_an_orientation_message_as_in_the_pinned_ffmpeg",

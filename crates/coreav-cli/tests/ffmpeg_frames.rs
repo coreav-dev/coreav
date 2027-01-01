@@ -5226,54 +5226,6 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
                 .arg(f.dir.join(name)),
         );
     }
-    let raw = |input: &Path| {
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-i"])
-                .arg(input)
-                .args(["-f", "rawvideo", "-"]),
-        )
-    };
-    for (parts, extension, stated) in [
-        (&["a", "b"][..], "mp4", "tv,bt709,bt709,bt709"),
-        (&["a", "c", "a"], "mkv", "tv,bt709,bt709,bt709"),
-        (&["b", "d", "a"], "mp4", "tv,smpte170m,smpte170m,smpte170m"),
-        (&["d", "c"], "mkv", "tv,unknown,unknown,unknown"),
-        (&["short", "a"], "mkv", "tv,bt709,bt709,bt709"),
-        (&["c", "a"], "mkv", "pc,smpte170m,smpte170m,smpte170m"),
-    ] {
-        let label = format!("{parts:?}");
-        let input = f.dir.join(format!("input.{extension}"));
-        join_parts(&f, parts, &input);
-        let [ours, theirs] = ["ours.mkv", "theirs.mkv"].map(|name| f.dir.join(name));
-        let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
-        own.arg("ffmpeg");
-        for (mut program, output) in [(own, &ours), (Command::new(f.oracle.ffmpeg()), &theirs)] {
-            checked(
-                program
-                    .args(["-v", "error", "-y", "-i"])
-                    .arg(&input)
-                    .args(["-c:v", "ffv1"])
-                    .arg(output)
-                    .env_remove("COREAV_STRICT_SAFE")
-                    .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
-            );
-        }
-        let entries = "stream=color_range,color_space,color_transfer,color_primaries";
-        let listed = checked(
-            Command::new(f.oracle.ffprobe())
-                .args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries])
-                .arg(&ours),
-        );
-        assert_eq!(String::from_utf8(listed).unwrap().trim(), stated, "{label}");
-        let theirs = raw(if stated.starts_with("pc") {
-            &input
-        } else {
-            &theirs
-        });
-        differ_by_rounding(&raw(&ours), &theirs, 64 * 48 * 3 / 2, &label);
-    }
-    // FFmpeg fails too where a later matrix has no conversion, or its range changes.
     for (name, range) in [("ycgco.mkv", 0), ("full.mkv", 1)] {
         let stated = format!("matrix_coefficients=8:video_full_range_flag={range}");
         checked(
@@ -5285,7 +5237,34 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
                 .arg(f.dir.join(name)),
         );
     }
-    for parts in [["a", "ycgco"], ["ycgco", "full"], ["full", "ycgco"]] {
+    for (parts, extension, stated) in [
+        (&["a", "b"][..], "mp4", "tv,bt709,bt709,bt709"),
+        (&["a", "c", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["b", "d", "a"], "mp4", "tv,smpte170m,smpte170m,smpte170m"),
+        (&["d", "c"], "mkv", "tv,unknown,unknown,unknown"),
+        (&["short", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["c", "a"], "mkv", "pc,smpte170m,smpte170m,smpte170m"),
+        (&["ycgco", "d"], "mkv", "tv,ycgco,smpte170m,smpte170m"),
+    ] {
+        let label = format!("{parts:?}");
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, parts, &input);
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert_eq!(colours, stated, "{label}");
+        let theirs = if stated.starts_with("pc") {
+            stored(&f, &input)
+        } else {
+            theirs
+        };
+        differ_by_rounding(&ours, &theirs, 64 * 48 * 3 / 2, &label);
+    }
+    // FFmpeg fails too where a later matrix has no conversion, or its range changes.
+    for parts in [
+        ["a", "ycgco"],
+        ["d", "ycgco"],
+        ["ycgco", "full"],
+        ["full", "ycgco"],
+    ] {
         let input = f.dir.join("input.mkv");
         join_parts(&f, &parts, &input);
         let output = f.dir.join("refused.mkv");
@@ -5300,6 +5279,124 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
             .unwrap();
         assert_eq!(result.status.code(), Some(1), "{parts:?}");
         assert!(!output.exists(), "{parts:?}");
+    }
+}
+
+/// The colours that the FFV1 output of `input` states, and the samples of CoreAV's
+/// and the pinned FFmpeg's.
+fn ffv1_of(f: &Fixture, input: &Path) -> (String, [Vec<u8>; 2]) {
+    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    own.arg("ffmpeg");
+    let oracle = Command::new(f.oracle.ffmpeg());
+    let samples = [(own, "ours.mkv"), (oracle, "theirs.mkv")].map(|(mut program, name)| {
+        let output = f.dir.join(name);
+        checked(
+            program
+                .args(["-v", "error", "-y", "-i"])
+                .arg(input)
+                .args(["-c:v", "ffv1"])
+                .arg(&output)
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        stored(f, &output)
+    });
+    let entries = "stream=color_range,color_space,color_transfer,color_primaries";
+    let listed = checked(
+        Command::new(f.oracle.ffprobe())
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries])
+            .arg(f.dir.join("ours.mkv")),
+    );
+    (
+        String::from_utf8(listed).unwrap().trim().to_owned(),
+        samples,
+    )
+}
+
+/// The samples of `input` as FFmpeg gives them in raw output.
+fn stored(f: &Fixture, input: &Path) -> Vec<u8> {
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(input)
+            .args(["-f", "rawvideo", "-"]),
+    )
+}
+
+/// The AV1 decoders name the container's colours for every frame. After a cut,
+/// those can be the colours of a part that is gone.
+#[cfg(any(feature = "native-av1", feature = "dav1d"))]
+#[test]
+fn ffv1_of_av1_states_the_colours_of_its_samples_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-av1-colours") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x64:rate=10:duration=1")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libsvtav1"])
+            .args(["-preset", "12", "-g", "5"])
+            .arg(f.dir.join("coded.mkv")),
+    );
+    // Matrix, primaries and range.
+    for (name, matrix, primaries, range) in [
+        ("a", 1, 1, "tv"),
+        ("b", 6, 6, "tv"),
+        ("full", 1, 1, "pc"),
+        ("wide", 1, 9, "tv"),
+    ] {
+        let stated = format!("matrix_coefficients={matrix}:color_range={range}");
+        let codes = format!("color_primaries={primaries}:transfer_characteristics={primaries}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(f.dir.join("coded.mkv"))
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("av1_metadata={stated}:{codes}"))
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    let frames = |parts: &[&str]| -> Vec<u8> {
+        (parts.iter())
+            .flat_map(|part| stored(&f, &f.dir.join(format!("{part}.mkv"))))
+            .collect()
+    };
+    for extension in ["mp4", "mkv"] {
+        let joined = f.dir.join(format!("joined.{extension}"));
+        let input = f.dir.join(format!("input.{extension}"));
+        let copy = |before: &[&str], after: &[&str]| {
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y"])
+                    .args(before)
+                    .arg("-i")
+                    .arg(&joined)
+                    .args(["-c", "copy"])
+                    .args(after)
+                    .arg(&input),
+            )
+        };
+        // FFmpeg makes full range limited. Other primaries alone leave the output
+        // as it is for the container's.
+        for (later, stated) in [
+            ("b", "tv,smpte170m,smpte170m,smpte170m"),
+            ("full", "pc,bt709,bt709,bt709"),
+            ("wide", "tv,bt709,bt709,bt709"),
+        ] {
+            let label = format!("a cut to {later} in {extension}");
+            join_parts(&f, &["a", later], &joined);
+            copy(&["-ss", "1"], &[]);
+            let (colours, [ours, _]) = ffv1_of(&f, &input);
+            assert_eq!(colours, stated, "{label}");
+            assert!(ours == frames(&[later]), "{label}");
+        }
+        join_parts(&f, &["coded", "b"], &joined);
+        let stated = ["-colorspace", "-color_primaries", "-color_trc"];
+        copy(&[], &stated.map(|option| [option, "bt709"]).concat());
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert!(colours.starts_with("tv,bt709,"), "{colours} {extension}");
+        differ_by_rounding(&ours, &theirs, 64 * 64 * 3 / 2, extension);
     }
 }
 
