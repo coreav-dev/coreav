@@ -121,12 +121,21 @@ impl Rational {
 
     /// Sum of two values, `None` on overflow.
     pub fn checked_add(self, other: Self) -> Option<Self> {
-        let num = self
-            .num
-            .checked_mul(i128::from(other.den))?
-            .checked_add(other.num.checked_mul(i128::from(self.den))?)?;
-        let den = self.den.checked_mul(other.den)?;
-        Self::new(num, den)
+        let over = |left: u64, right: u64| {
+            let num = self
+                .num
+                .checked_mul(i128::from(left))?
+                .checked_add(other.num.checked_mul(i128::from(right))?)?;
+            Self::new(num, self.den.checked_mul(left)?)
+        };
+        // The least common denominator can fit where the product does not.
+        over(other.den, self.den).or_else(|| {
+            let common = u64::try_from(gcd(self.den.into(), other.den.into())).ok()?;
+            over(
+                other.den.checked_div(common)?,
+                self.den.checked_div(common)?,
+            )
+        })
     }
 
     /// Whether `self` is smaller than `other`, `None` on overflow.
@@ -197,6 +206,20 @@ mod tests {
             }
         );
         assert_eq!(Rational::from_int(1).checked_lt(a), Some(true));
+        // The product of the denominators does not fit 64 bits.
+        let den = 29_970_628_000_000;
+        let sum = Rational { num: 1, den }.checked_add(Rational { num: 3, den });
+        assert_eq!(sum, Rational::new(4, den));
+        let sum = Rational { num: 1, den }.checked_add(Rational {
+            num: -1,
+            den: den / 8 * 5,
+        });
+        assert_eq!(sum, Rational::new(-3, den * 5));
+        let other = u64::MAX;
+        assert_eq!(
+            Rational { num: 1, den }.checked_add(Rational { num: 1, den: other }),
+            None
+        );
     }
 
     #[test]

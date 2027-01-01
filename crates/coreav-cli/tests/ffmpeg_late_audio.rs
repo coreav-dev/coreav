@@ -1184,6 +1184,32 @@ fn copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads() {
     assert!(result.status.success(), "{result:?}");
 }
 
+/// The common denominator of these two clocks has 64 bits, so the cut goes to
+/// FFmpeg.
+#[test]
+fn a_cut_past_the_arithmetic_is_refused_before_it_writes() {
+    let fixture = fixture("arithmetic");
+    let dir = &fixture.0;
+    let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x48:r=30:d=6"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=44100:d=6"];
+    let codecs = ["-c:v", "libx264", "-g", "24", "-c:a", "aac"];
+    let clock = ["-video_track_timescale", "12800", "fine.mp4"];
+    ffmpeg(dir, &[&picture[..], &sound, &codecs, &clock].concat());
+    let mut file = std::fs::read(dir.join("fine.mp4")).unwrap();
+    let headers = file.windows(4).enumerate();
+    let headers = headers.filter(|(_, name)| *name == b"mdhd");
+    let headers: Vec<_> = headers.map(|(at, _)| at + 16).collect();
+    assert_eq!(headers.len(), 2);
+    for (at, clock) in headers.into_iter().zip([4_294_967_291_u32, 4_294_967_279]) {
+        file[at..at + 4].copy_from_slice(&clock.to_be_bytes());
+    }
+    std::fs::write(dir.join("fine.mp4"), file).unwrap();
+    let cut = ["-i", "fine.mp4", "-ss", "0.000003", "-to", "0.000009"];
+    let result = native(dir, &[&cut[..], &["-c", "copy", "mine.mp4"]].concat());
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    assert!(!dir.join("mine.mp4").exists());
+}
+
 #[test]
 fn a_late_edit_list_with_several_edits_starts_after_its_empty_edits() {
     let fixture = fixture("edits");

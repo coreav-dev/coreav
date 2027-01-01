@@ -4447,6 +4447,10 @@ fn not_native_reason(failure: &WriteFailure) -> Option<&'static str> {
         | WriteFailure::Rejected(Failure::Matroska(coreav_mkv::Error::CodecNotAllowed {
             ..
         })) => Some("a codec that CoreAV does not copy"),
+        // A writer's arithmetic, which has no place in the file.
+        WriteFailure::Rejected(Failure::Library(coreav_isobmff::Error::Overflow { offset: 0 })) => {
+            Some("times that do not fit CoreAV's arithmetic")
+        }
         _ => None,
     }
 }

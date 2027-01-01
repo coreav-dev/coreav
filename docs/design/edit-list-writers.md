@@ -30,7 +30,6 @@ the message below) and writes nothing; a test per writer checks each case.
 | An edit list outside the edit model (`EditList::Unsupported`): overlapping or backward windows, a rate other than 1, a dwell, a media time below −1, a zero-length media edit in a movie without fragments | all | `edit list outside the supported model` (`coreav-text`: `an edit list outside the supported model`) |
 | Several edits in a movie with fragments (classified `Unsupported` by probe, `docs/design/edit-lists.md` decision 1) | all | `edit list outside the supported model` |
 | Several edits in a writer that has not taken them on yet | the HLS writers, which their section leaves refusing | `edit list with several edits (multi-edit), not supported here yet` |
-| Several edits whose kept durations need an output movie timescale above 32 bits | clip and split, and any later writer that chooses an output movie timescale; extraction keeps the source's, so it cannot reach this | `edit list whose edit durations need a movie timescale above 32 bits` |
 | Several edits with more than 4,096 empty edits in a row (the windows are read from the track's own entries, clip decision 7; a longer run would make one lookup walk without bound) | clip and split, and any later writer that looks a window up per sample; extraction writes the entries once and looks none up | `edit list with a long run of empty edits` |
 
 The writer that refuses is the first to look at the track's edit list, so
@@ -173,8 +172,21 @@ Rejected alternatives:
    - The movie timescale is the smallest multiple of the video timescale
      in which every kept window's duration is whole.
    - Every such duration is a whole multiple of 1 / (source movie
-     timescale) seconds, so a multiple exists. When it does not fit in 32
-     bits, the clip fails with that reason.
+     timescale) seconds, so a multiple exists. It need not fit 32 bits:
+     the timescale of an averaged frame rate, such as 29,970,628, shares few
+     factors with the movie's. The movie timescale is then the first
+     multiple of the media timescales' common one (of the video's alone
+     where they have none of 32 bits) with at least a million ticks a
+     second, and of 31 bits. The edits are rounded to it as audio edits are
+     below.
+   - The first window of a track lasts at least one tick, so that what it
+     shows stays at its time.
+   - Rounding can make an edit end after the next one's media starts, by
+     less than a tick, or half a tick of the media timescale if that is
+     longer. An edit list with such an overlap is outside the edit model. The
+     earlier edit then goes on in the later one's place. If an empty edit is
+     between them, the earlier edit ends sooner and the empty one lasts
+     longer.
    - Above 31 bits, the header states half of it ([`remux.md`](remux.md),
      "Samples and timing").
    - Where the audio's timescale also divides it within 32 bits, it is a
@@ -423,11 +435,13 @@ what a split adds.
 
 6. **The movie timescale.** Per segment, clip decision 5's smallest
    multiple of the video's timescale in which every one of that segment's
-   edits is whole; a multiple of the audio's too where it fits. Above 32
-   bits the split is refused, and the refusal is made while the source is
-   listed, before the first writer is opened, as every other split refusal
-   is (`docs/design/split.md`, "Errors"). It depends on the video
-   timescale and the windows only, so one pass over the plans decides it.
+   edits is whole; a multiple of the audio's too where it fits. If one
+   segment has none of 32 bits, every segment gets the same rounded one of
+   clip decision 5. Edits then start and end at ticks of the source's
+   timeline, not of the segment's, so that all segments together last as
+   long as the source, within one tick. Segments with an exact timescale
+   above 31 bits can each be up to a tick of the halved one longer, less than
+   a nanosecond.
 7. **Memory and work.** One timeline, with the windows read from the
    track's own entries (clip decision 7), serves every segment: a
    segment's plan holds a timeline without them, and the shared one is

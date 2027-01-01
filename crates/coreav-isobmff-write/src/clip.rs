@@ -11,7 +11,7 @@ use crate::cut::{CutPoints, latest_accepted};
 use crate::m4a::{audio_sample_entry, unsupported};
 use crate::moov::{
     CopiedBox, EditEntry, Media, MovieBox, Ties, TrackBox, TrackFlags, UNIT_RATE, ftyp, interleave,
-    language, no_pictures, overflow, rescale, write_head, write_readable_head,
+    language, no_pictures, overflow, rescale, separate, write_head, write_readable_head,
 };
 use crate::mux::RawBox;
 use crate::rational::{add, ceil, int, lt, max, min, round, scale, sub, to_i64, to_u64};
@@ -456,6 +456,7 @@ fn clip_mp4_inner<S: Source, W: Write>(
         video_entry,
         video_timeline,
         plan: &plan,
+        rounded: None,
         video_tables,
         audio,
         chapters: chapters_within(chapters.unwrap_or_default(), origin, end),
@@ -656,7 +657,7 @@ pub fn clip_audio_mp4<S: Source, W: Write>(
     let left = chapters::table_room(limits, 1, audio.tables.0.used());
     let listed = chapters_within(chapters, start, end);
     let chapters = ChapterTrack::with_tables_that_fit(&listed, chapters::clock([ta]), ta, left)?;
-    let (trak, kept) = audio_track(&movie, &mut audio, ta, AUDIO_ALONE_ID)?;
+    let (trak, kept) = audio_track(&movie, &mut audio, ta, int(0), AUDIO_ALONE_ID)?;
     let presented = trak.duration;
     let mut tracks = vec![trak];
     let duration = add_chapters(&mut tracks, chapters.as_ref()).max(presented);
@@ -749,6 +750,10 @@ pub(crate) struct Cut<'a> {
     /// ([`write_cut_head`]).
     pub(crate) video_timeline: Timeline<'a>,
     pub(crate) plan: &'a VideoPlan,
+    /// The movie timescale of all segments of a split, where the edits of some
+    /// have no exact one. They are then rounded on the source's timeline, so
+    /// that the segments together are as long as the source.
+    pub(crate) rounded: Option<u32>,
     /// The video tables, with the first sample's decode and composition
     /// times.
     pub(crate) video_tables: (Tables, i64, i64),
@@ -853,7 +858,7 @@ pub(crate) fn write_cut_head<W: Write>(
         .map_or(tv, |a| movie_timescale(tv, a.track.timescale));
     let segment = to_u64(ceil(sub(plan.end, plan.zero)?)?)?;
     // With several edits, the windows inside the clip, each a media edit,
-    // and the movie timescale in which each lasts whole ticks
+    // and the movie timescale in which each lasts whole ticks where one fits
     // (docs/design/edit-list-writers.md, clip decisions 4 and 5).
     let several = if cut.video_timeline.has_windows() {
         let to = if plan.exact_end {
@@ -870,16 +875,23 @@ pub(crate) fn write_cut_head<W: Write>(
     } else {
         None
     };
-    let several_edits = several.is_some();
     // The empty edit before the video: the gap a segment's cut falls after
     // (split decision 3), or the lead the first segment's earlier audio
     // gives it; none for a clip.
     let lead = sub(plan.zero, plan.origin)?;
-    let tm = match &several {
-        Some(parts) => exact_timescale(base, tv, lead, parts.clone())?,
-        None => base,
+    // `before` is the time from the output's start, on a whole tick of the
+    // source's timeline, to where the cut starts.
+    let (tm, before) = match (&several, cut.rounded) {
+        (Some(_), Some(tm)) => {
+            let origin = scale(plan.origin, tm, tv)?;
+            (tm, sub(origin, Rational::from_int(round(origin)))?)
+        }
+        (Some(parts), None) => {
+            let exact = exact_timescale(base, tv, lead, parts.clone())?;
+            (exact.unwrap_or(rounded_timescale(base, tv)), int(0))
+        }
+        (None, _) => (base, int(0)),
     };
-    let per_video_tick = u64::from(tm / tv);
     // The media time presented at the clip's start, in the output's media
     // time: the snapped sync sample's composition offset when the source
     // presents all of it (a whole number of ticks either way).
@@ -898,17 +910,12 @@ pub(crate) fn write_cut_head<W: Write>(
     // composition offsets put them past the clip (unsigned offsets of a
     // version 0 table, say) are then still left unpresented, as the
     // source's edit leaves them.
-    let segment_ticks = segment.checked_mul(per_video_tick).ok_or_else(overflow)?;
     let mut video_edits = Vec::new();
     // A segment whose audio starts before its video, or whose cut falls
     // after a gap (`crate::split`), starts the video with an empty edit; a
-    // clip starts at its video. With several edits the movie timescale
-    // makes it whole, as it makes every other edit whole.
-    let scaled_lead = scale(lead, tm, tv)?;
-    if several_edits && scaled_lead.den != 1 {
-        return Err(overflow().into());
-    }
-    let video_empty = to_u64(round(scaled_lead))?;
+    // clip starts at its video.
+    let lead = add(before, scale(lead, tm, tv)?)?;
+    let video_empty = to_u64(round(lead).max(0))?;
     if video_empty > 0 {
         video_edits.push(EditEntry {
             duration: video_empty,
@@ -916,46 +923,28 @@ pub(crate) fn write_cut_head<W: Write>(
             rate: UNIT_RATE,
         });
     }
-    match several {
+    // With several edits, the edits end where the clip's last window part
+    // does, which need not be a whole video tick.
+    let presented = match several {
         Some(parts) => {
-            for part in parts {
-                let (duration, media) = part?;
-                // Whole by the choice of `tm`.
-                let exact = scale(duration, tm, tv)?;
-                if exact.den != 1 {
-                    return Err(overflow().into());
-                }
-                let ticks = to_u64(exact.num)?;
-                video_edits.push(EditEntry {
-                    duration: ticks,
-                    media_time: match media {
-                        Some(m) => to_i64(round(m))?,
-                        None => -1,
-                    },
-                    rate: UNIT_RATE,
-                });
-            }
+            let rest = sub(lead, Rational::from_int(i128::from(video_empty)))?;
+            push_windows(&mut video_edits, parts, tm, tv, rest)?
         }
-        None => video_edits.push(EditEntry {
-            duration: segment_ticks,
-            media_time,
-            rate: UNIT_RATE,
-        }),
-    }
+        None => {
+            video_edits.push(EditEntry {
+                duration: segment
+                    .checked_mul(u64::from(tm / tv))
+                    .ok_or_else(overflow)?,
+                media_time,
+                rate: UNIT_RATE,
+            });
+            Rational::from_int(i128::from(segment))
+        }
+    };
     let video_duration = video_edits
         .iter()
         .try_fold(0u64, |sum, e| sum.checked_add(e.duration))
         .ok_or_else(overflow)?;
-    // With several edits, the edits end where the clip's last window part
-    // does, which need not be a whole video tick.
-    let presented = if several_edits {
-        let shown = video_duration
-            .checked_sub(video_empty)
-            .ok_or_else(overflow)?;
-        scale(Rational::from_int(i128::from(shown)), tv, tm)?
-    } else {
-        Rational::from_int(i128::from(segment))
-    };
     let named = std::mem::take(&mut cut.named);
     let mut tracks = vec![TrackBox {
         handler_name: named.handler_name,
@@ -982,7 +971,7 @@ pub(crate) fn write_cut_head<W: Write>(
     let mut movie_duration = video_duration;
     let mut audio_summary = None;
     if let Some(audio) = &mut cut.audio {
-        let (track, summary) = audio_track(movie, audio, tm, AUDIO_ID)?;
+        let (track, summary) = audio_track(movie, audio, tm, before, AUDIO_ID)?;
         movie_duration = movie_duration.max(track.duration);
         audio_summary = Some(summary);
         tracks.push(track);
@@ -1038,11 +1027,13 @@ pub(crate) fn write_cut_head<W: Write>(
 /// `track_id`: its edits present `[start, end)` of its plan from the
 /// output's time 0, rounded to whole movie ticks (exact when `tm` is a
 /// multiple of the audio's timescale), with the plan's pre-roll sample
-/// before them. Returns the track and its summary.
+/// before them. The clip starts `before` movie ticks after the output's time
+/// 0, less than one. Returns the track and its summary.
 pub(crate) fn audio_track<'t>(
     movie: &Movie,
     audio: &'t mut CutAudio<'_>,
     tm: u32,
+    before: Rational,
     track_id: u32,
 ) -> Result<(TrackBox<'t>, ClipTrack), ExtractError> {
     let CutAudio {
@@ -1068,14 +1059,15 @@ pub(crate) fn audio_track<'t>(
     // sample would give them a negative media time. A segment's audio
     // has no pre-roll (docs/design/split.md), so its run starts at the
     // first sample it presents and rounding down always dips below.
-    let exact_empty = scale(sub(a.start, a.clip_start)?, tm, ta)?;
+    let exact_empty = add(before, scale(sub(a.start, a.clip_start)?, tm, ta)?)?;
     let mut empty = 0;
     let mut start = a.start;
     let mut media_time = -1;
     let mut placed = false;
     for rounded in [round(exact_empty), ceil(exact_empty)?] {
-        empty = to_u64(rounded)?;
-        start = add(a.clip_start, scale(int(to_i64(rounded)?), ta, tm)?)?;
+        empty = to_u64(rounded.max(0))?;
+        let after = sub(Rational::from_int(i128::from(empty)), before)?;
+        start = add(a.clip_start, scale(after, ta, tm)?)?;
         let exact = sub(a.timeline.media(start)?, int(*a_first_dts))?;
         media_time = to_i64(round(exact))?;
         placed = if several {
@@ -1119,30 +1111,8 @@ pub(crate) fn audio_track<'t>(
                 rate: UNIT_RATE,
             });
         }
-        // Each edit ends at its exact end rounded, so that rounding does
-        // not add up over many edits; an edit shorter than half a movie
-        // tick is left out (a media edit of duration 0 is outside the
-        // edit model).
-        let mut exact_at = int(0);
-        let mut rounded_at = 0u64;
-        for part in WindowEdits::new(&a.timeline, start, a.end, *a_first_dts) {
-            let (duration, media) = part?;
-            exact_at = add(exact_at, duration)?;
-            let boundary = to_u64(round(scale(exact_at, tm, ta)?))?;
-            let ticks = boundary.checked_sub(rounded_at).ok_or_else(overflow)?;
-            rounded_at = boundary;
-            if ticks == 0 {
-                continue;
-            }
-            edits.push(EditEntry {
-                duration: ticks,
-                media_time: match media {
-                    Some(m) => to_i64(round(m))?,
-                    None => -1,
-                },
-                rate: UNIT_RATE,
-            });
-        }
+        let windows = WindowEdits::new(&a.timeline, start, a.end, *a_first_dts);
+        push_windows(&mut edits, windows, tm, ta, int(0))?;
     } else if !identity {
         if empty > 0 {
             edits.push(EditEntry {
@@ -1256,6 +1226,53 @@ pub(crate) fn copy_cut<'p, 'a, S: Source, W: Write, const STORED: bool>(
         return Err(ExtractError::SourceChanged);
     }
     Ok(())
+}
+
+/// Adds `parts`, in ticks of `timescale`, to `edits` in ticks of `tm`, and
+/// returns their exact length in ticks of `timescale`. `rest` is the time from
+/// the end of `edits` to where the first part starts, in ticks of `tm`. Each
+/// edit ends at its exact end rounded, so that rounding does not add up over
+/// many edits. An edit shorter than half a tick is left out (a media edit of
+/// duration 0 is outside the edit model), except the first media edit, which
+/// keeps one tick.
+fn push_windows(
+    edits: &mut Vec<EditEntry>,
+    parts: WindowEdits<'_>,
+    tm: u32,
+    timescale: u32,
+    mut rest: Rational,
+) -> Result<Rational, Error> {
+    let mut length = int(0);
+    let mut has_media = false;
+    for part in parts {
+        let (duration, media) = part?;
+        length = add(length, duration)?;
+        let mut exact = scale(duration, tm, timescale)?;
+        if rest.num != 0 {
+            exact = add(exact, rest)?;
+        }
+        let least = i128::from(media.is_some() && !has_media);
+        let ticks = round(exact).max(least);
+        rest = if exact.den == 1 && exact.num == ticks {
+            int(0)
+        } else {
+            sub(exact, Rational::from_int(ticks))?
+        };
+        if ticks == 0 {
+            continue;
+        }
+        has_media |= media.is_some();
+        edits.push(EditEntry {
+            duration: to_u64(ticks)?,
+            media_time: match media {
+                Some(m) => to_i64(round(m))?,
+                None => -1,
+            },
+            rate: UNIT_RATE,
+        });
+    }
+    separate(edits, tm, timescale);
+    Ok(length)
 }
 
 /// The least common multiple of the two timescales when it fits 32 bits,
@@ -1375,7 +1392,8 @@ impl Iterator for WindowEdits<'_> {
 
 /// The smallest multiple of `base` (itself a multiple of `video`) in which
 /// `lead` and every duration of `parts`, in `video` ticks, are whole
-/// numbers of ticks (docs/design/edit-list-writers.md, clip decision 5).
+/// numbers of ticks (docs/design/edit-list-writers.md, clip decision 5), if one
+/// fits 32 bits.
 /// `lead` is the empty edit before the first window, which a segment gets
 /// for the gap a cut falls after (split decision 3); 0 for a clip.
 pub(crate) fn exact_timescale(
@@ -1383,35 +1401,39 @@ pub(crate) fn exact_timescale(
     video: u32,
     lead: Rational,
     parts: WindowEdits<'_>,
-) -> Result<u32, Error> {
-    let too_large =
-        || unsupported("edit list whose edit durations need a movie timescale above 32 bits");
+) -> Result<Option<u32>, Error> {
     let gcd64 = |mut a: u64, mut b: u64| {
         while b != 0 {
             (a, b) = (b, a % b);
         }
         a.max(1)
     };
-    let mut factor = lead.den.max(1);
+    let mut needed = lead.den.checked_mul(u64::from(video));
     for part in parts {
         let (duration, _) = part?;
-        factor = factor
-            .checked_div(gcd64(factor, duration.den))
-            .and_then(|f| f.checked_mul(duration.den))
-            .ok_or_else(too_large)?;
+        needed = needed.and_then(|n| {
+            let den = duration.den.checked_mul(u64::from(video))?;
+            n.checked_div(gcd64(n, den))?.checked_mul(den)
+        });
     }
-    let needed = u64::from(video).checked_mul(factor).ok_or_else(too_large)?;
-    let base = u64::from(base);
+    let clock = |clock: Option<u64>| clock.and_then(|clock| u32::try_from(clock).ok());
     // A multiple of the audio's timescale too where it fits; else the video's
     // alone, the audio edits rounded (clip decision 5).
-    match base
-        .checked_div(gcd64(base, needed))
-        .and_then(|b| b.checked_mul(needed))
-        .and_then(|tm| u32::try_from(tm).ok())
-    {
-        Some(tm) => Ok(tm),
-        None => u32::try_from(needed).map_err(|_| too_large()),
-    }
+    let both = needed.and_then(|needed| {
+        let base = u64::from(base);
+        base.checked_div(gcd64(base, needed))?.checked_mul(needed)
+    });
+    Ok(clock(both).or(clock(needed)))
+}
+
+/// A movie timescale for edits that have no [`exact_timescale`]: of 31 bits, as
+/// FFmpeg reads no more, and with at least a million ticks a second. A multiple
+/// of `base`, else of `video`, unless that one has 32 bits itself.
+pub(crate) fn rounded_timescale(base: u32, video: u32) -> u32 {
+    let readable = |clock: &u32| i32::try_from(*clock).is_ok();
+    let clock = [base, video].into_iter().find(readable);
+    let clock = clock.unwrap_or(video / 2).max(1);
+    clock.saturating_mul(1_000_000_u32.div_ceil(clock))
 }
 
 fn nonnegative(time: Rational) -> Result<Rational, Error> {

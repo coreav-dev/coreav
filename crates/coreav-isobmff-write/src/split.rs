@@ -9,7 +9,8 @@
 
 use crate::clip::{
     AudioPlan, Cut, CutAudio, Kept, Run, Scaled, Timeline, VideoPlan, WindowEdits, copy_cut,
-    exact_timescale, select_audio, select_video, tables_of, video_sample_entry, write_cut_head,
+    exact_timescale, movie_timescale, rounded_timescale, select_audio, select_video, tables_of,
+    video_sample_entry, write_cut_head,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::cut::{CutPoints, latest_accepted};
@@ -100,22 +101,6 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
         )?
     };
     let mut plans = video_plans(&listed, &cuts, limits)?;
-    // With several edits, a segment whose windows need a movie timescale
-    // above 32 bits is refused here, while the source is listed, so that no
-    // segment is opened first (docs/design/edit-list-writers.md, common
-    // decision 1). The refusal depends on the video timescale and the
-    // windows only, not on the audio's timescale or on the decode time the
-    // media times are relative to.
-    if video_timeline.has_windows() {
-        for plan in &plans {
-            exact_timescale(
-                video.timescale,
-                video.timescale,
-                sub(plan.zero, plan.origin)?,
-                WindowEdits::new(&video_timeline, plan.zero, plan.end, 0),
-            )?;
-        }
-    }
     let audio = match selected_audio {
         Some(track) => {
             let gapless = movie.gapless_edit(track, &mut source)?;
@@ -134,6 +119,23 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
         }
         None => None,
     };
+
+    // With several edits, one segment whose edits have no exact movie timescale
+    // gives all of them the same rounded one (docs/design/edit-list-writers.md,
+    // split decision 6).
+    let mut rounded = None;
+    if video_timeline.has_windows() {
+        let tv = video.timescale;
+        let base = selected_audio.map_or(tv, |track| movie_timescale(tv, track.timescale));
+        for plan in &plans {
+            let windows = WindowEdits::new(&video_timeline, plan.zero, plan.end, 0);
+            let lead = sub(plan.zero, plan.origin)?;
+            if exact_timescale(tv, tv, lead, windows)?.is_none() {
+                rounded = Some(rounded_timescale(base, tv));
+                break;
+            }
+        }
+    }
 
     // Listings 2 and 3 visit the same samples as listing 1, so a source
     // whose three listings would exceed the work limit is refused here,
@@ -240,6 +242,7 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
             video_entry: video_entry.clone(),
             video_timeline: video_timeline.clone(),
             plan,
+            rounded,
             video_tables: video_built,
             audio: cut_audio,
             chapters: Vec::new(),

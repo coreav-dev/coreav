@@ -2409,8 +2409,154 @@ fn edits_start(edits: &[(u64, i64)]) -> u64 {
     edits.iter().take_while(|e| e.1 == -1).map(|e| e.0).sum()
 }
 
+/// Clocks of averaged frame rates share few factors with the movie's, so an
+/// exact clock and sums over the product of the denominators need more bits
+/// than there are. The clip still ends where it was asked to.
 #[test]
-fn several_edits_that_cannot_be_written_exactly_refuse() {
+fn clips_on_averaged_frame_rates_end_in_time() {
+    for (clock, movie_clock, late, edits, start, end) in [
+        (
+            29_970_628,
+            1_000_000,
+            468_535,
+            vec![(371_030, 2_397_650), (1_194_926, 14_385_900)],
+            q(1401, 1000),
+            q(1501, 1000),
+        ),
+        (
+            7_492_657,
+            600,
+            1,
+            vec![(371, 599_412), (155, 8_516_136), (219, 13_039_262)],
+            q(0, 1),
+            q(81, 125),
+        ),
+    ] {
+        let frame = clock / 25;
+        let mut video = ibbp_video(100, 25);
+        video.timescale = clock;
+        for sample in &mut video.samples {
+            sample.duration = frame;
+            sample.offset = sample.offset / 512 * frame as i32;
+        }
+        video.edits = edits;
+        let mut audio = aac_audio(190, vec![(late, -1), (3 * movie_clock, 1024)]);
+        audio.timescale = 44_100;
+        let source = on_clock(movie(&[video, audio]), movie_clock);
+        let mut out = Vec::new();
+        let options = options(start, Some(end));
+        let summary = clip_mp4_range(
+            SliceSource::new(&source),
+            &Limits::default(),
+            &Allowlist::default(),
+            &options,
+            &options,
+            &[],
+            &mut out,
+        )
+        .unwrap();
+        let movie = probe(
+            SliceSource::new(&out),
+            &Limits::default(),
+            &Allowlist::default(),
+        );
+        let movie = movie.unwrap();
+        let written = movie.timescale;
+        assert!((1_000_000..1 << 31).contains(&written));
+        assert_eq!(written % clock, 0);
+        // Each from the key frame before its start.
+        // The length is rounded up to a whole tick of the video.
+        let late = summary.written_end.checked_add(q(-end.num, end.den));
+        let late = ticks(late.unwrap(), clock);
+        assert!((0..i128::from(late.den)).contains(&late.num), "{late:?}");
+        let length = end.checked_add(q(-summary.snapped_start.num, summary.snapped_start.den));
+        let shown = output_edits(&out, 0).iter().map(|e| e.0).sum::<u64>();
+        assert_eq!(i128::from(shown), ticks(length.unwrap(), written).round());
+    }
+}
+
+/// The first window lasts 4,294,967.291 ticks of a clock of 4,294,967,291 Hz,
+/// so its duration is whole only in a movie timescale above 32 bits.
+#[test]
+fn edits_are_rounded_where_no_movie_timescale_makes_them_whole() {
+    let mut video = ibbp_video(100, 25);
+    video.timescale = 4_294_967_291;
+    for sample in &mut video.samples {
+        sample.duration = 1_000_000;
+    }
+    video.edits = vec![(1, 1024), (1, 50_000_000)];
+    let (_, out) = clip(&movie(&[video]), &options(q(0, 1), None)).unwrap();
+    let clipped = probe(
+        SliceSource::new(&out),
+        &Limits::default(),
+        &Allowlist::default(),
+    );
+    // Half of the video's, as FFmpeg reads 31 bits.
+    assert_eq!(clipped.unwrap().timescale, 2_147_483_645);
+    let edits = output_edits(&out, 0);
+    assert_eq!(
+        edits.iter().map(|e| e.1).collect::<Vec<_>>(),
+        [1024, 50_000_000]
+    );
+    for (duration, _) in edits {
+        assert!(duration.abs_diff(2_147_484) <= 1, "{duration}");
+    }
+
+    // Each edit ends after a part of a tick, and together they last as long
+    // as the source's.
+    let edits = vec![(333_333_331, 1024), (333_333_331, 1024 + 25_600)];
+    let mut video = ibbp_video(100, 25);
+    video.edits = edits;
+    let source = on_clock(movie(&[video]), 999_999_937);
+    let (_, out) = clip(&source, &options(q(0, 1), None)).unwrap();
+    let parts = output_edits(&out, 0);
+    // 79 * 12,800 ticks a second: the first multiple above a million.
+    let exact = |n: u64| (n * 1_011_200 + 499_999_968) / 999_999_937;
+    assert_eq!(parts[0], (exact(333_333_331), 1024));
+    assert_eq!(parts[0].0 + parts[1].0, exact(666_666_662));
+}
+
+/// The two windows of the audio meet at a time that is no whole tick of the
+/// output, whose own list must not overlap there.
+#[test]
+fn a_rounded_clip_can_be_clipped_again() {
+    let mut video = ibbp_video(100, 25);
+    video.timescale = 75_001;
+    for sample in &mut video.samples {
+        sample.duration = 3000;
+        sample.offset = sample.offset / 512 * 3000;
+    }
+    video.edits = vec![(4_454_099, 6000), (8_908_200, 81_001)];
+    let edits = vec![(4_454_201, 1024), (8_908_200, 45_125)];
+    let mut audio = aac_audio(190, edits);
+    audio.timescale = 44_100;
+    let source = on_clock(movie(&[video, audio]), 4_454_100);
+    let (_, out) = clip(&source, &options(q(0, 1), Some(q(2, 1)))).unwrap();
+    // 14 * 75,001 ticks a second, of 31 bits.
+    assert_eq!(output_edits(&out, 1), vec![(2_100_028, 1024)]);
+    let (_, again) = clip(&out, &options(q(0, 1), Some(q(1, 2)))).unwrap();
+    assert_eq!(output_edits(&again, 1).len(), 1);
+}
+
+/// A window of less than half a tick keeps its frame.
+#[test]
+fn a_clip_of_a_moment_keeps_a_tick() {
+    let mut video = ibbp_video(100, 25);
+    video.edits = vec![(3, 1024), (999_999_937, -1), (999_999_937, 1024 + 25_600)];
+    let source = on_clock(movie(&[video]), 999_999_937);
+    let (_, out) = clip(&source, &options(q(0, 1), Some(q(1, 2)))).unwrap();
+    assert_eq!(output_edits(&out, 0), vec![(1, 1024)]);
+
+    let mut video = ibbp_video(100, 25);
+    video.edits = vec![(3, 1024), (100_000_000, -1), (3, 1024 + 25_600)];
+    let source = on_clock(movie(&[video]), 999_999_937);
+    let (_, out) = clip(&source, &options(q(0, 1), None)).unwrap();
+    // The first frame stays at 0.
+    assert_eq!(output_edits(&out, 0), vec![(1, 1024), (101_119, -1)]);
+}
+
+#[test]
+fn several_edits_outside_the_model_refuse() {
     let refused = |source: &[u8]| {
         let mut out = Vec::new();
         let result = clip_mp4(
@@ -2431,21 +2577,6 @@ fn several_edits_that_cannot_be_written_exactly_refuse() {
     // Overlapping windows are outside the edit model.
     let source = spliced(vec![(2000, 1024), (2000, 1024 + 6400)]);
     assert_eq!(refused(&source), "edit list outside the supported model");
-    // A whole window inside the clip that lasts 4,294,967.291 media ticks: a
-    // media timescale of 4,294,967,291 in a 1,000 Hz movie, so its duration
-    // is whole only in a movie timescale above 32 bits. Frames of 1,000,000
-    // ticks so that the window holds several.
-    let mut video = ibbp_video(100, 25);
-    video.timescale = 4_294_967_291;
-    for sample in &mut video.samples {
-        sample.duration = 1_000_000;
-    }
-    video.edits = vec![(1, 1024), (1, 50_000_000)];
-    let source = movie(&[video]);
-    assert_eq!(
-        refused(&source),
-        "edit list whose edit durations need a movie timescale above 32 bits"
-    );
     // More than 4,096 empty edits in a row between two media edits.
     let mut edits = vec![(1000, 1024)];
     edits.extend(std::iter::repeat_n((1, -1), 4097));
