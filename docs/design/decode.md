@@ -470,13 +470,19 @@ then, so a caller replaces the process with `exec` only after
 `writers_ended` says yes: `std` gives `SIGPIPE` its default action back just
 before, and the write would end the process.
 
-The parent holds the other end of the worker's input for as long as it wants
-frames, so the end of that input says that the parent has gone, killed or not,
-or has dropped the decoder. The thread that reads the input then ends the
-worker at once: its main thread may be waiting for an FFmpeg that writes no
-frame, and no deadline ends that wait where the parent keeps the clock. On unix
-it kills the process group, FFmpeg included. On other systems only the worker
-ends, and FFmpeg does when it next uses one of its pipes.
+The parent holds the other end of the worker's input for as long as it lives and
+wants frames, so an input that ends without a `Close` message says that the
+parent has gone, killed or not, or has dropped the decoder. The worker's main
+thread may then be waiting for an FFmpeg that writes no frame, and no deadline
+ends that wait where the parent keeps the clock. So the thread that reads the
+input ends the worker. Where the parent made a process group for the worker, it
+says so in the worker's last argument (`--own-group`), and a worker that has the
+argument and leads its group kills that group, as the keeper would. Any other
+worker kills and reaps the FFmpeg it started, and no other process, and exits:
+its group can hold processes that it did not start, and leading a group does not
+show that the group was made for it. A `Close` ends the session in order, without
+a kill. Rejected: a group of its own for FFmpeg, which the keeper's kill would
+not reach.
 
 `Decoder::hold` runs work of the caller that waits for something else, such as
 a write to a pipe, and leaves the time that the caller measured in that wait out

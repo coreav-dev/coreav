@@ -297,17 +297,25 @@ pub fn kill_group(child: &Child) {
 #[cfg(not(unix))]
 pub fn kill_group(_: &Child) {}
 
-/// Ends this process and, where it leads its process group as a worker does
-/// (Unix), every process in the group with it.
-pub(crate) fn end_own_group() -> ! {
+/// The last argument of a worker that the parent started in a process group
+/// made for it.
+#[cfg(unix)]
+pub(crate) const OWN_GROUP_ARG: &str = "--own-group";
+
+/// Ends this process and the rest of its process group, if the parent made
+/// the group for it and it leads the group (Unix). Otherwise it returns: the
+/// group can hold processes that are none of its own.
+pub(crate) fn end_own_group() {
     #[cfg(unix)]
     {
         use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group};
-        if getpgrp() == getpid() {
+        let made_for_it = std::env::args_os()
+            .next_back()
+            .is_some_and(|a| a == OWN_GROUP_ARG);
+        if made_for_it && getpgrp() == getpid() {
             let _ = kill_current_process_group(Signal::KILL);
         }
     }
-    std::process::exit(1)
 }
 
 /// Whether `child` has exited. It is left unreaped (`waitid` with

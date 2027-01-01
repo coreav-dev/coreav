@@ -50,7 +50,12 @@ pub fn worker_main(allow: impl Fn(WorkerBackend) -> Result<(), String>) -> ExitC
     match run(&mut out, &allow) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = WorkerMessage::Error(e.kind, e.message).write(&mut out);
+            let told = WorkerMessage::Error(e.kind, e.message).write(&mut out);
+            // The parent is gone, which this thread can see before the one
+            // that reads the input does.
+            if told.is_err() {
+                crate::exec::end_own_group();
+            }
             ExitCode::from(1)
         }
     }
@@ -65,6 +70,7 @@ enum Command {
         data: Vec<u8>,
     },
     Eof,
+    Close,
     /// The packets waiting to be decoded passed the limit.
     Overflow,
     /// A message from the parent did not fit the memory limit.
@@ -92,20 +98,48 @@ fn run(
         open.limits.max_memory_bytes = open.limits.max_memory_bytes.min(space);
     }
     let mut output = Output::new(&open)?;
-    let mut decoder = make_decoder(&open, output.allocator())?;
+    let (mut decoder, end_backend) = make_decoder(&open, output.allocator())?;
     WorkerMessage::Ready(decoder.info().decoder.clone())
         .write(out)
         .map_err(io_error)?;
     let waiting = Arc::new(AtomicU64::new(0));
     let out_of_memory = Arc::new(AtomicBool::new(false));
+    let gone = Arc::new(AtomicBool::new(false));
+    let parent_gone = {
+        let gone = Arc::clone(&gone);
+        move || {
+            crate::exec::end_own_group();
+            gone.store(true, Ordering::SeqCst);
+            end_backend();
+            // A process that the backend started can still hold its pipes open,
+            // and the worker's main thread would wait for them.
+            std::process::exit(0)
+        }
+    };
     let (commands, acks) = spawn_reader(
         stdin,
         &open.limits,
         Arc::clone(&waiting),
         Arc::clone(&out_of_memory),
+        parent_gone,
     )?;
     output.acks = Some(acks);
     output.reader_out_of_memory = out_of_memory;
+    match serve(&mut decoder, &mut output, &commands, &waiting, out) {
+        // The backend was ended, and nobody is left to read why.
+        Err(_) if gone.load(Ordering::SeqCst) => Ok(()),
+        result => result,
+    }
+}
+
+/// Decodes what the parent sends until it closes the session.
+fn serve(
+    decoder: &mut Hosted,
+    output: &mut Output,
+    commands: &Receiver<Command>,
+    waiting: &AtomicU64,
+    out: &mut impl Write,
+) -> Result<(), Error> {
     let mut ended = false;
     loop {
         // A backend that decodes on threads of its own (FFmpeg) has frames
@@ -120,7 +154,7 @@ fn run(
         let command = match received {
             Ok(command) => command,
             Err(RecvTimeoutError::Timeout) => {
-                decoder.drain(&mut output, out)?;
+                decoder.drain(output, out)?;
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -140,19 +174,20 @@ fn run(
                     keyframe,
                     discard,
                 };
-                decoder.send_packet(&packet, &mut output, out)?;
+                decoder.send_packet(&packet, output, out)?;
                 waiting.fetch_sub(
                     u64::try_from(data.len()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
                 );
-                decoder.drain(&mut output, out)?;
+                decoder.drain(output, out)?;
             }
             Command::Eof => {
                 decoder.send_eof()?;
-                decoder.drain(&mut output, out)?;
+                decoder.drain(output, out)?;
                 WorkerMessage::Done.write(out).map_err(io_error)?;
                 ended = true;
             }
+            Command::Close => break,
             Command::Overflow => {
                 return Err(Error::new(
                     ErrorKind::Limit,
@@ -180,13 +215,15 @@ fn io_error(e: io::Error) -> Error {
 /// bytes) stay within `Limits::max_pending_bytes`: past it, the reader
 /// queues `Overflow`, which fails the worker with `Limit`, and drops every
 /// later packet while it keeps passing acknowledgements on, so that the
-/// worker reaches the `Overflow`. The end of the input ends the worker and
-/// its children, whatever they are doing.
+/// worker reaches the `Overflow`. An input that ends without a `Close`
+/// means that the parent is gone: `parent_gone` then ends the worker and its
+/// backend, whatever they are waiting for.
 fn spawn_reader(
     mut stdin: io::Stdin,
     limits: &coreav_decode::Limits,
     waiting: Arc<AtomicU64>,
     out_of_memory: Arc<AtomicBool>,
+    parent_gone: impl FnOnce() + Send + 'static,
 ) -> Result<(Receiver<Command>, Receiver<u32>), Error> {
     let (command_tx, command_rx) = mpsc::channel();
     let (ack_tx, ack_rx) = mpsc::channel();
@@ -244,16 +281,17 @@ fn spawn_reader(
                 }
                 Ok(ParentMessage::Eof) if overflowed => continue,
                 Ok(ParentMessage::Eof) => Command::Eof,
+                Ok(ParentMessage::Close) => {
+                    let _ = command_tx.send(Command::Close);
+                    return;
+                }
                 _ => break,
             };
             if command_tx.send(command).is_err() {
                 return;
             }
         }
-        // The parent is gone or has dropped the decoder. The worker's own
-        // thread may wait for a backend that never answers, so this one
-        // ends the process.
-        crate::exec::end_own_group()
+        parent_gone();
     };
     std::thread::Builder::new()
         .name("coreav-worker-input".into())
@@ -691,18 +729,29 @@ impl Output {
     }
 }
 
-fn make_decoder(open: &Open, allocator: Option<PictureAllocator>) -> Result<Hosted, Error> {
-    match open.backend {
+/// Ends a backend that is a process of its own.
+type EndBackend = Box<dyn FnOnce() + Send>;
+
+/// The FFmpeg decoder, its errors and its end.
+type FfmpegBackend = (Box<dyn Decoder>, SharedDecodeErrors, EndBackend);
+
+fn make_decoder(
+    open: &Open,
+    allocator: Option<PictureAllocator>,
+) -> Result<(Hosted, EndBackend), Error> {
+    let hosted = match open.backend {
         WorkerBackend::Ffmpeg => {
-            ffmpeg_decoder(open).map(|(decoder, errors)| Hosted::Frames(decoder, errors))
+            let (decoder, errors, end) = ffmpeg_decoder(open)?;
+            return Ok((Hosted::Frames(decoder, errors), end));
         }
         WorkerBackend::Dav1d => dav1d_decoder(open, allocator),
         WorkerBackend::Libvpx => libvpx_decoder(open, allocator),
-    }
+    }?;
+    Ok((hosted, Box::new(|| ())))
 }
 
 #[cfg(feature = "ffmpeg")]
-fn ffmpeg_decoder(open: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors), Error> {
+fn ffmpeg_decoder(open: &Open) -> Result<FfmpegBackend, Error> {
     use coreav_backend_ffmpeg::{FfmpegDecoder, FfmpegOptions};
     let program = open
         .ffmpeg
@@ -714,12 +763,12 @@ fn ffmpeg_decoder(open: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors),
         as_coded: open.as_coded,
     };
     let decoder = FfmpegDecoder::open(&options, &open.stream, &open.limits)?;
-    let errors = decoder.errors();
-    Ok((Box::new(decoder), errors))
+    let (errors, process) = (decoder.errors(), decoder.process());
+    Ok((Box::new(decoder), errors, Box::new(move || process.end())))
 }
 
 #[cfg(not(feature = "ffmpeg"))]
-fn ffmpeg_decoder(_: &Open) -> Result<(Box<dyn Decoder>, SharedDecodeErrors), Error> {
+fn ffmpeg_decoder(_: &Open) -> Result<FfmpegBackend, Error> {
     Err(Error::new(
         ErrorKind::Unsupported,
         "this worker was built without the FFmpeg fallback",

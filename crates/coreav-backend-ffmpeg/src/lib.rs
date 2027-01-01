@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -288,7 +288,7 @@ const KEPT_LINE: usize = 240;
 /// A decoder running an `ffmpeg` child process.
 pub struct FfmpegDecoder {
     info: DecoderInfo,
-    child: Child,
+    child: FfmpegProcess,
     input: Option<Sender<Vec<u8>>>,
     /// Bytes sent to the feeder and not yet written to FFmpeg.
     waiting: Arc<AtomicU64>,
@@ -309,6 +309,28 @@ pub struct FfmpegDecoder {
     eof: bool,
     done: bool,
     last_pts: Option<i64>,
+}
+
+/// The FFmpeg of a decoder, which another thread can end while the decoder waits
+/// for a frame: the wait then ends with an error.
+#[derive(Clone)]
+pub struct FfmpegProcess(Arc<Mutex<Child>>);
+
+impl FfmpegProcess {
+    /// Kills FFmpeg, unless it has ended, and reaps it.
+    pub fn end(&self) {
+        let mut child = self.child();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    fn status(&self) -> std::io::Result<Option<ExitStatus>> {
+        self.child().try_wait()
+    }
+
+    fn child(&self) -> MutexGuard<'_, Child> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl FfmpegDecoder {
@@ -411,7 +433,7 @@ impl FfmpegDecoder {
                 isolation: Isolation::Sandboxed,
                 decoder: format!("ffmpeg {}", decoder_name(stream.codec)),
             },
-            child,
+            child: FfmpegProcess(Arc::new(Mutex::new(child))),
             input: Some(input),
             waiting,
             feeder: Some(feeder),
@@ -435,6 +457,11 @@ impl FfmpegDecoder {
     /// them are here.
     pub fn errors(&self) -> SharedDecodeErrors {
         Arc::clone(&self.errors)
+    }
+
+    /// The FFmpeg this decoder runs.
+    pub fn process(&self) -> FfmpegProcess {
+        self.child.clone()
     }
 
     /// FFmpeg's last messages, for an error report.
@@ -464,7 +491,7 @@ impl FfmpegDecoder {
     fn wait_exit(&mut self, patience: Duration) -> Option<ExitStatus> {
         let until = Instant::now() + patience;
         loop {
-            match self.child.try_wait() {
+            match self.child.status() {
                 Ok(Some(status)) => return Some(status),
                 Ok(None) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(1));
@@ -517,8 +544,7 @@ impl FfmpegDecoder {
     }
 
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.end();
     }
 
     fn finish(&mut self) -> Result<Option<Frame>, Error> {
@@ -647,9 +673,7 @@ impl Decoder for FfmpegDecoder {
 impl Drop for FfmpegDecoder {
     fn drop(&mut self) {
         self.input = None;
-        if self.child.try_wait().ok().flatten().is_none() {
-            self.kill();
-        }
+        self.kill();
     }
 }
 

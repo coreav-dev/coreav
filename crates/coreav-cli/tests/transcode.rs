@@ -2875,8 +2875,8 @@ fn a_killed_command_leaves_no_decode_worker() {
     let limit = std::time::Duration::from_secs(90);
     let made = bounded::output(command.arg(&source), None, limit).unwrap();
     assert!(made.status.success(), "{made:?}");
-    // An FFmpeg that decodes nothing: it reads its input to the end, names
-    // itself and the worker, and waits.
+    // An FFmpeg that decodes nothing: it starts another process, reads its
+    // input to the end, names both and the worker, and waits.
     let started = dir.join("started");
     let pipe = Command::new("mkfifo").arg(&started).status().unwrap();
     assert!(pipe.success());
@@ -2886,7 +2886,7 @@ fn a_killed_command_leaves_no_decode_worker() {
         "ffmpeg",
         &format!(
             "case \"$*\" in *showinfo*) ;; *) exec {} \"$@\";; esac\n\
-             cat > /dev/null\necho $$ $PPID > {}\nexec sleep 300",
+             sleep 300 &\ncat > /dev/null\necho $$ $! $PPID > {}\nexec sleep 300",
             quoted(&ffmpeg),
             quoted(&started)
         ),
@@ -2914,12 +2914,22 @@ fn a_killed_command_leaves_no_decode_worker() {
         std::thread::spawn(move || named.send(std::fs::read_to_string(pipe)));
         let processes = names.recv_timeout(limit).unwrap().unwrap();
         let processes: Vec<&str> = processes.split_whitespace().collect();
-        assert_eq!(processes.len(), 2, "{signal}: {processes:?}");
+        assert_eq!(processes.len(), 3, "{signal}: {processes:?}");
         assert!(processes.iter().all(|p| alive(p)), "{signal}");
         let mut kill = Command::new("kill");
         kill.args(["-s", signal, &coreav.id().to_string()]);
         assert!(kill.status().unwrap().success(), "{signal}");
-        coreav.wait().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while coreav.try_wait().unwrap().is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A shell starts a command in the background with SIGINT ignored, and
+        // `coreav` leaves it so.
+        let ended = coreav.try_wait().unwrap().is_some();
+        if !ended {
+            coreav.kill().unwrap();
+            coreav.wait().unwrap();
+        }
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while processes.iter().any(|p| alive(p)) && std::time::Instant::now() < end {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2929,6 +2939,7 @@ fn a_killed_command_leaves_no_decode_worker() {
             let _ = Command::new("kill").args(["-s", "KILL", process]).status();
         }
         assert!(left.is_empty(), "{signal}: {left:?} of {processes:?}");
+        assert!(ended, "{signal} did not end coreav; is it ignored here?");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
