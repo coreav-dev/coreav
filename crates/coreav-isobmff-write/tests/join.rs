@@ -26,7 +26,7 @@ use coreav_isobmff_write::{
     JoinSummary, JoinTrack, Mismatch, Placement, SplitAt, SplitOptions, VideoChoice, clip_mp4,
     join_mp4, split_mp4,
 };
-use movies::{S, TrackSpec, aac_audio, av_movie, ibbp_video, movie};
+use movies::{S, TrackSpec, aac_audio, av_movie, ibbp_video, movie, on_clock};
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
@@ -234,6 +234,13 @@ fn assert_join(inputs: &[&[u8]], output: &[u8], summary: &JoinSummary) {
     let out_movie = probe_all(output);
     assert!(!out_movie.has_fragments());
     let lists = edit_lists(output);
+    // Audio is placed less than a tick of the video before it.
+    let tick = q(1, u64::from(lists[0].1));
+    for joined in &summary.inputs {
+        let behind = sum(joined.audio_offset, tick);
+        assert!(!joined.offset.checked_lt(joined.audio_offset).unwrap());
+        assert!(joined.offset.checked_lt(behind).unwrap());
+    }
     for (track_index, kind) in [TrackKind::Video, TrackKind::Audio].into_iter().enumerate() {
         let Some(out_track) = out_movie.tracks.iter().find(|t| t.kind == kind) else {
             assert!(
@@ -285,7 +292,11 @@ fn assert_join(inputs: &[&[u8]], output: &[u8], summary: &JoinSummary) {
                 let out_seconds = present(edits, *tm, *ts, o.cts, o.duration);
                 match (in_seconds, out_seconds) {
                     (Some(a), Some(b)) => {
-                        let gap = seconds(sum(a, joined.offset)) - seconds(b);
+                        let offset = match kind {
+                            TrackKind::Video => joined.offset,
+                            _ => joined.audio_offset,
+                        };
+                        let gap = seconds(sum(a, offset)) - seconds(b);
                         let tick = 1.0 / f64::from(*ts);
                         assert!(
                             gap.abs() <= if kind == TrackKind::Video { 0.0 } else { tick },
@@ -510,6 +521,174 @@ fn a_later_empty_edit_stays_a_gap() {
     // ends.
     assert_eq!(summary.inputs[1].video_start, q(4, 1));
     assert_eq!(summary.inputs[1].offset, q(19, 5));
+}
+
+/// A second of video and a second of audio that start `video` and `audio` ms
+/// into the movie.
+fn second_at(video: u32, audio: u32) -> Vec<u8> {
+    let delay = |ms: u32, media: i32| match ms {
+        0 => vec![(1000, media)],
+        _ => vec![(ms, -1), (1000, media)],
+    };
+    let mut frames = ibbp_video(25, 25);
+    frames.edits = delay(video, 1024);
+    movie(&[frames, aac_audio(47, delay(audio, 0))])
+}
+
+/// `ffmpeg -f segment` keeps the times of the source, and with B-frames the
+/// audio starts before the video.
+#[test]
+fn segments_that_keep_the_times_of_their_source_meet() {
+    let parts: Vec<Vec<u8>> = (0..4).map(|i| second_at(i * 1000 + 80, i * 1000)).collect();
+    let inputs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    for input in &summary.inputs {
+        assert_eq!((input.offset, input.audio_offset), (q(0, 1), q(0, 1)));
+    }
+    assert_eq!(summary.duration, q(408, 100));
+    let gaps = |track: usize| edit_lists(&out)[track].2.iter().filter(|e| e.1 < 0).count();
+    assert_eq!((gaps(0), gaps(1)), (1, 0));
+    // No start time of the source becomes a gap in another order, nor without
+    // audio, nor where it is rounded below the first input's length.
+    for (order, offsets) in [([3, 1], [q(0, 1), q(3, 1)]), ([1, 1], [q(0, 1), q(1, 1)])] {
+        let inputs = order.map(|i: usize| inputs[i]);
+        let (summary, out) = join(&inputs).unwrap();
+        assert_join(&inputs, &out, &summary);
+        assert_eq!([0, 1].map(|i| summary.inputs[i].offset), offsets);
+        let (silent, _) = join_with(&inputs, JoinAudio::None).unwrap();
+        assert_eq!(silent.inputs[1].video_start, silent.inputs[0].video_end);
+    }
+    let rounded = second_at(999, 999);
+    for audio in [JoinAudio::First, JoinAudio::None] {
+        let (summary, _) = join_with(&[&second_at(0, 0), &rounded], audio).unwrap();
+        assert_eq!(summary.inputs[1].offset, q(1, 1000));
+    }
+}
+
+#[test]
+fn audio_that_runs_past_the_video_is_not_cut() {
+    let long = movie(&[ibbp_video(25, 25), aac_audio(75, vec![(1500, 0)])]);
+    let short = second_at(0, 0);
+    let inputs: Vec<&[u8]> = vec![&long, &short, &short];
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    let starts: Vec<Rational> = summary.inputs.iter().map(|i| i.video_start).collect();
+    // The first input's last frame is held until its audio ends.
+    assert_eq!(starts, [q(0, 1), q(3, 2), q(5, 2)]);
+    assert_eq!(summary.audio_edits, 3);
+    // Nor is it cut by a short input that presents no audio.
+    let long = movie(&[ibbp_video(25, 25), aac_audio(141, vec![(3000, 0)])]);
+    let mut frames = ibbp_video(4, 4);
+    frames.edits = vec![(160, 1024)];
+    let quiet = movie(&[frames, aac_audio(10, vec![(160, 10 * 1024)])]);
+    let inputs: Vec<&[u8]> = vec![&long, &quiet, &short];
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    assert_eq!(summary.inputs[1].video_start, q(11, 4));
+    assert_eq!(summary.inputs[2].video_start, q(3, 1));
+    assert_eq!(edit_lists(&out)[1].2.len(), 2);
+}
+
+#[test]
+fn an_input_overlaps_the_one_before_by_250_ms_at_most() {
+    for (late, offset) in [
+        (100, 1000),
+        (250, 1000),
+        (251, 1001),
+        (300, 1050),
+        (900, 1650),
+    ] {
+        for input in [second_at(late, 0), second_at(0, late)] {
+            let inputs: Vec<&[u8]> = vec![&input, &input, &input];
+            let (summary, out) = join(&inputs).unwrap();
+            assert_join(&inputs, &out, &summary);
+            for (n, joined) in (0..).zip(&summary.inputs) {
+                assert_eq!(joined.audio_offset, q(n * offset, 1000), "{late} ms late");
+            }
+        }
+    }
+}
+
+#[test]
+fn rounding_to_the_video_clock_does_not_add_up() {
+    let mut video = ibbp_video(25, 25);
+    video.timescale = 25;
+    for sample in &mut video.samples {
+        (sample.duration, sample.offset) = (1, 0);
+    }
+    video.edits = vec![(1000, 0)];
+    let input = movie(&[video, aac_audio(48, vec![(1010, 0)])]);
+    let inputs: Vec<&[u8]> = vec![&input; 50];
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    for (n, joined) in (0..).zip(&summary.inputs) {
+        assert_eq!(joined.audio_offset, q(n * 101, 100));
+        let ahead = sum(joined.offset, q(-n * 101, 100));
+        assert!(!ahead.checked_lt(q(0, 1)).unwrap() && ahead.checked_lt(q(1, 25)).unwrap());
+    }
+}
+
+/// The limit counts from the exact times: the video before starts at a whole
+/// tick, so it can play for less than a tick longer under the next audio. This
+/// does not add up either.
+#[test]
+fn the_overlap_passes_250_ms_by_less_than_a_video_tick() {
+    let clip = |video_start: u32, audio: u32| {
+        let mut video = ibbp_video(25, 25);
+        video.timescale = 25;
+        for sample in &mut video.samples {
+            (sample.duration, sample.offset) = (1, 0);
+        }
+        video.edits = match video_start {
+            0 => vec![(1000, 0)],
+            _ => vec![(video_start, -1), (1000, 0)],
+        };
+        movie(&[video, aac_audio(48, vec![(audio, 0)])])
+    };
+    let (long, short, late) = (clip(0, 1010), clip(0, 500), clip(400, 1000));
+    let inputs: Vec<&[u8]> = vec![&long, &short, &late];
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    assert_eq!(summary.inputs[1].video_start, q(104, 100));
+    assert_eq!(summary.inputs[2].audio_offset, q(176, 100));
+    let inputs: Vec<&[u8]> = vec![&late; 50];
+    let (summary, out) = join(&inputs).unwrap();
+    assert_join(&inputs, &out, &summary);
+    for (n, joined) in (0..).zip(&summary.inputs) {
+        assert_eq!(joined.audio_offset, q(n * 115, 100));
+        let ahead = sum(joined.offset, q(-n * 115, 100));
+        assert!(!ahead.checked_lt(q(0, 1)).unwrap() && ahead.checked_lt(q(1, 25)).unwrap());
+    }
+}
+
+/// Inputs that cannot be joined by the times of both tracks are joined by the
+/// video's: where a frame would be held for longer than a sample's duration
+/// can state, and where the exact times need more than 64 bits.
+#[test]
+fn inputs_that_do_not_fit_by_both_tracks_follow_the_video() {
+    let clock = |timescale: u32, factor: u16| {
+        let mut video = ibbp_video(25, 25);
+        video.timescale = timescale;
+        for sample in &mut video.samples {
+            sample.duration *= u32::from(factor);
+            sample.offset *= i32::from(factor);
+        }
+        video
+    };
+    let mut video = clock(800_000_000, 62_500);
+    video.edits = vec![(1000, 1024 * 62_500)];
+    let long = movie(&[video, aac_audio(330, vec![(7000, 0)])]);
+    let (summary, _) = join(&[&long, &long]).unwrap();
+    assert_eq!(summary.inputs[1].video_start, q(1, 1));
+    let on = |movie_clock: u32| {
+        let mut video = clock(29_970_628, 2341);
+        video.edits = vec![(300_001, -1), (900_001, 1024 * 2341)];
+        let audio = aac_audio(90, vec![(310_003, -1), (1_500_007, 2112)]);
+        on_clock(movie(&[video, audio]), movie_clock)
+    };
+    let (summary, _) = join(&[&on(999_983), &on(1_000_003)]).unwrap();
+    assert_eq!(summary.inputs[1].video_start, summary.inputs[0].video_end);
 }
 
 /// Placed at given times (`Placement::At`, the concat demuxer's), each
@@ -1699,9 +1878,10 @@ fn record(
         let path = out_dir.join(format!("{name}.in{n}.mp4"));
         std::fs::write(&path, input).unwrap();
         entries.push(format!(
-            "{{\"path\": {}, \"offset\": {}, \"video_start\": {}, \"video_end\": {}, \"extended\": {}, \"video_stream\": {}, \"audio_stream\": {}}}",
+            "{{\"path\": {}, \"offset\": {}, \"audio_offset\": {}, \"video_start\": {}, \"video_end\": {}, \"extended\": {}, \"video_stream\": {}, \"audio_stream\": {}}}",
             json_string(&path.display().to_string()),
             json_rational(joined.offset),
+            json_rational(joined.audio_offset),
             json_rational(joined.video_start),
             json_rational(joined.video_end),
             joined.extended,
