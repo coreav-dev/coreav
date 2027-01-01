@@ -37,7 +37,14 @@ pub(crate) fn with_parameter_set_rbsp<T>(nal: &[u8], read: impl FnOnce(&[u8]) ->
         let mut scratch = [0; 64];
         return read(rbsp(nal, &mut scratch));
     }
-    let mut scratch = [0; 4096];
+    const MOST: usize = 4096;
+    // Long messages mostly hold text, without the two zeros that come before
+    // such a byte.
+    let pairs = nal.iter().zip(nal.get(1..).unwrap_or_default());
+    if !pairs.fold(false, |found, (a, b)| found | (a | b == 0)) {
+        return read(nal.get(..MOST).unwrap_or(nal));
+    }
+    let mut scratch = [0; MOST];
     read(rbsp(nal, &mut scratch))
 }
 
@@ -1142,6 +1149,19 @@ mod tests {
                 .collect();
             with_parameter_set_rbsp(&input, |bytes| assert_eq!(bytes, expected));
         }
+    }
+
+    #[test]
+    fn a_unit_without_two_zeros_in_a_row_is_read_as_it_is() {
+        for length in [64, 65, 4096, 4097, 8192] {
+            let input: Vec<_> = [0, 3, 1].into_iter().cycle().take(length).collect();
+            with_parameter_set_rbsp(&input, |bytes| {
+                assert_eq!(bytes, &input[..length.min(4096)]);
+            });
+        }
+        let mut input = vec![1; 70];
+        input.extend([0, 0, 3]);
+        with_parameter_set_rbsp(&input, |bytes| assert_eq!(bytes, &input[..72]));
     }
 
     #[test]

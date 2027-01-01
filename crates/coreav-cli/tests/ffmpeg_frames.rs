@@ -5310,6 +5310,9 @@ fn seeks_start_in_the_colours_that_ffmpeg_starts_in_whichever_decoder_runs() {
     part("b.mkv", "smpte170m", "tv", open);
     part("d.mkv", "unknown", "unknown", open);
     part("full.mkv", "bt709", "pc", open);
+    let eight = "open-gop=1:scenecut=0:keyint=8";
+    part("eight-a.mkv", "bt709", "tv", eight);
+    part("eight-b.mkv", "smpte170m", "tv", eight);
     part("refresh-d.mkv", "unknown", "unknown", "intra-refresh=1");
     part("refresh-c.mkv", "smpte170m", "pc", "intra-refresh=1");
     // A refresh takes longer than the rest of the part after its last keyframe.
@@ -5327,22 +5330,22 @@ fn seeks_start_in_the_colours_that_ffmpeg_starts_in_whichever_decoder_runs() {
             .args(["-c", "copy"])
             .arg(f.dir.join("cut.mp4")),
     );
+    let clip = |name: &str, start: &str| {
+        checked(
+            Command::new(env!("CARGO_BIN_EXE_coreav"))
+                .arg("clip")
+                .arg(&whole)
+                .arg(f.dir.join(name))
+                .args(["--start", start, "--audio", "none"]),
+        );
+    };
     join_parts(&f, &["a", "b"], &whole);
-    checked(
-        Command::new(env!("CARGO_BIN_EXE_coreav"))
-            .arg("clip")
-            .arg(&whole)
-            .arg(f.dir.join("clip.mp4"))
-            .args(["--start", "3.05", "--audio", "none"]),
-    );
+    clip("clip.mp4", "3.05");
     join_parts(&f, &["a-matrix", "b-matrix", "d"], &whole);
-    checked(
-        Command::new(env!("CARGO_BIN_EXE_coreav"))
-            .arg("clip")
-            .arg(&whole)
-            .arg(f.dir.join("silent.mp4"))
-            .args(["--start", "3.05", "--audio", "none"]),
-    );
+    clip("silent.mp4", "3.05");
+    // The first part ends with a group of pictures that isn't whole.
+    join_parts(&f, &["eight-a", "eight-b"], &whole);
+    clip("eight.mp4", "2.05");
     join_parts(&f, &["full", "a"], &f.dir.join("range.mp4"));
     let refresh = ["refresh-d", "refresh-c"];
     join_parts(&f, &refresh, &f.dir.join("refresh.mkv"));
@@ -5357,6 +5360,7 @@ fn seeks_start_in_the_colours_that_ffmpeg_starts_in_whichever_decoder_runs() {
         ("clip.mp4", "1.5", Some("tv bt709 bt709 bt709")),
         ("silent.mp4", "3.5", Some("tv smpte170m unknown unknown")),
         ("silent.mp4", "4.5", Some("tv bt709 unknown unknown")),
+        ("eight.mp4", "1.8", Some("tv smpte170m smpte170m smpte170m")),
         ("range.mp4", "1.5", Some("pc bt709 bt709 bt709")),
         ("refresh.mkv", "3", Some("tv smpte170m smpte170m smpte170m")),
         ("late.mkv", "3.05", Some("pc smpte170m smpte170m smpte170m")),
