@@ -468,8 +468,15 @@ process groups, on systems other than unix, only the worker is killed.) Dropping
 returns at once. Its writer thread can still be writing to the killed worker
 then, so a caller replaces the process with `exec` only after
 `writers_ended` says yes: `std` gives `SIGPIPE` its default action back just
-before, and the write would end the process. The worker's CPU limit bounds a
-decoder that spins without doing I/O, even if the parent has gone.
+before, and the write would end the process.
+
+The parent holds the other end of the worker's input for as long as it wants
+frames, so the end of that input says that the parent has gone, killed or not,
+or has dropped the decoder. The thread that reads the input then ends the
+worker at once: its main thread may be waiting for an FFmpeg that writes no
+frame, and no deadline ends that wait where the parent keeps the clock. On unix
+it kills the process group, FFmpeg included. On other systems only the worker
+ends, and FFmpeg does when it next uses one of its pipes.
 
 `Decoder::hold` runs work of the caller that waits for something else, such as
 a write to a pipe, and leaves the time that the caller measured in that wait out

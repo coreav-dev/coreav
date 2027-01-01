@@ -297,6 +297,19 @@ pub fn kill_group(child: &Child) {
 #[cfg(not(unix))]
 pub fn kill_group(_: &Child) {}
 
+/// Ends this process and, where it leads its process group as a worker does
+/// (Unix), every process in the group with it.
+pub(crate) fn end_own_group() -> ! {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Signal, getpgrp, getpid, kill_current_process_group};
+        if getpgrp() == getpid() {
+            let _ = kill_current_process_group(Signal::KILL);
+        }
+    }
+    std::process::exit(1)
+}
+
 /// Whether `child` has exited. It is left unreaped (`waitid` with
 /// `WNOWAIT`), so its process group id cannot be reused yet and
 /// [`kill_group`] stays safe. macOS answers `WEXITED` for a stopped child

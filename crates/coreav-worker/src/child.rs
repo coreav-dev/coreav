@@ -65,7 +65,6 @@ enum Command {
         data: Vec<u8>,
     },
     Eof,
-    Close,
     /// The packets waiting to be decoded passed the limit.
     Overflow,
     /// A message from the parent did not fit the memory limit.
@@ -154,7 +153,6 @@ fn run(
                 WorkerMessage::Done.write(out).map_err(io_error)?;
                 ended = true;
             }
-            Command::Close => break,
             Command::Overflow => {
                 return Err(Error::new(
                     ErrorKind::Limit,
@@ -182,7 +180,8 @@ fn io_error(e: io::Error) -> Error {
 /// bytes) stay within `Limits::max_pending_bytes`: past it, the reader
 /// queues `Overflow`, which fails the worker with `Limit`, and drops every
 /// later packet while it keeps passing acknowledgements on, so that the
-/// worker reaches the `Overflow`.
+/// worker reaches the `Overflow`. The end of the input ends the worker and
+/// its children, whatever they are doing.
 fn spawn_reader(
     mut stdin: io::Stdin,
     limits: &coreav_decode::Limits,
@@ -251,7 +250,10 @@ fn spawn_reader(
                 return;
             }
         }
-        let _ = command_tx.send(Command::Close);
+        // The parent is gone or has dropped the decoder. The worker's own
+        // thread may wait for a backend that never answers, so this one
+        // ends the process.
+        crate::exec::end_own_group()
     };
     std::thread::Builder::new()
         .name("coreav-worker-input".into())
