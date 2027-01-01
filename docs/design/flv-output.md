@@ -48,7 +48,8 @@ These commands go to the fallback, and nothing is written:
 
 - FLV without a libx264 encode of the video, to standard output, or from more
   than one input. A copy to FLV is one of them.
-- Audio other than one AAC encode of mono or stereo that starts at time 0.
+- Audio other than one AAC encode of mono or stereo, and audio that starts
+  before time 0 or presents nothing after its delay.
 - A source that is not MP4 or MOV, or has covers or streams other than video and
   audio. With `-re` or FLV output, an input that cannot be opened or recognized
   is one too, such as an AVI file or the pattern of an image sequence. Other

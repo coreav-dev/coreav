@@ -340,6 +340,10 @@ pub struct TranscodeOptions {
     /// source's own timeline. It must not be later than the first video
     /// frame, which stays at 0 then while the audio keeps moving.
     pub origin_us: i64,
+    /// Where the encoded audio of an MP4 source starts in the whole output: it
+    /// then starts late, as [`AudioPlacement::Late`] says. `None` encodes
+    /// silence up to it.
+    pub audio_start: Option<Duration>,
     /// Wall clock for the whole transcode, without [`Self::time`].
     pub timeout: Duration,
     /// When the transcode ends, in place of [`Self::timeout`]: it may share a
@@ -424,6 +428,7 @@ impl Default for TranscodeOptions {
             frame_rates: Vec::new(),
             numbered: None,
             origin_us: 0,
+            audio_start: None,
             timeout: DEFAULT_TIMEOUT,
             time: None,
             policy: Policy::default(),
@@ -1064,13 +1069,15 @@ fn encode_and_mux<S: Source, W: Write>(
             },
         })
     } else {
-        AudioPlacement::Source {
-            origin_ns: match u64::try_from(origin_ns.max(0)) {
-                Err(_) if encode.is_some() => {
-                    return Err(unsupported("encoded audio in a file that starts this late"));
-                }
-                origin => origin.unwrap_or(0),
-            },
+        let origin_ns = match u64::try_from(origin_ns.max(0)) {
+            Err(_) if encode.is_some() => {
+                return Err(unsupported("encoded audio in a file that starts this late"));
+            }
+            origin => origin.unwrap_or(0),
+        };
+        match options.audio_start.filter(|_| kind == SourceKind::Mp4) {
+            Some(start) => AudioPlacement::Late { start, origin_ns },
+            None => AudioPlacement::Source { origin_ns },
         }
     };
     let mut audio = match (encode, &options.audio) {
@@ -1102,6 +1109,15 @@ fn encode_and_mux<S: Source, W: Write>(
     };
     if let Some(encoded) = audio.as_mut().filter(|_| kind == SourceKind::Matroska) {
         encoded.start_from(origin_ns);
+    }
+    // FFmpeg writes no packets for audio with nothing after its delay.
+    if options.flv_output.is_some()
+        && options.audio_start.is_some()
+        && audio
+            .as_ref()
+            .is_some_and(|audio| audio.leading_silence > 0)
+    {
+        return Err(unsupported("audio that presents nothing after its delay"));
     }
     if let (Some(doc_type), PreparedVideo::H264 { presented, .. }) =
         (options.matroska_output, &prepared)

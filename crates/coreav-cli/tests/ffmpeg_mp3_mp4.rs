@@ -360,15 +360,17 @@ fn quality_without_mp3_audio_refuses() {
     }
 }
 
+/// MP3 that starts late has FFmpeg's packets. Only CoreAV's file leaves the
+/// encoder's delay out of the sound, so the first has side data there. Where the sound comes after two
+/// empty edits and starts inside a packet, FFmpeg plays it from that packet's
+/// start, 19 ms early; CoreAV plays it where the edit list has it (ISO/IEC
+/// 14496-12 8.6.6).
 #[test]
-fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
-    let fixture = Fixture::new("mp3-mp4-refuse");
+fn late_mp3_starts_where_the_edit_list_has_it() {
+    let fixture = Fixture::new("mp3-mp4-late");
     let dir = &fixture.0;
     let sine = "sine=frequency=440:sample_rate=48000:duration=2";
     lossless(&fixture, "source.mp4", sine, &[]);
-    lossless(&fixture, "high.mp4", sine, &["-ar", "96000"]);
-    lossless(&fixture, "telephone.mp4", sine, &["-ar", "8000"]);
-    lossless(&fixture, "surround.mp4", sine, &["-ac", "6"]);
     ffmpeg(
         &[
             "-i",
@@ -391,15 +393,43 @@ fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
     );
     let delayed = std::fs::read(dir.join("delayed.mp4")).unwrap();
     std::fs::write(dir.join("late.mp4"), two_empty_edits(delayed)).unwrap();
+    let start = |file: &str| {
+        let shown = ["-select_streams", "a", "-show_entries", "stream=start_time"];
+        probe(dir, &[&shown[..], &["-of", "csv=p=0", file]].concat())
+    };
+    let mp3 = ["-c:a", "libmp3lame"];
+    let [mine, theirs] = compared(dir, 0, "delayed.mp4", &mp3);
+    let packets = |file: &str| -> Vec<String> {
+        let lines = audio_packets(dir, file);
+        let whole = lines.lines().map(|line| line.trim_end_matches(','));
+        whole.map(str::to_owned).collect()
+    };
+    assert_eq!(packets(&mine), packets(&theirs));
+    assert_eq!(start(&mine).trim(), "0.250000");
+    let [mine, _] = compared(dir, 1, "late.mp4", &mp3);
+    assert_eq!(start(&mine).trim(), "0.250000");
+    ffmpeg(&["-i", "delayed.mp4", "-c", "copy", "delayed.mkv"], dir);
+    let [mine, theirs] = compared(dir, 2, "delayed.mkv", &mp3);
+    assert_eq!(packets(&mine), packets(&theirs));
+    assert_eq!(start(&mine).trim(), "0.250000");
+}
+
+#[test]
+fn unmatched_mp3_encodes_refuse_without_touching_the_destination() {
+    let fixture = Fixture::new("mp3-mp4-refuse");
+    let dir = &fixture.0;
+    let sine = "sine=frequency=440:sample_rate=48000:duration=2";
+    lossless(&fixture, "source.mp4", sine, &[]);
+    lossless(&fixture, "high.mp4", sine, &["-ar", "96000"]);
+    lossless(&fixture, "telephone.mp4", sine, &["-ar", "8000"]);
+    lossless(&fixture, "surround.mp4", sine, &["-ac", "6"]);
     let cases: &[(&str, &str, &[&str])] = &[
-        ("late.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &[]),
         ("high.mp4", "kept.mp4", &["-vn"]),
         ("telephone.mp4", "kept.mp4", &[]),
         ("telephone.mp4", "kept.mp4", &["-vn"]),
         ("surround.mp4", "kept.mp4", &[]),
         ("surround.mp4", "kept.mp4", &["-vn"]),
-        ("delayed.mp4", "kept.mp4", &[]),
         ("source.mp4", "kept.mkv", &[]),
         ("source.mp4", "kept.m4a", &["-vn"]),
         ("source.mp4", "kept.mp4", &["-c:v", "copy"]),

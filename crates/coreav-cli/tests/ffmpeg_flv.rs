@@ -290,18 +290,6 @@ fn other_flv_and_realtime_commands_are_refused() {
     let date = "Creation_Time=2021-01-02T03:04:05Z";
     let two = ["-movflags", "use_metadata_tags", "-metadata", date];
     oracle(&[&["-i", &plain, "-c", "copy"][..], &two, &[&twice]].concat());
-    let late = files.path("late.mp4");
-    let shift = [
-        "-itsoffset",
-        "0.2",
-        "-i",
-        &plain,
-        "-map",
-        "0:v",
-        "-map",
-        "1:a",
-    ];
-    oracle(&[&["-i", &plain][..], &shift, &["-c", "copy", &late]].concat());
     let matroska = files.path("in.mkv");
     oracle(&["-i", &plain, "-c", "copy", &matroska]);
 
@@ -327,7 +315,7 @@ fn other_flv_and_realtime_commands_are_refused() {
         assert_eq!(std::fs::read(&output).unwrap(), b"kept", "{args:?}");
         std::fs::remove_file(&output).unwrap();
     };
-    for source in [&cut, &own, &late, &matroska, &cover, &titled, &twice] {
+    for source in [&cut, &own, &matroska, &cover, &titled, &twice] {
         refused(&["-i", source], &ENCODE, "out.flv");
     }
     refused(&["-noautorotate", "-i", &plain], &ENCODE, "out.flv");
@@ -408,7 +396,6 @@ fn other_flv_and_realtime_commands_are_refused() {
             "cover.mp4",
             "cut.mp4",
             "in.mkv",
-            "late.mp4",
             "own.mp4",
             "plain.mp4",
             "titled.mp4",

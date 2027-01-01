@@ -182,7 +182,7 @@ Use `-b:a RATE` for a constant bit rate or `-q:a Q`, `-qscale:a Q` or `-q Q` for
 
 CoreAV preserves the source's presented sample count. The pinned FFmpeg adds samples for MP3 input lengths where the count modulo a codec frame is from 1 to 46: it presents `N + 47 - (N mod F)` samples, where `F` is 1,152 at 32, 44.1 and 48 kHz and 576 at lower rates. CoreAV's EOF zero guard and gapless tag retain exactly `N`; FFmpeg and ffprobe read the resulting file at its original length. Other duration differences are not covered by this rule.
 
-`-c:a libmp3lame` also writes MP3 into MP4, alone or beside video encoded with libx264, with the same bit rate and quality options. The source audio must be at 16, 22.05, 24, 32, 44.1 or 48 kHz, and beside video it must start at time 0. Beside encoded video, `-ss` and `-t` work as under [Seek and trim an encode](#seek-and-trim-an-encode). Trim options without video, `-frames:v`, a second audio stream and Matroska output with a video encode stay unsupported.
+`-c:a libmp3lame` also writes MP3 into MP4, alone or beside video encoded with libx264, with the same bit rate and quality options. The source audio must be at 16, 22.05, 24, 32, 44.1 or 48 kHz, and beside video it must not start before time 0. Beside encoded video, `-ss` and `-t` work as under [Seek and trim an encode](#seek-and-trim-an-encode). Trim options without video, `-frames:v`, a second audio stream and Matroska output with a video encode stay unsupported.
 
 ```sh
 coreav ffmpeg -i input.mp4 -c:a libmp3lame -b:a 128k output.mp4
@@ -241,7 +241,7 @@ coreav ffmpeg -i input.mp4 -c:v libx264 -b:v 1M -c:a aac -b:a 128k output.flv
 coreav ffmpeg -re -i input.mp4 -c:v libx264 -c:a aac output.flv
 ```
 
-FLV output needs an MP4 or MOV source whose audio is mono or stereo and starts at time 0, or `-an`. `-re` also works for libx264 encodes of one MP4 or MOV file to MP4 and Matroska. Neither works with `-ss`, `-t` or `-frames:v`. Stream copies to FLV, FLV on standard output and network addresses go to the real `ffmpeg`.
+FLV output needs an MP4 or MOV source whose audio is mono or stereo and does not start before time 0, or `-an`. `-re` also works for libx264 encodes of one MP4 or MOV file to MP4 and Matroska. Neither works with `-ss`, `-t` or `-frames:v`. Stream copies to FLV, FLV on standard output and network addresses go to the real `ffmpeg`.
 
 If you stop a command with `-re` before its end, CoreAV leaves no output, and keeps a file that was there before. FFmpeg leaves the part it has written.
 

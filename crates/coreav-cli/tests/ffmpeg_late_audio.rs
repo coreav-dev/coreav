@@ -897,6 +897,95 @@ fn encoded_outputs_place_late_audio_after_the_files_start() {
     }
 }
 
+/// The times of the packets of `file`'s audio, in seconds.
+fn packet_times(dir: &Path, file: &str) -> Vec<f64> {
+    let shown = ["-select_streams", "a", "-show_entries", "packet=pts_time"];
+    let mut ffprobe = Command::new(test_oracle::require().ffprobe());
+    let args = [&["-v", "error"], &shown[..], &["-of", "csv=p=0", file]].concat();
+    let times = success(ffprobe.args(args).current_dir(dir).output().unwrap());
+    let times = String::from_utf8(times).unwrap();
+    let time = |line: &str| line.trim_end_matches(',').parse().unwrap();
+    times.lines().map(time).collect()
+}
+
+/// Audio that starts after the video has the packets and times of FFmpeg's, and
+/// none for the time before it.
+#[test]
+fn late_audio_beside_encoded_video_starts_late() {
+    let fixture = fixture("beside");
+    let dir = &fixture.0;
+    let encodes: &[(&[&str], &str)] = &[
+        (&["-c:a", "aac"], "mp4"),
+        (&["-c:a", "aac"], "mkv"),
+        (&["-c:a", "aac"], "flv"),
+        (&["-c:a", "aac"], "m3u8"),
+        (&["-c:a", "libmp3lame"], "mp4"),
+        #[cfg(feature = "libopus")]
+        (&["-c:a", "libopus"], "mp4"),
+        #[cfg(feature = "libopus")]
+        (&["-c:a", "libopus"], "mkv"),
+        (&["-c:a", "aac", "-fps_mode", "passthrough"], "mp4"),
+    ];
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:d=2"];
+    let tone = "aevalsrc='0.9*sin(3000*t)':s=48000:d=2";
+    for seconds in ["0", "0.01", "0.03", "0.5", "30"] {
+        let audio = ["-itsoffset", seconds, "-f", "lavfi", "-i", tone];
+        let codecs = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac"];
+        ffmpeg(dir, &[&video[..], &audio, &codecs, &["in.mp4"]].concat());
+        for &(options, output) in encodes {
+            let case = format!("{seconds} {options:?} {output}");
+            let [mine, theirs] = ["mine", "theirs"].map(|name| format!("{name}.{output}"));
+            let args = [&["-i", "in.mp4", "-c:v", "libx264"], options].concat();
+            let result = native(dir, &[&args[..], &[&mine]].concat());
+            assert!(result.status.success(), "{case}: {result:?}");
+            ffmpeg(dir, &[&args[..], &[&theirs]].concat());
+            let times = [&mine, &theirs].map(|file| packet_times(dir, file));
+            // FFmpeg leaves out a last packet of padding where the encoder's
+            // delay reaches before time 0.
+            let more = usize::from(seconds == "0.03" && options[1] != "aac");
+            assert_eq!(times[0].len(), times[1].len() + more, "{case}");
+            // MPEG-TS states only the time of a PES packet, and FFmpeg's reader
+            // can place the frames in it one frame early.
+            let off = if output == "m3u8" { 0.0225 } else { 0.0015 };
+            for (mine, theirs) in times[0].iter().zip(&times[1]) {
+                assert!((mine - theirs).abs() < off, "{case}: {mine} {theirs}");
+            }
+            let heard = [&mine, &theirs].map(|file| onset(dir, file));
+            assert!(heard[0].abs_diff(heard[1]) < 72, "{case}: {heard:?}");
+        }
+    }
+}
+
+/// Where the edit list presents nothing after the delay, the delay is all there
+/// is to encode. FFmpeg writes no packets, so FLV and MP3 go to it.
+#[test]
+fn a_delay_without_audio_after_it_stays_silence() {
+    let fixture = fixture("nothing");
+    let dir = &fixture.0;
+    let copy = ["-i", "both.mp4", "-c:v", "copy", "-c:a", "aac", "aac.mp4"];
+    ffmpeg(dir, &copy);
+    let encode = ["-i", "in.mp4", "-c:v", "libx264", "-c:a"];
+    let nothing = (1000, Some(60.0));
+    for edits in [
+        &[(500, None), nothing][..],
+        &[(400, None), (100, None), nothing],
+    ] {
+        edited(dir, "aac.mp4", 1, edits, "in.mp4");
+        // Matroska output takes one empty edit at most.
+        let outputs = ["out.mp4", "out.mkv"];
+        for output in &outputs[..4 - edits.len()] {
+            let result = native(dir, &[&encode[..], &["aac", output]].concat());
+            assert!(result.status.success(), "{output} {edits:?}: {result:?}");
+            assert!(packet_times(dir, output).len() > 20, "{output} {edits:?}");
+        }
+        for options in [["aac", "out.flv"], ["libmp3lame", "mp3.mp4"]] {
+            let result = native(dir, &[&encode[..], &options].concat());
+            let code = result.status.code();
+            assert_eq!(code, Some(4), "{options:?} {edits:?}: {result:?}");
+        }
+    }
+}
+
 /// `-fps_mode passthrough` keeps the times of the frames, counted from the
 /// start of the whole file: the same streams give the same output wherever
 /// they start.
@@ -1839,12 +1928,14 @@ fn apples_priming_and_padding_are_left_out() {
     // The item would cut the new packets once more.
     let count = samples(dir, "mine.mp4").len() / 2;
     assert_eq!(count, content as usize);
-    // An encoded video doesn't keep that place, so the priming stays there.
-    let args = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "mine.mkv"];
-    let result = native(dir, &args);
+    // An encoded video keeps that place too, as in FFmpeg.
+    let encode = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac"];
+    let result = native(dir, &[&encode[..], &["mine.mkv"]].concat());
     assert!(result.status.success(), "{result:?}");
+    ffmpeg(dir, &[&encode[..], &["theirs.mkv"]].concat());
     let count = samples(dir, "mine.mkv").len() / 2;
-    assert_eq!(count, 1024 + content as usize);
+    assert_eq!(count, content as usize);
+    assert_eq!(start(dir, "mine.mkv"), start(dir, "theirs.mkv"));
     // A limit beside an encoded video stays native.
     let limit = [
         "-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "-t", "0.5",
