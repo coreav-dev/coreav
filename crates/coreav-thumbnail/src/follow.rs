@@ -69,6 +69,9 @@ pub struct StatedColors {
     /// By the time at which the picture is shown and its packet, and whether the
     /// colours that the decoder states for it count.
     all: BTreeMap<(i64, usize), (Tags, bool)>,
+    /// The entry of `all` for the frame that came last. A packet can give
+    /// several frames of its time.
+    last: Option<((i64, usize), (Tags, bool))>,
     /// Those before the first sync sample states any.
     initial: ColorInfo,
     /// Those where decoding starts at a sync sample that states none.
@@ -123,6 +126,7 @@ impl StatedColors {
         });
         Self {
             all: BTreeMap::new(),
+            last: None,
             initial,
             configured,
             tags: configured,
@@ -185,10 +189,11 @@ impl StatedColors {
     pub fn apply(&mut self, frame: &mut Frame) -> Option<(Tags, bool)> {
         let pts = frame.pts?;
         let mut same = self.all.range((pts, 0)..=(pts, usize::MAX));
-        let (&key, &(tags, counts)) = same.next()?;
-        if same.next().is_some() {
+        if let Some((&key, &value)) = same.next() {
             self.all.remove(&key);
+            self.last = Some((key, value));
         }
+        let (key, (tags, counts)) = self.last.filter(|(key, _)| key.0 == pts)?;
         let (color, _) = tags;
         if self.by_decoder && !counts {
             frame.color.matrix = None;
@@ -367,6 +372,7 @@ mod tests {
             };
             let mut colors = StatedColors {
                 all: BTreeMap::from([((0, 0), ((of(6, true), Some((4, 3))), true))]),
+                last: None,
                 initial: ColorInfo::default(),
                 configured: Tags::default(),
                 tags: Tags::default(),

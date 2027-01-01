@@ -846,23 +846,42 @@ mod tests {
             decoder: String::new(),
         };
         let initial = ColorInfo::default();
-        let mut colors = crate::StatedColors::new(&video, source, &decoder, 0, at(0), initial);
-        for index in 0..3 {
-            colors.note(&video, source, index);
+        // A packet by its index, or the time of a frame that the decoder gives.
+        type Step = Result<usize, i64>;
+        let cases: [(&[Step], &[u8]); 2] = [
+            (
+                &[Ok(0), Ok(1), Ok(2), Err(0), Err(0), Err(0), Err(2)],
+                &[1, 6, 6, 9],
+            ),
+            (
+                &[Ok(0), Err(0), Ok(1), Err(0), Ok(2), Err(2), Err(2)],
+                &[1, 6, 9, 9],
+            ),
+        ];
+        for (steps, expected) in cases {
+            let mut colors = crate::StatedColors::new(&video, source, &decoder, 0, at(0), initial);
+            let mut applied = Vec::new();
+            for step in steps {
+                let pts = match *step {
+                    Ok(index) => {
+                        colors.note(&video, source, index);
+                        continue;
+                    }
+                    Err(pts) => pts,
+                };
+                let pixels = coreav_frame::PixelFormat::YUV420P;
+                let mut frame = coreav_frame::Frame {
+                    pts: Some(pts),
+                    color: ColorInfo::default(),
+                    pixels: coreav_frame::Picture::zeroed(16, 16, pixels)
+                        .unwrap()
+                        .into(),
+                };
+                colors.apply(&mut frame).unwrap();
+                applied.push(frame.color.matrix.unwrap());
+            }
+            assert_eq!(applied, expected);
         }
-        let applied = [0, 0, 2, 0].map(|pts| {
-            let pixels = coreav_frame::PixelFormat::YUV420P;
-            let mut frame = coreav_frame::Frame {
-                pts: Some(pts),
-                color: ColorInfo::default(),
-                pixels: coreav_frame::Picture::zeroed(16, 16, pixels)
-                    .unwrap()
-                    .into(),
-            };
-            colors.apply(&mut frame).unwrap();
-            frame.color.matrix.unwrap()
-        });
-        assert_eq!(applied, [1, 6, 9, 6]);
     }
 
     /// Pictures after a recovery point of two reference pictures, in one string:
