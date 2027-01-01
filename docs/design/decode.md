@@ -711,6 +711,11 @@ fixed:
   bidirectional characters, line separators, invalid UTF-8 and U+FFFD, which
   stands for it, are left out.
   The text of a failed decode goes through the same filter in the parent.
+- FFmpeg writes a `showinfo` line in pieces. An error that its decoder writes
+  between two of them ends up in that line, without the decoder's name and its
+  level, and CoreAV passes over it. Rejected: reading such text as an error.
+  FFmpeg's warnings and notes get there too, and nothing in the text tells
+  them apart.
 
 Rejected: elementary streams per codec (Annex B for H.264 and HEVC, IVF
 for VP8, VP9 and AV1): one format per codec, timestamps lost, and no form
