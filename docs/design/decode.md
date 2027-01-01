@@ -481,9 +481,10 @@ variable and leads its group kills that group, as the keeper would. FFmpeg
 starts with an empty environment, so it doesn't inherit the variable. Any other
 worker kills and reaps the FFmpeg it started, and no other process, and exits:
 its group can hold processes that it did not start, and leading a group does not
-show that the group was made for it. A `Close` ends the session in order, without
-a kill. Rejected: a group of its own for FFmpeg, which the keeper's kill would
-not reach.
+show that the group was made for it. A `Close`, which `SandboxedDecoder` never
+sends, ends the session in order: the worker first finishes what it was sent,
+however long FFmpeg takes, and no longer reads its input. Rejected: a group of
+its own for FFmpeg, which the keeper's kill would not reach.
 
 `Decoder::hold` runs work of the caller that waits for something else, such as
 a write to a pipe, and leaves the time that the caller measured in that wait out

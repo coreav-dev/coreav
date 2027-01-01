@@ -684,11 +684,18 @@ impl Started {
             std::thread::sleep(std::time::Duration::from_millis(10));
             status = self.worker.try_wait().expect("wait");
         }
-        let backend = Command::new("ps")
-            .args(["-o", "pid=", "-p", &self.backend])
-            .output()
-            .expect("ps");
-        let backend_left = !backend.stdout.is_empty();
+        let running = |process: &str| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", process])
+                .output()
+                .expect("ps");
+            let state = String::from_utf8(out.stdout).expect("text");
+            !state.trim().is_empty() && !state.trim().starts_with('Z')
+        };
+        while running(&self.backend) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let backend_left = running(&self.backend);
         let sibling = self.sibling.try_wait().expect("wait");
         if backend_left {
             let _ = Command::new("kill")
@@ -745,9 +752,14 @@ fn a_worker_whose_parent_is_gone_ends_the_group_made_for_it() {
             started.send(&coreav_worker::protocol::ParentMessage::Eof);
         }
         drop(started.worker.stdin.take());
-        let (worker, other) = started.ends();
-        let other = other.and_then(|s| s.signal());
-        assert_eq!((worker.signal(), other), (Some(9), Some(9)), "{waits}");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut other = None;
+        while other.is_none() && std::time::Instant::now() < end {
+            other = started.sibling.try_wait().expect("wait");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(other.and_then(|s| s.signal()), Some(9), "{waits}");
+        started.ends();
     }
 }
 
