@@ -8,8 +8,8 @@
 //! the segment's start.
 
 use crate::clip::{
-    AudioPlan, Cut, CutAudio, Kept, Run, Scaled, Timeline, VideoPlan, WindowEdits, copy_cut,
-    exact_timescale, select_audio, select_video, tables_of, video_sample_entry, write_cut_head,
+    AudioPlan, Cut, CutAudio, Kept, Run, Scaled, Timeline, VideoPlan, copy_cut, select_audio,
+    select_video, tables_of, video_sample_entry, write_cut_head,
 };
 use crate::copy::{COPY_BUFFER, Shared, Window};
 use crate::cut::{CutPoints, latest_accepted};
@@ -100,22 +100,6 @@ pub fn split_mp4<S: Source, W: Write, F: FnMut(usize) -> std::io::Result<W>>(
         )?
     };
     let mut plans = video_plans(&listed, &cuts, limits)?;
-    // With several edits, a segment whose windows need a movie timescale
-    // above 32 bits is refused here, while the source is listed, so that no
-    // segment is opened first (docs/design/edit-list-writers.md, common
-    // decision 1). The refusal depends on the video timescale and the
-    // windows only, not on the audio's timescale or on the decode time the
-    // media times are relative to.
-    if video_timeline.has_windows() {
-        for plan in &plans {
-            exact_timescale(
-                video.timescale,
-                video.timescale,
-                sub(plan.zero, plan.origin)?,
-                WindowEdits::new(&video_timeline, plan.zero, plan.end, 0),
-            )?;
-        }
-    }
     let audio = match selected_audio {
         Some(track) => {
             let gapless = movie.gapless_edit(track, &mut source)?;

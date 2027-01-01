@@ -202,8 +202,8 @@ split times that do not increase, and a source whose three listings would
 exceed `max_sample_work`. Edit lists with several edits are split, each
 segment carrying the windows in its range
 ([`edit-list-writers.md`](edit-list-writers.md), split section), with that
-note's refusals: a movie timescale above 32 bits and a long run of empty
-edits. They are all made while the source is listed for
+note's refusal of a long run of empty edits. They are all made while the
+source is listed for
 planning, before `open` is first called, so nothing is written. The one
 exception is a field overflowing while a segment's file head is computed,
 which only crafted files reach (a timescale of 1 with decode durations near

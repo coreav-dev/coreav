@@ -999,7 +999,7 @@ fn audio_with_several_edits_is_split_with_its_windows() {
 }
 
 #[test]
-fn several_edits_that_cannot_be_written_exactly_refuse() {
+fn several_edits_outside_the_model_refuse() {
     let refused = |source: &[u8]| {
         let outputs = Rc::new(RefCell::new(Vec::new()));
         let opened = Rc::clone(&outputs);
@@ -1028,19 +1028,6 @@ fn several_edits_that_cannot_be_written_exactly_refuse() {
         refused(&spliced(vec![(2000, 1024), (2000, 1024 + 6400)])),
         "edit list outside the supported model"
     );
-    // A window inside a segment that lasts 4,294,967.291 media ticks: a
-    // media timescale of 4,294,967,291 in a 1,000 Hz movie, so its
-    // duration is whole only in a movie timescale above 32 bits.
-    let mut video = ibbp_video(100, 25);
-    video.timescale = 4_294_967_291;
-    for sample in &mut video.samples {
-        sample.duration = 1_000_000;
-    }
-    video.edits = vec![(1, 1024), (1, 50_000_000)];
-    assert_eq!(
-        refused(&movie(&[video])),
-        "edit list whose edit durations need a movie timescale above 32 bits"
-    );
     // More than 4,096 empty edits in a row between two media edits.
     let mut edits = vec![(1000, 1024)];
     edits.extend(std::iter::repeat_n((1, -1), 4097));
@@ -1050,6 +1037,7 @@ fn several_edits_that_cannot_be_written_exactly_refuse() {
         "edit list with a long run of empty edits"
     );
 }
+
 #[test]
 fn a_gap_that_is_not_a_whole_video_tick_moves_the_movie_timescale() {
     // A gap of one movie tick at 1,000 Hz: 12.8 ticks of the 12,800 Hz
@@ -1067,6 +1055,25 @@ fn a_gap_that_is_not_a_whole_video_tick_moves_the_movie_timescale() {
     // 64,000 movie ticks a second (five times the video's), so the gap is
     // 64 ticks exactly.
     assert_eq!(output_edits(&outputs[1], 0), vec![(64, -1), (64_000, 1024)]);
+}
+
+#[test]
+fn a_gap_that_no_movie_timescale_makes_whole_is_rounded() {
+    let mut video = ibbp_video(100, 25);
+    video.edits = vec![
+        (999_999_937, 1024),
+        (1_000_001, -1),
+        (999_999_937, 1024 + 25_600),
+    ];
+    let source = movies::on_clock(movie(&[video]), 999_999_937);
+    let (summary, outputs) = split(&source, &every(q(1, 1))).unwrap();
+    assert_eq!(summary.segments.len(), 2);
+    // 1,011.2 ticks of 79 times the video's clock, the first multiple above a
+    // million.
+    assert_eq!(
+        output_edits(&outputs[1], 0),
+        vec![(1011, -1), (1_011_200, 1024)]
+    );
 }
 
 #[test]

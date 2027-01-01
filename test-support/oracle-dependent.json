@@ -277,6 +277,7 @@
     "a_copy_of_a_range_keeps_the_audio_outside_the_video",
     "a_cut_counts_from_a_subtitle_or_chapter_ahead",
     "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
+    "a_cut_past_the_arithmetic_is_refused_before_it_writes",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_limit_before_the_input_counts_from_the_first_sample",
