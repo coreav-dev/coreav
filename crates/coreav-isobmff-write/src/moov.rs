@@ -249,7 +249,59 @@ fn make_readable(movie: &mut MovieBox<'_>, tracks: &mut [TrackBox<'_>]) {
             edit.duration = next.saturating_sub(end);
             end = next;
         }
+        separate(track.edits.to_mut(), to, track.media_timescale);
     }
+}
+
+/// Undoes overlaps of media edits that rounding made, as a list with one is
+/// outside the edit model (docs/design/edit-lists.md, decision 1). An edit that
+/// ends after the next one's media starts goes on in its place, or where an
+/// empty edit follows, ends earlier and leaves it the time.
+pub(crate) fn separate(edits: &mut Vec<EditEntry>, movie_timescale: u32, media_timescale: u32) {
+    let (movie, media) = (u64::from(movie_timescale), u64::from(media_timescale));
+    // Ticks between the media times of two edits, if the first lasts longer. A
+    // time is off by less than a tick of the movie and half a tick of the
+    // media: a longer overlap is the source's own.
+    let most = movie.div_ceil(media.max(1)).saturating_add(1);
+    let room = |before: &EditEntry, edit: &EditEntry| {
+        let apart = u64::try_from(edit.media_time.checked_sub(before.media_time)?).ok()?;
+        let ticks = u128::from(apart) * u128::from(movie);
+        let room = u64::try_from(ticks.checked_div(u128::from(media))?).ok()?;
+        let over = before.duration.checked_sub(room)?;
+        (1..=most).contains(&over).then_some(room)
+    };
+    let mut last: Option<usize> = None;
+    let mut kept = 0usize;
+    for index in 0..edits.len() {
+        let Some(edit) = edits.get(index).copied() else {
+            break;
+        };
+        if edit.media_time >= 0 {
+            let at = last.unwrap_or(kept);
+            let follows = at.saturating_add(1) == kept;
+            if let Some([before, rest @ ..]) = edits.get_mut(at..kept)
+                && let Some(room) = room(before, &edit)
+            {
+                if follows {
+                    before.duration = before.duration.saturating_add(edit.duration);
+                    continue;
+                }
+                if room == 0 {
+                    before.media_time = -1;
+                } else if let Some(gap) = rest.first_mut() {
+                    let over = before.duration.saturating_sub(room);
+                    before.duration = room;
+                    gap.duration = gap.duration.saturating_add(over);
+                }
+            }
+            last = Some(kept);
+        }
+        if let Some(place) = edits.get_mut(kept) {
+            *place = edit;
+        }
+        kept = kept.saturating_add(1);
+    }
+    edits.truncate(kept);
 }
 
 /// How chunks that start at the same time are ordered.
@@ -739,8 +791,47 @@ mod tests {
         // None of them gets a length of 0, which has another meaning.
         let short = halved(1 << 31, &[(1, -1), (1, 0), (1, 5)]);
         assert_eq!(short.2, [(1, -1), (1, 0), (1, 5)]);
+        // The second goes on where the first ended, also rounded.
+        let met = halved(48_000 * 66_667, &[(66_667, 0), (66_667, 1)]);
+        assert_eq!(met.2, [(66_667, 0)]);
         let largest = i32::MAX as u32;
         assert_eq!(halved(largest, &[(5, 0)]), (largest, (5, 5), vec![(5, 0)]));
+    }
+
+    #[test]
+    fn overlaps_that_rounding_made_are_undone() {
+        let separated = |movie, media, edits: &[(u64, i64)]| {
+            let edits = edits.iter().map(|(duration, media_time)| EditEntry {
+                duration: *duration,
+                media_time: *media_time,
+                rate: UNIT_RATE,
+            });
+            let mut edits: Vec<_> = edits.collect();
+            separate(&mut edits, movie, media);
+            let edits = edits.iter().map(|e| (e.duration, e.media_time));
+            edits.collect::<Vec<_>>()
+        };
+        // 1,000 media ticks last 22,675.7 movie ticks.
+        let clocks = |edits: &[(u64, i64)]| separated(1_000_000, 44_100, edits);
+        let whole = [(22_675, 0), (5, -1), (7, 1000)];
+        assert_eq!(clocks(&whole), whole);
+        // The next edit goes on where the first one ends.
+        assert_eq!(
+            clocks(&[(22_676, 0), (22_676, 1000), (9, 5000)]),
+            [(45_352, 0), (9, 5000)]
+        );
+        let gap = [(3, -1), (22_676, 0), (5, -1), (2, -1), (7, 1000)];
+        let parted = [(3, -1), (22_675, 0), (6, -1), (2, -1), (7, 1000)];
+        assert_eq!(clocks(&gap), parted);
+        // Both start at the same media time: nothing is left of the first.
+        let same = [(4, 1000), (5, -1), (7, 1000)];
+        assert_eq!(clocks(&same), [(4, -1), (5, -1), (7, 1000)]);
+        // Overlaps that no rounding makes stay, as the source has them.
+        for edits in [[(30_000, 0), (7, 1000)], [(7, 1000), (7, 0)]] {
+            assert_eq!(clocks(&edits), edits);
+        }
+        // A movie tick longer than a media tick.
+        assert_eq!(separated(1000, 44_100, &[(23, 0), (40, 1000)]), [(63, 0)]);
     }
 
     #[test]

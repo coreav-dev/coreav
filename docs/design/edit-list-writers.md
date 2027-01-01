@@ -177,10 +177,16 @@ Rejected alternatives:
      factors with the movie's. The movie timescale is then the first
      multiple of the media timescales' common one (of the video's alone
      where they have none of 32 bits) with at least a million ticks a
-     second. The edits are rounded to it as audio edits are below, so each
-     ends within half a tick of its exact end.
-   - A track whose windows in the clip all round to 0 ticks keeps one tick
-     of its first window.
+     second, and of 31 bits. The edits are rounded to it as audio edits are
+     below.
+   - The first window of a track lasts at least one tick, so that what it
+     shows stays at its time.
+   - Rounding can make an edit end after the next one's media starts, by
+     less than a tick, or half a tick of the media timescale if that is
+     longer. An edit list with such an overlap is outside the edit model. The
+     earlier edit then goes on in the later one's place. If an empty edit is
+     between them, the earlier edit ends sooner and the empty one lasts
+     longer.
    - Above 31 bits, the header states half of it ([`remux.md`](remux.md),
      "Samples and timing").
    - Where the audio's timescale also divides it within 32 bits, it is a
@@ -429,8 +435,13 @@ what a split adds.
 
 6. **The movie timescale.** Per segment, clip decision 5's smallest
    multiple of the video's timescale in which every one of that segment's
-   edits is whole; a multiple of the audio's too where it fits. Where none
-   fits 32 bits, the edits are rounded as clip decision 5 says.
+   edits is whole; a multiple of the audio's too where it fits. If one
+   segment has none of 32 bits, every segment gets the same rounded one of
+   clip decision 5. Edits then start and end at ticks of the source's
+   timeline, not of the segment's, so that all segments together last as
+   long as the source, within one tick. Segments with an exact timescale
+   above 31 bits can each be up to a tick of the halved one longer, less than
+   a nanosecond.
 7. **Memory and work.** One timeline, with the windows read from the
    track's own entries (clip decision 7), serves every segment: a
    segment's plan holds a timeline without them, and the shared one is

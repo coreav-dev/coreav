@@ -2465,6 +2465,10 @@ fn clips_on_averaged_frame_rates_end_in_time() {
         assert!((1_000_000..1 << 31).contains(&written));
         assert_eq!(written % clock, 0);
         // Each from the key frame before its start.
+        // The length is rounded up to a whole tick of the video.
+        let late = summary.written_end.checked_add(q(-end.num, end.den));
+        let late = ticks(late.unwrap(), clock);
+        assert!((0..i128::from(late.den)).contains(&late.num), "{late:?}");
         let length = end.checked_add(q(-summary.snapped_start.num, summary.snapped_start.den));
         let shown = output_edits(&out, 0).iter().map(|e| e.0).sum::<u64>();
         assert_eq!(i128::from(shown), ticks(length.unwrap(), written).round());
@@ -2512,6 +2516,28 @@ fn edits_are_rounded_where_no_movie_timescale_makes_them_whole() {
     assert_eq!(parts[0].0 + parts[1].0, exact(666_666_662));
 }
 
+/// The two windows of the audio meet at a time that is no whole tick of the
+/// output, whose own list must not overlap there.
+#[test]
+fn a_rounded_clip_can_be_clipped_again() {
+    let mut video = ibbp_video(100, 25);
+    video.timescale = 75_001;
+    for sample in &mut video.samples {
+        sample.duration = 3000;
+        sample.offset = sample.offset / 512 * 3000;
+    }
+    video.edits = vec![(4_454_099, 6000), (8_908_200, 81_001)];
+    let edits = vec![(4_454_201, 1024), (8_908_200, 45_125)];
+    let mut audio = aac_audio(190, edits);
+    audio.timescale = 44_100;
+    let source = on_clock(movie(&[video, audio]), 4_454_100);
+    let (_, out) = clip(&source, &options(q(0, 1), Some(q(2, 1)))).unwrap();
+    // 14 * 75,001 ticks a second, of 31 bits.
+    assert_eq!(output_edits(&out, 1), vec![(2_100_028, 1024)]);
+    let (_, again) = clip(&out, &options(q(0, 1), Some(q(1, 2)))).unwrap();
+    assert_eq!(output_edits(&again, 1).len(), 1);
+}
+
 /// A window of less than half a tick keeps its frame.
 #[test]
 fn a_clip_of_a_moment_keeps_a_tick() {
@@ -2525,7 +2551,8 @@ fn a_clip_of_a_moment_keeps_a_tick() {
     video.edits = vec![(3, 1024), (100_000_000, -1), (3, 1024 + 25_600)];
     let source = on_clock(movie(&[video]), 999_999_937);
     let (_, out) = clip(&source, &options(q(0, 1), None)).unwrap();
-    assert_eq!(output_edits(&out, 0), vec![(101_120, -1), (1, 1024)]);
+    // The first frame stays at 0.
+    assert_eq!(output_edits(&out, 0), vec![(1, 1024), (101_119, -1)]);
 }
 
 #[test]

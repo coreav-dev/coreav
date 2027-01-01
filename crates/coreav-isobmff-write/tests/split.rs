@@ -1076,6 +1076,59 @@ fn a_gap_that_no_movie_timescale_makes_whole_is_rounded() {
     );
 }
 
+/// Every segment ends and starts at a part of a tick. Rounded one by one, the
+/// twelve would be 2.5 ticks shorter than the source together.
+#[test]
+fn rounded_segments_are_together_as_long_as_the_source() {
+    let (timescale, frame, clock) = (11_988_011, 480_000, 10_000_003);
+    let mut edits = Vec::new();
+    for window in 0..12 {
+        if window > 0 {
+            edits.push((5, -1));
+        }
+        edits.push((clock - 1, 2 * frame as i32 + window * 25 * frame as i32));
+    }
+    let total: u32 = edits.iter().map(|e| e.0).sum();
+    // `time` in ticks of `from` as the nearest one of the output.
+    let nearest = |time: u64, from: u64| (time * u64::from(timescale) + from / 2) / from;
+    for sound in [false, true] {
+        let mut video = ibbp_video(325, 25);
+        video.timescale = timescale;
+        for sample in &mut video.samples {
+            sample.duration = frame;
+            sample.offset = sample.offset / 512 * frame as i32;
+        }
+        video.edits.clone_from(&edits);
+        let mut tracks = vec![video];
+        if sound {
+            let mut audio = aac_audio(540, vec![(12 * clock, 1024)]);
+            audio.timescale = 44_100;
+            tracks.push(audio);
+        }
+        let source = movies::on_clock(movie(&tracks), clock);
+        let (summary, outputs) = split(&source, &every(q(1, 1))).unwrap();
+        assert_eq!(summary.segments.len(), 12);
+        let mut at = 0;
+        for (segment, output) in summary.segments.iter().zip(&outputs) {
+            let movie = probe(
+                SliceSource::new(output),
+                &Limits::default(),
+                &Allowlist::default(),
+            );
+            assert_eq!(movie.unwrap().timescale, timescale);
+            if let Some(audio) = &segment.audio {
+                // Where the audio starts on the source's timeline, too.
+                let first = (audio.first_sample.max(1) - 1) * 1024;
+                let empty = output_edits(output, 1)[0];
+                let empty = if empty.1 == -1 { empty.0 } else { 0 };
+                assert_eq!(at + empty, nearest(first, 44_100));
+            }
+            at += output_edits(output, 0).iter().map(|e| e.0).sum::<u64>();
+        }
+        assert_eq!(at, nearest(total.into(), clock.into()));
+    }
+}
+
 #[test]
 fn a_sample_that_straddles_a_window_is_shown_from_the_window() {
     // A splice whose second window starts inside an AAC frame: that frame
