@@ -2687,18 +2687,19 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
     let copies = dir.join("copies");
     let pipe = Command::new("mkfifo").arg(&copies).status().unwrap();
     assert!(pipe.success());
+    let quoted = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"));
     let copying = script(
         &dir,
         "ffmpeg",
         &format!(
-            "case \"$*\" in *showinfo*) ;; *) exec '{0}' \"$@\";; esac\n\
-             log='{1}'.$$\nmkfifo \"$log\"\n\
+            "case \"$*\" in *showinfo*) ;; *) exec {0} \"$@\";; esac\n\
+             log={1}.$$\nmkfifo \"$log\"\n\
              while IFS= read -r line; do\n\
              printf '%s\\n' \"$line\" >&2; printf '%s %s\\n' $$ \"$line\" >&3\n\
-             done < \"$log\" 3> '{1}' &\n\
-             exec '{0}' \"$@\" 2> \"$log\"",
-            ffmpeg.display(),
-            copies.display()
+             done < \"$log\" 3> {1} &\n\
+             exec {0} \"$@\" 2> \"$log\"",
+            quoted(&ffmpeg),
+            quoted(&copies)
         ),
     );
     let run = |command: &mut Command| {
@@ -2750,53 +2751,48 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
         let (_, messages) = run(command);
         drop(open);
         let copied = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
-        let mut decodes = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        // One decode runs after the other, in the order of the outputs.
+        let mut decodes: Vec<(&str, Vec<&str>)> = Vec::new();
         for (process, line) in copied.lines().map(|line| line.split_once(' ').unwrap()) {
-            let errors = decodes.entry(process).or_default();
-            errors.extend(decoder_error(line));
+            if decodes.last().is_none_or(|(last, _)| *last != process) {
+                assert!(decodes.iter().all(|(known, _)| *known != process));
+                decodes.push((process, Vec::new()));
+            }
+            decodes.last_mut().unwrap().1.extend(decoder_error(line));
         }
-        let decodes: Vec<Vec<&str>> = decodes.into_values().collect();
         assert!(!decodes.is_empty(), "{command:?}");
         if !printed {
             assert_eq!(messages, "", "{command:?}");
             return 0;
         }
-        // The errors of all decodes, each as often as the decode with most of it.
-        let mut all: Vec<&str> = Vec::new();
-        for errors in &decodes {
-            let mut same = all.clone();
-            for error in errors {
-                match same.iter().position(|known| known == error) {
-                    Some(at) => drop(same.swap_remove(at)),
-                    None => all.push(error),
+        // Five errors of each decode are known by their text, the rest by number.
+        let mut shown: Vec<&str> = Vec::new();
+        let mut total = 0;
+        for (_, errors) in &decodes {
+            let mut same = shown.clone();
+            let mut different = shown.len();
+            for error in errors.iter().take(5) {
+                if let Some(at) = same.iter().position(|known| known == error) {
+                    same.swap_remove(at);
+                    continue;
+                }
+                different += 1;
+                if shown.len() < 5 {
+                    shown.push(error);
                 }
             }
+            total = total.max(errors.len()).max(different);
         }
-        let text = format!("{reported}: [h264] ");
-        let mut rest = all.clone();
-        let mut shown = 0;
-        let mut more = 0;
-        for line in messages.lines() {
-            assert_eq!(more, 0, "{command:?}: {messages}");
-            if let Some(error) = line.strip_prefix(&text) {
-                let at = rest.iter().position(|known| *known == error);
-                rest.swap_remove(at.unwrap_or_else(|| panic!("{command:?}: {messages}{all:?}")));
-                shown += 1;
-            } else {
-                let count = line.strip_prefix(reported).unwrap().trim_start();
-                more = count.split_once(" more error").unwrap().0.parse().unwrap();
-                assert!(more > 0, "{command:?}: {messages}");
-            }
+        let lines = shown.iter();
+        let mut expected: String = lines
+            .map(|error| format!("{reported}: [h264] {error}\n"))
+            .collect();
+        match total - shown.len() {
+            0 => {}
+            1 => expected += &format!("{reported} 1 more error\n"),
+            more => expected += &format!("{reported} {more} more errors\n"),
         }
-        let least = match all.len() {
-            count @ 0..=5 => count,
-            _ => decodes.iter().map(Vec::len).max().unwrap(),
-        };
-        let total = shown + more;
-        assert!(
-            (least..=all.len()).contains(&total) && shown == total.min(5),
-            "{command:?}: {messages}{decodes:?}"
-        );
+        assert_eq!(messages, expected, "{command:?}: {decodes:?}");
         named.set(named.get() + total);
         total
     };
