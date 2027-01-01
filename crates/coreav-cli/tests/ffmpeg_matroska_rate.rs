@@ -595,6 +595,19 @@ fn a_given_rate_places_mp4_frames_as_ffmpeg_does() {
         retimed(dir, "even.mp4", &pause, "", "long.mp4");
         compare(dir, &[], "long.mp4", &["-r", "23.976", "-an"]);
     }
+    // These take another rate, whose terms are smaller.
+    for rate in ["29.970001", "1000.0001", "90000.001"] {
+        let few = ["-r", rate, "-frames:v", "4", "-an"];
+        compare_in(dir, &[], "even.mp4", &few, "mp4");
+        let clock = [
+            "-show_entries",
+            "stream=time_base,r_frame_rate",
+            "-of",
+            "csv",
+        ];
+        let clock = |file| probe(dir, &[&clock[..], &[file]].concat());
+        assert_eq!(clock("native.mp4"), clock("oracle.mp4"), "{rate}");
+    }
     let cases: &[(&[&str], &[&str])] = &[
         (&["-ss", "0.35"], &[]),
         (&[], &["-ss", "0.35"]),

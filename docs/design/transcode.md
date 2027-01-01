@@ -2012,6 +2012,10 @@ left to FFmpeg, because their start is not always known:
 
 - The rate is `-r`, or the one the source's times, frame duration and H.264
   headers give.
+- FFmpeg takes `-r` for the nearest rate whose terms are both at most
+  1,001,000: 899130/30001 for 29.970001, 90000/1 for 90000.001. That held for
+  all 700 decimals and ratios tried, from 0.001 to 1,100,000. The output's clock
+  shows which rate it is, rounded seconds do not.
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
