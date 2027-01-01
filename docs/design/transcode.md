@@ -2455,13 +2455,14 @@ output, before the encoder starts:
   no standard rate (`pauses_leave_rate`): FFmpeg seems to stop reading for the
   rate about 5 seconds after the third packet. The packets that the rate is then
   taken from may reach 1.8 seconds past the third, or 3.2 where the clock is
-  listed, and one to three fewer must give the same rate. Where the average is
-  taken, because no standard rate fits or only one above 210, and two packets at
-  the usual distance would share a frame, no slower standard rate may fit the
-  first eight or more of them. Of 9,981 made files that
-  pass all this, 12 differ from FFmpeg's output: 9 in frame times, by up to 44
-  ms, and 3 keep more frames (in the worst, 900 where FFmpeg keeps 346). The
-  limits leave every recording that matches FFmpeg on this path.
+  listed, and one to three fewer must give the same rate. An encode takes the
+  average where no standard rate fits, or only one above 210. If two packets at
+  the usual distance would then share a frame, no slower standard rate may fit
+  the first eight or more packets, also where the first 99 fit one above 210. Of
+  18,068 made files that pass all this, 32 differ from FFmpeg's output: 25 in
+  frame times, by up to 44 ms, and 7 keep more frames (in the worst, 900 where
+  FFmpeg keeps 335). The limits leave every recording that matches FFmpeg on
+  this path.
   This also refuses some sources whose rate is right. A rate that is far off
   can stay the same through all of that. So a source is also refused where
   fewer than a fifth of its frames would have a number of their own, or where

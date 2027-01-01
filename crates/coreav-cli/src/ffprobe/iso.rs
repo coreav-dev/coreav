@@ -6232,7 +6232,10 @@ mod tests {
         let fast: Vec<_> = (0..120).map(fast).collect();
         assert!(!clear(&fast, 10), "the average merges frames");
         assert!(clear(&fast, 30), "it keeps them apart");
-        assert!(clear(&fast, 80), "the listed rate is encoded");
+        let faster = |i: i64| i.min(12) * 375 + i * 375 + i * 7919 % 30;
+        let faster: Vec<_> = (0..120).map(faster).collect();
+        assert!(!clear(&faster, 69), "the first fit 120");
+        assert!(clear(&faster, 70), "the listed rate is encoded");
         let grid: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 4 * 375).collect();
         assert!(clear(&grid, 10), "no slower rate fits");
         let sixty: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 100).collect();
