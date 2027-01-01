@@ -161,6 +161,18 @@ fn a_well_behaved_fake_works() {
     assert_eq!(session(shell(&bytes, "sleep 1")), Ok(2));
 }
 
+/// A library user's program can refuse arguments that it doesn't know, so the
+/// worker gets exactly those of its `WorkerCommand`.
+#[test]
+fn a_worker_gets_only_the_arguments_of_its_command() {
+    let mut command = shell(&ready(), "sleep 30");
+    let script = command.args[1].to_str().expect("text").to_owned();
+    command.args[1] = format!(r#"[ "$*" = --worker ] || exit 64; {script}"#).into();
+    command.args.extend(["program".into(), "--worker".into()]);
+    let options = options(command);
+    SandboxedDecoder::open(&options, WorkerBackend::Ffmpeg, &stream(), &limits()).expect("open");
+}
+
 #[test]
 fn hostile_workers_end_in_errors() {
     let r = ready();
