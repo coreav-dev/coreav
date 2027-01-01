@@ -243,6 +243,16 @@ class BoundaryFailures(unittest.TestCase):
         decode.assert_not_called()
 
 
+def colour_frame(index):
+    return bytes([60 + 20 * index] * 768 + [100] * 192 + [170] * 192)
+
+
+SOURCE = [colour_frame(index) for index in range(6)]
+CONVERTED = SOURCE[:3] + [bytes(int(value + 0.5) for value in gate.bt709_samples(frame, 32, 24))
+                          for frame in SOURCE[3:]]
+PLANES = {'colour-luma': (0, 768), 'colour-cb': (768, 960), 'colour-cr': (960, 1152)}
+
+
 class CliCoverage(unittest.TestCase):
     def exercise(self, work, mutation=None):
         commands = []
@@ -271,6 +281,14 @@ class CliCoverage(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 4 if mutation == 'late-fallback' else 1,
                                                        b'', b'I/O error' if mutation == 'late-unrelated' else
                                                        b'video geometry, format or colour changes')
+                if Path(argv[-1]).name.startswith('terminal-colour-change-'):
+                    if mutation == 'colour-destination':
+                        Path(argv[-1]).write_text('replaced')
+                    if mutation == 'colour-fallback-log':
+                        (work / 'fallback.jsonl').write_text('{"not_run":"absent"}\n')
+                    status = {'colour-success': 0, 'colour-late-fallback': 4}.get(mutation, 1)
+                    return subprocess.CompletedProcess(argv, status, b'', b'I/O error' if mutation == 'colour-unrelated'
+                                                       else b'conflicting stream and frame colour')
                 if Path(argv[-1]).name.startswith('colour-change-'):
                     if mutation == 'colour-fallback':
                         (work / 'fallback.jsonl').write_text('{"ran":"external"}\n')
@@ -285,17 +303,9 @@ class CliCoverage(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 4, b'', b'unsupported')
                 if mutation == 'fallback':
                     (work / 'fallback.jsonl').write_text('{"ran":"external"}\n')
-            source = Path(argv[argv.index('-i') + 1]).name if '-i' in argv else ''
-            if source.startswith('colour-chang') and argv[-1] == '-':
-                first, second = {'colour-changing.mkv': (10, 20), 'colour-change-oracle.mkv': (10, 31)}.get(
-                    source, (10, 30))
-                if 'oracle' not in source and 'changing' not in source:
-                    first += mutation == 'colour-first-part'
-                    second = {'colour-unconverted': 20, 'colour-far': 40}.get(mutation, second)
-                    second += mutation == 'colour-strict' and 'strict' in source
-                frames = 2 if mutation == 'colour-short' else 3
-                return subprocess.CompletedProcess(argv, 0, bytes([first]) * 3456 + bytes([second]) * 1152 * frames,
-                                                   b'')
+            if argv[-1] == '-':
+                frames = [colour_frame(0)] * 6 if mutation == 'colour-repeated-source' else SOURCE
+                return subprocess.CompletedProcess(argv, 0, b''.join(frames), b'')
             return subprocess.CompletedProcess(argv, 0, b'', b'')
 
         def probe(_ffprobe, path):
@@ -311,20 +321,46 @@ class CliCoverage(unittest.TestCase):
                 observed['frames'] = [{'width': 32, 'height': 24}, {'width': 64, 'height': 24}]
             if path.name == 'centered.mkv':
                 observed['frames'] = [{'chroma_location': 'left' if mutation == 'chroma-source' else 'center'}] * 3
-            if path.name.startswith('colour-change-') and mutation == 'colour-stated':
-                observed['streams'][0]['color_space'] = 'smpte170m'
-            if path.name == 'colour-changing.mkv':
-                matrices = ['bt709'] * 3 + ['smpte170m'] * 3
-                if mutation == 'colour-source':
-                    matrices = ['bt709'] * 6
-                observed['frames'] = [{'color_space': matrix, 'width': 32, 'height': 24,
-                                       'pix_fmt': 'yuv420p'} for matrix in matrices]
-                if mutation == 'colour-geometry':
-                    observed['frames'][-1]['width'] = 64
+            if path.name.startswith('colour-'):
+                later = 'ycgco' if path.name == 'colour-unconvertible.mkv' else 'smpte170m'
+                if mutation == {'ycgco': 'colour-terminal-source', 'smpte170m': 'colour-source'}[later]:
+                    later = 'bt709'
+                observed['frames'] = [{**observed['frames'][0], 'pts': index * 40, 'duration': 40,
+                                       'color_space': 'bt709' if index < 3 else later} for index in range(6)]
+            if path.name == 'colour-changing.mkv' and mutation == 'colour-geometry':
+                observed['frames'][-1]['width'] = 64
+            if path.name == 'colour-change-strict.mkv':
+                [stream], frames = observed['streams'], observed['frames']
+                field, _, value = (mutation or '').removeprefix('colour-stated-').partition('=')
+                if value:
+                    stream[field] = value
+                if mutation == 'colour-short':
+                    frames.pop()
+                if mutation == 'colour-late':
+                    for frame in frames:
+                        frame['pts'] += 2000
             return observed
 
+        def decode(_ffmpeg, path, _expected):
+            if not path.name.startswith('colour-change-'):
+                return b'\0' * 3456
+            frames = [bytearray(frame) for frame in CONVERTED]
+            if 'strict' in path.name:
+                if mutation == 'colour-unconverted':
+                    frames[3:] = SOURCE[3:]
+                if mutation in ('colour-swapped', 'colour-repeated'):
+                    frames[3], frames[4] = frames[4], frames[3 if mutation == 'colour-swapped' else 4]
+                if mutation == 'colour-cut':
+                    frames.pop()
+                if mutation in PLANES:
+                    start, stop = PLANES[mutation]
+                    frames[4][start:stop] = SOURCE[4][start:stop]
+                if mutation in ('colour-first-part', 'colour-sample'):
+                    frames[1 if mutation == 'colour-first-part' else 5][7] += 1
+            return b''.join(frames)
+
         with patch.object(gate, 'run', side_effect=run), patch.object(gate, 'probe', side_effect=probe), \
-                patch.object(gate, 'decode', return_value=b'\0' * 3456):
+                patch.object(gate, 'decode', side_effect=decode):
             records = []
             gate.cli_cases('coreav', 'ffmpeg', 'ffprobe', work, records)
         return commands, records
@@ -355,10 +391,16 @@ class CliCoverage(unittest.TestCase):
         self.assertNotIn('-an', argv)
         self.assertIn({'case': 'terminal-frame-change',
                        'result': 'failed, destination preserved, no fallback'}, records)
-        self.assertIn({'case': 'colour-change', 'result': 'one matrix and range, as the oracle writes'}, records)
+        for strict in (0, 1):
+            self.assertIn({'case': f'terminal-colour-change-{strict}',
+                           'result': 'failed, destination preserved, no fallback'}, records)
+        for name in ('oracle', 'coreav', 'strict'):
+            self.assertIn({'case': f'colour-change-{name}', 'result': 'the first colours'}, records)
         outputs = {Path(argv[-1]).name: argv for argv, _ in commands if 'ffv1' in argv}
         self.assertNotIn('--strict-safe', outputs['colour-change-coreav.mkv'])
         self.assertIn('--strict-safe', outputs['colour-change-strict.mkv'])
+        self.assertNotIn('--strict-safe', outputs['terminal-colour-change-0.mkv'])
+        self.assertIn('--strict-safe', outputs['terminal-colour-change-1.mkv'])
 
     def test_encoder_execution_fallback_and_destination_replacement_fail(self):
         for mutation in ('encoder', 'fallback', 'destination', 'late-fallback', 'late-fallback-log', 'late-destination'):
@@ -377,12 +419,33 @@ class CliCoverage(unittest.TestCase):
                 with self.assertRaises(gate.GateError):
                     self.exercise(Path(directory), mutation)
 
-    def test_midstream_colour_change_requires_the_actual_source_and_the_oracles_colours(self):
-        for mutation in ('colour-source', 'colour-geometry', 'colour-fallback', 'colour-stated', 'colour-short',
-                         'colour-first-part', 'colour-strict', 'colour-unconverted', 'colour-far'):
+    def test_midstream_colour_change_requires_the_actual_source_and_terminal_failure(self):
+        for mutation in ('colour-success', 'colour-unrelated', 'colour-terminal-source', 'colour-late-fallback',
+                         'colour-fallback-log', 'colour-destination'):
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaises(gate.GateError):
                     self.exercise(Path(directory), mutation)
+
+    def test_midstream_colour_change_requires_every_frame_and_sample_in_the_first_colours(self):
+        stated = [f'colour-stated-{field}' for field in (
+            'codec_name=h264', 'sample_aspect_ratio=1:1', 'color_range=pc', 'color_space=smpte170m',
+            'color_transfer=smpte170m', 'color_primaries=smpte170m')]
+        for mutation in (*stated, *PLANES, 'colour-source', 'colour-geometry', 'colour-repeated-source',
+                         'colour-fallback', 'colour-short', 'colour-late', 'colour-cut', 'colour-first-part',
+                         'colour-sample', 'colour-unconverted', 'colour-swapped', 'colour-repeated'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaisesRegex(gate.GateError, 'colour|fallback'):
+                    self.exercise(Path(directory), mutation)
+
+    def test_conversion_keeps_grey_and_matches_the_equations(self):
+        grey = bytes([90] * 768 + [128] * 384)
+        self.assertTrue(all(abs(a - b) < 1e-9 for a, b in zip(gate.bt709_samples(grey, 32, 24), grey)))
+        # BT.601 red at 75%: R' = 0.75, G' = B' = 0.
+        red = bytes([65] * 768 + [100] * 192 + [212] * 192)
+        y, cb, cr = (gate.bt709_samples(red, 32, 24)[index] for index in (0, 768, 960))
+        self.assertAlmostEqual(y, 16 + 219 * 0.2126 * 0.75, delta=0.8)
+        self.assertAlmostEqual(cb, 128 - 224 * 0.2126 * 0.75 / 1.8556, delta=0.8)
+        self.assertAlmostEqual(cr, 128 + 224 * 0.5 * 0.75, delta=0.8)
 
 
 if __name__ == '__main__':
