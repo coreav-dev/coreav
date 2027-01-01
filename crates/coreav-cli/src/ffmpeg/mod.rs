@@ -985,7 +985,7 @@ fn write_planned(
         let external = native.is_none();
         #[cfg(not(feature = "native-h264-encoder"))]
         let external = true;
-        if external && command.encoding.passthrough {
+        if external && command.encoding.passthrough() {
             return Err(Refusal::not_native("-g with -fps_mode passthrough").into());
         }
     }
@@ -2797,7 +2797,7 @@ fn flv_tags(
     {
         return refuse("FLV output from a source with other streams than video and audio");
     }
-    if command.encoding.passthrough || command.noautorotate {
+    if command.encoding.passthrough() || command.noautorotate {
         return refuse("FLV output with -fps_mode passthrough or -noautorotate");
     }
     match (audio, audio_encoder) {
@@ -2968,8 +2968,16 @@ fn transcode_job(
     if (command.input_until.is_some() || command.until.is_some()) && !matroska {
         return Err(Refusal::not_native("-to while encoding"));
     }
-    if command.frames.rate.is_some() && command.encoding.passthrough {
+    if command.frames.rate.is_some() && command.encoding.passthrough() {
         return Err(Refusal::not_native("-r with -fps_mode passthrough"));
+    }
+    if command.frames.rate.is_some() && command.encoding.mode == args::FrameMode::Variable {
+        return Err(Refusal::not_native(
+            "-r with -fps_mode vfr (an error in ffmpeg)",
+        ));
+    }
+    if command.encoding.exact_rate && command.encoding.mode == args::FrameMode::Variable {
+        return Err(Refusal::not_native("-fps_mode vfr with HLS"));
     }
     if command.frames.rate.is_some() && command.encoding.exact_rate && matroska {
         return Err(Refusal::not_native("-r from Matroska to HLS"));
@@ -2990,7 +2998,7 @@ fn transcode_job(
         ));
     }
     whole_chapters(std::slice::from_ref(report))?;
-    if command.encoding.passthrough && !report.chapters.is_empty() && !starts_at_zero(report) {
+    if command.encoding.passthrough() && !report.chapters.is_empty() && !starts_at_zero(report) {
         return Err(Refusal::not_native(
             "-fps_mode passthrough with chapters in an input that does not start at time 0",
         ));
@@ -3237,7 +3245,7 @@ fn limit_admission(
     if command.muxer != Muxer::Mp4 && container != Container::Matroska {
         return refuse("a seek, frame limit or time limit on an encode from MP4 to Matroska");
     }
-    if command.encoding.passthrough {
+    if command.encoding.passthrough() {
         return refuse("a seek, frame limit or time limit with -fps_mode passthrough");
     }
     if command.frames.limit == Some(0)

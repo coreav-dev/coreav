@@ -216,7 +216,7 @@ fn admit(command: &Command) -> Result<(), Refusal> {
                 rate: command.frames.rate,
                 ..FrameOptions::default()
             })
-        || command.encoding.passthrough
+        || command.encoding.passthrough()
         || command.realtime
         || !command.more_inputs.is_empty()
         || command.demuxer.is_some()

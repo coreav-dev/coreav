@@ -2024,8 +2024,14 @@ start at the video. Without `-r` such a file still starts at its sound:
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
-  next free number is left out. Only with `-r` and for HLS output is a frame
-  written again to fill numbers.
+  next free number is left out. Only with `-r`, with
+  `-fps_mode cfr` and for HLS output is a frame written again to fill numbers.
+- With `-fps_mode cfr` the first frame also fills the numbers before it, which
+  `-r` alone leaves free. `vfr` is the default of MP4, Matroska and FLV. With
+  either, every MP4 or MOV source is numbered at its listed rate, so an evenly
+  spaced one needs a clear rate too ("Uneven times" above). HLS output with `vfr` is left
+  to FFmpeg, whose playlist then states other lengths, and so is `-r` with
+  `vfr`, which FFmpeg refuses.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
@@ -2457,6 +2463,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
 | `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::rotation`) |
 | `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps, counted from the start of the file ("Passthrough", below) |
+| `-fps_mode cfr`, `vfr`, `auto` | the numbering of "Sources at FFmpeg's rate" (below): `cfr` fills gaps, `vfr` leaves them open, `auto` is the default. `cfr` also fills the time before a late first frame, after `-ss` for example, and `-r` alone does not |
 
 FFmpeg's defaults, where the command leaves them, are this pipeline's:
 CRF 23 and `medium`. Where FFmpeg's behaviour differs from this

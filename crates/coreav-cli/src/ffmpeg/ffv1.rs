@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::args::{Codec, Command, Encoding, FrameOptions, Muxer};
+use super::args::{Codec, Command, Encoding, FrameMode, FrameOptions, Muxer};
 use super::{Job, Refusal};
 use crate::ffprobe::model::Value;
 use crate::ffprobe::{Report, Stream, StreamKind};
@@ -39,7 +39,9 @@ pub(super) fn plan(
     }
     if (Encoding {
         pixel_format: None,
-        passthrough: false,
+        mode: Some(command.encoding.mode)
+            .filter(|mode| *mode != FrameMode::Passthrough)
+            .unwrap_or_default(),
         ..command.encoding.clone()
     }) != Encoding::default()
     {
@@ -132,7 +134,7 @@ pub(super) fn write(
     options.time = Some(time);
     if let Some(video) = report.streams.get(stream) {
         options.frame_rate = video.r_frame_rate();
-        if !command.encoding.passthrough {
+        if !command.encoding.passthrough() {
             options.rate = options.frame_rate;
             options.whole_frames = names_handler(video);
         }

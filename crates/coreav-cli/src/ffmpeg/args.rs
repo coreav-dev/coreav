@@ -250,15 +250,34 @@ pub struct Encoding {
     pub opus: Vec<(&'static str, String)>,
     /// A finite `-q:v` was requested, ignored only by effective libx264 encoding.
     pub video_quality: bool,
-    /// `-fps_mode` or `-vsync`: `passthrough` (or `0`).
-    pub passthrough: bool,
+    /// `-fps_mode`, or `-vsync` for [`FrameMode::Passthrough`].
+    pub mode: FrameMode,
     /// Not an option: whether the output has the source's constant rate, as
     /// FFmpeg gives HLS. FFmpeg as the encoder program then times the frames
     /// by it, and frames of a Matroska source are written again in its gaps.
     pub exact_rate: bool,
 }
 
+/// How the output's frames get their times.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameMode {
+    /// At a constant rate with `-r` and in HLS, else as `Variable`.
+    #[default]
+    Auto,
+    /// The source's times.
+    Passthrough,
+    /// A frame for every number at the rate: some dropped, some repeated.
+    Constant,
+    /// The numbers nearest the source's times, with gaps.
+    Variable,
+}
+
 impl Encoding {
+    /// Whether the frames keep the source's times.
+    pub fn passthrough(&self) -> bool {
+        self.mode == FrameMode::Passthrough
+    }
+
     /// Whether `-g`, `-profile:v` or `-level` is given.
     pub fn constrains(&self) -> bool {
         [&self.gop, &self.profile, &self.level]
@@ -1567,14 +1586,20 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                 encoding.audio_quality = value;
             }
             "-fps_mode" | "-vsync" => {
-                if !matches!(text, "passthrough") && !(option == "-vsync" && text == "0") {
-                    return Err(not_native(
-                        option,
-                        Some(text),
-                        "of the frame-rate modes only passthrough is native",
-                    ));
-                }
-                encoding.passthrough = true;
+                encoding.mode = match (option, text) {
+                    (_, "passthrough") | ("-vsync", "0") => FrameMode::Passthrough,
+                    ("-fps_mode", "cfr") => FrameMode::Constant,
+                    ("-fps_mode", "vfr") => FrameMode::Variable,
+                    ("-fps_mode", "auto") => FrameMode::Auto,
+                    _ => {
+                        return Err(not_native(
+                            option,
+                            Some(text),
+                            "of the frame-rate modes only passthrough, and cfr, vfr and auto \
+                             with -fps_mode, are native",
+                        ));
+                    }
+                };
             }
             _ => {}
         }
@@ -2991,8 +3016,8 @@ mod tests {
             named("-crf", None)
         );
         assert_eq!(
-            option("-i in.mp4 -c:v libx264 -fps_mode cfr out.mp4"),
-            named("-fps_mode", Some("cfr"))
+            option("-i in.mp4 -c:v libx264 -fps_mode drop out.mp4"),
+            named("-fps_mode", Some("drop"))
         );
         assert_eq!(
             option("-f concat -safe auto -i list.txt -c copy out.mp4"),
@@ -3108,7 +3133,7 @@ mod tests {
                 filter: text("scale=-2:360"),
                 size: text("640x360"),
                 pixel_format: text("yuv420p"),
-                passthrough: true,
+                mode: FrameMode::Passthrough,
                 exact_rate: false,
                 audio_bitrate: None,
                 audio_quality: None,

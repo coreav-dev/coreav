@@ -19,7 +19,7 @@ use coreav_transcode::mp3;
 use coreav_transcode::{PixelFormat, Rotation};
 use coreav_worker::opus::{MIN_BITRATE, SAMPLE_RATES, max_bitrate};
 
-use super::args::{AudioEncoder, Codec, Command, Encoding, whole_micros};
+use super::args::{AudioEncoder, Codec, Command, Encoding, FrameMode, whole_micros};
 use super::{NotNative, Refusal, Stop, TranscodeJob};
 use crate::error::Failure;
 use crate::fallback::Reason;
@@ -318,7 +318,7 @@ pub fn request(
         filter,
         size,
         pixel_format,
-        passthrough: _,
+        mode: _,
         exact_rate,
         audio_bitrate,
         audio_quality,
@@ -864,7 +864,7 @@ pub(super) fn check_source(
         &ThumbnailOptions::at(Rational::from_int(0)),
     ) else {
         let start = report.streams.get(video).and_then(Stream::start_pts);
-        if !command.encoding.passthrough && start.is_some_and(|start| start != 0) {
+        if !command.encoding.passthrough() && start.is_some_and(|start| start != 0) {
             return Err(Refusal::not_native(
                 "a video that does not start at time 0 and whose frames cannot be read, \
                  without -fps_mode passthrough",
@@ -907,7 +907,7 @@ pub(super) fn check_source(
         }
     }
     if reordered
-        && !command.encoding.passthrough
+        && !command.encoding.passthrough()
         && stream.packets.iter().all(|p| p.dts == Some(p.pts))
     {
         return Err(Refusal::not_native(
@@ -932,7 +932,10 @@ pub(super) fn check_source(
         late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
-    if !matroska && command.frames.rate.is_none() && even() {
+    let given = command.frames.rate.is_some();
+    let mode = command.encoding.mode;
+    let chosen = matches!(mode, FrameMode::Constant | FrameMode::Variable);
+    if !matroska && !given && !chosen && even() {
         return Ok(checked(None));
     }
     let numbered = super::frames::numbered(command, report, &stream);
@@ -963,7 +966,6 @@ pub(super) fn check_source(
             .into());
         }
         let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
-        let given = command.frames.rate.is_some();
         let clear = matroska
             || if given {
                 even() || crate::ffprobe::is_fragmented(&mut file).is_ok_and(|is| !is)
@@ -978,14 +980,14 @@ pub(super) fn check_source(
             )
             .into());
         }
-        if given
+        if (given || chosen)
             && !matroska
             && start
                 .is_some_and(|start| super::input_start(report).checked_lt(start).unwrap_or(true))
             && crate::ffprobe::sound_is_read_late(&mut file, video).unwrap_or(true)
         {
             return Err(Refusal::not_native(
-                "-r on a video that starts later than sound without an edit list, \
+                "-fps_mode cfr or vfr, or -r on a video that starts later than sound without an edit list, \
                  beside a long pause (ffmpeg takes another start)",
             )
             .into());
@@ -1007,9 +1009,9 @@ pub(super) fn check_source(
         }
         return Ok(checked(Some(numbered.clone())));
     }
-    if command.frames.rate.is_some() {
+    if given || chosen {
         return Err(Refusal::not_native(
-            "-r on a video whose frames ffmpeg may place at other times, \
+            "-fps_mode cfr or vfr, or -r on a video whose frames ffmpeg may place at other times, \
              or whose gaps it would fill with very many frames",
         )
         .into());
@@ -1026,7 +1028,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    if !command.encoding.passthrough && late.is_some_and(|start| start != 0) {
+    if !command.encoding.passthrough() && late.is_some_and(|start| start != 0) {
         return Err(Refusal::not_native(
             "a video of unknown rate that does not start at time 0, without -fps_mode passthrough",
         )
@@ -1038,7 +1040,7 @@ pub(super) fn check_source(
         .filter(|p| p.presented)
         .map(|p| p.pts)
         .collect();
-    if !command.encoding.passthrough && !evenly_spaced(presented) {
+    if !command.encoding.passthrough() && !evenly_spaced(presented) {
         return Err(Refusal::not_native(
             "a source whose frames are not evenly spaced, without -fps_mode passthrough \
              (ffmpeg would move them to times that are not known here)",
@@ -1157,7 +1159,7 @@ pub(super) fn write_inner(
             .map(|plan| super::raw_audio::spool(command, plan, &path))
             .transpose()?,
         origin_us: match numbered {
-            None if command.encoding.passthrough => super::late_start(report),
+            None if command.encoding.passthrough() => super::late_start(report),
             _ => 0,
         },
         audio_start: audio

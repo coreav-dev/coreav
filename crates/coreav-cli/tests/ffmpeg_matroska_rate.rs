@@ -656,6 +656,76 @@ fn a_given_rate_that_cannot_be_kept_goes_to_ffmpeg() {
     refused(dir, "parts.mp4", &["-r", "25", "-an"], "out.mp4");
 }
 
+/// `cfr` fills the gaps and the time before a late first frame, and `vfr` leaves
+/// both. Evenly spaced frames also get the listed rate then.
+#[test]
+fn a_named_frame_mode_places_frames_as_ffmpeg_does() {
+    let fixture = Fixture::new("named-mode");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let paused = "N*3000+gte(N\\,20)*130000";
+    retimed(dir, "even.mp4", paused, "", "paused.mp4");
+    ffmpeg(&["-i", "paused.mp4", "-c", "copy", "paused.mkv"], dir);
+    for (file, kinds) in [
+        ("even.mp4", &["mp4", "mkv", "flv", "m3u8"][..]),
+        ("paused.mp4", &["mp4", "mkv", "flv", "m3u8"]),
+        ("paused.mkv", &["mp4", "mkv", "m3u8"]),
+    ] {
+        for kind in kinds {
+            compare_in(dir, &[], file, &["-fps_mode", "cfr", "-an"], kind);
+            if *kind != "m3u8" {
+                compare_in(dir, &[], file, &["-fps_mode", "vfr", "-an"], kind);
+            }
+        }
+    }
+    compare(dir, &[], "paused.mp4", &["-fps_mode", "auto", "-an"]);
+    // Without another stream the late first frame could start the output.
+    ffmpeg(&["-i", "even.mp4", "-an", "-c", "copy", "alone.mp4"], dir);
+    for mode in ["cfr", "vfr"] {
+        let input = ["-ss", "0.35"];
+        compare_in(dir, &input, "alone.mp4", &["-fps_mode", mode], "mp4");
+    }
+    let rate = ["-r", "25", "-fps_mode", "cfr", "-an"];
+    compare(dir, &[], "paused.mp4", &rate);
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["-ss", "0.35"], &[]),
+        // The first frame comes after the pause.
+        (&["-ss", "0.7"], &[]),
+        (&[], &["-ss", "0.7"]),
+        (&[], &["-t", "0.7"]),
+        (&["-ss", "0.35", "-t", "0.5"], &[]),
+        (&[], &["-frames:v", "10"]),
+    ];
+    for (input, output) in cases {
+        for mode in ["cfr", "vfr"] {
+            let options = [*output, &["-fps_mode", mode, "-an"]].concat();
+            for file in ["even.mp4", "paused.mp4"] {
+                compare_in(dir, input, file, &options, "mp4");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
+    let fixture = Fixture::new("mode-refused");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    retimed(
+        dir,
+        "even.mp4",
+        "N*3000+mod(N*7919\\,1400)",
+        "",
+        "unclear.mp4",
+    );
+    for mode in ["cfr", "vfr"] {
+        refused(dir, "unclear.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    refused(dir, "even.mp4", &["-fps_mode", "vfr", "-an"], "out.m3u8");
+    let both = ["-r", "25", "-fps_mode", "vfr", "-an"];
+    refused(dir, "even.mp4", &both, "out.mp4");
+}
+
 /// The rate that `coreav ffprobe` lists, which has to be that of FFmpeg's.
 fn listed_alike(dir: &Path, file: &str) -> String {
     let shown = ["-v", "error", "-select_streams", "v", "-show_entries"];
