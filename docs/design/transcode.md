@@ -2455,12 +2455,20 @@ output, before the encoder starts:
   no standard rate (`pauses_leave_rate`): FFmpeg seems to stop reading for the
   rate about 5 seconds after the third packet. The packets that the rate is then
   taken from may reach 1.8 seconds past the third, or 3.2 where the clock is
-  listed, and one to three fewer must give the same rate. Where the average is
-  taken and two packets at the usual distance would share a frame, no standard
-  rate may fit the first eight or more of them either. Of 9,981 made files that
-  pass all this, 12 differ from FFmpeg's output: 9 in frame times, by up to 44
-  ms, and 3 keep more frames (in the worst, 900 where FFmpeg keeps 346). The
-  limits leave every recording that matches FFmpeg on this path.
+  listed, and one to three fewer must give the same rate. An encode takes the
+  average where no standard rate fits, or only one above 210. If two packets
+  at the usual distance would then share a frame, no slower standard rate may
+  fit the first eight or more packets, also where the first 99 fit one above
+  210. That does not count where no two of the first 99 frames are shown more
+  than 1/20 second apart, because FFmpeg has then read all 99: a phone's slow
+  motion is at 30 frames a second in one part and 240 in the next. Decode
+  times do not decide that, as reordering can move them farther apart. Of
+  32,680 made files with pauses that pass all this, 64 differ from FFmpeg's
+  output: 55 in frame times, by up to 50 ms, 8 keep more frames (in the worst,
+  100 where FFmpeg keeps 32) and one keeps 196 where FFmpeg keeps 199. Of
+  5,588 made slow-motion files, 50 differ: 19 in frame times, 23 keep more
+  frames, and 8 at a clock of 600 keep up to 5% fewer. The limits leave every
+  recording that matches FFmpeg on this path.
   This also refuses some sources whose rate is right. A rate that is far off
   can stay the same through all of that. So a source is also refused where
   fewer than a fifth of its frames would have a number of their own, or where

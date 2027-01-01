@@ -464,9 +464,11 @@ pub(super) fn rate_is_clear<S: Source>(
     };
     let mut budget = Budget::new(&limits);
     let packets = movie.packets(track.index, &mut *source, &limits, &mut budget);
-    let times: Vec<i64> = (packets.map_err(Failure::library)?.map_while(Result::ok))
-        .map(|packet| packet.dts)
-        .collect();
+    let (times, mut shown): (Vec<i64>, Vec<i64>) =
+        (packets.map_err(Failure::library)?.map_while(Result::ok))
+            .map(|packet| (packet.dts, packet.cts))
+            .unzip();
+    shown.sort_unstable();
     let more = times.get(..before.len() + MORE).unwrap_or(&times);
     let fewer = before.get(..before.len().saturating_sub(MORE));
     let usual = Listing::new(&before);
@@ -475,7 +477,7 @@ pub(super) fn rate_is_clear<S: Source>(
     // FFmpeg lists the timescale for some videos whose common step gives this.
     let average = super::parse_rate(&video_rates(&movie, track, &head, &info, None).1);
     if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds)
-        || !pauses_leave_rate(&times, track.timescale, average, usual)
+        || !pauses_leave_rate(&times, &shown, track.timescale, average, usual)
     {
         return Ok(false);
     }
@@ -512,19 +514,26 @@ pub(super) fn rate_is_clear<S: Source>(
 /// rate. The limits are chosen from recordings that match FFmpeg, whose packets
 /// reach 1.35 and 3.12 seconds.
 ///
-/// Where they fit none, an encode takes an `average` below 70 frames a second
-/// ([`super::Stream::decoded_rate`]). Pauses can pull that so low that packets at
-/// the usual distance share a frame. No standard rate may then fit the first
-/// eight or more packets either: FFmpeg could have stopped there. In the two
-/// recordings with such an average none fits more than six.
+/// Where they fit none, or one above [`super::FASTEST_LISTED`], an encode takes an
+/// `average` below 70 frames a second ([`super::Stream::decoded_rate`]). Pauses
+/// can pull that so low that packets at the usual distance share a frame. No
+/// slower standard rate may then fit the first eight or more packets: FFmpeg
+/// could have stopped there and would encode at that rate. In the two recordings
+/// with such an average none fits more than six. Packets without a pause between
+/// the frames they show, at the times `shown` in order, are all read: a change to
+/// or from slow motion is not one, nor is a decode time moved by reordering.
 #[cfg(feature = "transcode")]
 fn pauses_leave_rate(
     times: &[i64],
+    shown: &[i64],
     timescale: u32,
     average: Option<(u64, u64)>,
     listing: Listing<'_>,
 ) -> bool {
     const FEWEST: usize = 8;
+    // A pause is longer than one part in this many of a second: 99 frames that far
+    // apart reach 4.9 seconds.
+    const PAUSE: i128 = 20;
     let tb = (1, i64::from(timescale.max(1)));
     let slowest = listing.slowest.first().copied().unwrap_or(0.0);
     let found = |times: &[i64]| {
@@ -536,8 +545,37 @@ fn pauses_leave_rate(
             super::mkv::Estimate::Base(_, _, false) => None,
         }
     };
-    if found(times.get(..RATE_TIMES.end).unwrap_or(times)).is_some() {
-        return true;
+    let encoded = |(frames, seconds)| frames <= super::FASTEST_LISTED * seconds;
+    let merged = || {
+        let mut gaps: Vec<_> = times
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => b.checked_sub(*a),
+                _ => None,
+            })
+            .collect();
+        gaps.sort_unstable();
+        let gap = gaps.get(gaps.len() / 2).map_or(0, |gap| i128::from(*gap));
+        average.is_some_and(|(frames, seconds)| {
+            let (frames, seconds) = (i128::from(frames), i128::from(seconds));
+            frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
+        })
+    };
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let shown = shown.get(..RATE_TIMES.end).unwrap_or(shown);
+    let paused = shown.windows(2).any(|w| match w {
+        [a, b] => i128::from(b.saturating_sub(*a)) * PAUSE > i128::from(tb.1),
+        _ => false,
+    });
+    // Whether an encode at the `rate` of `read` keeps the frames apart, or FFmpeg
+    // could not have found a slower one with fewer packets.
+    let apart = |rate: Option<_>, read: &[i64]| {
+        let slower = |count| (read.get(..count).and_then(found)).is_some_and(encoded);
+        rate.is_some_and(encoded) || !merged() || !paused || !(FEWEST..read.len()).any(slower)
+    };
+    let rate = found(all);
+    if rate.is_some() {
+        return apart(rate, all);
     }
     let usual = times
         .get(..super::mkv::rate_window(times, tb))
@@ -557,20 +595,7 @@ fn pauses_leave_rate(
     {
         return false;
     }
-    let mut gaps: Vec<_> = times
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, b] => b.checked_sub(*a),
-            _ => None,
-        })
-        .collect();
-    gaps.sort_unstable();
-    let gap = gaps.get(gaps.len() / 2).map_or(0, |gap| i128::from(*gap));
-    let merged = average.is_some_and(|(frames, seconds)| {
-        let (frames, seconds) = (i128::from(frames), i128::from(seconds));
-        frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
-    });
-    rate.is_some() || !merged || (FEWEST..usual.len()).all(same)
+    apart(rate, usual)
 }
 
 /// Probes `source` as ISO base media.
@@ -6198,7 +6223,7 @@ mod tests {
             (0..120).map(time).collect()
         };
         let clear = |times: &[i64], average| {
-            pauses_leave_rate(times, 90_000, Some((average, 1)), Listing::new(&[]))
+            pauses_leave_rate(times, times, 90_000, Some((average, 1)), Listing::new(&[]))
         };
         let judge = |close, pause, average| clear(&times(close, pause), average);
         assert!(judge(21, 110, 30), "a standard rate, 1.7 seconds read");
@@ -6215,6 +6240,30 @@ mod tests {
         let mut later = times(10, 0);
         later.extend((120..400).map(|i| i * 9000));
         assert!(clear(&later, 10), "most frames are farther apart");
+
+        // These fit 240 a second, and the first ones 60.
+        let fast = |i: i64| i * 1500 + (i + 20) / 34 * 70_852 + i * 7919 % 100;
+        let fast: Vec<_> = (0..120).map(fast).collect();
+        assert!(!clear(&fast, 10), "the average merges frames");
+        assert!(clear(&fast, 30), "it keeps them apart");
+        let faster = |at: i64, pause: i64| -> Vec<i64> {
+            let time = |i: i64| i.min(12) * 375 + i * 375 + i / at * (pause - 375) + i % 2;
+            (0..120).map(time).collect()
+        };
+        assert!(!clear(&faster(60, 4502), 69), "the first fit 120");
+        assert!(clear(&faster(60, 4502), 70), "the listed rate is encoded");
+        assert!(clear(&faster(60, 4501), 69), "no pause, as in slow motion");
+        assert!(clear(&faster(100, 90_000), 69), "a pause after the rate");
+        let shown = |shown: &[i64]| {
+            let (times, average) = (faster(60, 4502), Some((69, 1)));
+            pauses_leave_rate(&times, shown, 90_000, average, Listing::new(&[]))
+        };
+        assert!(shown(&faster(60, 4501)), "only the decode times have one");
+        assert!(!shown(&faster(60, 4502)), "the frames shown have one");
+        let grid: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 4 * 375).collect();
+        assert!(clear(&grid, 10), "no slower rate fits");
+        let sixty: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 100).collect();
+        assert!(clear(&sixty, 10), "a listed rate of 60 is encoded");
     }
 
     #[cfg(feature = "transcode")]

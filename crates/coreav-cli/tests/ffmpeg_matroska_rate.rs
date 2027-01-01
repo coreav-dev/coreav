@@ -629,6 +629,91 @@ fn uneven_mp4_frames_with_several_pauses_go_to_ffmpeg() {
     }
 }
 
+/// The first 99 packets of this fit 240 frames a second, and FFmpeg still finds
+/// 60. At 240 an encode takes the average rate, which keeps 25 of the 90 frames.
+#[test]
+fn uneven_mp4_frames_of_a_slower_rate_at_the_start_go_to_ffmpeg() {
+    const TIMES: [u32; 90] = [
+        1, 513, 1028, 1285, 1538, 2308, 2564, 3332, 3588, 3840, 4100, 4353, 4609, 4866, 5123, 5379,
+        5635, 5891, 6658, 6914, 7171, 7425, 46538, 46793, 47048, 47816, 48072, 48329, 48838, 49354,
+        49866, 50374, 51144, 51911, 52425, 52678, 52935, 53450, 54214, 54471, 54729, 54985, 55238,
+        55496, 56009, 56265, 56521, 56777, 57034, 57287, 57543, 103456, 103710, 103966, 104221,
+        104734, 141699, 141955, 142214, 142722, 142982, 143237, 143492, 144003, 144262, 144515,
+        144773, 145283, 145541, 146310, 146566, 147078, 147333, 147589, 148102, 148357, 148610,
+        149381, 149895, 150660, 150918, 151171, 151683, 152196, 152450, 152710, 152966, 153220,
+        153990, 154244,
+    ];
+    fn time(first: usize, times: &[u32]) -> String {
+        if let [time] = times {
+            return time.to_string();
+        }
+        let (before, after) = times.split_at(times.len() / 2);
+        let middle = first + before.len();
+        let (before, after) = (time(first, before), time(middle, after));
+        format!("if(lt(N\\,{middle})\\,{before}\\,{after})")
+    }
+    let fixture = Fixture::new("mp4-slower-start");
+    let dir = &fixture.0;
+    let frames = format!("settb=1/15360,setpts={}", time(0, &TIMES));
+    let video = ["-f", "lavfi", "-i", "testsrc2=size=64x48:rate=60"];
+    let times = [
+        "-vf",
+        &frames,
+        "-frames:v",
+        "90",
+        "-fps_mode",
+        "passthrough",
+    ];
+    let coded = ["-enc_time_base", "1/15360", "-c:v", "libx264", "-bf", "2"];
+    let clock = ["-video_track_timescale", "15360", "fast.mp4"];
+    ffmpeg(&[&video[..], &times, &coded, &clock].concat(), dir);
+    for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+        refused(dir, "fast.mp4", &["-an"], output);
+    }
+}
+
+/// A phone writes slow motion at 240 frames a second between parts at 30. That
+/// lists 240, and FFmpeg encodes at the average rate. Apple's encoder moves
+/// decode times of reordered frames up to 1/15 second apart.
+#[test]
+fn uneven_mp4_frames_of_slow_motion_match_ffmpeg() {
+    let fixture = Fixture::new("mp4-slow-motion");
+    let dir = &fixture.0;
+    for (file, times) in [
+        ("end.mov", "375*N+2625*min(N\\,90)"),
+        ("middle.mp4", "375*N+2625*(min(N\\,40)+max(N-180\\,0))"),
+    ] {
+        let times = format!("settb=1/90000,setpts={times}");
+        let passed = ["-vf", &times, "-fps_mode", "passthrough", "-bf", "2"];
+        let clock = ["-enc_time_base", "1/90000", "-video_track_timescale"];
+        source(
+            dir,
+            file,
+            "240",
+            216,
+            &[],
+            &[&passed[..], &clock, &["90000"]].concat(),
+        );
+        assert_eq!(listed_alike(dir, file), "240/1");
+        compare_mp4(dir, file);
+    }
+    let moved = "setts=pts=PTS:dts='DTS-eq(mod(N\\,4)\\,3)*lt(N\\,90)*2999'";
+    let copy = ["-i", "end.mov", "-c", "copy", "-bsf:v", moved];
+    let clock = ["-video_track_timescale", "90000", "moved.mov"];
+    ffmpeg(&[&copy[..], &clock].concat(), dir);
+    let shown = ["-select_streams", "v", "-show_entries", "packet=dts"];
+    let times = probe(
+        dir,
+        &[&shown[..], &["-of", "csv=p=0", "moved.mov"]].concat(),
+    );
+    let times: Vec<i64> = (times.lines())
+        .map(|l| l.trim_matches(',').parse().unwrap())
+        .collect();
+    assert!(times.windows(2).take(90).any(|w| w[1] - w[0] > 4500));
+    assert_eq!(listed_alike(dir, "moved.mov"), "240/1");
+    compare_mp4(dir, "moved.mov");
+}
+
 /// No rule that is known gives FFmpeg's rate for every fragmented video.
 #[test]
 fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {
