@@ -144,6 +144,9 @@ pub struct Request {
     /// The source's time at which the output starts where the frames keep
     /// their own times, in whole microseconds; only `coreav ffmpeg` asks.
     pub origin_us: i64,
+    /// Where encoded audio that starts late starts, instead of silence up to
+    /// it; only `coreav ffmpeg` asks.
+    pub audio_start: Option<std::time::Duration>,
     /// Optional metadata bitrate for MP4-sourced copied AAC, MP3 and Opus.
     /// `None` preserves metadata rather than normalizing from the source clock.
     pub copied_audio_bit_rate: Option<coreav_isobmff_write::CopiedAudioBitRate>,
@@ -297,6 +300,7 @@ pub fn run<S: Source>(
         numbered: request.numbered.clone(),
         first_decoded: request.first_decoded,
         origin_us: request.origin_us,
+        audio_start: request.audio_start,
         copied_audio_bit_rate: request.copied_audio_bit_rate,
         encoder: request.encoder.choice(),
         x264: request.x264.clone(),

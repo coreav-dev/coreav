@@ -216,6 +216,16 @@ pub enum AudioPlacement {
     /// several and the media edits after them present none of the first
     /// packets, or one of them in part.
     At(Duration),
+    /// As [`Self::At`], but as [`Self::Source`] where the source presents
+    /// nothing after its leading empty edits. An empty edit behind a media
+    /// edit counts as something: the encoder has its silence before the end
+    /// of the source shows that there is no media.
+    Late {
+        /// The time they start at.
+        start: Duration,
+        /// As in [`Self::Source`].
+        origin_ns: u64,
+    },
     /// This part of them, from the output's start. A stream that does not
     /// start where the presentation does is refused.
     Range(AudioRange),
@@ -355,7 +365,7 @@ pub struct EncodedAudio {
     /// sample comes on top.
     pub(crate) start: u64,
     /// Samples of silence the decoder wrote for leading empty edits.
-    leading_silence: u64,
+    pub(crate) leading_silence: u64,
     /// [`coreav_audio::Summary::uneven_times`].
     uneven_times: bool,
     /// The packets, back to back in `spool`. Each lasts to the start of the
@@ -981,7 +991,7 @@ fn encode_after<S: Source>(
     };
     let range = match placement {
         AudioPlacement::Range(range) => Some(range),
-        AudioPlacement::Source { .. } | AudioPlacement::At(_) => None,
+        _ => None,
     };
     let mut encoded = encode_with(
         |requested, feed| {
@@ -1003,9 +1013,13 @@ fn encode_after<S: Source>(
                     Encode::Aac(..) | Encode::Mp3(..) => None,
                 },
                 unscaled_mix: matches!(encode, Encode::Opus(s) if !s.options.sixteen_bit),
-                skip_leading_silence: matches!(placement, AudioPlacement::At(_)),
+                skip_leading_silence: matches!(
+                    placement,
+                    AudioPlacement::At(_) | AudioPlacement::Late { .. }
+                ),
                 origin_ns: match placement {
-                    AudioPlacement::Source { origin_ns } => origin_ns,
+                    AudioPlacement::Source { origin_ns }
+                    | AudioPlacement::Late { origin_ns, .. } => origin_ns,
                     AudioPlacement::At(_) | AudioPlacement::Range(_) => 0,
                 },
                 trim_last_packet: true,
@@ -1023,7 +1037,7 @@ fn encode_after<S: Source>(
                     .map_err(audio_error)?;
                 if summary.samples > 0 {
                     let start = match placement {
-                        AudioPlacement::At(start) => {
+                        AudioPlacement::At(start) | AudioPlacement::Late { start, .. } => {
                             u64::try_from(start.as_nanos()).map_err(|_| {
                                 Error::Unsupported("an audio start past 2^64 ns".into())
                             })?
@@ -1034,7 +1048,7 @@ fn encode_after<S: Source>(
                 }
                 // Audio that presents nothing after its delay has only the
                 // delay's silence to encode.
-                if options.skip_leading_silence
+                if matches!(placement, AudioPlacement::At(_))
                     && starts_late(&mut source, summary.stream_index, limits)
                 {
                     return Err(Error::Unsupported(

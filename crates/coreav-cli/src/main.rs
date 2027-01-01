@@ -1256,6 +1256,7 @@ fn run_transcode(
         numbered: None,
         first_decoded: 0,
         origin_us: 0,
+        audio_start: None,
         copied_audio_bit_rate: None,
         #[cfg(feature = "input-capture")]
         input_capture: None,

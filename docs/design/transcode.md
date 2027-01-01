@@ -1074,6 +1074,18 @@ Several empty edits are the exception when the edits after them present none
 of the first 64 packets, or begin inside one: their silence is the whole
 output.
 
+Audio encoded beside encoded video from an MP4 or MOV source starts late in
+the same way, in MP4, Matroska, HLS and FLV (`TranscodeOptions::audio_start`):
+the output has FFmpeg's packets at FFmpeg's times, and none for the time
+before them. The silence cost 23 packets for half a second, and 168,749 for an
+hour. `ffprobe` shows two differences from FFmpeg's file, as for audio alone.
+The start in MP4 is later by the encoder's delay. The length follows from it,
+and in Matroska and FLV it is where the audio's presentation ends, not its
+last packet. Where the edits after the delay present nothing, the silence is
+still encoded beside video, except in FLV and as MP3. So is the delay of a
+source whose start `ffprobe` does not state. `coreav transcode` keeps the
+silence.
+
 Commands selecting other streams beside the encoded audio, multiple audio
 streams, video encoder settings, trim options or source dispositions
 are refused before encoding, and so are
@@ -1634,9 +1646,10 @@ sample rate, and the last one ends with the presentation when it is only
 partly presented. The edit starts at media time 1,105, the encoder's and
 the decoder's delay, and presents the N samples encoded. Without video,
 audio that starts late keeps its distance as in the other MP4 outputs
-("Audio-only output"). Beside encoded video, an audio stream that does not
-start at time 0 is refused, and so are copied audio, `-frames:v` and
-Matroska output; `-ss` and `-t` are in "Seeks and output limits".
+("Audio-only output"), and beside encoded video too. There, audio that starts
+before time 0 is refused, and so are audio that presents nothing after its
+delay, copied audio, `-frames:v` and Matroska output; `-ss` and `-t` are in
+"Seeks and output limits".
 
 **Known deviation: every MP3 frame is a sync sample.** The track has no
 `stss`, so each frame is marked as one (ISO/IEC 14496-12 8.6.2), and no
@@ -2526,12 +2539,11 @@ output, before the encoder starts:
   it only where it starts less than a second before the audio and video. A
   file whose streams all start at 0.7 s gives an output that starts at 0, and a video
   that starts after its sound stays that much later. Copied and encoded
-  sound moves with the video. The silence that is encoded for a leading
-  empty edit gets shorter by the start, so that what is left of it is the
-  distance to the first stream. FFmpeg also moves each frame to the nearest
-  place at the stream's `r_frame_rate`, where two can share a time; this
-  pipeline keeps the distances between the frames, so that the first frame
-  can be off FFmpeg's by up to half a frame. Two kinds of source keep
+  sound moves with the video. Encoded sound that starts late keeps the rest of
+  its delay, the distance to the first stream ("Audio-only output"). FFmpeg
+  also moves each frame to the nearest place at the stream's `r_frame_rate`,
+  where two can share a time; this pipeline keeps the distances between the
+  frames, so that the first frame can be off FFmpeg's by up to half a frame. Two kinds of source keep
   their times: one that starts before 0, and one in fragments whose sound is
   copied to MP4, because the writer moves copied streams of unfragmented
   files only. `coreav transcode` has no start to count from and keeps the

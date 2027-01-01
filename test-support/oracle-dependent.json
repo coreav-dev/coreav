@@ -280,6 +280,7 @@
     "a_cut_counts_from_a_subtitle_or_chapter_ahead",
     "a_cut_of_a_short_file_without_a_fragment_starts_with_the_video",
     "a_cut_past_the_arithmetic_is_refused_before_it_writes",
+    "a_delay_without_audio_after_it_stays_silence",
     "a_late_copy_to_matroska_beside_several_edits_keeps_the_tags_and_chapters",
     "a_late_edit_list_with_several_edits_starts_after_its_empty_edits",
     "a_limit_before_the_input_counts_from_the_first_sample",
@@ -291,6 +292,7 @@
     "copies_from_fine_clocks_have_a_movie_clock_ffmpeg_reads",
     "encoded_audio_leaves_the_sources_gapless_item_out",
     "encoded_outputs_place_late_audio_after_the_files_start",
+    "late_audio_beside_encoded_video_starts_late",
     "lossless_outputs_have_no_silence_before_late_audio",
     "opus_without_an_edit_list_keeps_its_time",
     "passthrough_encodes_count_from_the_files_start",
@@ -380,6 +382,7 @@
   ],
   "crates/coreav-cli/tests/ffmpeg_mp3_mp4.rs": [
     "boundary_lengths_keep_whole_frames_and_the_presented_samples",
+    "late_mp3_starts_where_the_edit_list_has_it",
     "limits_at_boundary_lengths_decode_to_the_presented_samples",
     "mp3_in_mp4_matches_the_pinned_ffmpeg",
     "quality_without_mp3_audio_refuses",

@@ -567,6 +567,7 @@ pub fn request(
         numbered: None,
         first_decoded: 0,
         origin_us: 0,
+        audio_start: None,
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
             audio_bitrate
                 .as_deref()
@@ -1134,6 +1135,9 @@ pub(super) fn write_inner(
             None if command.encoding.passthrough => super::late_start(report),
             _ => 0,
         },
+        audio_start: audio
+            .filter(|_| job.audio_encoder.is_some())
+            .and_then(|audio| super::delay(report, audio)),
         numbered,
         first_decoded,
         ..request

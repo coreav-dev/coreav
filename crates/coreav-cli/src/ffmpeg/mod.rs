@@ -2802,8 +2802,8 @@ fn flv_tags(
     match (audio, audio_encoder) {
         ([], None) => {}
         ([(_, stream)], Some(args::AudioEncoder::Aac)) => {
-            if int(stream, "start_pts") != 0 {
-                return refuse("FLV output with audio that does not start at time 0");
+            if int(stream, "start_pts") < 0 {
+                return refuse("FLV output with audio that starts before time 0");
             }
             if !(1..=2).contains(&int(stream, "channels")) {
                 return refuse("FLV output with more than two audio channels");
@@ -3038,9 +3038,9 @@ fn transcode_job(
             )?;
             if *encoder == args::AudioEncoder::Libmp3lame {
                 mp3_in_mp4(stream)?;
-                if int(stream, "start_pts") != 0 {
+                if int(stream, "start_pts") < 0 {
                     return Err(Refusal::not_native(
-                        "MP3 encoding of an audio stream that does not start at time 0",
+                        "MP3 encoding of an audio stream that starts before time 0",
                     ));
                 }
             }
