@@ -211,7 +211,11 @@ fn admit(command: &Command) -> Result<(), Refusal> {
         command.until,
     ];
     if trims.iter().any(Option::is_some)
-        || command.frames != FrameOptions::default()
+        || command.frames
+            != (FrameOptions {
+                rate: command.frames.rate,
+                ..FrameOptions::default()
+            })
         || command.encoding.passthrough
         || command.realtime
         || !command.more_inputs.is_empty()

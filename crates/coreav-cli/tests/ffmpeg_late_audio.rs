@@ -986,6 +986,68 @@ fn a_delay_without_audio_after_it_stays_silence() {
     }
 }
 
+/// Where such edits fall into gaps between packets, the gaps do not move the
+/// silence.
+#[test]
+fn silence_of_edits_in_gaps_starts_with_the_file() {
+    let fixture = fixture("gaps");
+    let dir = &fixture.0;
+    let gap = "setts=ts=if(gte(N\\,47)\\,TS+48000\\,TS)";
+    let aac = ["-i", "both.mp4", "-c:v", "copy", "-c:a", "aac", "aac.mp4"];
+    ffmpeg(dir, &aac);
+    let copy = ["-i", "aac.mp4", "-c", "copy", "-bsf:a", gap, "gap.mp4"];
+    ffmpeg(dir, &copy);
+    // The sound has no packets from 0.98 s to 1.98 s.
+    let edits = [(500, None), (400, Some(1.25)), (200, Some(60.0))];
+    edited(dir, "gap.mp4", 1, &edits, "in.mp4");
+    let encode = ["-i", "in.mp4", "-c:v", "libx264", "-c:a", "aac", "out.mp4"];
+    let result = native(dir, &encode);
+    assert!(result.status.success(), "{result:?}");
+    let first = packet_times(dir, "out.mp4")[0];
+    assert!(first <= 0.0, "{first}");
+}
+
+/// `FFmpeg` starts this file at its video, half a second later than `CoreAV`: the
+/// sound has no edit list, and with the long pause ten frames are enough for
+/// `FFmpeg` to stop before it reads any.
+#[test]
+fn a_given_rate_beside_sound_that_is_read_late_goes_to_ffmpeg() {
+    let fixture = fixture("read-late");
+    let dir = &fixture.0;
+    for (pause, left) in [("60", true), ("1", false)] {
+        let filter = format!("setts=ts=TS+gte(N\\,40)*{pause}/TB");
+        let copy = ["-c", "copy", "-bsf:v", &filter, "paused.mp4"];
+        let sound = ["-itsoffset", "0.4", "-i", "both.mp4"];
+        let inputs = ["-i", "both.mp4"];
+        let maps = ["-map", "0:v", "-map", "1:a"];
+        ffmpeg(dir, &[&inputs[..], &sound, &maps, &copy].concat());
+        edited(
+            dir,
+            "paused.mp4",
+            0,
+            &[(500, None), (70_000, Some(0.0))],
+            "in.mp4",
+        );
+        let mut bytes = std::fs::read(dir.join("in.mp4")).unwrap();
+        let edits = bytes.windows(4).rposition(|name| name == b"edts").unwrap();
+        bytes[edits..edits + 4].copy_from_slice(b"free");
+        std::fs::write(dir.join("in.mp4"), bytes).unwrap();
+        let encode = ["-i", "in.mp4", "-c:v", "libx264", "-r", "25", "-an"];
+        let result = native(dir, &[&encode[..], &["out.mp4"]].concat());
+        let shown = ["-show_entries", "stream=nb_frames"];
+        let ffprobe = test_oracle::require().ffprobe();
+        let count = |file| probe(&mut Command::new(ffprobe), dir, &shown, file);
+        ffmpeg(dir, &[&encode[..], &["oracle.mp4"]].concat());
+        if left {
+            assert_eq!(result.status.code(), Some(4), "{result:?}");
+            assert!(!dir.join("out.mp4").exists());
+        } else {
+            assert!(result.status.success(), "{result:?}");
+            assert_eq!(count("out.mp4"), count("oracle.mp4"));
+        }
+    }
+}
+
 /// `-fps_mode passthrough` keeps the times of the frames, counted from the
 /// start of the whole file: the same streams give the same output wherever
 /// they start.

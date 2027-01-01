@@ -196,6 +196,25 @@ pub(crate) fn listed_rate_is_clear<S: Source>(
     )
 }
 
+/// Whether an MP4 or MOV file has movie fragments or announces them.
+#[cfg(feature = "transcode")]
+pub(crate) fn is_fragmented<S: Source>(source: &mut S) -> Result<bool, Failure> {
+    iso::is_fragmented(&mut coreav_isobmff::BufferedSource::new(source))
+}
+
+/// Whether FFmpeg reads sound of an MP4 or MOV file too late to know where it
+/// starts, beside the video at `stream_index`.
+#[cfg(feature = "transcode")]
+pub(crate) fn sound_is_read_late<S: Source>(
+    source: &mut S,
+    stream_index: usize,
+) -> Result<bool, Failure> {
+    iso::sound_is_read_late(
+        &mut coreav_isobmff::BufferedSource::new(source),
+        stream_index,
+    )
+}
+
 /// One chapter.
 #[derive(Clone, Debug)]
 pub struct Chapter {

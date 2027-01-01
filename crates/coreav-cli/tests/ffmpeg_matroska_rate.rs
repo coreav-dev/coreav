@@ -567,6 +567,95 @@ fn uneven_mp4_frames_of_an_unclear_rate_go_to_ffmpeg() {
     assert!(same.status.success(), "{same:?}");
 }
 
+/// With `-r`, frames are dropped and repeated to fill every number, whatever
+/// rate the source has.
+#[test]
+fn a_given_rate_places_mp4_frames_as_ffmpeg_does() {
+    let fixture = Fixture::new("mp4-given-rate");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    // Refused without `-r`, as no rate fits clearly.
+    let unclear = "N*3000+mod(N*7919\\,1400)";
+    retimed(dir, "even.mp4", unclear, "", "unclear.mp4");
+    let paused = "N*3000+gte(N\\,20)*130000";
+    retimed(dir, "even.mp4", paused, "", "paused.mp4");
+    for file in ["even.mp4", "unclear.mp4", "paused.mp4"] {
+        for kind in ["mp4", "mkv", "m3u8", "flv"] {
+            for rate in ["12", "60"] {
+                compare_in(dir, &[], file, &["-r", rate, "-an"], kind);
+            }
+            compare_in(dir, &[], file, &["-r", "25", "-c:a", "aac"], kind);
+        }
+        compare(dir, &[], file, &["-r", "30000/1001", "-c:a", "copy"]);
+        compare(dir, &[], file, &["-r", "1/2", "-an"]);
+    }
+    // FFmpeg takes each pause for a whole number of frames and a half.
+    for ticks in ["8011060", "8014814"] {
+        let pause = format!("N*3000+gte(N\\,58)*{ticks}");
+        retimed(dir, "even.mp4", &pause, "", "long.mp4");
+        compare(dir, &[], "long.mp4", &["-r", "23.976", "-an"]);
+    }
+    // These take another rate, whose terms are smaller.
+    for rate in ["29.970001", "1000.0001", "90000.001"] {
+        let few = ["-r", rate, "-frames:v", "4", "-an"];
+        compare_in(dir, &[], "even.mp4", &few, "mp4");
+        let clock = [
+            "-show_entries",
+            "stream=time_base,r_frame_rate",
+            "-of",
+            "csv",
+        ];
+        let clock = |file| probe(dir, &[&clock[..], &[file]].concat());
+        assert_eq!(clock("native.mp4"), clock("oracle.mp4"), "{rate}");
+    }
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["-ss", "0.35"], &[]),
+        (&[], &["-ss", "0.35"]),
+        (&[], &["-t", "0.7"]),
+        (&["-ss", "0.35", "-t", "0.5"], &[]),
+        (&[], &["-frames:v", "10"]),
+    ];
+    for (input, output) in cases {
+        let options = [*output, &["-r", "25", "-an"]].concat();
+        compare_in(dir, input, "unclear.mp4", &options, "mp4");
+    }
+}
+
+#[test]
+fn a_given_rate_that_cannot_be_kept_goes_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-given-rate-refused");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 30, &[], &FINE);
+    let kept = ["-r", "25", "-fps_mode", "passthrough", "-an"];
+    refused(dir, "even.mp4", &kept, "out.mp4");
+    // MPEG-TS counts 90,000 ticks a second. Nothing is encoded before.
+    let many = ["-c:v", "libx264", "-r", "100000", "-an"];
+    let result = native(dir, &[], "even.mp4", &many, "out.m3u8");
+    assert_eq!(result.status.code(), Some(4), "{result:?}");
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(message.contains("-r on a video"), "{message}");
+    ffmpeg(&["-i", "even.mp4", "-c", "copy", "even.mkv"], dir);
+    refused(dir, "even.mkv", &["-r", "25", "-an"], "out.m3u8");
+    for copied in [&["-c", "copy"][..], &["-c:v", "copy"]] {
+        let result = native(
+            dir,
+            &[],
+            "even.mp4",
+            &[copied, &["-r", "25"]].concat(),
+            "out.mp4",
+        );
+        assert_eq!(result.status.code(), Some(4), "{copied:?}: {result:?}");
+    }
+    // More than a million repeated frames.
+    refused(dir, "even.mp4", &["-r", "2000000", "-an"], "out.mp4");
+    let jitter = "N*3000+mod(N*7919\\,900)";
+    retimed(dir, "even.mp4", jitter, "", "jitter.mp4");
+    let parts = ["-movflags", "frag_keyframe+empty_moov", "parts.mp4"];
+    let copy = ["-i", "jitter.mp4", "-c", "copy"];
+    ffmpeg(&[&copy[..], &parts].concat(), dir);
+    refused(dir, "parts.mp4", &["-r", "25", "-an"], "out.mp4");
+}
+
 /// The rate that `coreav ffprobe` lists, which has to be that of FFmpeg's.
 fn listed_alike(dir: &Path, file: &str) -> String {
     let shown = ["-v", "error", "-select_streams", "v", "-show_entries"];
