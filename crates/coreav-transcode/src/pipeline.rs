@@ -855,6 +855,12 @@ fn encode_and_mux<S: Source, W: Write>(
     let in_order = video.packets.is_sorted_by_key(|packet| packet.pts)
         && !config.is_some_and(|config| annexb::states_reordering(&config.data));
     let initial = video.opening_color(&mut source, in_order);
+    // By the container's times too.
+    let delay = match config.and_then(|config| annexb::most_reordered(&config.data)) {
+        Some(most) if !in_order => usize::try_from(most).unwrap_or(0),
+        _ => 0,
+    };
+    let given = video.first_given(&mut source, options.first_decoded, delay);
     let repeats = match &options.numbered {
         Some(_) if !matches!(mode, VideoMode::H264) => {
             return Err(unsupported("frame numbers other than for H.264 video"));
@@ -1154,16 +1160,6 @@ fn encode_and_mux<S: Source, W: Write>(
             .zip(video.stream.height)
             .filter(|&(w, h)| w > 0 && h > 0),
     );
-    let delay = if in_order {
-        0
-    } else {
-        let config = video.stream.config.as_ref();
-        let most = config.and_then(|config| annexb::most_reordered(&config.data));
-        most.and_then(|most| usize::try_from(most).ok())
-            .unwrap_or(0)
-    };
-    let start = options.first_decoded;
-    let given = video.first_given(&mut source, start, delay);
     let from = given.packet;
     let as_coded = matches!(prepared, PreparedVideo::H264 { .. })
         && video.needs_own_colors(&mut source, initial, &[from, first], true);
@@ -1228,7 +1224,7 @@ fn encode_and_mux<S: Source, W: Write>(
                     &mut source,
                     info,
                     converted,
-                    (start, given),
+                    (options.first_decoded, given),
                     initial,
                 );
                 for index in from..first {
