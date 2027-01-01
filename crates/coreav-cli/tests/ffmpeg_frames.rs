@@ -5273,29 +5273,34 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
         });
         differ_by_rounding(&raw(&ours), &theirs, 64 * 48 * 3 / 2, &label);
     }
-    // FFmpeg fails too where a later matrix has no conversion.
-    checked(
-        Command::new(f.oracle.ffmpeg())
-            .args(["-v", "error", "-y", "-i"])
-            .arg(f.dir.join("b.mkv"))
-            .args(["-c", "copy"])
-            .args(["-bsf:v", "h264_metadata=matrix_coefficients=8"])
-            .arg(f.dir.join("ycgco.mkv")),
-    );
-    let input = f.dir.join("input.mkv");
-    join_parts(&f, &["a", "ycgco"], &input);
-    let output = f.dir.join("refused.mkv");
-    let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
-        .args(["ffmpeg", "-v", "error", "-y", "-i"])
-        .arg(&input)
-        .args(["-c:v", "ffv1"])
-        .arg(&output)
-        .env_remove("COREAV_STRICT_SAFE")
-        .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
-        .output()
-        .unwrap();
-    assert_eq!(result.status.code(), Some(1));
-    assert!(!output.exists());
+    // FFmpeg fails too where a later matrix has no conversion, or its range changes.
+    for (name, range) in [("ycgco.mkv", 0), ("full.mkv", 1)] {
+        let stated = format!("matrix_coefficients=8:video_full_range_flag={range}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(f.dir.join("b.mkv"))
+                .args(["-c", "copy"])
+                .args(["-bsf:v", &format!("h264_metadata={stated}")])
+                .arg(f.dir.join(name)),
+        );
+    }
+    for parts in [["a", "ycgco"], ["ycgco", "full"], ["full", "ycgco"]] {
+        let input = f.dir.join("input.mkv");
+        join_parts(&f, &parts, &input);
+        let output = f.dir.join("refused.mkv");
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-c:v", "ffv1"])
+            .arg(&output)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{parts:?}");
+        assert!(!output.exists(), "{parts:?}");
+    }
 }
 
 /// Writes the Matroska files `parts` one after the other, as they are coded.

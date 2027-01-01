@@ -400,18 +400,20 @@ struct Alike {
 }
 
 impl Alike {
-    /// A later frame keeps the colours that it states where the first one's
-    /// matrix can't be reached from its own.
+    /// A later frame keeps the colours that it states where its matrix has no
+    /// conversion to those of the first one.
     fn take(&mut self, mut frame: Frame) -> Result<Frame, Error> {
         let (format, coded) = (frame.format(), frame.color);
         let [own, target] = self.colors.follow(&mut frame);
-        frame.color = coded;
+        let stated = std::mem::replace(&mut frame.color, coded);
         let first = *self.first.get_or_insert_with(|| self.colors.stated(coded));
+        let full = |color: ColorInfo| color.full_range == Some(true);
         let other_range = ColorInfo {
-            full_range: Some(own.full_range != Some(true)),
+            full_range: Some(!full(own)),
             ..target
         };
-        if own.matrix != target.matrix && !Picture::recolors(format, &own, &other_range) {
+        let differs = own.matrix != target.matrix || full(stated) != full(target);
+        if differs && !Picture::recolors(format, &own, &other_range) {
             return Ok(frame);
         }
         frame.color = ColorInfo {
