@@ -5270,6 +5270,8 @@ fn input_limits_count_anew_at_new_colours_whichever_decoder_runs() {
         (&["a", "b"][..], "mp4", &["-t", "1.3"][..], 20),
         (&["a", "b"], "mkv", &["-to", "1.3"], 20),
         (&["a", "b"], "mp4", &["-t", "0.7"], 7),
+        // The limit ends between the last frame of a part and the first of the next.
+        (&["a", "b", "a"], "mp4", &["-t", "0.95"], 30),
         (&["a", "b"], "mkv", &["-ss", "0.3", "-t", "0.8"], 15),
         (&["a", "b", "a"], "mp4", &["-t", "1.1"], 30),
         (&["a", "b", "a"], "mkv", &["-t", "1.1"], 30),

@@ -83,7 +83,8 @@ impl VideoStream {
         let from = times().filter(|pts| *pts >= from).min().unwrap_or(from);
         let mut end = from.saturating_add(length);
         let mut colors = StatedColors::read(self, source, false, first, given, initial);
-        let mut before = colors.tags.0;
+        let counted = |color: ColorInfo| (color.matrix, color.full_range);
+        let mut before = counted(colors.tags.0);
         let mut past = false;
         for (index, packet) in self.packets.iter().enumerate().skip(first) {
             if packet.keyframe && past {
@@ -91,7 +92,7 @@ impl VideoStream {
             }
             let (now, _) = colors.note(self, source, index);
             if packet.keyframe {
-                if now != std::mem::replace(&mut before, now) {
+                if counted(now) != std::mem::replace(&mut before, counted(now)) {
                     end = end.max(i128::from(packet.pts).saturating_add(length));
                 }
                 past = i128::from(packet.pts) >= end;
