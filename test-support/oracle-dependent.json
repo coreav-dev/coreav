@@ -811,6 +811,7 @@
     "uneven_mp4_frames_of_a_faster_clock_than_mpegts_go_to_ffmpeg",
     "uneven_mp4_frames_of_a_slower_rate_at_the_start_go_to_ffmpeg",
     "uneven_mp4_frames_of_an_unclear_rate_go_to_ffmpeg",
+    "uneven_mp4_frames_of_slow_motion_match_ffmpeg",
     "uneven_mp4_frames_take_seeks_limits_and_several_outputs",
     "uneven_mp4_frames_that_the_encoder_refuses_go_to_ffmpeg",
     "uneven_mp4_frames_with_several_pauses_go_to_ffmpeg",

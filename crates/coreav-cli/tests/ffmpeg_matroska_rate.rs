@@ -672,6 +672,32 @@ fn uneven_mp4_frames_of_a_slower_rate_at_the_start_go_to_ffmpeg() {
     }
 }
 
+/// A phone writes slow motion at 240 frames a second between parts at 30. That
+/// lists 240, and FFmpeg encodes at the average rate.
+#[test]
+fn uneven_mp4_frames_of_slow_motion_match_ffmpeg() {
+    let fixture = Fixture::new("mp4-slow-motion");
+    let dir = &fixture.0;
+    for (file, times) in [
+        ("end.mov", "375*N+2625*min(N\\,90)"),
+        ("middle.mp4", "375*N+2625*(min(N\\,40)+max(N-180\\,0))"),
+    ] {
+        let times = format!("settb=1/90000,setpts={times}");
+        let passed = ["-vf", &times, "-fps_mode", "passthrough", "-bf", "2"];
+        let clock = ["-enc_time_base", "1/90000", "-video_track_timescale"];
+        source(
+            dir,
+            file,
+            "240",
+            216,
+            &[],
+            &[&passed[..], &clock, &["90000"]].concat(),
+        );
+        assert_eq!(listed_alike(dir, file), "240/1");
+        compare_mp4(dir, file);
+    }
+}
+
 /// No rule that is known gives FFmpeg's rate for every fragmented video.
 #[test]
 fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {

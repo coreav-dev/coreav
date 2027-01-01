@@ -517,7 +517,8 @@ pub(super) fn rate_is_clear<S: Source>(
 /// can pull that so low that packets at the usual distance share a frame. No
 /// slower standard rate may then fit the first eight or more packets: FFmpeg
 /// could have stopped there and would encode at that rate. In the two recordings
-/// with such an average none fits more than six.
+/// with such an average none fits more than six. Packets without a pause between
+/// them are all read: a change to or from slow motion is not one.
 #[cfg(feature = "transcode")]
 fn pauses_leave_rate(
     times: &[i64],
@@ -526,6 +527,9 @@ fn pauses_leave_rate(
     listing: Listing<'_>,
 ) -> bool {
     const FEWEST: usize = 8;
+    // A pause is longer than one part in this many of a second: 99 packets that far apart
+    // reach 4.9 seconds.
+    const PAUSE: i128 = 20;
     let tb = (1, i64::from(timescale.max(1)));
     let slowest = listing.slowest.first().copied().unwrap_or(0.0);
     let found = |times: &[i64]| {
@@ -553,13 +557,17 @@ fn pauses_leave_rate(
             frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
         })
     };
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let paused = all.windows(2).any(|w| match w {
+        [a, b] => i128::from(b.saturating_sub(*a)) * PAUSE > i128::from(tb.1),
+        _ => false,
+    });
     // Whether an encode at the `rate` of `read` keeps the frames apart, or FFmpeg
     // could not have found a slower one with fewer packets.
     let apart = |rate: Option<_>, read: &[i64]| {
         let slower = |count| (read.get(..count).and_then(found)).is_some_and(encoded);
-        rate.is_some_and(encoded) || !merged() || !(FEWEST..read.len()).any(slower)
+        rate.is_some_and(encoded) || !merged() || !paused || !(FEWEST..read.len()).any(slower)
     };
-    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
     let rate = found(all);
     if rate.is_some() {
         return apart(rate, all);
@@ -6232,10 +6240,14 @@ mod tests {
         let fast: Vec<_> = (0..120).map(fast).collect();
         assert!(!clear(&fast, 10), "the average merges frames");
         assert!(clear(&fast, 30), "it keeps them apart");
-        let faster = |i: i64| i.min(12) * 375 + i * 375 + i * 7919 % 30;
-        let faster: Vec<_> = (0..120).map(faster).collect();
-        assert!(!clear(&faster, 69), "the first fit 120");
-        assert!(clear(&faster, 70), "the listed rate is encoded");
+        let faster = |at: i64, pause: i64| -> Vec<i64> {
+            let time = |i: i64| i.min(12) * 375 + i * 375 + i / at * (pause - 375) + i % 2;
+            (0..120).map(time).collect()
+        };
+        assert!(!clear(&faster(60, 4502), 69), "the first fit 120");
+        assert!(clear(&faster(60, 4502), 70), "the listed rate is encoded");
+        assert!(clear(&faster(60, 4501), 69), "no pause, as in slow motion");
+        assert!(clear(&faster(100, 90_000), 69), "a pause after the rate");
         let grid: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 4 * 375).collect();
         assert!(clear(&grid, 10), "no slower rate fits");
         let sixty: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 100).collect();
