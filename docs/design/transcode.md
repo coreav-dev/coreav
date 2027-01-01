@@ -2459,14 +2459,16 @@ output, before the encoder starts:
   average where no standard rate fits, or only one above 210. If two packets
   at the usual distance would then share a frame, no slower standard rate may
   fit the first eight or more packets, also where the first 99 fit one above
-  210. That does not count where no two of the first 99 packets are more than
-  1/20 second apart, because FFmpeg has then read them all: a phone's slow
-  motion is at 30 frames a second in one part and 240 in the next. Of 25,735
-  made files with pauses that pass all this, 50 differ from FFmpeg's output:
-  42 in frame times, by up to 44 ms, and 8 keep more frames (in the worst, 100
-  where FFmpeg keeps 32). Of 2,786 made slow-motion files, 30 differ: 13 in
-  frame times, 11 keep more frames, and 6 at a clock of 600 keep up to 5%
-  fewer. The limits leave every recording that matches FFmpeg on this path.
+  210. That does not count where no two of the first 99 frames are shown more
+  than 1/20 second apart, because FFmpeg has then read all 99: a phone's slow
+  motion is at 30 frames a second in one part and 240 in the next. Decode
+  times do not decide that, as reordering can move them farther apart. Of
+  32,680 made files with pauses that pass all this, 64 differ from FFmpeg's
+  output: 55 in frame times, by up to 50 ms, 8 keep more frames (in the worst,
+  100 where FFmpeg keeps 32) and one keeps 196 where FFmpeg keeps 199. Of
+  5,588 made slow-motion files, 50 differ: 19 in frame times, 23 keep more
+  frames, and 8 at a clock of 600 keep up to 5% fewer. The limits leave every
+  recording that matches FFmpeg on this path.
   This also refuses some sources whose rate is right. A rate that is far off
   can stay the same through all of that. So a source is also refused where
   fewer than a fifth of its frames would have a number of their own, or where
