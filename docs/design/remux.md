@@ -115,7 +115,7 @@ As FFmpeg does, the writer makes a new track from the times and titles instead o
 
 The clock is the one that FFmpeg gives the track: the least common multiple of the copied streams' clocks in the source, and 1,000 ticks per second where that is less or is 2^31 - 1 or more. So times round as in FFmpeg's copy, and a further copy by FFmpeg keeps its own clock. A track with another clock, such as 1,000,000, raises it, and chapters of some minutes then overflow there. Our clock is halved until the longest chapter lasts less than 2^31 ticks, because FFmpeg copies no longer sample.
 
-The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` reads at most 10,000 chapters and 4 MiB of titles from a chapter track. A copy of a longer track has no chapters, unless the source also has a Nero list. Then the track keeps the first 10,000, and chapters past 4 MiB of titles keep the title of the Nero list. A copy or cut that lacks some of them, or the end of a title, for this reason prints a warning. Where only some would be lost, a copy that selects the chapter track, has several inputs or starts late goes to FFmpeg instead, and so does an encode. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
+The track counts toward the writer's limits like any other. When it does not fit beside the copied streams, or a time does not fit its field, it is left out and the copy succeeds without it. `coreav ffprobe` reads at most 10,000 chapters and 4 MiB of titles from a chapter track. A copy of a longer track has no chapters, unless the source also has a Nero list. Then the track keeps the first 10,000, and chapters past 4 MiB of titles keep the title of the Nero list. An output that lacks some of them, or the end of a title, for this reason prints a warning, where FFmpeg would write them (`missing_chapters`): in MP4, M4A, MP3, Ogg, WebM and Matroska, copied or encoded, but not in a join, segments, HLS or MPEG-TS. The times of chapters over the limits are not kept, so a cut prints it also when none of them is in the cut. Where only some would be lost, a copy that selects the chapter track, has several inputs or starts late goes to FFmpeg instead, and so does an encode. When there is room for only one of them, the chapter track is kept and the timecode tracks are left out.
 
 The differences from FFmpeg:
 
@@ -391,7 +391,10 @@ AC-3 decoder, so these entries are in the default build.
   entry children, 48 bytes per edit list entry) is charged first and fails
   the remux when it does not fit; the optional boxes (track and movie
   `udta` and `meta`, per-sample boxes) then get what is left, and one that
-  does not fit is left out and reported as `too_large`.
+  does not fit is left out and reported as `too_large`. For a box of the movie,
+  `coreav ffmpeg` prints a warning if the source has tags of any name, also in
+  cuts and segments (`metadata_too_large` in the summaries). A command prints
+  each warning once for all its outputs, after they are in place.
 - A movie's `udta` or `meta` box over 1 MiB is read without the values of
   its cover pictures (`Covers::reduce` in `covers.rs`), which are copied
   from the source while the movie box is written. So they neither add to the

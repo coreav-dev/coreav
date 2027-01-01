@@ -619,6 +619,7 @@ pub(super) fn copy_av<S: Source, W: Write>(
         bytes_written: data_start.checked_add(data_bytes).ok_or_else(overflow)?,
         left_out: Vec::new(),
         boxes_left_out: video.description.other_boxes.clone(),
+        metadata_too_large: false,
     })
 }
 

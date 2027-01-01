@@ -120,6 +120,8 @@ pub struct IsoMeta {
     pub tags_complete: bool,
     /// A limit kept a metadata item other than a cover picture from being read.
     pub tags_unread: bool,
+    /// A tag of any name in a box of the movie was not read for a limit.
+    pub boxed_tags_unread: bool,
     /// The name of each track, also where `ffprobe` takes its UTF-8 for another
     /// encoding.
     pub track_names: Vec<Option<String>>,
@@ -380,6 +382,7 @@ pub fn read<S: Source>(movie: &Movie, source: &mut S, limits: &Limits) -> Result
         track_names,
         replaced_texts,
         tags_unread: meta.over_bound || meta.unread.iter().any(is_held_of_file),
+        boxed_tags_unread: meta.over_bound || meta.unread.iter().any(is_tag_of_movie),
         track_tags_unread: track_tags_unread(&meta),
         tags_complete: meta.complete_but_covers && names_supported && !repeated,
         long_tags_plain: has_long
@@ -979,6 +982,16 @@ fn is_held_of_file(item: &Item) -> bool {
         },
     };
     name.is_some_and(|name| coreav_isobmff_write::mp4_holds_tag(&name))
+}
+
+/// Whether `item` is a tag of any name in a box of the movie. Other user data,
+/// such as an XMP packet, is not.
+fn is_tag_of_movie(item: &Item) -> bool {
+    item.track.is_none()
+        && match &item.value {
+            ItemValue::UserData { kind, .. } => kind.0 == *b"loci" || atom(*kind).is_some(),
+            ItemValue::ListItem { .. } => true,
+        }
 }
 
 /// Whether each track has a name that was not read. MP4 output holds no other

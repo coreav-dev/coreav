@@ -624,6 +624,7 @@ pub(super) fn probe<S: Source>(
     report.tags_incomplete = !meta.tags_complete;
     report.iso_track_names.clone_from(&meta.track_names);
     report.iso_tags_unread = meta.tags_unread;
+    report.iso_boxed_tags_unread = meta.boxed_tags_unread;
     report.replaced_texts.clone_from(&meta.replaced_texts);
     report
         .iso_track_tags_unread

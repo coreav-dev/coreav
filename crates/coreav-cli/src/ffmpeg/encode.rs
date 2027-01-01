@@ -4,7 +4,6 @@
 //! options read as `ffmpeg` reads them, and the refusals where `ffmpeg`'s
 //! defaults would give another output than the pipeline's.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -1123,8 +1122,8 @@ pub(super) fn write_inner(
         if let coreav_transcode::Remuxed::OutputMatroska(written) = &summary.remux {
             command.replaced_texts.set(written.replaced_texts);
             let incomplete = job.source_tags.as_ref().is_some_and(|tags| tags.incomplete);
-            if command.warnings && (written.left_out > 0 || incomplete) {
-                let _ = writeln!(std::io::stderr(), "{}", super::LEFT_OUT);
+            if written.left_out > 0 || incomplete {
+                command.lacks.add(super::LEFT_OUT);
             }
         }
         let document = transcode::document(&summary);
@@ -1132,12 +1131,13 @@ pub(super) fn write_inner(
             coreav_transcode::Remuxed::Matroska(written) => {
                 let tags = job.source_tags.as_ref();
                 let incomplete = tags.is_some_and(|tags| tags.incomplete);
-                super::warn_of_missing_tags(command, incomplete, written.left_out_tags);
+                super::note_missing_tags(command, incomplete, written.left_out_tags);
                 command.replaced_texts.set(written.replaced_texts);
                 document
             }
             coreav_transcode::Remuxed::Mp4(written) => {
-                super::with_uncopied(document, &written.uncopied_metadata)
+                let document = super::with_uncopied(document, &written.uncopied_metadata);
+                super::with_too_large(document, written.metadata_too_large)
             }
             _ => document,
         })

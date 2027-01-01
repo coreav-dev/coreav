@@ -322,10 +322,10 @@ pub struct SourceTags {
 /// Printed when a Matroska output lacks tags or chapters of its source.
 const LEFT_OUT: &str = "coreav ffmpeg: warning: some tags or chapters are not in the output: it holds up to 16 MiB of tags and 1 MiB of chapters";
 
-/// Printed when an MP4 output lacks tags of its Matroska source for their size.
+/// Printed when an MP4 output lacks tags of its source for their size.
 const NO_TAGS: &str = "coreav ffmpeg: warning: some tags are not in the output: it holds up to 16 MiB of them, and no track names that are too long to be read back";
 
-/// Printed when a copy into MP4 or M4A has none of its source's chapters.
+/// Printed when an output has none of its source's chapters for their size.
 const NO_CHAPTERS: &str = "coreav ffmpeg: warning: the chapters are not in the output: their track has more than 10,000 chapters or 4 MiB of titles";
 
 /// Printed when it has not all of them, or some with a shortened title.
@@ -641,6 +641,7 @@ fn run_command(
                 if command.errors {
                     crate::strict_safe::Reported::warn([&command.reported]);
                 }
+                warn_of_what_lacks([&command]);
                 warn_of_replaced_texts([&command]);
             }
             return Ok(summary);
@@ -897,7 +898,7 @@ fn plan_and_write(
     spooled: Option<&std::fs::File>,
     #[cfg(feature = "native-h264-encoder")] attempt: Option<native_h264::EncodeAttempt>,
 ) -> Result<serde_json::Value, Stop> {
-    let warnings = command.warnings;
+    let planned = command.clone();
     let Written { document, covers } = write_planned(
         command,
         read,
@@ -908,8 +909,16 @@ fn plan_and_write(
         #[cfg(feature = "native-h264-encoder")]
         attempt,
     )?;
-    if warnings {
+    if planned.warnings {
         warn_of_covers(&covers, &document);
+    }
+    let reports = read.as_deref().unwrap_or_default();
+    let too_large = !planned.without_tags && document.get(TOO_LARGE).is_some();
+    if too_large && reports.first().is_some_and(has_file_tags) {
+        planned.lacks.add(NO_TAGS);
+    }
+    if let Some(warning) = missing_chapters(&planned, reports) {
+        planned.lacks.add(warning);
     }
     Ok(document)
 }
@@ -1138,9 +1147,7 @@ fn write_planned(
             let (mut job, mut corrected) =
                 plan_admitted(reports, |reports| plan_inputs(&command, reports))?;
             let covers = selected.keep(&command, &mut job, corrected.as_mut());
-            let missing = with_chapters(reports).and_then(missing_chapters);
             let document = write(&command, &job, corrected.as_ref())?;
-            warn_of_missing_chapters(&command, missing);
             return Ok(Written { document, covers });
         };
         command.to_mut().maps = maps;
@@ -1260,11 +1267,6 @@ fn write_planned(
         return Ok(Written { document, covers });
     }
     drop(file);
-    let mp4 = matches!(
-        job,
-        Job::Remux { .. } | Job::ExtractAudio { .. } | Job::Clip(..) | Job::AudioClip(..)
-    );
-    let missing = missing_chapters(report).filter(|_| mp4);
     for (job, first) in [(Some(&mut job), true), (corrected.as_mut(), false)] {
         if let Some(Job::MatroskaOutput { streams, .. }) = job {
             let left_out = bound_covers(report, streams);
@@ -1303,15 +1305,36 @@ fn write_planned(
         }
     }
     let document = write(&command, &job, corrected.as_ref())?;
-    warn_of_missing_chapters(&command, missing);
     Ok(Written { document, covers })
 }
 
-/// The warning about the chapters that `report` lacks for a limit.
-fn missing_chapters(report: &Report) -> Option<&'static str> {
-    let some = !report.chapters.is_empty();
-    let warning = if some { SOME_CHAPTERS } else { NO_CHAPTERS };
-    report.chapters_incomplete.then_some(warning)
+/// The warning about the chapters of `reports` that the output of `command`
+/// lacks for a limit, where FFmpeg writes them: not in a join, in segments or in
+/// HLS output. A copy into Matroska says so with its tags.
+fn missing_chapters(command: &Command, reports: &[Report]) -> Option<&'static str> {
+    let holds = matches!(
+        command.muxer,
+        Muxer::Mp4
+            | Muxer::Ipod
+            | Muxer::Mp3
+            | Muxer::Ogg
+            | Muxer::Opus
+            | Muxer::Matroska
+            | Muxer::MatroskaAudio
+            | Muxer::Webm
+    );
+    let hidden = matches!(command.demuxer, Some(Demuxer::Concat { .. }))
+        || command.hls.is_some()
+        || command.without_tags;
+    let report = with_chapters(reports).filter(|_| holds && !hidden)?;
+    if !report.chapters_incomplete || copies_to_matroska(command, report) {
+        return None;
+    }
+    Some(if report.chapters.is_empty() {
+        NO_CHAPTERS
+    } else {
+        SOME_CHAPTERS
+    })
 }
 
 /// Refuses audio encoded into MP4 or M4A from an input that its chapter track
@@ -1353,18 +1376,31 @@ fn chapters_kept_late(reports: &[Report]) -> Result<(), Refusal> {
 
 /// Refuses to write only some of the chapters of `reports`.
 fn whole_chapters(reports: &[Report]) -> Result<(), Refusal> {
-    match with_chapters(reports).and_then(missing_chapters) {
-        Some(SOME_CHAPTERS) => Err(Refusal::not_native(
+    let some = |report: &Report| report.chapters_incomplete && !report.chapters.is_empty();
+    if with_chapters(reports).is_some_and(some) {
+        return Err(Refusal::not_native(
             "chapters over the limits of coreav ffprobe",
-        )),
-        _ => Ok(()),
+        ));
+    }
+    Ok(())
+}
+
+/// Notes where an MP4 output lacks tags of its source for their size.
+fn note_missing_tags(command: &Command, incomplete: bool, left_out: usize) {
+    if left_out > 0 || incomplete {
+        command.lacks.add(NO_TAGS);
     }
 }
 
-/// Warns where an MP4 output lacks tags of its source for their size.
-fn warn_of_missing_tags(command: &Command, incomplete: bool, left_out: usize) {
-    if command.warnings && (left_out > 0 || incomplete) {
-        let _ = writeln!(std::io::stderr(), "{NO_TAGS}");
+/// Warns of what the outputs of a finished command lack, each kind once.
+fn warn_of_what_lacks<'a>(outputs: impl IntoIterator<Item = &'a Command>) {
+    let shown = outputs.into_iter().filter(|command| command.warnings);
+    let mut printed = Vec::new();
+    for warning in shown.flat_map(|command| command.lacks.get()) {
+        if !printed.contains(&warning) {
+            printed.push(warning);
+            let _ = writeln!(std::io::stderr(), "{warning}");
+        }
     }
 }
 
@@ -1382,10 +1418,17 @@ fn warn_of_replaced_texts<'a>(outputs: impl IntoIterator<Item = &'a Command>) {
     }
 }
 
-fn warn_of_missing_chapters(command: &Command, missing: Option<&str>) {
-    if let Some(warning) = missing.filter(|_| command.warnings) {
-        let _ = writeln!(std::io::stderr(), "{warning}");
-    }
+/// Whether an MP4 file has other tags than those that every one states, or some
+/// that were not read for their size.
+fn has_file_tags(report: &Report) -> bool {
+    let stated = [
+        "major_brand",
+        "minor_version",
+        "compatible_brands",
+        "encoder",
+    ];
+    let mut tags = report.format_tags.iter();
+    report.iso_boxed_tags_unread || tags.any(|(key, _)| !stated.contains(&key.as_str()))
 }
 
 /// Whether `probed` lacks a tag for its size, or failed on a title, and the
@@ -1852,6 +1895,20 @@ fn with_uncopied(document: serde_json::Value, boxes: &[std::ops::Range<u64>]) ->
 }
 
 const UNCOPIED: &str = "uncopied_metadata";
+
+/// `document` with a note that the output lacks a metadata box of the source for
+/// its size, if it does.
+fn with_too_large(document: serde_json::Value, too_large: bool) -> serde_json::Value {
+    match document {
+        serde_json::Value::Object(mut document) if too_large => {
+            document.insert(TOO_LARGE.to_owned(), too_large.into());
+            document.into()
+        }
+        document => document,
+    }
+}
+
+const TOO_LARGE: &str = "metadata_too_large";
 
 /// Names those of `covers` that the output lacks, of which `written` is what the
 /// writer says.
@@ -4569,7 +4626,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 crate::remux::run_inputs(&paths, streams, left_out_covers, options, &allowlist, out)
                     .map(|summary| {
                         let document = crate::remux::document(&summary, &RemuxOptions::default());
-                        with_uncopied(document, &summary.uncopied_metadata)
+                        let document = with_uncopied(document, &summary.uncopied_metadata);
+                        with_too_large(document, summary.metadata_too_large)
                     })
             };
             if options.rebuild_durations {
@@ -4631,8 +4689,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             )
             .map(|summary| {
                 command.replaced_texts.set(summary.replaced_texts);
-                if command.warnings && (*incomplete || summary.left_out > 0) {
-                    let _ = writeln!(std::io::stderr(), "{LEFT_OUT}");
+                if *incomplete || summary.left_out > 0 {
+                    command.lacks.add(LEFT_OUT);
                 }
                 serde_json::Value::Null
             })
@@ -4663,7 +4721,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             };
             crate::remux::run(input, &options, &allowlist, out).map(|summary| {
                 let document = crate::remux::document(&summary, &options);
-                with_uncopied(document, &summary.uncopied_metadata)
+                let document = with_uncopied(document, &summary.uncopied_metadata);
+                with_too_large(document, summary.metadata_too_large)
             })
         }
         Job::Remux {
@@ -4695,7 +4754,7 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
             .map_err(WriteFailure::from)
             .map(|summary| {
                 let incomplete = tags.as_ref().is_some_and(|tags| tags.incomplete);
-                warn_of_missing_tags(command, incomplete, summary.left_out_tags);
+                note_missing_tags(command, incomplete, summary.left_out_tags);
                 command.replaced_texts.set(summary.replaced_texts);
                 crate::remux::matroska_document(&summary)
             })
@@ -4722,7 +4781,8 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
         )
         .map(|summary| {
             let document = crate::extract::document(&summary);
-            with_uncopied(document, &summary.uncopied_metadata)
+            let document = with_uncopied(document, &summary.uncopied_metadata);
+            with_too_large(document, summary.metadata_too_large)
         }),
         Job::Clip(options, otherwise, chapters) => {
             let of = |(start, end)| ClipOptions {
@@ -4739,7 +4799,9 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 let otherwise = of(otherwise.unwrap_or(range));
                 crate::clip::run_range(input, options, &otherwise, chapters, &allowlist, out)
             }
-            .map(|summary| crate::clip::document(&summary))
+            .map(|summary| {
+                with_too_large(crate::clip::document(&summary), summary.metadata_too_large)
+            })
         }
         Job::AudioClip(options, otherwise, chapters) => {
             let clip = |(start, end), out: &mut dyn Write| {
@@ -4750,8 +4812,10 @@ fn write(command: &Command, job: &Job, corrected: Option<&Job>) -> Result<serde_
                 };
                 crate::clip::run_audio(input, &options, chapters, &allowlist, out)
             };
-            clip_or((options.start, options.end), *otherwise, out, clip)
-                .map(|summary| crate::clip::audio_document(&summary))
+            clip_or((options.start, options.end), *otherwise, out, clip).map(|summary| {
+                let document = crate::clip::audio_document(&summary);
+                with_too_large(document, summary.metadata_too_large)
+            })
         }
         Job::Join {
             paths,
@@ -4872,7 +4936,8 @@ fn split(
         .iter()
         .map(|(_, name, _)| name.display().to_string())
         .collect();
-    Ok(crate::split::document(&summary, &names))
+    let document = crate::split::document(&summary, &names);
+    Ok(with_too_large(document, summary.metadata_too_large))
 }
 
 #[cfg(test)]
@@ -5238,6 +5303,7 @@ mod tests {
             iso_names_supported: Some(true),
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
+            iso_boxed_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
             replaced_texts: Default::default(),
             ..Report::default()
@@ -5543,6 +5609,7 @@ mod tests {
             iso_names_supported: None,
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
+            iso_boxed_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
             replaced_texts: Default::default(),
             summary: Default::default(),
@@ -5615,6 +5682,7 @@ mod tests {
             iso_names_supported: None,
             iso_track_names: Vec::new(),
             iso_tags_unread: false,
+            iso_boxed_tags_unread: false,
             iso_track_tags_unread: Vec::new(),
             replaced_texts: Default::default(),
             summary: Default::default(),

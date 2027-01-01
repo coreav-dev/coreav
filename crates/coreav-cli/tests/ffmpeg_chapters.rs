@@ -1,5 +1,6 @@
 //! Encodes keep the chapters as the pinned FFmpeg does: in a text track and a
-//! Nero list, or in the frames of an ID3 tag.
+//! Nero list, or in the frames of an ID3 tag. What is left out for its size is
+//! named in a warning.
 #![cfg(all(
     feature = "native-h264",
     feature = "aac",
@@ -501,6 +502,192 @@ fn chapters_change_neither_the_program_nor_the_media() {
             ffmpeg("-i with.mp4 -map 0:v -c copy -y theirs.mp4");
             let entries = "stream=codec_type,start_time";
             assert_eq!(media(entries, "with_out.mp4"), media(entries, "theirs.mp4"));
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The outputs in which the pinned FFmpeg has the chapters or the title of a
+/// source past the limits are the ones that say so, once and not with `-v error`.
+#[test]
+fn outputs_without_chapters_or_tags_past_the_limits_say_so() {
+    let pin = test_oracle::require();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("past-the-limits-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |program: &Path, args: &str| {
+        let result = Command::new(program)
+            .args(args.split_whitespace())
+            .current_dir(&dir)
+            .env("COREAV_FALLBACK", "none")
+            .env("COREAV_FFMPEG", pin.ffmpeg())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{args}: {result:?}");
+        result
+    };
+    let make = |args: &str| run(pin.ffmpeg(), &format!("-nostdin -v error -y {args}"));
+    let inputs = include_str!("../../../scripts/oracle-audio-args.txt");
+    make(&format!(
+        "-f lavfi {inputs} -i testsrc2=size=64x48:rate=25:duration=1 \
+         -f lavfi {inputs} -i sine=sample_rate=48000:duration=1 \
+         -c:v libx264 -threads:v 1 -pix_fmt yuv420p -c:a aac plain.mp4"
+    ));
+    let chapters: String = (0..10_001)
+        .map(|n| {
+            let end = n + 1;
+            format!("[CHAPTER]\nTIMEBASE=1/10001\nSTART={n}\nEND={end}\ntitle=x\n")
+        })
+        .collect();
+    std::fs::write(dir.join("many.txt"), format!(";FFMETADATA1\n{chapters}")).unwrap();
+    let lyrics = "l".repeat(17 << 20);
+    let tags = format!(";FFMETADATA1\ntitle=Film\nlyrics={lyrics}\n");
+    std::fs::write(dir.join("huge.txt"), tags).unwrap();
+    for source in ["many", "huge"] {
+        make(&format!(
+            "-i plain.mp4 -i {source}.txt -map 0 -map_metadata 1 -map_chapters 1 -c copy \
+             -movflags disable_chpl {source}.mp4"
+        ));
+    }
+    let coreav = Path::new(env!("CARGO_BIN_EXE_coreav"));
+    let both = [
+        "-c copy out.mp4",
+        "-c copy -movflags +faststart out.mp4",
+        "-vn -c copy out.m4a",
+        "-t 0.8 -c copy out.mp4",
+        "-vn -t 0.8 -c copy out.mp4",
+        "-c copy -f segment -segment_time 1 out%d.mp4",
+        "-i plain.mp4 -map 1:v -map 0:a -c copy out.mp4",
+        "-c:v libx264 -c:a copy out.mp4",
+        "-c:v libx264 -c:a aac out.mp4",
+        "-c:v libx264 -c:a aac -f hls out.m3u8",
+        "-c:v copy -c:a aac out.mp4",
+        "-vn -c:a aac out.m4a",
+    ];
+    // Tags of any size can be left out of MP3 and Ogg without a word.
+    let only_chapters = [
+        "-c:v libx264 -c:a copy out.mkv",
+        "-vn -c:a libmp3lame out.mp3",
+        "-vn -c:a libopus out.ogg",
+        "-vn -c:a libopus out.webm",
+        "-vn -c:a libopus out.mka",
+        "-vn -c:a pcm_s16le out.wav",
+        "-c copy -f mpegts out.ts",
+    ];
+    // Only a long tag, and large boxes that hold no tag, of the movie and of a track.
+    std::fs::write(
+        dir.join("long.txt"),
+        format!(";FFMETADATA1\nlyrics={lyrics}\n"),
+    )
+    .unwrap();
+    make("-i plain.mp4 -i long.txt -map 0 -map_metadata 1 -c copy long.mp4");
+    make("-i plain.mp4 -map 0 -c copy -metadata artist=x artist.mp4");
+    for (source, parents, output) in [
+        ("plain.mp4", &[&b"moov"[..]][..], "xmp.mp4"),
+        ("artist.mp4", &[b"moov", b"trak"], "track.mp4"),
+    ] {
+        let mut bytes = std::fs::read(dir.join(source)).unwrap();
+        let find = |kind: &[u8]| bytes.windows(4).rposition(|at| at == kind).unwrap() - 4;
+        let after_tracks = find(b"udta");
+        let parents: Vec<_> = parents.iter().map(|kind| find(kind)).collect();
+        let size = (17 << 20) + 16;
+        for parent in parents {
+            let field = &mut bytes[parent..parent + 4];
+            let whole = u32::from_be_bytes((&*field).try_into().unwrap()) + size;
+            field.copy_from_slice(&whole.to_be_bytes());
+        }
+        let (outer, inner) = (size.to_be_bytes(), (size - 8).to_be_bytes());
+        let mut large = [&outer[..], b"udta", &inner, b"XMP_"].concat();
+        large.resize(size as usize, b' ');
+        bytes.splice(after_tracks..after_tracks, large);
+        std::fs::write(dir.join(output), bytes).unwrap();
+    }
+    std::fs::write(dir.join("list.txt"), "file many.mp4\n").unwrap();
+    let every = [&both[..], &only_chapters].concat();
+    let copies = ["-c copy out.mp4", "-t 0.8 -c copy out.mp4"];
+    let no_chapters = "the chapters are not in";
+    let no_tags = "some tags are not in";
+    for (input, warning, outputs) in [
+        ("-i many.mp4", no_chapters, &every[..]),
+        ("-i huge.mp4", no_tags, &both),
+        ("-i plain.mp4", "", &every),
+        ("-i long.mp4", no_tags, &copies),
+        ("-i xmp.mp4", "", &copies),
+        ("-i track.mp4", "", &copies),
+        ("-f concat -i list.txt", "", &copies[..1]),
+        (
+            "-i many.mp4",
+            "some tags or chapters are not in",
+            &["-c copy out.mkv"],
+        ),
+    ] {
+        for options in outputs {
+            let output = options.split(' ').next_back().unwrap().replace("%d", "0");
+            make(&format!("{input} {options}"));
+            let entries = "format_tags=title,lyrics:chapter=id";
+            let show = format!("-v error -of csv=p=0 -show_entries {entries} {output}");
+            let held = !run(pin.ffprobe(), &show).stdout.trim_ascii().is_empty();
+            assert!(!held || !warning.is_empty(), "{input} {options}");
+            for (level, said) in [("warning", held), ("error", false)] {
+                let args = format!("ffmpeg -v {level} -y {input} {options}");
+                let result = run(coreav, &args);
+                let message = String::from_utf8_lossy(&result.stderr);
+                assert_eq!(
+                    message.lines().count(),
+                    usize::from(said),
+                    "{args}: {message}"
+                );
+                assert!(!said || message.contains(warning), "{args}: {message}");
+            }
+        }
+    }
+    // Several outputs of one command share each warning.
+    for (input, options, warnings) in [
+        (
+            "many",
+            "-vn -c:a aac one.m4a -vn -c:a aac two.m4a",
+            &[no_chapters][..],
+        ),
+        ("huge", "-c copy one.mp4 -c copy two.mp4", &[no_tags]),
+        (
+            "huge",
+            "-vn -c:a aac one.m4a -vn -c:a aac two.m4a",
+            &[no_tags],
+        ),
+        (
+            "many",
+            "-c copy one.mkv -c copy two.mkv -vn -c:a aac one.m4a",
+            &["some tags or chapters are not in", no_chapters],
+        ),
+    ] {
+        for (level, warnings) in [("warning", warnings), ("error", &[])] {
+            let result = run(
+                coreav,
+                &format!("ffmpeg -v {level} -y -i {input}.mp4 {options}"),
+            );
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(message.lines().count(), warnings.len(), "{message}");
+            for (line, warning) in message.lines().zip(warnings) {
+                assert!(line.contains(warning), "{options}: {message}");
+            }
+        }
+    }
+    // FFmpeg drops a tag with a name of its own. CoreAV keeps it where its box fits.
+    for (length, warned) in [(1, false), (17 << 20, true)] {
+        let tags = format!(";FFMETADATA1\nown={}\n", "q".repeat(length));
+        std::fs::write(dir.join("own.txt"), tags).unwrap();
+        make(
+            "-i plain.mp4 -i own.txt -map 0 -map_metadata 1 -c copy \
+             -movflags use_metadata_tags own.mp4",
+        );
+        for options in &both[..9] {
+            let output = options.split(' ').next_back().unwrap().replace("%d", "0");
+            let result = run(coreav, &format!("ffmpeg -y -i own.mp4 {options}"));
+            let show = format!("-v error -of csv=p=0 -show_entries format_tags=own {output}");
+            let kept = !run(pin.ffprobe(), &show).stdout.trim_ascii().is_empty();
+            let message = String::from_utf8_lossy(&result.stderr);
+            assert_eq!(kept, !warned, "{options}");
+            assert_eq!(message.contains(no_tags), warned, "{options}: {message}");
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
