@@ -408,6 +408,10 @@ struct Alike {
     /// The decoder names the container's colours for every frame, whatever the
     /// frames state, as those of AV1 do.
     by_container: bool,
+    /// What the track states where the frames state nothing.
+    container: ColorInfo,
+    /// Some frame stated a matrix.
+    named: bool,
     first: Option<First>,
     /// What the frames were converted to, where the first one doesn't state it.
     converted: Option<ColorInfo>,
@@ -420,10 +424,16 @@ impl Alike {
     fn take(&mut self, mut frame: Frame) -> Result<Frame, Error> {
         let (format, coded) = (frame.format(), frame.color);
         let [own, target] = self.colors.follow(&mut frame);
+        self.named |= own.matrix.is_some();
         let stated = std::mem::replace(&mut frame.color, coded);
         let (colors, by_container) = (&self.colors, self.by_container);
+        let container = &mut self.container;
         let first = *self.first.get_or_insert_with(|| {
             let label = colors.stated(coded);
+            // A cut can keep the configuration of a part that is gone.
+            if !by_container && colour(*container, coded).is_ok() {
+                *container = colors.stated(*container);
+            }
             // The planes of RGB are stored as they are, which no label names.
             let kept = label.matrix == Some(0) || alike(format, &label, &coded);
             First {
@@ -453,6 +463,13 @@ impl Alike {
         }
         Ok(frame)
     }
+}
+
+/// Encodes a decoded frame in the colours of the first one.
+fn pass(alike: &mut Alike, run: &mut Run<'_>, frame: Frame) -> Result<(), Error> {
+    let frame = alike.take(frame)?;
+    run.stream_colour = alike.container;
+    run.take(frame)
 }
 
 fn full(color: &ColorInfo) -> bool {
@@ -760,6 +777,11 @@ pub fn transcode<S: Source, W: Write>(
     let mut alike = Alike {
         colors: Colors::new(&video, &mut source, info, false, (0, given), initial),
         by_container,
+        container: match by_container {
+            true => ColorInfo::default(),
+            false => video.stream.color,
+        },
+        named: false,
         first: None,
         converted: None,
     };
@@ -775,10 +797,7 @@ pub fn transcode<S: Source, W: Write>(
         track: None,
         shape: None,
         aspect,
-        stream_colour: match by_container {
-            true => ColorInfo::default(),
-            false => video.stream.color,
-        },
+        stream_colour: alike.container,
         spool: spool.handle().map_err(Error::Storage)?,
         bytes: 0,
         time: time.clone(),
@@ -809,14 +828,14 @@ pub fn transcode<S: Source, W: Write>(
             .receive_frame()
             .map_err(|error| run.decode_error(error))?
         {
-            run.take(alike.take(frame)?)?;
+            pass(&mut alike, &mut run, frame)?;
         }
     }
     while let Some(frame) = decoder
         .settled_frame()
         .map_err(|error| run.decode_error(error))?
     {
-        run.take(alike.take(frame)?)?;
+        pass(&mut alike, &mut run, frame)?;
     }
     if let Some(error) = unread {
         return Err(Error::Source(error));
@@ -828,7 +847,7 @@ pub fn transcode<S: Source, W: Write>(
         .receive_frame()
         .map_err(|error| run.decode_error(error))?
     {
-        run.take(alike.take(frame)?)?;
+        pass(&mut alike, &mut run, frame)?;
     }
     drop(decoder);
     if run.packets.len() != count {
@@ -842,6 +861,21 @@ pub fn transcode<S: Source, W: Write>(
     if let (Some(to), Media::Video { colour, .. }) = (alike.converted, &mut track.media) {
         colour.matrix = to.matrix.map(u16::from);
         colour.full_range = to.full_range;
+    } else if let Media::Video { colour, .. } = &mut track.media
+        && video.stream.codec == coreav_decode::Codec::Vp9
+        && !alike.named
+        && video.stream.color.matrix != Some(0)
+    {
+        // VP9 leaves a matrix that it doesn't state to the container (clause 7.2.2).
+        let ColorInfo {
+            primaries,
+            transfer,
+            matrix,
+            ..
+        } = video.stream.color;
+        colour.primaries = colour.primaries.or(primaries.map(u16::from));
+        colour.transfer = colour.transfer.or(transfer.map(u16::from));
+        colour.matrix = colour.matrix.or(matrix.map(u16::from));
     }
     if let Some(rate) = options.frame_rate {
         state_rate(&mut track, &mut run.packets, video.time_base, rate);

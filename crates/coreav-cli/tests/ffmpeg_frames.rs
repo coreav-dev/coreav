@@ -5207,15 +5207,18 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
     let Some(f) = fixture("ffv1-colours") else {
         return;
     };
-    for (name, matrix, range, frames) in [
-        ("a.mkv", "bt709", "tv", "10"),
-        ("b.mkv", "smpte170m", "tv", "10"),
-        ("c.mkv", "smpte170m", "pc", "10"),
-        ("d.mkv", "unknown", "unknown", "10"),
-        ("short.mkv", "unknown", "unknown", "2"),
+    for (name, matrix, primaries, range, frames) in [
+        ("a.mkv", "bt709", "bt709", "tv", "10"),
+        ("b.mkv", "smpte170m", "smpte170m", "tv", "10"),
+        ("c.mkv", "smpte170m", "smpte170m", "pc", "10"),
+        ("d.mkv", "unknown", "unknown", "unknown", "10"),
+        ("short.mkv", "unknown", "unknown", "unknown", "2"),
+        // Without primaries and transfer, FFmpeg writes no colour box to MP4.
+        ("bare.mkv", "bt709", "unknown", "tv", "10"),
+        ("barefull.mkv", "bt709", "unknown", "pc", "10"),
     ] {
         let source = "testsrc2=size=64x48:rate=10:duration=1";
-        let of = format!("colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}");
+        let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={primaries}");
         let source = format!("{source},setparams=range={range}:{of}");
         checked(
             Command::new(f.oracle.ffmpeg())
@@ -5257,6 +5260,29 @@ fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
             theirs
         };
         differ_by_rounding(&ours, &theirs, 64 * 48 * 3 / 2, &label);
+    }
+    // Cuts whose pictures state nothing. The configuration can state the colours of
+    // the part that is gone.
+    for (first, extension, stated) in [
+        ("bare", "mp4", "tv,unknown,unknown,unknown"),
+        ("barefull", "mp4", "tv,unknown,unknown,unknown"),
+        ("bare", "mkv", "tv,bt709,unknown,unknown"),
+        ("a", "mp4", "tv,bt709,bt709,bt709"),
+    ] {
+        let joined = f.dir.join(format!("joined.{extension}"));
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, &[first, "d"], &joined);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", "1", "-i"])
+                .arg(&joined)
+                .args(["-c", "copy"])
+                .arg(&input),
+        );
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert_eq!(colours, stated, "{first} {extension}");
+        assert!(ours == theirs, "{first} {extension}");
+        assert!(ours == stored(&f, &f.dir.join("d.mkv")), "{first}");
     }
     // FFmpeg fails too where a later matrix has no conversion, or its range changes.
     for parts in [
@@ -5397,6 +5423,44 @@ fn ffv1_of_av1_states_the_colours_of_its_samples_whichever_decoder_runs() {
         let (colours, [ours, theirs]) = ffv1_of(&f, &input);
         assert!(colours.starts_with("tv,bt709,"), "{colours} {extension}");
         differ_by_rounding(&ours, &theirs, 64 * 64 * 3 / 2, extension);
+    }
+}
+
+/// VP9 that states no matrix leaves it to the container, unless a later part states
+/// one.
+#[cfg(any(feature = "native-vp9", feature = "libvpx"))]
+#[test]
+fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-vp9-colours") else {
+        return;
+    };
+    for (name, matrix) in [("none", "unknown"), ("b", "smpte170m")] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=64x64:rate=10:duration=1")
+                .args(["-vf", &format!("setparams=colorspace={matrix}")])
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libvpx-vp9"])
+                .args(["-deadline", "realtime", "-cpu-used", "8"])
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    for (parts, stated) in [
+        (&["none"][..], "tv,bt709,unknown,unknown"),
+        (&["none", "b"], "tv,unknown,unknown,unknown"),
+    ] {
+        let (joined, input) = (f.dir.join("joined.mkv"), f.dir.join("input.mkv"));
+        join_parts(&f, parts, &joined);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&joined)
+                .args(["-c", "copy", "-colorspace", "bt709"])
+                .arg(&input),
+        );
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert_eq!(colours, stated, "{parts:?}");
+        assert!(ours == theirs, "{parts:?}");
     }
 }
 
