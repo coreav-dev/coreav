@@ -2123,7 +2123,11 @@ stream oracle checks. The other fields include:
   another video starts late or is stored late, more than 21 packets of the
   video come before it, and the estimate takes those of the first 4.75 seconds.
   Encodes keep the estimate from the first 21 without giving up a rate, because
-  FFmpeg encodes many of these files at the rate of the video's own clock. In a
+  FFmpeg encodes many of these files at the rate of the video's own clock. In
+  MP4 without fragments, a standard rate below one frame a second is taken only
+  where no faster one fits, and none below three quarters of a frame, so that a
+  pause of minutes does not hide the rate around it: on 500 made clips
+  with a pause of 5 seconds to 2 hours, 485 rates are those of `ffprobe`. In a
   fragmented movie the estimate takes the first 20 packets, or 40 in a time
   base coarser than 1/2,000 s.
 - `avg_frame_rate`: frames over the decode durations of every sample, in

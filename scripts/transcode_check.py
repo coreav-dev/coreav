@@ -66,6 +66,15 @@ Then, for each arm's output (and the baseline's, for information):
   clock and the time base of the output hold it (compare_first_frame; an MP4
   source's edit list gives its time exactly). A source that starts before 0
   keeps its times.
+- With --compat, a source whose video starts after 0 also counts from the start
+  of the file in every other command, and its frames get the numbers that
+  FFmpeg gives them at the source's rate (frame_length): B2 expects the first video
+  frame at the whole number of frames nearest to its source time less that
+  start (a half goes up), and B2's A/V offset follows from that time. Every
+  frame has to have the number that it has in the output of FFmpeg's same
+  command (compare_numbers), here and where the times of the source are not
+  whole numbers of frames; the distances of the source's frames are not
+  expected then.
 - B4: PSNR, the `average` of FFmpeg's `psnr` filter, pairing the n-th
   presented frame of each input: both inputs `-noautorotate -reinit_filter
   0`, each through `scale=W:H` at the output's size and then
@@ -507,6 +516,47 @@ def compare_audio(src, out, remux, start=Fraction(0), sound=None, remux_start=No
     return dict(res, ok=True)
 
 
+def compare_first_number(src_tb, src, out_tb, out, start, frame):
+    """The first video frame of an output that counts from `start` in frames of the length `frame`: at the whole
+    number of them nearest to the source's time less that start, a half up."""
+    source, output = first_time(src_tb, src), first_time(out_tb, out)
+    if None in (source, output, start, frame):
+        return {'ok': False, 'reason': 'a first time, the start of the source or its frame rate is missing'}
+    expected = math.floor((source - start) / frame + Fraction(1, 2)) * frame
+    res = {'ok': output == expected, 'output': fstr(output), 'expected': [fstr(expected)]}
+    return res if res['ok'] else dict(res, reason='the first frame does not have the number that ffmpeg gives it')
+
+
+def off_the_rate(tb, times, frame):
+    """Whether a frame of the source lies further than half a tick from every whole number of frames of the length
+    `frame` after the first, so that FFmpeg, which numbers the frames, moves it."""
+    tick, first = Fraction(str(tb)), first_time(tb, times)
+    after = [t * tick - first for t in times if t is not None]
+    return any(abs(nearest(t, frame)[0] - t) > tick / 2 for t in after)
+
+
+def compare_numbers(oracle_tb, oracle, out_tb, out, frame):
+    """B2's frame part where FFmpeg numbers the frames anew: every frame at the number that it has in the output of
+    FFmpeg's same command, in frames of the length `frame`."""
+    res = {'oracle_frames': len(oracle), 'output_frames': len(out)}
+    if not oracle or not out:
+        return dict(res, ok=False, reason='no frames')
+    if None in oracle or None in out or frame is None:
+        return dict(res, ok=False, reason='a frame without a timestamp, or a source without a frame rate')
+    if len(oracle) != len(out):
+        return dict(res, ok=False, reason="frame counts differ from ffmpeg's")
+    otb, tb = Fraction(str(oracle_tb)) / frame, Fraction(str(out_tb)) / frame
+    for i, (a, b) in enumerate(zip(oracle, out)):
+        expected, number = a * otb, b * tb
+        if expected.denominator != 1:
+            return dict(res, ok=False, reason="ffmpeg's frame has no whole number at the rate of the source", frame=i,
+                        expected=fstr(expected))
+        if number != expected:
+            return dict(res, ok=False, reason="a frame does not have ffmpeg's number", frame=i, output=fstr(number),
+                        expected=fstr(expected))
+    return dict(res, ok=True)
+
+
 def stated_delay(path, index):
     """The delay that the edit list of stream `index` of an MP4 file states, its empty edits at the start, and one
     tick of the movie clock that counts them (ISO/IEC 14496-12 8.6.6). (0, None) for another file."""
@@ -742,6 +792,21 @@ class Source:
             return None, {}
         return max(Fraction(printed), Fraction(0)), streams
 
+    def frame_length(self, index):
+        """The time between two numbers that FFmpeg gives the frames of a video stream: 1 / `r_frame_rate`, or
+        1 / `avg_frame_rate` where the first is above 210 and the second below 70 (docs/design/transcode.md, "Sources
+        at FFmpeg's rate")."""
+        r, d = jrun([self.args.ffprobe, '-v', 'error', '-select_streams', str(index), '-show_entries',
+                     'stream=r_frame_rate,avg_frame_rate', '-of', 'json', self.path])
+        stream = ((d or {}).get('streams') or [{}])[0]
+
+        def rate(key):
+            num, _, den = str(stream.get(key)).partition('/')
+            return Fraction(int(num), int(den)) if num.isdigit() and den.isdigit() and int(den) else Fraction(0)
+        listed, average = rate('r_frame_rate'), rate('avg_frame_rate')
+        frame_rate = average if listed > 210 and 0 < average < 70 else listed
+        return 1 / frame_rate if r.returncode == 0 and frame_rate else None
+
     def has_audio(self):
         """Whether the file counts as one "with audio" for B3: `coreav remux IN` keeps an audio stream (or, when
         the remux cannot run, the source has one). The same rule for arms that succeed and arms that fail."""
@@ -895,16 +960,21 @@ def streams_read(ostreams, layout, audio):
 
 
 def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expected_audio=None, extra_audio=0,
-                 passthrough=False):
+                 passthrough=False, numbered=None):
     """B1 to B3 of one output file, and what B4 needs of it. `layout` places the written streams in the output
     (output_layout, baseline_layout); video_index and audio_indices are the source streams they come from.
     `expected_audio`: the source audio streams B3 expects written, by default those `coreav remux IN` keeps.
     `extra_audio`: the audio streams written beside audio_indices that are not their packets (encoded, say), which B1
     counts and B3 leaves to the caller.
     `passthrough`: the output counts from the start of the source file, which B2 and B3 then expect taken off the
-    first video frame and off every audio packet."""
+    first video frame and off every audio packet.
+    `numbered`: for a command that numbers the frames at the source's rate, the output of FFmpeg's same command. The
+    output counts from the start of the file too where the source's video starts after 0, and there, or where the
+    source's times are not at whole numbers, B2 expects the numbers of that output."""
     res = {'layout': layout}
-    start, stream_starts = src.starts() if passthrough else (Fraction(0), {})
+    stb, sframes = src.video_frames(video_index)
+    late = numbered is not None and stb is not None and (first_time(stb, sframes) or 0) > 0
+    start, stream_starts = src.starts() if passthrough or late else (Fraction(0), {})
     vi = layout['video']
     # B1
     r = run([args.ffprobe, '-v', 'error', '-select_streams', str(vi), '-show_frames', out], stdout=subprocess.DEVNULL)
@@ -926,12 +996,29 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
         res['B1']['native'] = native_conformance(args, out, vi, ov.get('profile'), ov.get('pix_fmt'),
                                                  len(pk) if isinstance(pk, list) else 0)
     # B2
-    stb, sframes = src.video_frames(video_index)
     otb, oframes = frames(args.ffprobe, out, str(vi))
     if stb is None or otb is None:
         res['B2'] = {'ok': False, 'reason': sframes if stb is None else oframes}
     else:
-        b2 = compare_frames(stb, sframes, otb, oframes)
+        frame = src.frame_length(video_index) if numbered is not None else None
+        if late or frame and off_the_rate(stb, sframes, frame):
+            ntb, nframes = frames(args.ffprobe, numbered, 'v:0')
+            b2 = ({'ok': False, 'reason': f"ffmpeg's output: {nframes}"} if ntb is None else
+                  compare_numbers(ntb, nframes, otb, oframes, frame))
+        else:
+            b2 = compare_frames(stb, sframes, otb, oframes)
+        first = first_time(stb, sframes)
+        moved = None
+        if passthrough:
+            out_delay, clock = stated_delay(out, vi)
+            if clock and not out_delay:
+                clock = Fraction(str(otb))
+            moved = compare_first_frame(stb, sframes, otb, oframes, start, clock,
+                                        stated_delay(src.path, video_index)[0])
+        elif late:
+            moved = compare_first_number(stb, sframes, otb, oframes, start, frame)
+            if 'expected' in moved:
+                first = Fraction(moved['expected'][0]) + start
         offsets = []
         for a, oa in zip(audio_indices, layout['audio']):
             satb, sap = src.audio(a)
@@ -939,17 +1026,12 @@ def judge_output(args, src, out, layout, video_index, audio_indices, tmp, expect
             if satb is None or oatb is None:
                 offsets.append({'ok': False, 'reason': 'audio packets not read'})
                 continue
-            offsets.append(compare_offset(first_time(stb, sframes), first_time(satb, [p.get('pts') for p in sap]),
+            offsets.append(compare_offset(first, first_time(satb, [p.get('pts') for p in sap]),
                                           first_time(otb, oframes), first_time(oatb, [p.get('pts') for p in oap])))
         b2['av_offsets'] = offsets
         if offsets and not offsets[0]['ok']:
             b2 = dict(b2, ok=False, reason=(b2.get('reason') or 'A/V offset differs'))
-        if passthrough:
-            out_delay, clock = stated_delay(out, vi)
-            if clock and not out_delay:
-                clock = Fraction(str(otb))
-            moved = compare_first_frame(stb, sframes, otb, oframes, start, clock,
-                                        stated_delay(src.path, video_index)[0])
+        if moved:
             b2.update(source_start=fstr(start), first_frame=moved)
             if not moved['ok']:
                 b2 = dict(b2, ok=False, reason=(b2.get('reason') or moved['reason']))
@@ -1215,7 +1297,8 @@ def check_compat(args, path, key, cls, tmp):
         arm.update(judge_output(args, src, out, copy_layout, video, [source for _, source in copied], tmp,
                                 expected_audio=(None if expected is None else
                                                 [a for a in expected if a is not None]),
-                                extra_audio=len(encoded), passthrough='passthrough' in shlex.split(commands[key])))
+                                extra_audio=len(encoded), passthrough='passthrough' in shlex.split(commands[key]),
+                                numbered=None if 'passthrough' in shlex.split(commands[key]) else base))
         arm['layout'] = layout
         if encoded:
             arm['B3'] = dict(arm.get('B3', {'ok': True}), encoded_streams=encoded,

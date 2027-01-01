@@ -125,6 +125,16 @@ pub struct VideoCadence {
 }
 
 impl VideoCadence {
+    /// Rounds down, as the pinned FFmpeg does.
+    pub fn rounded_down(stream_index: usize, fps_num: u32, fps_den: u32) -> Result<Self, Error> {
+        let ns = u64::from(fps_den) * 1_000_000_000;
+        let default_duration_ns = ns.checked_div(fps_num.into()).unwrap_or(0);
+        Ok(Self {
+            default_duration_ns,
+            ..Self::new(stream_index, fps_num, fps_den)?
+        })
+    }
+
     /// Round a positive rate of at most 1,000 frames per second to nanoseconds.
     pub fn new(stream_index: usize, fps_num: u32, fps_den: u32) -> Result<Self, Error> {
         if fps_num == 0 || fps_den == 0 || u128::from(fps_num) > 1_000 * u128::from(fps_den) {
@@ -314,6 +324,7 @@ pub fn packets_fit<S: Source>(
         let options = source::IsoOptions {
             output: options,
             preserve_opus_edit: false,
+            leave_out_early: false,
         };
         source::isobmff(
             source,
@@ -444,6 +455,8 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             source::IsoOptions {
                 output: options,
                 preserve_opus_edit: video_cadence.is_some(),
+                leave_out_early: (replacements.video.as_ref())
+                    .is_some_and(|video| video.clock.is_some()),
             },
             limits,
             mkv_limits,
@@ -465,12 +478,10 @@ fn write_output_inner<S: Source, R: Source, W: Write>(
             && v.stream_index == t.index
         {
             if let Some(clock) = v.clock {
-                if !options.matroska_source {
-                    return Err(unsupported(
-                        "a replacement with a frame rate in an MP4 source",
-                    ));
-                }
                 t.time_base = Rational::new(1, u64::from(clock.num)).ok_or_else(overflow)?;
+                if !options.matroska_source {
+                    t.offset = Rational::from_int(0);
+                }
             }
             if v.clock.is_none() {
                 let second = u64::try_from(t.time_base.num)

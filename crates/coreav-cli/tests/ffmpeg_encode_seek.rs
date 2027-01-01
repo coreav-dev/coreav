@@ -669,7 +669,7 @@ fn unmatched_seeks_refuse_without_touching_the_destination() {
         // Sources whose frames' or samples' times FFmpeg changes.
         (seek, "late.mp4", &[]),
         (seek, "shifted.mp4", &[]),
-        (seek, "uneven.mp4", &[]),
+        (seek, "uneven.mp4", &["-frames:v", "3"]),
         (seek, "untimed.mp4", &[]),
         // More frames to decode first than FFmpeg, which starts at any keyframe.
         (&["-ss", "30.5"], "long.mp4", &["-an"]),

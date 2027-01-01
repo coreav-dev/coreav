@@ -341,7 +341,7 @@ same rule (`decode.md`, "The FFmpeg fallback").
     from the baseline's. A rate with a term above 30,000 is not named, as
     FFmpeg does not find it again from the duration (60000/1001 became
     19001/317, and it finds that one from the times). Unevenly spaced
-    frames of a Matroska source ("Matroska sources at FFmpeg's rate") name
+    frames of a Matroska source ("Sources at FFmpeg's rate") name
     the source's rate, whatever its terms: from the times of some sources
     FFmpeg found another one, and the pictures differed with `-crf` and
     `-b:v`. Other streams name none: FFmpeg times the frames by a rate it is
@@ -1940,12 +1940,13 @@ MP4 with `-fps_mode passthrough`, 12 are equal. The sizes differ by 9.5% to
 most files whose rate is not 25. The program has no option that states a rate
 beside a file of times, and it takes only whole kilobits, so scaling the times
 is no way around it. Such frames come from `-fps_mode passthrough`, or from a
-Matroska source with gaps and no `-r`; an even one can also get a gap after
+source with gaps and no `-r`; an even one can also get a gap after
 its first frame from `-ss`. Another case is a clip of two frames 0.011 ms
 apart, whose rate is 90,000: 791 bytes where FFmpeg writes 2,287.
 
-**Known limit:** the SPS of uneven frames can state another
-`num_units_in_tick`, `time_scale` and level than FFmpeg's, and with the level
+**Known limit:** the SPS of uneven frames can state another level than
+FFmpeg's, and from a Matroska source or with `-fps_mode passthrough` another
+`num_units_in_tick` and `time_scale`, and with the level
 other motion vector limits and another `constraint_set3_flag`. Without `-b:v`,
 84 of 165 such encodes with the x264 program have FFmpeg's parameter sets, and
 162 with FFmpeg as the encoder.
@@ -1958,7 +1959,7 @@ these two.
 
 `coreav transcode --bitrate` and the native H.264 encoder are unchanged.
 
-### Matroska sources at FFmpeg's rate
+### Sources at FFmpeg's rate
 
 Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
 30000/1001 frames a second film are not evenly spaced. FFmpeg finds the
@@ -1982,6 +1983,30 @@ rate" in [`frame-output.md`](frame-output.md)):
   drift from the sound.
 - With B-frames, a gap comes later in the decode times by as many frames as
   the encoder reorders.
+
+An MP4 or MOV source gets the same numbers where its frames are not evenly
+spaced or its video starts late, for MP4, Matroska, HLS and FLV output:
+
+- The rate is the average one where the file lists more than 210 frames a
+  second and the average is below 70. Phones write such files: their clock
+  counts 90,000 ticks a second and no two frames are equally far apart. In 108
+  made files with listed rates from 180 to 90,000 and averages from 30 to 90,
+  FFmpeg changed at just these two limits.
+- A frame that ends within 0.6 frames after the last one takes the next number,
+  even where a later one is nearer.
+- A frame that lasts a whole number of output frames and a half gets the whole
+  number that FFmpeg's floating-point product comes closer to. At 30 frames a
+  second, 4.5 frames become 4 with a clock of 90,000 and 5 with one of 600.
+- The parameter sets state the rate. Told each frame's time, x264 and FFmpeg's
+  libx264 state a clock of their own, so CoreAV puts the rate into the clock
+  fields of the `avcC` record.
+- With reordered frames, an MP4 presentation ends with the frame that lasts
+  longest, which need not be the last one.
+- HLS output is refused where filling the gaps would need more frames than one
+  output may repeat or more than the 90,000 a second that MPEG-TS can tell
+  apart, and so is `-frames:v` beside encoded sound, which FFmpeg
+  can end up to 0.1 seconds earlier than the video.
+- An encode that takes streams of several inputs refuses such a video.
 
 `TranscodeOptions::numbered` carries the numbers, and `FrameClock` gives the
 rate and the frames' durations to the writers.
@@ -2193,8 +2218,8 @@ starts it:
   and `-ss 0.24` presents it at 0.1 s. Before `-i` the distance is taken
   from S rounded to a tick, after it from S itself, so the two can differ
   when S is within a tick of halfway between frames. Video whose frames are
-  not evenly spaced has no such interval and is refused. A Matroska source's
-  frames are numbered instead, as described in the next section.
+  not evenly spaced has no such interval. Its frames, and those of a Matroska
+  source, are numbered instead ("Sources at FFmpeg's rate", below).
 - The audio starts at the sample nearest S, at time 0.
 
 `Replacement::own_timeline` writes the edit list from these times instead of
@@ -2405,19 +2430,63 @@ output, before the encoder starts:
   projection included and whatever the output's size, or its Matroska projection. A Matroska source with a
   pose other than zero is then refused, and one with a projection other than
   a rectangle always is.
-- **Constant rate.** Of a source in MP4 or MOV: without
-  `-fps_mode passthrough`, FFmpeg writes MP4 at
-  a constant rate and duplicates or drops frames to keep it (`vfr.mp4`:
-  33 frames in, 50 out). A source whose presented frames are not evenly
-  spaced (one interval above zero between every two, in the track's time
-  base, so a repeated time is not), or
-  whose video does not start at time 0 (an empty edit, a late first
-  frame: FFmpeg repeats the first frame to fill the start, `edit_list.mp4`
-  50 frames in, 51 out), is refused without it; otherwise the two give the same
-  frames (B9's Q2 pairs every frame with FFmpeg's output of the same
-  command, and fails when the counts differ). Frames of a Matroska source
-  are numbered at FFmpeg's rate instead ("Matroska sources at FFmpeg's
-  rate", below).
+- **Uneven times.** Without `-fps_mode passthrough`, FFmpeg gives each frame
+  a number at the source's rate. It drops frames that come too close
+  together, and only HLS output repeats frames to fill gaps (`vfr.mp4`: 33
+  frames in, 33 out in MP4). Where the presented frames of an MP4 or MOV
+  source are evenly spaced (one interval above zero between every two, in the
+  track's time base) and start at time 0, the two give the same frames without
+  that (B9's Q2 pairs every frame with FFmpeg's output of the same command, and
+  fails when the counts differ). The others, and the frames of a Matroska
+  source, are numbered as FFmpeg does ("Sources at FFmpeg's rate", below). A
+  source whose rate or times are not known is refused. So is an MP4 or MOV
+  source whose listed rate is a close call: a wrong rate would give every frame
+  another time. It counts as one where the file has a second video, or where
+  the listed rate changes when the limits that choose it move a little (0.03
+  and 0.08 in place of 0.04, 0.014 in place of 0.01, "`r_frame_rate`" in
+  [compat-cli.md](compat-cli.md)) or when three packets more or fewer come
+  before the last track (`rate_is_clear` in `ffprobe/iso.rs`). It also counts
+  as one where the listed rate is below one frame a second, where two rates
+  fit equally badly, and in every file with fragments: no rule that is known
+  gives FFmpeg's rate for all of those, above all with a pause. That holds for
+  evenly spaced frames that start later than time 0 too. A file that announces
+  fragments (`mvex`) and has none counts as one with fragments, because FFmpeg
+  can start it at another time. Pauses count too, where the first 99 packets fit
+  no standard rate (`pauses_leave_rate`): FFmpeg seems to stop reading for the
+  rate about 5 seconds after the third packet. The packets that the rate is then
+  taken from may reach 1.8 seconds past the third, or 3.2 where the clock is
+  listed, and one to three fewer must give the same rate. Where the average is
+  taken and two packets at the usual distance would share a frame, no standard
+  rate may fit the first eight or more of them either. Of 9,981 made files that
+  pass all this, 12 differ from FFmpeg's output: 9 in frame times, by up to 44
+  ms, and 3 keep more frames (in the worst, 900 where FFmpeg keeps 346). The
+  limits leave every recording that matches FFmpeg on this path.
+  This also refuses some sources whose rate is right. A rate that is far off
+  can stay the same through all of that. So a source is also refused where
+  fewer than a fifth of its frames would have a number of their own, or where
+  the usual distance between two is more than 20 frames at a standard rate
+  (`rate_is_likely` in `ffmpeg/frames.rs`): of 80 uneven recordings, the one
+  that loses the most keeps a quarter and the largest distance is 6 frames,
+  while a wrong rate for a clip with a long pause left 4 of 60 frames. And it
+  is refused where the rate it would be encoded at is below one frame a second,
+  whichever rate is listed, or where that distance is more than a second: FFmpeg
+  often takes another rate there (23 of 51 made files below that rate, and 2 of
+  about 300 with that distance). Where the average is taken because the clock is
+  listed, the limit is a quarter of a second: FFmpeg can find a standard rate for
+  a few slow frames that this estimate does not find. In the 68 recordings that
+  are encoded, that distance is at most 0.05 seconds. Three more kinds are
+  refused. The first is a video that starts later than its file and whose edit
+  list starts inside a frame: FFmpeg leaves that frame out and starts the next
+  one at the edit's start. The second is encoded
+  sound of a source that a chapter, subtitle or data track starts before its
+  sound and video: FFmpeg starts that sound earlier, by the encoder's
+  priming. Copied sound and the video keep their distance to such a track.
+  The third is H.265 with frames that are shown before a keyframe and stored
+  behind it, where the output can start at that keyframe: FFmpeg leaves some
+  of them out (`may_start_before_a_keyframe` in `ffmpeg/frames.rs`). An
+  encode of numbered frames that fails goes to the fallback: the x264 program
+  works out one time base for all the times, and stops where it is past 32
+  bits.
 - **Passthrough.** With `-fps_mode passthrough` the output counts from the
   start of the file, as FFmpeg's does: the start time `coreav ffprobe`
   prints, which streams that are not selected set as well. A subtitle sets
@@ -2811,14 +2880,23 @@ information command once).
    time halfway between two ticks may be at either. The source's
    time counts from the delay that an MP4 source's own edit list states,
    which `ffprobe` prints on the stream's clock.
+   Every other command of B9 counts from the start of the source file too
+   where the video starts after 0 ("Sources at FFmpeg's rate"): the first
+   frame is at the whole number of frames of the rate named there nearest to
+   its time less that start, and the distance to the audio follows
+   from it. In that case, and where the source's times are not at whole
+   numbers of frames after the first, FFmpeg moves the frames, so the times
+   are not compared with the source's: every frame is at the number that it
+   has in the output of FFmpeg's same command.
    Fixtures 100%; corpus at least 99% of files.
 3. **B3, audio copied exactly.** For every audio stream written, its
    packets (`ffprobe -show_packets -show_data_hash MD5`) equal the source
    stream's in count and data, and the same stream of `coreav remux` of
    the same input in timestamps and durations. In B9, a command with
-   `-fps_mode passthrough` has every timestamp earlier by one amount, the
-   start of the source file, and the same durations. The amount is the one
-   the clocks of the source and the output hold: a Matroska source that
+   `-fps_mode passthrough`, or of a video that starts after 0, has every
+   timestamp earlier by one amount, the start of the source file, and the
+   same durations. The amount is the one the clocks of the source and the
+   output hold: a Matroska source that
    counts in milliseconds starts its sound at 477 ms, which a clock of
    44,100 Hz has no tick for, and the output still starts at 0. A distance
    halfway between two ticks of either clock may be at either: Opus with

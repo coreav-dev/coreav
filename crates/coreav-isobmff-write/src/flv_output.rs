@@ -104,12 +104,12 @@ pub fn write_output<R: Source, W: Write>(
     let Media::Video { width, height, .. } = picture.media else {
         return Err(unsupported("a video description without a picture size"));
     };
-    let origin = video
-        .samples
-        .iter()
-        .map(|s| s.presentation_time)
-        .min()
-        .unwrap_or(0);
+    // On a frame clock the video can start late.
+    let shown = video.samples.iter().map(|s| s.presentation_time);
+    let origin = match video.clock {
+        Some(_) => 0,
+        None => shown.min().unwrap_or(0),
+    };
     let (num, den) = (options.time_base.num, i128::from(options.time_base.den));
     let ticks = |ticks: i64| {
         let ticks = i128::from(ticks).checked_mul(num).ok_or_else(overflow)?;
@@ -118,7 +118,10 @@ pub fn write_output<R: Source, W: Write>(
     let since = |time: i64| ticks(time.checked_sub(origin).ok_or_else(overflow)?);
     let mut offset = 0u64;
     let mut pictures = Vec::with_capacity(video.samples.len());
-    for (sample, duration) in durations(video.samples, video.last_duration) {
+    let stated = video.clock.map_or(&[][..], |clock| clock.durations);
+    let lasts = durations(video.samples, video.last_duration).enumerate();
+    for (index, (sample, duration)) in lasts {
+        let duration = stated.get(index).copied().unwrap_or(duration);
         let presentation = since(sample.presentation_time)?;
         pictures.push(Packet {
             decode: since(sample.decode_time)?,
@@ -228,7 +231,7 @@ pub fn write_output<R: Source, W: Write>(
     fits(5)?;
     let time = |decode: i64| -> Result<u32, ExtractError> {
         decode
-            .checked_sub(first)
+            .checked_sub(first.min(0))
             .and_then(|t| i32::try_from(t).ok())
             .and_then(|t| u32::try_from(t).ok())
             .ok_or_else(|| unsupported("a time past the end of FLV's clock"))

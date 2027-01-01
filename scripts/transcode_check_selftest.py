@@ -168,11 +168,15 @@ class Timestamps(unittest.TestCase):
 
     def judge(self, frames, pts, printed='0.476780', passthrough=True, duration=1024, video=6400,
               sound=('1/44100', 21026, 21026), remux=(21026, 21026), movie=90000,
-              edits=None, out_edits=((1, -1, 65536),)):
+              edits=None, out_edits=((1, -1, 65536),), numbered=False, rate='25/1',
+              average='25/1', source=None, oracle=None):
         """B2 and B3 of an output of a source whose video starts at tick `video` of 1/12800 s and whose `sound` has a
         time base, a start and a first packet; `remux`: the last two in the remux. `movie`: the ticks in a second of
         the output's movie clock. `edits`: the edit list of the source's video, in ticks of 1/90000 s, and
-        `out_edits` that of the output's."""
+        `out_edits` that of the output's. `rate` and `average`: the source's `r_frame_rate` and
+        `avg_frame_rate`. `source`: the times of its frames, where they are not 512 ticks apart. `numbered`: the
+        command numbers the frames, and `oracle` has the times in FFmpeg's output of it, by default those of
+        `frames`."""
         def packets(first, tick='1/44100', length=1024):
             return tick, [{'pts': first + 1024 * i, 'dts': first + 1024 * i, 'duration': length,
                            'data_hash': f'MD5:{i}'} for i in range(3)]
@@ -188,11 +192,13 @@ class Timestamps(unittest.TestCase):
                 raise tc.track_boxes.Unreadable('no moov')
             return {'movie_timescale': timescale, 'tracks': [{'edits': video_edits}, {'edits': None}]}
 
-        videos = {'in.mp4': [video + 512 * i for i in range(3)], 'out.mp4': frames}
+        videos = {'in.mp4': source or [video + 512 * i for i in range(3)], 'out.mp4': frames,
+                  'ffmpeg.mp4': frames if oracle is None else oracle}
         sounds = {'in.mp4': packets(sound[2], sound[0]), 'out.mp4': packets(pts, length=duration),
                   'remux.mp4': packets(remux[1])}
         document = {'format': {'start_time': printed},
-                    'streams': [{'index': 0, 'codec_type': 'video', 'time_base': '1/12800', 'start_pts': video},
+                    'streams': [{'index': 0, 'codec_type': 'video', 'time_base': '1/12800', 'start_pts': video,
+                                 'r_frame_rate': rate, 'avg_frame_rate': average},
                                 {'index': 1, 'codec_type': 'audio', 'time_base': sound[0], 'start_pts': sound[1]}]}
         remux_document = {'streams': [{'index': 1, 'time_base': '1/44100', 'start_pts': remux[0]}]}
         documents = {'in.mp4': document, 'out.mp4': document, 'remux.mp4': remux_document}
@@ -207,7 +213,7 @@ class Timestamps(unittest.TestCase):
                                   sounds[os.path.basename(path)]):
             layout = {'video': 0, 'audio': [1], 'videos': 1, 'streams': 2}
             res = tc.judge_output(args, tc.Source(args, 'in.mp4'), 'out.mp4', layout, 0, [1], pathlib.Path(temp),
-                                  passthrough=passthrough)
+                                  passthrough=passthrough, numbered='ffmpeg.mp4' if numbered else None)
         return res['B2']['ok'], res['B3']['ok']
 
     def test_passthrough_counts_from_the_start_of_the_file(self):
@@ -265,6 +271,77 @@ class Timestamps(unittest.TestCase):
         # A start that no stream has is not judged as 0.
         self.assertEqual(self.judge([297, 809, 1321], 0, printed='0.4'), (False, False))
         self.assertEqual(self.judge([6400, 6912, 7424], 21026, printed=None), (False, False))
+
+    def test_a_late_video_gets_the_numbers_of_ffmpeg(self):
+        def judge(frames, pts, **options):
+            return self.judge(frames, pts, passthrough=False, numbered=True, **options)
+
+        # 0.02322 s is 0.58 frames of 1/25 s, so the first frame gets number 1.
+        self.assertEqual(judge([512, 1024, 1536], 0), (True, True))
+        self.assertEqual(self.judge([512, 1024, 1536], 0, passthrough=False), (False, False))
+        # The times of the source, those of passthrough, and the numbers beside it.
+        self.assertEqual(judge([6400, 6912, 7424], 21026), (False, False))
+        self.assertEqual(judge([297, 809, 1321], 0), (False, True))
+        self.assertEqual(judge([0, 512, 1024], 0), (False, True))
+        self.assertEqual(judge([1024, 1536, 2048], 0), (False, True))
+        self.assertEqual(judge([513, 1025, 1537], 0), (False, True))
+        self.assertEqual(judge([512, 1024, 1536], 1), (True, False))
+        # The number depends on the rate.
+        self.assertEqual(judge([0, 640, 1280], 0, rate='20/1'), (True, True))
+        self.assertEqual(judge([512, 1024, 1536], 0, rate='0/0'), (False, True))
+        # Above 210 listed frames a second and below 70 on average, it is the average: 5.57 frames of 1/240 s.
+        fast = dict(rate='240/1', average='50/1')
+        self.assertEqual(judge([256, 768, 1280], 0, **fast), (True, True))
+        self.assertEqual(judge([320, 832, 1344], 0, **fast), (False, True))
+        for shifted in (0, 512):
+            self.assertEqual(judge([shifted, shifted + 512, shifted + 1024], 0, **fast), (False, True))
+        for near in (dict(fast, average='70/1'), dict(fast, average='0/0')):
+            self.assertEqual(judge([320, 800, 1280], 0, **near), (True, True))
+            self.assertEqual(judge([256, 768, 1280], 0, **near), (False, True))
+        self.assertEqual(judge([320, 832, 1344], 0, rate='200/1', average='50/1'), (True, True))
+        self.assertEqual(judge([512, 1024, 1536], 0, printed='0.4'), (False, False))
+        # A video that starts at 0 keeps its times.
+        self.assertEqual(judge([0, 512, 1024], 21026, video=0), (True, True))
+        self.assertEqual(judge([512, 1024, 1536], 21026, video=0), (False, True))
+
+    def test_every_frame_gets_its_number_in_ffmpegs_output(self):
+        def judge(frames, source, oracle, pts=0, **options):
+            return self.judge(frames, pts, passthrough=False, numbered=True, source=source, oracle=oracle, **options)
+
+        # Every fourth frame of the source is 0.33 frames late. FFmpeg's output has none of that.
+        uneven = [6400 + 512 * i + (169 if i % 4 == 2 else 0) for i in range(8)]
+        numbers = [512 * i for i in range(1, 9)]
+        self.assertEqual(judge(numbers, uneven, numbers), (True, True))
+        # The same first frame with the distances of the source.
+        cadence = [t - uneven[0] + numbers[0] for t in uneven]
+        self.assertEqual(judge(cadence, uneven, numbers), (False, True))
+        # One frame at another number, one tick off, and one too few or too many.
+        for at in range(8):
+            for wrong in (numbers[at] + 512, numbers[at] + 1, numbers[at] - 1):
+                self.assertEqual(judge(numbers[:at] + [wrong] + numbers[at + 1:], uneven, numbers), (False, True))
+        self.assertEqual(judge(numbers[:-1], uneven, numbers), (False, True))
+        self.assertEqual(judge(numbers + [4608], uneven, numbers), (False, True))
+        # A number that FFmpeg left out, and all frames one number late in both outputs: the source gives the first.
+        gap = numbers[:4] + [t + 512 for t in numbers[4:]]
+        self.assertEqual(judge(gap, uneven, gap), (True, True))
+        self.assertEqual(judge(numbers, uneven, gap), (False, True))
+        late = [t + 512 for t in numbers]
+        self.assertEqual(judge(late, uneven, late), (False, True))
+        # An output of FFmpeg that is missing, or not at the rate.
+        self.assertEqual(judge(numbers, uneven, []), (False, True))
+        self.assertEqual(judge(cadence, uneven, cadence), (False, True))
+        # The same for a video that starts at 0.
+        start = [t - 6400 for t in uneven]
+        first = [t - 512 for t in numbers]
+        self.assertEqual(judge(first, start, first, 21026, video=0), (True, True))
+        self.assertEqual(judge(start, start, first, 21026, video=0), (False, True))
+        # Evenly spaced frames from 0 on keep their times, whatever FFmpeg does with them.
+        self.assertEqual(judge(first, first, gap, 21026, video=0), (True, True))
+
+    def test_half_a_frame_gets_the_next_number(self):
+        for start, first in ((255, 0), (256, 512), (257, 512)):
+            moved = tc.compare_first_number('1/12800', [start], '1/12800', [first], Fraction(0), Fraction(1, 25))
+            self.assertTrue(moved['ok'], moved)
 
 
 class NotCarried(unittest.TestCase):

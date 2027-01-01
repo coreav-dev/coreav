@@ -1,6 +1,9 @@
 //! Which output frames each decoded frame gives at a constant output rate
 //! (`docs/design/frame-output.md`, "Constant output rate").
 
+#[cfg(feature = "transcode")]
+use std::cmp::Ordering;
+
 use coreav_isobmff::Rational;
 
 /// The most output frames the pinned FFmpeg gives for one source frame:
@@ -90,6 +93,11 @@ pub(super) struct Pacer {
     /// Positions per tick and per output frame.
     per_tick: i128,
     per_frame: i128,
+    /// Seconds per tick and per output frame.
+    #[cfg(feature = "transcode")]
+    tick: f64,
+    #[cfg(feature = "transcode")]
+    frame: f64,
     /// The steps of [`Pacer::placed`].
     part: i128,
     /// How late a frame between two output frames is placed.
@@ -150,6 +158,10 @@ impl Pacer {
             output: Trim::new(output),
             per_tick,
             per_frame,
+            #[cfg(feature = "transcode")]
+            tick: time_base.num as f64 / time_base.den as f64,
+            #[cfg(feature = "transcode")]
+            frame: rate.den as f64 / rate.num as f64,
             part: per_frame.checked_div(1_i128.checked_shl(parts(rate.num)?)?)?,
             late: per_frame.checked_div(1_i128.checked_shl(LATE)?)?,
             start: steps(start)?,
@@ -284,14 +296,46 @@ impl Pacer {
         if reach <= late.checked_neg()? {
             return Some(None);
         }
-        let number = round(position.max(next), self.per_frame)?;
+        let number = if reach > late {
+            round(position.max(next), self.per_frame)?
+        } else {
+            self.next
+        };
         if self.end.is_some_and(|end| number >= end) {
             self.done = true;
             return Some(None);
         }
         self.next = number.checked_add(1)?;
-        let lasts = round(lasts.min(reach), self.per_frame)?;
+        let less = if reach > 0 {
+            lasts.checked_sub(reach)?.max(0)
+        } else {
+            0
+        };
+        let lasts = self.whole_frames(duration, lasts.checked_sub(less)?, less)?;
         Some(Some((number, lasts.max(1))))
+    }
+
+    /// `lasts`, a frame's `duration` in ticks `less` some, in whole output
+    /// frames. FFmpeg takes the nearest number, and of a half the one its
+    /// floating-point product lies closer to: at 30 a second, 2.5 frames round to
+    /// 3 at 1/90000 s a tick, 4.5 frames to 4, and to 5 at 1/600 s.
+    #[cfg(feature = "transcode")]
+    #[allow(clippy::cast_precision_loss)]
+    fn whole_frames(&self, duration: i128, lasts: i128, less: i128) -> Option<i128> {
+        let nearest = round(lasts, self.per_frame)?;
+        if lasts.checked_mul(2)?.checked_rem(self.per_frame)? != 0
+            || lasts.checked_rem(self.per_frame)? == 0
+        {
+            return Some(nearest);
+        }
+        let below = lasts.div_euclid(self.per_frame);
+        let frames = duration as f64 * self.tick / self.frame - less as f64 / self.per_frame as f64;
+        let half = below as f64 + 0.5;
+        Some(match frames.partial_cmp(&half)? {
+            Ordering::Less => below,
+            Ordering::Equal => nearest,
+            Ordering::Greater => below.checked_add(1)?,
+        })
     }
 
     /// The time from the start of both windows of a frame inside them.

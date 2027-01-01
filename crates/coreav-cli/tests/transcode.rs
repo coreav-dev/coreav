@@ -1711,9 +1711,10 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
             "rotate_ccw90.mp4",
             if cfg!(feature = "aac") { 0 } else { 4 },
         ),
-        ("-i IN -c:v libx264 OUT", "vfr.mp4", 4),
+        ("-i IN -an -c:v libx264 OUT", "vfr.mp4", 0),
+        ("-i IN -an -c:v libx264 -fps_mode vfr OUT", "vfr.mp4", 4),
         ("-i IN -c:v libx264 OUT", "browser.webm", 0),
-        ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 4),
+        ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 0),
         ("-i IN -an -c:v libx264 OUT", "size_inband_sps.mp4", 4),
         ("-i IN -an -c:v libx264 OUT", "timecode.mov", 4),
         ("-i IN -c:v libx264 -pix_fmt yuv444p OUT", "basic.mp4", 4),
@@ -1730,16 +1731,18 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
         if expected == 4 {
             assert!(!out.exists(), "{words} on {source}");
         } else {
+            let mut streams = vec![("video", "h264"), ("audio", "aac")];
+            streams.truncate(if words.contains(" -an ") { 1 } else { 2 });
+            let streams = streams
+                .iter()
+                .map(|(kind, name)| serde_json::json!({"codec_type": kind, "codec_name": name}));
             assert_eq!(
                 probe_json(
                     &tools,
                     &["-show_entries", "stream=codec_type,codec_name"],
                     &out
                 )["streams"],
-                serde_json::json!([
-                    {"codec_type": "video", "codec_name": "h264"},
-                    {"codec_type": "audio", "codec_name": "aac"},
-                ]),
+                serde_json::Value::Array(streams.collect()),
             );
             decodes_cleanly(&tools, &out);
             std::fs::remove_file(&out).unwrap();

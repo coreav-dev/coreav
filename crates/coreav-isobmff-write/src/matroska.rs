@@ -753,7 +753,7 @@ fn remux<S: Source, R: Source, W: Write>(
                 if let Some(clock) = r.clock {
                     plan.timescale = rate_timescale(clock.num);
                 }
-                plan.timing = Some(replaced_timing(&segment, plan.timescale, r)?);
+                plan.timing = Some(replaced_timing(segment.timestamp_scale, plan.timescale, r)?);
                 kept.push(plan);
                 continue;
             }
@@ -1369,13 +1369,13 @@ fn check_replaced(
 /// them for a copied video stream, from the replacement's decode and
 /// presentation times (Segment Ticks) instead of sorted block times.
 fn replaced_timing<R>(
-    segment: &Segment,
+    timestamp_scale: u64,
     timescale: u32,
     replacement: &Replacement<'_, R>,
 ) -> Result<Timing, MatroskaRemuxError> {
     let bad = |reason| MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason });
     let scale = match replacement.clock {
-        None => i128::from(segment.timestamp_scale),
+        None => i128::from(timestamp_scale),
         Some(clock) => i128::from(timescale / clock.num.max(1)),
     };
     let to_ticks = |v: i64| -> Result<i128, MatroskaRemuxError> {
@@ -1480,7 +1480,7 @@ fn video_timescale(segment: &Segment) -> u32 {
 
 /// The media timescale of frames at a rate of numerator `num`: it doubled
 /// until it reaches 10,000, as FFmpeg does.
-fn rate_timescale(num: u32) -> u32 {
+pub(crate) fn rate_timescale(num: u32) -> u32 {
     let mut timescale = num.max(1);
     while timescale < 10_000 {
         timescale *= 2;
@@ -1493,9 +1493,14 @@ fn rate_timescale(num: u32) -> u32 {
 /// at least 1,000.
 fn rate_movie_timescale(num: u32, plans: &[Plan]) -> u32 {
     let audio = plans.iter().filter(|plan| plan.media == Media::Audio);
+    movie_timescale_beside(num, audio.map(|plan| plan.timescale))
+}
+
+/// [`rate_movie_timescale`] beside audio on these clocks.
+pub(crate) fn movie_timescale_beside(num: u32, audio: impl Iterator<Item = u32>) -> u32 {
     audio
-        .fold(num, |all, plan| {
-            crate::remux::lcm(all, plan.timescale)
+        .fold(num, |all, timescale| {
+            crate::remux::lcm(all, timescale)
                 .filter(|all| i32::try_from(*all).is_ok())
                 .unwrap_or(all)
         })
@@ -2207,6 +2212,39 @@ fn audio_timing(track: &Track, plan: &Plan) -> Result<Timing, MatroskaRemuxError
         media_time: i64::try_from(delay).map_err(|_| bad("codec delay overflow"))?,
         end: total - padding,
     })
+}
+
+/// The edit list in `movie_timescale` of samples on a [`Replacement::clock`],
+/// whose track counts in [`rate_timescale`]. The presentation ends with the
+/// frame that ends last, and a list that starts with the media is left out
+/// wherever it ends, as FFmpeg does.
+pub(crate) fn clock_edits<R>(
+    replacement: &Replacement<'_, R>,
+    movie_timescale: u32,
+) -> Result<Vec<Edit>, coreav_isobmff::Error> {
+    let timescale = replacement.clock.map_or(1, |c| rate_timescale(c.num));
+    let mut timing = replaced_timing(1, timescale, replacement).map_err(|error| match error {
+        MatroskaRemuxError::Source(coreav_mkv::Error::Unsupported { reason }) => {
+            coreav_isobmff::Error::Unsupported { reason }
+        }
+        MatroskaRemuxError::Output(error) => error,
+        _ => coreav_isobmff::Error::Overflow { offset: 0 },
+    })?;
+    if let Some(clock) = replacement.clock {
+        let factor = i128::from(timescale / clock.num.max(1));
+        let first = replacement.samples.first().map_or(0, |s| s.decode_time);
+        let ends = replacement.samples.iter().zip(clock.durations);
+        let ends = ends.map(|(sample, own)| {
+            (i128::from(sample.presentation_time) - i128::from(first) + i128::from(*own)) * factor
+        });
+        timing.end = ends.fold(timing.end, i128::max);
+    }
+    let lasts = timing.samples.iter().map(|(ticks, _)| u64::from(*ticks));
+    let list = edits(&timing, lasts.sum(), timescale, movie_timescale, true)?;
+    if matches!(list.as_slice(), [Edit { media_time: 0, .. }]) {
+        return Ok(Vec::new());
+    }
+    Ok(list)
 }
 
 /// The edit list: an empty edit up to the track's start on the segment's

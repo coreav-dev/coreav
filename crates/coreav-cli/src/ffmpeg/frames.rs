@@ -531,6 +531,10 @@ fn frame_times(
 #[cfg(feature = "transcode")]
 const MAX_REPEATED: u64 = 1_000_000;
 
+/// The ticks a second in which MPEG-TS counts.
+#[cfg(feature = "transcode")]
+const MPEGTS_CLOCK: u64 = 90_000;
+
 /// The places of a video's frames in an encode.
 #[cfg(feature = "transcode")]
 struct Places {
@@ -631,9 +635,80 @@ pub(super) fn numbered(
     if command.frames.rate.is_some() {
         return filled();
     }
-    // An output that would need more leaves its gaps open.
-    let filled = command.encoding.exact_rate.then(filled).flatten();
-    filled.or_else(|| placed(command, report, video, None))
+    let open = || placed(command, report, video, None);
+    if !command.encoding.exact_rate {
+        return open();
+    }
+    let matroska = video.container == Container::Matroska;
+    // MPEG-TS cannot keep the times of more frames a second apart.
+    let kept = |numbered: &coreav_transcode::Numbered| {
+        u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
+    };
+    let filled = filled().filter(|numbered| matroska || kept(numbered));
+    // A Matroska source whose output would need more leaves its gaps open.
+    filled.or_else(|| open().filter(|_| matroska))
+}
+
+/// Whether frames that are shown before a keyframe and stored behind it could
+/// start an output: those of the first keyframe, and with `seek` of any. FFmpeg
+/// leaves such frames of H.265 out where it starts to decode at the keyframe.
+#[cfg(feature = "transcode")]
+pub(super) fn may_start_before_a_keyframe(packets: &[StreamPacket], seek: bool) -> bool {
+    let first = packets.iter().skip(1).position(|packet| packet.keyframe);
+    let end = first.filter(|_| !seek).map_or(packets.len(), |at| at + 1);
+    let mut keyframe = i64::MIN;
+    packets.iter().take(end).any(|packet| {
+        if packet.keyframe {
+            keyframe = packet.pts;
+        }
+        packet.presented && packet.pts < keyframe
+    })
+}
+
+/// Whether `rate` is not far from what the times of `packets` show, however it was
+/// found. Around a long pause FFmpeg's rate is hard to tell, and a wrong one can
+/// leave out nearly all the frames or spread them over many numbers. So at least
+/// a fifth of the frames need a number of their own, and at a standard rate the
+/// usual distance between two may be at most 20 numbers. Of the recordings
+/// compared with FFmpeg, one keeps only a quarter of its frames and one has 6
+/// numbers between them. Where no standard rate fits, FFmpeg can count in the
+/// ticks of the video's clock, hundreds to a frame. A rate below one frame a
+/// second, and frames that are usually more than a second apart, are left to
+/// FFmpeg, which often takes another rate there. So are those more than a
+/// quarter of a second apart where `rate` is not `listed`: the listed one is
+/// then the clock's, because no standard rate fits, and with few frames FFmpeg
+/// can find one that does.
+#[cfg(feature = "transcode")]
+pub(super) fn rate_is_likely(
+    packets: &[StreamPacket],
+    time_base: Rational,
+    rate: coreav_transcode::encoder::FrameRate,
+    listed: Option<(u64, u64)>,
+) -> bool {
+    const FASTEST: u64 = 240;
+    let shown = packets.iter().filter(|packet| packet.presented);
+    let mut times: Vec<_> = shown.map(|packet| i128::from(packet.pts)).collect();
+    times.sort_unstable();
+    let first = times.first().copied().unwrap_or(0);
+    let num = time_base.num * i128::from(rate.num);
+    let den = i128::from(time_base.den) * i128::from(rate.den);
+    let mut numbers: Vec<_> = (times.iter())
+        .map(|time| (2 * (time - first) * num + den).div_euclid(2 * den.max(1)))
+        .collect();
+    numbers.dedup();
+    let mut gaps: Vec<_> = (times.windows(2))
+        .filter_map(|pair| Some(pair.get(1)? - pair.first()?))
+        .collect();
+    gaps.sort_unstable();
+    let usual = gaps.get(gaps.len() / 2).copied().unwrap_or(0);
+    let (frames, seconds) = (u64::from(rate.num), u64::from(rate.den));
+    let same = |(n, d): (u64, u64)| {
+        u128::from(n) * u128::from(seconds) == u128::from(d) * u128::from(frames)
+    };
+    let most = if listed.is_some_and(same) { 1 } else { 4 };
+    let standard = frames <= FASTEST * seconds;
+    let slow = frames < seconds || most * usual * time_base.num > i128::from(time_base.den);
+    5 * numbers.len() >= times.len() && !slow && !(standard && usual * num > 20 * den)
 }
 
 /// [`numbered`], with up to `repeats` frames written again where the source
@@ -645,19 +720,24 @@ fn placed(
     video: &VideoStream,
     repeats: Option<u64>,
 ) -> Option<coreav_transcode::Numbered> {
-    if video.container != Container::Matroska
-        || command.encoding.passthrough
+    let matroska = video.container == Container::Matroska;
+    if command.encoding.passthrough
         || !video.warnings.is_empty()
         // FFmpeg loses the times of such frames and works out others.
-        || video.packets.iter().any(|packet| packet.pts < 0)
+        || matroska && video.packets.iter().any(|packet| packet.pts < 0)
+        || times_lost(video)?
     {
         return None;
     }
     let stream = report.streams.get(video.stream_index);
     let stated = stated_rate(video);
+    let real = report.listed_rate(video.stream_index);
     let listed = stream
         .filter(|_| !report.guessed_rates.contains(&video.stream_index))
-        .and_then(|stream| stream.decoded_rate(stated));
+        .and_then(|stream| stream.decoded_rate(real, stated))
+        // How long FFmpeg takes a split frame to last changes within the stream
+        // when its rate isn't the listed one.
+        .filter(|rate| !split_into_frames(video) || Some(*rate) == real);
     let source_rate = match listed {
         Some((num, den)) => Rational::new(i128::from(num), den)?,
         // Where the stated rate is another one, FFmpeg's guess can be either.
@@ -670,7 +750,11 @@ fn placed(
         num: u32::try_from(rate.num).ok()?,
         den: u32::try_from(rate.den).ok()?,
     };
-    let start = decoded_start(report, video);
+    // A chapter, subtitle or data track can start the file earlier.
+    let start = match report.decoded_start {
+        None if !matroska => super::copy_origin(report),
+        _ => decoded_start(report, video),
+    };
     let start_pts = stream.and_then(Stream::start_pts);
     let first = Start::default();
     let times = frame_times(video, start, start_pts, source_rate, stated, false, &first)??;
@@ -678,7 +762,9 @@ fn placed(
     let span = output_span(command)?;
     let alone = report.streams.len() == 1;
     let mut pacer = Pacer::new(video.time_base, rate, input, output, span, alone)?;
-    pacer.keep_early();
+    if matroska {
+        pacer.keep_early();
+    }
     let mut shown: Vec<_> = (video.packets.iter().enumerate())
         .filter(|(_, packet)| packet.presented)
         .map(|(index, packet)| (packet.pts, index))
@@ -810,11 +896,11 @@ fn decode(
     let stated = stated_rate(&video);
     let guessed_rate = report.guessed_rates.contains(&stream);
     let listed = report.streams.get(stream);
-    let decoded_rate = listed.and_then(|s| s.decoded_rate(stated));
+    let real = listed.and_then(Stream::r_frame_rate);
+    let decoded_rate = listed.and_then(|s| s.decoded_rate(real, stated));
     // How long FFmpeg takes a split frame to last changes within the stream
     // when its rate isn't the listed one.
-    let unknown_rate = guessed_rate
-        || (split_into_frames(&video) && decoded_rate != listed.and_then(Stream::r_frame_rate));
+    let unknown_rate = guessed_rate || (split_into_frames(&video) && decoded_rate != real);
     // Even times then show the rate.
     let decoded_rate = decoded_rate.filter(|_| !unknown_rate);
     let each_once = (unknown_rate && times_rate(&video)?.is_none()) || checked(times_lost(&video))?;
@@ -3079,6 +3165,65 @@ mod tests {
 
     /// Frames before the packet that decoding starts at, by place or by
     /// time, give nothing and count for nothing.
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn frames_shown_before_the_keyframe_that_starts_an_output_are_found() {
+        let packets = |times: &[(i64, bool)]| -> Vec<_> {
+            let packet = |&(pts, keyframe)| StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: None,
+                duration: None,
+                keyframe,
+                presented: pts >= 0,
+            };
+            times.iter().map(packet).collect()
+        };
+        let found = |times: &[(i64, bool)]| {
+            [false, true].map(|seek| may_start_before_a_keyframe(&packets(times), seek))
+        };
+        let closed = [(0, true), (2, false), (1, false), (3, true), (4, false)];
+        assert_eq!(found(&closed), [false, false]);
+        let open = [(0, true), (1, false), (4, true), (3, false)];
+        assert_eq!(found(&open), [false, true]);
+        assert_eq!(found(&[(4, true), (3, false), (5, true)]), [true, true]);
+        assert_eq!(found(&[(0, true), (-1, false)]), [false, false]);
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn a_rate_is_likely_at_the_largest_denominator() {
+        let clock = Some((90_000, 1));
+        let judge = |distance: i64, num, listed: Option<_>| {
+            let packets: Vec<_> = (0..6)
+                .map(|i| StreamPacket {
+                    offset: 0,
+                    size: 0,
+                    pts: i * distance,
+                    time: None,
+                    dts: None,
+                    duration: None,
+                    keyframe: true,
+                    presented: true,
+                })
+                .collect();
+            let time_base = Rational { num: 1, den: 1000 };
+            let den = u32::MAX;
+            let rate = coreav_transcode::encoder::FrameRate { num, den };
+            let same = Some((u64::from(num), u64::from(den)));
+            rate_is_likely(&packets, time_base, rate, listed.or(same))
+        };
+        let likely = |distance, num| judge(distance, num, None);
+        assert!(likely(1000, u32::MAX));
+        assert!(!likely(1001, u32::MAX), "more than a second apart");
+        assert!(!likely(50, u32::MAX), "one number for all the frames");
+        assert!(!likely(1000, u32::MAX - 1), "below one frame a second");
+        assert!(judge(250, u32::MAX, clock));
+        assert!(!judge(251, u32::MAX, clock), "beside a clock's rate");
+    }
+
     #[test]
     fn decode_times_count_from_where_decoding_starts() {
         let times = [(9, 0), (2, 1), (6, 2), (5, 3), (9, 4), (8, 5)];
