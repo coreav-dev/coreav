@@ -2010,6 +2010,43 @@ fn a_long_pause_leaves_the_listed_rate_as_in_the_pinned_ffmpeg() {
     }
 }
 
+/// One file name holds the first image only, and the second fails in both.
+#[test]
+fn a_long_pause_keeps_all_images_as_in_the_pinned_ffmpeg() {
+    let Some(mut f) = fixture("long-pause-images") else {
+        return;
+    };
+    let times = "N*3600+gt(N,10)*20142360";
+    f.input = timed_clip(&f, "paused.mp4", ("25", 13), times, X264);
+    let oracle = |name: &str| {
+        Command::new(f.oracle.ffmpeg())
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&f.input)
+            .args(["-t", "0.75"])
+            .arg(f.dir.join(name))
+            .output()
+            .unwrap()
+    };
+    let read = |name: String| std::fs::read(f.dir.join(name)).ok();
+    let images = |stem: &str| -> Vec<_> {
+        (1..)
+            .map_while(|n| read(format!("{stem}{n}.bmp")))
+            .collect()
+    };
+    let repeats = |images: &[Vec<u8>]| -> Vec<_> {
+        images.windows(2).map(|pair| pair[0] == pair[1]).collect()
+    };
+    assert!(oracle("reference%d.bmp").status.success());
+    f.success(&["-t", "0.75"], "native%d.bmp");
+    let (ours, theirs) = (images("native"), images("reference"));
+    assert_eq!(theirs.len(), 19);
+    assert_eq!(repeats(&ours), repeats(&theirs));
+    assert!(!oracle("reference.bmp").status.success());
+    assert_eq!(f.coreav(&["-t", "0.75"], "one.bmp").status.code(), Some(2));
+    assert_eq!(read("one.bmp".into()).as_ref(), ours.first());
+    assert_eq!(read("reference.bmp".into()).as_ref(), theirs.first());
+}
+
 /// In a fragmented file FFmpeg guesses the rate from the first 20 frames.
 #[test]
 fn fragments_repeat_held_frames_as_the_pinned_ffmpeg_does() {
