@@ -1029,10 +1029,11 @@ documented syntax:
   for the whole command, then the number of the rest (`decode.md`, "The
   FFmpeg fallback"). An error that several outputs report counts once, and
   the total is that of the output with the most errors, or the number of
-  different lines known where that is higher. FFmpeg's threads can write into
-  each other's lines, so a line can be missing in some runs of either program.
-  `ffmpeg` can print one twice, because it decodes the start of a file once
-  more to probe it. Packets a seek skips are not decoded, so theirs are not printed.
+  different lines known where that is higher. In some runs an error is
+  missing, rarely all of them, where `ffmpeg` prints it (`decode.md`, "The
+  FFmpeg fallback", gives the reason). `ffmpeg` can print one twice, because
+  it decodes the start of a file once more to probe it. Packets a seek skips
+  are not decoded, so theirs are not printed.
 
 ### Refusal and exit codes
 
