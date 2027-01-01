@@ -2431,7 +2431,15 @@ output, before the encoder starts:
   gives FFmpeg's rate for all of those, above all with a pause. That holds for
   evenly spaced frames that start later than time 0 too. A file that announces
   fragments (`mvex`) and has none counts as one with fragments, because FFmpeg
-  can start it at another time.
+  can start it at another time. Pauses count too, where the first 99 packets fit
+  no standard rate (`pauses_leave_rate`): FFmpeg seems to stop reading for the
+  rate about 5 seconds after the third packet. The packets that the rate is then
+  taken from may reach 1.8 seconds past the third, or 3.2 where the clock is
+  listed, and one to three fewer must give the same rate. Where the average is
+  taken and two packets at the usual distance would share a frame, no standard
+  rate may fit the first eight or more of them either. Of 5,136 made files that
+  pass all this, 6 differ from FFmpeg's output, by up to 44 ms or by 9 of 900
+  frames. No recording that matches FFmpeg is refused for it.
   This also refuses some sources whose rate is right. A rate that is far off
   can stay the same through all of that. So a source is also refused where
   fewer than a fifth of its frames would have a number of their own, or where

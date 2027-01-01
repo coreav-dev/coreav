@@ -473,7 +473,10 @@ pub(super) fn rate_is_clear<S: Source>(
     let rate = |listing| video_rates(&movie, track, &head, &info, Some(listing)).0;
     let listed = rate(usual);
     // FFmpeg lists the timescale for some videos whose common step gives this.
-    if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds) {
+    let average = super::parse_rate(&video_rates(&movie, track, &head, &info, None).1);
+    if super::parse_rate(&listed).is_none_or(|(frames, seconds)| frames < seconds)
+        || !pauses_leave_rate(&head.decode_times, track.timescale, average, usual)
+    {
         return Ok(false);
     }
     Ok([
@@ -498,6 +501,75 @@ pub(super) fn rate_is_clear<S: Source>(
     ]
     .into_iter()
     .all(|listing| rate(listing) == listed))
+}
+
+/// Whether pauses between the packets of `times` leave no doubt about the rate
+/// that [`real_rate`] finds. FFmpeg seems to stop reading for the rate about 5
+/// seconds after the third packet, by no rule that is known in full. That
+/// matters only where [`RATE_TIMES`] fit no standard rate. The packets that
+/// count then may reach 1.8 seconds past the third, or 3.2 where they fit none
+/// either, and one to three fewer must give the same rate. The limits are chosen
+/// from recordings that match FFmpeg, whose packets reach 1.35 and 3.12 seconds.
+///
+/// Where they fit none, an encode takes an `average` below 70 frames a second
+/// ([`super::Stream::decoded_rate`]). Pauses can pull that so low that packets at
+/// the usual distance share a frame. No standard rate may then fit the first
+/// eight or more packets either: FFmpeg could have stopped there. In the
+/// recordings none fits more than six.
+#[cfg(feature = "transcode")]
+fn pauses_leave_rate(
+    times: &[i64],
+    timescale: u32,
+    average: Option<(u64, u64)>,
+    listing: Listing<'_>,
+) -> bool {
+    const FEWEST: usize = 8;
+    let tb = (1, i64::from(timescale.max(1)));
+    let slowest = listing.slowest.first().copied().unwrap_or(0.0);
+    let found = |times: &[i64]| {
+        let estimate = super::mkv::estimate_rate_on(times, tb, listing.fit(slowest));
+        match estimate? {
+            super::mkv::Estimate::Standard(n, d) | super::mkv::Estimate::Base(n, d, true) => {
+                Some((n, d))
+            }
+            super::mkv::Estimate::Base(_, _, false) => None,
+        }
+    };
+    if found(times.get(..RATE_TIMES.end).unwrap_or(times)).is_some() {
+        return true;
+    }
+    let usual = times
+        .get(..super::mkv::rate_window(times, tb))
+        .unwrap_or(times);
+    let read = Some(listing.before)
+        .filter(|before| before.len() > usual.len())
+        .unwrap_or(usual);
+    let (Some(third), Some(last)) = (read.get(2), read.last()) else {
+        return true;
+    };
+    let rate = found(read);
+    let tenths = if rate.is_some() { 18 } else { 32 };
+    let reach = i128::from(last.saturating_sub(*third)) * 10;
+    let same = |count| read.get(..count).is_none_or(|read| found(read) == rate);
+    if reach >= i128::from(tb.1) * tenths
+        || !(1..=3).all(|fewer| same(read.len().saturating_sub(fewer)))
+    {
+        return false;
+    }
+    let mut gaps: Vec<_> = times
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => b.checked_sub(*a),
+            _ => None,
+        })
+        .collect();
+    gaps.sort_unstable();
+    let gap = gaps.get(gaps.len() / 2).map_or(0, |gap| i128::from(*gap));
+    let merged = average.is_some_and(|(frames, seconds)| {
+        let (frames, seconds) = (i128::from(frames), i128::from(seconds));
+        frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
+    });
+    rate.is_some() || !merged || (FEWEST..usual.len()).all(same)
 }
 
 /// Probes `source` as ISO base media.
@@ -2876,6 +2948,17 @@ impl<'a> Listing<'a> {
             slowest: &[1.0, 0.75],
         }
     }
+
+    fn fit(self, slowest: f64) -> super::mkv::Fit<'static> {
+        super::mkv::Fit {
+            cover: 0.8,
+            slowest,
+            shifts: &[0.0, 0.5],
+            most: self.most,
+            fits: self.fits,
+            faster: self.faster,
+        }
+    }
 }
 
 /// The real and average rates shared by full reports and rate-only probing. The
@@ -2982,19 +3065,16 @@ fn real_rate(
         return rate(u64::from(timescale), step);
     }
     let tb = (1, i64::from(timescale.max(1)));
-    let fit = super::mkv::Fit {
-        cover: 0.8,
-        slowest: 0.0,
-        shifts: &[0.0, 0.5],
-        most: listing.map_or(f64::INFINITY, |listing| listing.most),
-        fits: listing.map_or(0.01, |listing| listing.fits),
-        faster: listing.is_some_and(|listing| listing.faster),
+    let plain = Listing {
+        most: f64::INFINITY,
+        slowest: &[0.0],
+        ..Listing::new(&[])
     };
+    let limits = listing.unwrap_or(plain);
     let before = listing.map(|listing| listing.before);
     let all = times.get(..RATE_TIMES.end).unwrap_or(times);
     let guess = |slowest| {
-        let fit = super::mkv::Fit { slowest, ..fit };
-        let estimate = |times| super::mkv::estimate_rate_on(times, tb, fit);
+        let estimate = |times| super::mkv::estimate_rate_on(times, tb, limits.fit(slowest));
         Some(match estimate(all)? {
             super::mkv::Estimate::Base(_, _, false) => {
                 let usual = times
@@ -3005,9 +3085,8 @@ fn real_rate(
             guess => guess,
         })
     };
-    let slowest = listing.map_or(&[0.0][..], |listing| listing.slowest);
     let mut found = None;
-    for &slowest in slowest {
+    for &slowest in limits.slowest {
         found = Some(guess(slowest)?);
         if !matches!(found, Some(super::mkv::Estimate::Base(_, _, false))) {
             break;
@@ -6097,6 +6176,28 @@ mod tests {
         assert_eq!(counted(&tracks, 0).unwrap(), [0, 300, 601, 1000]);
         let tracks = [second(0), video(&durations)];
         assert_eq!(counted(&tracks, 1).unwrap(), [0; 0]);
+    }
+
+    #[cfg(feature = "transcode")]
+    #[test]
+    fn a_rate_with_pauses_is_not_clear_past_each_limit() {
+        // The first `close` of the times are close to 30 a second.
+        let judge = |close: i64, pause: i64, average| {
+            let time = |i: i64| {
+                let moved = i * 7919 % if i < close { 600 } else { 3000 };
+                i * 3000 + if i >= 10 { pause * 900 } else { 0 } + moved
+            };
+            let times: Vec<_> = (0..120).map(time).collect();
+            pauses_leave_rate(&times, 90_000, Some((average, 1)), Listing::new(&[]))
+        };
+        assert!(judge(21, 110, 30), "a standard rate, 1.7 seconds read");
+        assert!(!judge(21, 130, 30), "1.9 seconds");
+        assert!(judge(5, 250, 30), "no standard rate, 3.1 seconds read");
+        assert!(!judge(5, 270, 30), "3.3 seconds");
+        assert!(!judge(18, 0, 30), "three packets fewer fit 30 a second");
+        assert!(judge(10, 0, 30), "twelve fit it");
+        assert!(!judge(10, 0, 10), "and the average merges frames");
+        assert!(judge(4, 0, 10), "fewer than eight fit it");
     }
 
     #[cfg(feature = "transcode")]

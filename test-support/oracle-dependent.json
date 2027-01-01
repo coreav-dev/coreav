@@ -801,6 +801,7 @@
     "uneven_mp4_frames_of_an_unclear_rate_go_to_ffmpeg",
     "uneven_mp4_frames_take_seeks_limits_and_several_outputs",
     "uneven_mp4_frames_that_the_encoder_refuses_go_to_ffmpeg",
+    "uneven_mp4_frames_with_several_pauses_go_to_ffmpeg",
     "video_before_the_start_goes_to_ffmpeg"
   ]
 }

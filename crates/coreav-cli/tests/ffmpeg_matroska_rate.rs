@@ -614,6 +614,21 @@ fn uneven_mp4_frames_around_a_long_pause_match_or_go_to_ffmpeg() {
     }
 }
 
+/// Pauses end FFmpeg's reading for the rate early: it encodes this at 59 frames
+/// a second.
+#[test]
+fn uneven_mp4_frames_with_several_pauses_go_to_ffmpeg() {
+    let fixture = Fixture::new("mp4-pauses");
+    let dir = &fixture.0;
+    source(dir, "sixty.mp4", "60", 200, &[], &FINE);
+    let clock = ",h264_metadata=tick_rate=180000";
+    let pauses = "N*1500+floor((N+3)/8)*253211+mod(N*7919\\,300)";
+    retimed(dir, "sixty.mp4", pauses, clock, "pauses.mp4");
+    for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+        refused(dir, "pauses.mp4", &["-an"], output);
+    }
+}
+
 /// No rule that is known gives FFmpeg's rate for every fragmented video.
 #[test]
 fn uneven_mp4_frames_in_fragments_go_to_ffmpeg() {
