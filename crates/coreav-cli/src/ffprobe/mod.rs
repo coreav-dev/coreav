@@ -97,6 +97,10 @@ pub struct Stream {
     pub side_data: Vec<SideData>,
 }
 
+/// The highest `r_frame_rate`, in frames a second, that an encode takes however
+/// low the average rate is ([`Stream::decoded_rate`]).
+const FASTEST_LISTED: u64 = 210;
+
 impl Stream {
     /// `r_frame_rate` as numerator and denominator, when both are nonzero.
     pub fn r_frame_rate(&self) -> Option<(u64, u64)> {
@@ -122,7 +126,7 @@ impl Stream {
             };
             product(a.0, b.1, a_times) < product(b.0, a.1, b_times)
         };
-        if less((210, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
+        if less((FASTEST_LISTED, 1), 1, real, 1) && less(average, 1, (70, 1), 1) {
             return Some(average);
         }
         let uneven = less(average, 10, real, 9) || less(real, 11, average, 10);

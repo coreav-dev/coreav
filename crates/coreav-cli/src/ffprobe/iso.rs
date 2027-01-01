@@ -512,11 +512,12 @@ pub(super) fn rate_is_clear<S: Source>(
 /// rate. The limits are chosen from recordings that match FFmpeg, whose packets
 /// reach 1.35 and 3.12 seconds.
 ///
-/// Where they fit none, an encode takes an `average` below 70 frames a second
-/// ([`super::Stream::decoded_rate`]). Pauses can pull that so low that packets at
-/// the usual distance share a frame. No standard rate may then fit the first
-/// eight or more packets either: FFmpeg could have stopped there. In the two
-/// recordings with such an average none fits more than six.
+/// Where they fit none, or one above [`super::FASTEST_LISTED`], an encode takes an
+/// `average` below 70 frames a second ([`super::Stream::decoded_rate`]). Pauses
+/// can pull that so low that packets at the usual distance share a frame. No
+/// slower standard rate may then fit the first eight or more packets: FFmpeg
+/// could have stopped there and would encode at that rate. In the two recordings
+/// with such an average none fits more than six.
 #[cfg(feature = "transcode")]
 fn pauses_leave_rate(
     times: &[i64],
@@ -536,8 +537,32 @@ fn pauses_leave_rate(
             super::mkv::Estimate::Base(_, _, false) => None,
         }
     };
-    if found(times.get(..RATE_TIMES.end).unwrap_or(times)).is_some() {
-        return true;
+    let encoded = |(frames, seconds)| frames <= super::FASTEST_LISTED * seconds;
+    let merged = || {
+        let mut gaps: Vec<_> = times
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => b.checked_sub(*a),
+                _ => None,
+            })
+            .collect();
+        gaps.sort_unstable();
+        let gap = gaps.get(gaps.len() / 2).map_or(0, |gap| i128::from(*gap));
+        average.is_some_and(|(frames, seconds)| {
+            let (frames, seconds) = (i128::from(frames), i128::from(seconds));
+            frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
+        })
+    };
+    // Whether an encode at the `rate` of `read` keeps the frames apart, or FFmpeg
+    // could not have found a slower one with fewer packets.
+    let apart = |rate: Option<_>, read: &[i64]| {
+        let slower = |count| (read.get(..count).and_then(found)).is_some_and(encoded);
+        rate.is_some_and(encoded) || !merged() || !(FEWEST..read.len()).any(slower)
+    };
+    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
+    let rate = found(all);
+    if rate.is_some() {
+        return apart(rate, all);
     }
     let usual = times
         .get(..super::mkv::rate_window(times, tb))
@@ -557,20 +582,7 @@ fn pauses_leave_rate(
     {
         return false;
     }
-    let mut gaps: Vec<_> = times
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, b] => b.checked_sub(*a),
-            _ => None,
-        })
-        .collect();
-    gaps.sort_unstable();
-    let gap = gaps.get(gaps.len() / 2).map_or(0, |gap| i128::from(*gap));
-    let merged = average.is_some_and(|(frames, seconds)| {
-        let (frames, seconds) = (i128::from(frames), i128::from(seconds));
-        frames < 70 * seconds && 2 * gap * frames < i128::from(tb.1) * seconds
-    });
-    rate.is_some() || !merged || (FEWEST..usual.len()).all(same)
+    apart(rate, usual)
 }
 
 /// Probes `source` as ISO base media.
@@ -6214,6 +6226,17 @@ mod tests {
         let mut later = times(10, 0);
         later.extend((120..400).map(|i| i * 9000));
         assert!(clear(&later, 10), "most frames are farther apart");
+
+        // These fit 240 a second, and the first ones 60.
+        let fast = |i: i64| i * 1500 + (i + 20) / 34 * 70_852 + i * 7919 % 100;
+        let fast: Vec<_> = (0..120).map(fast).collect();
+        assert!(!clear(&fast, 10), "the average merges frames");
+        assert!(clear(&fast, 30), "it keeps them apart");
+        assert!(clear(&fast, 80), "the listed rate is encoded");
+        let grid: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 4 * 375).collect();
+        assert!(clear(&grid, 10), "no slower rate fits");
+        let sixty: Vec<_> = (0..120).map(|i| i * 1500 + i * 7919 % 100).collect();
+        assert!(clear(&sixty, 10), "a listed rate of 60 is encoded");
     }
 
     #[cfg(feature = "transcode")]

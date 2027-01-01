@@ -2456,8 +2456,9 @@ output, before the encoder starts:
   rate about 5 seconds after the third packet. The packets that the rate is then
   taken from may reach 1.8 seconds past the third, or 3.2 where the clock is
   listed, and one to three fewer must give the same rate. Where the average is
-  taken and two packets at the usual distance would share a frame, no standard
-  rate may fit the first eight or more of them either. Of 9,981 made files that
+  taken, because no standard rate fits or only one above 210, and two packets at
+  the usual distance would share a frame, no slower standard rate may fit the
+  first eight or more of them. Of 9,981 made files that
   pass all this, 12 differ from FFmpeg's output: 9 in frame times, by up to 44
   ms, and 3 keep more frames (in the worst, 900 where FFmpeg keeps 346). The
   limits leave every recording that matches FFmpeg on this path.
