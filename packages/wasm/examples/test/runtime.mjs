@@ -1,11 +1,18 @@
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 
-const SHOWN = 4000;
-
 /** Starts workerd on ports of its own choice, which it reports on descriptor 3. */
 export function serve(workerd, config) {
   return spawn(workerd, ["serve", "--inspector-addr", "127.0.0.1:0", "--control-fd", "3", config], { stdio: ["ignore", "pipe", "pipe", "pipe"] });
+}
+
+/** Which port one control line reports, or `null` for a line that workerd would not write. */
+function reported(line) {
+  let message;
+  try { message = JSON.parse(line); } catch { return null; }
+  const { event, socket, port } = message ?? {};
+  const name = event === "listen-inspector" ? "inspector" : event === "listen" && socket === "http" ? "http" : null;
+  return name && Number.isInteger(port) && port > 0 && port < 65536 ? { [name]: port } : null;
 }
 
 export class WorkerdDiagnostics {
@@ -17,6 +24,7 @@ export class WorkerdDiagnostics {
     this.launchError = null;
     this.startupFailure = null;
     this.ports = { http: null, inspector: null };
+    this.controlBroken = false;
     this.answer = null;
     this.started = performance.now();
     this.closed = new Promise(resolve => child.once("close", resolve));
@@ -27,33 +35,42 @@ export class WorkerdDiagnostics {
     child.stdio?.[3]?.setEncoding("utf8").on("data", chunk => {
       const lines = (line + chunk).split("\n");
       line = lines.pop();
-      for (const { event, socket, port } of lines.map(text => JSON.parse(text))) {
-        if (event === "listen") this.ports[socket] = port;
-        if (event === "listen-inspector") this.ports.inspector = port;
+      for (const found of lines.map(reported)) {
+        if (found) Object.assign(this.ports, found);
+        else this.controlBroken = true;
       }
     });
   }
 
   /**
    * The JSON that the worker answers at `path` once it has started. A start
-   * may be slow, so only a process that ended or `limit` milliseconds fail it.
+   * may be slow, so it fails only after `limit` milliseconds, or at once if the
+   * process ends or writes something else than its ports or JSON.
    */
   async ready(path, limit = 60000) {
-    const left = () => this.started + limit - performance.now();
-    while (left() > 0) {
+    const end = performance.now() + limit;
+    do {
       if (this.launchError) throw this.failure("launch");
-      if (this.child.exitCode !== null || this.child.signalCode !== null) throw this.failure("exit");
+      if (this.child.exitCode !== null || this.child.signalCode !== null) {
+        await this.closed;
+        throw this.failure("exit");
+      }
+      if (this.controlBroken) throw this.failure("control");
       if (this.ports.http && this.ports.inspector) {
-        let response;
+        let ok = false;
         try {
-          response = await fetch(`http://127.0.0.1:${this.ports.http}${path}`, { signal: AbortSignal.timeout(Math.max(1, Math.ceil(left()))) });
+          const response = await fetch(`http://127.0.0.1:${this.ports.http}${path}`, { signal: AbortSignal.timeout(Math.max(1, Math.ceil(end - performance.now()))) });
           this.answer = response.status;
-        } catch (error) { this.answer = error.cause?.code ?? error.name; }
-        if (response?.ok) return response.json();
-        await response?.body?.cancel();
+          ok = response.ok;
+          const text = await response.text();
+          if (ok) return JSON.parse(text);
+        } catch (error) {
+          this.answer = error.cause?.code ?? error.name;
+          if (ok && error.name !== "TimeoutError") throw this.failure("answer");
+        }
       }
       await delay(20);
-    }
+    } while (performance.now() < end);
     throw this.failure("deadline");
   }
 
@@ -62,19 +79,12 @@ export class WorkerdDiagnostics {
     if (pattern.test(this.stdout.join("") + this.stderr.join(""))) throw new Error("workerd output contains a secret marker");
   }
 
-  /** What the process has printed, for the log of a failed start. */
-  async startupOutput(secret) {
-    if (this.child.exitCode !== null || this.child.signalCode !== null) await this.closed;
-    const text = this.stdout.join("") + this.stderr.join("");
-    if (secret.test(text)) return "withheld, as it contains a secret marker";
-    return text.slice(-SHOWN) || "none";
-  }
-
   failure(reason) {
     const { exitCode, signalCode } = this.child;
     const ms = Math.round(performance.now() - this.started);
-    this.startupFailure = { reason, exitCode, signalCode, launchError: this.launchError?.code ?? null, ms, ports: this.ports, answer: this.answer };
-    return new Error(`workerd startup failed: stage=${this.label} reason=${reason} exit=${exitCode ?? "none"} signal=${signalCode ?? "none"} launch=${this.launchError?.code ?? "ok"} after=${ms}ms http=${this.ports.http ?? "not_listening"} inspector=${this.ports.inspector ?? "not_listening"} answer=${this.answer ?? "none"}; process output is in .harness/runtime.log`);
+    const bytes = Buffer.byteLength(this.stdout.join("") + this.stderr.join(""));
+    this.startupFailure = { reason, exitCode, signalCode, launchError: this.launchError?.code ?? null, ms, ports: this.ports, answer: this.answer, bytes };
+    return new Error(`workerd startup failed: stage=${this.label} reason=${reason} exit=${exitCode ?? "none"} signal=${signalCode ?? "none"} launch=${this.launchError?.code ?? "ok"} after=${ms}ms http=${this.ports.http ?? "not_listening"} inspector=${this.ports.inspector ?? "not_listening"} answer=${this.answer ?? "none"} output=${bytes}B; process output is in .harness/runtime.log`);
   }
 
   record() {

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createRequire } from "node:module";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { setImmediate as turn } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as delay } from "node:timers/promises";
 import { WorkerdDiagnostics, serve } from "../runtime.mjs";
 
 const platform = process.platform === "win32" ? "windows" : process.platform;
@@ -147,27 +147,64 @@ test("a slow start is waited for", async () => {
   try { assert.deepEqual(await runtime.ready("/"), { requests: 2 }); } finally { await ended(runtime); }
 });
 
+/** Waits for `script` to have reported these ports, however late it is scheduled. */
+async function reports(runtime, ...names) {
+  while (names.some(name => runtime.ports[name] === null)) await delay(5);
+}
+
+/** A process that reports an inspector and a real HTTP port, where `handler` answers each request. */
+const answering = handler => `
+  const server = require("node:http").createServer(${handler});
+  server.listen(0, "127.0.0.1", () => {
+    report({ event: "listen-inspector", port: 1 });
+    report({ event: "listen", socket: "http", port: server.address().port });
+  });`;
+
 test("a start that never ends fails and says what was missing", async () => {
   const silent = stand('report({ event: "listen-inspector", port: 1 }); setInterval(() => {}, 1000);', "silent");
   try {
-    await assert.rejects(silent.ready("/", 1000), /stage=silent reason=deadline exit=none signal=none launch=ok after=\d+ms http=not_listening inspector=1 answer=none/);
+    await reports(silent, "inspector");
+    await assert.rejects(silent.ready("/", 100), /stage=silent reason=deadline exit=none signal=none launch=ok after=\d+ms http=not_listening inspector=1 answer=none output=0B/);
   } finally { await ended(silent); }
-  const hanging = stand(`
-    const server = require("node:net").createServer(() => {});
-    server.listen(0, "127.0.0.1", () => {
-      report({ event: "listen-inspector", port: 1 });
-      report({ event: "listen", socket: "http", port: server.address().port });
-    });`, "hanging");
-  try {
-    await assert.rejects(hanging.ready("/", 1000), /reason=deadline .* http=\d+ inspector=1 answer=TimeoutError/);
-  } finally { await ended(hanging); }
+  for (const handler of ["() => {}", "(_, response) => response.writeHead(200).flushHeaders()"]) {
+    const hanging = stand(answering(handler), "hanging");
+    try {
+      await reports(hanging, "http", "inspector");
+      await assert.rejects(hanging.ready("/", 500), /stage=hanging reason=deadline .* http=\d+ inspector=1 answer=TimeoutError/);
+    } finally { await ended(hanging); }
+  }
 });
 
-test("a process that ends while it starts fails at once, with its output", async () => {
-  const runtime = stand('console.error("no such address"); process.exitCode = 3;', "ended");
-  await assert.rejects(runtime.ready("/"), /stage=ended reason=exit exit=3 .* http=not_listening/);
-  assert.equal(await runtime.startupOutput(/SECRETTOK/), "no such address\n");
-  const marked = stand('console.error("SECRETTOK"); process.exitCode = 3;', "marked");
-  await assert.rejects(marked.ready("/"), /reason=exit/);
-  assert.doesNotMatch(await marked.startupOutput(/SECRETTOK/), /SECRETTOK/);
+test("a successful answer that is not JSON fails without another try", async () => {
+  const runtime = stand(answering('(_, response) => response.end(server.seen ? "{}" : (server.seen = true, "SECRETTOK"))'), "answer");
+  try {
+    await assert.rejects(runtime.ready("/"), error => {
+      assert.match(error.message, /stage=answer reason=answer .* answer=SyntaxError/);
+      assert.doesNotMatch(error.message, /SECRETTOK/);
+      return true;
+    });
+  } finally { await ended(runtime); }
+});
+
+test("control output that workerd would not write fails the start without being shown", async () => {
+  for (const line of ["SECRETTOK", "null", '{"event":"listen","socket":"inspector","port":5}', '{"event":"listen","socket":"http","port":0}', '{"event":"listen-inspector","port":"SECRETTOK"}']) {
+    const runtime = stand(`require("node:fs").writeSync(3, ${JSON.stringify(line + "\n")}); setInterval(() => {}, 1000);`, "control");
+    try {
+      await assert.rejects(runtime.ready("/"), error => {
+        assert.match(error.message, /stage=control reason=control .* http=not_listening inspector=not_listening/);
+        assert.doesNotMatch(error.message, /SECRETTOK/);
+        return true;
+      });
+    } finally { await ended(runtime); }
+  }
+});
+
+test("a process that ends while it starts fails at once, without its output in the error", async () => {
+  const runtime = stand('console.error("SECRETTOK"); process.exitCode = 3;', "ended");
+  await assert.rejects(runtime.ready("/"), error => {
+    assert.match(error.message, /stage=ended reason=exit exit=3 .* http=not_listening .* output=10B/);
+    assert.doesNotMatch(error.message, /SECRETTOK/);
+    return true;
+  });
+  assert.equal(runtime.record().stderr, "SECRETTOK\n");
 });

@@ -166,12 +166,7 @@ const config :Workerd.Config = (
   runtimes.push(runtime);
   const worker = { child, build: sha(readFileSync(wasm)), defaultReaders };
   workers.add(worker);
-  let info;
-  try { info = await runtime.ready("/__harness/memory"); }
-  catch (error) {
-    console.error(`workerd output of ${runtime.label}: ${await runtime.startupOutput(secret)}`);
-    throw error;
-  }
+  const info = await runtime.ready("/__harness/memory");
   worker.base = `http://127.0.0.1:${runtime.ports.http}`;
   worker.inspector = `http://127.0.0.1:${runtime.ports.inspector}`;
   assert.equal(info.build, worker.build, "moduleInfo fingerprint must describe the embedded WASM");
