@@ -2672,15 +2672,35 @@ fn raw_rgb_encodes_state_the_pinned_ffmpegs_header_fields() {
 /// FFmpeg's decoder conceals damage and goes on, so the encode succeeds: what
 /// the decoder reported is printed at the levels where FFmpeg prints it, a few
 /// lines at most, and changes nothing else. With as much damage as in the
-/// second file, FFmpeg's own pictures vary from run to run. FFmpeg's threads can
-/// write into each other's lines, so a line can be missing in some runs.
-#[cfg(all(feature = "ffmpeg-fallback", not(feature = "native-h264")))]
+/// second file, FFmpeg's own pictures vary from run to run. FFmpeg can write an
+/// error without the decoder's name, into a line of `showinfo`, in some runs all
+/// of them. So each run is held to what its own FFmpeg wrote.
+#[cfg(all(unix, feature = "ffmpeg-fallback", not(feature = "native-h264")))]
 #[test]
 fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
     let Some((ffmpeg, ffprobe)) = ffmpeg() else {
         return;
     };
     let dir = dir("decode-errors");
+    // The pinned FFmpeg, with each line that a decode writes to standard error
+    // copied into a pipe behind the process's number. It may write no file.
+    let copies = dir.join("copies");
+    let pipe = Command::new("mkfifo").arg(&copies).status().unwrap();
+    assert!(pipe.success());
+    let copying = script(
+        &dir,
+        "ffmpeg",
+        &format!(
+            "case \"$*\" in *showinfo*) ;; *) exec '{0}' \"$@\";; esac\n\
+             log='{1}'.$$\nmkfifo \"$log\"\n\
+             while IFS= read -r line; do\n\
+             printf '%s\\n' \"$line\" >&2; printf '%s %s\\n' $$ \"$line\" >&3\n\
+             done < \"$log\" 3> '{1}' &\n\
+             exec '{0}' \"$@\" 2> \"$log\"",
+            ffmpeg.display(),
+            copies.display()
+        ),
+    );
     let run = |command: &mut Command| {
         let out = bounded::output(command, None, std::time::Duration::from_secs(90)).unwrap();
         assert!(out.status.success(), "{command:?}: {out:?}");
@@ -2716,31 +2736,81 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
     let one = broken("one.mp4", &[12]);
     let many = broken("many.mp4", &[1, 5, 6, 10, 12, 15, 17, 20, 23, 25]);
     let output = dir.join("out.mp4");
-    let encode = |input: &Path, level: &[&str]| {
+    let reported = "coreav ffmpeg: warning: the video decoder reported";
+    // Runs `command`, which prints nothing or what its FFmpeg wrote, up to five
+    // errors and the number of the rest, and returns the number of all.
+    let named = std::cell::Cell::new(0);
+    let check = |command: &mut Command, printed: bool| {
+        command
+            .env("COREAV_FFMPEG", &copying)
+            .env("COREAV_FALLBACK", NO_FALLBACK);
+        let path = copies.clone();
+        let reader = std::thread::spawn(move || std::fs::read(path).unwrap());
+        let open = std::fs::File::options().write(true).open(&copies).unwrap();
+        let (_, messages) = run(command);
+        drop(open);
+        let copied = String::from_utf8_lossy(&reader.join().unwrap()).into_owned();
+        let mut decodes = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for (process, line) in copied.lines().map(|line| line.split_once(' ').unwrap()) {
+            let errors = decodes.entry(process).or_default();
+            errors.extend(decoder_error(line));
+        }
+        let decodes: Vec<Vec<&str>> = decodes.into_values().collect();
+        assert!(!decodes.is_empty(), "{command:?}");
+        if !printed {
+            assert_eq!(messages, "", "{command:?}");
+            return 0;
+        }
+        // The errors of all decodes, each as often as the decode with most of it.
+        let mut all: Vec<&str> = Vec::new();
+        for errors in &decodes {
+            let mut same = all.clone();
+            for error in errors {
+                match same.iter().position(|known| known == error) {
+                    Some(at) => drop(same.swap_remove(at)),
+                    None => all.push(error),
+                }
+            }
+        }
+        let text = format!("{reported}: [h264] ");
+        let mut rest = all.clone();
+        let mut shown = 0;
+        let mut more = 0;
+        for line in messages.lines() {
+            assert_eq!(more, 0, "{command:?}: {messages}");
+            if let Some(error) = line.strip_prefix(&text) {
+                let at = rest.iter().position(|known| *known == error);
+                rest.swap_remove(at.unwrap_or_else(|| panic!("{command:?}: {messages}{all:?}")));
+                shown += 1;
+            } else {
+                let count = line.strip_prefix(reported).unwrap().trim_start();
+                more = count.split_once(" more error").unwrap().0.parse().unwrap();
+                assert!(more > 0, "{command:?}: {messages}");
+            }
+        }
+        let least = match all.len() {
+            count @ 0..=5 => count,
+            _ => decodes.iter().map(Vec::len).max().unwrap(),
+        };
+        let total = shown + more;
+        assert!(
+            (least..=all.len()).contains(&total) && shown == total.min(5),
+            "{command:?}: {messages}{decodes:?}"
+        );
+        named.set(named.get() + total);
+        total
+    };
+    let encode = |input: &Path, level: &[&str], printed: bool| {
         let mut command = Command::new(bin());
         command.arg("ffmpeg").args(level).args(["-y", "-i"]);
         command.arg(input).args(["-c:v", "libx264"]).arg(&output);
-        command
-            .env("COREAV_FFMPEG", &ffmpeg)
-            .env("COREAV_FALLBACK", NO_FALLBACK);
-        let (_, messages) = run(&mut command);
-        (std::fs::read(&output).unwrap(), messages)
+        let total = check(&mut command, printed);
+        (std::fs::read(&output).unwrap(), total)
     };
-    let reported = "coreav ffmpeg: warning: the video decoder reported";
-    assert_eq!(encode(&whole, &[]).1, "");
-    for (input, more) in [(&one, false), (&many, true)] {
-        let (bytes, messages) = encode(input, &[]);
-        let lines: Vec<&str> = messages.lines().collect();
-        let text = format!("{reported}: [h264] ");
-        let texts = lines.iter().take_while(|line| line.starts_with(&text));
-        let texts = texts.count();
-        assert!((1..=5).contains(&texts), "{messages}");
-        assert_eq!(lines.len() - texts, usize::from(more), "{messages}");
-        if more {
-            let rest = lines[texts].strip_prefix(reported).unwrap();
-            let count = rest.trim_start().split_once(" more error").unwrap().0;
-            assert!(count.parse::<u64>().unwrap() > 0, "{messages}");
-        }
+    assert_eq!(encode(&whole, &[], true).1, 0);
+    for (input, many) in [(&one, false), (&many, true)] {
+        let (bytes, total) = encode(input, &[], true);
+        assert_eq!(total > 5, many, "{total}");
         for (level, printed) in [
             ("quiet", false),
             ("fatal", false),
@@ -2749,10 +2819,8 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
             ("error", true),
             ("warning", true),
         ] {
-            let (same, messages) = encode(input, &["-v", level]);
-            assert!(more || same == bytes, "{level}");
-            assert_eq!(messages.contains(reported), printed, "{level}: {messages}");
-            assert!(printed || messages.is_empty(), "{level}: {messages}");
+            let (same, _) = encode(input, &["-v", level], printed);
+            assert!(many || same == bytes, "{level}");
         }
     }
     // A value of flags alone keeps the level before it.
@@ -2761,20 +2829,13 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
         (["-loglevel", "fatal", "-loglevel", "+level"], false),
         (["-v", "quiet", "-v", "repeat+error"], true),
     ] {
-        let (_, messages) = encode(&one, &levels);
-        assert_eq!(messages.contains(reported), printed, "{levels:?}");
-        assert!(printed || messages.is_empty(), "{levels:?}: {messages}");
+        encode(&one, &levels, printed);
     }
     for (level, printed) in [("error", true), ("fatal", false)] {
         let mut command = Command::new(bin());
         command.args(["ffmpeg", "-v", level, "-y", "-i"]).arg(&one);
-        command
-            .args(["-update", "1"])
-            .arg(dir.join("last.png"))
-            .env("COREAV_FFMPEG", &ffmpeg)
-            .env("COREAV_FALLBACK", NO_FALLBACK);
-        let (_, messages) = run(&mut command);
-        assert_eq!(messages.contains(reported), printed, "{level}: {messages}");
+        command.args(["-update", "1"]).arg(dir.join("last.png"));
+        check(&mut command, printed);
     }
     let mut command = Command::new(bin());
     command
@@ -2787,46 +2848,30 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
         .args(["ffmpeg", "-v", "error", "-y", "-i"])
         .arg(&one);
     command.args(["-c:v", "libx264", "-f", "hls"]);
-    command
-        .arg(dir.join("out.m3u8"))
-        .env("COREAV_FFMPEG", &ffmpeg)
-        .env("COREAV_FALLBACK", NO_FALLBACK);
-    let each_once = |messages: &str| {
-        let lines: Vec<&str> = messages.lines().collect();
-        assert!(!lines.is_empty());
-        for (at, line) in lines.iter().enumerate() {
-            assert!(line.starts_with(reported), "{messages}");
-            assert!(!lines[..at].contains(line), "{messages}");
-        }
-    };
-    each_once(&encode(&one, &["-v", "error"]).1);
-    each_once(&run(&mut command).1);
+    check(command.arg(dir.join("out.m3u8")), true);
     // The limit is the command's, and what every output reports counts once.
-    for (input, limit) in [(&one, 5), (&many, 6)] {
+    for input in [&one, &many] {
         let mut command = Command::new(bin());
         command.args(["ffmpeg", "-v", "error", "-y", "-i"]);
         command.arg(input);
         for name in ["1.mp4", "2.mp4", "3.mp4", "4.mp4"] {
             command.args(["-c:v", "libx264"]).arg(dir.join(name));
         }
-        command
-            .env("COREAV_FFMPEG", &ffmpeg)
-            .env("COREAV_FALLBACK", NO_FALLBACK);
-        let (_, messages) = run(&mut command);
-        assert!(
-            (1..=limit).contains(&messages.lines().count()),
-            "{messages}"
-        );
-        assert_eq!(
-            messages.matches(" more error").count(),
-            limit - 5,
-            "{messages}"
-        );
-        if limit == 5 {
-            each_once(&messages);
-        }
+        check(&mut command, true);
     }
+    assert!(named.get() > 0);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The error that `line` of FFmpeg's log states under the name of its H.264 decoder.
+#[cfg(all(unix, feature = "ffmpeg-fallback", not(feature = "native-h264")))]
+fn decoder_error(line: &str) -> Option<&str> {
+    let (contexts, error) = line.split_once("] [error] ")?;
+    let of_the_decoder = contexts.starts_with('[')
+        && contexts
+            .split('[')
+            .any(|name| name.starts_with("h264 @ ") || name.starts_with("dec:h264 @ "));
+    of_the_decoder.then_some(error.trim())
 }
 
 /// Either encoder program is told the source's rate and spends `-b:v` as
