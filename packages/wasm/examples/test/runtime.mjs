@@ -12,7 +12,7 @@ function reported(line) {
   try { message = JSON.parse(line); } catch { return null; }
   const { event, socket, port } = message ?? {};
   const name = event === "listen-inspector" ? "inspector" : event === "listen" && socket === "http" ? "http" : null;
-  return name && Number.isInteger(port) && port > 0 && port < 65536 ? { [name]: port } : null;
+  return name && Number.isInteger(port) && port > 0 && port < 65536 ? { name, port } : null;
 }
 
 export class WorkerdDiagnostics {
@@ -36,41 +36,52 @@ export class WorkerdDiagnostics {
       const lines = (line + chunk).split("\n");
       line = lines.pop();
       for (const found of lines.map(reported)) {
-        if (found) Object.assign(this.ports, found);
+        if (found && !Object.values(this.ports).includes(found.port)) this.ports[found.name] = found.port;
         else this.controlBroken = true;
       }
     });
   }
 
+  /** Throws if the process could not be launched, has ended, or wrote something else than two different ports. */
+  async check() {
+    if (this.launchError) throw this.failure("launch");
+    if (this.child.exitCode !== null || this.child.signalCode !== null) {
+      await this.closed;
+      throw this.failure("exit");
+    }
+    if (this.controlBroken) throw this.failure("control");
+  }
+
   /**
    * The JSON that the worker answers at `path` once it has started. A start
-   * may be slow, so it fails only after `limit` milliseconds, or at once if the
-   * process ends or writes something else than its ports or JSON.
+   * may be slow, so waiting for it ends only after `limit` milliseconds, but a
+   * process that `check` refuses, before or after its answer, has not started.
    */
   async ready(path, limit = 60000) {
     const end = performance.now() + limit;
     do {
-      if (this.launchError) throw this.failure("launch");
-      if (this.child.exitCode !== null || this.child.signalCode !== null) {
-        await this.closed;
-        throw this.failure("exit");
-      }
-      if (this.controlBroken) throw this.failure("control");
+      await this.check();
       if (this.ports.http && this.ports.inspector) {
         let ok = false;
+        let answer = null;
         try {
           const response = await fetch(`http://127.0.0.1:${this.ports.http}${path}`, { signal: AbortSignal.timeout(Math.max(1, Math.ceil(end - performance.now()))) });
           this.answer = response.status;
           ok = response.ok;
           const text = await response.text();
-          if (ok) return JSON.parse(text);
+          if (ok) answer = { json: JSON.parse(text) };
         } catch (error) {
           this.answer = error.cause?.code ?? error.name;
           if (ok && error.name !== "TimeoutError") throw this.failure("answer");
         }
+        if (answer) {
+          await this.check();
+          return answer.json;
+        }
       }
       await delay(20);
     } while (performance.now() < end);
+    await this.check();
     throw this.failure("deadline");
   }
 

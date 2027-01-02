@@ -147,9 +147,14 @@ test("a slow start is waited for", async () => {
   try { assert.deepEqual(await runtime.ready("/"), { requests: 2 }); } finally { await ended(runtime); }
 });
 
-/** Waits for `script` to have reported these ports, however late it is scheduled. */
-async function reports(runtime, ...names) {
-  while (names.some(name => runtime.ports[name] === null)) await delay(5);
+/** Waits for `condition`, however late the process is scheduled, and fails if the process can no longer meet it. */
+async function until(runtime, condition) {
+  const end = performance.now() + 60000;
+  while (!condition()) {
+    await runtime.check();
+    assert.ok(performance.now() < end, "the process never got this far");
+    await delay(5);
+  }
 }
 
 /** A process that reports an inspector and a real HTTP port, where `handler` answers each request. */
@@ -163,13 +168,13 @@ const answering = handler => `
 test("a start that never ends fails and says what was missing", async () => {
   const silent = stand('report({ event: "listen-inspector", port: 1 }); setInterval(() => {}, 1000);', "silent");
   try {
-    await reports(silent, "inspector");
+    await until(silent, () => silent.ports.inspector);
     await assert.rejects(silent.ready("/", 100), /stage=silent reason=deadline exit=none signal=none launch=ok after=\d+ms http=not_listening inspector=1 answer=none output=0B/);
   } finally { await ended(silent); }
   for (const handler of ["() => {}", "(_, response) => response.writeHead(200).flushHeaders()"]) {
     const hanging = stand(answering(handler), "hanging");
     try {
-      await reports(hanging, "http", "inspector");
+      await until(hanging, () => hanging.ports.http && hanging.ports.inspector);
       await assert.rejects(hanging.ready("/", 500), /stage=hanging reason=deadline .* http=\d+ inspector=1 answer=TimeoutError/);
     } finally { await ended(hanging); }
   }
@@ -197,6 +202,25 @@ test("control output that workerd would not write fails the start without being 
       });
     } finally { await ended(runtime); }
   }
+});
+
+test("one port for both sockets fails the start", async () => {
+  const runtime = stand('report({ event: "listen", socket: "http", port: 5 }); report({ event: "listen-inspector", port: 5 }); setInterval(() => {}, 1000);', "ports");
+  try { await assert.rejects(runtime.ready("/"), /stage=ports reason=control .* http=5 inspector=not_listening/); } finally { await ended(runtime); }
+});
+
+test("control output that breaks while the worker answers fails the start", async () => {
+  const runtime = stand(answering(`(request, response) => {
+    if (request.url === "/release") { server.held.end("{}"); response.end(); return; }
+    server.held = response;
+    require("node:fs").writeSync(3, "SECRETTOK\\n");
+  }`), "late");
+  try {
+    await Promise.all([
+      assert.rejects(runtime.ready("/"), /stage=late reason=control .* answer=200/),
+      until(runtime, () => runtime.controlBroken).then(() => fetch(`http://127.0.0.1:${runtime.ports.http}/release`)),
+    ]);
+  } finally { await ended(runtime); }
 });
 
 test("a process that ends while it starts fails at once, without its output in the error", async () => {
