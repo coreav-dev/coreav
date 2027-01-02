@@ -237,7 +237,7 @@ pub(crate) fn plan<S: Source>(
         InBand::default()
     };
     Ok(Plan {
-        container_color: ColorInfo::default(),
+        container_color: stream.color,
         indexed: track.sample_count > 0,
         warnings,
         stream_index: track.stream_index,

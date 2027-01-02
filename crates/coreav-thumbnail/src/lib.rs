@@ -475,7 +475,6 @@ fn plan_with_planning<S: Source>(
     // The colour a decoder applies: the coded data's or the container's,
     // per codec, as FFmpeg's decoders do.
     let header = first_keyframe_header(source, &plan, planning)?;
-    plan.container_color = plan.stream.color;
     plan.stream.color = color::applied_with_planning(
         plan.stream.codec,
         plan.stream.config.as_ref(),

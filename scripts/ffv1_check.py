@@ -218,6 +218,27 @@ def stored_ns(ticks, time_base):
     return ((2 * value.numerator + value.denominator) // (2 * value.denominator)) * SCALE_NS
 
 
+def bt709_samples(frame, width, height):
+    """The 8-bit limited-range 4:2:0 BT.601 samples of `frame` in BT.709, unrounded (ITU-T H.273, 8.3)."""
+    luma, columns = width * height, width // 2
+    chroma = luma // 4
+    (kr, kb), (new_kr, new_kb) = (0.299, 0.114), (0.2126, 0.0722)
+    kg = 1 - kr - kb
+    new_luma, sums = [0.0] * luma, [[0.0] * chroma, [0.0] * chroma]
+    for index in range(luma):
+        row, column = divmod(index, width)
+        site = row // 2 * columns + column // 2
+        y = (frame[index] - 16) / 219
+        cb, cr = ((frame[luma + plane * chroma + site] - 128) / 224 for plane in (0, 1))
+        red, blue = y + 2 * (1 - kr) * cr, y + 2 * (1 - kb) * cb
+        red, green, blue = (min(max(value, 0), 1) for value in (red, (y - kr * red - kb * blue) / kg, blue))
+        y = new_kr * red + (1 - new_kr - new_kb) * green + new_kb * blue
+        new_luma[index] = 16 + 219 * y
+        sums[0][site] += (blue - y) / (2 * (1 - new_kb))
+        sums[1][site] += (red - y) / (2 * (1 - new_kr))
+    return new_luma + [128 + 224 * value / 4 for plane in sums for value in plane]
+
+
 def source_expectation(name, document):
     [stream] = document['streams']
     frames = document['frames']
@@ -346,52 +367,90 @@ def cli_cases(coreav, ffmpeg, ffprobe, work, records):
     observed = probe(ffprobe, changing)['frames']
     require([(frame['width'], frame['height']) for frame in observed] == [(32, 24), (64, 24)],
             'mid-stream fixture did not change decoded geometry')
-    destination = work / 'terminal-frame-change.mkv'
-    destination.write_bytes(b'preserved destination')
-    before = fallback_log.stat().st_size if fallback_log.exists() else 0
-    result = run([coreav, 'ffmpeg', '-y', '-i', changing, '-an', '-sn', '-dn', '-c:v', 'ffv1', destination],
-                 env=env, allow_failure=True, output_limit=65536)
-    require(result.returncode == 1 and not result.stdout and
-            b'video geometry, format or colour changes' in result.stderr,
-            f'mid-stream frame change must be terminal: {result.returncode}: {result.stderr!r}')
-    require(destination.read_bytes() == b'preserved destination', 'mid-stream failure replaced the destination')
-    require((fallback_log.stat().st_size if fallback_log.exists() else 0) == before,
-            'mid-stream failure attempted fallback')
-    records.append({'case': 'terminal-frame-change', 'result': 'failed, destination preserved, no fallback'})
+
+    def terminal(name, source, diagnostic, flags=()):
+        destination = work / f'terminal-{name}.mkv'
+        destination.write_bytes(b'preserved destination')
+        before = fallback_log.stat().st_size if fallback_log.exists() else 0
+        result = run([coreav, *flags, 'ffmpeg', '-y', '-i', source, '-an', '-sn', '-dn', '-c:v', 'ffv1', destination],
+                     env=env, allow_failure=True, output_limit=65536)
+        cause = name.replace('-', ' ')
+        require(result.returncode == 1 and not result.stdout and diagnostic in result.stderr,
+                f'mid-stream {cause} must be terminal: {result.returncode}: {result.stderr!r}')
+        require(destination.read_bytes() == b'preserved destination', f'mid-stream {cause} replaced the destination')
+        require((fallback_log.stat().st_size if fallback_log.exists() else 0) == before,
+                f'mid-stream {cause} attempted fallback')
+        records.append({'case': f'terminal-{name}', 'result': 'failed, destination preserved, no fallback'})
+
+    terminal('frame-change', changing, b'video geometry, format or colour changes')
+
+    def join(name, parts):
+        elementary, joined = work / f'{name}.h264', work / f'{name}.mkv'
+        elementary.write_bytes(b''.join(map(bounded_bytes, parts)))
+        run([ffmpeg, '-nostdin', '-v', 'error', '-fflags', '+genpts', '-r', '25', '-i', elementary,
+             '-map', '0:v:0', '-c:v', 'copy', joined])
+        return joined, probe(ffprobe, joined)
 
     parts = []
     for matrix in ('bt709', 'smpte170m'):
         part = work / f'colour-{matrix}.h264'
-        run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=32x24:rate=25',
-             '-frames:v', '3', '-colorspace', matrix, '-c:v', 'libx264', '-bf', '0', '-threads', '1',
-             '-pix_fmt', 'yuv420p', part])
-        parts.append(bounded_bytes(part))
-    elementary = work / 'colour-changing.h264'
-    elementary.write_bytes(b''.join(parts))
-    changing = work / 'colour-changing.mkv'
-    run([ffmpeg, '-nostdin', '-v', 'error', '-fflags', '+genpts', '-r', '25', '-i', elementary,
-         '-map', '0:v:0', '-c:v', 'copy', changing])
-    observed = probe(ffprobe, changing)['frames']
-    require([frame.get('color_space') for frame in observed] ==
+        run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=32x24:rate=1',
+             '-frames:v', '3', '-vf', 'settb=1/25,setpts=N,fps=25,setsar=4/3,setparams=range=limited:'
+             f'color_primaries={matrix}:color_trc={matrix}:colorspace={matrix}',
+             '-c:v', 'libx264', '-crf', '12', '-bf', '0', '-threads', '1', '-pix_fmt', 'yuv420p', part])
+        parts.append(part)
+    unconvertible = work / 'colour-ycgco.h264'
+    run([ffmpeg, '-nostdin', '-v', 'error', '-i', parts[1], '-c:v', 'copy', '-bsf:v',
+         'h264_metadata=matrix_coefficients=8', unconvertible])
+    changing, document = join('colour-changing', parts)
+    [stream], frames = document['streams'], document['frames']
+    require([frame.get('color_space') for frame in frames] ==
             ['bt709'] * 3 + ['smpte170m'] * 3, 'mid-stream fixture did not change decoded colour')
     require(all((frame.get('width'), frame.get('height'), frame.get('pix_fmt')) ==
-                (32, 24, 'yuv420p') for frame in observed), 'colour-change fixture changed geometry or format')
-    for strict in (False, True):
-        destination = work / f'terminal-colour-change-{int(strict)}.mkv'
-        destination.write_bytes(b'preserved destination')
-        before = fallback_log.stat().st_size if fallback_log.exists() else 0
-        result = run([coreav, *(['--strict-safe'] if strict else []), 'ffmpeg', '-y', '-i', changing,
-                      '-an', '-sn', '-dn', '-c:v', 'ffv1', destination], env=env, allow_failure=True,
-                     output_limit=65536)
-        require(result.returncode == 1 and not result.stdout and
-                (b'conflicting stream and frame colour' in result.stderr or
-                 b'video geometry, format or colour changes' in result.stderr),
-                f'mid-stream colour change must be terminal: {result.returncode}: {result.stderr!r}')
-        require(destination.read_bytes() == b'preserved destination', 'mid-stream colour change replaced the destination')
-        require((fallback_log.stat().st_size if fallback_log.exists() else 0) == before,
-                'mid-stream colour change attempted fallback')
-        records.append({'case': f'terminal-colour-change-{int(strict)}',
-                        'result': 'failed, destination preserved, no fallback'})
+                (32, 24, 'yuv420p') for frame in frames), 'colour-change fixture changed geometry or format')
+    expected = Expected.parse({
+        'name': 'colour-change', 'width': 32, 'height': 24, 'pix_fmt': 'yuv420p', 'frames': 6,
+        'pts_ns': [stored_ns(frame['pts'], stream['time_base']) for frame in frames],
+        'duration_ns': [stored_ns(frame['duration'], stream['time_base']) for frame in frames],
+        'sample_aspect_ratio': '4:3', 'color': {'color_range': 'tv', **dict.fromkeys(COLOR_FIELDS[1:], 'bt709')}})
+    size, luma = expected.frame_bytes, expected.width * expected.height
+    source = run([ffmpeg, '-nostdin', '-v', 'error', '-i', changing, '-vf', 'setparams=colorspace=bt709',
+                  '-fps_mode', 'passthrough', '-f', 'rawvideo', '-'], output_limit=size * 6).stdout
+    require(len(source) == size * 6, 'colour-change source: complete raw byte count')
+    source = [source[start:start + size] for start in range(0, size * 6, size)]
+
+    def distance(ours, theirs, start=0, stop=size):
+        return sum(abs(a - b) for a, b in zip(ours[start:stop], theirs[start:stop])) / (stop - start)
+
+    require(expected.duration_ns == (40_000_000,) * 6, 'colour-change fixture has other frame durations')
+    require(all(distance(a, b) > 2 for index in (0, 3) for a, b in
+                ((source[index], source[index + 1]), (source[index + 1], source[index + 2]))),
+            'colour-change fixture repeats a frame')
+    exact = [bt709_samples(frame, 32, 24) for frame in source[3:]]
+    for name, command in (('oracle', [ffmpeg, '-nostdin']), ('coreav', [coreav, 'ffmpeg']),
+                          ('strict', [coreav, '--strict-safe', 'ffmpeg'])):
+        path = work / f'colour-change-{name}.mkv'
+        every_frame_a_keyframe = ['-g', '1'] if name == 'oracle' else []
+        run([*command, '-v', 'error', '-y', '-i', changing, '-an', '-sn', '-dn', '-c:v', 'ffv1',
+             *every_frame_a_keyframe, path], env=os.environ if name == 'oracle' else env)
+        compare_probe(expected, probe(ffprobe, path))
+        written = decode(ffmpeg, path, expected)
+        require(len(written) == size * 6, f'colour-change {name}: complete raw byte count')
+        require(written[:size * 3] == b''.join(source[:3]), f'colour-change {name}: the first part changed')
+        for index, samples in enumerate(exact, 3):
+            ours = written[index * size:(index + 1) * size]
+            for start, stop in ((0, luma), (luma, luma * 5 // 4), (luma * 5 // 4, size)):
+                off = distance(ours, samples, start, stop)
+                require(off < 1.5, f'colour-change {name}: frame {index}, plane at {start} is {off} off')
+            if name != 'oracle':
+                most = max(abs(a - b) for a, b in zip(ours, samples))
+                require(most < 0.52, f'colour-change {name}: a sample of frame {index} is {most} off')
+        records.append({'case': f'colour-change-{name}', 'result': 'the first colours'})
+    changing, document = join('colour-unconvertible', [parts[0], unconvertible])
+    require([frame.get('color_space') for frame in document['frames']] == ['bt709'] * 3 + ['ycgco'] * 3,
+            'unconvertible fixture did not change decoded colour')
+    for strict, flags in enumerate(([], ['--strict-safe'])):
+        terminal(f'colour-change-{strict}', changing, b'conflicting stream and frame colour', flags)
     require(not marker.exists(), 'an external encoder was invoked')
     if fallback_log.exists():
         for line in bounded_bytes(fallback_log, 1024 * 1024).splitlines():
