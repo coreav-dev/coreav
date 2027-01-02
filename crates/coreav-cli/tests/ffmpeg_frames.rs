@@ -5831,6 +5831,23 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
             assert_eq!(counted, expected, "{list:?} {extension} {before:?} {name}");
         }
     }
+    // FFmpeg drops a first frame that starts before the edit list does.
+    let (joined, cut) = (f.dir.join("joined.mp4"), f.dir.join("cut.mp4"));
+    join_parts(&f, &["a", "b"], &joined);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "0.05", "-i"])
+            .arg(&joined)
+            .args(["-c", "copy"])
+            .arg(&cut),
+    );
+    for name in ["frames.yuv", "%02d.png"] {
+        assert_eq!(
+            limited(&f, &cut, &["-t", "0.85"], &[], name),
+            [18, 18],
+            "{name}"
+        );
+    }
 }
 
 /// Writes the Matroska files `parts` one after the other, as they are coded.

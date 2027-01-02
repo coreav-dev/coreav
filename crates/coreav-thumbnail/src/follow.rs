@@ -9,7 +9,7 @@ use coreav_decode::{Codec, DecoderInfo};
 use coreav_frame::{ColorInfo, Frame, Picture, PixelFormat};
 use coreav_isobmff::Source;
 
-use crate::{Given, VideoStream};
+use crate::{Given, StreamPacket, VideoStream};
 
 /// The colours of a picture, and the width and height of a pixel in H.264.
 pub type Tags = (ColorInfo, Option<(u16, u16)>);
@@ -93,8 +93,10 @@ impl VideoStream {
         counting: Counting,
         (start, length): (i128, i128),
     ) -> BTreeSet<usize> {
-        let shown = || self.packets.iter().filter(|packet| packet.presented);
-        let times = || shown().map(|packet| i128::from(packet.pts));
+        // FFmpeg drops a first frame that starts before the edit list does.
+        let edit = self.presentation.map_or(i64::MIN, |window| window.start);
+        let shown = |packet: &&StreamPacket| packet.presented && packet.pts >= edit;
+        let times = || self.packets.iter().filter(shown).map(|p| i128::from(p.pts));
         let from = times().min().unwrap_or(0).saturating_add(start);
         let from = times().filter(|pts| *pts >= from).min().unwrap_or(from);
         let mut end = from.saturating_add(length);
