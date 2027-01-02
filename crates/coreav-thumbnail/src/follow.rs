@@ -34,12 +34,11 @@ fn states_colors(codec: Codec, decoder: &DecoderInfo) -> bool {
 pub struct Counting {
     /// As many pictures are reordered.
     pub delay: usize,
-    /// FFmpeg names another pixel format for full range: 8-bit H.264 and HEVC.
-    pub full_format: bool,
     /// The output can't follow pictures of another size or pixel format.
     pub one_shape: bool,
-    /// The output decodes one picture past the end.
-    pub reads_on: bool,
+    /// The output is an encode, which takes pictures only in the order of their
+    /// times. Other output decodes one picture past the end.
+    pub encode: bool,
 }
 
 impl VideoStream {
@@ -80,16 +79,16 @@ impl VideoStream {
     /// the pictures shown before them, where it starts as
     /// [`StatedColors::new`] says. It then counts a limit of the input anew.
     /// The last `delay` pictures before a change, as many as are reordered, have
-    /// the new matrix and range already where they state none.
+    /// the new matrix already where they state none.
     /// Only those that can move the end of the pictures from `start` ticks
-    /// after the first one on that `length` ticks hold, and for an output of
-    /// `one_shape` only those that don't move it past the first picture of
-    /// another one. `None` where it is `late` before all are found.
+    /// after the first one on that `length` ticks hold. For an output of
+    /// `one_shape` they don't move it past the first picture of another one, and
+    /// in an `encode` not past one that is decoded after a later one. `None`
+    /// where it is `late` before all are found.
     ///
-    /// Until a picture states a matrix or range, FFmpeg has those that it found
-    /// when it opened the file. How many packets it decodes for that depends on
-    /// every track, in AV1 and in H.264 without reordered pictures, so the first
-    /// ones stated there are never a change.
+    /// The first matrix and the first range stated are never a change. Until then
+    /// FFmpeg has those that it found when it opened the file, and what it finds
+    /// depends on every track.
     pub fn color_changes<S: Source>(
         &self,
         source: &mut S,
@@ -105,17 +104,8 @@ impl VideoStream {
         let from = times().min().unwrap_or(0).saturating_add(start);
         let from = times().filter(|pts| *pts >= from).min().unwrap_or(from);
         let mut end = from.saturating_add(length);
-        let Counting {
-            delay, full_format, ..
-        } = counting;
-        let unsure = match self.stream.codec {
-            Codec::Av1 => true,
-            codec => codec == Codec::H264 && delay == 0,
-        };
-        let initial = match unsure {
-            true => self.container_color,
-            false => self.opened_color(source),
-        };
+        let delay = counting.delay;
+        let initial = self.container_color;
         let mut colors = StatedColors::read(self, source, false, first, given, initial);
         let counted = |color: ColorInfo| (color.matrix, color.full_range);
         let mut before = counted(colors.tags.0);
@@ -156,53 +146,48 @@ impl VideoStream {
             true => self.another_shape(source, first..=read, late)?,
             false => None,
         };
+        let moved = self
+            .out_of_order(first)
+            .filter(|_| counting.encode && changed);
+        let other = other.into_iter().chain(moved).min();
         // The last picture before the first one of another shape.
         let before_other = other.and_then(|other| times().filter(|pts| *pts < other).max());
         let stated = |color: ColorInfo| color.matrix.filter(|matrix| *matrix != 2);
         let given = |(key, (tags, _)): (&(i64, usize), &(Tags, bool))| {
-            (*key, stated(tags.0), tags.0.full_range, tags.0.matrix)
+            (*key, stated(tags.0), tags.0.full_range)
         };
         let mut shown: Vec<_> = colors.all.iter().map(given).collect();
         shown.sort_by_key(|(key, ..)| runs.get(&key.1));
-        // What the next picture that states a matrix or range has, as far as
-        // `delay` pictures on.
+        // The matrix of the next picture that states one, as far as `delay` pictures on.
         let mut ahead = Vec::with_capacity(shown.len());
-        let (mut matrices, mut ranges) = (None, None);
-        for (place, &(_, matrix, range, _)) in shown.iter().enumerate().rev() {
-            matrices = matrix.map(|matrix| (place, matrix)).or(matrices);
-            ranges = range.map(|range| (place, range)).or(ranges);
-            let near = |at: usize| at.saturating_sub(place) <= delay;
-            ahead.push((
-                matrices.filter(|(at, _)| near(*at)).map(|found| found.1),
-                ranges.filter(|(at, _)| near(*at)).map(|found| found.1),
-            ));
+        let mut next = None;
+        for (place, &(_, matrix, _)) in shown.iter().enumerate().rev() {
+            next = matrix.map(|matrix| (place, matrix)).or(next);
+            let near = next.filter(|(at, _)| at.saturating_sub(place) <= delay);
+            ahead.push(near.map(|(_, matrix)| matrix));
         }
-        let mut before: Option<(Option<u8>, Option<bool>, Option<bool>)> = None;
-        let mut unknown = (unsure, unsure);
-        let (mut last, mut full) = (2, None);
+        let mut before = None;
+        let mut known = false;
         let mut changes = BTreeSet::new();
         let (mut end, mut ended) = (from.saturating_add(length), false);
         let pictures = shown.iter().zip(ahead.into_iter().rev());
-        for (&((time, index), _, range, code), (next_matrix, next_range)) in pictures {
-            // H.264 takes the other format on only with another matrix,
-            // also with one that is named as unspecified.
-            let renewed = code.is_some_and(|code| code != last);
-            if full.is_none() || renewed || self.stream.codec != Codec::H264 {
-                full = Some(range == Some(true));
-            }
-            last = code.unwrap_or(last);
-            let now = (next_matrix, next_range, full.filter(|_| full_format));
-            let found = (unknown.0 && now.0.is_some(), unknown.1 && now.1.is_some());
-            unknown = (unknown.0 && !found.0, unknown.1 && !found.1);
-            if before.replace(now).is_some_and(|before| {
-                before.0 != now.0 && !found.0
-                    || before.1 != now.1 && !found.1
-                    || before.2 != now.2 && found == (false, false)
-            }) {
+        for (&((time, index), _, range), matrix) in pictures {
+            let first = !known && matrix.is_some();
+            known |= first;
+            if before
+                .replace((matrix, range))
+                .is_some_and(|(before, stated)| {
+                    before != matrix && !first || stated.is_some() && stated != range
+                })
+            {
+                // An encode limits the pictures in the order of their times.
+                if ended && counting.encode {
+                    break;
+                }
                 let until = i128::from(time).saturating_add(length);
                 if !ended {
                     let reached =
-                        |other| until > other || counting.reads_on && before_other < Some(until);
+                        |other| until > other || !counting.encode && before_other < Some(until);
                     if other.is_some_and(reached) {
                         break;
                     }
@@ -249,6 +234,25 @@ impl VideoStream {
             (shape.size, shape.format) = now;
         }
         Some(None)
+    }
+
+    /// The earliest time from packet `first` on of a picture that decoding gives
+    /// after one of a later time, as where joined parts overlap.
+    fn out_of_order(&self, first: usize) -> Option<i128> {
+        // The latest time before a keyframe, and that of the pictures after it.
+        let (mut before, mut latest) = (None, None);
+        let mut found: Option<i64> = None;
+        for packet in self.packets.iter().skip(first) {
+            if packet.keyframe {
+                before = latest;
+            }
+            if packet.presented {
+                latest = latest.max(Some(packet.pts));
+                let early = Some(packet.pts) < before;
+                found = found.into_iter().chain(early.then_some(packet.pts)).min();
+            }
+        }
+        found.map(i128::from)
     }
 
     /// The times of the pictures of `packets`, each with how many others of its

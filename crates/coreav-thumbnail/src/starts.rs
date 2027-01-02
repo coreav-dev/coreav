@@ -102,7 +102,13 @@ impl VideoStream {
         if container.matrix.is_some_and(|matrix| matrix != 2) {
             return container;
         }
-        let (start, color) = self.first_color(source);
+        let first = self.packets.iter().position(|packet| packet.keyframe);
+        let start = self.read_start(source, first.unwrap_or(0));
+        let start = start.unwrap_or_default();
+        let color = match start.color {
+            Some(_) => self.color_after(&start, container),
+            None => self.configured_tags(container).0,
+        };
         if !in_order || self.indexed {
             return color;
         }
@@ -129,32 +135,6 @@ impl VideoStream {
         ColorInfo {
             full_range: color.full_range,
             ..now
-        }
-    }
-
-    /// What the first sync sample of H.264 states, and the colour it gives.
-    fn first_color<S: Source>(&self, source: &mut S) -> (Start, ColorInfo) {
-        let first = self.packets.iter().position(|packet| packet.keyframe);
-        let start = self.read_start(source, first.unwrap_or(0));
-        let start = start.unwrap_or_default();
-        let color = match start.color {
-            Some(_) => self.color_after(&start, self.container_color),
-            None => self.configured_tags(self.container_color).0,
-        };
-        (start, color)
-    }
-
-    /// [`Self::opening_color`] for reordered pictures, with the range that the
-    /// container states, or else the first sync sample.
-    pub(crate) fn opened_color<S: Source>(&self, source: &mut S) -> ColorInfo {
-        let color = self.opening_color(source, false);
-        let first = || match self.stream.codec {
-            Codec::H264 => self.first_color(source).1.full_range,
-            _ => color.full_range,
-        };
-        ColorInfo {
-            full_range: self.container_color.full_range.or_else(first),
-            ..color
         }
     }
 
@@ -1073,9 +1053,8 @@ mod tests {
             let video = h264(packets.collect());
             let counting = crate::follow::Counting {
                 delay,
-                full_format: true,
                 one_shape: true,
-                reads_on: true,
+                encode: false,
             };
             let source = &mut SliceSource::new(&file);
             video.color_changes(source, (0, at(0)), counting, (0, 2), late)

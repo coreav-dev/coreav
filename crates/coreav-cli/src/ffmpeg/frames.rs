@@ -243,14 +243,14 @@ fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
 /// anew because the matrix or range changes there, when it starts to decode at
 /// packet `first`. Where another size or pixel format would end a native output,
 /// only those before which it wouldn't come, also in the picture past the end
-/// if the output `reads_on` to it.
+/// that output other than an `encode` decodes.
 pub(super) fn limits_anew<S: Source>(
     command: &Command,
     report: &Report,
     video: &VideoStream,
     source: &mut S,
     first: usize,
-    reads_on: bool,
+    encode: bool,
 ) -> Result<BTreeSet<usize>, Stop> {
     let window = windows(command, video.time_base).map(|(input, _)| input);
     let limited = window.and_then(|window| Some((window.start.unwrap_or(0), window.duration?)));
@@ -260,16 +260,10 @@ pub(super) fn limits_anew<S: Source>(
     let stream = report.streams.get(video.stream_index);
     let delay = stream.and_then(reordering).unwrap_or(0);
     let given = video.first_given(source, first, delay);
-    let deep = stream.is_some_and(|stream| {
-        stream.entries.iter().any(|(key, value)| {
-            *key == "pix_fmt" && matches!(value, Value::Str(format) if format.ends_with("le"))
-        })
-    });
     let counting = Counting {
         delay,
-        full_format: matches!(video.stream.codec, Codec::H264 | Codec::Hevc) && !deep,
         one_shape: command.muxer != Muxer::Image2,
-        reads_on,
+        encode,
     };
     let until = Instant::now() + super::ENCODE_LIMIT;
     let late = || Instant::now() >= until;
@@ -1086,7 +1080,7 @@ fn decode(
     let initial = video.opening_color(&mut file, delay == 0);
     let first = from.unsure.unwrap_or(from.first);
     let given = video.first_given(&mut file, first, delay);
-    let anew = limits_anew(command, report, &video, &mut file, first, true)?;
+    let anew = limits_anew(command, report, &video, &mut file, first, false)?;
     let choice = Choice {
         times,
         anew: video.among_equal_times(&anew, from.first),

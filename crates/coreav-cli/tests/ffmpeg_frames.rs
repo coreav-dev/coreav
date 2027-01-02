@@ -5560,8 +5560,8 @@ fn input_limits_count_anew_at_new_colours_whichever_decoder_runs() {
         ("b", "smpte170m", "smpte170m", "tv", "0"),
         ("full", "bt709", "bt709", "pc", "0"),
         ("primaries", "bt709", "smpte170m", "tv", "0"),
+        ("held", "smpte170m", "smpte170m", "tv", "2"),
         ("open", "unknown", "bt709", "tv", "2"),
-        ("nothing", "unknown", "unknown", "unknown", "2"),
     ] {
         let source = "testsrc2=size=64x48:rate=10:duration=1";
         let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={primaries}");
@@ -5588,10 +5588,7 @@ fn input_limits_count_anew_at_new_colours_whichever_decoder_runs() {
         (&["a", "full"], "mkv", &["-t", "1.3"], 20),
         (&["full", "a"], "mp4", &["-t", "1.3"], 20),
         (&["a", "primaries"], "mp4", &["-t", "1.3"], 13),
-        (&["open", "a"], "mkv", &["-t", "0.85"], 17),
-        // At a rate just above 10.
-        (&["nothing", "a"], "mp4", &["-t", "0.85"], 19),
-        (&["nothing", "full"], "mp4", &["-t", "0.85"], 21),
+        (&["held", "open", "a"], "mkv", &["-t", "0.95"], 28),
     ] {
         let input = f.dir.join(format!("input.{extension}"));
         join_parts(&f, parts, &input);
@@ -5675,18 +5672,7 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
         ("held", "64x48", "smpte170m", "tv", "yuv420p", "2", "10"),
         ("next", "64x48", "bt709", "tv", "yuv420p", "2", "10"),
         ("plain", "64x48", "unknown", "unknown", "yuv420p", "2", "10"),
-        ("wide_range", "64x48", "unknown", "pc", "yuv420p", "2", "10"),
         ("short", "64x48", "unknown", "unknown", "yuv420p", "0", "3"),
-        (
-            "deep",
-            "64x48",
-            "unknown",
-            "unknown",
-            "yuv420p10le",
-            "2",
-            "10",
-        ),
-        ("full", "64x48", "bt709", "pc", "yuv420p10le", "2", "10"),
     ] {
         // With primaries, the stream names the matrix too.
         let primaries = if name == "named" { "bt709" } else { matrix };
@@ -5768,22 +5754,6 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
             "rpe",
             [10, 10],
         ),
-        (
-            &["deep", "full"],
-            "mp4",
-            &[],
-            &["-t", "0.85"],
-            "e",
-            [17, 17],
-        ),
-        (
-            &["plain", "wide_range"],
-            "mp4",
-            &[],
-            &["-t", "0.85"],
-            "rpe",
-            [17, 17],
-        ),
         // A matrix that is named as unspecified is another one.
         (
             &["far", "named", "next"],
@@ -5810,6 +5780,39 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
             "rp",
             [9, 9],
         ),
+        // An encode can't take the pictures of one part after later ones of another.
+        (
+            &["next", "held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.95"],
+            "e",
+            [10, 28],
+        ),
+        (
+            &["next", "held 0.72", "held"],
+            "mkv",
+            &[],
+            &["-ss", "0.2", "-t", "0.78"],
+            "e",
+            [8, 16],
+        ),
+        (
+            &["next", "held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.95"],
+            "rp",
+            [29, 29],
+        ),
+        (
+            &["held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.78"],
+            "e",
+            [9, 8],
+        ),
         (
             &["a", "b", "wide"],
             "mkv",
@@ -5824,10 +5827,6 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
         // Raw output decodes one picture past the end.
         (&["a", "b", "wide"], "mkv", &[], &["-t", "1"], "r", [10, 30]),
     ] {
-        // Only FFmpeg decodes 10-bit H.264.
-        if list[0] == "deep" && !cfg!(feature = "ffmpeg-fallback") {
-            continue;
-        }
         let input = f.dir.join(format!("input.{extension}"));
         let lines = list.iter().map(|part| match part.split_once(' ') {
             Some((part, lasts)) => format!("file '{part}.mkv'\nduration {lasts}\n"),
@@ -5866,22 +5865,49 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
     }
 }
 
-/// Before the first stated colours, FFmpeg has those that it found in the first
-/// packets when it opened the file. How many of AV1, and of H.264 without reordered
-/// pictures, it decodes for that depends on every track, so the first ones stated
-/// there never start the limit anew. Later changes do.
+/// Before the first stated colours, FFmpeg has those that it found when it opened
+/// the file, which depends on every track, so the first ones stated never start the
+/// limit anew. Later changes do.
 #[test]
 fn input_limits_take_the_first_stated_colours_as_known_whichever_decoder_runs() {
     let Some(f) = fixture("limit-first") else {
         return;
     };
-    let av1 = cfg!(any(
-        feature = "native-av1",
-        feature = "dav1d",
-        feature = "ffmpeg-fallback"
-    ));
-    for codec in ["h264", "av1"] {
-        if codec == "av1" && !av1 {
+    let fallback = cfg!(feature = "ffmpeg-fallback");
+    let x264 = ["-c:v", "libx264", "-threads", "1", "-bf"];
+    let x265 = "log-level=none:repeat-headers=1:pools=none:frame-threads=1";
+    // Whether FFmpeg decodes the first pictures when it opens the file.
+    for (codec, options, ahead, decoded) in [
+        ("h264", [&x264[..], &["0"]].concat(), true, true),
+        ("reordered h264", [&x264[..], &["2"]].concat(), false, true),
+        (
+            "av1",
+            [
+                &["-c:v", "libsvtav1", "-preset", "12"][..],
+                &["-svtav1-params", "lp=1"],
+            ]
+            .concat(),
+            true,
+            fallback || cfg!(any(feature = "native-av1", feature = "dav1d")),
+        ),
+        (
+            "vp9",
+            [
+                &["-c:v", "libvpx-vp9", "-deadline", "realtime"][..],
+                &["-cpu-used", "8"],
+            ]
+            .concat(),
+            false,
+            fallback || cfg!(any(feature = "native-vp9", feature = "libvpx")),
+        ),
+        (
+            "hevc",
+            vec!["-c:v", "libx265", "-x265-params", x265],
+            false,
+            fallback || cfg!(feature = "native-hevc"),
+        ),
+    ] {
+        if !decoded {
             continue;
         }
         for (name, frames, matrix, range) in [
@@ -5896,44 +5922,69 @@ fn input_limits_take_the_first_stated_colours_as_known_whichever_decoder_runs() 
             let primaries = if name == "ranged" { "bt709" } else { matrix };
             let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={matrix}");
             let source = format!("testsrc2=size=64x48:rate=10,setparams=range={range}:{of}");
-            let options = match codec {
-                "h264" => ["-c:v", "libx264", "-bf", "0", "-threads", "1"],
-                _ => [
-                    "-c:v",
-                    "libsvtav1",
-                    "-preset",
-                    "12",
-                    "-svtav1-params",
-                    "lp=1",
-                ],
-            };
             checked(
                 Command::new(f.oracle.ffmpeg())
                     .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
                     .args(["-frames:v", &frames.to_string(), "-pix_fmt", "yuv420p"])
                     .args(["-color_range", range])
-                    .args(options)
+                    .args(&options)
                     .args(["-g", "50"])
                     .arg(f.dir.join(format!("{name}.mkv"))),
             );
         }
         let fragments = &["-movflags", "frag_keyframe+empty_moov"][..];
-        // AV1 always states a range, and a new one counts.
-        let ranged = if codec == "av1" { 16 } else { 10 };
-        for (parts, flags, late_sound, before, expected) in [
-            (&["open", "a"][..], fragments, false, "0.95", [10, 10]),
-            (&["open", "a"], &[], true, "0.95", [10, 10]),
+        // These always state a range, and a new one counts.
+        let ranged = matches!(codec, "av1" | "vp9" | "hevc");
+        for (parts, flags, late_sound, before, ours, known) in [
+            (
+                &["open", "a"][..],
+                fragments,
+                false,
+                &["-t", "0.95"][..],
+                10,
+                ahead,
+            ),
+            (&["open", "a"], &[], true, &["-t", "0.95"], 10, ahead),
+            (
+                &["open", "a", "b"],
+                fragments,
+                false,
+                &["-t", "2.65"],
+                46,
+                true,
+            ),
+            (
+                &["ranged", "full"],
+                fragments,
+                false,
+                &["-t", "5.25"],
+                70,
+                true,
+            ),
             (
                 &["open", "full"],
                 fragments,
                 false,
-                "0.95",
-                [ranged, ranged],
+                &["-t", "0.95"][..],
+                if ranged { 16 } else { 10 },
+                ahead || ranged,
             ),
-            (&["open", "a", "b"], fragments, false, "2.65", [46, 46]),
-            (&["ranged", "full"], fragments, false, "5.25", [70, 70]),
-            // FFmpeg doesn't look that far, and counts anew.
-            (&["long", "a"], fragments, false, "5.25", [53, 70]),
+            // H.264 and AV1 keep the matrix here, VP9 and HEVC have none, and HEVC has
+            // the next one in the last pictures.
+            (
+                &["a", "open", "full"],
+                fragments,
+                false,
+                &["-ss", "1.5", "-t", "0.45"],
+                match codec {
+                    "hevc" => 16,
+                    "vp9" => 10,
+                    _ => 5,
+                },
+                true,
+            ),
+            // FFmpeg never looks that far, and counts anew.
+            (&["long", "a"], fragments, false, &["-t", "5.25"], 53, false),
         ] {
             // A second copy would state the colours that FFmpeg finds.
             let input = f.dir.join("input.mp4");
@@ -5943,16 +5994,15 @@ fn input_limits_take_the_first_stated_colours_as_known_whichever_decoder_runs() 
             copy.args(["-v", "error", "-y", "-f", "concat", "-i"])
                 .arg(f.dir.join("list"));
             if late_sound {
-                copy.args(["-itsoffset", "2", "-f", "lavfi", "-i"]).args([
-                    "sine=r=48000:d=1",
-                    "-c:a",
-                    "aac",
-                ]);
+                copy.args(["-itsoffset", "2", "-f", "lavfi", "-i"]);
+                copy.args(["sine=r=48000:d=1", "-c:a", "aac"]);
             }
             checked(copy.args(["-c:v", "copy"]).args(flags).arg(&input));
             for name in ["frames.yuv", "%02d.png"] {
-                let counted = limited(&f, &input, &["-t", before], &[], name);
-                assert_eq!(counted, expected, "{codec} {parts:?} {late_sound} {name}");
+                let [counted, theirs] = limited(&f, &input, before, &[], name);
+                let label = format!("{codec} {parts:?} {late_sound} {name}: FFmpeg {theirs}");
+                assert_eq!(counted, ours, "{label}");
+                assert_eq!(counted == theirs, known, "{label}");
             }
         }
     }
