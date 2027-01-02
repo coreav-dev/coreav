@@ -29,6 +29,10 @@ pub(crate) struct Entry {
     /// A frame inferred for a gap in frame_num (clause 8.2.5.2), which was
     /// never coded.
     pub(crate) non_existing: bool,
+    /// Its samples are not what the stream codes, because a reference from
+    /// before the start of the stream is missing ([`Dpb::ref_lists`]). Only a
+    /// picture that is not output refers to it.
+    pub(crate) inexact: bool,
 }
 
 impl Entry {
@@ -321,14 +325,22 @@ impl Dpb {
     }
 
     /// The initial reference picture lists (clause 8.2.4.2) after
-    /// modification (clause 8.2.4.3), for a frame slice.
+    /// modification (clause 8.2.4.3), for a frame slice, and whether they make
+    /// the picture inexact.
+    ///
+    /// A picture before a recovery point in output order may refer to pictures
+    /// from before the start of the stream, and is not output (clause D.2.8).
+    /// For such a picture, `hidden`, another reference takes the place of each
+    /// one that is missing. For any other, a missing reference and an inexact
+    /// one end the list, and a macroblock that refers to either fails.
     pub(crate) fn ref_lists(
         &self,
         h: &SliceHeader,
         current_poc: i32,
         max_frame_num: u32,
         poc_type: u32,
-    ) -> Result<[Vec<RefPic>; 2]> {
+        hidden: bool,
+    ) -> Result<([Vec<RefPic>; 2], bool)> {
         let refs: Vec<&Entry> = self
             .entries
             .iter()
@@ -401,6 +413,7 @@ impl Dpb {
             initial[0] = short.iter().chain(long.iter()).copied().collect();
         }
 
+        let mut inexact = false;
         let mut lists: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
         for (l, out) in lists.iter_mut().enumerate() {
             let n = h.num_ref_idx_active.get(l).copied().unwrap_or(0) as usize;
@@ -417,30 +430,45 @@ impl Dpb {
                 .collect();
             list.resize(n, None);
             if let Some(mods) = h.list_mods.get(l).filter(|m| !m.is_empty()) {
-                modify(&mut list, mods, h.frame_num, max_frame_num, &refs)?;
+                modify(&mut list, mods, h.frame_num, max_frame_num, &refs, hidden)?;
             }
             for slot in list {
                 // A list entry no picture fills cannot be referenced, and
                 // neither can the entries behind it.
-                let Some(e) = slot.and_then(at) else { break };
+                let coded = slot.and_then(at).filter(|e| hidden || !e.inexact);
+                if coded.is_none()
+                    && slot.is_some()
+                    && h.slice_type.is_b()
+                    && !h.direct_spatial_mv_pred
+                {
+                    // Temporal direct prediction takes index 0 for a picture
+                    // that list 0 does not hold (`inter.rs`), and the list
+                    // ends here.
+                    return Err(Error::Invalid("a reference that is not exact"));
+                }
+                let substitute = refs.last().copied().filter(|_| hidden);
+                let Some(e) = coded.or(substitute) else { break };
+                inexact |= coded.is_none() || e.inexact;
                 out.push(RefPic {
                     picture: Arc::clone(&e.picture),
                     long_term: e.mark == RefMark::Long,
                 });
             }
         }
-        Ok(lists)
+        Ok((lists, inexact))
     }
 }
 
 /// Modification of a reference picture list (clause 8.2.4.3.1), over
-/// indices into `refs`.
+/// indices into `refs`. With `hidden` a picture that is missing leaves its
+/// entry empty.
 fn modify(
     list: &mut Vec<Option<usize>>,
     mods: &[ListModification],
     current: u32,
     max_frame_num: u32,
     refs: &[&Entry],
+    hidden: bool,
 ) -> Result<()> {
     let n = list.len();
     let max_pic_num = max_frame_num as i32;
@@ -475,16 +503,21 @@ fn modify(
                         e.mark == RefMark::Short
                             && e.frame_num_wrap(current, max_frame_num) == pic_num
                     })
-                    .ok_or(Error::Invalid(
-                        "a list modification names a missing short-term picture",
-                    ))?
+                    .ok_or("a list modification names a missing short-term picture")
             }
             _ => refs
                 .iter()
                 .position(|e| e.mark == RefMark::Long && e.long_term_frame_idx == m.value)
-                .ok_or(Error::Invalid(
-                    "a list modification names a missing long-term picture",
-                ))?,
+                .ok_or("a list modification names a missing long-term picture"),
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(_) if hidden => {
+                list.insert(ref_idx, None);
+                list.truncate(n);
+                continue;
+            }
+            Err(missing) => return Err(Error::Invalid(missing)),
         };
         // Place the picture at ref_idx and drop its other occurrence
         // (Equation 8-38).
@@ -525,6 +558,7 @@ mod tests {
                 mark: RefMark::Long,
                 needed_for_output: false,
                 non_existing: false,
+                inexact: false,
             });
         }
         dpb.enforce_max_refs(4, 0, 16);

@@ -1,0 +1,387 @@
+diff --git a/crates/coreav-cli/src/ffmpeg/encode.rs b/crates/coreav-cli/src/ffmpeg/encode.rs
+index 8f4138725c..9d03d194f1 100644
+--- a/crates/coreav-cli/src/ffmpeg/encode.rs
++++ b/crates/coreav-cli/src/ffmpeg/encode.rs
+@@ -995,6 +995,10 @@ pub(super) fn check_source(
+         first_decoded,
+     };
+     let late = report.streams.get(video).and_then(Stream::start_pts);
++    let lost = super::frames::lost_at_start(&stream, &mut source);
++    // An edit list can start before pictures that are not shown.
++    let shown = |index: &usize| stream.packets.get(*index).is_some_and(|p| p.presented);
++    let gap = lost.iter().any(shown);
+     let even = || {
+         let presented = stream.packets.iter().filter(|p| p.presented);
+         late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
+@@ -1002,7 +1006,7 @@ pub(super) fn check_source(
+     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
+     let given = command.frames.rate.is_some();
+     let chosen = command.beside_mode || command.encoding.mode.numbers();
+-    if !matroska && !given && !chosen && even() {
++    if !matroska && !given && !chosen && !gap && even() {
+         return Ok(checked(None));
+     }
+     if chosen {
+@@ -1015,7 +1019,6 @@ pub(super) fn check_source(
+             return Err(Refusal::not_native(reason).into());
+         }
+     }
+-    let lost = super::frames::lost_at_start(&stream, &mut source);
+     let numbered = super::frames::numbered(command, report, &stream, &lost);
+     if let Some(numbered) = &numbered {
+         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
+diff --git a/crates/coreav-cli/src/ffmpeg/frames.rs b/crates/coreav-cli/src/ffmpeg/frames.rs
+index 5a30d34796..fa47822df6 100644
+--- a/crates/coreav-cli/src/ffmpeg/frames.rs
++++ b/crates/coreav-cli/src/ffmpeg/frames.rs
+@@ -672,15 +672,18 @@ pub(super) fn numbered(
+     placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| open))
+ }
+ 
+-/// The packets at the start of a Matroska file that give no frame: H.265 pictures
++/// The packets at the start of a file that give no frame: in Matroska H.265 pictures
+ /// that reference some from before the first keyframe (H.265 8.1.3, RASL
+-/// pictures).
++/// pictures), and the H.264 ones of [`before_recovery_point`].
+ #[cfg(feature = "transcode")]
+ pub(super) fn lost_at_start<S: Source>(video: &VideoStream, source: &mut S) -> BTreeSet<usize> {
++    let max = coreav_decode::Limits::default().max_packet_bytes;
++    if video.stream.codec == Codec::H264 {
++        return before_recovery_point(video, source, max).collect();
++    }
+     if video.container != Container::Matroska || video.stream.codec != Codec::Hevc {
+         return BTreeSet::new();
+     }
+-    let max = coreav_decode::Limits::default().max_packet_bytes;
+     (1..)
+         .zip(leading(video, source, 0, max))
+         .filter(|(_, kind)| *kind == Leading::Skipped)
+@@ -688,6 +691,28 @@ pub(super) fn lost_at_start<S: Source>(video: &VideoStream, source: &mut S) -> B
+         .collect()
+ }
+ 
++/// The packets of an H.264 track that are stored right behind the first and shown
++/// before it, where the track starts at a recovery point (H.264 D.2.8) and not
++/// at an IDR picture. They can reference pictures from before the start. FFmpeg
++/// shows none of them, not even one that can be decoded.
++#[cfg(feature = "transcode")]
++fn before_recovery_point<S: Source>(
++    video: &VideoStream,
++    source: &mut S,
++    max: u64,
++) -> std::ops::Range<usize> {
++    let Some((first, rest)) = video.packets.split_first() else {
++        return 1..1;
++    };
++    let before = |packet: &&StreamPacket| !packet.keyframe && packet.pts < first.pts;
++    let count = rest.iter().take_while(before).count();
++    let config = video.stream.config.as_ref();
++    let starts = count > 0
++        && (video.read_packet(source, 0, max))
++            .is_ok_and(|data| crate::ffprobe::is_recovery_point(config, &data));
++    1..if starts { count + 1 } else { 1 }
++}
++
+ /// Whether frames that are shown before a keyframe and stored behind it could
+ /// start an output: those of the first keyframe, and with `seek` of any. FFmpeg
+ /// leaves such frames of H.265 out where it starts to decode at the keyframe.
+diff --git a/crates/coreav-cli/src/ffprobe/frames.rs b/crates/coreav-cli/src/ffprobe/frames.rs
+index 86a836e782..e25af8b717 100644
+--- a/crates/coreav-cli/src/ffprobe/frames.rs
++++ b/crates/coreav-cli/src/ffprobe/frames.rs
+@@ -975,6 +975,21 @@ fn video(codec: &str, setup: &Setup) -> Result<Box<dyn FrameDecoder>, String> {
+     }))
+ }
+ 
++/// Whether the H.264 access unit `data` of a track with `config` is a recovery
++/// point whose picture is exact at once, and no IDR picture.
++#[cfg(feature = "native-h264")]
++pub(crate) fn is_recovery_point(config: Option<&coreav_decode::CodecConfig>, data: &[u8]) -> bool {
++    let length = config.map(|c| c.data.get(4).map_or(4, |b| usize::from(b & 3) + 1));
++    let picture = h264::picture(data, length);
++    picture.recovery && !picture.idr
++}
++
++/// Without the native decoder no such start is looked for.
++#[cfg(not(feature = "native-h264"))]
++pub(crate) fn is_recovery_point(_: Option<&coreav_decode::CodecConfig>, _: &[u8]) -> bool {
++    false
++}
++
+ /// H.264 through the native decoder. Each packet is sent with its
+ /// position in decoding order as its time, so that each picture names the
+ /// packet it came from.
+diff --git a/crates/coreav-cli/src/ffprobe/mod.rs b/crates/coreav-cli/src/ffprobe/mod.rs
+index b9ceae1fd0..88c6cc3779 100644
+--- a/crates/coreav-cli/src/ffprobe/mod.rs
++++ b/crates/coreav-cli/src/ffprobe/mod.rs
+@@ -36,6 +36,8 @@ use std::sync::Arc;
+ use writer::{Shown, Style, Writer};
+ 
+ pub use frames::Setup;
++#[cfg(feature = "transcode")]
++pub(crate) use frames::is_recovery_point;
+ pub use iso::list_all_covers;
+ pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
+ pub use limits::{LARGE_TAG_BYTES, element_too_large, large_tags};
+diff --git a/crates/coreav-h264/src/decoder.rs b/crates/coreav-h264/src/decoder.rs
+index f8c5de6952..1e941c4899 100644
+--- a/crates/coreav-h264/src/decoder.rs
++++ b/crates/coreav-h264/src/decoder.rs
+@@ -162,6 +162,12 @@ struct Current<K> {
+     /// False for a picture that precedes the random access point it was
+     /// decoded after, which is decoded but not output.
+     output: bool,
++    /// It comes right behind that random access point and may refer to
++    /// pictures from before it.
++    hidden: bool,
++    /// A slice referred to one that is missing or inexact
++    /// ([`Entry::inexact`]).
++    inexact: bool,
+     /// False once a slice of this picture turned out not to be intra,
+     /// which only [`Mode::KeyframesOnly`] looks at: a picture that is
+     /// partly predicted from another is not one this mode returns.
+@@ -243,8 +249,13 @@ pub struct Decoder<K: Kernels = Auto> {
+     after_random_access: bool,
+     /// The picture order count of that random access point.
+     random_access_poc: Option<i32>,
++    /// Every picture since that random access point comes before it in output
++    /// order.
++    leading: bool,
+     /// The most recent reference picture, for concealing frame_num gaps.
+     last_reference: Option<Arc<Picture>>,
++    /// That picture is inexact ([`Entry::inexact`]).
++    last_inexact: bool,
+     /// The header of the last slice seen, decoded or skipped, which is
+     /// what a picture boundary is detected against (clause 7.4.1.2.4).
+     last_slice: Option<Boundary>,
+@@ -307,7 +318,9 @@ impl<K: Kernels> Decoder<K> {
+             started: false,
+             after_random_access: false,
+             random_access_poc: None,
++            leading: false,
+             last_reference: None,
++            last_inexact: false,
+             last_slice: None,
+             skipping: false,
+             skipped_slices: 0,
+@@ -1036,9 +1049,14 @@ impl<K: Kernels> Decoder<K> {
+             return Err(Error::Limit(LimitKind::SlicesPerPicture));
+         }
+         let slice_id = current.slices as u32;
+-        let refs =
+-            self.dpb
+-                .ref_lists(&hdr, current.current_poc, sps.max_frame_num(), sps.poc_type)?;
++        let (refs, inexact) = self.dpb.ref_lists(
++            &hdr,
++            current.current_poc,
++            sps.max_frame_num(),
++            sps.poc_type,
++            current.hidden,
++        )?;
++        current.inexact |= inexact;
+         if !hdr.slice_type.is_intra() && refs.first().is_none_or(|l| l.is_empty()) {
+             return Err(Error::Invalid("an empty reference picture list 0"));
+         }
+@@ -1086,6 +1104,7 @@ impl<K: Kernels> Decoder<K> {
+     fn restart(&mut self) {
+         self.dpb.clear();
+         self.last_reference = None;
++        self.last_inexact = false;
+         self.prev_ref_poc_msb = 0;
+         self.prev_ref_poc_lsb = 0;
+         self.prev_ref_frame_num = 0;
+@@ -1095,6 +1114,7 @@ impl<K: Kernels> Decoder<K> {
+         self.started = false;
+         self.after_random_access = false;
+         self.random_access_poc = None;
++        self.leading = false;
+     }
+ 
+     /// Starts a new picture (clause 8.2).
+@@ -1175,6 +1195,10 @@ impl<K: Kernels> Decoder<K> {
+             (_, true) => self.random_access_poc.is_none_or(|r| top.min(bottom) >= r),
+             _ => true,
+         };
++        // The pictures right behind the random access picture, up to the first
++        // one that is output.
++        let hidden = self.started && self.leading && !output;
++        self.leading = !self.started && self.after_random_access || hidden;
+         self.started = true;
+         // No other picture reads a picture that is not a reference, so
+         // nothing waits for its bands: it is cut into one, which has no
+@@ -1225,6 +1249,8 @@ impl<K: Kernels> Decoder<K> {
+             frame_num_offset: offset,
+             slices: 0,
+             output,
++            hidden,
++            inexact: false,
+             keyframe: true,
+         });
+         Ok(())
+@@ -1538,6 +1564,7 @@ impl<K: Kernels> Decoder<K> {
+                 mark: RefMark::Short,
+                 needed_for_output: false,
+                 non_existing: true,
++                inexact: self.last_inexact,
+             });
+             self.prev_frame_num = frame_num;
+             self.prev_frame_num_offset = offset;
+@@ -1707,6 +1734,7 @@ impl<K: Kernels> Decoder<K> {
+         let picture = current.picture;
+         if mark != RefMark::Unused {
+             self.last_reference = Some(Arc::clone(&picture));
++            self.last_inexact = current.inexact;
+         }
+         self.dpb.store(Entry {
+             picture,
+@@ -1715,6 +1743,7 @@ impl<K: Kernels> Decoder<K> {
+             mark,
+             needed_for_output,
+             non_existing: false,
++            inexact: current.inexact,
+         });
+         if self.mode == Mode::KeyframesOnly {
+             // Every picture decoded in this mode is a keyframe, and the
+@@ -2206,6 +2235,7 @@ mod tests {
+             mark,
+             needed_for_output: false,
+             non_existing: false,
++            inexact: false,
+         };
+         for n in 0..5000u32 {
+             let slot = decoder.picture_slot().expect("a free slot");
+diff --git a/crates/coreav-h264/src/dpb.rs b/crates/coreav-h264/src/dpb.rs
+index 15557d0c0b..e5d8c073c2 100644
+--- a/crates/coreav-h264/src/dpb.rs
++++ b/crates/coreav-h264/src/dpb.rs
+@@ -29,6 +29,10 @@ pub(crate) struct Entry {
+     /// A frame inferred for a gap in frame_num (clause 8.2.5.2), which was
+     /// never coded.
+     pub(crate) non_existing: bool,
++    /// Its samples are not what the stream codes, because a reference from
++    /// before the start of the stream is missing ([`Dpb::ref_lists`]). Only a
++    /// picture that is not output refers to it.
++    pub(crate) inexact: bool,
+ }
+ 
+ impl Entry {
+@@ -321,14 +325,22 @@ impl Dpb {
+     }
+ 
+     /// The initial reference picture lists (clause 8.2.4.2) after
+-    /// modification (clause 8.2.4.3), for a frame slice.
++    /// modification (clause 8.2.4.3), for a frame slice, and whether they make
++    /// the picture inexact.
++    ///
++    /// A picture before a recovery point in output order may refer to pictures
++    /// from before the start of the stream, and is not output (clause D.2.8).
++    /// For such a picture, `hidden`, another reference takes the place of each
++    /// one that is missing. For any other, a missing reference and an inexact
++    /// one end the list, and a macroblock that refers to either fails.
+     pub(crate) fn ref_lists(
+         &self,
+         h: &SliceHeader,
+         current_poc: i32,
+         max_frame_num: u32,
+         poc_type: u32,
+-    ) -> Result<[Vec<RefPic>; 2]> {
++        hidden: bool,
++    ) -> Result<([Vec<RefPic>; 2], bool)> {
+         let refs: Vec<&Entry> = self
+             .entries
+             .iter()
+@@ -401,6 +413,7 @@ impl Dpb {
+             initial[0] = short.iter().chain(long.iter()).copied().collect();
+         }
+ 
++        let mut inexact = false;
+         let mut lists: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
+         for (l, out) in lists.iter_mut().enumerate() {
+             let n = h.num_ref_idx_active.get(l).copied().unwrap_or(0) as usize;
+@@ -417,30 +430,45 @@ impl Dpb {
+                 .collect();
+             list.resize(n, None);
+             if let Some(mods) = h.list_mods.get(l).filter(|m| !m.is_empty()) {
+-                modify(&mut list, mods, h.frame_num, max_frame_num, &refs)?;
++                modify(&mut list, mods, h.frame_num, max_frame_num, &refs, hidden)?;
+             }
+             for slot in list {
+                 // A list entry no picture fills cannot be referenced, and
+                 // neither can the entries behind it.
+-                let Some(e) = slot.and_then(at) else { break };
++                let coded = slot.and_then(at).filter(|e| hidden || !e.inexact);
++                if coded.is_none()
++                    && slot.is_some()
++                    && h.slice_type.is_b()
++                    && !h.direct_spatial_mv_pred
++                {
++                    // Temporal direct prediction takes index 0 for a picture
++                    // that list 0 does not hold (`inter.rs`), and the list
++                    // ends here.
++                    return Err(Error::Invalid("a reference that is not exact"));
++                }
++                let substitute = refs.last().copied().filter(|_| hidden);
++                let Some(e) = coded.or(substitute) else { break };
++                inexact |= coded.is_none() || e.inexact;
+                 out.push(RefPic {
+                     picture: Arc::clone(&e.picture),
+                     long_term: e.mark == RefMark::Long,
+                 });
+             }
+         }
+-        Ok(lists)
++        Ok((lists, inexact))
+     }
+ }
+ 
+ /// Modification of a reference picture list (clause 8.2.4.3.1), over
+-/// indices into `refs`.
++/// indices into `refs`. With `hidden` a picture that is missing leaves its
++/// entry empty.
+ fn modify(
+     list: &mut Vec<Option<usize>>,
+     mods: &[ListModification],
+     current: u32,
+     max_frame_num: u32,
+     refs: &[&Entry],
++    hidden: bool,
+ ) -> Result<()> {
+     let n = list.len();
+     let max_pic_num = max_frame_num as i32;
+@@ -475,16 +503,21 @@ fn modify(
+                         e.mark == RefMark::Short
+                             && e.frame_num_wrap(current, max_frame_num) == pic_num
+                     })
+-                    .ok_or(Error::Invalid(
+-                        "a list modification names a missing short-term picture",
+-                    ))?
++                    .ok_or("a list modification names a missing short-term picture")
+             }
+             _ => refs
+                 .iter()
+                 .position(|e| e.mark == RefMark::Long && e.long_term_frame_idx == m.value)
+-                .ok_or(Error::Invalid(
+-                    "a list modification names a missing long-term picture",
+-                ))?,
++                .ok_or("a list modification names a missing long-term picture"),
++        };
++        let found = match found {
++            Ok(found) => found,
++            Err(_) if hidden => {
++                list.insert(ref_idx, None);
++                list.truncate(n);
++                continue;
++            }
++            Err(missing) => return Err(Error::Invalid(missing)),
+         };
+         // Place the picture at ref_idx and drop its other occurrence
+         // (Equation 8-38).
+@@ -525,6 +558,7 @@ mod tests {
+                 mark: RefMark::Long,
+                 needed_for_output: false,
+                 non_existing: false,
++                inexact: false,
+             });
+         }
+         dpb.enforce_max_refs(4, 0, 16);

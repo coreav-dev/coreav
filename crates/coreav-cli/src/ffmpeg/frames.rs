@@ -672,20 +672,45 @@ pub(super) fn numbered(
     placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| open))
 }
 
-/// The packets at the start of a Matroska file that give no frame: H.265 pictures
+/// The packets at the start of a file that give no frame: in Matroska H.265 pictures
 /// that reference some from before the first keyframe (H.265 8.1.3, RASL
-/// pictures).
+/// pictures), and the H.264 ones of [`before_recovery_point`].
 #[cfg(feature = "transcode")]
 pub(super) fn lost_at_start<S: Source>(video: &VideoStream, source: &mut S) -> BTreeSet<usize> {
+    let max = coreav_decode::Limits::default().max_packet_bytes;
+    if video.stream.codec == Codec::H264 {
+        return before_recovery_point(video, source, max).collect();
+    }
     if video.container != Container::Matroska || video.stream.codec != Codec::Hevc {
         return BTreeSet::new();
     }
-    let max = coreav_decode::Limits::default().max_packet_bytes;
     (1..)
         .zip(leading(video, source, 0, max))
         .filter(|(_, kind)| *kind == Leading::Skipped)
         .map(|(index, _)| index)
         .collect()
+}
+
+/// The packets of an H.264 track that are stored right behind the first and shown
+/// before it, where the track starts at a recovery point (H.264 D.2.8) and not
+/// at an IDR picture. They can reference pictures from before the start. FFmpeg
+/// shows none of them, not even one that can be decoded.
+#[cfg(feature = "transcode")]
+fn before_recovery_point<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    max: u64,
+) -> std::ops::Range<usize> {
+    let Some((first, rest)) = video.packets.split_first() else {
+        return 1..1;
+    };
+    let before = |packet: &&StreamPacket| !packet.keyframe && packet.pts < first.pts;
+    let count = rest.iter().take_while(before).count();
+    let config = video.stream.config.as_ref();
+    let starts = count > 0
+        && (video.read_packet(source, 0, max))
+            .is_ok_and(|data| crate::ffprobe::is_recovery_point(config, &data));
+    1..if starts { count + 1 } else { 1 }
 }
 
 /// Whether frames that are shown before a keyframe and stored behind it could

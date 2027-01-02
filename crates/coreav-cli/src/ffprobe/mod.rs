@@ -36,6 +36,8 @@ use std::sync::Arc;
 use writer::{Shown, Style, Writer};
 
 pub use frames::Setup;
+#[cfg(feature = "transcode")]
+pub(crate) use frames::is_recovery_point;
 pub use iso::list_all_covers;
 pub use iso_pipe::{ALWAYS_HELD, FIRST_SAMPLES};
 pub use limits::{LARGE_TAG_BYTES, element_too_large, large_tags};

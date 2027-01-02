@@ -995,6 +995,10 @@ pub(super) fn check_source(
         first_decoded,
     };
     let late = report.streams.get(video).and_then(Stream::start_pts);
+    let lost = super::frames::lost_at_start(&stream, &mut source);
+    // An edit list can start before pictures that are not shown.
+    let shown = |index: &usize| stream.packets.get(*index).is_some_and(|p| p.presented);
+    let gap = lost.iter().any(shown);
     let even = || {
         let presented = stream.packets.iter().filter(|p| p.presented);
         late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
@@ -1002,7 +1006,7 @@ pub(super) fn check_source(
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
     let given = command.frames.rate.is_some();
     let chosen = command.beside_mode || command.encoding.mode.numbers();
-    if !matroska && !given && !chosen && even() {
+    if !matroska && !given && !chosen && !gap && even() {
         return Ok(checked(None));
     }
     if chosen {
@@ -1015,7 +1019,6 @@ pub(super) fn check_source(
             return Err(Refusal::not_native(reason).into());
         }
     }
-    let lost = super::frames::lost_at_start(&stream, &mut source);
     let numbered = super::frames::numbered(command, report, &stream, &lost);
     if let Some(numbered) = &numbered {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);

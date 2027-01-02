@@ -1,0 +1,62 @@
+name: diagnostic-uneven
+# workflow-check: not required
+
+on:
+  push:
+    branches: [diag/uneven-sources]
+
+permissions:
+  contents: read
+
+jobs:
+  cases:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249
+        with:
+          toolchain: 1.101.0
+      - uses: ./.github/actions/oracle-cache
+      - name: Install the pinned FFmpeg and x264
+        run: |
+          set -euo pipefail
+          scripts/install-ci-oracle-ffmpeg.sh "$RUNNER_TEMP/encoders"
+          sudo apt-get update -q && sudo apt-get install -y --no-install-recommends nasm
+          scripts/install-x264.sh "$RUNNER_TEMP/encoders"
+      - name: Build
+        run: |
+          set -euo pipefail
+          b() { cargo build --locked --release -p coreav-cli --features native-h264,native-vp9,native-hevc,native-av1,aac --bin coreav; cp target/release/coreav "$RUNNER_TEMP/$1"; }
+          b trial
+          git apply -R diagnostic/uneven/trial.diff
+          b main
+          ! cmp "$RUNNER_TEMP/trial" "$RUNNER_TEMP/main"
+      - name: Encode the development recordings
+        env:
+          R2_ENDPOINT: ${{ secrets.COREAV_CORPUS_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.COREAV_CORPUS_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.COREAV_CORPUS_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.COREAV_CORPUS_R2_BUCKET || vars.COREAV_CORPUS_R2_BUCKET }}
+          COREAV_X264: ${{ runner.temp }}/encoders/x264
+        run: python3 diagnostic/uneven/cases.py "$RUNNER_TEMP/main" "$RUNNER_TEMP/trial" "$RUNNER_TEMP/encoders" "$RUNNER_TEMP/out" ${{ matrix.shard }} 8
+      - name: Encrypt the details
+        if: always()
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/out"; gzip -9 details.jsonl
+          openssl cms -encrypt -binary -aes-256-cbc -outform DER -in details.jsonl.gz -out details.p7m "$GITHUB_WORKSPACE/diagnostic/uneven/evidence.pem"
+          rm details.jsonl.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: uneven-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out/details.p7m
+          retention-days: 7
+

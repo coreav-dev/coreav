@@ -162,6 +162,12 @@ struct Current<K> {
     /// False for a picture that precedes the random access point it was
     /// decoded after, which is decoded but not output.
     output: bool,
+    /// It comes right behind that random access point and may refer to
+    /// pictures from before it.
+    hidden: bool,
+    /// A slice referred to one that is missing or inexact
+    /// ([`Entry::inexact`]).
+    inexact: bool,
     /// False once a slice of this picture turned out not to be intra,
     /// which only [`Mode::KeyframesOnly`] looks at: a picture that is
     /// partly predicted from another is not one this mode returns.
@@ -243,8 +249,13 @@ pub struct Decoder<K: Kernels = Auto> {
     after_random_access: bool,
     /// The picture order count of that random access point.
     random_access_poc: Option<i32>,
+    /// Every picture since that random access point comes before it in output
+    /// order.
+    leading: bool,
     /// The most recent reference picture, for concealing frame_num gaps.
     last_reference: Option<Arc<Picture>>,
+    /// That picture is inexact ([`Entry::inexact`]).
+    last_inexact: bool,
     /// The header of the last slice seen, decoded or skipped, which is
     /// what a picture boundary is detected against (clause 7.4.1.2.4).
     last_slice: Option<Boundary>,
@@ -307,7 +318,9 @@ impl<K: Kernels> Decoder<K> {
             started: false,
             after_random_access: false,
             random_access_poc: None,
+            leading: false,
             last_reference: None,
+            last_inexact: false,
             last_slice: None,
             skipping: false,
             skipped_slices: 0,
@@ -1036,9 +1049,14 @@ impl<K: Kernels> Decoder<K> {
             return Err(Error::Limit(LimitKind::SlicesPerPicture));
         }
         let slice_id = current.slices as u32;
-        let refs =
-            self.dpb
-                .ref_lists(&hdr, current.current_poc, sps.max_frame_num(), sps.poc_type)?;
+        let (refs, inexact) = self.dpb.ref_lists(
+            &hdr,
+            current.current_poc,
+            sps.max_frame_num(),
+            sps.poc_type,
+            current.hidden,
+        )?;
+        current.inexact |= inexact;
         if !hdr.slice_type.is_intra() && refs.first().is_none_or(|l| l.is_empty()) {
             return Err(Error::Invalid("an empty reference picture list 0"));
         }
@@ -1086,6 +1104,7 @@ impl<K: Kernels> Decoder<K> {
     fn restart(&mut self) {
         self.dpb.clear();
         self.last_reference = None;
+        self.last_inexact = false;
         self.prev_ref_poc_msb = 0;
         self.prev_ref_poc_lsb = 0;
         self.prev_ref_frame_num = 0;
@@ -1095,6 +1114,7 @@ impl<K: Kernels> Decoder<K> {
         self.started = false;
         self.after_random_access = false;
         self.random_access_poc = None;
+        self.leading = false;
     }
 
     /// Starts a new picture (clause 8.2).
@@ -1175,6 +1195,10 @@ impl<K: Kernels> Decoder<K> {
             (_, true) => self.random_access_poc.is_none_or(|r| top.min(bottom) >= r),
             _ => true,
         };
+        // The pictures right behind the random access picture, up to the first
+        // one that is output.
+        let hidden = self.started && self.leading && !output;
+        self.leading = !self.started && self.after_random_access || hidden;
         self.started = true;
         // No other picture reads a picture that is not a reference, so
         // nothing waits for its bands: it is cut into one, which has no
@@ -1225,6 +1249,8 @@ impl<K: Kernels> Decoder<K> {
             frame_num_offset: offset,
             slices: 0,
             output,
+            hidden,
+            inexact: false,
             keyframe: true,
         });
         Ok(())
@@ -1538,6 +1564,7 @@ impl<K: Kernels> Decoder<K> {
                 mark: RefMark::Short,
                 needed_for_output: false,
                 non_existing: true,
+                inexact: self.last_inexact,
             });
             self.prev_frame_num = frame_num;
             self.prev_frame_num_offset = offset;
@@ -1707,6 +1734,7 @@ impl<K: Kernels> Decoder<K> {
         let picture = current.picture;
         if mark != RefMark::Unused {
             self.last_reference = Some(Arc::clone(&picture));
+            self.last_inexact = current.inexact;
         }
         self.dpb.store(Entry {
             picture,
@@ -1715,6 +1743,7 @@ impl<K: Kernels> Decoder<K> {
             mark,
             needed_for_output,
             non_existing: false,
+            inexact: current.inexact,
         });
         if self.mode == Mode::KeyframesOnly {
             // Every picture decoded in this mode is a keyframe, and the
@@ -2206,6 +2235,7 @@ mod tests {
             mark,
             needed_for_output: false,
             non_existing: false,
+            inexact: false,
         };
         for n in 0..5000u32 {
             let slot = decoder.picture_slot().expect("a free slot");

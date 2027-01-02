@@ -975,6 +975,21 @@ fn video(codec: &str, setup: &Setup) -> Result<Box<dyn FrameDecoder>, String> {
     }))
 }
 
+/// Whether the H.264 access unit `data` of a track with `config` is a recovery
+/// point whose picture is exact at once, and no IDR picture.
+#[cfg(feature = "native-h264")]
+pub(crate) fn is_recovery_point(config: Option<&coreav_decode::CodecConfig>, data: &[u8]) -> bool {
+    let length = config.map(|c| c.data.get(4).map_or(4, |b| usize::from(b & 3) + 1));
+    let picture = h264::picture(data, length);
+    picture.recovery && !picture.idr
+}
+
+/// Without the native decoder no such start is looked for.
+#[cfg(not(feature = "native-h264"))]
+pub(crate) fn is_recovery_point(_: Option<&coreav_decode::CodecConfig>, _: &[u8]) -> bool {
+    false
+}
+
 /// H.264 through the native decoder. Each packet is sent with its
 /// position in decoding order as its time, so that each picture names the
 /// packet it came from.
