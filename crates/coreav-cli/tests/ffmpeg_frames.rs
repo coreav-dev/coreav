@@ -1990,6 +1990,63 @@ fn frames_near_a_half_are_placed_as_by_the_pinned_ffmpeg() {
     }
 }
 
+/// The rate that `ffprobe` lists counts here, not the common step of all times,
+/// which a long pause can hide.
+#[test]
+fn a_long_pause_leaves_the_listed_rate_as_in_the_pinned_ffmpeg() {
+    let Some(f) = fixture("long-pause") else {
+        return;
+    };
+    for (rate, ticks, after, pause) in [
+        ("25", 3600, 10, 20_142_360),
+        ("30", 3000, 2, 16_095_300),
+        ("30000/1001", 3003, 10, 9_973_263),
+    ] {
+        let times = format!("N*{ticks}+gt(N,{after})*{pause}");
+        let input = timed_clip(&f, &format!("{pause}.mp4"), (rate, 13), &times, X264);
+        let frames = same_raw_frames(&f, &input, &[], &[]);
+        assert!(frames > 3000, "{frames}");
+        same_raw_frames(&f, &input, &["-ss", "0.2"], &["-t", "9"]);
+    }
+}
+
+/// One file name holds the first image only, and the second fails in both.
+#[test]
+fn a_long_pause_keeps_all_images_as_in_the_pinned_ffmpeg() {
+    let Some(mut f) = fixture("long-pause-images") else {
+        return;
+    };
+    let times = "N*3600+gt(N,10)*20142360";
+    f.input = timed_clip(&f, "paused.mp4", ("25", 13), times, X264);
+    let oracle = |name: &str| {
+        Command::new(f.oracle.ffmpeg())
+            .args(["-nostdin", "-v", "error", "-i"])
+            .arg(&f.input)
+            .args(["-t", "0.75"])
+            .arg(f.dir.join(name))
+            .output()
+            .unwrap()
+    };
+    let read = |name: String| std::fs::read(f.dir.join(name)).ok();
+    let images = |stem: &str| -> Vec<_> {
+        (1..)
+            .map_while(|n| read(format!("{stem}{n}.bmp")))
+            .collect()
+    };
+    let repeats = |images: &[Vec<u8>]| -> Vec<_> {
+        images.windows(2).map(|pair| pair[0] == pair[1]).collect()
+    };
+    assert!(oracle("reference%d.bmp").status.success());
+    f.success(&["-t", "0.75"], "native%d.bmp");
+    let (ours, theirs) = (images("native"), images("reference"));
+    assert_eq!(theirs.len(), 19);
+    assert_eq!(repeats(&ours), repeats(&theirs));
+    assert!(!oracle("reference.bmp").status.success());
+    assert_eq!(f.coreav(&["-t", "0.75"], "one.bmp").status.code(), Some(2));
+    assert_eq!(read("one.bmp".into()).as_ref(), ours.first());
+    assert_eq!(read("reference.bmp".into()).as_ref(), theirs.first());
+}
+
 /// In a fragmented file FFmpeg guesses the rate from the first 20 frames.
 #[test]
 fn fragments_repeat_held_frames_as_the_pinned_ffmpeg_does() {
@@ -5197,6 +5254,296 @@ fn encodes_follow_the_first_colours(f: &Fixture, format: &str) {
         }
         let frame = 64 * 48 * if format == "yuv444p" { 6 } else { 3 } / 2;
         differ_by_rounding(&ours, &theirs, frame, &label);
+    }
+}
+
+/// FFV1 output has one matrix and range too. FFmpeg makes it limited range, where
+/// CoreAV keeps the full range of the first part, as raw output does.
+#[test]
+fn ffv1_follows_the_first_matrix_and_range_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-colours") else {
+        return;
+    };
+    for (name, matrix, primaries, range, frames) in [
+        ("a.mkv", "bt709", "bt709", "tv", "10"),
+        ("b.mkv", "smpte170m", "smpte170m", "tv", "10"),
+        ("c.mkv", "smpte170m", "smpte170m", "pc", "10"),
+        ("d.mkv", "unknown", "unknown", "unknown", "10"),
+        ("short.mkv", "unknown", "unknown", "unknown", "2"),
+        // Without primaries and transfer, FFmpeg writes no colour box to MP4.
+        ("bare.mkv", "bt709", "unknown", "tv", "10"),
+        ("barefull.mkv", "bt709", "unknown", "pc", "10"),
+    ] {
+        let source = "testsrc2=size=64x48:rate=10:duration=1";
+        let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={primaries}");
+        let source = format!("{source},setparams=range={range}:{of}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-color_range", range])
+                .args(["-c:v", "libx264", "-bf", "0", "-g", "5", "-threads", "1"])
+                .args(["-frames:v", frames])
+                .arg(f.dir.join(name)),
+        );
+    }
+    for (name, range) in [("ycgco.mkv", 0), ("full.mkv", 1)] {
+        let stated = format!("matrix_coefficients=8:video_full_range_flag={range}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(f.dir.join("b.mkv"))
+                .args(["-c", "copy"])
+                .args(["-bsf:v", &format!("h264_metadata={stated}")])
+                .arg(f.dir.join(name)),
+        );
+    }
+    for (parts, extension, stated) in [
+        (&["a", "b"][..], "mp4", "tv,bt709,bt709,bt709"),
+        (&["a", "c", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["b", "d", "a"], "mp4", "tv,smpte170m,smpte170m,smpte170m"),
+        (&["d", "c"], "mkv", "tv,unknown,unknown,unknown"),
+        (&["short", "a"], "mkv", "tv,bt709,bt709,bt709"),
+        (&["c", "a"], "mkv", "pc,smpte170m,smpte170m,smpte170m"),
+        (&["ycgco", "d"], "mkv", "tv,ycgco,smpte170m,smpte170m"),
+    ] {
+        let label = format!("{parts:?}");
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, parts, &input);
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert_eq!(colours, stated, "{label}");
+        let theirs = if stated.starts_with("pc") {
+            stored(&f, &input)
+        } else {
+            theirs
+        };
+        differ_by_rounding(&ours, &theirs, 64 * 48 * 3 / 2, &label);
+    }
+    // Cuts whose pictures state nothing. The configuration can state the colours of
+    // the part that is gone.
+    for (first, extension, stated) in [
+        ("bare", "mp4", "tv,unknown,unknown,unknown"),
+        ("barefull", "mp4", "tv,unknown,unknown,unknown"),
+        ("bare", "mkv", "tv,bt709,unknown,unknown"),
+        ("a", "mp4", "tv,bt709,bt709,bt709"),
+    ] {
+        let joined = f.dir.join(format!("joined.{extension}"));
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, &[first, "d"], &joined);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-ss", "1", "-i"])
+                .arg(&joined)
+                .args(["-c", "copy"])
+                .arg(&input),
+        );
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert_eq!(colours, stated, "{first} {extension}");
+        assert!(ours == theirs, "{first} {extension}");
+        assert!(ours == stored(&f, &f.dir.join("d.mkv")), "{first}");
+    }
+    // FFmpeg fails too where a later matrix has no conversion, or its range changes.
+    for parts in [
+        ["a", "ycgco"],
+        ["d", "ycgco"],
+        ["ycgco", "full"],
+        ["full", "ycgco"],
+    ] {
+        let input = f.dir.join("input.mkv");
+        join_parts(&f, &parts, &input);
+        let output = f.dir.join("refused.mkv");
+        let result = Command::new(env!("CARGO_BIN_EXE_coreav"))
+            .args(["ffmpeg", "-v", "error", "-y", "-i"])
+            .arg(&input)
+            .args(["-c:v", "ffv1"])
+            .arg(&output)
+            .env_remove("COREAV_STRICT_SAFE")
+            .env("COREAV_FALLBACK", f.dir.join("must-not-run"))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(1), "{parts:?}");
+        assert!(!output.exists(), "{parts:?}");
+    }
+}
+
+/// The colours that the FFV1 output of `input` states, and the samples of CoreAV's
+/// and the pinned FFmpeg's.
+fn ffv1_of(f: &Fixture, input: &Path) -> (String, [Vec<u8>; 2]) {
+    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    own.arg("ffmpeg");
+    let oracle = Command::new(f.oracle.ffmpeg());
+    let samples = [(own, "ours.mkv"), (oracle, "theirs.mkv")].map(|(mut program, name)| {
+        let output = f.dir.join(name);
+        checked(
+            program
+                .args(["-v", "error", "-y", "-i"])
+                .arg(input)
+                .args(["-c:v", "ffv1"])
+                .arg(&output)
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        stored(f, &output)
+    });
+    let entries = "stream=color_range,color_space,color_transfer,color_primaries";
+    let listed = checked(
+        Command::new(f.oracle.ffprobe())
+            .args(["-v", "error", "-of", "csv=p=0", "-show_entries", entries])
+            .arg(f.dir.join("ours.mkv")),
+    );
+    (
+        String::from_utf8(listed).unwrap().trim().to_owned(),
+        samples,
+    )
+}
+
+/// The samples of `input` as FFmpeg gives them in raw output.
+fn stored(f: &Fixture, input: &Path) -> Vec<u8> {
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-i"])
+            .arg(input)
+            .args(["-f", "rawvideo", "-"]),
+    )
+}
+
+/// The AV1 decoders name the container's colours for every frame. After a cut,
+/// those can be the colours of a part that is gone.
+#[cfg(any(feature = "native-av1", feature = "dav1d"))]
+#[test]
+fn ffv1_of_av1_states_the_colours_of_its_samples_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-av1-colours") else {
+        return;
+    };
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=size=64x64:rate=10:duration=1")
+            .args(["-pix_fmt", "yuv420p", "-c:v", "libsvtav1"])
+            .args(["-preset", "12", "-g", "5"])
+            .arg(f.dir.join("coded.mkv")),
+    );
+    // Matrix, primaries and range.
+    for (name, matrix, primaries, range) in [
+        ("a", 1, 1, "tv"),
+        ("b", 6, 6, "tv"),
+        ("full", 1, 1, "pc"),
+        ("wide", 1, 9, "tv"),
+    ] {
+        let stated = format!("matrix_coefficients={matrix}:color_range={range}");
+        let codes = format!("color_primaries={primaries}:transfer_characteristics={primaries}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(f.dir.join("coded.mkv"))
+                .args(["-c", "copy", "-bsf:v"])
+                .arg(format!("av1_metadata={stated}:{codes}"))
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    let frames = |parts: &[&str]| -> Vec<u8> {
+        (parts.iter())
+            .flat_map(|part| stored(&f, &f.dir.join(format!("{part}.mkv"))))
+            .collect()
+    };
+    for extension in ["mp4", "mkv"] {
+        let joined = f.dir.join(format!("joined.{extension}"));
+        let input = f.dir.join(format!("input.{extension}"));
+        let copy = |before: &[&str], after: &[&str]| {
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y"])
+                    .args(before)
+                    .arg("-i")
+                    .arg(&joined)
+                    .args(["-c", "copy"])
+                    .args(after)
+                    .arg(&input),
+            )
+        };
+        // FFmpeg makes full range limited. Other primaries alone leave the output
+        // as it is for the container's.
+        for (later, stated) in [
+            ("b", "tv,smpte170m,smpte170m,smpte170m"),
+            ("full", "pc,bt709,bt709,bt709"),
+            ("wide", "tv,bt709,bt709,bt709"),
+        ] {
+            let label = format!("a cut to {later} in {extension}");
+            join_parts(&f, &["a", later], &joined);
+            copy(&["-ss", "1"], &[]);
+            let (colours, [ours, _]) = ffv1_of(&f, &input);
+            assert_eq!(colours, stated, "{label}");
+            assert!(ours == frames(&[later]), "{label}");
+        }
+        join_parts(&f, &["coded", "b"], &joined);
+        let stated = ["-colorspace", "-color_primaries", "-color_trc"];
+        copy(&[], &stated.map(|option| [option, "bt709"]).concat());
+        let (colours, [ours, theirs]) = ffv1_of(&f, &input);
+        assert!(colours.starts_with("tv,bt709,"), "{colours} {extension}");
+        differ_by_rounding(&ours, &theirs, 64 * 64 * 3 / 2, extension);
+    }
+}
+
+/// VP9 that states no matrix leaves it to the container, unless a later part states
+/// one.
+#[cfg(any(feature = "native-vp9", feature = "libvpx"))]
+#[test]
+fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
+    let Some(f) = fixture("ffv1-vp9-colours") else {
+        return;
+    };
+    for (name, matrix) in [("none", "unknown"), ("a", "bt709"), ("b", "smpte170m")] {
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc2=size=64x64:rate=10:duration=1")
+                .args(["-vf", &format!("setparams=colorspace={matrix}")])
+                .args(["-pix_fmt", "yuv420p", "-c:v", "libvpx-vp9"])
+                .args(["-deadline", "realtime", "-cpu-used", "8"])
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    let encoded = |parts: &[&str], container: &str, extension: &str| {
+        let joined = f.dir.join("joined.mkv");
+        let input = f.dir.join("input").with_extension(extension);
+        join_parts(&f, parts, &joined);
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-i"])
+                .arg(&joined)
+                .args(["-c", "copy", "-colorspace", container])
+                .arg(&input),
+        );
+        ffv1_of(&f, &input)
+    };
+    // The parts hold the same samples, so a part without a matrix has to give what
+    // the one that states the container's matrix gives.
+    for (container, parts, same) in [
+        ("bt709", &["none"][..], &["a"][..]),
+        ("bt709", &["none", "a"], &["a", "a"]),
+        ("bt709", &["none", "b"], &["a", "b"]),
+        ("bt709", &["a", "none"], &["a", "a"]),
+        ("bt709", &["b", "none", "a"], &["b", "a", "a"]),
+        ("smpte170m", &["a", "none"], &["a", "b"]),
+        ("unknown", &["a", "none"], &["a", "b"]),
+    ] {
+        for extension in ["mkv", "mp4"] {
+            let (colours, [ours, _]) = encoded(parts, container, extension);
+            let (mut stated, [all, theirs]) = encoded(same, container, extension);
+            if extension == "mp4" && parts == ["none"] {
+                stated = "tv,unknown,unknown,unknown".to_owned();
+            }
+            assert_eq!(colours, stated, "{container} {parts:?} {extension}");
+            assert!(ours == all, "{container} {parts:?} {extension}");
+            if same.iter().all(|part| *part == same[0]) {
+                assert!(ours == theirs, "{container} {parts:?} {extension}");
+            }
+        }
+    }
+    // A matrix that has no conversion counts for nothing in the `vpcC` box.
+    for container in ["ycgco", "bt2020c"] {
+        let ours = encoded(&["none", "b"], container, "mp4");
+        let without = encoded(&["none", "b"], "unknown", "mp4");
+        assert!(ours == without, "{container}: {} {}", ours.0, without.0);
     }
 }
 

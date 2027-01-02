@@ -310,7 +310,7 @@ Standalone native FLAC also supports raw S16/F32 files or stdout for 16/24-bit m
 
 ## Lossless FFV1 video
 
-A build with a decoder backend accepts `-c:v ffv1` for one progressive, fixed-size, 8-bit planar YUV video stream in a `.mkv` file. Supported sampling is 4:2:0, 4:2:2 or 4:4:4. The encoder runs in CoreAV and preserves the decoded samples without conversion. No external video encoder is needed. The source must be a local MP4/MOV or Matroska/WebM file whose video this build decodes. Strict-safe mode still applies to that decoder.
+A build with a decoder backend accepts `-c:v ffv1` for one progressive, fixed-size, 8-bit planar YUV video stream in a `.mkv` file. Supported sampling is 4:2:0, 4:2:2 or 4:4:4. The encoder runs in CoreAV and preserves the decoded samples. Where the source's colour matrix or range changes, as in joined recordings, the later frames are converted to those of the first frame, because the output states only one. Matrices that FFmpeg doesn't convert either, such as YCgCo, are an exception: H.264 that changes to or from one ends with an error, and in AV1 the later frames can keep their samples and show in wrong colours. The same happens in VP9 and AV1 that change between YUV and RGB. FFmpeg also converts full-range video to limited range for FFV1; CoreAV keeps the full range. No external video encoder is needed. The source must be a local MP4/MOV or Matroska/WebM file whose video this build decodes. Strict-safe mode still applies to that decoder.
 
 This first path accepts H.264 with `native-h264`, AV1 with `dav1d`, and VP8 or VP9 with `libvpx`. It does not use the FFmpeg decode fallback or hardware pictures, because their frame descriptions do not establish the required scan structure here.
 

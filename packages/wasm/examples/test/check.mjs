@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
@@ -9,7 +9,6 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { gzipSync } from "node:zlib";
-import { setTimeout as delay } from "node:timers/promises";
 import { build, stop as stopBundler } from "esbuild";
 import { fixtures } from "./synth.mjs";
 import { indexIdentity } from "../hls/src/indexes.js";
@@ -17,7 +16,7 @@ import { archiveEntries, validateArchive, validateManifest, consumerEnv } from "
 import { licensePolicy } from "../../../../scripts/notices/render.mjs";
 import { registeredBars } from "./registry.mjs";
 import { GateLedger, residentMemory } from "./gates.mjs";
-import { WorkerdDiagnostics } from "./runtime.mjs";
+import { WorkerdDiagnostics, serve } from "./runtime.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const platform = process.platform === "win32" ? "windows" : process.platform;
@@ -120,14 +119,6 @@ server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const fixtureAddress = `127.0.0.1:${server.address().port}`;
 
-async function freePort() {
-  const socket = createServer();
-  socket.listen(0, "127.0.0.1"); await once(socket, "listening");
-  const port = socket.address().port;
-  await new Promise((resolve) => socket.close(resolve));
-  return port;
-}
-
 let workerNumber = 0;
 function checkInputs(result, directory) {
   for (const path of Object.keys(result.metafile.inputs)) {
@@ -159,7 +150,6 @@ async function start(example, pkg = packageRoot, settings = {}, defaultReaders =
   });
   checkInputs(result, consumer);
   assert.ok(wasm, "the bundle must contain a compiled WASM module");
-  const port = await freePort();
   const variables = { DEV_ANONYMOUS: "1", ALLOWED_HOSTS: "fixtures.test", MAX_UPLOAD_BYTES: "16777216", SEGMENT_DURATION: "1", ...settings };
   const bindings = Object.entries(variables).filter(([, text]) => text !== null).map(([name, text]) => `(name = ${JSON.stringify(name)}, text = ${JSON.stringify(text)})`);
   bindings.push('(name = "FIXTURES", service = "fixtures")');
@@ -168,34 +158,23 @@ const config :Workerd.Config = (
   services = [
     (name = "example", worker = (compatibilityDate = "2026-11-01", modules = [(name = "bundle.js", esModule = embed "bundle.js"), (name = "coreav_bg.wasm", wasm = embed "coreav_bg.wasm")], bindings = [${bindings.join(",")}], globalOutbound = "fixtures")),
     (name = "fixtures", external = (address = "${fixtureAddress}", http = ()))
-  ], sockets = [(name = "http", address = "127.0.0.1:${port}", http = (), service = "example")]
+  ], sockets = [(name = "http", address = "127.0.0.1:0", http = (), service = "example")]
 );
 `);
-  const inspectorPort = await freePort();
-  const child = spawn(workerd, ["serve", "--inspector-addr", `127.0.0.1:${inspectorPort}`, join(directory, "config.capnp")], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = serve(workerd, join(directory, "config.capnp"));
   const runtime = new WorkerdDiagnostics(child, `worker-${workerNumber - 1}-${example}`);
   runtimes.push(runtime);
-  const worker = { child, base: `http://127.0.0.1:${port}`, inspector: `http://127.0.0.1:${inspectorPort}`, build: sha(readFileSync(wasm)), defaultReaders };
+  const worker = { child, build: sha(readFileSync(wasm)), defaultReaders };
   workers.add(worker);
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (runtime.launchError) throw runtime.failure("launch");
-    if (child.exitCode !== null || child.signalCode !== null) throw runtime.failure("exit");
-    let response;
-    try {
-      response = await fetch(worker.base + "/__harness/memory", { signal: AbortSignal.timeout(500) });
-    } catch {}
-    if (response?.ok) {
-      const info = await response.json();
-      assert.equal(info.build, worker.build, "moduleInfo fingerprint must describe the embedded WASM");
-      ledger.start(worker, info);
-      worker.isolate = info.isolate;
-      worker.version = info.version;
-      await recordMemory(worker, `${example}-boot`);
-      return worker;
-    }
-    await delay(50);
-  }
-  throw runtime.failure("deadline");
+  const info = await runtime.ready("/__harness/memory");
+  worker.base = `http://127.0.0.1:${runtime.ports.http}`;
+  worker.inspector = `http://127.0.0.1:${runtime.ports.inspector}`;
+  assert.equal(info.build, worker.build, "moduleInfo fingerprint must describe the embedded WASM");
+  ledger.start(worker, info);
+  worker.isolate = info.isolate;
+  worker.version = info.version;
+  await recordMemory(worker, `${example}-boot`);
+  return worker;
 }
 
 async function stop(worker) {

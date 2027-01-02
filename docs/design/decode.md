@@ -468,8 +468,23 @@ process groups, on systems other than unix, only the worker is killed.) Dropping
 returns at once. Its writer thread can still be writing to the killed worker
 then, so a caller replaces the process with `exec` only after
 `writers_ended` says yes: `std` gives `SIGPIPE` its default action back just
-before, and the write would end the process. The worker's CPU limit bounds a
-decoder that spins without doing I/O, even if the parent has gone.
+before, and the write would end the process.
+
+The parent holds the other end of the worker's input for as long as it lives and
+wants frames, so an input that ends without a `Close` message says that the
+parent has gone, killed or not, or has dropped the decoder. The worker's main
+thread may then be waiting for an FFmpeg that writes no frame, and no deadline
+ends that wait where the parent keeps the clock. So the thread that reads the
+input ends the worker. Where the parent made a process group for the worker, it
+sets `COREAV_WORKER_OWN_GROUP` for the worker, and a worker that has the
+variable and leads its group kills that group, as the keeper would. FFmpeg
+starts with an empty environment, so it doesn't inherit the variable. Any other
+worker kills and reaps the FFmpeg it started, and no other process, and exits:
+its group can hold processes that it did not start, and leading a group does not
+show that the group was made for it. A `Close`, which `SandboxedDecoder` never
+sends, ends the session in order: the worker first finishes what it was sent,
+however long FFmpeg takes, and no longer reads its input. Rejected: a group of
+its own for FFmpeg, which the keeper's kill would not reach.
 
 `Decoder::hold` runs work of the caller that waits for something else, such as
 a write to a pipe, and leaves the time that the caller measured in that wait out

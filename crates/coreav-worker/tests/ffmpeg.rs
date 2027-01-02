@@ -568,3 +568,211 @@ fn running_into_the_memory_limit_fails_with_limit() {
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A worker that hosts an FFmpeg which answers nothing, started as another
+/// program could start it, and the processes around it.
+#[cfg(unix)]
+struct Started {
+    worker: std::process::Child,
+    sibling: std::process::Child,
+    /// The process id of the worker's FFmpeg.
+    backend: String,
+    dir: PathBuf,
+}
+
+#[cfg(unix)]
+impl Started {
+    /// Starts the worker in one process group with a process that it did not
+    /// start. `worker_leads` says which of the two leads the group, `marked`
+    /// whether the worker is told that the group was made for it.
+    fn new(name: &str, worker_leads: bool, marked: bool) -> Self {
+        use coreav_worker::protocol::{Incoming, Open, ParentMessage, Transfer, read_message};
+        use std::os::unix::process::CommandExt;
+        let dir = std::env::temp_dir().join(format!("coreav-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        // Written by a child, because a program that this process holds open
+        // for writing while another test forks fails to start with ETXTBSY.
+        let idle = dir.join("ffmpeg");
+        // It ends at once if it inherits what the worker is told.
+        let script = r#"
+            printf '#!/bin/sh\n[ -z "$COREAV_WORKER_OWN_GROUP" ] && exec /bin/sleep 120\n' > "$1"
+            chmod 755 "$1""#;
+        let written = Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&idle)
+            .status()
+            .expect("sh");
+        assert!(written.success());
+        let group = |of: Option<&std::process::Child>| of.map_or(0, |c| c.id() as i32);
+        let sibling = |of: Option<&std::process::Child>| {
+            Command::new("/bin/sleep")
+                .arg("120")
+                .process_group(group(of))
+                .spawn()
+                .expect("sleep")
+        };
+        let first = (!worker_leads).then(|| sibling(None));
+        let mut worker = Command::new(env!("CARGO_BIN_EXE_coreav-worker"))
+            .envs(marked.then_some(("COREAV_WORKER_OWN_GROUP", "1")))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .process_group(group(first.as_ref()))
+            .spawn()
+            .expect("worker");
+        let sibling = first.unwrap_or_else(|| sibling(Some(&worker)));
+        let open = ParentMessage::Open(Box::new(Open {
+            backend: WorkerBackend::Ffmpeg,
+            stream: StreamConfig {
+                width: Some(64),
+                height: Some(48),
+                ..StreamConfig::new(Codec::Vp8)
+            },
+            limits: Limits::default(),
+            transfer: Transfer::Pipe,
+            sandbox: coreav_worker::SandboxLimits {
+                address_space: None,
+                cpu_seconds: None,
+                open_files: None,
+            },
+            ffmpeg: Some(idle.to_str().expect("path").into()),
+            threads: 1,
+            as_coded: false,
+        }));
+        open.write(worker.stdin.as_mut().expect("stdin"))
+            .expect("open");
+        let ready = read_message(worker.stdout.as_mut().expect("stdout"), |_| 1 << 20);
+        let Ok(Incoming::Message(0x81, _)) = ready else {
+            panic!("the worker is not ready");
+        };
+        let all = Command::new("ps")
+            .args(["-A", "-o", "pid=,ppid="])
+            .output()
+            .expect("ps");
+        let all = String::from_utf8(all.stdout).expect("text");
+        let parent = worker.id().to_string();
+        let backends: Vec<&str> = all
+            .lines()
+            .filter_map(|line| line.trim().split_once(' '))
+            .filter(|(_, of)| of.trim() == parent)
+            .map(|(process, _)| process)
+            .collect();
+        let [backend] = backends.as_slice() else {
+            panic!("the worker's children: {backends:?}");
+        };
+        let backend = (*backend).to_string();
+        Self {
+            worker,
+            sibling,
+            backend,
+            dir,
+        }
+    }
+
+    fn send(&mut self, message: &coreav_worker::protocol::ParentMessage) {
+        message
+            .write(self.worker.stdin.as_mut().expect("stdin"))
+            .expect("write");
+    }
+
+    /// Waits for the worker to end, and asserts that its FFmpeg is gone. Gives
+    /// how the worker ended, and how the process that it did not start did, if
+    /// that isn't running.
+    fn ends(mut self) -> (std::process::ExitStatus, Option<std::process::ExitStatus>) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut status = self.worker.try_wait().expect("wait");
+        while status.is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            status = self.worker.try_wait().expect("wait");
+        }
+        let running = |process: &str| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", process])
+                .output()
+                .expect("ps");
+            let state = String::from_utf8(out.stdout).expect("text");
+            !state.trim().is_empty() && !state.trim().starts_with('Z')
+        };
+        while running(&self.backend) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let backend_left = running(&self.backend);
+        let sibling = self.sibling.try_wait().expect("wait");
+        if backend_left {
+            let _ = Command::new("kill")
+                .args(["-s", "KILL", &self.backend])
+                .status();
+        }
+        for child in [&mut self.worker, &mut self.sibling] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+        assert!(!backend_left, "the worker left its FFmpeg");
+        (status.expect("the worker ends"), sibling)
+    }
+
+    /// The worker must exit with 0 and leave the other process running.
+    fn ends_alone(self) {
+        let (worker, sibling) = self.ends();
+        assert_eq!(worker.code(), Some(0), "{worker:?}");
+        assert!(sibling.is_none(), "another process ended: {sibling:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "runs with the other FFmpeg tests"]
+fn a_worker_whose_parent_is_gone_ends_only_its_own_ffmpeg() {
+    use coreav_worker::protocol::ParentMessage;
+    for (worker_leads, marked) in [(true, false), (false, false), (false, true)] {
+        // After `Eof` the worker waits for frames that never come.
+        for waits in [false, true] {
+            let mut started = Started::new("gone", worker_leads, marked);
+            if waits {
+                started.send(&ParentMessage::Eof);
+            }
+            drop(started.worker.stdin.take());
+            started.ends_alone();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "runs with the other FFmpeg tests"]
+fn a_worker_whose_parent_is_gone_ends_the_group_made_for_it() {
+    use std::os::unix::process::ExitStatusExt;
+    // The sibling stands for a process that the worker's FFmpeg started. Only
+    // `SandboxedDecoder` tells a worker that a group was made for it, right
+    // when it makes the group, and it kills the same group itself when it is
+    // done with the worker. So a stranger is in it only if it joined on purpose.
+    for waits in [false, true] {
+        let mut started = Started::new("group", true, true);
+        if waits {
+            started.send(&coreav_worker::protocol::ParentMessage::Eof);
+        }
+        drop(started.worker.stdin.take());
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut other = None;
+        while other.is_none() && std::time::Instant::now() < end {
+            other = started.sibling.try_wait().expect("wait");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(other.and_then(|s| s.signal()), Some(9), "{waits}");
+        started.ends();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "runs with the other FFmpeg tests"]
+fn a_closed_session_ends_the_worker_in_order() {
+    for (worker_leads, marked) in [(true, true), (true, false), (false, false)] {
+        let mut started = Started::new("closed", worker_leads, marked);
+        started.send(&coreav_worker::protocol::ParentMessage::Close);
+        // The input stays open until the worker has ended.
+        let input = started.worker.stdin.take();
+        started.ends_alone();
+        drop(input);
+    }
+}

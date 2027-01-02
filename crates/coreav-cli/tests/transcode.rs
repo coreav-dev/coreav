@@ -2859,6 +2859,91 @@ fn ffmpeg_prints_what_the_decoder_reports_of_a_damaged_source() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The decode worker and its FFmpeg end with `coreav`, however that ends, also
+/// while FFmpeg answers nothing more and the worker waits for its next frame.
+#[cfg(all(unix, feature = "ffmpeg-fallback", not(feature = "native-h264")))]
+#[test]
+fn a_killed_command_leaves_no_decode_worker() {
+    let Some((ffmpeg, _)) = ffmpeg() else {
+        return;
+    };
+    let dir = dir("killed");
+    let source = dir.join("source.mp4");
+    let mut command = Command::new(&ffmpeg);
+    command.args(["-v", "error", "-f", "lavfi", "-i"]);
+    command.args(["testsrc2=size=64x48:duration=1", "-c:v", "libx264"]);
+    let limit = std::time::Duration::from_secs(90);
+    let made = bounded::output(command.arg(&source), None, limit).unwrap();
+    assert!(made.status.success(), "{made:?}");
+    // An FFmpeg that decodes nothing: it starts another process, reads its
+    // input to the end, names both and the worker, and waits.
+    let started = dir.join("started");
+    let pipe = Command::new("mkfifo").arg(&started).status().unwrap();
+    assert!(pipe.success());
+    let quoted = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', r"'\''"));
+    let stalled = script(
+        &dir,
+        "ffmpeg",
+        &format!(
+            "case \"$*\" in *showinfo*) ;; *) exec {} \"$@\";; esac\n\
+             sleep 300 &\ncat > /dev/null\necho $$ $! $PPID > {}\nexec sleep 300",
+            quoted(&ffmpeg),
+            quoted(&started)
+        ),
+    );
+    let alive = |process: &str| {
+        let mut command = Command::new("ps");
+        command.args(["-o", "stat=", "-p", process]);
+        let out = bounded::output(&mut command, None, limit).unwrap();
+        let state = String::from_utf8(out.stdout).unwrap();
+        !state.trim().is_empty() && !state.trim().starts_with('Z')
+    };
+    for signal in ["KILL", "TERM", "INT"] {
+        let mut coreav = Command::new(bin())
+            .args(["ffmpeg", "-v", "error", "-y", "-i"])
+            .arg(&source)
+            .args(["-c:v", "libx264"])
+            .arg(dir.join("out.mp4"))
+            .env("COREAV_FFMPEG", &stalled)
+            .env("COREAV_FALLBACK", NO_FALLBACK)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (named, names) = std::sync::mpsc::channel();
+        let pipe = started.clone();
+        std::thread::spawn(move || named.send(std::fs::read_to_string(pipe)));
+        let processes = names.recv_timeout(limit).unwrap().unwrap();
+        let processes: Vec<&str> = processes.split_whitespace().collect();
+        assert_eq!(processes.len(), 3, "{signal}: {processes:?}");
+        assert!(processes.iter().all(|p| alive(p)), "{signal}");
+        let mut kill = Command::new("kill");
+        kill.args(["-s", signal, &coreav.id().to_string()]);
+        assert!(kill.status().unwrap().success(), "{signal}");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while coreav.try_wait().unwrap().is_none() && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // A shell starts a command in the background with SIGINT ignored, and
+        // `coreav` leaves it so.
+        let ended = coreav.try_wait().unwrap().is_some();
+        if !ended {
+            coreav.kill().unwrap();
+            coreav.wait().unwrap();
+        }
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while processes.iter().any(|p| alive(p)) && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let left: Vec<&&str> = processes.iter().filter(|p| alive(p)).collect();
+        for process in &left {
+            let _ = Command::new("kill").args(["-s", "KILL", process]).status();
+        }
+        assert!(left.is_empty(), "{signal}: {left:?} of {processes:?}");
+        assert!(ended, "{signal} did not end coreav; is it ignored here?");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The error that `line` of FFmpeg's log states under the name of its H.264 decoder.
 #[cfg(all(unix, feature = "ffmpeg-fallback", not(feature = "native-h264")))]
 fn decoder_error(line: &str) -> Option<&str> {

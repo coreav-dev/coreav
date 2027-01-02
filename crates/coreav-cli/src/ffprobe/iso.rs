@@ -504,7 +504,7 @@ pub(super) fn sound_is_read_late<S: Source>(
 /// before the last track. Another video moves the number of packets in ways
 /// that are not known. FFmpeg's rate for a movie with fragments is not known
 /// well enough, nor is its start for one that only announces them.
-#[cfg(feature = "transcode")]
+#[cfg(feature = "thumbnail")]
 pub(super) fn rate_is_clear<S: Source>(
     source: &mut S,
     stream_index: usize,
@@ -585,7 +585,7 @@ pub(super) fn rate_is_clear<S: Source>(
 /// with such an average none fits more than six. Packets without a pause between
 /// the frames they show, at the times `shown` in order, are all read: a change to
 /// or from slow motion is not one, nor is a decode time moved by reordering.
-#[cfg(feature = "transcode")]
+#[cfg(feature = "thumbnail")]
 fn pauses_leave_rate(
     times: &[i64],
     shown: &[i64],

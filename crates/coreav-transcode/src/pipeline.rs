@@ -856,16 +856,7 @@ fn encode_and_mux<S: Source, W: Write>(
         let times = packets.map(|p| p.presented.then_some(p.pts));
         times.collect::<Vec<_>>()
     });
-    let config = video.stream.config.as_ref();
-    let in_order = video.packets.is_sorted_by_key(|packet| packet.pts)
-        && !config.is_some_and(|config| annexb::states_reordering(&config.data));
-    let initial = video.opening_color(&mut source, in_order);
-    // By the container's times too.
-    let delay = match config.and_then(|config| annexb::most_reordered(&config.data)) {
-        Some(most) if !in_order => usize::try_from(most).unwrap_or(0),
-        _ => 0,
-    };
-    let given = video.first_given(&mut source, options.first_decoded, delay);
+    let (initial, given) = opening(&video, &mut source, options.first_decoded);
     let repeats = match &options.numbered {
         Some(_) if !matches!(mode, VideoMode::H264) => {
             return Err(unsupported("frame numbers other than for H.264 video"));
@@ -2427,8 +2418,27 @@ impl H264Encoder {
     }
 }
 
+/// The colours that FFmpeg starts with where it decodes from packet `first` on,
+/// and the packet that it gives pictures from. By the container's times, which
+/// [`place`] changes.
+pub(crate) fn opening<S: Source>(
+    video: &VideoStream,
+    source: &mut S,
+    first: usize,
+) -> (ColorInfo, Given) {
+    let config = video.stream.config.as_ref();
+    let in_order = video.packets.is_sorted_by_key(|packet| packet.pts)
+        && !config.is_some_and(|config| annexb::states_reordering(&config.data));
+    let initial = video.opening_color(source, in_order);
+    let delay = match config.and_then(|config| annexb::most_reordered(&config.data)) {
+        Some(most) if !in_order => usize::try_from(most).unwrap_or(0),
+        _ => 0,
+    };
+    (initial, video.first_given(source, first, delay))
+}
+
 /// The matrix and range of the frames, and those that all of them get.
-struct Colors {
+pub(crate) struct Colors {
     stated: StatedColors,
     first: FirstColors,
     /// The packet that FFmpeg gives pictures from.
@@ -2438,13 +2448,15 @@ struct Colors {
     shown: bool,
     /// Those that the file states apart from its pictures.
     source: ColorInfo,
+    /// The matrix of the pictures that state none.
+    unstated: Option<u8>,
     /// The matrix and range that the first frame encoded is converted to, and
     /// its own primaries and transfer.
     opened: Option<ColorInfo>,
 }
 
 impl Colors {
-    fn new<S: Source>(
+    pub(crate) fn new<S: Source>(
         video: &VideoStream,
         source: &mut S,
         decoder: &DecoderInfo,
@@ -2460,12 +2472,21 @@ impl Colors {
             stated,
             shown: false,
             source: video.initial_color(),
+            unstated: None,
             opened: None,
         }
     }
 
+    /// Gives pictures that state no matrix this one.
+    pub(crate) fn with_unstated(self, matrix: Option<u8>) -> Self {
+        Self {
+            unstated: matrix,
+            ..self
+        }
+    }
+
     /// Notes the colours of packet `index`, before its frame comes.
-    fn note<S: Source>(&mut self, video: &VideoStream, source: &mut S, index: usize) {
+    pub(crate) fn note<S: Source>(&mut self, video: &VideoStream, source: &mut S, index: usize) {
         let tags = self.stated.note(video, source, index);
         if index < self.from || self.shown {
             return;
@@ -2477,9 +2498,11 @@ impl Colors {
     }
 
     /// The colours of `frame` and those to convert it to.
-    fn follow(&mut self, frame: &mut Frame) -> [ColorInfo; 2] {
+    pub(crate) fn follow(&mut self, frame: &mut Frame) -> [ColorInfo; 2] {
+        let unstated = self.unstated;
         // FFmpeg takes an unstated range for limited when it encodes.
         let ranged = |color: ColorInfo| ColorInfo {
+            matrix: color.matrix.or(unstated),
             full_range: color.full_range.or(Some(false)),
             ..color
         };
@@ -2505,7 +2528,7 @@ impl Colors {
     }
 
     /// What the output states where a file of unchanged colours states `color`.
-    fn stated(&self, color: ColorInfo) -> ColorInfo {
+    pub(crate) fn stated(&self, color: ColorInfo) -> ColorInfo {
         let (opened, source) = (self.opened.unwrap_or(self.source), self.source);
         let pick = |opened, source, color| if opened == source { color } else { opened };
         ColorInfo {
