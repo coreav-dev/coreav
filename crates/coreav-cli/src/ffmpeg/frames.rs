@@ -436,10 +436,17 @@ fn frame_times(
     from: &Start,
 ) -> Option<Option<FrameTimes>> {
     let time_base = video.time_base;
-    let one_frame = ticks(
-        Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
-        time_base,
-    )?;
+    let split = split_into_frames(video);
+    let one_frame = if split {
+        // FFmpeg cuts off the part of a tick that such a frame lasts longer.
+        let ticks = i128::from(time_base.den).checked_mul(rate.den.into())?;
+        ticks.checked_div(time_base.num.checked_mul(rate.num)?)?
+    } else {
+        ticks(
+            Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
+            time_base,
+        )?
+    };
     let matroska = video.container == Container::Matroska;
     // What a sample of duration 0 lasts.
     let empty = if matroska {
@@ -484,7 +491,6 @@ fn frame_times(
             .rposition(|p| p.keyframe)
             .unwrap_or(0)
     };
-    let split = split_into_frames(video);
     let durations = video.packets.iter().map(|p| p.duration.filter(|_| !split));
     let mut times = FrameTimes::new();
     let mut closed = 0_i128;

@@ -836,8 +836,12 @@ fn unclear_with_a_mode(
     given: bool,
     seek: bool,
     end: Option<i64>,
+    time_base: Rational,
 ) -> Option<&'static str> {
     use coreav_decode::Codec;
+    // FFmpeg reads about this many packets and seconds for the rate.
+    const READ: usize = 100;
+    const LONGEST_PAUSE: i128 = 5;
     if !matroska {
         let last_tick = end.and_then(|end| end.checked_sub(1));
         let cut = |packet: &coreav_thumbnail::StreamPacket| {
@@ -846,6 +850,19 @@ fn unclear_with_a_mode(
         if packets.iter().any(|packet| packet.presented && cut(packet)) {
             return Some(
                 "-fps_mode auto, cfr or vfr on a video whose edit list ends as a frame starts",
+            );
+        }
+        let mut shown: Vec<_> = (packets.iter().filter(|packet| packet.presented))
+            .map(|packet| i128::from(packet.pts))
+            .collect();
+        shown.sort_unstable();
+        let pause = LONGEST_PAUSE * i128::from(time_base.den);
+        let mut pairs = shown.windows(2).take(READ);
+        let long = |pair: &[i128]| matches!(pair, [a, b] if (b - a) * time_base.num > pause);
+        if !given && pairs.any(long) {
+            return Some(
+                "-fps_mode auto, cfr or vfr on a video with a pause of more than 5 seconds \
+                 near its start (ffmpeg could take another rate)",
             );
         }
         let hidden = packets.iter().any(|packet| !packet.presented);
@@ -993,7 +1010,9 @@ pub(super) fn check_source(
         let (packets, codec) = (&stream.packets, stream.stream.codec);
         let seek = command.input_seek.is_some();
         let end = stream.presentation.and_then(|window| window.end);
-        if let Some(reason) = unclear_with_a_mode(packets, codec, matroska, given, seek, end) {
+        if let Some(reason) =
+            unclear_with_a_mode(packets, codec, matroska, given, seek, end, stream.time_base)
+        {
             return Err(Refusal::not_native(reason).into());
         }
     }
@@ -1371,7 +1390,8 @@ mod tests {
                 presented: at >= hidden,
             };
             let packets: Vec<_> = times.iter().enumerate().map(packet).collect();
-            unclear_with_a_mode(&packets, codec, matroska, given, false, end).is_some()
+            let clock = Rational::new(1, 1000).unwrap();
+            unclear_with_a_mode(&packets, codec, matroska, given, false, end, clock).is_some()
         };
         let judge = |times: &[i64], hidden, codec, matroska, given| {
             judged(times, hidden, codec, matroska, given, None, None)
@@ -1382,6 +1402,12 @@ mod tests {
             assert!(!judge(&uneven, 0, codec, false, false));
             assert!(judge(&uneven, 2, codec, false, false));
             assert!(!judge(&uneven, 2, codec, false, true));
+        }
+        for (pause, far) in [(5000, false), (5001, true)] {
+            let times = [0, 20, 20 + pause, 40 + pause];
+            assert_eq!(judge(&times, 0, Codec::H264, false, false), far);
+            assert!(!judge(&times, 0, Codec::H264, false, true));
+            assert!(!judge(&times, 0, Codec::H264, true, false));
         }
         let (three, four) = (&even[..3], &even[..4]);
         for codec in [Codec::Hevc, Codec::Vp9] {

@@ -799,6 +799,7 @@
     "a_given_rate_places_mp4_frames_as_ffmpeg_does",
     "a_given_rate_that_cannot_be_kept_goes_to_ffmpeg",
     "a_late_mp4_video_with_damaged_sizes_goes_to_ffmpeg",
+    "a_late_vp9_video_gets_the_numbers_of_ffmpeg",
     "a_named_frame_mode_places_frames_as_ffmpeg_does",
     "a_named_mode_never_leaves_a_gap_it_has_to_fill",
     "a_named_mode_of_one_output_counts_beside_the_others",

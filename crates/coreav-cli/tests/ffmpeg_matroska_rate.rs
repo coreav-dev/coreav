@@ -798,9 +798,9 @@ fn a_named_mode_never_leaves_a_gap_it_has_to_fill() {
     let fixture = Fixture::new("mode-limit");
     let dir = &fixture.0;
     source(dir, "even.mp4", "120", 150, &[], &FINE);
-    let pause = "N*750+gte(N\\,70)*810000000";
+    let pause = "N*750+gte(N\\,120)*810000000";
     retimed(dir, "even.mp4", pause, "", "long.mp4");
-    let pause = ["-vf", "setpts=PTS+gte(N\\,70)*9000/TB"];
+    let pause = ["-vf", "setpts=PTS+gte(N\\,120)*9000/TB"];
     let kept = ["-fps_mode", "passthrough"];
     source(dir, "long.mkv", "120", 150, &[], &[pause, kept].concat());
     for file in ["long.mp4", "long.mkv"] {
@@ -836,6 +836,12 @@ fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
     ffmpeg(&[&cut[..], &["cut.mp4"]].concat(), dir);
     for mode in ["auto", "cfr", "vfr"] {
         refused(dir, "cut.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // FFmpeg encodes it at 50 or 60 frames a second, depending on the pause.
+    let pause = "N*1800+gte(N\\,31)*3738*90000";
+    retimed(dir, "long.mp4", pause, "", "pause.mp4");
+    for mode in ["auto", "cfr", "vfr"] {
+        refused(dir, "pause.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
     }
     // The edit ends 10/90000 s after frame 30 starts. FFmpeg leaves it out.
     let clocks = ["-movie_timescale", "90000", "-video_track_timescale", "600"];
@@ -1286,5 +1292,30 @@ fn uneven_mp4_frames_beside_another_input_go_to_ffmpeg() {
             Some(code),
             "{first} {second}: {result:?}"
         );
+    }
+}
+
+/// FFmpeg takes 66 of the 66.7 ticks that a frame lasts, and half a frame more
+/// or less before the late start decides how often it repeats the first one.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn a_late_vp9_video_gets_the_numbers_of_ffmpeg() {
+    let fixture = Fixture::new("late-vp9");
+    let dir = &fixture.0;
+    let clock = ["-video_track_timescale", "1000"];
+    let fast = ["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+    source(
+        dir,
+        "even.mp4",
+        "15",
+        45,
+        &[],
+        &[&fast[..], &clock].concat(),
+    );
+    let late = ["-i", "even.mp4", "-itsoffset", "0.5", "-i", "even.mp4"];
+    let maps = ["-map", "1:v", "-map", "0:a", "-c", "copy"];
+    ffmpeg(&[&late[..], &maps, &clock, &["late.mp4"]].concat(), dir);
+    for options in [&["-fps_mode", "cfr"][..], &["-fps_mode", "vfr"], &[]] {
+        compare(dir, &[], "late.mp4", &[options, &["-an"]].concat());
     }
 }
