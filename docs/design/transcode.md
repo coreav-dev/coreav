@@ -2053,10 +2053,15 @@ start at the video. Without `-r` such a file still starts at its sound:
 - `cfr` with a limit that ends before the first frame goes to FFmpeg too. It
   repeats the first frame up to the limit, but it can write no sound beside it.
   So does a mode with sound and a `-ss` before `-i` that lies before the first
-  frame: FFmpeg then reads the sound from near that frame on.
+  frame: FFmpeg then reads the sound from near that frame on. Without a mode
+  such a command is encoded, and keeps the sound from the sought time on.
 - The last of several modes counts. `passthrough` after another mode goes to
   FFmpeg, and so does `-vsync` beside `auto`, `cfr` or `vfr`: FFmpeg 9 does not
   know that option and fails.
+- An H.265 track cut into Matroska can begin with pictures that reference others
+  from before the cut (RASL pictures, ITU-T H.265 7.4.2.2). They cannot be
+  decoded, so they get no number, as in FFmpeg's output. Pictures that can be
+  decoded from that keyframe alone (RADL pictures) keep theirs.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is

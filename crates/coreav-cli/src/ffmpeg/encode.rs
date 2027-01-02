@@ -984,8 +984,8 @@ pub(super) fn check_source(
         )
         .into());
     }
+    let mut source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
     let first_decoded = if command.input_seek.is_some() {
-        let mut source = BufferedSource::new(FileSource::open(input).map_err(WriteFailure::from)?);
         super::frames::encode_start(command, report, &stream, &mut source)
     } else {
         0
@@ -1015,7 +1015,8 @@ pub(super) fn check_source(
             return Err(Refusal::not_native(reason).into());
         }
     }
-    let numbered = super::frames::numbered(command, report, &stream);
+    let lost = super::frames::lost_at_start(&stream, &mut source);
+    let numbered = super::frames::numbered(command, report, &stream, &lost);
     if let Some(numbered) = &numbered {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
         let shown_from = stream.presentation.map(|window| window.start);

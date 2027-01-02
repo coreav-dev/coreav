@@ -640,13 +640,14 @@ pub(super) fn numbered(
     command: &Command,
     report: &Report,
     video: &VideoStream,
+    lost: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
     let rate = command.frames.rate.is_some();
     let hls = command.encoding.exact_rate;
     let matroska = video.container == Container::Matroska;
     let placed = |repeats| {
         // MPEG-TS cannot keep the times of more frames a second apart.
-        placed(command, report, video, repeats).filter(|numbered| {
+        placed(command, report, video, lost, repeats).filter(|numbered| {
             !hls || matroska || {
                 u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
             }
@@ -669,6 +670,22 @@ pub(super) fn numbered(
     // but not when the command names a mode.
     let open = hls && matroska && !command.encoding.mode.numbers();
     placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| open))
+}
+
+/// The packets at the start of a Matroska file that give no frame: H.265 pictures
+/// that reference some from before the first keyframe (H.265 8.1.3, RASL
+/// pictures).
+#[cfg(feature = "transcode")]
+pub(super) fn lost_at_start<S: Source>(video: &VideoStream, source: &mut S) -> BTreeSet<usize> {
+    if video.container != Container::Matroska || video.stream.codec != Codec::Hevc {
+        return BTreeSet::new();
+    }
+    let max = coreav_decode::Limits::default().max_packet_bytes;
+    (1..)
+        .zip(leading(video, source, 0, max))
+        .filter(|(_, kind)| *kind == Leading::Skipped)
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Whether frames that are shown before a keyframe and stored behind it could
@@ -740,6 +757,7 @@ fn placed(
     command: &Command,
     report: &Report,
     video: &VideoStream,
+    lost: &BTreeSet<usize>,
     repeats: Option<u64>,
 ) -> Option<coreav_transcode::Numbered> {
     let matroska = video.container == Container::Matroska;
@@ -790,7 +808,7 @@ fn placed(
         pacer.keep_early();
     }
     let mut shown: Vec<_> = (video.packets.iter().enumerate())
-        .filter(|(_, packet)| packet.presented)
+        .filter(|(index, packet)| packet.presented && !lost.contains(index))
         .map(|(index, packet)| (packet.pts, index))
         .collect();
     shown.sort_unstable();
