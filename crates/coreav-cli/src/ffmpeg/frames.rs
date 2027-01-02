@@ -764,7 +764,9 @@ fn placed(
     if command.encoding.passthrough()
         || !video.warnings.is_empty()
         // FFmpeg loses the times of such frames and works out others.
-        || matroska && video.packets.iter().any(|packet| packet.pts < 0)
+        || matroska
+            && (video.packets.iter().enumerate())
+                .any(|(index, packet)| packet.pts < 0 && !lost.contains(&index))
         || times_lost(video)?
     {
         return None;

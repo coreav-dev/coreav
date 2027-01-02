@@ -2062,6 +2062,9 @@ start at the video. Without `-r` such a file still starts at its sound:
   from before the cut (RASL pictures, ITU-T H.265 7.4.2.2). They cannot be
   decoded, so they get no number, as in FFmpeg's output. Pictures that can be
   decoded from that keyframe alone (RADL pictures) keep theirs.
+  Their times can lie before 0, mostly in cuts without sound. The output then
+  starts at the keyframe. A file with any other frame before 0 goes to FFmpeg,
+  which works out another time for that frame.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
