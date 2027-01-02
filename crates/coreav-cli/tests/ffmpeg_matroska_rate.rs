@@ -1360,3 +1360,27 @@ fn an_encoded_h265_cut_gets_the_numbers_of_ffmpeg() {
         }
     }
 }
+
+/// Without sound the keyframe of such a cut is at 0, and the frames that cannot
+/// be decoded have times before it.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_encoded_h265_cut_without_sound_gets_the_numbers_of_ffmpeg() {
+    let fixture = Fixture::new("matroska-silent-h265-cut");
+    let dir = &fixture.0;
+    let params = "log-level=none:pools=1:open-gop=1:keyint=30:bframes=3";
+    let coded = ["-c:v", "libx265", "-x265-params", params];
+    source(dir, "whole.mp4", "30", 120, &[], &coded);
+    for start in ["1.0", "1.7"] {
+        let copy = ["-ss", start, "-i", "whole.mp4", "-an", "-c", "copy"];
+        ffmpeg(&[&copy[..], &["cut.mkv"]].concat(), dir);
+        let times = ["-show_entries", "packet=pts", "-of", "csv=p=0", "cut.mkv"];
+        // ffprobe shows no time for a packet before 0.
+        assert!(probe(dir, &times).contains("N/A"), "{start}");
+        compare(dir, &[], "cut.mkv", &[]);
+        compare(dir, &["-ss", "0.3"], "cut.mkv", &[]);
+        compare(dir, &[], "cut.mkv", &["-r", "25"]);
+        compare_in(dir, &[], "cut.mkv", &[], "m3u8");
+        refused(dir, "cut.mkv", &["-fps_mode", "cfr"], "mode.mp4");
+    }
+}
