@@ -2025,8 +2025,38 @@ start at the video. Without `-r` such a file still starts at its sound:
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
-  next free number is left out. Only with `-r` and for HLS output is a frame
-  written again to fill numbers.
+  next free number is left out. Only with `-r`, with
+  `-fps_mode cfr` and for HLS output is a frame written again to fill numbers.
+- With `-fps_mode cfr` the first frame also fills the numbers before it, which
+  `-r` alone leaves free. `vfr` is the default of MP4, Matroska and FLV. With
+  either, every MP4 or MOV source is numbered at its listed rate, so an evenly
+  spaced one needs a clear rate too ("Uneven times" above). HLS output with `vfr` is left
+  to FFmpeg, whose playlist then states other lengths, and so is `-r` with
+  `vfr`, which FFmpeg refuses. `-fps_mode auto` gives FFmpeg's clock in the same
+  way, where a command without the option keeps the clock of evenly spaced MP4
+  frames. More than 1,000,000 repeated frames go to FFmpeg, before anything is
+  written. Only HLS from Matroska without the option leaves such a gap open.
+- With a mode, a file whose rate or start is not known well enough goes to
+  FFmpeg, because `cfr` turns either into another number of frames. In MP4
+  these are unevenly spaced frames that an edit list hides in part: FFmpeg gives
+  one slow-motion file 30 or 46.2 frames a second, depending on where
+  `-ss -c copy` cut it. An MP4 edit that ends in the same tick in which a
+  frame starts is another: FFmpeg rounds the end and can leave that frame out.
+  A third, without `-r`, is a pause of more than 5 seconds anywhere in the
+  file: FFmpeg can then take another rate for all of it, also where the pause
+  comes after the first 100 frames. Files that are evenly spaced apart from the
+  pauses go to FFmpeg too, because a few of them differed in tests. The longest
+  pause in the recordings compared is 4.1 seconds.
+  In Matroska they are videos other than H.264 of up to
+  three frames, and H.265 with frames stored behind a keyframe and shown before
+  it, which FFmpeg leaves out.
+- `cfr` with a limit that ends before the first frame goes to FFmpeg too. It
+  repeats the first frame up to the limit, but it can write no sound beside it.
+  So does a mode with sound and a `-ss` before `-i` that lies before the first
+  frame: FFmpeg then reads the sound from near that frame on.
+- The last of several modes counts. `passthrough` after another mode goes to
+  FFmpeg, and so does `-vsync` beside `auto`, `cfr` or `vfr`: FFmpeg 9 does not
+  know that option and fails.
 - A frame lasts as many numbers as its duration comes to, less what it was
   too early for its number.
 - The output's clock is the rate itself. In MP4 the rate's numerator is
@@ -2460,6 +2490,7 @@ explicit AAC, and default libx264 can use only the x264 program.
 | `-f hls`, an output named `.m3u8` | the MP4 output, cut into MPEG-TS segments ([hls-output.md](hls-output.md)) |
 | `-noautorotate` before the input | rotation kept as metadata, not applied to the frames (`TranscodeOptions::rotation`) |
 | `-fps_mode passthrough`, `-vsync passthrough`, `-vsync 0` | the frames' own times, which this pipeline always keeps, counted from the start of the file ("Passthrough", below) |
+| `-fps_mode cfr`, `vfr`, `auto` | the numbering of "Sources at FFmpeg's rate" (below): `cfr` fills gaps, `vfr` leaves them open, `auto` is the default. `cfr` also fills the time before a late first frame, after `-ss` for example, and `-r` alone does not |
 
 FFmpeg's defaults, where the command leaves them, are this pipeline's:
 CRF 23 and `medium`. Where FFmpeg's behaviour differs from this

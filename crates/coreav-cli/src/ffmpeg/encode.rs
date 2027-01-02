@@ -318,7 +318,7 @@ pub fn request(
         filter,
         size,
         pixel_format,
-        passthrough: _,
+        mode: _,
         exact_rate,
         audio_bitrate,
         audio_quality,
@@ -824,6 +824,74 @@ fn evenly_spaced(mut pts: Vec<i64>) -> bool {
     first.is_some_and(|g| g > 0) && gaps.all(|g| g == first)
 }
 
+/// Why FFmpeg's rate or start for a video of these packets is not known well
+/// enough for a named `-fps_mode`, with the rate `given` by `-r` and an input
+/// `seek`. `cfr` turns either into other numbers of frames. For frames that an
+/// edit list hides, FFmpeg's rate also changes with the place of the cut, and
+/// it leaves out a frame that starts less than half a tick before the `end` of
+/// the edit, which is rounded up here.
+fn unclear_with_a_mode(
+    packets: &[coreav_thumbnail::StreamPacket],
+    codec: coreav_decode::Codec,
+    matroska: bool,
+    given: bool,
+    seek: bool,
+    end: Option<i64>,
+    time_base: Rational,
+) -> Option<&'static str> {
+    use coreav_decode::Codec;
+    // In seconds. A longer pause anywhere can change FFmpeg's rate.
+    const LONGEST_PAUSE: i128 = 5;
+    if !matroska {
+        let last_tick = end.and_then(|end| end.checked_sub(1));
+        let cut = |packet: &coreav_thumbnail::StreamPacket| {
+            Some(packet.pts) == last_tick && packet.duration.is_none_or(|ticks| ticks > 1)
+        };
+        if packets.iter().any(|packet| packet.presented && cut(packet)) {
+            return Some(
+                "-fps_mode auto, cfr or vfr on a video whose edit list ends as a frame starts",
+            );
+        }
+        let mut shown: Vec<_> = (packets.iter().filter(|packet| packet.presented))
+            .map(|packet| i128::from(packet.pts))
+            .collect();
+        shown.sort_unstable();
+        let pause = LONGEST_PAUSE * i128::from(time_base.den);
+        let mut pairs = shown.windows(2);
+        let long = |pair: &[i128]| matches!(pair, [a, b] if (b - a) * time_base.num > pause);
+        if !given && pairs.any(long) {
+            return Some(
+                "-fps_mode auto, cfr or vfr on a video with a pause of more than 5 seconds \
+                 (ffmpeg could take another rate)",
+            );
+        }
+        let hidden = packets.iter().any(|packet| !packet.presented);
+        let even = || evenly_spaced(packets.iter().map(|packet| packet.pts).collect());
+        return (!given && hidden && !even()).then_some(
+            "-fps_mode auto, cfr or vfr on unevenly spaced frames that an edit list hides in part",
+        );
+    }
+    if codec != Codec::H264 && packets.len() <= 3 {
+        return Some("-fps_mode auto, cfr or vfr on a Matroska video of one to three frames");
+    }
+    (codec == Codec::Hevc && super::frames::may_start_before_a_keyframe(packets, seek)).then_some(
+        "-fps_mode auto, cfr or vfr on H.265 in Matroska with frames shown before their keyframe",
+    )
+}
+
+/// Whether `-ss` before `-i` asks for a time before the first frame of `video`.
+/// FFmpeg then starts to read the other streams near that frame too.
+fn seeks_before_the_video(command: &Command, report: &Report, video: usize) -> bool {
+    let start = report.streams.get(video);
+    let start = start.and_then(|stream| super::entry_micros(&stream.entries, "start_time"));
+    let start = start.and_then(|us| Rational::new(us, 1_000_000));
+    command.input_seek.is_some_and(|seek| {
+        let sought = super::input_start(report).checked_add(seek);
+        let before = sought.and_then(|sought| sought.checked_lt(start?));
+        before.unwrap_or(true)
+    })
+}
+
 /// What [`check_source`] finds out about the frames.
 #[derive(Default)]
 pub(super) struct Checked {
@@ -868,7 +936,7 @@ pub(super) fn check_source(
         &ThumbnailOptions::at(Rational::from_int(0)),
     ) else {
         let start = report.streams.get(video).and_then(Stream::start_pts);
-        if !command.encoding.passthrough && start.is_some_and(|start| start != 0) {
+        if !command.encoding.passthrough() && start.is_some_and(|start| start != 0) {
             return Err(Refusal::not_native(
                 "a video that does not start at time 0 and whose frames cannot be read, \
                  without -fps_mode passthrough",
@@ -911,7 +979,7 @@ pub(super) fn check_source(
         }
     }
     if reordered
-        && !command.encoding.passthrough
+        && !command.encoding.passthrough()
         && stream.packets.iter().all(|p| p.dts == Some(p.pts))
     {
         return Err(Refusal::not_native(
@@ -939,8 +1007,20 @@ pub(super) fn check_source(
         late.is_none_or(|start| start == 0) && evenly_spaced(presented.map(|p| p.pts).collect())
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
-    if !matroska && command.frames.rate.is_none() && even() {
+    let given = command.frames.rate.is_some();
+    let chosen = command.beside_mode || command.encoding.mode.numbers();
+    if !matroska && !given && !chosen && even() {
         return Ok(checked(None, anew));
+    }
+    if chosen {
+        let (packets, codec) = (&stream.packets, stream.stream.codec);
+        let seek = command.input_seek.is_some();
+        let end = stream.presentation.and_then(|window| window.end);
+        if let Some(reason) =
+            unclear_with_a_mode(packets, codec, matroska, given, seek, end, stream.time_base)
+        {
+            return Err(Refusal::not_native(reason).into());
+        }
     }
     let numbered = super::frames::numbered(command, report, &stream, &anew);
     // Frames after the limit can have times that aren't known.
@@ -979,7 +1059,6 @@ pub(super) fn check_source(
             .into());
         }
         let mut file = FileSource::open(input).map_err(WriteFailure::from)?;
-        let given = command.frames.rate.is_some();
         let clear = matroska
             || if given {
                 even() || crate::ffprobe::is_fragmented(&mut file).is_ok_and(|is| !is)
@@ -994,15 +1073,15 @@ pub(super) fn check_source(
             )
             .into());
         }
-        if given
+        if (given || chosen)
             && !matroska
             && start
                 .is_some_and(|start| super::input_start(report).checked_lt(start).unwrap_or(true))
             && crate::ffprobe::sound_is_read_late(&mut file, video).unwrap_or(true)
         {
             return Err(Refusal::not_native(
-                "-r on a video that starts later than sound without an edit list, \
-                 beside a long pause (ffmpeg takes another start)",
+                "-fps_mode auto, cfr or vfr, or -r on a video that starts later than sound \
+                 without an edit list, beside a long pause (ffmpeg takes another start)",
             )
             .into());
         }
@@ -1023,10 +1102,10 @@ pub(super) fn check_source(
         }
         return Ok(checked(Some(numbered.clone()), anew));
     }
-    if command.frames.rate.is_some() {
+    if given || chosen {
         return Err(Refusal::not_native(
-            "-r on a video whose frames ffmpeg may place at other times, \
-             or whose gaps it would fill with very many frames",
+            "-fps_mode auto, cfr or vfr, or -r on a video whose frames ffmpeg may place \
+             at other times, or whose gaps it would fill with very many frames",
         )
         .into());
     }
@@ -1042,7 +1121,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    if !command.encoding.passthrough && late.is_some_and(|start| start != 0) {
+    if !command.encoding.passthrough() && late.is_some_and(|start| start != 0) {
         return Err(Refusal::not_native(
             "a video of unknown rate that does not start at time 0, without -fps_mode passthrough",
         )
@@ -1054,7 +1133,7 @@ pub(super) fn check_source(
         .filter(|p| p.presented)
         .map(|p| p.pts)
         .collect();
-    if !command.encoding.passthrough && !evenly_spaced(presented) {
+    if !command.encoding.passthrough() && !evenly_spaced(presented) {
         return Err(Refusal::not_native(
             "a source whose frames are not evenly spaced, without -fps_mode passthrough \
              (ffmpeg would move them to times that are not known here)",
@@ -1144,6 +1223,17 @@ pub(super) fn write_inner(
         return Err(Refusal::not_native("a sound track without packets").into());
     }
     if numbered.is_some()
+        && (command.beside_mode || command.encoding.mode.numbers())
+        && !job.audio.is_empty()
+        && seeks_before_the_video(command, report, job.video)
+    {
+        return Err(Refusal::not_native(
+            "-fps_mode auto, cfr or vfr with -ss before -i and sound that starts before the video \
+             (ffmpeg leaves that sound out)",
+        )
+        .into());
+    }
+    if numbered.is_some()
         && command.frames.limit.is_some()
         && job.audio_encoder.is_some()
         && super::format_name(report).is_some_and(|name| name.contains("mp4"))
@@ -1174,7 +1264,7 @@ pub(super) fn write_inner(
             .map(|plan| super::raw_audio::spool(command, plan, &path))
             .transpose()?,
         origin_us: match numbered {
-            None if command.encoding.passthrough => super::late_start(report),
+            None if command.encoding.passthrough() => super::late_start(report),
             _ => 0,
         },
         audio_start: audio
@@ -1300,6 +1390,72 @@ mod tests {
         for text in ["", "7", "3.3", "4.10", "1b", "-3", ".4", "041.", "3,0"] {
             assert_eq!(h264_level(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_named_mode_is_left_to_ffmpeg_where_its_rate_or_start_is_unclear() {
+        use coreav_decode::Codec;
+        let judged = |times: &[i64], hidden: usize, codec, matroska, given, duration, end| {
+            let packet = |(at, &pts)| coreav_thumbnail::StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: None,
+                duration,
+                keyframe: at == 0,
+                presented: at >= hidden,
+            };
+            let packets: Vec<_> = times.iter().enumerate().map(packet).collect();
+            let clock = Rational::new(1, 1000).unwrap();
+            unclear_with_a_mode(&packets, codec, matroska, given, false, end, clock).is_some()
+        };
+        let judge = |times: &[i64], hidden, codec, matroska, given| {
+            judged(times, hidden, codec, matroska, given, None, None)
+        };
+        let (even, uneven) = ([0, 20, 40, 60, 80], [0, 10, 20, 60, 80]);
+        for codec in [Codec::H264, Codec::Hevc] {
+            assert!(!judge(&even, 2, codec, false, false));
+            assert!(!judge(&uneven, 0, codec, false, false));
+            assert!(judge(&uneven, 2, codec, false, false));
+            assert!(!judge(&uneven, 2, codec, false, true));
+        }
+        for (pause, far) in [(5000, false), (5001, true)] {
+            let times = [0, 20, 20 + pause, 40 + pause];
+            assert_eq!(judge(&times, 0, Codec::H264, false, false), far);
+            assert!(!judge(&times, 0, Codec::H264, false, true));
+            assert!(!judge(&times, 0, Codec::H264, true, false));
+            let late = |n: i64| n * 20 + if n < 150 { 0 } else { pause - 20 };
+            let times: Vec<_> = (0..300).map(late).collect();
+            assert_eq!(judge(&times, 0, Codec::H264, false, false), far);
+        }
+        let (three, four) = (&even[..3], &even[..4]);
+        for codec in [Codec::Hevc, Codec::Vp9] {
+            assert!(judge(three, 0, codec, true, false));
+            assert!(!judge(four, 0, codec, true, false));
+            assert!(!judge(three, 0, codec, false, false));
+        }
+        assert!(!judge(three, 0, Codec::H264, true, false));
+        for given in [false, true] {
+            let ends = |duration, end| {
+                judged(
+                    &even,
+                    0,
+                    Codec::H264,
+                    false,
+                    given,
+                    Some(duration),
+                    Some(end),
+                )
+            };
+            assert!(ends(20, 81));
+            assert!(!ends(20, 80));
+            assert!(!ends(20, 82));
+            assert!(!ends(1, 81));
+        }
+        let cut = [60, 20, 40, 80, 100];
+        assert!(judge(&cut, 0, Codec::Hevc, true, false));
+        assert!(!judge(&cut, 0, Codec::H264, true, false));
     }
 
     #[test]

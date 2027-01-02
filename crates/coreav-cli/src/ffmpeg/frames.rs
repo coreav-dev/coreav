@@ -20,6 +20,8 @@ use coreav_thumbnail::{
     VideoStream,
 };
 
+#[cfg(feature = "transcode")]
+use super::args::FrameMode;
 use super::args::{Command, Muxer, VideoEncoder};
 use super::in_order::InOrder;
 use super::pacing::{Pacer, Window, Writes};
@@ -477,10 +479,17 @@ fn frame_times(
     from: &Start,
 ) -> Option<Option<FrameTimes>> {
     let time_base = video.time_base;
-    let one_frame = ticks(
-        Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
-        time_base,
-    )?;
+    let split = split_into_frames(video);
+    let one_frame = if split {
+        // FFmpeg cuts off the part of a tick that such a frame lasts longer.
+        let ticks = i128::from(time_base.den).checked_mul(rate.den.into())?;
+        ticks.checked_div(time_base.num.checked_mul(rate.num)?)?
+    } else {
+        ticks(
+            Rational::new(i128::from(rate.den), u64::try_from(rate.num).ok()?)?,
+            time_base,
+        )?
+    };
     let matroska = video.container == Container::Matroska;
     // What a sample of duration 0 lasts.
     let empty = if matroska {
@@ -525,7 +534,6 @@ fn frame_times(
             .rposition(|p| p.keyframe)
             .unwrap_or(0)
     };
-    let split = split_into_frames(video);
     let durations = video.packets.iter().map(|p| p.duration.filter(|_| !split));
     let mut times = FrameTimes::new();
     let mut closed = 0_i128;
@@ -682,22 +690,34 @@ pub(super) fn numbered(
     video: &VideoStream,
     anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
-    // MPEG-TS cannot keep the times of more frames a second apart.
-    let kept = |numbered: &coreav_transcode::Numbered| {
-        u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
-    };
-    let filled = || placed(command, report, video, Some(MAX_REPEATED), anew);
-    if command.frames.rate.is_some() {
-        return filled().filter(|numbered| !command.encoding.exact_rate || kept(numbered));
-    }
-    let open = || placed(command, report, video, None, anew);
-    if !command.encoding.exact_rate {
-        return open();
-    }
+    let rate = command.frames.rate.is_some();
+    let hls = command.encoding.exact_rate;
     let matroska = video.container == Container::Matroska;
-    let filled = filled().filter(|numbered| matroska || kept(numbered));
-    // A Matroska source whose output would need more leaves its gaps open.
-    filled.or_else(|| open().filter(|_| matroska))
+    let placed = |repeats| {
+        // MPEG-TS cannot keep the times of more frames a second apart.
+        placed(command, report, video, repeats, anew).filter(|numbered| {
+            !hls || matroska || {
+                u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
+            }
+        })
+    };
+    let filled = match command.encoding.mode {
+        FrameMode::Constant => true,
+        FrameMode::Variable => false,
+        FrameMode::Unset | FrameMode::Auto | FrameMode::Passthrough => rate || hls,
+    };
+    if !filled {
+        return placed(None);
+    }
+    // FFmpeg repeats the first frame up to a limit that ends before it, but where
+    // it starts to read the sound of such an output is not known.
+    if command.encoding.mode == FrameMode::Constant {
+        placed(None)?;
+    }
+    // A Matroska source whose HLS output would need more leaves its gaps open,
+    // but not when the command names a mode.
+    let open = hls && matroska && !command.encoding.mode.numbers();
+    placed(Some(MAX_REPEATED)).or_else(|| placed(None).filter(|_| open))
 }
 
 /// Whether frames that are shown before a keyframe and stored behind it could
@@ -773,7 +793,7 @@ fn placed(
     anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
     let matroska = video.container == Container::Matroska;
-    if command.encoding.passthrough
+    if command.encoding.passthrough()
         || !video.warnings.is_empty()
         // FFmpeg loses the times of such frames and works out others.
         || matroska && video.packets.iter().any(|packet| packet.pts < 0)
@@ -812,7 +832,9 @@ fn placed(
     let times = frame_times(video, start, start_pts, source_rate, stated, false, &first)??;
     let (input, output) = windows(command, video.time_base)?;
     let span = output_span(command)?;
-    let alone = report.streams.len() == 1;
+    // With `-fps_mode cfr` a late first frame also fills the time before it.
+    let constant = command.encoding.mode == FrameMode::Constant;
+    let alone = report.streams.len() == 1 && !constant;
     let mut pacer = Pacer::new(video.time_base, rate, input, output, span, alone)?;
     if matroska {
         pacer.keep_early();
@@ -840,7 +862,7 @@ fn placed(
         repeats,
     )?;
     // FFmpeg leaves such a frame out, and `-r` does as it does.
-    if pacer.skipped() && command.frames.rate.is_none() {
+    if pacer.skipped() && command.frames.rate.is_none() && !constant {
         return None;
     }
     let micros = ticks(start, Rational::new(1, 1_000_000)?)?;

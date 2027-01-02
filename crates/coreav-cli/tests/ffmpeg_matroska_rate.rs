@@ -656,6 +656,246 @@ fn a_given_rate_that_cannot_be_kept_goes_to_ffmpeg() {
     refused(dir, "parts.mp4", &["-r", "25", "-an"], "out.mp4");
 }
 
+/// `cfr` fills the gaps and the time before a late first frame, and `vfr` leaves
+/// both. Evenly spaced frames also get the listed rate then.
+#[test]
+fn a_named_frame_mode_places_frames_as_ffmpeg_does() {
+    let fixture = Fixture::new("named-mode");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    let paused = "N*3000+gte(N\\,20)*130000";
+    retimed(dir, "even.mp4", paused, "", "paused.mp4");
+    ffmpeg(&["-i", "paused.mp4", "-c", "copy", "paused.mkv"], dir);
+    for (file, kinds) in [
+        ("even.mp4", &["mp4", "mkv", "flv", "m3u8"][..]),
+        ("paused.mp4", &["mp4", "mkv", "flv", "m3u8"]),
+        ("paused.mkv", &["mp4", "mkv", "m3u8"]),
+    ] {
+        for kind in kinds {
+            compare_in(dir, &[], file, &["-fps_mode", "cfr", "-an"], kind);
+            if *kind != "m3u8" {
+                compare_in(dir, &[], file, &["-fps_mode", "vfr", "-an"], kind);
+            }
+        }
+    }
+    for file in ["even.mp4", "paused.mp4"] {
+        for kind in ["mp4", "mkv", "flv", "m3u8"] {
+            compare_in(dir, &[], file, &["-fps_mode", "auto", "-an"], kind);
+        }
+    }
+    // Without another stream the late first frame could start the output.
+    ffmpeg(&["-i", "even.mp4", "-an", "-c", "copy", "alone.mp4"], dir);
+    for mode in ["cfr", "vfr"] {
+        let input = ["-ss", "0.35"];
+        compare_in(dir, &input, "alone.mp4", &["-fps_mode", mode], "mp4");
+    }
+    let rate = ["-r", "25", "-fps_mode", "cfr", "-an"];
+    compare(dir, &[], "paused.mp4", &rate);
+    let cases: &[(&[&str], &[&str])] = &[
+        (&["-ss", "0.35"], &[]),
+        // The first frame comes after the pause.
+        (&["-ss", "0.7"], &[]),
+        (&[], &["-ss", "0.7"]),
+        (&[], &["-t", "0.7"]),
+        (&["-ss", "0.35", "-t", "0.5"], &[]),
+        (&[], &["-frames:v", "10"]),
+    ];
+    for (input, output) in cases {
+        for mode in ["cfr", "vfr"] {
+            let options = [*output, &["-fps_mode", mode, "-an"]].concat();
+            for file in ["even.mp4", "paused.mp4"] {
+                compare_in(dir, input, file, &options, "mp4");
+            }
+        }
+    }
+}
+
+/// The last of several modes counts. FFmpeg does not know `-vsync`, so a
+/// command with both goes to it and ends with its error.
+#[test]
+fn the_last_named_frame_mode_counts() {
+    let fixture = Fixture::new("mode-pairs");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 30, &[], &FINE);
+    let modes = ["auto", "cfr", "vfr", "passthrough"];
+    for first in modes {
+        for last in modes {
+            let options = ["-fps_mode", first, "-fps_mode", last, "-an"];
+            if last != "passthrough" {
+                compare_in(dir, &[], "even.mp4", &options, "mp4");
+                let clock = ["-select_streams", "v", "-show_entries", "stream=time_base"];
+                let clock = |file| probe(dir, &[&clock[..], &[file]].concat());
+                assert_eq!(clock("native.mp4"), clock("oracle.mp4"), "{options:?}");
+            } else if first != "passthrough" {
+                refused(dir, "even.mp4", &options, "out.mp4");
+            }
+        }
+    }
+    for old in [
+        "passthrough",
+        "0",
+        "auto",
+        "cfr",
+        "vfr",
+        "drop",
+        "1",
+        "2",
+        "-1",
+    ] {
+        for mode in ["auto", "cfr", "vfr"] {
+            let (old, mode) = (["-vsync", old], ["-fps_mode", mode]);
+            for options in [[old, mode], [mode, old]] {
+                let options = [options.as_flattened(), &["-an"]].concat();
+                refused(dir, "even.mp4", &options, "out.mp4");
+            }
+        }
+    }
+}
+
+/// FFmpeg's clock then counts for every output, and neither `passthrough` nor
+/// `-vsync` goes with a mode of another output.
+#[test]
+fn a_named_mode_of_one_output_counts_beside_the_others() {
+    let fixture = Fixture::new("mode-outputs");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 30, &[], &FINE);
+    let outputs = |first: &[&'static str], last: &[&'static str]| {
+        let between = ["-an", "first.mp4", "-c:v", "libx264", "-an"];
+        [first, &between, last].concat()
+    };
+    let cfr = ["-fps_mode", "cfr"];
+    for (first, last) in [
+        (&cfr[..], &[][..]),
+        (&[], &["-fps_mode", "auto"]),
+        (&cfr, &["-fps_mode", "vfr"]),
+    ] {
+        compare_in(dir, &[], "even.mp4", &outputs(first, last), "mp4");
+        let theirs = std::fs::read(dir.join("first.mp4")).unwrap();
+        let options = [&["-c:v", "libx264"], &outputs(first, last)[..]].concat();
+        let result = native(dir, &[], "even.mp4", &options, "last.mp4");
+        assert!(result.status.success(), "{options:?}: {result:?}");
+        assert!(std::fs::read(dir.join("first.mp4")).unwrap() != theirs);
+        let shown = "stream=time_base,nb_frames:packet=pts,dts,duration";
+        let shown = ["-show_entries", shown, "-of", "csv"];
+        let times = |file| probe(dir, &[&shown[..], &[file]].concat());
+        assert_eq!(times("first.mp4"), times("oracle.mp4"), "{options:?}");
+        assert_eq!(times("last.mp4"), times("oracle.mp4"), "{options:?}");
+        std::fs::remove_file(dir.join("first.mp4")).unwrap();
+    }
+    for kept in [["-fps_mode", "passthrough"], ["-vsync", "0"]] {
+        for (first, last) in [(&cfr, &kept), (&kept, &cfr)] {
+            refused(dir, "even.mp4", &outputs(first, last), "out.mp4");
+            assert!(!dir.join("first.mp4").exists());
+        }
+    }
+    let lossless = ["-c:v", "ffv1", "-vsync", "0"];
+    refused(dir, "even.mp4", &outputs(&cfr, &lossless), "out.mkv");
+}
+
+/// A pause of 9,000 seconds takes 1,080,000 frames at 120 frames a second.
+#[test]
+fn a_named_mode_never_leaves_a_gap_it_has_to_fill() {
+    let fixture = Fixture::new("mode-limit");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "120", 150, &[], &FINE);
+    let pause = "N*750+gte(N\\,120)*810000000";
+    retimed(dir, "even.mp4", pause, "", "long.mp4");
+    let pause = ["-vf", "setpts=PTS+gte(N\\,120)*9000/TB"];
+    let kept = ["-fps_mode", "passthrough"];
+    source(dir, "long.mkv", "120", 150, &[], &[pause, kept].concat());
+    compare(dir, &[], "long.mkv", &["-fps_mode", "vfr", "-an"]);
+    // Without `-r` the pause alone sends the MP4 file to FFmpeg.
+    for (file, rate) in [("long.mp4", &["-r", "120"][..]), ("long.mkv", &[])] {
+        let mode = |mode| [rate, &["-fps_mode", mode, "-an"]].concat();
+        for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
+            refused(dir, file, &mode("cfr"), output);
+        }
+        refused(dir, file, &mode("auto"), "out.m3u8");
+    }
+}
+
+#[test]
+fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
+    let fixture = Fixture::new("mode-refused");
+    let dir = &fixture.0;
+    source(dir, "even.mp4", "30", 60, &[], &FINE);
+    retimed(
+        dir,
+        "even.mp4",
+        "N*3000+mod(N*7919\\,1400)",
+        "",
+        "unclear.mp4",
+    );
+    for mode in ["cfr", "vfr"] {
+        refused(dir, "unclear.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // FFmpeg lists 60 frames a second for the cut, and encodes it at 30.
+    let coded = ["-bf", "0", "-g", "600"];
+    source(dir, "long.mp4", "30", 300, &[], &coded);
+    let slow = "if(lt(N\\,120)\\,N*375\\,45000+(N-120)*3000)";
+    retimed(dir, "long.mp4", slow, "", "slow.mp4");
+    let cut = ["-ss", "0.6", "-i", "slow.mp4", "-an", "-c", "copy"];
+    ffmpeg(&[&cut[..], &["cut.mp4"]].concat(), dir);
+    for mode in ["auto", "cfr", "vfr"] {
+        refused(dir, "cut.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // FFmpeg encodes it at 50 or 60 frames a second, depending on the pause.
+    let pause = "N*1800+gte(N\\,31)*3738*90000";
+    retimed(dir, "long.mp4", pause, "", "pause.mp4");
+    for mode in ["auto", "cfr", "vfr"] {
+        refused(dir, "pause.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // Frame 150 comes 5 seconds after frame 149, and then a tick later.
+    for (ticks, taken) in [(76_319, true), (76_320, false)] {
+        let late = format!("N*512+mod(N*7919\\,150)+gte(N\\,150)*{ticks}");
+        retimed(dir, "long.mp4", &late, "", "late-pause.mp4");
+        for mode in ["auto", "cfr", "vfr"] {
+            let options = ["-fps_mode", mode, "-an"];
+            if taken {
+                compare(dir, &[], "late-pause.mp4", &options);
+            } else {
+                refused(dir, "late-pause.mp4", &options, "out.mp4");
+            }
+        }
+    }
+    // The edit ends 10/90000 s after frame 30 starts. FFmpeg leaves it out.
+    let clocks = ["-movie_timescale", "90000", "-video_track_timescale", "600"];
+    let copy = ["-i", "long.mp4", "-an", "-c", "copy"];
+    ffmpeg(&[&copy[..], &clocks, &["edit.mp4"]].concat(), dir);
+    let mut edit = std::fs::read(dir.join("edit.mp4")).unwrap();
+    let list = edit.windows(4).position(|kind| kind == b"elst").unwrap();
+    edit[list + 12..list + 16].copy_from_slice(&90_010_u32.to_be_bytes());
+    std::fs::write(dir.join("edit.mp4"), edit).unwrap();
+    // The limit ends before the first frame, which `cfr` repeats up to it.
+    let late = ["-itsoffset", "1", "-i", "even.mp4", "-i", "long.mp4"];
+    let both = ["-map", "0:v", "-map", "1:a", "-c", "copy", "late.mkv"];
+    ffmpeg(&[&late[..], &both].concat(), dir);
+    for mode in ["cfr", "vfr"] {
+        refused(dir, "edit.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+        let limit = ["-fps_mode", mode, "-c:a", "aac", "-t", "0.5"];
+        refused(dir, "late.mkv", &limit, "out.mp4");
+    }
+    // FFmpeg leaves out the sound before the frame that it seeks to.
+    ffmpeg(&["-i", "late.mkv", "-c", "copy", "late.mp4"], dir);
+    for file in ["late.mkv", "late.mp4"] {
+        for mode in ["auto", "cfr", "vfr"] {
+            let seek = |at| ["-ss", at];
+            let encode = ["-c:v", "libx264", "-c:a", "aac", "-fps_mode", mode];
+            for (at, code) in [("0", 4), ("0.9", 4), ("1.2", 0)] {
+                let result = native(dir, &seek(at), file, &encode, "sought.mp4");
+                assert_eq!(
+                    result.status.code(),
+                    Some(code),
+                    "{file} {at} {mode}: {result:?}"
+                );
+            }
+        }
+    }
+    refused(dir, "even.mp4", &["-fps_mode", "vfr", "-an"], "out.m3u8");
+    let both = ["-r", "25", "-fps_mode", "vfr", "-an"];
+    refused(dir, "even.mp4", &both, "out.mp4");
+}
+
 /// The rate that `coreav ffprobe` lists, which has to be that of FFmpeg's.
 fn listed_alike(dir: &Path, file: &str) -> String {
     let shown = ["-v", "error", "-select_streams", "v", "-show_entries"];
@@ -1067,5 +1307,30 @@ fn uneven_mp4_frames_beside_another_input_go_to_ffmpeg() {
             Some(code),
             "{first} {second}: {result:?}"
         );
+    }
+}
+
+/// FFmpeg takes 66 of the 66.7 ticks that a frame lasts, and half a frame more
+/// or less before the late start decides how often it repeats the first one.
+#[cfg(feature = "native-vp9")]
+#[test]
+fn a_late_vp9_video_gets_the_numbers_of_ffmpeg() {
+    let fixture = Fixture::new("late-vp9");
+    let dir = &fixture.0;
+    let clock = ["-video_track_timescale", "1000"];
+    let fast = ["-c:v", "libvpx-vp9", "-deadline", "realtime"];
+    source(
+        dir,
+        "even.mp4",
+        "15",
+        45,
+        &[],
+        &[&fast[..], &clock].concat(),
+    );
+    let late = ["-i", "even.mp4", "-itsoffset", "0.5", "-i", "even.mp4"];
+    let maps = ["-map", "1:v", "-map", "0:a", "-c", "copy"];
+    ffmpeg(&[&late[..], &maps, &clock, &["late.mp4"]].concat(), dir);
+    for options in [&["-fps_mode", "cfr"][..], &["-fps_mode", "vfr"], &[]] {
+        compare(dir, &[], "late.mp4", &[options, &["-an"]].concat());
     }
 }
