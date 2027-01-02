@@ -1712,7 +1712,7 @@ fn ffmpeg_libx264_commands_run_the_pipeline() {
             if cfg!(feature = "aac") { 0 } else { 4 },
         ),
         ("-i IN -an -c:v libx264 OUT", "vfr.mp4", 0),
-        ("-i IN -an -c:v libx264 -fps_mode vfr OUT", "vfr.mp4", 4),
+        ("-i IN -an -c:v libx264 -fps_mode vfr OUT", "vfr.mp4", 0),
         ("-i IN -c:v libx264 OUT", "browser.webm", 0),
         ("-i IN -an -c:v libx264 OUT", "edit_list.mp4", 0),
         ("-i IN -an -c:v libx264 OUT", "size_inband_sps.mp4", 4),
