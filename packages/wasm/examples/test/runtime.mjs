@@ -36,7 +36,7 @@ export class WorkerdDiagnostics {
       const lines = (line + chunk).split("\n");
       line = lines.pop();
       for (const found of lines.map(reported)) {
-        if (found && !Object.values(this.ports).includes(found.port)) this.ports[found.name] = found.port;
+        if (found && this.ports[found.name] === null && !Object.values(this.ports).includes(found.port)) this.ports[found.name] = found.port;
         else this.controlBroken = true;
       }
     });

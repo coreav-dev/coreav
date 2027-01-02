@@ -204,9 +204,11 @@ test("control output that workerd would not write fails the start without being 
   }
 });
 
-test("one port for both sockets fails the start", async () => {
-  const runtime = stand('report({ event: "listen", socket: "http", port: 5 }); report({ event: "listen-inspector", port: 5 }); setInterval(() => {}, 1000);', "ports");
-  try { await assert.rejects(runtime.ready("/"), /stage=ports reason=control .* http=5 inspector=not_listening/); } finally { await ended(runtime); }
+test("one port for both sockets, or a second port for one, fails the start", async () => {
+  for (const second of ['{ event: "listen-inspector", port: 5 }', '{ event: "listen", socket: "http", port: 6 }']) {
+    const runtime = stand(`report({ event: "listen", socket: "http", port: 5 }); report(${second}); setInterval(() => {}, 1000);`, "ports");
+    try { await assert.rejects(runtime.ready("/"), /stage=ports reason=control .* http=5 inspector=not_listening/); } finally { await ended(runtime); }
+  }
 });
 
 test("control output that breaks while the worker answers fails the start", async () => {
