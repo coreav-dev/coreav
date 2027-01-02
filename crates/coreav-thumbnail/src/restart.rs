@@ -241,6 +241,7 @@ mod tests {
         let video = VideoStream {
             container_color: Default::default(),
             indexed: false,
+            lasts: false,
             container: Container::Mp4,
             stream_index: 0,
             stream,

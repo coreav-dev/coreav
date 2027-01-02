@@ -927,7 +927,7 @@ pub(super) fn check_source(
         0
     };
     let anew =
-        super::frames::limits_anew(command, report, &stream, &mut source, first_decoded, false);
+        super::frames::limits_anew(command, report, &stream, &mut source, first_decoded, false)?;
     let checked = |numbered, limits_anew| Checked {
         numbered,
         first_decoded,

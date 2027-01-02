@@ -84,7 +84,7 @@ impl VideoStream {
     /// Only those that can move the end of the pictures from `start` ticks
     /// after the first one on that `length` ticks hold, and for an output of
     /// `one_shape` only those that don't move it past the first picture of
-    /// another one.
+    /// another one. `None` where it is `late` before all are found.
     pub fn color_changes<S: Source>(
         &self,
         source: &mut S,
@@ -92,7 +92,8 @@ impl VideoStream {
         initial: ColorInfo,
         counting: Counting,
         (start, length): (i128, i128),
-    ) -> BTreeSet<usize> {
+        late: &dyn Fn() -> bool,
+    ) -> Option<BTreeSet<usize>> {
         // FFmpeg drops a first frame that starts before the edit list does.
         let edit = self.presentation.map_or(i64::MIN, |window| window.start);
         let shown = |packet: &&StreamPacket| packet.presented && packet.pts >= edit;
@@ -117,6 +118,9 @@ impl VideoStream {
             if packet.keyframe && past > delay {
                 break;
             }
+            if packet.keyframe && late() {
+                return None;
+            }
             read = index;
             let (now, _) = colors.note(self, source, index);
             if packet.keyframe && counted(now) != std::mem::replace(&mut before, counted(now)) {
@@ -137,21 +141,36 @@ impl VideoStream {
             }
         }
         let other = match counting.one_shape && changed {
-            true => self.another_shape(source, first..=read),
+            true => self.another_shape(source, first..=read, late)?,
             false => None,
         };
+        // The last picture before the first one of another shape.
+        let before_other = other.and_then(|other| times().filter(|pts| *pts < other).max());
         let stated = |color: ColorInfo| color.matrix.filter(|matrix| *matrix != 2);
         let given = |(key, (tags, _)): (&(i64, usize), &(Tags, bool))| {
             (*key, stated(tags.0), tags.0.full_range, tags.0.matrix)
         };
         let mut shown: Vec<_> = colors.all.iter().map(given).collect();
         shown.sort_by_key(|(key, ..)| runs.get(&key.1));
+        // What the next picture that states a matrix or range has, as far as
+        // `delay` pictures on.
+        let mut ahead = Vec::with_capacity(shown.len());
+        let (mut matrices, mut ranges) = (None, None);
+        for (place, &(_, matrix, range, _)) in shown.iter().enumerate().rev() {
+            matrices = matrix.map(|matrix| (place, matrix)).or(matrices);
+            ranges = range.map(|range| (place, range)).or(ranges);
+            let near = |at: usize| at.saturating_sub(place) <= delay;
+            ahead.push((
+                matrices.filter(|(at, _)| near(*at)).map(|found| found.1),
+                ranges.filter(|(at, _)| near(*at)).map(|found| found.1),
+            ));
+        }
         let mut before = None;
         let (mut last, mut full) = (2, None);
         let mut changes = BTreeSet::new();
         let (mut end, mut ended) = (from.saturating_add(length), false);
-        for (place, &((time, index), matrix, range, code)) in shown.iter().enumerate() {
-            let next = || shown.iter().skip(place).take(delay.saturating_add(1));
+        let pictures = shown.iter().zip(ahead.into_iter().rev());
+        for (&((time, index), _, range, code), (next_matrix, next_range)) in pictures {
             // H.264 takes the other format on only with another matrix,
             // also with one that is named as unspecified.
             let renewed = code.is_some_and(|code| code != last);
@@ -159,18 +178,12 @@ impl VideoStream {
                 full = Some(range == Some(true));
             }
             last = code.unwrap_or(last);
-            let now = (
-                matrix.or_else(|| next().find_map(|next| next.1)),
-                range.or_else(|| next().find_map(|next| next.2)),
-                full.filter(|_| full_format),
-            );
+            let now = (next_matrix, next_range, full.filter(|_| full_format));
             if before.replace(now).is_some_and(|before| before != now) {
                 let until = i128::from(time).saturating_add(length);
                 if !ended {
-                    let reached = |other| {
-                        let between = |pts| until <= pts && pts < other;
-                        until > other || counting.reads_on && !times().any(between)
-                    };
+                    let reached =
+                        |other| until > other || counting.reads_on && before_other < Some(until);
                     if other.is_some_and(reached) {
                         break;
                     }
@@ -181,16 +194,18 @@ impl VideoStream {
                 ended |= i128::from(time) >= end;
             }
         }
-        changes
+        Some(changes)
     }
 
     /// When the first picture from that one of `packets` on is shown whose sync
-    /// sample states another size or pixel format than the one before.
+    /// sample states another size or pixel format than the one before. `None`
+    /// where it is `late` before that is known.
     fn another_shape<S: Source>(
         &self,
         source: &mut S,
         packets: RangeInclusive<usize>,
-    ) -> Option<i128> {
+        late: &dyn Fn() -> bool,
+    ) -> Option<Option<i128>> {
         let mut shape = self.configured_start();
         for index in packets.clone() {
             if !self
@@ -200,6 +215,9 @@ impl VideoStream {
             {
                 continue;
             }
+            if late() {
+                return None;
+            }
             let start = self.read_start(source, index).unwrap_or_default();
             let now = (start.size.or(shape.size), start.format.or(shape.format));
             let changed = now.0 != shape.size && shape.size.is_some()
@@ -207,11 +225,11 @@ impl VideoStream {
             if index > *packets.start() && changed {
                 let rest = self.packets.iter().skip(index);
                 let rest = rest.filter(|packet| packet.presented);
-                return rest.map(|packet| i128::from(packet.pts)).min();
+                return Some(rest.map(|packet| i128::from(packet.pts)).min());
             }
             (shape.size, shape.format) = now;
         }
-        None
+        Some(None)
     }
 
     /// The times of the pictures of `packets`, each with how many others of its

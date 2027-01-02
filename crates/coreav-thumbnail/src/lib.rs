@@ -322,6 +322,8 @@ pub(crate) struct Plan {
     pub container_color: ColorInfo,
     /// As [`VideoStream::indexed`].
     pub indexed: bool,
+    /// As [`VideoStream::lasts`].
+    pub lasts: bool,
     /// As [`VideoStream::orientation`].
     pub orientation: Option<Orientation>,
     /// The width and height of a pixel, when pixels are not square.
@@ -629,6 +631,9 @@ pub struct VideoStream {
     container_color: ColorInfo,
     /// The sample tables of an MP4 file's movie box list the first packets.
     indexed: bool,
+    /// A Matroska track states how long a frame lasts (`DefaultDuration`), and
+    /// FFmpeg takes its frame rate from that.
+    lasts: bool,
     /// The width and height of a pixel, when the container states one.
     pub pixel_aspect: Option<(u64, u64)>,
     /// How the container asks to show the pictures: the track and movie
@@ -772,6 +777,7 @@ pub fn video_stream<S: Source>(
         stream: plan.stream,
         container_color: plan.container_color,
         indexed: plan.indexed,
+        lasts: plan.lasts,
         pixel_aspect: plan.pixel_aspect,
         orientation: plan.orientation,
         time_base: plan.time_base,
@@ -1801,6 +1807,7 @@ mod skip_tests {
         Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             warnings: vec!["retained warning".into()],
             stream_index: 3,
             stream: StreamConfig::new(Codec::H264),
@@ -2165,6 +2172,7 @@ mod skip_tests {
         let plan = Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             warnings: Vec::new(),
             stream_index: 0,
             stream: StreamConfig {
@@ -2220,6 +2228,7 @@ mod skip_tests {
         let low_plan = Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             packets: low_refs,
             stated: vec![true; 3],
             window: None,
@@ -2333,6 +2342,7 @@ mod skip_tests {
         let hevc = Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             stream: StreamConfig {
                 config: Some(CodecConfig {
                     kind: ConfigKind::Hvcc,
@@ -2350,6 +2360,7 @@ mod skip_tests {
         let h264 = Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             stream: StreamConfig::new(Codec::H264),
             ..preparation_plan()
         };
@@ -2488,6 +2499,7 @@ mod skip_tests {
         let plan = Plan {
             container_color: ColorInfo::default(),
             indexed: false,
+            lasts: false,
             warnings: Vec::new(),
             stream_index: 0,
             stream: StreamConfig {
