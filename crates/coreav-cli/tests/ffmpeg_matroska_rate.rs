@@ -854,6 +854,22 @@ fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
         let limit = ["-fps_mode", mode, "-c:a", "aac", "-t", "0.5"];
         refused(dir, "late.mkv", &limit, "out.mp4");
     }
+    // FFmpeg leaves out the sound before the frame that it seeks to.
+    ffmpeg(&["-i", "late.mkv", "-c", "copy", "late.mp4"], dir);
+    for file in ["late.mkv", "late.mp4"] {
+        for mode in ["auto", "cfr", "vfr"] {
+            let seek = |at| ["-ss", at];
+            let encode = ["-c:v", "libx264", "-c:a", "aac", "-fps_mode", mode];
+            for (at, code) in [("0", 4), ("0.9", 4), ("1.2", 0)] {
+                let result = native(dir, &seek(at), file, &encode, "sought.mp4");
+                assert_eq!(
+                    result.status.code(),
+                    Some(code),
+                    "{file} {at} {mode}: {result:?}"
+                );
+            }
+        }
+    }
     refused(dir, "even.mp4", &["-fps_mode", "vfr", "-an"], "out.m3u8");
     let both = ["-r", "25", "-fps_mode", "vfr", "-an"];
     refused(dir, "even.mp4", &both, "out.mp4");

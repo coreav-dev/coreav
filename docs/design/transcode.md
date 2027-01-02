@@ -2046,6 +2046,8 @@ start at the video. Without `-r` such a file still starts at its sound:
   it, which FFmpeg leaves out.
 - `cfr` with a limit that ends before the first frame goes to FFmpeg too. It
   repeats the first frame up to the limit, but it can write no sound beside it.
+  So does a mode with sound and a `-ss` before `-i` that lies before the first
+  frame: FFmpeg then reads the sound from near that frame on.
 - The last of several modes counts. `passthrough` after another mode goes to
   FFmpeg, and so does `-vsync` beside `auto`, `cfr` or `vfr`: FFmpeg 9 does not
   know that option and fails.

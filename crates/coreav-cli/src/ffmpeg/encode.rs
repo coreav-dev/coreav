@@ -862,6 +862,19 @@ fn unclear_with_a_mode(
     )
 }
 
+/// Whether `-ss` before `-i` asks for a time before the first frame of `video`.
+/// FFmpeg then starts to read the other streams near that frame too.
+fn seeks_before_the_video(command: &Command, report: &Report, video: usize) -> bool {
+    let start = report.streams.get(video);
+    let start = start.and_then(|stream| super::entry_micros(&stream.entries, "start_time"));
+    let start = start.and_then(|us| Rational::new(us, 1_000_000));
+    command.input_seek.is_some_and(|seek| {
+        let sought = super::input_start(report).checked_add(seek);
+        let before = sought.and_then(|sought| sought.checked_lt(start?));
+        before.unwrap_or(true)
+    })
+}
+
 /// What [`check_source`] finds out about the frames.
 #[derive(Default)]
 pub(super) struct Checked {
@@ -1173,6 +1186,17 @@ pub(super) fn write_inner(
     } = check_source(command, report, job.video, copied, job.reordered, input)?;
     if numbered.is_some() && job.audio.iter().any(|a| report.unstarted.contains(a)) {
         return Err(Refusal::not_native("a sound track without packets").into());
+    }
+    if numbered.is_some()
+        && (command.beside_mode || command.encoding.mode.numbers())
+        && !job.audio.is_empty()
+        && seeks_before_the_video(command, report, job.video)
+    {
+        return Err(Refusal::not_native(
+            "-fps_mode auto, cfr or vfr with -ss before -i and sound that starts before the video \
+             (ffmpeg leaves that sound out)",
+        )
+        .into());
     }
     if numbered.is_some()
         && command.frames.limit.is_some()
