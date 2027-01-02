@@ -429,7 +429,7 @@ fn start_format(stream: &StreamConfig) -> Option<FrameFormat> {
     clippy::cast_possible_wrap
 )]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use coreav_decode::{CodecConfig, Error, ErrorKind};
     use coreav_isobmff::SliceSource;
@@ -719,11 +719,16 @@ mod tests {
     /// An H.264 parameter set of Baseline profile, 16x16, with a matrix or
     /// without a colour description (ITU-T H.264, 7.3.2.1.1 and E.1.1).
     fn parameter_set(matrix: Option<u8>) -> Vec<u8> {
+        sized_parameter_set("1", matrix)
+    }
+
+    /// The same with another code for the width.
+    fn sized_parameter_set(width: &str, matrix: Option<u8>) -> Vec<u8> {
         let colour = matrix.map_or_else(
             || "0".into(),
             |matrix| format!("1 101 0 1 00000001 00000001 {matrix:08b}"),
         );
-        let bits = format!("1 1 011 1 0 1 1 1 1 0 1 0 0 {colour} 0 0 0 0 0 0 1");
+        let bits = format!("1 1 011 1 0 {width} 1 1 1 0 1 0 0 {colour} 0 0 0 0 0 0 1");
         let mut bits: Vec<u8> = bits.bytes().filter(|bit| *bit != b' ').collect();
         bits.resize(bits.len().next_multiple_of(8), b'0');
         let set = (bits.chunks(8)).map(|byte| byte.iter().fold(0, |n, bit| n << 1 | (bit & 1)));
@@ -1015,5 +1020,57 @@ mod tests {
         let stated = video.read_start(source, 0).unwrap().color;
         assert_eq!(stated.and_then(|color| color.matrix), Some(1));
         assert_eq!(video.opening_color(source, true).matrix, None);
+    }
+
+    /// Every keyframe has another matrix than the one before, or none, and the last
+    /// one another size. The time grows with the number of packets, also where many
+    /// pictures are reordered: with its square, this takes minutes.
+    #[test]
+    fn the_search_for_new_colours_reads_every_packet_once_and_ends_when_it_is_late() {
+        const PACKETS: usize = 100_000;
+        let (mut file, mut places) = (Vec::new(), Vec::new());
+        let sets = [
+            parameter_set(Some(1)),
+            parameter_set(Some(6)),
+            parameter_set(None),
+            sized_parameter_set("010", Some(1)),
+        ];
+        for set in sets {
+            let sample = [&set[..], &[0, 0, 1, 0x65, 0x88]].concat();
+            places.push((file.len(), sample.len() as u64));
+            file.extend(sample);
+        }
+        let search = |used: usize, delay, late: &dyn Fn() -> bool| {
+            let packets = (0..PACKETS).map(|index| {
+                let place = if index + 1 == PACKETS {
+                    3
+                } else {
+                    index % used
+                };
+                let (offset, size) = places[place];
+                packet(offset, size, index as i64, true)
+            });
+            let video = h264(packets.collect());
+            let counting = crate::follow::Counting {
+                delay,
+                one_shape: true,
+                encode: false,
+            };
+            let source = &mut SliceSource::new(&file);
+            video.color_changes(source, (0, at(0)), counting, (0, 2), late)
+        };
+        let begun = std::time::Instant::now();
+        let changes = search(2, 0, &|| false).unwrap();
+        assert!(changes.len() > PACKETS - 5, "{}", changes.len());
+        assert!(search(3, 32_766, &|| false).is_some());
+        assert!(begun.elapsed().as_secs() < 30, "{:?}", begun.elapsed());
+        let asked = Cell::new(0);
+        let late = || asked.replace(asked.get() + 1) == PACKETS / 2;
+        assert!(search(2, 0, &late).is_none());
+        assert_eq!(asked.get(), PACKETS / 2 + 1);
+        // While it looks for another size.
+        asked.set(0);
+        let late = || asked.replace(asked.get() + 1) == PACKETS + PACKETS / 2;
+        assert!(search(2, 0, &late).is_none());
     }
 }

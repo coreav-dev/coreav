@@ -421,6 +421,7 @@ fn encode_and_copy(
             .into());
         }
         request.first_decoded = checked.first_decoded;
+        request.limits_anew = checked.limits_anew;
         // The encode keeps the clock of its source, or a multiple of it.
         let other = probe(open(video.input)?)?;
         options.movie_timescale = Some(common_timescale(movie.timescale, other.timescale)?);

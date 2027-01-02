@@ -1255,6 +1255,7 @@ fn run_transcode(
         limit: None,
         numbered: None,
         first_decoded: 0,
+        limits_anew: Default::default(),
         origin_us: 0,
         audio_start: None,
         copied_audio_bit_rate: None,

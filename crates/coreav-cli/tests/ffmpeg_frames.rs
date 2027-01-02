@@ -5483,8 +5483,7 @@ fn ffv1_of_av1_states_the_colours_of_its_samples_whichever_decoder_runs() {
     }
 }
 
-/// VP9 that states no matrix leaves it to the container, unless a later part states
-/// one.
+/// A VP9 frame that states no matrix leaves it to the container, wherever it comes.
 #[cfg(any(feature = "native-vp9", feature = "libvpx"))]
 #[test]
 fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
@@ -5547,17 +5546,485 @@ fn ffv1_of_vp9_keeps_the_matrix_of_the_container_whichever_decoder_runs() {
     }
 }
 
+/// FFmpeg counts a `-t` or `-to` before `-i` anew from the first picture of
+/// another matrix or range on, unless it has ended before. Reordered pictures
+/// that state no matrix or range already have the next ones when the keyframe that
+/// states them is decoded.
+#[test]
+fn input_limits_count_anew_at_new_colours_whichever_decoder_runs() {
+    let Some(f) = fixture("limit-colours") else {
+        return;
+    };
+    for (name, matrix, primaries, range, reordered) in [
+        ("a", "bt709", "bt709", "tv", "0"),
+        ("b", "smpte170m", "smpte170m", "tv", "0"),
+        ("full", "bt709", "bt709", "pc", "0"),
+        ("primaries", "bt709", "smpte170m", "tv", "0"),
+        ("held", "smpte170m", "smpte170m", "tv", "2"),
+        ("open", "unknown", "bt709", "tv", "2"),
+    ] {
+        let source = "testsrc2=size=64x48:rate=10:duration=1";
+        let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={primaries}");
+        let source = format!("{source},setparams=range={range}:{of}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args(["-pix_fmt", "yuv420p", "-color_range", range])
+                .args(["-c:v", "libx264", "-bf", reordered, "-g", "5"])
+                .args(["-threads", "1"])
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    for (parts, extension, before, frames) in [
+        (&["a", "b"][..], "mp4", &["-t", "1.3"][..], 20),
+        (&["a", "b"], "mkv", &["-to", "1.3"], 20),
+        (&["a", "b"], "mp4", &["-t", "0.7"], 7),
+        // The limit ends between the last frame of a part and the first of the next.
+        (&["a", "b", "a"], "mp4", &["-t", "0.95"], 30),
+        (&["a", "b"], "mkv", &["-ss", "0.3", "-t", "0.8"], 15),
+        (&["a", "b", "a"], "mp4", &["-t", "1.1"], 30),
+        (&["a", "b", "a"], "mkv", &["-t", "1.1"], 30),
+        (&["a", "b", "b"], "mp4", &["-t", "1.3"], 23),
+        (&["a", "full"], "mkv", &["-t", "1.3"], 20),
+        (&["full", "a"], "mp4", &["-t", "1.3"], 20),
+        (&["a", "primaries"], "mp4", &["-t", "1.3"], 13),
+        (&["held", "open", "a"], "mkv", &["-t", "0.95"], 28),
+    ] {
+        let input = f.dir.join(format!("input.{extension}"));
+        join_parts(&f, parts, &input);
+        let encode = &["-c:v", "libx264", "-preset", "ultrafast"][..];
+        let mut outputs = vec![
+            (&[][..], "frames.yuv"),
+            (&[], "%02d.png"),
+            (encode, "encode.mp4"),
+        ];
+        // From MP4, these go to the fallback.
+        if extension == "mkv" {
+            outputs.push((encode, "encode.mkv"));
+        }
+        for (after, name) in outputs {
+            let [ours, theirs] = limited(&f, &input, before, after, name);
+            let label = format!("{parts:?} {extension} {before:?} {name}");
+            assert_eq!(ours, theirs, "{label}");
+            if name == "frames.yuv" {
+                assert_eq!(ours, frames, "{label}");
+            }
+        }
+    }
+}
+
+/// The number of frames that CoreAV and the pinned FFmpeg write to `name`.
+fn limited(f: &Fixture, input: &Path, before: &[&str], after: &[&str], name: &str) -> [usize; 2] {
+    let mut own = Command::new(env!("CARGO_BIN_EXE_coreav"));
+    own.arg("ffmpeg");
+    [own, Command::new(f.oracle.ffmpeg())].map(|mut program| {
+        let dir = f.dir.join("frames");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        checked(
+            program
+                .args(["-v", "error"])
+                .args(before)
+                .arg("-i")
+                .arg(input)
+                .args(after)
+                .arg(dir.join(name))
+                .env_remove("COREAV_STRICT_SAFE")
+                .env("COREAV_FFMPEG", f.oracle.ffmpeg())
+                .env("COREAV_X264", f.dir.join("no-x264-program"))
+                .env("COREAV_FALLBACK", f.dir.join("must-not-run")),
+        );
+        if name.contains('%') {
+            return std::fs::read_dir(&dir).unwrap().count();
+        }
+        let output = dir.join(name);
+        if name.ends_with("yuv") {
+            let bytes = std::fs::metadata(output).unwrap().len();
+            return usize::try_from(bytes).unwrap() / (64 * 48 * 3 / 2);
+        }
+        let listed = checked(
+            Command::new(f.oracle.ffprobe())
+                .args(["-v", "error", "-count_packets", "-of", "csv=p=0"])
+                .args(["-show_entries", "stream=nb_read_packets"])
+                .arg(output),
+        );
+        String::from_utf8(listed).unwrap().trim().parse().unwrap()
+    })
+}
+
+/// Pictures that state no matrix or range have what FFmpeg found when it opened
+/// the file, and the change counts for the first picture after it only, not for
+/// another one of its time. Where the limit would reach pictures of another size,
+/// which only images can follow, it counts on.
+#[test]
+fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_runs() {
+    let Some(f) = fixture("limit-opened") else {
+        return;
+    };
+    for (name, size, matrix, range, format, reordered, frames) in [
+        ("a", "64x48", "smpte170m", "tv", "yuv420p", "0", "10"),
+        ("b", "64x48", "bt709", "tv", "yuv420p", "0", "10"),
+        ("wide", "96x48", "bt709", "tv", "yuv420p", "0", "10"),
+        ("all", "64x48", "bt709", "pc", "yuv420p", "0", "10"),
+        ("bare", "64x48", "unknown", "unknown", "yuv420p", "0", "10"),
+        ("far", "64x48", "bt709", "pc", "yuv420p", "2", "10"),
+        ("named", "64x48", "unknown", "tv", "yuv420p", "2", "10"),
+        ("held", "64x48", "smpte170m", "tv", "yuv420p", "2", "10"),
+        ("next", "64x48", "bt709", "tv", "yuv420p", "2", "10"),
+        ("plain", "64x48", "unknown", "unknown", "yuv420p", "2", "10"),
+        ("short", "64x48", "unknown", "unknown", "yuv420p", "0", "3"),
+    ] {
+        // With primaries, the stream names the matrix too.
+        let primaries = if name == "named" { "bt709" } else { matrix };
+        let of = format!("range={range}:colorspace={matrix}:color_primaries={primaries}");
+        let source = format!("testsrc2=size={size}:rate=10,setparams={of}:color_trc={matrix}");
+        checked(
+            Command::new(f.oracle.ffmpeg())
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                .args([
+                    "-frames:v",
+                    frames,
+                    "-pix_fmt",
+                    format,
+                    "-color_range",
+                    range,
+                ])
+                .args(["-c:v", "libx264", "-bf", reordered, "-g", "5"])
+                .args(["-threads", "1"])
+                .arg(f.dir.join(format!("{name}.mkv"))),
+        );
+    }
+    let fragments = &["-movflags", "frag_keyframe+empty_moov"][..];
+    let limited_box = &["-color_range", "tv"][..];
+    for (list, extension, flags, before, outputs, expected) in [
+        (
+            &["short", "a"][..],
+            "mp4",
+            fragments,
+            &["-t", "0.5"][..],
+            "rpe",
+            [5, 5],
+        ),
+        (
+            &["a", "bare", "a"],
+            "mov",
+            &[],
+            &["-ss", "1", "-t", "1.05"],
+            "rpe",
+            [11, 11],
+        ),
+        (
+            &["a", "bare", "a"],
+            "mkv",
+            &[],
+            &["-ss", "1", "-t", "1.05"],
+            "rpe",
+            [11, 11],
+        ),
+        // A range that the container states counts before that of the first packets.
+        (
+            &["all", "bare", "all"],
+            "mkv",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [18, 18],
+        ),
+        (
+            &["all", "bare", "all"],
+            "mov",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [10, 10],
+        ),
+        (
+            &["far", "plain", "far"],
+            "mkv",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [18, 18],
+        ),
+        (
+            &["far", "plain", "far"],
+            "mov",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [10, 10],
+        ),
+        // A matrix that is named as unspecified is another one.
+        (
+            &["far", "named", "next"],
+            "mp4",
+            &[],
+            &["-t", "0.95"],
+            "rpe",
+            [28, 28],
+        ),
+        // The last picture of one part has the time of the next one's first, or a later one.
+        (
+            &["held 0.9", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.85"],
+            "rp",
+            [9, 9],
+        ),
+        (
+            &["held 0.7", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.85"],
+            "rp",
+            [9, 9],
+        ),
+        // An encode can't take the pictures of one part after later ones of another.
+        (
+            &["next", "held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.95"],
+            "e",
+            [10, 28],
+        ),
+        (
+            &["next", "held 0.72", "held"],
+            "mkv",
+            &[],
+            &["-ss", "0.2", "-t", "0.78"],
+            "e",
+            [8, 16],
+        ),
+        (
+            &["next", "held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.95"],
+            "rp",
+            [29, 29],
+        ),
+        (
+            &["held 0.72", "next"],
+            "mkv",
+            &[],
+            &["-t", "0.78"],
+            "e",
+            [9, 8],
+        ),
+        (
+            &["a", "b", "wide"],
+            "mkv",
+            &[],
+            &["-ss", "0.2", "-t", "0.85"],
+            "rpe",
+            [17, 17],
+        ),
+        (&["a", "b", "wide"], "mkv", &[], &["-t", "1"], "p", [30, 30]),
+        (&["a", "wide"], "mp4", &[], &["-t", "1"], "e", [10, 20]),
+        (&["a", "b", "wide"], "mkv", &[], &["-t", "1"], "e", [20, 30]),
+        // Raw output decodes one picture past the end.
+        (&["a", "b", "wide"], "mkv", &[], &["-t", "1"], "r", [10, 30]),
+    ] {
+        let input = f.dir.join(format!("input.{extension}"));
+        let lines = list.iter().map(|part| match part.split_once(' ') {
+            Some((part, lasts)) => format!("file '{part}.mkv'\nduration {lasts}\n"),
+            None => format!("file '{part}.mkv'\n"),
+        });
+        join_listed(&f, &lines.collect::<String>(), flags, &input);
+        for output in outputs.chars() {
+            let (after, name) = match output {
+                'r' => (&[][..], "frames.yuv"),
+                'p' => (&[][..], "%02d.png"),
+                _ => (
+                    &["-c:v", "libx264", "-preset", "ultrafast"][..],
+                    "encode.mp4",
+                ),
+            };
+            let counted = limited(&f, &input, before, after, name);
+            assert_eq!(counted, expected, "{list:?} {extension} {before:?} {name}");
+        }
+    }
+    // FFmpeg drops a first frame that starts before the edit list does.
+    let (joined, cut) = (f.dir.join("joined.mp4"), f.dir.join("cut.mp4"));
+    join_parts(&f, &["a", "b"], &joined);
+    checked(
+        Command::new(f.oracle.ffmpeg())
+            .args(["-v", "error", "-y", "-ss", "0.05", "-i"])
+            .arg(&joined)
+            .args(["-c", "copy"])
+            .arg(&cut),
+    );
+    for name in ["frames.yuv", "%02d.png"] {
+        assert_eq!(
+            limited(&f, &cut, &["-t", "0.85"], &[], name),
+            [18, 18],
+            "{name}"
+        );
+    }
+}
+
+/// Before the first stated colours, FFmpeg has those that it found when it opened
+/// the file, which depends on every track, so the first ones stated never start the
+/// limit anew. Later changes do.
+#[test]
+fn input_limits_take_the_first_stated_colours_as_known_whichever_decoder_runs() {
+    let Some(f) = fixture("limit-first") else {
+        return;
+    };
+    let fallback = cfg!(feature = "ffmpeg-fallback");
+    let x264 = ["-c:v", "libx264", "-threads", "1", "-bf"];
+    let x265 = "log-level=none:repeat-headers=1:pools=none:frame-threads=1";
+    // Whether FFmpeg decodes the first pictures when it opens the file.
+    for (codec, options, ahead, decoded) in [
+        ("h264", [&x264[..], &["0"]].concat(), true, true),
+        ("reordered h264", [&x264[..], &["2"]].concat(), false, true),
+        (
+            "av1",
+            [
+                &["-c:v", "libsvtav1", "-preset", "12"][..],
+                &["-svtav1-params", "lp=1"],
+            ]
+            .concat(),
+            true,
+            fallback || cfg!(any(feature = "native-av1", feature = "dav1d")),
+        ),
+        (
+            "vp9",
+            [
+                &["-c:v", "libvpx-vp9", "-deadline", "realtime"][..],
+                &["-cpu-used", "8"],
+            ]
+            .concat(),
+            false,
+            fallback || cfg!(any(feature = "native-vp9", feature = "libvpx")),
+        ),
+        (
+            "hevc",
+            vec!["-c:v", "libx265", "-x265-params", x265],
+            false,
+            fallback || cfg!(feature = "native-hevc"),
+        ),
+    ] {
+        if !decoded {
+            continue;
+        }
+        for (name, frames, matrix, range) in [
+            ("open", 6, "unknown", "unknown"),
+            ("long", 50, "unknown", "unknown"),
+            ("ranged", 50, "unknown", "tv"),
+            ("a", 20, "smpte170m", "tv"),
+            ("b", 20, "bt709", "tv"),
+            ("full", 20, "bt709", "pc"),
+        ] {
+            // With primaries, H.264 states the range too.
+            let primaries = if name == "ranged" { "bt709" } else { matrix };
+            let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={matrix}");
+            let source = format!("testsrc2=size=64x48:rate=10,setparams=range={range}:{of}");
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                    .args(["-frames:v", &frames.to_string(), "-pix_fmt", "yuv420p"])
+                    .args(["-color_range", range])
+                    .args(&options)
+                    .args(["-g", "50"])
+                    .arg(f.dir.join(format!("{name}.mkv"))),
+            );
+        }
+        let fragments = &["-movflags", "frag_keyframe+empty_moov"][..];
+        // These always state a range, and a new one counts.
+        let ranged = matches!(codec, "av1" | "vp9" | "hevc");
+        for (parts, flags, late_sound, before, ours, known) in [
+            (
+                &["open", "a"][..],
+                fragments,
+                false,
+                &["-t", "0.95"][..],
+                10,
+                ahead,
+            ),
+            (&["open", "a"], &[], true, &["-t", "0.95"], 10, ahead),
+            (
+                &["open", "a", "b"],
+                fragments,
+                false,
+                &["-t", "2.65"],
+                46,
+                true,
+            ),
+            (
+                &["ranged", "full"],
+                fragments,
+                false,
+                &["-t", "5.25"],
+                70,
+                true,
+            ),
+            (
+                &["open", "full"],
+                fragments,
+                false,
+                &["-t", "0.95"][..],
+                if ranged { 16 } else { 10 },
+                ahead || ranged,
+            ),
+            // H.264 and AV1 keep the matrix here, VP9 and HEVC have none, and HEVC has
+            // the next one in the last pictures.
+            (
+                &["a", "open", "full"],
+                fragments,
+                false,
+                &["-ss", "1.5", "-t", "0.45"],
+                match codec {
+                    "hevc" => 16,
+                    "vp9" => 10,
+                    _ => 5,
+                },
+                true,
+            ),
+            // FFmpeg never looks that far, and counts anew.
+            (&["long", "a"], fragments, false, &["-t", "5.25"], 53, false),
+        ] {
+            // A second copy would state the colours that FFmpeg finds.
+            let input = f.dir.join("input.mp4");
+            let list = parts.iter().map(|part| format!("file '{part}.mkv'\n"));
+            std::fs::write(f.dir.join("list"), list.collect::<String>()).unwrap();
+            let mut copy = Command::new(f.oracle.ffmpeg());
+            copy.args(["-v", "error", "-y", "-f", "concat", "-i"])
+                .arg(f.dir.join("list"));
+            if late_sound {
+                copy.args(["-itsoffset", "2", "-f", "lavfi", "-i"]);
+                copy.args(["sine=r=48000:d=1", "-c:a", "aac"]);
+            }
+            checked(copy.args(["-c:v", "copy"]).args(flags).arg(&input));
+            for name in ["frames.yuv", "%02d.png"] {
+                let [counted, theirs] = limited(&f, &input, before, &[], name);
+                let label = format!("{codec} {parts:?} {late_sound} {name}: FFmpeg {theirs}");
+                assert_eq!(counted, ours, "{label}");
+                assert_eq!(counted == theirs, known, "{label}");
+            }
+        }
+    }
+}
+
 /// Writes the Matroska files `parts` one after the other, as they are coded.
 fn join_parts(f: &Fixture, parts: &[&str], output: &Path) {
     let list: String = (parts.iter())
         .map(|part| format!("file '{part}.mkv'\n"))
         .collect();
+    join_listed(f, &list, &[], output);
+}
+
+/// Writes the files of a `list` for FFmpeg's concat demuxer one after the other.
+fn join_listed(f: &Fixture, list: &str, flags: &[&str], output: &Path) {
     std::fs::write(f.dir.join("list"), list).unwrap();
     checked(
         Command::new(f.oracle.ffmpeg())
             .args(["-v", "error", "-y", "-f", "concat", "-i"])
             .arg(f.dir.join("list"))
             .args(["-c", "copy"])
+            .args(flags)
             .arg(output),
     );
 }

@@ -16,7 +16,8 @@ use coreav_frame::{
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{
-    Container, FirstColors, StatedColors, StreamPacket, Tags, ThumbnailOptions, VideoStream,
+    Container, Counting, FirstColors, StatedColors, StreamPacket, Tags, ThumbnailOptions,
+    VideoStream,
 };
 
 #[cfg(feature = "transcode")]
@@ -236,6 +237,42 @@ fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
         )?,
         window(command.seek, command.duration, command.until)?,
     ))
+}
+
+/// The packets from whose frames on FFmpeg counts a `-t` or `-to` before `-i`
+/// anew because the matrix or range changes there, when it starts to decode at
+/// packet `first`. Where another size or pixel format would end a native output,
+/// only those before which it wouldn't come, also in the picture past the end
+/// that output other than an `encode` decodes.
+pub(super) fn limits_anew<S: Source>(
+    command: &Command,
+    report: &Report,
+    video: &VideoStream,
+    source: &mut S,
+    first: usize,
+    encode: bool,
+) -> Result<BTreeSet<usize>, Stop> {
+    let window = windows(command, video.time_base).map(|(input, _)| input);
+    let limited = window.and_then(|window| Some((window.start.unwrap_or(0), window.duration?)));
+    let Some(window) = limited else {
+        return Ok(BTreeSet::new());
+    };
+    let stream = report.streams.get(video.stream_index);
+    let delay = stream.and_then(reordering).unwrap_or(0);
+    let given = video.first_given(source, first, delay);
+    let counting = Counting {
+        delay,
+        one_shape: command.muxer != Muxer::Image2,
+        encode,
+    };
+    let until = Instant::now() + super::ENCODE_LIMIT;
+    let late = || Instant::now() >= until;
+    (video.color_changes(source, (first, given), counting, window, &late)).ok_or_else(|| {
+        let kind = coreav_decode::ErrorKind::Timeout;
+        let why = "the search for new colours took too long";
+        let error = coreav_decode::Error::new(kind, why);
+        source_error(WriteFailure::Rejected(Failure::VideoDecode(error)))
+    })
 }
 
 /// How much earlier FFmpeg looks for a keyframe in a Matroska file whose
@@ -558,9 +595,11 @@ struct Places {
 impl Places {
     /// The places of the frames `shown`, each a packet's index, its time and
     /// its duration, with up to `repeats` frames more where the source has
-    /// none, or with its gaps left open. `None` when they take more.
+    /// none, or with its gaps left open. `None` when they take more. The input's
+    /// limit counts anew from the frames of the packets `anew`.
     fn of(
         pacer: &mut Pacer,
+        anew: &BTreeSet<usize>,
         shown: impl ExactSizeIterator<Item = Option<(usize, i128, i128)>>,
         packets: usize,
         limit: Option<u64>,
@@ -578,6 +617,9 @@ impl Places {
                 break;
             }
             let (index, start, duration) = frame?;
+            if anew.contains(&index) {
+                pacer.restart_input();
+            }
             if repeats.is_none() {
                 if let Some((number, lasts)) = pacer.number(start, duration)? {
                     places.write(index, number, lasts, 1)?;
@@ -641,13 +683,14 @@ pub(super) fn numbered(
     report: &Report,
     video: &VideoStream,
     lost: &BTreeSet<usize>,
+    anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
     let rate = command.frames.rate.is_some();
     let hls = command.encoding.exact_rate;
     let matroska = video.container == Container::Matroska;
     let placed = |repeats| {
         // MPEG-TS cannot keep the times of more frames a second apart.
-        placed(command, report, video, lost, repeats).filter(|numbered| {
+        placed(command, report, video, lost, repeats, anew).filter(|numbered| {
             !hls || matroska || {
                 u64::from(numbered.rate.num) <= MPEGTS_CLOCK * u64::from(numbered.rate.den)
             }
@@ -759,6 +802,7 @@ fn placed(
     video: &VideoStream,
     lost: &BTreeSet<usize>,
     repeats: Option<u64>,
+    anew: &BTreeSet<usize>,
 ) -> Option<coreav_transcode::Numbered> {
     let matroska = video.container == Container::Matroska;
     if command.encoding.passthrough()
@@ -821,7 +865,14 @@ fn placed(
         Some((index, time.start, time.duration))
     });
     let packets = video.packets.len();
-    let places = Places::of(&mut pacer, shown, packets, command.frames.limit, repeats)?;
+    let places = Places::of(
+        &mut pacer,
+        anew,
+        shown,
+        packets,
+        command.frames.limit,
+        repeats,
+    )?;
     // FFmpeg leaves such a frame out, and `-r` does as it does.
     if pacer.skipped() && command.frames.rate.is_none() && !constant {
         return None;
@@ -1042,8 +1093,16 @@ fn decode(
     for packet in unread.filter(|p| p.presented) {
         *left_out.entry(packet.pts).or_default() += 1;
     }
+    // Without the window, which would read far more than is looked at.
+    let mut file = source.into_inner();
+    let initial = video.opening_color(&mut file, delay == 0);
+    let first = from.unsure.unwrap_or(from.first);
+    let given = video.first_given(&mut file, first, delay);
+    let anew = limits_anew(command, report, &video, &mut file, first, false)?;
     let choice = Choice {
         times,
+        anew: video.among_equal_times(&anew, from.first),
+        placed: None,
         left_out,
         believed: Believed::new(video.container, &video.packets, &from, skipped, delay),
         pacer,
@@ -1051,8 +1110,6 @@ fn decode(
         count: 0,
         any: false,
     };
-    // Without the window, which would read far more than is looked at.
-    let mut file = source.into_inner();
     let coded = if video.orientation == Some(Orientation::UPRIGHT) && !command.noautorotate {
         coded_orientation(&video, &mut file, choice.clone(), &from)?
     } else {
@@ -1077,9 +1134,6 @@ fn decode(
     // For raw output FFmpeg as the decoder converts pictures itself, but from
     // the start of the file and not from the keyframe of an input seek, and it
     // doesn't know a matrix or range that only the container states.
-    let initial = video.opening_color(&mut file, delay == 0);
-    let first = from.unsure.unwrap_or(from.first);
-    let given = video.first_given(&mut file, first, delay);
     let as_coded = to_rgb || video.needs_own_colors(&mut file, initial, &[given.packet], false);
     let backends = crate::thumbnail::backends(this.as_deref(), threads, false, clock, strict_safe);
     let one_thumbnail = options.decode_limits.max_decoded_bytes;
@@ -1640,6 +1694,12 @@ struct Placed {
 #[derive(Clone)]
 struct Choice {
     times: FrameTimes,
+    /// The frames from which on FFmpeg counts the input's limit anew, because
+    /// their matrix or range is another one: the time of each, and how many
+    /// others of that time come before it.
+    anew: BTreeSet<(i64, usize)>,
+    /// The same of the frame that came last.
+    placed: Option<(i64, usize)>,
     /// How many frames of each timestamp come from before the keyframe that
     /// the seek starts at. A damaged offset can give one a later time.
     left_out: BTreeMap<i64, u64>,
@@ -1679,6 +1739,12 @@ impl Choice {
         let Some(mut time) = next else {
             return Ok(None);
         };
+        let equal = self.placed.filter(|(time, _)| *time == pts);
+        let place = (pts, equal.map_or(0, |(_, count)| count.saturating_add(1)));
+        self.placed = Some(place);
+        if self.anew.contains(&place) {
+            self.pacer.restart_input();
+        }
         let believed = self.believed.take(pts);
         let correction = checked(i128::from(believed).checked_sub(i128::from(pts)))?;
         time.start = checked(time.start.checked_add(correction))?;
@@ -3053,7 +3119,14 @@ mod tests {
             Some((usize::try_from(n).unwrap(), start, 1))
         });
         let shown = shown.collect::<Vec<_>>().into_iter();
-        let places = Places::of(&mut pacer, shown, 10, limit, Some(MAX_REPEATED));
+        let places = Places::of(
+            &mut pacer,
+            &BTreeSet::new(),
+            shown,
+            10,
+            limit,
+            Some(MAX_REPEATED),
+        );
         let written = places.map(|places| {
             let places = places.frames.iter().flatten();
             places.map(|place| u64::from(place.times)).sum()
@@ -3279,6 +3352,8 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
+                anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer,
@@ -3342,6 +3417,8 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::new(),
+                anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
@@ -3990,6 +4067,8 @@ mod tests {
             listed: None,
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
+                anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),

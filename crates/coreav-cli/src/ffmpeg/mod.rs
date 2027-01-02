@@ -44,7 +44,6 @@ mod writer;
 pub(crate) const MUXER_ENCODER: &str = "Lavf63.1.102";
 
 /// The wall-clock limit of one native encode or frame-output command.
-#[cfg(feature = "transcode")]
 pub const ENCODE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// A clock for one output, which ends its work after [`ENCODE_LIMIT`] without

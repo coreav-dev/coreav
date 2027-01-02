@@ -566,6 +566,7 @@ pub fn request(
         limit: limit(command).ok_or(Refusal::not_native("a time CoreAV cannot represent"))?,
         numbered: None,
         first_decoded: 0,
+        limits_anew: Default::default(),
         origin_us: 0,
         audio_start: None,
         copied_audio_bit_rate: (audio_encoder.is_none() && job.pcm.is_none()).then(|| {
@@ -897,6 +898,9 @@ pub(super) struct Checked {
     pub numbered: Option<coreav_transcode::Numbered>,
     /// The packet that FFmpeg starts to decode at.
     pub first_decoded: usize,
+    /// The packets from whose frames on FFmpeg counts a `-t` or `-to` before
+    /// `-i` anew.
+    pub limits_anew: std::collections::BTreeSet<usize>,
 }
 
 /// The refusals where `ffmpeg`'s defaults would change the output: a
@@ -990,9 +994,12 @@ pub(super) fn check_source(
     } else {
         0
     };
-    let checked = |numbered| Checked {
+    let anew =
+        super::frames::limits_anew(command, report, &stream, &mut source, first_decoded, true)?;
+    let checked = |numbered, limits_anew| Checked {
         numbered,
         first_decoded,
+        limits_anew,
     };
     let late = report.streams.get(video).and_then(Stream::start_pts);
     let even = || {
@@ -1003,7 +1010,7 @@ pub(super) fn check_source(
     let given = command.frames.rate.is_some();
     let chosen = command.beside_mode || command.encoding.mode.numbers();
     if !matroska && !given && !chosen && even() {
-        return Ok(checked(None));
+        return Ok(checked(None, anew));
     }
     if chosen {
         let (packets, codec) = (&stream.packets, stream.stream.codec);
@@ -1016,7 +1023,16 @@ pub(super) fn check_source(
         }
     }
     let lost = super::frames::lost_at_start(&stream, &mut source);
-    let numbered = super::frames::numbered(command, report, &stream, &lost);
+    let numbered = super::frames::numbered(command, report, &stream, &lost, &anew);
+    // Frames after the limit can have times that aren't known.
+    let once = || super::frames::numbered(command, report, &stream, &lost, &Default::default());
+    let (numbered, anew) = match numbered {
+        None if !anew.is_empty() => match once() {
+            Some(numbered) => (Some(numbered), Default::default()),
+            None => (None, anew),
+        },
+        numbered => (numbered, anew),
+    };
     if let Some(numbered) = &numbered {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
         let shown_from = stream.presentation.map(|window| window.start);
@@ -1085,7 +1101,7 @@ pub(super) fn check_source(
             )
             .into());
         }
-        return Ok(checked(Some(numbered.clone())));
+        return Ok(checked(Some(numbered.clone()), anew));
     }
     if given || chosen {
         return Err(Refusal::not_native(
@@ -1125,7 +1141,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    Ok(checked(None))
+    Ok(checked(None, anew))
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or
@@ -1202,6 +1218,7 @@ pub(super) fn write_inner(
     let Checked {
         numbered,
         first_decoded,
+        limits_anew,
     } = check_source(command, report, job.video, copied, job.reordered, input)?;
     if numbered.is_some() && job.audio.iter().any(|a| report.unstarted.contains(a)) {
         return Err(Refusal::not_native("a sound track without packets").into());
@@ -1256,6 +1273,7 @@ pub(super) fn write_inner(
             .and_then(|audio| super::delay(report, audio)),
         numbered,
         first_decoded,
+        limits_anew,
         ..request
     };
     let write = |out: &mut dyn std::io::Write| {

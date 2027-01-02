@@ -21,7 +21,7 @@
 //! the encoder is killed at it, and the main thread checks it between
 //! packets.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -341,6 +341,9 @@ pub struct TranscodeOptions {
     /// matrix and range every frame of H.264 output gets: 0 but for a seek
     /// before the input.
     pub first_decoded: usize,
+    /// The packets from whose frames on [`OutputLimit::InputDuration`] counts
+    /// anew.
+    pub limits_anew: BTreeSet<usize>,
     /// The source's time at which the output starts where the frames keep
     /// their own times, in whole microseconds and not below 0: 0 for the
     /// source's own timeline. It must not be later than the first video
@@ -434,6 +437,7 @@ impl Default for TranscodeOptions {
             frame_rates: Vec::new(),
             numbered: None,
             first_decoded: 0,
+            limits_anew: BTreeSet::new(),
             origin_us: 0,
             audio_start: None,
             timeout: DEFAULT_TIMEOUT,
@@ -951,7 +955,8 @@ fn encode_and_mux<S: Source, W: Write>(
                     Some(_) => OutputLimit::Frames(u64::MAX),
                     None => limit,
                 };
-                video_end = Some(presented.limit(limit, video.time_base)?);
+                let anew = video.among_equal_times(&options.limits_anew, 0);
+                video_end = Some(presented.limit(limit, &anew, video.time_base)?);
                 end = presented.decode_end(&video, &mut source, first);
             }
             PreparedVideo::H264 {
@@ -1803,8 +1808,15 @@ impl Presented {
     }
 
     /// Keeps only the frames `limit` keeps, timed from 0 ([`seek`]); the
-    /// end of the last frame kept, in seconds.
-    fn limit(&mut self, limit: OutputLimit, time_base: Rational) -> Result<Rational, Error> {
+    /// end of the last frame kept, in seconds. An input's duration counts anew
+    /// from the frames `anew`, each its time and how many others of that time
+    /// come before it.
+    fn limit(
+        &mut self,
+        limit: OutputLimit,
+        anew: &BTreeSet<(i64, usize)>,
+        time_base: Rational,
+    ) -> Result<Rational, Error> {
         let overflow = || unsupported("an output limit whose times overflow");
         let seconds = |ticks: i128| {
             ticks
@@ -1814,11 +1826,20 @@ impl Presented {
         let keep = match limit {
             OutputLimit::Frames(frames) => usize::try_from(frames).unwrap_or(usize::MAX),
             OutputLimit::InputDuration(length) => {
-                let first = self.times.first().copied().unwrap_or(0);
+                let mut first = self.times.first().copied().unwrap_or(0);
                 let length = ticks(length, time_base).ok_or_else(overflow)?.round();
-                self.times
-                    .iter()
-                    .take_while(|time| i128::from(**time) - i128::from(first) < length)
+                let mut place = None;
+                (self.times.iter().zip(&self.sources))
+                    .take_while(|(time, source)| {
+                        let equal = place.filter(|(last, _)| last == *source);
+                        let count =
+                            equal.map_or(0, |(_, count): (i64, usize)| count.saturating_add(1));
+                        place = Some((**source, count));
+                        if anew.contains(&(**source, count)) {
+                            first = **time;
+                        }
+                        i128::from(**time) - i128::from(first) < length
+                    })
                     .count()
             }
             OutputLimit::Duration(end) => {

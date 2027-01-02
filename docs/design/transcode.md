@@ -2419,7 +2419,9 @@ early, where the pinned FFmpeg ends it:
 - `-t D` before `-i` limits what is read, so the video counts from the start
   of its first kept frame instead: it keeps the frames that start before D
   after that, D rounded to the nearest tick. At 10 frames a second,
-  `-ss 0.24 -t 0.3` keeps three frames before `-i` and two after it. The
+  `-ss 0.24 -t 0.3` keeps three frames before `-i` and two after it. Where
+  the matrix or range changes, the video counts from there again
+  (`docs/design/frame-output.md`, "A change of matrix or range"). The
   audio counts from its first sample too, but only without a seek: with Opus
   that starts after a pre-skip of 80 ms, `-t 1` before `-i` ends the audio at
   1.08 s. With one, `-ss 0` included, it counts from S, as after `-i`.
