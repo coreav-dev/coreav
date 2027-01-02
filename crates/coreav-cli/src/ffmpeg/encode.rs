@@ -926,11 +926,12 @@ pub(super) fn check_source(
     } else {
         0
     };
-    let anew = super::frames::limits_anew(command, report, &stream, &mut source, first_decoded);
-    let checked = |numbered| Checked {
+    let anew =
+        super::frames::limits_anew(command, report, &stream, &mut source, first_decoded, false);
+    let checked = |numbered, limits_anew| Checked {
         numbered,
         first_decoded,
-        limits_anew: anew.clone(),
+        limits_anew,
     };
     let late = report.streams.get(video).and_then(Stream::start_pts);
     let even = || {
@@ -939,9 +940,18 @@ pub(super) fn check_source(
     };
     let matroska = stream.container == coreav_thumbnail::Container::Matroska;
     if !matroska && command.frames.rate.is_none() && even() {
-        return Ok(checked(None));
+        return Ok(checked(None, anew));
     }
     let numbered = super::frames::numbered(command, report, &stream, &anew);
+    // Frames after the limit can have times that aren't known.
+    let once = || super::frames::numbered(command, report, &stream, &Default::default());
+    let (numbered, anew) = match numbered {
+        None if !anew.is_empty() => match once() {
+            Some(numbered) => (Some(numbered), Default::default()),
+            None => (None, anew),
+        },
+        numbered => (numbered, anew),
+    };
     if let Some(numbered) = &numbered {
         let first = stream.packets.iter().filter(|p| p.presented).map(|p| p.pts);
         let shown_from = stream.presentation.map(|window| window.start);
@@ -1011,7 +1021,7 @@ pub(super) fn check_source(
             )
             .into());
         }
-        return Ok(checked(Some(numbered.clone())));
+        return Ok(checked(Some(numbered.clone()), anew));
     }
     if command.frames.rate.is_some() {
         return Err(Refusal::not_native(
@@ -1051,7 +1061,7 @@ pub(super) fn check_source(
         )
         .into());
     }
-    Ok(checked(None))
+    Ok(checked(None, anew))
 }
 
 /// Encodes `video` and copies `audio` into the command's MP4 output, or

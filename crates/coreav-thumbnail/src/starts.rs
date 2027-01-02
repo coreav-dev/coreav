@@ -79,13 +79,26 @@ impl VideoStream {
     /// configuration states counts only where the first sync sample has no
     /// parameter set.
     pub fn opening_color<S: Source>(&self, source: &mut S, in_order: bool) -> ColorInfo {
+        self.opened(source, in_order).0
+    }
+
+    /// [`Self::opening_color`] with the range that FFmpeg names for pictures
+    /// until a sync sample states one: the container's, or else the one it finds
+    /// in the same packets.
+    pub fn opened_color<S: Source>(&self, source: &mut S, in_order: bool) -> ColorInfo {
+        let (color, found) = self.opened(source, in_order);
+        ColorInfo {
+            full_range: self.container_color.full_range.or(found),
+            ..color
+        }
+    }
+
+    fn opened<S: Source>(&self, source: &mut S, in_order: bool) -> (ColorInfo, Option<bool>) {
         if self.stream.codec != Codec::H264 {
-            return self.initial_color();
+            let color = self.initial_color();
+            return (color, color.full_range);
         }
         let container = self.container_color;
-        if container.matrix.is_some_and(|matrix| matrix != 2) {
-            return container;
-        }
         let first = self.packets.iter().position(|packet| packet.keyframe);
         let start = self.read_start(source, first.unwrap_or(0));
         let start = start.unwrap_or_default();
@@ -93,8 +106,10 @@ impl VideoStream {
             Some(_) => self.color_after(&start, container),
             None => self.configured_tags(container).0,
         };
+        let stated = container.matrix.is_some_and(|matrix| matrix != 2);
+        let opening = if stated { container } else { color };
         if !in_order || self.indexed {
-            return color;
+            return (opening, color.full_range);
         }
         let packets = (self.packets.iter().enumerate()).skip_while(|(_, packet)| !packet.keyframe);
         // It counts from the first picture that it gives.
@@ -116,10 +131,12 @@ impl VideoStream {
                 now = self.color_after(&start, now);
             }
         }
-        ColorInfo {
-            full_range: color.full_range,
-            ..now
-        }
+        let found = if stated { container } else { now };
+        let color = ColorInfo {
+            full_range: opening.full_range,
+            ..found
+        };
+        (color, now.full_range)
     }
 
     /// The colour and the shape of a pixel that decoding applies where it starts

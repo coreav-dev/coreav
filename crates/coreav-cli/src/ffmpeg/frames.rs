@@ -16,7 +16,8 @@ use coreav_frame::{
 };
 use coreav_isobmff::{BufferedSource, FileSource, IndexedRange, Rational, Source, indexed_ranges};
 use coreav_thumbnail::{
-    Container, FirstColors, StatedColors, StreamPacket, Tags, ThumbnailOptions, VideoStream,
+    Container, Counting, FirstColors, StatedColors, StreamPacket, Tags, ThumbnailOptions,
+    VideoStream,
 };
 
 use super::args::{Command, Muxer, VideoEncoder};
@@ -238,13 +239,16 @@ fn windows(command: &Command, time_base: Rational) -> Option<(Window, Window)> {
 
 /// The packets from whose frames on FFmpeg counts a `-t` or `-to` before `-i`
 /// anew because the matrix or range changes there, when it starts to decode at
-/// packet `first`.
+/// packet `first`. Where another size or pixel format would end a native output,
+/// only those before which it wouldn't come, also in the picture past the end
+/// if the output `reads_on` to it.
 pub(super) fn limits_anew<S: Source>(
     command: &Command,
     report: &Report,
     video: &VideoStream,
     source: &mut S,
     first: usize,
+    reads_on: bool,
 ) -> BTreeSet<usize> {
     let window = windows(command, video.time_base).map(|(input, _)| input);
     let limited = window.and_then(|window| Some((window.start.unwrap_or(0), window.duration?)));
@@ -253,9 +257,20 @@ pub(super) fn limits_anew<S: Source>(
     };
     let stream = report.streams.get(video.stream_index);
     let delay = stream.and_then(reordering).unwrap_or(0);
-    let initial = video.opening_color(source, delay == 0);
+    let initial = video.opened_color(source, delay == 0);
     let given = video.first_given(source, first, delay);
-    video.color_changes(source, (first, given), initial, delay, window)
+    let deep = stream.is_some_and(|stream| {
+        stream.entries.iter().any(|(key, value)| {
+            *key == "pix_fmt" && matches!(value, Value::Str(format) if format.ends_with("le"))
+        })
+    });
+    let counting = Counting {
+        delay,
+        full_format: matches!(video.stream.codec, Codec::H264 | Codec::Hevc) && !deep,
+        one_shape: command.muxer != Muxer::Image2,
+        reads_on,
+    };
+    video.color_changes(source, (first, given), initial, counting, window)
 }
 
 /// How much earlier FFmpeg looks for a keyframe in a Matroska file whose
@@ -1034,11 +1049,11 @@ fn decode(
     let initial = video.opening_color(&mut file, delay == 0);
     let first = from.unsure.unwrap_or(from.first);
     let given = video.first_given(&mut file, first, delay);
-    let anew = limits_anew(command, report, &video, &mut file, first).into_iter();
-    let anew = anew.filter_map(|index| video.packets.get(index));
+    let anew = limits_anew(command, report, &video, &mut file, first, true);
     let choice = Choice {
         times,
-        anew: anew.map(|packet| packet.pts).collect(),
+        anew: video.among_equal_times(&anew, from.first),
+        placed: None,
         left_out,
         believed: Believed::new(video.container, &video.packets, &from, skipped, delay),
         pacer,
@@ -1630,9 +1645,12 @@ struct Placed {
 #[derive(Clone)]
 struct Choice {
     times: FrameTimes,
-    /// The times of the frames from which on FFmpeg counts the input's limit
-    /// anew, because their matrix or range is another one.
-    anew: BTreeSet<i64>,
+    /// The frames from which on FFmpeg counts the input's limit anew, because
+    /// their matrix or range is another one: the time of each, and how many
+    /// others of that time come before it.
+    anew: BTreeSet<(i64, usize)>,
+    /// The same of the frame that came last.
+    placed: Option<(i64, usize)>,
     /// How many frames of each timestamp come from before the keyframe that
     /// the seek starts at. A damaged offset can give one a later time.
     left_out: BTreeMap<i64, u64>,
@@ -1672,7 +1690,10 @@ impl Choice {
         let Some(mut time) = next else {
             return Ok(None);
         };
-        if self.anew.remove(&pts) {
+        let equal = self.placed.filter(|(time, _)| *time == pts);
+        let place = (pts, equal.map_or(0, |(_, count)| count.saturating_add(1)));
+        self.placed = Some(place);
+        if self.anew.contains(&place) {
             self.pacer.restart_input();
         }
         let believed = self.believed.take(pts);
@@ -3283,6 +3304,7 @@ mod tests {
             choice: Choice {
                 times: BTreeMap::from([(0, [time(5)].into()), (1, [time(10)].into())]),
                 anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer,
@@ -3347,6 +3369,7 @@ mod tests {
             choice: Choice {
                 times: BTreeMap::new(),
                 anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),
@@ -3996,6 +4019,7 @@ mod tests {
             choice: Choice {
                 times: BTreeMap::from([(1, [time(0)].into())]),
                 anew: BTreeSet::new(),
+                placed: None,
                 left_out: BTreeMap::new(),
                 believed: Believed::default(),
                 pacer: Pacer::new(time_base, rate, window, window, (0, None), true).unwrap(),

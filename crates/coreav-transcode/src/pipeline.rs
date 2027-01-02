@@ -964,9 +964,7 @@ fn encode_and_mux<S: Source, W: Write>(
                     Some(_) => OutputLimit::Frames(u64::MAX),
                     None => limit,
                 };
-                let anew = options.limits_anew.iter();
-                let anew = anew.filter_map(|&index| video.packets.get(index));
-                let anew = anew.map(|packet| packet.pts).collect();
+                let anew = video.among_equal_times(&options.limits_anew, 0);
                 video_end = Some(presented.limit(limit, &anew, video.time_base)?);
                 end = presented.decode_end(&video, &mut source, first);
             }
@@ -1820,11 +1818,12 @@ impl Presented {
 
     /// Keeps only the frames `limit` keeps, timed from 0 ([`seek`]); the
     /// end of the last frame kept, in seconds. An input's duration counts anew
-    /// from the frames at the times `anew`.
+    /// from the frames `anew`, each its time and how many others of that time
+    /// come before it.
     fn limit(
         &mut self,
         limit: OutputLimit,
-        anew: &BTreeSet<i64>,
+        anew: &BTreeSet<(i64, usize)>,
         time_base: Rational,
     ) -> Result<Rational, Error> {
         let overflow = || unsupported("an output limit whose times overflow");
@@ -1838,9 +1837,14 @@ impl Presented {
             OutputLimit::InputDuration(length) => {
                 let mut first = self.times.first().copied().unwrap_or(0);
                 let length = ticks(length, time_base).ok_or_else(overflow)?.round();
+                let mut place = None;
                 (self.times.iter().zip(&self.sources))
                     .take_while(|(time, source)| {
-                        if anew.contains(source) {
+                        let equal = place.filter(|(last, _)| last == *source);
+                        let count =
+                            equal.map_or(0, |(_, count): (i64, usize)| count.saturating_add(1));
+                        place = Some((**source, count));
+                        if anew.contains(&(**source, count)) {
                             first = **time;
                         }
                         i128::from(**time) - i128::from(first) < length

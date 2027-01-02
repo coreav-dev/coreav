@@ -3,6 +3,7 @@
 //! matrix or range").
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use coreav_decode::{Codec, DecoderInfo};
 use coreav_frame::{ColorInfo, Frame, Picture, PixelFormat};
@@ -26,6 +27,19 @@ fn container_states(codec: Codec, own: ColorInfo, applied: ColorInfo) -> bool {
 /// names the colours of the first picture for all of them.
 fn states_colors(codec: Codec, decoder: &DecoderInfo) -> bool {
     codec == Codec::H264 && !decoder.fell_back()
+}
+
+/// What [`VideoStream::color_changes`] has to know of the video and the output.
+#[derive(Clone, Copy, Debug)]
+pub struct Counting {
+    /// As many pictures are reordered.
+    pub delay: usize,
+    /// FFmpeg names another pixel format for full range: 8-bit H.264 and HEVC.
+    pub full_format: bool,
+    /// The output can't follow pictures of another size or pixel format.
+    pub one_shape: bool,
+    /// The output decodes one picture past the end.
+    pub reads_on: bool,
 }
 
 impl VideoStream {
@@ -68,13 +82,15 @@ impl VideoStream {
     /// The last `delay` pictures before a change, as many as are reordered, have
     /// the new matrix and range already where they state none.
     /// Only those that can move the end of the pictures from `start` ticks
-    /// after the first one on that `length` ticks hold.
+    /// after the first one on that `length` ticks hold, and for an output of
+    /// `one_shape` only those that don't move it past the first picture of
+    /// another one.
     pub fn color_changes<S: Source>(
         &self,
         source: &mut S,
         (first, given): (usize, Given),
         initial: ColorInfo,
-        delay: usize,
+        counting: Counting,
         (start, length): (i128, i128),
     ) -> BTreeSet<usize> {
         let shown = || self.packets.iter().filter(|packet| packet.presented);
@@ -82,42 +98,138 @@ impl VideoStream {
         let from = times().min().unwrap_or(0).saturating_add(start);
         let from = times().filter(|pts| *pts >= from).min().unwrap_or(from);
         let mut end = from.saturating_add(length);
+        let Counting {
+            delay, full_format, ..
+        } = counting;
         let mut colors = StatedColors::read(self, source, false, first, given, initial);
         let counted = |color: ColorInfo| (color.matrix, color.full_range);
         let mut before = counted(colors.tags.0);
-        let mut past = false;
+        // The last pictures before a change can lie past the end.
+        let mut past = 0usize;
+        // FFmpeg gives the pictures before a keyframe first, also where joined
+        // parts overlap and some of them have a later time.
+        let (mut run, mut latest) = (0usize, None);
+        let mut runs = BTreeMap::new();
+        let (mut changed, mut read) = (false, first);
         for (index, packet) in self.packets.iter().enumerate().skip(first) {
-            if packet.keyframe && past {
+            if packet.keyframe && past > delay {
                 break;
             }
+            read = index;
             let (now, _) = colors.note(self, source, index);
-            if packet.keyframe {
-                if counted(now) != std::mem::replace(&mut before, counted(now)) {
-                    end = end.max(i128::from(packet.pts).saturating_add(length));
+            if packet.keyframe && counted(now) != std::mem::replace(&mut before, counted(now)) {
+                end = end.max(i128::from(packet.pts).saturating_add(length));
+                past = 0;
+                changed = true;
+            }
+            if packet.keyframe && latest >= Some(packet.pts) {
+                run = run.saturating_add(1);
+                latest = None;
+            }
+            if packet.presented {
+                latest = latest.max(Some(packet.pts));
+                runs.insert(index, run);
+                if i128::from(packet.pts) >= end {
+                    past = past.saturating_add(1);
                 }
-                past = i128::from(packet.pts) >= end;
             }
         }
+        let other = match counting.one_shape && changed {
+            true => self.another_shape(source, first..=read),
+            false => None,
+        };
         let stated = |color: ColorInfo| color.matrix.filter(|matrix| *matrix != 2);
         let given = |(key, (tags, _)): (&(i64, usize), &(Tags, bool))| {
-            (key.1, stated(tags.0), tags.0.full_range)
+            (*key, stated(tags.0), tags.0.full_range, tags.0.matrix)
         };
-        let shown: Vec<_> = colors.all.iter().map(given).collect();
+        let mut shown: Vec<_> = colors.all.iter().map(given).collect();
+        shown.sort_by_key(|(key, ..)| runs.get(&key.1));
         let mut before = None;
+        let (mut last, mut full) = (2, None);
         let mut changes = BTreeSet::new();
-        for (place, &(index, matrix, range)) in shown.iter().enumerate() {
+        let (mut end, mut ended) = (from.saturating_add(length), false);
+        for (place, &((time, index), matrix, range, code)) in shown.iter().enumerate() {
             let next = || shown.iter().skip(place).take(delay.saturating_add(1));
+            // H.264 takes the other format on only with another matrix,
+            // also with one that is named as unspecified.
+            let renewed = code.is_some_and(|code| code != last);
+            if full.is_none() || renewed || self.stream.codec != Codec::H264 {
+                full = Some(range == Some(true));
+            }
+            last = code.unwrap_or(last);
             let now = (
                 matrix.or_else(|| next().find_map(|next| next.1)),
                 range.or_else(|| next().find_map(|next| next.2)),
-                // FFmpeg names another pixel format for full range, by the picture's own.
-                range == Some(true),
+                full.filter(|_| full_format),
             );
             if before.replace(now).is_some_and(|before| before != now) {
+                let until = i128::from(time).saturating_add(length);
+                if !ended {
+                    let reached = |other| {
+                        let between = |pts| until <= pts && pts < other;
+                        until > other || counting.reads_on && !times().any(between)
+                    };
+                    if other.is_some_and(reached) {
+                        break;
+                    }
+                    end = until;
+                }
                 changes.insert(index);
+            } else {
+                ended |= i128::from(time) >= end;
             }
         }
         changes
+    }
+
+    /// When the first picture from that one of `packets` on is shown whose sync
+    /// sample states another size or pixel format than the one before.
+    fn another_shape<S: Source>(
+        &self,
+        source: &mut S,
+        packets: RangeInclusive<usize>,
+    ) -> Option<i128> {
+        let mut shape = self.configured_start();
+        for index in packets.clone() {
+            if !self
+                .packets
+                .get(index)
+                .is_some_and(|packet| packet.keyframe)
+            {
+                continue;
+            }
+            let start = self.read_start(source, index).unwrap_or_default();
+            let now = (start.size.or(shape.size), start.format.or(shape.format));
+            let changed = now.0 != shape.size && shape.size.is_some()
+                || now.1 != shape.format && shape.format.is_some();
+            if index > *packets.start() && changed {
+                let rest = self.packets.iter().skip(index);
+                let rest = rest.filter(|packet| packet.presented);
+                return rest.map(|packet| i128::from(packet.pts)).min();
+            }
+            (shape.size, shape.format) = now;
+        }
+        None
+    }
+
+    /// The times of the pictures of `packets`, each with how many others of its
+    /// time come before it from packet `first` on.
+    pub fn among_equal_times(
+        &self,
+        packets: &BTreeSet<usize>,
+        first: usize,
+    ) -> BTreeSet<(i64, usize)> {
+        let mut before = BTreeMap::<i64, usize>::new();
+        let shown = self.packets.iter().enumerate().skip(first);
+        let shown = shown.filter(|(_, packet)| !packets.is_empty() && packet.presented);
+        shown
+            .filter_map(|(index, packet)| {
+                let count = before.entry(packet.pts).or_default();
+                let place = (packet.pts, *count);
+                *count = count.saturating_add(1);
+                packets.contains(&index).then_some(place)
+            })
+            .collect()
     }
 }
 
