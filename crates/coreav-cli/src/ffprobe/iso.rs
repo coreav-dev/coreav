@@ -3140,7 +3140,24 @@ fn real_rate(
     tick: Option<(u64, u64)>,
     listing: Option<Listing<'_>>,
 ) -> Option<String> {
-    if let Some(step) = slow_step(times, timescale) {
+    let window = if times.len() >= RATE_SKIP_FROM {
+        times
+            .get(RATE_TIMES.start..RATE_TIMES.end.min(times.len()))
+            .unwrap_or(times)
+    } else {
+        times
+    };
+    let step = window
+        .windows(2)
+        .filter_map(|w| match *w {
+            [a, b] if b > a => u64::try_from(b - a).ok(),
+            _ => None,
+        })
+        .fold(0, compat::gcd);
+    if times.len() >= RATE_SKIP_FROM
+        && step > 0
+        && u64::from(timescale) < STEP_RATES.saturating_mul(step)
+    {
         return rate(u64::from(timescale), step);
     }
     let tb = (1, i64::from(timescale.max(1)));
@@ -3181,41 +3198,6 @@ fn real_rate(
             rate(n, d)
         }
     }
-}
-
-/// The step that every interval of [`RATE_TIMES`] is a whole number of, where
-/// it is the rate itself, as [`real_rate`] says.
-fn slow_step(times: &[i64], timescale: u32) -> Option<u64> {
-    if times.len() < RATE_SKIP_FROM {
-        return None;
-    }
-    let window = times
-        .get(RATE_TIMES.start..RATE_TIMES.end.min(times.len()))
-        .unwrap_or(times);
-    let step = window
-        .windows(2)
-        .filter_map(|w| match *w {
-            [a, b] if b > a => u64::try_from(b - a).ok(),
-            _ => None,
-        })
-        .fold(0, compat::gcd);
-    (step > 0 && u64::from(timescale) < STEP_RATES.saturating_mul(step)).then_some(step)
-}
-
-/// Whether FFmpeg finds a frame rate that the decode `times` of a track's sample
-/// table fit, before it has read a packet. If not, it reads and decodes the
-/// first packets when it opens the file. Found black box: this is so exactly
-/// where [`real_rate`] finds no rate among the first of them.
-#[cfg(feature = "thumbnail")]
-pub(crate) fn has_common_rate(times: &[i64], timescale: u32) -> bool {
-    let all = times.get(..RATE_TIMES.end).unwrap_or(times);
-    let listing = Listing::new(&[]);
-    let fits = |slowest: &f64| {
-        let tb = (1, i64::from(timescale.max(1)));
-        let found = super::mkv::estimate_rate_on(all, tb, listing.fit(*slowest));
-        !matches!(found, Some(super::mkv::Estimate::Base(_, _, false)))
-    };
-    slow_step(times, timescale).is_some() || listing.slowest.iter().any(fits)
 }
 
 /// `N/D` in lowest terms, as `ffprobe` prints a rate; `0/0` for nothing.

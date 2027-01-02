@@ -239,7 +239,6 @@ pub(crate) fn plan<S: Source>(
     Ok(Plan {
         container_color: stream.color,
         indexed: track.sample_count > 0,
-        lasts: false,
         warnings,
         stream_index: track.stream_index,
         stream,

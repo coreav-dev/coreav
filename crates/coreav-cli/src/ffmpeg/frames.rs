@@ -27,7 +27,7 @@ use super::writer::{Clock, Writer};
 use super::{Refusal, Stop, check_placed_output, input_start};
 use crate::error::Failure;
 use crate::ffprobe::{
-    Report, Stream, StreamKind, has_common_rate,
+    Report, Stream, StreamKind,
     model::Value,
     video::{Leading, hevc_leading},
 };
@@ -257,10 +257,6 @@ pub(super) fn limits_anew<S: Source>(
     };
     let stream = report.streams.get(video.stream_index);
     let delay = stream.and_then(reordering).unwrap_or(0);
-    let times: Option<Vec<_>> = video.packets.iter().take(99).map(|p| p.dts).collect();
-    let scale = u32::try_from(video.time_base.den).ok();
-    let common = (times.zip(scale)).is_none_or(|(times, scale)| has_common_rate(&times, scale));
-    let initial = video.opened_color(source, delay == 0, common);
     let given = video.first_given(source, first, delay);
     let deep = stream.is_some_and(|stream| {
         stream.entries.iter().any(|(key, value)| {
@@ -275,14 +271,12 @@ pub(super) fn limits_anew<S: Source>(
     };
     let until = Instant::now() + super::ENCODE_LIMIT;
     let late = || Instant::now() >= until;
-    (video.color_changes(source, (first, given), initial, counting, window, &late)).ok_or_else(
-        || {
-            let kind = coreav_decode::ErrorKind::Timeout;
-            let why = "the search for new colours took too long";
-            let error = coreav_decode::Error::new(kind, why);
-            source_error(WriteFailure::Rejected(Failure::VideoDecode(error)))
-        },
-    )
+    (video.color_changes(source, (first, given), counting, window, &late)).ok_or_else(|| {
+        let kind = coreav_decode::ErrorKind::Timeout;
+        let why = "the search for new colours took too long";
+        let error = coreav_decode::Error::new(kind, why);
+        source_error(WriteFailure::Rejected(Failure::VideoDecode(error)))
+    })
 }
 
 /// How much earlier FFmpeg looks for a keyframe in a Matroska file whose

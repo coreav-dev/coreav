@@ -5753,6 +5753,22 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
             [10, 10],
         ),
         (
+            &["far", "plain", "far"],
+            "mkv",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [18, 18],
+        ),
+        (
+            &["far", "plain", "far"],
+            "mov",
+            limited_box,
+            &["-ss", "1.2", "-t", "0.95"],
+            "rpe",
+            [10, 10],
+        ),
+        (
             &["deep", "full"],
             "mp4",
             &[],
@@ -5850,13 +5866,13 @@ fn input_limits_count_from_the_colours_that_ffmpeg_opens_with_whichever_decoder_
     }
 }
 
-/// FFmpeg decodes the first packets when it opens a file whose header gives it no
-/// frame rate, and a first part that states no colours then has those found there:
-/// 7 packets of H.264, and 21 of AV1, or 41 in a Matroska track that states no
-/// frame duration, or one of a millisecond.
+/// Before the first stated colours, FFmpeg has those that it found in the first
+/// packets when it opened the file. How many of AV1, and of H.264 without reordered
+/// pictures, it decodes for that depends on every track, so the first ones stated
+/// there never start the limit anew. Later changes do.
 #[test]
-fn input_limits_count_from_the_first_packets_without_a_frame_rate_whichever_decoder_runs() {
-    let Some(f) = fixture("limit-rate") else {
+fn input_limits_take_the_first_stated_colours_as_known_whichever_decoder_runs() {
+    let Some(f) = fixture("limit-first") else {
         return;
     };
     let av1 = cfg!(any(
@@ -5864,114 +5880,82 @@ fn input_limits_count_from_the_first_packets_without_a_frame_rate_whichever_deco
         feature = "dav1d",
         feature = "ffmpeg-fallback"
     ));
-    let encode = |codec: &str, name: &str, frames: u32, matrix: &str, times: &str| {
-        let of = format!("colorspace={matrix}:color_primaries={matrix}:color_trc={matrix}");
-        let source =
-            format!("testsrc2=size=64x64:rate=10,settb=1/1000,setpts={times},setparams={of}");
-        let options = match codec {
-            "h264" => ["-c:v", "libx264", "-bf", "0", "-threads", "1"],
-            _ => [
-                "-c:v",
-                "libsvtav1",
-                "-preset",
-                "12",
-                "-svtav1-params",
-                "lp=1",
-            ],
-        };
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
-                .args(["-frames:v", &frames.to_string(), "-fps_mode", "passthrough"])
-                .args(["-enc_time_base", "1/1000", "-pix_fmt", "yuv420p"])
-                .args(options)
-                .args(["-g", "50"])
-                .arg(f.dir.join(format!("{name}.mkv"))),
-        );
-    };
-    let fragments = &["-movflags", "frag_keyframe+empty_moov"][..];
-    for (codec, found, other) in [("h264", 6, 7), ("av1", 20, 21)] {
+    for codec in ["h264", "av1"] {
         if codec == "av1" && !av1 {
             continue;
         }
-        for (times, even) in [("N*100", true), ("N*100+mod(N*N*37\\,61)", false)] {
-            encode(codec, "rest", 30, "smpte170m", times);
-            for frames in [found, other, 40, 41] {
-                encode(codec, "open", frames, "unknown", times);
-                let before = format!("{:.2}", f64::from(frames) / 10.0 + 0.37);
-                let list = format!(
-                    "file 'open.mkv'\nduration {}\nfile 'rest.mkv'\n",
-                    f64::from(frames) / 10.0
-                );
-                for (container, name, flags) in [
-                    ("tables", "input.mp4", &[][..]),
-                    ("fragments", "input.mp4", fragments),
-                    ("mkv", "input.mkv", &[]),
-                    ("no duration", "input.mkv", &[]),
-                    ("short duration", "input.mkv", &[]),
-                ] {
-                    // FFmpeg repeats uneven pictures a thousand times a second there.
-                    if container.ends_with(" duration") && !even {
-                        continue;
-                    }
-                    let input = f.dir.join(name);
-                    join_listed(&f, &list, flags, &input);
-                    match container {
-                        "no duration" => state_frame_duration(&input, None),
-                        "short duration" => state_frame_duration(&input, Some(1_000_000)),
-                        _ => {}
-                    }
-                    let most = match (codec, container) {
-                        ("av1", "no duration" | "short duration") => 40,
-                        _ => found,
-                    };
-                    let rated = match container {
-                        "tables" => even,
-                        "mkv" => codec == "av1",
-                        _ => false,
-                    };
-                    let [ours, theirs] = limited(&f, &input, &["-t", &before], &[], "%03d.png");
-                    let label = format!("{codec} {container} {times} {frames}");
-                    assert_eq!(ours, theirs, "{label}");
-                    let whole = usize::try_from(frames).unwrap();
-                    let counted_once = ours < whole + 10;
-                    assert_eq!(counted_once, !rated && frames <= most, "{label}: {ours}");
-                }
+        for (name, frames, matrix, range) in [
+            ("open", 6, "unknown", "unknown"),
+            ("long", 50, "unknown", "unknown"),
+            ("ranged", 50, "unknown", "tv"),
+            ("a", 20, "smpte170m", "tv"),
+            ("b", 20, "bt709", "tv"),
+            ("full", 20, "bt709", "pc"),
+        ] {
+            // With primaries, H.264 states the range too.
+            let primaries = if name == "ranged" { "bt709" } else { matrix };
+            let of = format!("colorspace={matrix}:color_primaries={primaries}:color_trc={matrix}");
+            let source = format!("testsrc2=size=64x48:rate=10,setparams=range={range}:{of}");
+            let options = match codec {
+                "h264" => ["-c:v", "libx264", "-bf", "0", "-threads", "1"],
+                _ => [
+                    "-c:v",
+                    "libsvtav1",
+                    "-preset",
+                    "12",
+                    "-svtav1-params",
+                    "lp=1",
+                ],
+            };
+            checked(
+                Command::new(f.oracle.ffmpeg())
+                    .args(["-v", "error", "-y", "-f", "lavfi", "-i", &source])
+                    .args(["-frames:v", &frames.to_string(), "-pix_fmt", "yuv420p"])
+                    .args(["-color_range", range])
+                    .args(options)
+                    .args(["-g", "50"])
+                    .arg(f.dir.join(format!("{name}.mkv"))),
+            );
+        }
+        let fragments = &["-movflags", "frag_keyframe+empty_moov"][..];
+        // AV1 always states a range, and a new one counts.
+        let ranged = if codec == "av1" { 16 } else { 10 };
+        for (parts, flags, late_sound, before, expected) in [
+            (&["open", "a"][..], fragments, false, "0.95", [10, 10]),
+            (&["open", "a"], &[], true, "0.95", [10, 10]),
+            (
+                &["open", "full"],
+                fragments,
+                false,
+                "0.95",
+                [ranged, ranged],
+            ),
+            (&["open", "a", "b"], fragments, false, "2.65", [46, 46]),
+            (&["ranged", "full"], fragments, false, "5.25", [70, 70]),
+            // FFmpeg doesn't look that far, and counts anew.
+            (&["long", "a"], fragments, false, "5.25", [53, 70]),
+        ] {
+            // A second copy would state the colours that FFmpeg finds.
+            let input = f.dir.join("input.mp4");
+            let list = parts.iter().map(|part| format!("file '{part}.mkv'\n"));
+            std::fs::write(f.dir.join("list"), list.collect::<String>()).unwrap();
+            let mut copy = Command::new(f.oracle.ffmpeg());
+            copy.args(["-v", "error", "-y", "-f", "concat", "-i"])
+                .arg(f.dir.join("list"));
+            if late_sound {
+                copy.args(["-itsoffset", "2", "-f", "lavfi", "-i"]).args([
+                    "sine=r=48000:d=1",
+                    "-c:a",
+                    "aac",
+                ]);
+            }
+            checked(copy.args(["-c:v", "copy"]).args(flags).arg(&input));
+            for name in ["frames.yuv", "%02d.png"] {
+                let counted = limited(&f, &input, &["-t", before], &[], name);
+                assert_eq!(counted, expected, "{codec} {parts:?} {late_sound} {name}");
             }
         }
     }
-    // H.264 pictures that an edit list hides aren't among the 7.
-    let times = "N*100+mod(N*N*37\\,61)";
-    encode("h264", "open", 12, "unknown", times);
-    encode("h264", "rest", 30, "smpte170m", times);
-    let (joined, cut) = (f.dir.join("joined.mp4"), f.dir.join("cut.mp4"));
-    let list = "file 'open.mkv'\nduration 1.2\nfile 'rest.mkv'\n";
-    join_listed(&f, list, &[], &joined);
-    for (start, left) in [("0.45", 7), ("0.55", 6)] {
-        checked(
-            Command::new(f.oracle.ffmpeg())
-                .args(["-v", "error", "-y", "-ss", start, "-i"])
-                .arg(&joined)
-                .args(["-c", "copy"])
-                .arg(&cut),
-        );
-        let [ours, theirs] = limited(&f, &cut, &["-t", "1"], &[], "%03d.png");
-        assert_eq!(ours, theirs, "{left} left");
-        assert_eq!(ours < left + 7, left == 6, "{left} left: {ours}");
-    }
-}
-
-/// Changes the `DefaultDuration` of a Matroska file, in nanoseconds, or turns it
-/// into a `Void` element.
-fn state_frame_duration(file: &Path, nanoseconds: Option<u32>) {
-    let mut bytes = std::fs::read(file).unwrap();
-    let element = [0x23, 0xE3, 0x83, 0x84];
-    let at = (bytes.windows(4).position(|found| found == element)).expect("a DefaultDuration");
-    match nanoseconds {
-        Some(stated) => bytes[at + 4..at + 8].copy_from_slice(&stated.to_be_bytes()),
-        None => bytes[at..at + 2].copy_from_slice(&[0xEC, 0x86]),
-    }
-    std::fs::write(file, bytes).unwrap();
 }
 
 /// Writes the Matroska files `parts` one after the other, as they are coded.

@@ -85,11 +85,15 @@ impl VideoStream {
     /// after the first one on that `length` ticks hold, and for an output of
     /// `one_shape` only those that don't move it past the first picture of
     /// another one. `None` where it is `late` before all are found.
+    ///
+    /// Until a picture states a matrix or range, FFmpeg has those that it found
+    /// when it opened the file. How many packets it decodes for that depends on
+    /// every track, in AV1 and in H.264 without reordered pictures, so the first
+    /// ones stated there are never a change.
     pub fn color_changes<S: Source>(
         &self,
         source: &mut S,
         (first, given): (usize, Given),
-        initial: ColorInfo,
         counting: Counting,
         (start, length): (i128, i128),
         late: &dyn Fn() -> bool,
@@ -104,6 +108,14 @@ impl VideoStream {
         let Counting {
             delay, full_format, ..
         } = counting;
+        let unsure = match self.stream.codec {
+            Codec::Av1 => true,
+            codec => codec == Codec::H264 && delay == 0,
+        };
+        let initial = match unsure {
+            true => self.container_color,
+            false => self.opened_color(source),
+        };
         let mut colors = StatedColors::read(self, source, false, first, given, initial);
         let counted = |color: ColorInfo| (color.matrix, color.full_range);
         let mut before = counted(colors.tags.0);
@@ -165,7 +177,8 @@ impl VideoStream {
                 ranges.filter(|(at, _)| near(*at)).map(|found| found.1),
             ));
         }
-        let mut before = None;
+        let mut before: Option<(Option<u8>, Option<bool>, Option<bool>)> = None;
+        let mut unknown = (unsure, unsure);
         let (mut last, mut full) = (2, None);
         let mut changes = BTreeSet::new();
         let (mut end, mut ended) = (from.saturating_add(length), false);
@@ -179,7 +192,13 @@ impl VideoStream {
             }
             last = code.unwrap_or(last);
             let now = (next_matrix, next_range, full.filter(|_| full_format));
-            if before.replace(now).is_some_and(|before| before != now) {
+            let found = (unknown.0 && now.0.is_some(), unknown.1 && now.1.is_some());
+            unknown = (unknown.0 && !found.0, unknown.1 && !found.1);
+            if before.replace(now).is_some_and(|before| {
+                before.0 != now.0 && !found.0
+                    || before.1 != now.1 && !found.1
+                    || before.2 != now.2 && found == (false, false)
+            }) {
                 let until = i128::from(time).saturating_add(length);
                 if !ended {
                     let reached =

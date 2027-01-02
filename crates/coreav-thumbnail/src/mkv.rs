@@ -11,11 +11,6 @@ use crate::mp4::color_info;
 use crate::select::{self, Sample};
 use crate::{Container, CutRule, Error, InBand, PacketRef, Plan, Presentation, ThumbnailOptions};
 
-/// The `DefaultDuration`s, in nanoseconds, that FFmpeg takes the frame rate from.
-/// It guesses the rate from the packets at 5 frames a second or fewer, and at 1,000
-/// or more.
-const RATED: std::ops::Range<u64> = 1_000_001..200_000_000;
-
 /// Packets read from the start to find where the file starts.
 const START_PACKETS: usize = 64;
 const NANOS: u64 = 1_000_000_000;
@@ -169,9 +164,6 @@ pub(crate) fn plan<S: Source>(
             _ => track.color,
         }),
         indexed: false,
-        lasts: (segment.tracks.get(track.index))
-            .and_then(|track| track.default_duration)
-            .is_some_and(|ns| RATED.contains(&ns)),
         warnings: Vec::new(),
         stream_index: track.stream_index,
         stream,

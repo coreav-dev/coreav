@@ -10,7 +10,7 @@ use coreav_isobmff::{
 };
 
 use crate::color::{following, keyframe_color, record_kind};
-use crate::{Container, Error, Rational, StreamPacket, VideoStream};
+use crate::{Error, Rational, VideoStream};
 
 /// Enough for the header of a picture without parameter sets before it.
 const FIRST_BYTES: u64 = 64;
@@ -18,12 +18,9 @@ const FIRST_BYTES: u64 = 64;
 const MOST_BYTES: u64 = 4096;
 
 /// The packets that FFmpeg decodes when it opens H.264 without reordered
-/// pictures, and AV1, also in a Matroska track that doesn't state how long a
-/// frame lasts. It stops earlier after so many bytes or seconds, but not before
+/// pictures. It stops earlier after so many bytes or seconds, but not before
 /// the second packet.
 const OPENING_PACKETS: usize = 7;
-const OPENING_PACKETS_AV1: usize = 21;
-const OPENING_PACKETS_AV1_UNTIMED: usize = 41;
 const OPENING_BYTES: u64 = 5_000_000;
 const OPENING_SECONDS: i128 = 5;
 
@@ -98,91 +95,67 @@ impl VideoStream {
     /// configuration states counts only where the first sync sample has no
     /// parameter set.
     pub fn opening_color<S: Source>(&self, source: &mut S, in_order: bool) -> ColorInfo {
-        let ahead = in_order && !self.indexed && self.stream.codec == Codec::H264;
-        self.opened(source, ahead).0
-    }
-
-    /// The colour that FFmpeg gives pictures until a sync sample states one, with
-    /// the range that it names: the container's, or else the one it finds in the
-    /// first packets. It decodes those of H.264 whose pictures are `in_order`, and
-    /// of AV1, unless the file's header already gives it a frame rate. That is so
-    /// where the packets that an MP4 file's movie box lists have a `common_rate`,
-    /// and for AV1 in a Matroska track that states how long a frame lasts.
-    pub fn opened_color<S: Source>(
-        &self,
-        source: &mut S,
-        in_order: bool,
-        common_rate: bool,
-    ) -> ColorInfo {
-        let rated = match self.stream.codec {
-            Codec::Av1 if self.lasts => true,
-            _ => self.indexed && common_rate,
-        };
-        let ahead = in_order && !rated;
-        let (color, found) = self.opened(source, ahead);
-        ColorInfo {
-            full_range: self.container_color.full_range.or(found),
-            ..color
-        }
-    }
-
-    fn opened<S: Source>(&self, source: &mut S, ahead: bool) -> (ColorInfo, Option<bool>) {
-        let untimed = self.container == Container::Matroska && !self.lasts;
-        let most = match self.stream.codec {
-            Codec::H264 => OPENING_PACKETS,
-            Codec::Av1 if untimed => OPENING_PACKETS_AV1_UNTIMED,
-            Codec::Av1 => OPENING_PACKETS_AV1,
-            _ => 0,
-        };
-        if most == 0 || !ahead && self.stream.codec != Codec::H264 {
-            let color = self.initial_color();
-            return (color, color.full_range);
+        if self.stream.codec != Codec::H264 {
+            return self.initial_color();
         }
         let container = self.container_color;
-        let first = self.packets.iter().position(|packet| packet.keyframe);
-        let start = self.read_start(source, first.unwrap_or(0));
-        let start = start.unwrap_or_default();
-        let color = match start.color {
-            Some(_) => self.color_after(&start, container),
-            None => self.configured_tags(container).0,
-        };
-        let stated = container.matrix.is_some_and(|matrix| matrix != 2);
-        let opening = if stated { container } else { color };
-        if !ahead {
-            return (opening, color.full_range);
+        if container.matrix.is_some_and(|matrix| matrix != 2) {
+            return container;
+        }
+        let (start, color) = self.first_color(source);
+        if !in_order || self.indexed {
+            return color;
         }
         let packets = (self.packets.iter().enumerate()).skip_while(|(_, packet)| !packet.keyframe);
         // It counts from the first picture that it gives.
         let refresh = usize::try_from(start.refresh).unwrap_or(usize::MAX);
-        let most = most.saturating_add(refresh);
-        // H.264 pictures that the edit list hides don't count as such.
-        let edit = self.presentation.map_or(i64::MIN, |window| window.start);
-        let hidden = |packet: &StreamPacket| {
-            self.stream.codec == Codec::H264 && (!packet.presented || packet.pts < edit)
-        };
+        let most = OPENING_PACKETS.saturating_add(refresh);
         let mut now = color;
-        let (mut end, mut bytes, mut pictures) = (None, 0u64, 0usize);
-        for (count, (index, packet)) in packets.enumerate() {
+        let (mut end, mut bytes) = (None, 0u64);
+        for (count, (index, packet)) in packets.take(most).enumerate() {
             let seconds = Rational::from_int(OPENING_SECONDS);
             let end = *end.get_or_insert(packet.time.and_then(|time| time.checked_add(seconds)));
             let late = (packet.time.zip(end))
                 .is_some_and(|(time, end)| time.checked_lt(end) == Some(false));
-            if pictures >= most || count > 1 && (late || bytes >= OPENING_BYTES) {
+            if count > 1 && (late || bytes >= OPENING_BYTES) {
                 break;
             }
-            pictures = pictures.saturating_add(usize::from(!hidden(packet)));
             bytes = bytes.saturating_add(packet.size);
             if count > 0 && packet.keyframe {
                 let start = self.read_start(source, index).unwrap_or_default();
                 now = self.color_after(&start, now);
             }
         }
-        let found = if stated { container } else { now };
-        let color = ColorInfo {
-            full_range: opening.full_range,
-            ..found
+        ColorInfo {
+            full_range: color.full_range,
+            ..now
+        }
+    }
+
+    /// What the first sync sample of H.264 states, and the colour it gives.
+    fn first_color<S: Source>(&self, source: &mut S) -> (Start, ColorInfo) {
+        let first = self.packets.iter().position(|packet| packet.keyframe);
+        let start = self.read_start(source, first.unwrap_or(0));
+        let start = start.unwrap_or_default();
+        let color = match start.color {
+            Some(_) => self.color_after(&start, self.container_color),
+            None => self.configured_tags(self.container_color).0,
         };
-        (color, now.full_range)
+        (start, color)
+    }
+
+    /// [`Self::opening_color`] for reordered pictures, with the range that the
+    /// container states, or else the first sync sample.
+    pub(crate) fn opened_color<S: Source>(&self, source: &mut S) -> ColorInfo {
+        let color = self.opening_color(source, false);
+        let first = || match self.stream.codec {
+            Codec::H264 => self.first_color(source).1.full_range,
+            _ => color.full_range,
+        };
+        ColorInfo {
+            full_range: self.container_color.full_range.or_else(first),
+            ..color
+        }
     }
 
     /// The colour and the shape of a pixel that decoding applies where it starts
@@ -482,6 +455,7 @@ mod tests {
     use coreav_isobmff::SliceSource;
 
     use super::*;
+    use crate::StreamPacket;
 
     /// Half a turn, a quarter one, a cancelled one, and none at all.
     const HALF: &[u8] = &[47, 3, 0x10, 0, 0x14];
@@ -531,7 +505,6 @@ mod tests {
         let video = VideoStream {
             container_color: ColorInfo::default(),
             indexed: false,
-            lasts: false,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(codec),
@@ -563,7 +536,6 @@ mod tests {
                     ..ColorInfo::default()
                 },
                 indexed: false,
-                lasts: false,
                 container: crate::Container::Mp4,
                 stream_index: 0,
                 stream,
@@ -622,7 +594,6 @@ mod tests {
         let mut video = VideoStream {
             container_color: ColorInfo::default(),
             indexed: false,
-            lasts: false,
             container: crate::Container::Matroska,
             stream_index: 0,
             stream,
@@ -729,7 +700,6 @@ mod tests {
         let video = VideoStream {
             container_color: ColorInfo::default(),
             indexed: false,
-            lasts: false,
             container: crate::Container::Mp4,
             stream_index: 0,
             stream: StreamConfig::new(Codec::H264),
@@ -789,7 +759,6 @@ mod tests {
         VideoStream {
             container_color: ColorInfo::default(),
             indexed: false,
-            lasts: false,
             container: crate::Container::Matroska,
             stream_index: 0,
             stream: StreamConfig::new(Codec::H264),
@@ -1109,8 +1078,7 @@ mod tests {
                 reads_on: true,
             };
             let source = &mut SliceSource::new(&file);
-            let initial = video.opening_color(source, false);
-            video.color_changes(source, (0, at(0)), initial, counting, (0, 2), late)
+            video.color_changes(source, (0, at(0)), counting, (0, 2), late)
         };
         let begun = std::time::Instant::now();
         let changes = search(2, 0, &|| false).unwrap();
