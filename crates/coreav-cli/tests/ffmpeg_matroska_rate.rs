@@ -803,12 +803,14 @@ fn a_named_mode_never_leaves_a_gap_it_has_to_fill() {
     let pause = ["-vf", "setpts=PTS+gte(N\\,120)*9000/TB"];
     let kept = ["-fps_mode", "passthrough"];
     source(dir, "long.mkv", "120", 150, &[], &[pause, kept].concat());
-    for file in ["long.mp4", "long.mkv"] {
-        compare_in(dir, &[], file, &["-fps_mode", "vfr", "-an"], "mp4");
+    compare(dir, &[], "long.mkv", &["-fps_mode", "vfr", "-an"]);
+    // Without `-r` the pause alone sends the MP4 file to FFmpeg.
+    for (file, rate) in [("long.mp4", &["-r", "120"][..]), ("long.mkv", &[])] {
+        let mode = |mode| [rate, &["-fps_mode", mode, "-an"]].concat();
         for output in ["out.mp4", "out.mkv", "out.flv", "out.m3u8"] {
-            refused(dir, file, &["-fps_mode", "cfr", "-an"], output);
+            refused(dir, file, &mode("cfr"), output);
         }
-        refused(dir, file, &["-fps_mode", "auto", "-an"], "out.m3u8");
+        refused(dir, file, &mode("auto"), "out.m3u8");
     }
 }
 
@@ -842,6 +844,19 @@ fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
     retimed(dir, "long.mp4", pause, "", "pause.mp4");
     for mode in ["auto", "cfr", "vfr"] {
         refused(dir, "pause.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // Frame 150 comes 5 seconds after frame 149, and then a tick later.
+    for (ticks, taken) in [(76_319, true), (76_320, false)] {
+        let late = format!("N*512+mod(N*7919\\,150)+gte(N\\,150)*{ticks}");
+        retimed(dir, "long.mp4", &late, "", "late-pause.mp4");
+        for mode in ["auto", "cfr", "vfr"] {
+            let options = ["-fps_mode", mode, "-an"];
+            if taken {
+                compare(dir, &[], "late-pause.mp4", &options);
+            } else {
+                refused(dir, "late-pause.mp4", &options, "out.mp4");
+            }
+        }
     }
     // The edit ends 10/90000 s after frame 30 starts. FFmpeg leaves it out.
     let clocks = ["-movie_timescale", "90000", "-video_track_timescale", "600"];

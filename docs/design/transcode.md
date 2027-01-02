@@ -2042,8 +2042,10 @@ start at the video. Without `-r` such a file still starts at its sound:
   one slow-motion file 30 or 46.2 frames a second, depending on where
   `-ss -c copy` cut it. An MP4 edit that ends in the same tick in which a
   frame starts is another: FFmpeg rounds the end and can leave that frame out.
-  A third is a pause of more than 5 seconds among the first 100 frames: FFmpeg
-  stops reading there and can take another rate for the whole file. The longest
+  A third, without `-r`, is a pause of more than 5 seconds anywhere in the
+  file: FFmpeg can then take another rate for all of it, also where the pause
+  comes after the first 100 frames. Files that are evenly spaced apart from the
+  pauses go to FFmpeg too, because a few of them differed in tests. The longest
   pause in the recordings compared is 4.1 seconds.
   In Matroska they are videos other than H.264 of up to
   three frames, and H.265 with frames stored behind a keyframe and shown before

@@ -839,8 +839,7 @@ fn unclear_with_a_mode(
     time_base: Rational,
 ) -> Option<&'static str> {
     use coreav_decode::Codec;
-    // FFmpeg reads about this many packets and seconds for the rate.
-    const READ: usize = 100;
+    // In seconds. A longer pause anywhere can change FFmpeg's rate.
     const LONGEST_PAUSE: i128 = 5;
     if !matroska {
         let last_tick = end.and_then(|end| end.checked_sub(1));
@@ -857,12 +856,12 @@ fn unclear_with_a_mode(
             .collect();
         shown.sort_unstable();
         let pause = LONGEST_PAUSE * i128::from(time_base.den);
-        let mut pairs = shown.windows(2).take(READ);
+        let mut pairs = shown.windows(2);
         let long = |pair: &[i128]| matches!(pair, [a, b] if (b - a) * time_base.num > pause);
         if !given && pairs.any(long) {
             return Some(
                 "-fps_mode auto, cfr or vfr on a video with a pause of more than 5 seconds \
-                 near its start (ffmpeg could take another rate)",
+                 (ffmpeg could take another rate)",
             );
         }
         let hidden = packets.iter().any(|packet| !packet.presented);
@@ -1408,6 +1407,9 @@ mod tests {
             assert_eq!(judge(&times, 0, Codec::H264, false, false), far);
             assert!(!judge(&times, 0, Codec::H264, false, true));
             assert!(!judge(&times, 0, Codec::H264, true, false));
+            let late = |n: i64| n * 20 + if n < 150 { 0 } else { pause - 20 };
+            let times: Vec<_> = (0..300).map(late).collect();
+            assert_eq!(judge(&times, 0, Codec::H264, false, false), far);
         }
         let (three, four) = (&even[..3], &even[..4]);
         for codec in [Codec::Hevc, Codec::Vp9] {
