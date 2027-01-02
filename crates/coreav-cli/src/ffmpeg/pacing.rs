@@ -255,9 +255,9 @@ impl Pacer {
         if reach < margin.checked_neg()? {
             total = 0;
         } else if reach > margin {
-            total = round(reach, self.per_frame)?;
+            total = round_single(reach, self.per_frame)?;
             if ahead > margin {
-                previous = round(ahead.checked_sub(tenth.checked_mul(6)?)?, self.per_frame)?;
+                previous = round_single(ahead.checked_sub(tenth.checked_mul(6)?)?, self.per_frame)?;
             }
         }
         if total > MAX_REPEATS {
@@ -417,6 +417,14 @@ fn round(value: i128, per: i128) -> Option<i128> {
     whole.checked_add(i128::from(up))
 }
 
+/// [`round`] of `value / per` in single precision, in which FFmpeg counts how
+/// often it writes a frame: in a long gap, 102,401.499 is a half.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn round_single(value: i128, per: i128) -> Option<i128> {
+    let frames = (value as f64 / per as f64) as f32;
+    frames.is_finite().then(|| frames.round_ties_even() as i128)
+}
+
 fn ceil_div(value: i128, per: i128) -> Option<i128> {
     let whole = value.div_euclid(per);
     whole.checked_add(i128::from(value.rem_euclid(per) != 0))
@@ -573,6 +581,20 @@ mod tests {
         assert_eq!(writes(30, 116_667, 133_333, 33_334), 1);
         assert_eq!(writes(120, 29_167, 33_333, 8_334), 1);
         assert_eq!(writes(90, 38_889, 44_444, 11_112), 2);
+    }
+
+    /// Just under 2,321.5 frames of a pause count as 2,321.5, which goes to
+    /// the even 2,322.
+    #[test]
+    fn repeats_are_counted_in_single_precision() {
+        let window = Window::default();
+        let time_base = Rational::new(1, 1000).unwrap();
+        let rate = Rational::new(24_000, 1001).unwrap();
+        let mut pacer = Pacer::new(time_base, rate, window, window, (0, None), true).unwrap();
+        pacer.next = 10;
+        pacer.any = true;
+        let writes = pacer.take(97_268, 40).unwrap().unwrap();
+        assert_eq!((writes.previous, writes.current), (2322, 1));
     }
 
     /// A frame that ends 1.1 output frames before the next one is still

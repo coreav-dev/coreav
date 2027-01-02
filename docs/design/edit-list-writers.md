@@ -177,8 +177,9 @@ Rejected alternatives:
      factors with the movie's. The movie timescale is then the first
      multiple of the media timescales' common one (of the video's alone
      where they have none of 32 bits) with at least a million ticks a
-     second, and of 31 bits. The edits are rounded to it as audio edits are
-     below.
+     second. Where the common one is above 31 bits, the video's takes its
+     place, or half of it if that is above 31 bits too. The edits are rounded
+     to the movie timescale as audio edits are below.
    - The first window of a track lasts at least one tick, so that what it
      shows stays at its time.
    - Rounding can make an edit end after the next one's media starts, by
@@ -1123,15 +1124,15 @@ of edits join back.
    a media edit is what `docs/design/join.md` rejects for a gap between
    inputs (ffmpeg plays frames of the next edit during it); here it
    reproduces the input, which ffmpeg plays the same way.
-4. **Placement is unchanged.** Each input still starts at its earliest
-   presented sample. For the segment of a split that starts in an empty
-   edit of its source, that is its audio, which starts after the cut by
-   less than an AAC frame (`docs/design/split.md`): such a join gives back
-   the source's samples and edits with that gap shorter by the audio's
-   lead, the following times earlier by as much (a test,
-   `segments_across_an_empty_edit_join_back`). Rejected: starting every
-   input at its own time 0, which would turn the leading empty edits of
-   clips and remuxes into gaps between inputs.
+4. **Placement is that of any input** (`docs/design/join.md`, "Timing"): the
+   empty edits before both tracks are left out. For the segment of a split
+   that starts in an empty edit of its source, those are the ones before its
+   audio, which starts after the cut by less than an AAC frame
+   (`docs/design/split.md`): such a join gives back the source's samples and
+   edits with that gap shorter by the audio's lead, the following times
+   earlier by as much (a test, `segments_across_an_empty_edit_join_back`).
+   Rejected: starting every input at its own time 0, which would turn the
+   leading empty edits of clips and remuxes into gaps between inputs.
 5. **Refusals.** The cases of common decision 1 that apply to any writer
    still refuse (an edit list outside the model, several edits in a movie
    with fragments); the join no longer refuses several edits.

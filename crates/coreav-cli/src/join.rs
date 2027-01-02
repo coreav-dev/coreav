@@ -239,6 +239,7 @@ mod tests {
             video: track(0, Codec::H264, 12_800),
             audio: (n > 0).then(|| track(1, Codec::Aac, 48_000)),
             offset: q(n, 1),
+            audio_offset: q(n, 1),
             video_start: q(n, 1),
             video_end: q(n + 1, 1),
             extended: 0,

@@ -60,9 +60,8 @@ const AUDIO_ID: u32 = 2;
 /// anything is written.
 ///
 /// Each input keeps its own presentation, edit lists included: the output
-/// presents what each input presents, the inputs one after another, each
-/// starting where the previous input's video ends (the first at its own
-/// time 0). The output's edit list holds one edit per media edit of each
+/// presents what each input presents, the inputs one after another, placed
+/// as [`Placement`] says (the first at its own time 0). The output's edit list holds one edit per media edit of each
 /// input and track, merged where two edits meet exactly. Where an input's frames are
 /// presented past the media time where the next input's start (a clip that
 /// ends inside a group of pictures, say), its last video sample's decode
@@ -220,7 +219,17 @@ pub fn join_mp4<S: Source, W: Write>(
 
     // Where each input goes.
     let tm = ta.map_or(tv, |ta| movie_timescale(tv, ta));
-    let layout = place(&spans, tv, ta, &options.placement).map_err(JoinError::Output)?;
+    let lay_out = |by_track: bool| -> Result<_, Error> {
+        let layout = place(&spans, tv, ta, &options.placement, by_track)?;
+        let video = edits(&layout.video, tv, tm)?;
+        let audio = ta.map(|ta| edits(&layout.audio, ta, tm)).transpose()?;
+        Ok((layout, video, audio))
+    };
+    // Inputs that do not fit this way, such as by exact times that need more
+    // than 64 bits, can fit when only the video decides.
+    let (layout, video_edits, audio_edits) = lay_out(true)
+        .or_else(|_| lay_out(false))
+        .map_err(JoinError::Output)?;
 
     // Listing 2: the output tables.
     let chunk_bytes = if compatibility.is_some() && ta.is_some() {
@@ -290,7 +299,6 @@ pub fn join_mp4<S: Source, W: Write>(
     }
 
     // The file head.
-    let video_edits = edits(&layout.video, tv, tm).map_err(JoinError::Output)?;
     let video_media = video_tables.duration;
     let video_duration = track_duration(&video_edits);
     if compatibility.is_some() && ta.is_some() {
@@ -341,7 +349,7 @@ pub fn join_mp4<S: Source, W: Write>(
     let mut movie_duration = video_duration;
     let mut audio_edit_count = 0;
     if let (Some(a), Some(tables), Some(ta)) = (first.audio.as_ref(), audio_tables.as_mut(), ta) {
-        let mut audio_edits = edits(&layout.audio, ta, tm).map_err(JoinError::Output)?;
+        let mut audio_edits = audio_edits.unwrap_or_default();
         if audio_edits.iter().all(|e| e.media_time < 0) {
             return Err(at(0, unsupported("no input presents its audio")));
         }
@@ -666,6 +674,7 @@ pub fn join_mp4<S: Source, W: Write>(
                 .zip(span.audio.as_ref())
                 .map(|(a, s)| track(a.track, &s.listed)),
             offset: placed.offset,
+            audio_offset: placed.audio_offset,
             video_start: placed.video.0,
             video_end: placed.video.1,
             extended: placed.extended,
@@ -1535,6 +1544,7 @@ struct Piece {
 /// Where each input goes.
 struct Placed {
     offset: Rational,
+    audio_offset: Rational,
     extended: u64,
     /// Where its video is presented in the output, `[start, end)` in
     /// seconds.
@@ -1549,17 +1559,43 @@ struct Layout {
     end: Rational,
 }
 
-/// Places the inputs one after another on the video's timeline
-/// (`docs/design/join.md`): the first at its own time 0, each next one so
-/// that its earliest presented sample starts where the previous input's
-/// video ends. Decode times follow one another; a video sample presented
-/// past the next input's first media time extends the input's last decode
-/// duration.
+/// How long an input placed by its tracks can overlap the ones before it, by
+/// their exact times. The video plays up to a tick later than those.
+const MAX_OVERLAP: Rational = Rational { num: 1, den: 4 };
+
+/// Where a track is presented, `[start, end)` in seconds.
+type Shown = (Rational, Rational);
+
+/// Where an input's video and audio are presented on its own timeline.
+fn shown_times(
+    span: &Spans<'_>,
+    tv: u32,
+    ta: Option<u32>,
+) -> Result<(Shown, Option<Shown>), Error> {
+    let video = (
+        scale(span.video.start, 1, tv)?,
+        scale(span.video.end, 1, tv)?,
+    );
+    let audio = match (span.audio.as_ref().and_then(|a| a.presented), ta) {
+        (Some((start, end)), Some(ta)) => Some((scale(start, 1, ta)?, scale(end, 1, ta)?)),
+        _ => None,
+    };
+    Ok((video, audio))
+}
+
+/// Places the inputs one after another (`docs/design/join.md`, "Timing"):
+/// the first at its own time 0, each next one as early as neither its video
+/// nor its audio overlaps that of the inputs before, and no more than
+/// [`MAX_OVERLAP`] before all of them end. Without `by_track`, its earliest
+/// presented sample starts where the previous input's video ends. Decode
+/// times follow one another; a video sample presented past the next input's
+/// first media time extends the input's last decode duration.
 fn place(
     spans: &[Spans<'_>],
     tv: u32,
     ta: Option<u32>,
     placement: &Placement,
+    by_track: bool,
 ) -> Result<Layout, Error> {
     let seconds = |ticks: Rational, timescale: u32| scale(ticks, 1, timescale);
     if let Placement::At(given) = placement {
@@ -1572,46 +1608,59 @@ fn place(
             return Err(unsupported("a placement whose first input is not at 0"));
         }
     }
+    let by_track = by_track && *placement == Placement::AfterVideo;
     let mut inputs = Vec::new();
     let mut video = Vec::new();
     let mut audio = Vec::new();
     // Output time of each input's time 0.
     let mut offsets = Vec::new();
     let mut next_start = int(0);
+    // The same for the audio, which needs no whole video ticks, and where the
+    // video and the audio so far end by it: rounding the video never adds up.
+    let mut audio_offsets = Vec::new();
+    let (mut video_end, mut audio_end) = (int(0), int(0));
     for (index, span) in spans.iter().enumerate() {
-        let video_start = seconds(span.video.start, tv)?;
-        let offset = match placement {
+        let (video, audio) = shown_times(span, tv, ta)?;
+        let first = audio.map_or(Ok(video.0), |(start, _)| min(video.0, start))?;
+        let whole_ticks = |time: Rational| -> Result<Rational, Error> {
+            seconds(Rational::from_int(ceil(scale(time, tv, 1)?)?), tv)
+        };
+        let (offset, own) = match placement {
             Placement::At(given) => {
                 let at = *given.get(index).ok_or_else(overflow)?;
                 let offset = seconds(Rational::from_int(round(scale(at, tv, 1)?)), tv)?;
-                if index > 0 && lt(add(offset, video_start)?, next_start)? {
+                if index > 0 && lt(add(offset, video.0)?, next_start)? {
                     return Err(unsupported(
                         "an input placed before the previous input's video ends",
                     ));
                 }
-                offset
+                (offset, offset)
+            }
+            Placement::AfterVideo if index == 0 => (int(0), int(0)),
+            Placement::AfterVideo if by_track => {
+                let mut own = sub(video_end, video.0)?;
+                if let Some((start, _)) = audio {
+                    own = max(own, sub(audio_end, start)?)?;
+                }
+                let end = max(video_end, audio_end)?;
+                own = max(own, sub(sub(end, MAX_OVERLAP)?, first)?)?;
+                let ahead = max(sub(add(own, video.0)?, next_start)?, int(0))?;
+                let start = add(next_start, whole_ticks(ahead)?)?;
+                (sub(start, video.0)?, own)
             }
             Placement::AfterVideo => {
-                // Where the input starts: its video, or its audio when that
-                // starts earlier, moved back by whole video ticks so that
-                // the video stays exact (the audio, rounded to its own ticks
-                // anyway, then starts less than a video tick after it).
-                let origin = if index == 0 {
-                    int(0)
-                } else {
-                    match (span.audio.as_ref().and_then(|a| a.presented), ta) {
-                        (Some((start, _)), Some(ta)) if lt(seconds(start, ta)?, video_start)? => {
-                            let lead = scale(sub(video_start, seconds(start, ta)?)?, tv, 1)?;
-                            sub(video_start, seconds(Rational::from_int(ceil(lead)?), tv)?)?
-                        }
-                        _ => video_start,
-                    }
-                };
-                sub(next_start, origin)?
+                let lead = whole_ticks(sub(video.0, first)?)?;
+                let offset = sub(add(next_start, lead)?, video.0)?;
+                (offset, offset)
             }
         };
-        next_start = add(offset, seconds(span.video.end, tv)?)?;
+        next_start = add(offset, video.1)?;
+        video_end = add(own, video.1)?;
+        if let Some((_, end)) = audio {
+            audio_end = add(own, end)?;
+        }
         offsets.push(offset);
+        audio_offsets.push(own);
     }
     // What each input presents of its video, one piece per media edit.
     let mut shown_video = Vec::new();
@@ -1624,11 +1673,12 @@ fn place(
     }
     // Where each input's video is presented in the output. An input whose
     // video starts after the previous input's ends (its own video starts
-    // after its audio) does not leave a gap: the previous input's last frame
-    // is held until then, its edit running on into the held time; unless a
-    // frame of its own is composed after its last edit (a frame cut out
-    // between two edits, or one a clip keeps only for decoding), which the
-    // running edit would show: then the gap stays an empty edit.
+    // after its audio, or the audio so far ends later) does not leave a gap:
+    // the previous input's last frame is held until then, its edit running on
+    // into the held time; unless a frame of its own is composed after its
+    // last edit (a frame cut out between two edits, or one a clip keeps only
+    // for decoding), which the running edit would show: then the gap stays an
+    // empty edit.
     let mut video_spans = Vec::new();
     for (index, (span, pieces)) in spans.iter().zip(&shown_video).enumerate() {
         let offset = *offsets.get(index).ok_or_else(overflow)?;
@@ -1697,6 +1747,11 @@ fn place(
             step,
             int(i64::try_from(v.listed.duration).map_err(|_| overflow())?),
         )?))?;
+        // The sample table holds no longer duration.
+        if by_track && extra.saturating_add(u64::from(v.listed.last_duration)) > u64::from(u32::MAX)
+        {
+            return Err(unsupported("a decode duration above 32 bits"));
+        }
         extended.push(extra);
         decode = add(decode, step)?;
     }
@@ -1721,6 +1776,7 @@ fn place(
         }
         inputs.push(Placed {
             offset,
+            audio_offset: *audio_offsets.get(index).ok_or_else(overflow)?,
             extended: *extended.get(index).ok_or_else(overflow)?,
             video: (start, end),
         });
@@ -1747,7 +1803,7 @@ fn place(
     if let Some(ta) = ta {
         let mut base = int(0);
         for (index, span) in spans.iter().enumerate() {
-            let offset = *offsets.get(index).ok_or_else(overflow)?;
+            let offset = *audio_offsets.get(index).ok_or_else(overflow)?;
             let Some(a) = span.audio.as_ref() else {
                 continue;
             };
@@ -1755,9 +1811,10 @@ fn place(
                 // Up to where the next input's audio starts: an input's audio
                 // never overlaps the next one's.
                 let mut end = add(offset, seconds(end, ta)?)?;
-                if let Some((next, next_offset)) = spans
-                    .get(index.saturating_add(1))
-                    .zip(offsets.get(index.saturating_add(1)))
+                if !by_track
+                    && let Some((next, next_offset)) = spans
+                        .get(index.saturating_add(1))
+                        .zip(audio_offsets.get(index.saturating_add(1)))
                 {
                     let next_start = match next.audio.as_ref().and_then(|n| n.presented) {
                         Some((n_start, _)) => add(*next_offset, seconds(n_start, ta)?)?,

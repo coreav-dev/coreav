@@ -1637,7 +1637,9 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
                     None => None,
                 };
                 let rate = match rate {
-                    Some(rate) if rate.num > 0 => rate,
+                    Some(rate) if rate.num > 0 => nearest_rate(rate).ok_or_else(|| {
+                        not_native(option, Some(text), "a rate too close to 0 or too high")
+                    })?,
                     Some(_) => return Err(usage("Invalid output frame rate")),
                     None if text
                         .parse::<f64>()
@@ -1956,18 +1958,24 @@ fn parse_grouped(grouped: Grouped<'_>) -> Result<Command, Refusal> {
             "it is not supported on this output",
         ));
     }
+    // Beside a rate alone, sound can be copied.
+    let limited = command.frames.limit.is_some();
+    let video = Spec::Kind(Kind2::Video, None);
     let copied = command
         .codecs
         .iter()
         .enumerate()
         .any(|(at, (spec, codec))| {
-            *codec == Codec::Copy && !command.codecs.iter().skip(at + 1).any(|(later, _)| {
+            let counts = limited || !matches!(spec, Spec::Kind(Kind2::Audio, _));
+            *codec == Codec::Copy && counts && !command.codecs.iter().skip(at + 1).any(|(later, _)| {
                 later == spec
                     || *later == Spec::All
+                    || !limited && *spec == Spec::All && *later == video
                     || matches!((later, spec), (Spec::Kind(a, None), Spec::Kind(b, _)) if a == b)
             })
         });
-    let encoded_limit = matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
+    let encoded_limit = (matches!(command.muxer, Muxer::Mp4 | Muxer::Matroska)
+        || !limited && command.muxer == Muxer::Flv)
         && !copied
         && command.frames
             == (FrameOptions {
@@ -2243,6 +2251,44 @@ fn stated_rate(
     })
 }
 
+/// The rate nearest to `rate` whose terms are both at most 1,001,000, to which
+/// FFmpeg rounds: 30000/1001 for 29.97002997, 899130/30001 for 29.970001.
+fn nearest_rate(rate: Rational) -> Option<Rational> {
+    const MOST: i128 = 1_001_000;
+    let (mut a, mut b) = (rate.num, i128::from(rate.den));
+    let (mut before, mut last) = ((0, 1), (1, 0));
+    while b != 0 {
+        let whole = a.checked_div(b)?;
+        let step = |times: i128| {
+            let term = |last: i128, before: i128| times.checked_mul(last)?.checked_add(before);
+            Some((term(last.0, before.0)?, term(last.1, before.1)?))
+        };
+        let next = step(whole)?;
+        if next.0 > MOST || next.1 > MOST {
+            let room = |last: i128, before: i128| {
+                let left = MOST.checked_sub(before)?;
+                left.checked_div(last).or(Some(whole))
+            };
+            let times = room(last.0, before.0)?.min(room(last.1, before.1)?);
+            let fraction = |(num, den): (i128, i128)| Rational::new(num, u64::try_from(den).ok()?);
+            let far = |to: Rational| {
+                let cross = to.num.checked_mul(rate.den.into())?;
+                let gap = cross.checked_sub(rate.num.checked_mul(to.den.into())?)?;
+                Rational::new(gap.checked_abs()?, to.den)
+            };
+            let (near, last) = (fraction(step(times)?), fraction(last));
+            let closer = match (near, last) {
+                (Some(near), Some(last)) if far(near)?.checked_lt(far(last)?)? => near,
+                (near, last) => last.or(near)?,
+            };
+            return Some(closer).filter(|rate| rate.num > 0);
+        }
+        (before, last) = (last, next);
+        (a, b) = (b, a.checked_rem(b)?);
+    }
+    Rational::new(last.0, u64::try_from(last.1).ok()?)
+}
+
 /// `N/D` or a decimal in lowest terms, both at most the 1,001,000 to which
 /// FFmpeg rounds a rate's terms.
 fn raw_rate(text: &str) -> Option<(u32, u32)> {
@@ -2377,6 +2423,31 @@ mod tests {
 
     fn args(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_rate_is_rounded_to_terms_that_ffmpeg_keeps() {
+        for (text, (num, den)) in [
+            ("25", (25, 1)),
+            ("29.97", (2997, 100)),
+            ("29.970001", (899_130, 30_001)),
+            ("30.0001", (300_001, 10_000)),
+            ("12345.678", (728_395, 59)),
+            ("1000.0001", (1000, 1)),
+            ("90000.001", (90_000, 1)),
+            ("30000000/1001001", (2997, 100)),
+            ("2000000", (1_001_000, 1)),
+        ] {
+            let args = ["-i", "a.mp4", "-c:v", "libx264", "-r", text, "b.mp4"];
+            let rate = parse(&args.map(str::to_owned))
+                .unwrap()
+                .frames
+                .rate
+                .unwrap();
+            assert_eq!((rate.num, rate.den), (num, den), "{text}");
+        }
+        let args = ["-i", "a.mp4", "-c:v", "libx264", "-r", "1/9000000", "b.mp4"];
+        assert!(parse(&args.map(str::to_owned)).is_err());
     }
 
     #[test]

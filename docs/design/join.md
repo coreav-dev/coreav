@@ -40,8 +40,8 @@ The promise:
   B-frame delays, audio priming and pre-roll, and frames a clip keeps only
   for decoding stay as each input has them.
 - **Inputs end to end.** The first input keeps its own timeline (offset 0).
-  Each next input starts where the previous input's video ends: its
-  earliest presented sample is placed there.
+  Each next input starts as early as neither its video nor its audio
+  overlaps that of the inputs before it (see "Timing").
 - **The segments of a split join back into the source.** When the inputs
   meet exactly, as a split's segments do, the output has one edit per track
   and the source's samples, times and edits.
@@ -102,42 +102,75 @@ edit list holds one edit per media edit of each input (one per input
 where an input has at most one), with the empty edits between an input's
 media edits kept:
 
-- **Offsets.** The first input keeps its own timeline. Each next input is
-  placed so that its earliest presented sample (its video's start, or its
-  audio's when that starts earlier, moved back by whole video ticks so that
-  the video stays exact) starts where the previous input's video ends.
-  `coreav ffmpeg -f concat` places them otherwise (`Placement::At`; see
-  "Placed as the concat demuxer places them" below).
-- **Video edits.** One media edit per media edit of the input (see
-  "Inputs with several edits" below for how they are cut): from the media
-  time the input's own edit presents first, for as long as the input
-  presents video:
-  until its edit ends, its samples end, or its track ends, whichever comes
-  first, its track ending no earlier than its last presented frame (the
-  media header's duration, the sum of the decode durations, ends before
-  that frame where frames are composed further apart than they are
-  decoded: variable frame rate, or a frame left out of a reordered
-  stream); but until its edit ends when the edit lies within the media's
-  declared duration (a sample is shown until the next one's composition
-  time, the last until the edit ends: where decode durations are shorter
-  than the frames' spacing, variable frame rate, the last frame's own
-  duration can end well before the edit, and ending the input there would
-  cut its audio), when it ends within the spacing of the input's last two
-  frames after the last one starts (how long a player shows it: a segment
-  cut where its source's next frame starts), or less than a frame after
-  its samples. Ending a segment earlier would place every later segment
-  that much early, and the segments would no longer join back into their
-  source. A segment or clip cut before a frame of its source ends
-  there, while its last frame, by its own duration, can end a tick or so
-  earlier where reordered frames overlap (the source showed it until the
-  next frame); ending the input at its samples would place the next input
-  that much early, and a split's segments would no longer meet. When the
-  next input's video starts later than this input's ends (its own audio
-  starts first), this input's last frame is held until then: its edit runs
-  on, so there is no gap. It is not held where a frame of the input is
-  composed after its last edit ends (a frame its edits cut out, or one a
-  clip keeps only for decoding): the running edit would show that frame,
-  so the gap stays an empty edit.
+- **Offsets.** The first input keeps its own timeline. Each next input starts
+  at the later of two times:
+  - the earliest one at which its video starts no earlier than the video
+    before it ends, and its audio no earlier than the audio before it ends;
+  - 250 ms before the later of those two ends.
+
+  The input's video and audio move together, so they stay as the input has
+  them, and no audio is cut. Only its own times and the ends of the tracks
+  before it count, not what kind of file it is or what time it starts at.
+  - Parts of one source meet again, as both of their tracks do: the segments
+    of a split, and those of `ffmpeg -f segment`. With B-frames the audio of
+    the latter starts before the video, and it does so in the join as well.
+  - A file whose video starts late can begin its audio up to 250 ms, and
+    less than a tick of the video's clock more (see below), under the
+    last frames of the file before it, where that file's audio ends before its
+    video. Such a join is shorter than the sum of its files, and by as much
+    again at every seam.
+  - Where audio runs past the video, the last frame is held until it ends, or
+    until at most 250 ms before when the next input's video starts first.
+  - Empty edits before both tracks of an input are left out, whatever they
+    mean. `ffmpeg -f segment` without `-reset_timestamps 1` states a segment's
+    time in the source with them, and they cannot be told from a pause. So a
+    cut that `ffmpeg -i in.mp4 -ss ...` writes loses the few milliseconds
+    before its first packet, and a split inside a gap of both tracks loses the
+    rest of that gap.
+
+  The video starts at a whole tick, less than one after its exact time. The
+  audio starts at the exact time (`JoinedInput::audio_offset`), and each
+  exact time counts from the exact ones before it, so that rounding does not
+  add up over many inputs. The 250 ms count from the exact ends too. The video
+  before can play for less than a tick longer than its exact end, so in the
+  file the overlap can pass 250 ms by less than a tick: 0.08 ms on a clock of
+  12,800 Hz, and under 40 ms on one of 25 Hz. Counted from the end as it plays,
+  the limit would add that rounding again at every seam.
+
+  Where the inputs do not fit this way (a frame held for longer than a sample's
+  duration can state, or exact times that need more than 64 bits), each input's
+  earliest presented sample starts where the previous input's video ends, moved
+  back by whole video ticks, and audio that runs past the next input's start is
+  cut there. `coreav ffmpeg -f concat` places them otherwise (`Placement::At`;
+  see "Placed as the concat demuxer places them" below).
+- **Video edits.** One media edit per media edit of the input (see "Inputs with
+  several edits" below for how they are cut): from the media time the input's
+  own edit presents first, for as long as the input presents video: until its
+  edit ends, its samples end, or its track ends, whichever comes first, its
+  track ending no earlier than its last presented frame (the media header's
+  duration, the sum of the decode durations, ends before that frame where
+  frames are composed further apart than they are decoded: variable frame rate,
+  or a frame left out of a reordered stream); but until its edit ends when the
+  edit lies within the media's declared duration (a sample is shown until the
+  next one's composition time, the last until the edit ends: where decode
+  durations are shorter than the frames' spacing, variable frame rate, the last
+  frame's own duration can end well before the edit, and ending the input there
+  would cut its audio), when it ends within the spacing of the input's last two
+  frames after the last one starts (how long a player shows it: a segment cut
+  where its source's next frame starts), or less than a frame after its
+  samples. Ending a segment earlier would place every later segment that much
+  early, and the segments would no longer join back into their source. A
+  segment or clip cut before a frame of its source ends there, while its last
+  frame, by its own duration, can end a tick or so earlier where reordered
+  frames overlap (the source showed it until the next frame); ending the input
+  at its samples would place the next input that much early, and a split's
+  segments would no longer meet. When the next input's video starts later than
+  this input's ends (its own audio starts first, or the audio before it ends
+  later), this input's last frame is held until then: its edit runs on, so
+  there is no gap. It is not held where a frame of the input is composed after
+  its last edit ends (a frame its edits cut out, or one a clip keeps only for
+  decoding): the running edit would show that frame, so the gap stays an empty
+  edit.
   Without an input edit, the full sample-derived composition span is kept. The media header's decode-duration sum does not impose a presentation endpoint; doing so cuts the tail of a stream with a composition delay. See [unedited span preservation](concat-unedited-spans.md).
 - **Decode times.** Each input's samples follow the previous input's, and
   every composition time of an input lies before every composition time of
@@ -176,6 +209,15 @@ Rejected:
   edit list of one edit cannot hide the frames a clip keeps only for
   decoding, or an input's audio priming, in the middle of the output; they
   would be presented. A single edit is used exactly where it is enough.
+- **Starting each input where the one before ends in both tracks.** Nothing
+  would overlap, but the segments of a split, whose audio ends up to a packet
+  after their video, would no longer join back into their source.
+- **Starting each input where the previous video ends.** It cuts audio that
+  runs past the video, and lengthens a join of `ffmpeg`'s segments with
+  B-frames at every seam.
+- **Finding out which inputs continue one another**, or which empty edits are a
+  pause, from their times. Files without audio, in another order or with times
+  rounded to a millisecond are then taken for the wrong kind.
 - **Dropping hidden samples** (priming, pre-roll, frames past a clip's end):
   every sample of every input would no longer be in the output, and the
   samples after them would decode differently.
@@ -319,34 +361,36 @@ copy run that goes from one input to the next.
   presents at its time plus the offset and nothing else. Every fixture is
   split every second and joined back, two of its clips are joined, and every
   pair of fixtures is joined or refused with a mismatch.
-- **Black-box oracles** (`scripts/join_check.py`, in the fixtures CI job):
-  a join of a source's segments must give back the source in `ffprobe`'s
-  packet lists (data, size, keyframe flag, times) and `ffmpeg`'s decoded
-  video (the frames the source presents before the joined video's end) and
-  audio frames. Any other join: `ffprobe` and MediaInfo read the
-  output with the first input's codecs and properties; for each stream the
-  output's packets are the inputs' packets in order; the decoded video is
-  the inputs' frames at their times plus their offsets; the inputs follow
-  one another without gaps (each starts where the previous one's video
-  ends, its frames lie in its span, and the span is no longer than the
-  input presents on its own, from its own file, but for the hold before an
-  input whose audio starts first); the output's edit lists, read from the
-  file, end its video where the last input's video ends and no later than
-  that input's file presents it, and its audio no later than the last
-  input's file presents audio (earlier where gapless information trims the
-  padding; an audio edit cut short leaves packets out, which the coverage
-  shows), with track and movie header durations to match; the decoded
-  audio is the inputs' packets decoded in sequence and presented by the
-  output's edits. Known
-  divergences: [`known-divergences-join.md`](../known-divergences-join.md).
-  Each packet known divergence needs every input packet present once and
-  each moved input's times off by the one documented constant in `pts` and
-  `dts`; `tools/oracle/tests/test_join_kd.py` runs bug-shaped changes to
-  the output's packet listing (a packet left out or added, an isolated
-  `pts` or `dts` error, other data, size or keyframe flag, an input moved
-  past its bound, the output's smallest composition offset moved alone or
-  with the decode times it moves) through the comparison and the
-  predicates, and each must stay an uncovered difference (the earlier method).
+- **Black-box oracles** (`scripts/join_check.py`, in the fixtures CI job,
+  through `tools/compat-corpus/join_tracks_ci.py`, which has the audio judged
+  at `JoinedInput::audio_offset`; the checker itself is registered for a
+  measurement and stays as it is):
+  a join of a source's segments must give back the source in `ffprobe`'s packet
+  lists (data, size, keyframe flag, times) and `ffmpeg`'s decoded video (the
+  frames the source presents before the joined video's end) and audio frames.
+  Any other join: `ffprobe` and MediaInfo read the output with the first
+  input's codecs and properties; for each stream the output's packets are the
+  inputs' packets in order; the decoded video is the inputs' frames at their
+  times plus their offsets; the inputs follow one another without gaps (each
+  starts where the previous one's video ends, its frames lie in its span, and
+  the span is no longer than the input presents on its own, from its own file,
+  but for the hold before an input whose audio starts first); the output's edit
+  lists, read from the file, end its video where the last input's video ends
+  and no later than that input's file presents it, and its audio no later than
+  the last input's file presents audio (earlier where gapless information trims
+  the padding; an audio edit cut short leaves packets out, which the coverage
+  shows), with track and movie header durations to match; the decoded audio is
+  the inputs' packets decoded in sequence and presented by the output's edits.
+  Known divergences:
+  [`known-divergences-join.md`](../known-divergences-join.md). Each packet
+  known divergence needs every input packet present once and each moved input's
+  times off by the one documented constant in `pts` and `dts`;
+  `tools/oracle/tests/test_join_kd.py` runs bug-shaped changes to the output's
+  packet listing (a packet left out or added, an isolated `pts` or `dts` error,
+  other data, size or keyframe flag, an input moved past its bound, the
+  output's smallest composition offset moved alone or with the decode times it
+  moves) through the comparison and the predicates, and each must stay an
+  uncovered difference (the earlier method).
 - **Inputs with several edits** (`scripts/join_check.py`): where an input,
   or the source of joined segments, has several edits, the checks above
   that read ffmpeg's edit-applied view give way to those of common

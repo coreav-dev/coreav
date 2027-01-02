@@ -2004,10 +2004,23 @@ Matroska files usually store times in milliseconds, so the frames of a 24, 30 or
 stream's rate and gives every frame of the output a number at that rate.
 `coreav ffmpeg` does the same for a libx264 encode of one Matroska or WebM
 file to MP4 or Matroska, with the rate of frame output ("Constant output
-rate" in [`frame-output.md`](frame-output.md)):
+rate" in [`frame-output.md`](frame-output.md)). With `-r` every MP4 or MOV
+source is numbered too, an evenly spaced one included. The rate is then known,
+so the source's own does not have to be clear ("Uneven times" above).
+Fragmented files with uneven frames, or whose video starts later than 0, are
+left to FFmpeg, because their start is not always known. So is a file whose video
+starts later than its sound, if the sound has no edit list and FFmpeg stops before
+it reads any: it then starts the file at the video. It stops once it has three or
+more packets of the video whose number less one, times the average duration of the
+track, comes to five seconds. That told apart all 1,500 files tried, 184 of which
+start at the video. Without `-r` such a file still starts at its sound:
 
 - The rate is `-r`, or the one the source's times, frame duration and H.264
   headers give.
+- FFmpeg takes `-r` for the nearest rate whose terms are both at most
+  1,001,000: 899130/30001 for 29.970001, 90000/1 for 90000.001. That held for
+  all 700 decimals and ratios tried, from 0.001 to 1,100,000. The output's clock
+  shows which rate it is, rounded seconds do not.
 - A frame takes the free number nearest its time, counted from the start of
   the file or from `-ss`. Numbers no frame comes near stay free, so a gap in
   the source stays a gap. A frame that ends more than 0.6 frames before the
@@ -2479,8 +2492,8 @@ output, before the encoder starts:
   that (B9's Q2 pairs every frame with FFmpeg's output of the same command, and
   fails when the counts differ). The others, and the frames of a Matroska
   source, are numbered as FFmpeg does ("Sources at FFmpeg's rate", below). A
-  source whose rate or times are not known is refused. So is an MP4 or MOV
-  source whose listed rate is a close call: a wrong rate would give every frame
+  source whose rate or times are not known is refused. So is, without `-r`, an
+  MP4 or MOV source whose listed rate is a close call: a wrong rate would give every frame
   another time. It counts as one where the file has a second video, or where
   the listed rate changes when the limits that choose it move a little (0.03
   and 0.08 in place of 0.04, 0.014 in place of 0.01, "`r_frame_rate`" in
