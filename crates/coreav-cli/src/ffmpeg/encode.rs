@@ -823,6 +823,45 @@ fn evenly_spaced(mut pts: Vec<i64>) -> bool {
     first.is_some_and(|g| g > 0) && gaps.all(|g| g == first)
 }
 
+/// Why FFmpeg's rate or start for a video of these packets is not known well
+/// enough for a named `-fps_mode`, with the rate `given` by `-r` and an input
+/// `seek`. `cfr` turns either into other numbers of frames. For frames that an
+/// edit list hides, FFmpeg's rate also changes with the place of the cut, and
+/// it leaves out a frame that starts less than half a tick before the `end` of
+/// the edit, which is rounded up here.
+fn unclear_with_a_mode(
+    packets: &[coreav_thumbnail::StreamPacket],
+    codec: coreav_decode::Codec,
+    matroska: bool,
+    given: bool,
+    seek: bool,
+    end: Option<i64>,
+) -> Option<&'static str> {
+    use coreav_decode::Codec;
+    if !matroska {
+        let last_tick = end.and_then(|end| end.checked_sub(1));
+        let cut = |packet: &coreav_thumbnail::StreamPacket| {
+            Some(packet.pts) == last_tick && packet.duration.is_none_or(|ticks| ticks > 1)
+        };
+        if packets.iter().any(|packet| packet.presented && cut(packet)) {
+            return Some(
+                "-fps_mode auto, cfr or vfr on a video whose edit list ends as a frame starts",
+            );
+        }
+        let hidden = packets.iter().any(|packet| !packet.presented);
+        let even = || evenly_spaced(packets.iter().map(|packet| packet.pts).collect());
+        return (!given && hidden && !even()).then_some(
+            "-fps_mode auto, cfr or vfr on unevenly spaced frames that an edit list hides in part",
+        );
+    }
+    if codec != Codec::H264 && packets.len() <= 3 {
+        return Some("-fps_mode auto, cfr or vfr on a Matroska video of one to three frames");
+    }
+    (codec == Codec::Hevc && super::frames::may_start_before_a_keyframe(packets, seek)).then_some(
+        "-fps_mode auto, cfr or vfr on H.265 in Matroska with frames shown before their keyframe",
+    )
+}
+
 /// What [`check_source`] finds out about the frames.
 #[derive(Default)]
 pub(super) struct Checked {
@@ -936,6 +975,14 @@ pub(super) fn check_source(
     let chosen = command.beside_mode || command.encoding.mode.numbers();
     if !matroska && !given && !chosen && even() {
         return Ok(checked(None));
+    }
+    if chosen {
+        let (packets, codec) = (&stream.packets, stream.stream.codec);
+        let seek = command.input_seek.is_some();
+        let end = stream.presentation.and_then(|window| window.end);
+        if let Some(reason) = unclear_with_a_mode(packets, codec, matroska, given, seek, end) {
+            return Err(Refusal::not_native(reason).into());
+        }
     }
     let numbered = super::frames::numbered(command, report, &stream);
     if let Some(numbered) = &numbered {
@@ -1283,6 +1330,62 @@ mod tests {
         for text in ["", "7", "3.3", "4.10", "1b", "-3", ".4", "041.", "3,0"] {
             assert_eq!(h264_level(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_named_mode_is_left_to_ffmpeg_where_its_rate_or_start_is_unclear() {
+        use coreav_decode::Codec;
+        let judged = |times: &[i64], hidden: usize, codec, matroska, given, duration, end| {
+            let packet = |(at, &pts)| coreav_thumbnail::StreamPacket {
+                offset: 0,
+                size: 0,
+                pts,
+                time: None,
+                dts: None,
+                duration,
+                keyframe: at == 0,
+                presented: at >= hidden,
+            };
+            let packets: Vec<_> = times.iter().enumerate().map(packet).collect();
+            unclear_with_a_mode(&packets, codec, matroska, given, false, end).is_some()
+        };
+        let judge = |times: &[i64], hidden, codec, matroska, given| {
+            judged(times, hidden, codec, matroska, given, None, None)
+        };
+        let (even, uneven) = ([0, 20, 40, 60, 80], [0, 10, 20, 60, 80]);
+        for codec in [Codec::H264, Codec::Hevc] {
+            assert!(!judge(&even, 2, codec, false, false));
+            assert!(!judge(&uneven, 0, codec, false, false));
+            assert!(judge(&uneven, 2, codec, false, false));
+            assert!(!judge(&uneven, 2, codec, false, true));
+        }
+        let (three, four) = (&even[..3], &even[..4]);
+        for codec in [Codec::Hevc, Codec::Vp9] {
+            assert!(judge(three, 0, codec, true, false));
+            assert!(!judge(four, 0, codec, true, false));
+            assert!(!judge(three, 0, codec, false, false));
+        }
+        assert!(!judge(three, 0, Codec::H264, true, false));
+        for given in [false, true] {
+            let ends = |duration, end| {
+                judged(
+                    &even,
+                    0,
+                    Codec::H264,
+                    false,
+                    given,
+                    Some(duration),
+                    Some(end),
+                )
+            };
+            assert!(ends(20, 81));
+            assert!(!ends(20, 80));
+            assert!(!ends(20, 82));
+            assert!(!ends(1, 81));
+        }
+        let cut = [60, 20, 40, 80, 100];
+        assert!(judge(&cut, 0, Codec::Hevc, true, false));
+        assert!(!judge(&cut, 0, Codec::H264, true, false));
     }
 
     #[test]

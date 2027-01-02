@@ -654,6 +654,11 @@ pub(super) fn numbered(
     if !filled {
         return placed(None);
     }
+    // FFmpeg repeats the first frame up to a limit that ends before it, but where
+    // it starts to read the sound of such an output is not known.
+    if command.encoding.mode == FrameMode::Constant {
+        placed(None)?;
+    }
     // A Matroska source whose HLS output would need more leaves its gaps open,
     // but not when the command names a mode.
     let open = hls && matroska && !command.encoding.mode.numbers();

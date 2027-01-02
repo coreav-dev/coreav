@@ -2035,6 +2035,17 @@ start at the video. Without `-r` such a file still starts at its sound:
   way, where a command without the option keeps the clock of evenly spaced MP4
   frames. More than 1,000,000 repeated frames go to FFmpeg, before anything is
   written. Only HLS from Matroska without the option leaves such a gap open.
+- With a mode, a file whose rate or start is not known well enough goes to
+  FFmpeg, because `cfr` turns either into another number of frames. In MP4
+  these are unevenly spaced frames that an edit list hides in part: FFmpeg gives
+  one slow-motion file 30 or 46.2 frames a second, depending on where
+  `-ss -c copy` cut it. An MP4 edit that ends in the same tick in which a
+  frame starts is another: FFmpeg rounds the end and can leave that frame out.
+  In Matroska they are videos other than H.264 of up to
+  three frames, and H.265 with frames stored behind a keyframe and shown before
+  it, which FFmpeg leaves out.
+- `cfr` with a limit that ends before the first frame goes to FFmpeg too. It
+  repeats the first frame up to the limit, but it can write no sound beside it.
 - The last of several modes counts. `passthrough` after another mode goes to
   FFmpeg, and so does `-vsync` beside `auto`, `cfr` or `vfr`: FFmpeg 9 does not
   know that option and fails.

@@ -827,6 +827,41 @@ fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
     for mode in ["cfr", "vfr"] {
         refused(dir, "unclear.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
     }
+    // FFmpeg lists 60 frames a second for the cut, and encodes it at 30.
+    let coded = ["-bf", "0", "-g", "600"];
+    source(dir, "long.mp4", "30", 300, &[], &coded);
+    let slow = "if(lt(N\\,120)\\,N*375\\,45000+(N-120)*3000)";
+    retimed(dir, "long.mp4", slow, "", "slow.mp4");
+    let cut = ["-ss", "0.6", "-i", "slow.mp4", "-an", "-c", "copy"];
+    ffmpeg(&[&cut[..], &["cut.mp4"]].concat(), dir);
+    for mode in ["auto", "cfr", "vfr"] {
+        refused(dir, "cut.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+    }
+    // The edit ends 10/90000 s after frame 30 starts. FFmpeg leaves it out.
+    let clocks = ["-movie_timescale", "90000", "-video_track_timescale", "600"];
+    let copy = ["-i", "long.mp4", "-an", "-c", "copy"];
+    ffmpeg(&[&copy[..], &clocks, &["edit.mp4"]].concat(), dir);
+    let mut edit = std::fs::read(dir.join("edit.mp4")).unwrap();
+    let list = edit.windows(4).position(|kind| kind == b"elst").unwrap();
+    edit[list + 12..list + 16].copy_from_slice(&90_010_u32.to_be_bytes());
+    std::fs::write(dir.join("edit.mp4"), edit).unwrap();
+    // The limit ends before the first frame, which `cfr` repeats up to it.
+    let late = [
+        "-i", "long.mp4", "-i", "even.mp4", "-map", "0:a", "-map", "1:v",
+    ];
+    let late = [
+        &["-itsoffset", "0"],
+        &late[..2],
+        &["-itsoffset", "1"],
+        &late[2..],
+    ]
+    .concat();
+    ffmpeg(&[&late[..], &["-c", "copy", "late.mkv"]].concat(), dir);
+    for mode in ["cfr", "vfr"] {
+        refused(dir, "edit.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
+        let limit = ["-fps_mode", mode, "-c:a", "aac", "-t", "0.5"];
+        refused(dir, "late.mkv", &limit, "out.mp4");
+    }
     refused(dir, "even.mp4", &["-fps_mode", "vfr", "-an"], "out.m3u8");
     let both = ["-r", "25", "-fps_mode", "vfr", "-an"];
     refused(dir, "even.mp4", &both, "out.mp4");
