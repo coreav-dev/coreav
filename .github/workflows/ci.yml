@@ -471,6 +471,7 @@ jobs:
           cargo test -p coreav-cli --features native-h264,native-vp9 --test ffmpeg_frames
           cargo test -p coreav-cli --features native-h264,native-hevc,native-av1 --test ffmpeg_frames -- h265_cut whichever_decoder_runs
           cargo test -p coreav-cli --features native-h264,native-vp9,aac --test ffmpeg_matroska_rate -- late_vp9
+          cargo test -p coreav-cli --features native-h264,native-hevc,aac --test ffmpeg_matroska_rate -- h265_cut
           cargo test -p coreav-cli --features native-h264,ffmpeg-fallback --test ffmpeg_frames -- whichever_decoder_runs
           cargo test -p coreav-cli --features native-h264,libopus --test strict_safe
         env:
