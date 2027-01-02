@@ -1022,9 +1022,10 @@ pub(super) fn check_source(
             return Err(Refusal::not_native(reason).into());
         }
     }
-    let numbered = super::frames::numbered(command, report, &stream, &anew);
+    let lost = super::frames::lost_at_start(&stream, &mut source);
+    let numbered = super::frames::numbered(command, report, &stream, &lost, &anew);
     // Frames after the limit can have times that aren't known.
-    let once = || super::frames::numbered(command, report, &stream, &Default::default());
+    let once = || super::frames::numbered(command, report, &stream, &lost, &Default::default());
     let (numbered, anew) = match numbered {
         None if !anew.is_empty() => match once() {
             Some(numbered) => (Some(numbered), Default::default()),

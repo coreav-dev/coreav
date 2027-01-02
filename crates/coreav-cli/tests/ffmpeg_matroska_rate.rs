@@ -1334,3 +1334,29 @@ fn a_late_vp9_video_gets_the_numbers_of_ffmpeg() {
         compare(dir, &[], "late.mp4", &[options, &["-an"]].concat());
     }
 }
+
+/// A cut that FFmpeg copies out of open groups of pictures starts with a
+/// keyframe and frames shown before it that reference some from before the cut.
+/// These cannot be decoded, and take no place in the output.
+#[cfg(feature = "native-hevc")]
+#[test]
+fn an_encoded_h265_cut_gets_the_numbers_of_ffmpeg() {
+    let fixture = Fixture::new("matroska-h265-cut");
+    let dir = &fixture.0;
+    let lost = "open-gop=1:keyint=30:bframes=3";
+    // These frames can be decoded, and stay.
+    let kept = "open-gop=0:radl=3:keyint=30:min-keyint=30:bframes=3:b-adapt=0:scenecut=0";
+    for groups in [lost, kept] {
+        let params = format!("log-level=none:pools=1:{groups}");
+        let coded = ["-c:v", "libx265", "-x265-params", &params];
+        source(dir, "whole.mp4", "30", 120, &[], &coded);
+        for start in ["1.0", "1.7"] {
+            let copy = ["-ss", start, "-i", "whole.mp4", "-c", "copy", "cut.mkv"];
+            ffmpeg(&copy, dir);
+            compare(dir, &[], "cut.mkv", &["-an"]);
+            compare(dir, &["-ss", "0.3"], "cut.mkv", &["-an"]);
+            compare(dir, &[], "cut.mkv", &["-an", "-r", "25"]);
+            compare_in(dir, &[], "cut.mkv", &["-an"], "m3u8");
+        }
+    }
+}
