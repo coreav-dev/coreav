@@ -846,17 +846,9 @@ fn a_frame_mode_that_cannot_be_kept_goes_to_ffmpeg() {
     edit[list + 12..list + 16].copy_from_slice(&90_010_u32.to_be_bytes());
     std::fs::write(dir.join("edit.mp4"), edit).unwrap();
     // The limit ends before the first frame, which `cfr` repeats up to it.
-    let late = [
-        "-i", "long.mp4", "-i", "even.mp4", "-map", "0:a", "-map", "1:v",
-    ];
-    let late = [
-        &["-itsoffset", "0"],
-        &late[..2],
-        &["-itsoffset", "1"],
-        &late[2..],
-    ]
-    .concat();
-    ffmpeg(&[&late[..], &["-c", "copy", "late.mkv"]].concat(), dir);
+    let late = ["-itsoffset", "1", "-i", "even.mp4", "-i", "long.mp4"];
+    let both = ["-map", "0:v", "-map", "1:a", "-c", "copy", "late.mkv"];
+    ffmpeg(&[&late[..], &both].concat(), dir);
     for mode in ["cfr", "vfr"] {
         refused(dir, "edit.mp4", &["-fps_mode", mode, "-an"], "out.mp4");
         let limit = ["-fps_mode", mode, "-c:a", "aac", "-t", "0.5"];
